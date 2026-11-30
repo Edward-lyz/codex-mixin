@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
 use serde_json::Value;
@@ -16,8 +16,10 @@ use crate::model::{
     ServiceStatus,
 };
 use crate::startup;
+use crate::updater::{APP_VERSION, is_newer};
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(20);
+const GATEWAY_UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The latest successful value plus the failure of the most recent attempt.
 /// A failed refresh keeps the previous value visible.
@@ -121,6 +123,7 @@ pub struct Store {
     /// A gateway already configured at launch may have opted out of login startup.
     gateway_configured_at_launch: Option<bool>,
     gateway_launch_pending: bool,
+    gateway_update_after: Option<Instant>,
     _poll: Task<()>,
 }
 
@@ -131,7 +134,7 @@ struct GlobalStore(Entity<Store>);
 impl Global for GlobalStore {}
 
 impl Store {
-    pub fn init(cli: Arc<Cli>, background: bool, cx: &mut App) {
+    pub fn init(cli: Arc<Cli>, background: bool, update_relaunch: bool, cx: &mut App) {
         let store = cx.new(|cx| {
             let poll = cx.spawn(async move |this, cx| {
                 loop {
@@ -155,7 +158,8 @@ impl Store {
                 revision: 0,
                 background,
                 gateway_configured_at_launch: None,
-                gateway_launch_pending: true,
+                gateway_launch_pending: !update_relaunch,
+                gateway_update_after: update_relaunch.then(Instant::now),
                 _poll: poll,
             };
             store.refresh_all(cx);
@@ -173,7 +177,7 @@ impl Store {
             store.update(cx, |store, cx| {
                 if store.background {
                     store.background = false;
-                    store.gateway_launch_pending = true;
+                    store.gateway_launch_pending = store.gateway_update_after.is_none();
                     store.refresh_status(cx);
                 }
             });
@@ -216,22 +220,57 @@ impl Store {
                 }
                 if store.service.finish(result) {
                     store.refresh_status(cx);
-                } else if store.service.error.is_none()
-                    && store
-                        .service
-                        .value
-                        .as_ref()
-                        .is_some_and(|status| status.configured)
-                    && store.running.is_empty()
-                    && std::mem::take(&mut store.gateway_launch_pending)
-                {
-                    store.start_gateway_at_launch(cx);
+                } else if store.service.error.is_none() && store.running.is_empty() {
+                    store.reconcile_gateway_at_launch(cx);
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn reconcile_gateway_at_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(status) = &self.service.value else {
+            return;
+        };
+        // A fresh desktop launch can still find the previous gateway after
+        // an update, even if the background desktop process already quit.
+        if self.gateway_launch_pending
+            && status
+                .gateway_version
+                .as_deref()
+                .filter(|version| *version != "unknown")
+                .is_some_and(|version| is_newer(APP_VERSION, version))
+        {
+            self.gateway_update_after.get_or_insert_with(Instant::now);
+        }
+        let Some(retry_after) = self.gateway_update_after else {
+            if status.configured && std::mem::take(&mut self.gateway_launch_pending) {
+                self.start_gateway_at_launch(cx);
+            }
+            return;
+        };
+        self.gateway_launch_pending = false;
+        if !status.configured
+            || status.is_stopped()
+            || status.gateway_version.as_deref() == Some(APP_VERSION)
+        {
+            self.gateway_update_after = None;
+            return;
+        }
+        if Instant::now() < retry_after || !status.is_idle_for_update() {
+            return;
+        }
+
+        // Keep serving during the app swap, then upgrade the gateway only
+        // after a fresh status check confirms it is still idle.
+        self.gateway_update_after = Some(Instant::now() + GATEWAY_UPDATE_RETRY_INTERVAL);
+        let change = Change::new(
+            rust_i18n::t!("panel.start_label"),
+            ["service", "ensure", "--if-idle", "--json"],
+        );
+        self.run(change, cx).detach();
     }
 
     fn start_gateway_at_launch(&self, cx: &mut Context<Self>) {
@@ -369,6 +408,7 @@ impl Store {
             )
         {
             self.gateway_launch_pending = false;
+            self.gateway_update_after = None;
         }
         let cli = self.cli.clone();
         let label = change.label.clone();

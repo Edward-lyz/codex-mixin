@@ -213,6 +213,11 @@ fn format_minute(minute: u64) -> String {
 }
 
 impl RoutingPage {
+    #[cfg(target_os = "macos")]
+    pub fn has_draft(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.dirty)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("routing.name_placeholder")));

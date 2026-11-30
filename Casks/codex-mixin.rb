@@ -11,8 +11,7 @@ cask "codex-mixin" do
   homepage "https://github.com/Edward-lyz/codex-mixin"
 
   auto_updates true
-  depends_on macos: ">= :ventura"
-  conflicts_with formula: "codex-mixin"
+  depends_on macos: :ventura
 
   app "Codex Mixin.app"
 

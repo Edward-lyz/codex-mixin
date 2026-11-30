@@ -55,6 +55,14 @@ struct PanelWindow {
 
 impl Global for PanelWindow {}
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_hidden(handle: AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<PanelWindow>()
+        .filter(|panel| panel.handle == handle)
+        .and_then(|panel| panel.native.as_ref())
+        .is_some_and(|window| !window.isVisible() && !window.isMiniaturized())
+}
+
 /// Which provider(s) the quota section shows; `None` shows all providers.
 struct SelectedProvider(Option<String>);
 

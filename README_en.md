@@ -123,6 +123,8 @@ Memory is the macOS physical footprint of the application process group; CPU is 
 
 Download the package for your platform from [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest). You do not need Rust or a source build.
 
+The desktop app checks for updates automatically. You can also download and restart from Settings. macOS and Windows support background downloads and installation. The app waits for windows to close, drafts to be saved, and current operations to finish before restarting. If the gateway is running, it must be idle for at least 30 minutes. The app verifies updates with its built-in Ed25519 public key.
+
 | Platform | Install | Entry point |
 | --- | --- | --- |
 | macOS | Download the Apple Silicon or Intel `.dmg` and drag the app to Applications | Menu bar icon → Open Console |
@@ -131,10 +133,14 @@ Download the package for your platform from [Releases](https://github.com/Edward
 | Linux CLI | Extract `codex-mixin-cli-*-linux-musl.tar.gz` or install the `.deb`, then run `codex-mixin panel` | Open the address printed in the terminal |
 
 ```bash
-# Homebrew (macOS / Linux): CLI; use --cask for the desktop app
+# Homebrew desktop app (macOS)
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
-brew install codex-mixin            # or: brew install --cask codex-mixin
+brew install --cask edward-lyz/codex-mixin/codex-mixin
+```
 
+For the standalone CLI on macOS or Linux, add the same tap and run `brew install --formula edward-lyz/codex-mixin/codex-mixin`. After switching to the desktop app, you can remove the standalone CLI with `brew uninstall --formula edward-lyz/codex-mixin/codex-mixin`.
+
+```bash
 # Docker: 8317 is the gateway, 8318 the control panel; get the panel URL and token from docker logs codex-mixin
 docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin
 ```
@@ -225,6 +231,18 @@ For multiple OAuth accounts, give each additional account a distinct ID, for exa
 | `custom` | Any compatible endpoint | OpenAI Responses (default) | Custom headers and key |
 
 The Claude Code subscription reuses your local login and runs the official interactive `claude` through a built-in PTY/ConPTY bridge, with streaming output, MCP tool round trips, and in-process session reuse. This path requires Claude Code to be installed, and stream capture depends on its Bun runtime; an incompatible runtime produces an explicit error.
+
+### Use Pi plugins as providers
+
+Codex Mixin 1.0.1 can add model providers registered by Pi plugins to the gateway. Running plugins requires Node.js 22.19 or later. For example, `pi-provider-workbuddy` adds models from WorkBuddy's China and global services.
+
+1. In the desktop console or web panel, open Plugins → Marketplace and install `pi-provider-workbuddy`.
+2. Open the plugin from Installed. Sign in to the provider if required, then select Sync Models.
+3. Find the synced models under Providers. Connect a client from Agents to use the models through the gateway.
+
+<p align="center">
+  <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" width="1000" alt="WorkBuddy provider plugin details and Sync Models button in the Codex Mixin desktop app"></a>
+</p>
 
 ---
 

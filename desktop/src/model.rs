@@ -179,6 +179,12 @@ pub struct Autostart {
     pub enabled: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct GatewayActivity {
+    pub active_requests: u64,
+    pub idle_seconds: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ServiceStatus {
     pub configured: bool,
@@ -188,6 +194,7 @@ pub struct ServiceStatus {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub gateway_version: Option<String>,
+    pub activity: Option<GatewayActivity>,
     #[serde(default)]
     pub provider_readiness: Option<String>,
     #[serde(default)]
@@ -201,6 +208,21 @@ pub struct ServiceStatus {
 impl ServiceStatus {
     pub fn is_running(&self) -> bool {
         self.gateway.as_deref() == Some("running")
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.gateway.as_deref() == Some("stopped")
+    }
+
+    pub(crate) fn is_idle_for_update(&self) -> bool {
+        const IDLE_SECONDS: u64 = 30 * 60;
+        self.is_running()
+            && self.activity.as_ref().is_some_and(|activity| {
+                activity.active_requests == 0
+                    && activity
+                        .idle_seconds
+                        .is_some_and(|idle| idle >= IDLE_SECONDS)
+            })
     }
 
     pub fn degraded_providers(&self) -> usize {

@@ -120,7 +120,7 @@ Codex 以「官方账号模式」接入后，自定义模型加入官方模型�
 
 ### 安装
 
-从 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) 下载对应平台的发布包，无需安装 Rust 或从源码编译。桌面 App 会自动检查新版本，在「设置」或菜单栏面板里一键下载并重启；更新包用内置的 Ed25519 公钥校验签名。
+从 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) 下载对应平台的发布包，无需安装 Rust 或从源码编译。桌面 App 会自动检查新版本，也可在「设置」里下载并重启。macOS 和 Windows 支持后台下载和安装。关闭窗口、保存草稿并完成当前操作后，运行中的网关空闲满 30 分钟才会自动重启 App。更新包用内置的 Ed25519 公钥校验签名。
 
 | 平台 | 安装 | 入口 |
 | --- | --- | --- |
@@ -130,10 +130,14 @@ Codex 以「官方账号模式」接入后，自定义模型加入官方模型�
 | Linux 命令行 | 解压 `codex-mixin-cli-*-linux-musl.tar.gz` 或安装 `.deb`，运行 `codex-mixin panel` | 浏览器打开终端打印的地址 |
 
 ```bash
-# Homebrew（macOS / Linux）：命令行版；桌面 App 用 --cask
+# Homebrew（macOS）安装桌面 App
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
-brew install codex-mixin            # 或 brew install --cask codex-mixin
+brew install --cask edward-lyz/codex-mixin/codex-mixin
+```
 
+只需要 CLI 时，添加同一个 tap 后运行 `brew install --formula edward-lyz/codex-mixin/codex-mixin`（macOS / Linux）。改用桌面 App 后，可用 `brew uninstall --formula edward-lyz/codex-mixin/codex-mixin` 移除独立 CLI。
+
+```bash
 # Docker：8317 是网关，8318 是控制面板；面板地址和 token 用 docker logs codex-mixin 查看
 docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin
 ```
@@ -224,6 +228,18 @@ macOS、Windows 和 Linux 桌面应用采用同一套 GPUI 界面，页面布局
 | `custom` | 任意兼容端点 | OpenAI Responses（默认） | 自定义 Header 与 Key |
 
 Claude Code 订阅复用本机登录，通过内置的 PTY／ConPTY 桥接运行官方交互式 `claude`，支持流式输出、MCP 工具往返和进程内会话复用。此路径需要安装 Claude Code，流式采集依赖其 Bun 运行时；运行时不兼容时会明确报错。
+
+### 用 Pi 插件接入供应商
+
+Codex Mixin 1.0.1 支持把 Pi 插件注册的模型供应商接入网关，运行插件需要 Node.js 22.19 或更新版本。例如，`pi-provider-workbuddy` 可以接入 WorkBuddy 国内版和国际版的模型。
+
+1. 在桌面控制台或 Web 面板打开「插件」→「市场」，搜索并安装 `pi-provider-workbuddy`。
+2. 在「已安装」里管理插件。如需授权，选择相应的供应商登录，再点「同步模型」。
+3. 在「服务商」查看同步后的模型，在「Agent」接入客户端后即可通过网关使用。
+
+<p align="center">
+  <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" width="1000" alt="Codex Mixin 插件页中的 WorkBuddy 供应商插件详情与同步模型按钮"></a>
+</p>
 
 ---
 

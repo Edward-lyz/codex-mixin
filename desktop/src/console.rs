@@ -250,6 +250,47 @@ pub struct Console {
 }
 
 impl Console {
+    #[cfg(target_os = "macos")]
+    pub fn can_restart_in_background(cx: &mut App) -> bool {
+        let console = cx.try_global::<ConsoleWindow>();
+        let console_handle = console.map(|console| console.handle);
+        let windows = cx.windows();
+        for &handle in &windows {
+            if Some(handle) == console_handle {
+                if !console
+                    .and_then(|console| console.native.as_ref())
+                    .is_some_and(|window| !window.isVisible() && !window.isMiniaturized())
+                {
+                    return false;
+                }
+            } else if !crate::panel::is_hidden(handle, cx) {
+                return false;
+            }
+        }
+        let Some(handle) = console_handle.filter(|handle| windows.contains(handle)) else {
+            return true;
+        };
+        // Closing the macOS console hides it and keeps its drafts in memory.
+        handle
+            .update(cx, |root, window, cx| {
+                let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
+                    return false;
+                };
+                let Ok(console) = root.read(cx).view().clone().downcast::<Console>() else {
+                    return false;
+                };
+                let console = console.read(cx);
+                !console.providers.read(cx).has_draft(cx)
+                    && !console
+                        .routing
+                        .as_ref()
+                        .is_some_and(|page| page.read(cx).has_draft())
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_sheet(cx)
+            })
+            .unwrap_or(false)
+    }
+
     /// Focuses a specific provider on the Providers page.
     pub fn open_provider(provider_id: String, cx: &mut App) {
         Self::open(Some(Page::Providers), cx);

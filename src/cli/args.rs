@@ -378,6 +378,8 @@ pub(super) enum ServiceCommand {
     Ensure {
         #[arg(long)]
         json: bool,
+        #[arg(long, hide = true)]
+        if_idle: bool,
     },
     /// Start the gateway in the background by default.
     Start {

@@ -95,12 +95,36 @@ impl ServiceCommandLine {
 /// enabled startup at login. Also performs first-run model discovery for
 /// providers that have never been refreshed.
 pub(crate) async fn ensure_ready() -> anyhow::Result<()> {
-    adopt_local_logins_or_log();
+    ensure_gateway_ready(false).await
+}
+
+/// Upgrade a running gateway only while it is idle. A late request or a
+/// manually stopped gateway leaves the current process state untouched.
+pub(in crate::cli) async fn ensure_ready_if_idle() -> anyhow::Result<()> {
+    ensure_gateway_ready(true).await
+}
+
+async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
+    if !if_idle {
+        adopt_local_logins_or_log();
+    }
     let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
-    initialize_provider_models(&config).await;
+    if !if_idle {
+        initialize_provider_models(&config).await;
+    }
     let command = ServiceCommandLine::current()?;
     let service = command.status().await?;
     let snapshot = gateway_snapshot(&config).await?;
+    if if_idle
+        && (!snapshot.healthy()
+            || !snapshot.process_alive()
+            || snapshot.activity["active_requests"].as_u64() != Some(0)
+            || !snapshot.activity["idle_seconds"]
+                .as_u64()
+                .is_some_and(|idle| idle >= 30 * 60))
+    {
+        return Ok(());
+    }
     let action = gateway_lifecycle_action(GatewayObservation {
         gateway_healthy: snapshot.healthy(),
         process_alive: snapshot.process_alive(),

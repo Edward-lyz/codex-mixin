@@ -44,7 +44,8 @@ fn main() {
         return;
     }
     updater::clean_up_after_update();
-    let background = std::env::args_os().any(|arg| arg == "--background");
+    let update_relaunch = std::env::args_os().any(|arg| arg == updater::BACKGROUND_RELAUNCH_ARG);
+    let background = update_relaunch || std::env::args_os().any(|arg| arg == "--background");
     if startup::skip_launch(background) {
         return;
     }
@@ -85,7 +86,7 @@ fn main() {
                 return;
             }
         };
-        store::Store::init(cli, background, cx);
+        store::Store::init(cli, background, update_relaunch, cx);
         updater::Updater::init(cx);
         tray::install(cx);
         if !background {

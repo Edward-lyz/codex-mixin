@@ -66,6 +66,11 @@ fn text(value: &Option<String>) -> String {
 }
 
 impl ConnectionView {
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub fn new(provider: Option<Provider>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let catalog = catalog(cx);
         let preset = provider

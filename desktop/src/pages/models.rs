@@ -177,7 +177,7 @@ impl ModelsView {
         }
     }
 
-    fn is_dirty(&self) -> bool {
+    pub(super) fn is_dirty(&self) -> bool {
         self.selection_changed()
             || !self.contexts.is_empty()
             || self.manual_order != (self.provider.model_order.as_deref() == Some("manual"))

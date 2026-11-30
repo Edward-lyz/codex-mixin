@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(target_os = "macos")]
+use gpui_kit::App;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
@@ -47,6 +49,15 @@ pub struct ProvidersPage {
 }
 
 impl ProvidersPage {
+    #[cfg(target_os = "macos")]
+    pub fn has_draft(&self, cx: &App) -> bool {
+        self.models.values().any(|view| view.read(cx).is_dirty())
+            || self
+                .connections
+                .values()
+                .any(|view| view.read(cx).is_dirty())
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let subscription =

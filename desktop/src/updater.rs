@@ -20,7 +20,8 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString, Task
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::store::query;
+use crate::model::ServiceStatus;
+use crate::store::{Store, query};
 
 /// The app version, shared with the CLI workspace (set by build.rs).
 pub const APP_VERSION: &str = env!("CODEX_MIXIN_VERSION");
@@ -35,8 +36,10 @@ const STAGING_PREFIX: &str = ".codex-mixin-update-";
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const BACKGROUND_RELAUNCH_ARG: &str = "--update-relaunch";
 
 #[cfg(target_os = "macos")]
 const APP_EXECUTABLE: &str = "Contents/MacOS/codex-mixin-desktop";
@@ -78,6 +81,8 @@ struct HelperPlan {
     target: PathBuf,
     /// The verified, extracted replacement for `target`.
     source: PathBuf,
+    #[serde(default)]
+    background: bool,
 }
 
 pub struct Updater {
@@ -108,12 +113,19 @@ impl Updater {
         let updater = cx.new(|cx| {
             let schedule = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(FIRST_CHECK_DELAY).await;
+                let mut next_check = Instant::now();
                 loop {
-                    let checked = this.update(cx, |updater: &mut Updater, cx| updater.check(cx));
-                    if checked.is_err() {
+                    let tick = this.update(cx, |updater: &mut Updater, cx| {
+                        if Instant::now() >= next_check {
+                            next_check = Instant::now() + CHECK_INTERVAL;
+                            updater.check(cx);
+                        }
+                        updater.tick_automatic_update(cx);
+                    });
+                    if tick.is_err() {
                         break;
                     }
-                    cx.background_executor().timer(CHECK_INTERVAL).await;
+                    cx.background_executor().timer(INSTALL_POLL_INTERVAL).await;
                 }
             });
             Self {
@@ -128,6 +140,36 @@ impl Updater {
 
     pub fn global(cx: &App) -> Entity<Updater> {
         cx.global::<GlobalUpdater>().0.clone()
+    }
+
+    fn tick_automatic_update(&mut self, cx: &mut Context<Self>) {
+        if self.installed.is_none() || !automatic_updates_enabled() {
+            return;
+        }
+        match self.state {
+            UpdateState::Available { .. } => self.download(cx),
+            UpdateState::Ready { .. } if can_restart_in_background(cx) => {
+                let status = query::<ServiceStatus>(
+                    vec!["service".into(), "status".into(), "--json".into()],
+                    cx,
+                );
+                cx.spawn(async move |this, cx| {
+                    if !status.await.is_ok_and(gateway_allows_restart) {
+                        return;
+                    }
+                    let _ = this.update(cx, |updater, cx| {
+                        if matches!(updater.state, UpdateState::Ready { .. })
+                            && automatic_updates_enabled()
+                            && can_restart_in_background(cx)
+                        {
+                            updater.restart_with_plan(true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            _ => {}
+        }
     }
 
     /// Asks the CLI for the latest release. A staged or downloading update
@@ -230,6 +272,10 @@ impl Updater {
     /// Starts the helper from the staged app and quits; the helper swaps the
     /// app in once this process has exited and launches the new version.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
+        self.restart_with_plan(false, cx);
+    }
+
+    fn restart_with_plan(&mut self, background: bool, cx: &mut Context<Self>) {
         let (Some(source), Some(target)) = (self.staged.clone(), self.installed.clone()) else {
             return;
         };
@@ -237,6 +283,7 @@ impl Updater {
             parent_pid: std::process::id(),
             target,
             source: source.clone(),
+            background,
         };
         let spawned = serde_json::to_string(&plan)
             .map_err(anyhow::Error::from)
@@ -256,6 +303,33 @@ impl Updater {
             }
         }
     }
+}
+
+fn automatic_updates_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        return windows_registry::CURRENT_USER
+            .open(r"Software\CodexMixin\Updates")
+            .and_then(|key| key.get_u32("Automatic"))
+            .unwrap_or(1)
+            != 0;
+    }
+    #[cfg(not(windows))]
+    cfg!(target_os = "macos")
+}
+
+fn gateway_allows_restart(status: ServiceStatus) -> bool {
+    !status.configured || status.is_stopped() || status.is_idle_for_update()
+}
+
+fn can_restart_in_background(cx: &mut App) -> bool {
+    if Store::global(cx).read(cx).busy().is_some() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    return crate::console::Console::can_restart_in_background(cx);
+    #[cfg(not(target_os = "macos"))]
+    cx.windows().is_empty()
 }
 
 /// The installed app containing the running executable.
@@ -505,7 +579,7 @@ pub fn run_helper_if_requested() -> bool {
         .map_err(anyhow::Error::from)
         .and_then(|plan| apply(&plan).map(|()| plan));
     match result {
-        Ok(plan) => relaunch(&plan.target),
+        Ok(plan) => relaunch(&plan),
         Err(error) => eprintln!("cannot apply the update: {error:#}"),
     }
     true
@@ -584,17 +658,21 @@ fn swap_files(source: &Path, target: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn relaunch(target: &Path) {
-    let launched = if cfg!(target_os = "macos") {
-        Command::new("open").arg("-n").arg(target).spawn()
+fn relaunch(plan: &HelperPlan) {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg("-n").arg(&plan.target);
+        if plan.background {
+            command.arg("--args");
+        }
+        command
     } else {
-        // The helper ran with the update plan in its environment; the
-        // relaunched app must start normally.
-        Command::new(target.join(APP_EXECUTABLE))
-            .env_remove(HELPER_ENV)
-            .spawn()
+        Command::new(plan.target.join(APP_EXECUTABLE))
     };
-    if let Err(error) = launched {
+    if plan.background {
+        command.arg(BACKGROUND_RELAUNCH_ARG);
+    }
+    if let Err(error) = command.env_remove(HELPER_ENV).spawn() {
         eprintln!("cannot relaunch the updated app: {error}");
     }
 }
