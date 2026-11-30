@@ -15,8 +15,11 @@ pub(crate) use crate::provider::{
     PI_BRIDGE_PLACEHOLDER_URL, PI_BRIDGE_PROVIDER_ID, is_managed_pi_provider as is_managed_provider,
 };
 pub(crate) const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
-pub(crate) const PI_VERSION: &str = "1.6.0";
 pub(crate) const NPM_REGISTRY: &str = "https://registry.npmmirror.com";
+const NPM_REGISTRIES: &[&str] = &[
+    "https://registry.npmmirror.com",
+    "https://registry.npmjs.org",
+];
 const READY_PREFIX: &str = "mixin-pi-ready ";
 
 pub(crate) fn root() -> anyhow::Result<PathBuf> {
@@ -35,21 +38,70 @@ pub(crate) fn pi_cli_path(root: &Path) -> PathBuf {
     pi_package_path(root).join("dist/bundle/cli.js")
 }
 
+pub fn npm_registry() -> anyhow::Result<String> {
+    let configured = crate::config::load_stored_config_read_only()?
+        .and_then(|config| config.pi_npm_registry)
+        .unwrap_or_else(|| NPM_REGISTRY.to_owned());
+    validate_npm_registry(&configured)
+}
+
+pub fn npm_registry_choices() -> anyhow::Result<Vec<String>> {
+    let mut choices = NPM_REGISTRIES
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect::<Vec<_>>();
+    let configured = npm_registry()?;
+    if !choices.contains(&configured) {
+        choices.push(configured);
+    }
+    Ok(choices)
+}
+
+fn validate_npm_registry(value: &str) -> anyhow::Result<String> {
+    let trimmed = value.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).context("npm registry must be a URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "npm registry must use http or https"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "npm registry must not include credentials"
+    );
+    ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "npm registry must not include a query or fragment"
+    );
+    ensure!(trimmed.len() <= 256, "npm registry URL is too long");
+    Ok(trimmed.to_owned())
+}
+
+pub fn set_npm_registry(value: &str) -> anyhow::Result<String> {
+    let registry = validate_npm_registry(value)?;
+    crate::config::mutate_stored_config(|config| {
+        config.pi_npm_registry = Some(registry.clone());
+        Ok(())
+    })?;
+    Ok(registry)
+}
+
 pub(crate) fn node() -> anyhow::Result<PathBuf> {
     agent_cli::find_command("node").context("Pi plugins require Node.js 22.19 or newer")
 }
 
-pub(crate) fn configure_pi_command(command: &mut Command, root: &Path) {
+pub(crate) fn configure_pi_command(command: &mut Command, root: &Path) -> anyhow::Result<()> {
+    let registry = npm_registry()?;
     command
         .current_dir(root.join("workspace"))
         .env("PI_CODING_AGENT_DIR", root.join("agent"))
         .env("PI_CODING_AGENT_SESSION_DIR", root.join("agent/sessions"))
         .env("PI_TELEMETRY", "0")
-        .env("npm_config_registry", NPM_REGISTRY)
+        .env("npm_config_registry", registry)
         .env("npm_config_cache", root.join("npm-cache"))
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")
         .env_remove("PI_PACKAGE_DIR");
+    Ok(())
 }
 
 pub(crate) async fn invalidate(root: &Path) -> anyhow::Result<()> {
@@ -119,7 +171,7 @@ impl RunningBridge {
         .await??;
         let token = crate::gateway_access::generate_gateway_api_key()?;
         let mut command = Command::new(node()?);
-        configure_pi_command(&mut command, &root);
+        configure_pi_command(&mut command, &root)?;
         prepare_background_tokio_command(&mut command);
         command
             .arg(bridge_script)

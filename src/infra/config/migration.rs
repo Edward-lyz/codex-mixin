@@ -451,6 +451,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         failover_routes: Vec::new(),
         disabled_routes: Vec::new(),
         route_order: Vec::new(),
+        pi_npm_registry: None,
         providers: vec![provider],
     })
 }

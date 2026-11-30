@@ -21,6 +21,14 @@ pub struct PluginStatus {
     pub commands: Vec<PluginCommand>,
     pub npm_registry: String,
     #[serde(default)]
+    pub npm_registry_choices: Vec<String>,
+    #[serde(default)]
+    pub latest_pi_version: Option<String>,
+    #[serde(default)]
+    pub pi_update_error: Option<String>,
+    #[serde(default)]
+    pub pi_update_available: bool,
+    #[serde(default)]
     pub extension_errors: usize,
     #[serde(alias = "runtime_error")]
     pub bridge_error: Option<String>,

@@ -45,6 +45,20 @@ pub(in crate::cli) enum PluginCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Upgrade the isolated Pi runtime to the newest npm release.
+    UpgradeRuntime {
+        #[arg(long)]
+        if_outdated: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change the npm registry used by the isolated Pi runtime.
+    Registry {
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage an isolated Pi provider account.
     Auth {
         #[command(subcommand)]
@@ -196,6 +210,27 @@ pub(in crate::cli) async fn run(command: PluginCommand) -> anyhow::Result<()> {
         PluginCommand::Sync { json } => {
             let count = pi_plugins::sync().await?;
             print_model_sync(&json!({ "synced_models": count }), count, json)
+        }
+        PluginCommand::UpgradeRuntime { if_outdated, json } => {
+            let version = pi_plugins::upgrade_runtime(if_outdated).await?;
+            if json {
+                print_json(&json!({ "pi_version": version }))
+            } else {
+                println!("Pi runtime upgraded to {version}");
+                Ok(())
+            }
+        }
+        PluginCommand::Registry { url, json } => {
+            let registry = match url {
+                Some(url) => pi_plugins::set_npm_registry(&url).await?,
+                None => pi_plugins::npm_registry()?,
+            };
+            if json {
+                print_json(&json!({ "npm_registry": registry }))
+            } else {
+                println!("npm registry: {registry}");
+                Ok(())
+            }
         }
         PluginCommand::Auth { command } => run_auth(command).await,
         PluginCommand::Commands { json } => {

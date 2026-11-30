@@ -1,6 +1,7 @@
 //! Manages the Pi packages and provider accounts exposed by the CLI.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -51,6 +52,10 @@ pub struct PluginsPage {
     status: Snapshot<PluginData>,
     market: Snapshot<Vec<MarketPackage>>,
     search: Entity<InputState>,
+    registry_input: Entity<InputState>,
+    auto_upgrade_in_progress: bool,
+    auto_upgrade_failures: u8,
+    auto_upgrade_target: Option<(String, String)>,
     market_query: String,
     show_installed: bool,
     selected_package: Option<String>,
@@ -105,6 +110,8 @@ impl PluginsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.search_hint")));
+        let registry_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.registry_hint")));
         let search_subscription = cx.subscribe(&search, |page, _, event, cx| match event {
             InputEvent::PressEnter { .. } => page.search(cx),
             InputEvent::Change => cx.notify(),
@@ -115,6 +122,10 @@ impl PluginsPage {
             status: Snapshot::default(),
             market: Snapshot::default(),
             search,
+            registry_input,
+            auto_upgrade_in_progress: false,
+            auto_upgrade_failures: 0,
+            auto_upgrade_target: None,
             market_query: String::new(),
             show_installed: false,
             selected_package: None,
@@ -125,6 +136,17 @@ impl PluginsPage {
         };
         page.reload_status(cx);
         page.load_market(cx);
+        cx.spawn(async move |page, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15 * 60))
+                    .await;
+                if page.update(cx, |page, cx| page.reload_status(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         page
     }
 
@@ -218,6 +240,32 @@ impl PluginsPage {
                 if page.status.finish(result) {
                     page.reload_status(cx);
                 }
+                let target = page.status.value.as_ref().and_then(|data| {
+                    data.status
+                        .latest_pi_version
+                        .as_ref()
+                        .map(|version| (data.status.npm_registry.clone(), version.clone()))
+                });
+                if target.is_some() && target != page.auto_upgrade_target {
+                    page.auto_upgrade_target = target;
+                    page.auto_upgrade_failures = 0;
+                }
+                if !page.auto_upgrade_in_progress
+                    && page.auto_upgrade_failures < 3
+                    && !is_busy(cx)
+                    && page.status.value.as_ref().is_some_and(|data| {
+                        data.status.node_available && data.status.pi_update_available
+                    })
+                {
+                    page.auto_upgrade_in_progress = true;
+                    page.apply(
+                        Change::new(
+                            t!("plugins.upgrade_runtime"),
+                            ["plugin", "upgrade-runtime", "--if-outdated", "--json"],
+                        ),
+                        cx,
+                    );
+                }
                 if let Some(selected) = page.selected_package.as_deref()
                     && let Some(data) = &page.status.value
                     && !data
@@ -271,10 +319,34 @@ impl PluginsPage {
         if is_busy(cx) {
             return;
         }
+        let automatic = change.args.iter().any(|arg| arg == "--if-outdated");
+        let runtime_update = change
+            .args
+            .get(1)
+            .is_some_and(|arg| arg == "upgrade-runtime");
         let task = Store::global(cx).update(cx, |store, cx| store.run(change, cx));
         cx.spawn(async move |view, cx| {
-            let _ = task.await;
+            let result = task.await;
+            let retry = view
+                .update(cx, |page, cx| {
+                    if automatic && result.is_err() {
+                        page.auto_upgrade_failures = page.auto_upgrade_failures.saturating_add(1);
+                    } else if runtime_update && result.is_ok() {
+                        page.auto_upgrade_failures = 0;
+                    }
+                    cx.notify();
+                    automatic && result.is_err() && page.auto_upgrade_failures < 3
+                })
+                .unwrap_or(false);
+            if retry {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            }
             let _ = view.update(cx, |page, cx| {
+                if automatic {
+                    page.auto_upgrade_in_progress = false;
+                }
                 page.load_market(cx);
                 page.reload_status(cx);
                 page.load_overview(cx);
@@ -336,7 +408,13 @@ impl PluginsPage {
         let can_update =
             status.node_available && !status.installed_packages.is_empty() && !is_busy(cx);
         let pi_status = status.pi_version.as_deref().map_or_else(
-            || tr!("plugins.runtime_pending"),
+            || {
+                if status.runtime_initialized {
+                    tr!("plugins.runtime_unknown")
+                } else {
+                    tr!("plugins.runtime_pending")
+                }
+            },
             |version| tr!("plugins.pi_version", version = version),
         );
         let node_status = status.node_version.as_deref().map_or_else(
@@ -373,9 +451,35 @@ impl PluginsPage {
                         } else {
                             colors.warning
                         },
-                    )),
+                    ))
+                    .child(
+                        Button::new("plugin-upgrade-runtime")
+                            .secondary()
+                            .small()
+                            .label(t!("plugins.upgrade_runtime"))
+                            .disabled(!status.node_available || is_busy(cx))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.apply(
+                                    Change::new(
+                                        t!("plugins.upgrade_runtime"),
+                                        ["plugin", "upgrade-runtime", "--json"],
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    ),
                 cx,
             ))
+            .when_some(status.latest_pi_version.as_ref(), |body, version| {
+                body.child(
+                    div()
+                        .px_4()
+                        .pb_2()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(t!("plugins.latest_pi_version", version = version)),
+                )
+            })
             .child(row_divider(cx))
             .child(setting_row(
                 t!("plugins.npm_registry"),
@@ -389,6 +493,79 @@ impl PluginsPage {
                 ),
                 cx,
             ))
+            .child(
+                div().px_4().pb_3().child(
+                    v_flex()
+                        .gap_2()
+                        .child(h_flex().gap_2().children(
+                            status.npm_registry_choices.iter().enumerate().map(
+                                |(index, registry)| {
+                                    let registry = registry.clone();
+                                    let selected = registry == status.npm_registry;
+                                    Button::new(("npm-registry", index))
+                                        .secondary()
+                                        .small()
+                                        .label(registry.trim_start_matches("https://").to_owned())
+                                        .disabled(selected || is_busy(cx))
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            page.apply(
+                                                Change::new(
+                                                    t!("plugins.npm_registry"),
+                                                    [
+                                                        "plugin".to_owned(),
+                                                        "registry".to_owned(),
+                                                        registry.clone(),
+                                                        "--json".to_owned(),
+                                                    ],
+                                                ),
+                                                cx,
+                                            );
+                                        }))
+                                },
+                            ),
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div().w_72().child(
+                                        Input::new(&self.registry_input)
+                                            .small()
+                                            .disabled(is_busy(cx)),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("save-npm-registry")
+                                        .secondary()
+                                        .small()
+                                        .label(t!("plugins.registry_save"))
+                                        .disabled(is_busy(cx))
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            let value = page
+                                                .registry_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            if !value.is_empty() {
+                                                page.apply(
+                                                    Change::new(
+                                                        t!("plugins.npm_registry"),
+                                                        [
+                                                            "plugin".to_owned(),
+                                                            "registry".to_owned(),
+                                                            value,
+                                                            "--json".to_owned(),
+                                                        ],
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                        ),
+                ),
+            )
             .child(row_divider(cx))
             .child(setting_row(
                 models,
@@ -429,6 +606,22 @@ impl PluginsPage {
         v_flex()
             .gap_2()
             .child(section(t!("plugins.runtime_section"), None, body, cx))
+            .when(self.auto_upgrade_failures >= 3, |body| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.warning)
+                        .child(t!("plugins.auto_upgrade_stopped")),
+                )
+            })
+            .when_some(status.pi_update_error.clone(), |body, error| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.warning)
+                        .child(t!("plugins.update_check_failed", error = error)),
+                )
+            })
             .when_some(status.bridge_error.clone(), |body, error| {
                 body.child(div().text_sm().text_color(colors.danger).child(error))
             })
@@ -1014,6 +1207,7 @@ impl Render for PluginsPage {
             .disabled(self.status.loading)
             .loading(self.status.loading)
             .on_click(cx.listener(|page, _, _, cx| {
+                page.auto_upgrade_failures = 0;
                 page.reload_status(cx);
                 page.load_market(cx);
                 page.load_overview(cx);

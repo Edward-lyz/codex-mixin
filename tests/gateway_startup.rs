@@ -355,6 +355,7 @@ async fn startup_does_not_wait_for_official_catalog_network() {
             failover_routes: Vec::new(),
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
+            pi_npm_registry: None,
             providers: vec![provider],
         },
     )
@@ -478,6 +479,7 @@ async fn first_start_accepts_client_key_created_during_client_sync() {
             failover_routes: Vec::new(),
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
+            pi_npm_registry: None,
             providers: vec![provider],
         },
     )

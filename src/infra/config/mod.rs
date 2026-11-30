@@ -305,6 +305,8 @@ pub struct StoredGatewayConfig {
     pub disabled_routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_npm_registry: Option<String>,
     #[serde(default, skip_serializing_if = "ContextSettings::is_default")]
     pub context: ContextSettings,
     pub providers: Vec<ProviderDefinition>,
@@ -340,6 +342,7 @@ impl Default for StoredGatewayConfig {
             failover_routes: Vec::new(),
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
+            pi_npm_registry: None,
             context: ContextSettings::default(),
             providers: Vec::new(),
         }

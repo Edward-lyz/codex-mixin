@@ -6,9 +6,8 @@ use anyhow::{anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{installed_sources, npm_name, valid_npm_name};
-use crate::pi_plugins::{self, NPM_REGISTRY};
+use crate::pi_plugins;
 
-const NPM_INDEX: &str = "https://registry.npmjs.org";
 const FEATURED: &[(&str, &str)] = &[
     ("pi-opencode-free", "OpenCode Zen free-tier model provider"),
     ("@czottmann/pi-zai-api", "Z.AI API model provider"),
@@ -62,24 +61,19 @@ pub async fn search(query: &str, limit: usize) -> anyhow::Result<Vec<MarketPacka
         .collect();
     let query = query.trim().to_ascii_lowercase();
     let mut rows: Vec<MarketPackage> = Vec::new();
-    let npm_query = format!("keywords:pi-package {query}");
-    let (mirror, upstream) = tokio::join!(
-        fetch(
-            NPM_REGISTRY,
-            if query.is_empty() {
-                "pi-package"
-            } else {
-                &query
-            },
-            limit
-        ),
-        fetch(NPM_INDEX, &npm_query, limit),
-    );
-    let fetch_error = match (&mirror, &upstream) {
-        (Err(_), Err(error)) => Some(error.to_string()),
-        _ => None,
-    };
-    for package in mirror.into_iter().chain(upstream).flatten() {
+    let registry = pi_plugins::npm_registry()?;
+    let packages = fetch(
+        &registry,
+        if query.is_empty() {
+            "pi-package"
+        } else {
+            &query
+        },
+        limit,
+    )
+    .await
+    .map_err(|error| anyhow!("Pi package index unavailable: {error}"))?;
+    for package in packages {
         let description = package.description.unwrap_or_default();
         if !valid_npm_name(&package.name)
             || !package
@@ -111,11 +105,6 @@ pub async fn search(query: &str, limit: usize) -> anyhow::Result<Vec<MarketPacka
                 installed: installed.contains(*name),
             });
         }
-    }
-    if rows.is_empty()
-        && let Some(error) = fetch_error
-    {
-        return Err(anyhow!("Pi package index unavailable: {error}"));
     }
     rows.truncate(limit);
     Ok(rows)

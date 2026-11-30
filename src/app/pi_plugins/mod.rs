@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 
 use crate::application::error::OperationError;
 use crate::pi_plugins::{
-    self, NPM_REGISTRY, PI_BRIDGE_PLACEHOLDER_URL, PI_BRIDGE_PROVIDER_ID, PI_PACKAGE, PI_VERSION,
-    SHARED_BRIDGE, is_managed_provider,
+    self, PI_BRIDGE_PLACEHOLDER_URL, PI_BRIDGE_PROVIDER_ID, PI_PACKAGE, SHARED_BRIDGE,
+    is_managed_provider,
 };
 use crate::platform::{self, agent_cli};
 use crate::provider::{
@@ -27,6 +27,8 @@ use crate::provider::{
 
 mod market;
 pub use market::{MarketPackage, search};
+
+pub use crate::pi_plugins::npm_registry;
 
 const INTERACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_INTERACTION_LINE: usize = 1024 * 1024;
@@ -60,7 +62,11 @@ pub struct Status {
     pub commands: Vec<PluginCommand>,
     pub bridge_error: Option<String>,
     pub extension_errors: usize,
-    pub npm_registry: &'static str,
+    pub npm_registry: String,
+    pub npm_registry_choices: Vec<String>,
+    pub latest_pi_version: Option<String>,
+    pub pi_update_error: Option<String>,
+    pub pi_update_available: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +198,34 @@ pub async fn status() -> anyhow::Result<Status> {
         Err(_) => None,
     };
     let runtime_initialized = pi_plugins::pi_cli_path(&root).is_file();
+    let pi_version = runtime_initialized
+        .then(|| installed_pi_package_version(&root))
+        .flatten();
+    let registry = pi_plugins::npm_registry()?;
+    let (latest_pi_version, mut pi_update_error) = if runtime_initialized {
+        match latest_pi_version(&registry).await {
+            Ok(version) => (Some(version), None),
+            Err(error) => (None, Some(error.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+    if runtime_initialized
+        && pi_version
+            .as_deref()
+            .is_none_or(|v| semver::Version::parse(v).is_err())
+    {
+        pi_update_error = Some("cannot read installed Pi version".to_owned());
+    }
+    let pi_update_available = pi_version
+        .as_deref()
+        .and_then(|v| semver::Version::parse(v).ok())
+        .zip(
+            latest_pi_version
+                .as_deref()
+                .and_then(|v| semver::Version::parse(v).ok()),
+        )
+        .is_some_and(|(installed, latest)| latest > installed);
     let installed_packages = installed_sources(&root).await?;
     let (
         discovered_providers,
@@ -239,7 +273,7 @@ pub async fn status() -> anyhow::Result<Status> {
         node_available: node_version.is_some(),
         node_version,
         runtime_initialized,
-        pi_version: runtime_initialized.then(|| PI_VERSION.to_owned()),
+        pi_version,
         installed_packages,
         discovered_providers,
         provider_details,
@@ -247,8 +281,39 @@ pub async fn status() -> anyhow::Result<Status> {
         commands,
         bridge_error,
         extension_errors,
-        npm_registry: NPM_REGISTRY,
+        npm_registry: registry,
+        npm_registry_choices: pi_plugins::npm_registry_choices()?,
+        latest_pi_version,
+        pi_update_error,
+        pi_update_available,
     })
+}
+
+fn installed_pi_package_version(root: &Path) -> Option<String> {
+    let text =
+        std::fs::read_to_string(pi_plugins::pi_package_path(root).join("package.json")).ok()?;
+    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+    package["version"]
+        .as_str()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| semver::Version::parse(version).is_ok())
+}
+
+async fn latest_pi_version(registry: &str) -> anyhow::Result<String> {
+    let response = market_http()?
+        .get(format!("{registry}/{PI_PACKAGE}/latest"))
+        .send()
+        .await
+        .context("check latest Pi version")?
+        .error_for_status()?;
+    let package: serde_json::Value = response.json().await.context("read latest Pi version")?;
+    let version = package["version"]
+        .as_str()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| !version.is_empty())
+        .context("registry response has no Pi version")?;
+    semver::Version::parse(&version).context("registry returned an invalid Pi version")?;
+    Ok(version)
 }
 
 async fn bridge_catalog() -> anyhow::Result<(BridgeHealth, BridgeCatalog)> {
@@ -345,6 +410,86 @@ pub async fn update(spec: Option<&str>) -> Result<usize, OperationError> {
     after_change(&root).await
 }
 
+pub async fn upgrade_runtime(if_outdated: bool) -> Result<String, OperationError> {
+    let root = pi_plugins::root().map_err(before_commit)?;
+    let registry = pi_plugins::npm_registry().map_err(before_commit)?;
+    let installed_before_lock = installed_pi_package_version(&root);
+    let latest = if installed_before_lock.is_some() {
+        Some(latest_pi_version(&registry).await.map_err(before_commit)?)
+    } else {
+        None
+    };
+    let _lock = operation_lock(&root).await.map_err(before_commit)?;
+    if pi_plugins::npm_registry().map_err(before_commit)? != registry {
+        return Err(before_commit(anyhow!(
+            "npm registry changed during Pi update; retry"
+        )));
+    }
+    let installed = installed_pi_package_version(&root);
+    let repair = !pi_plugins::pi_cli_path(&root).is_file() || installed.is_none();
+    if let Some(installed) = installed {
+        let latest = latest
+            .as_deref()
+            .context("Pi runtime changed during update; retry")
+            .map_err(before_commit)?;
+        let current_version =
+            semver::Version::parse(&installed).map_err(|e| before_commit(e.into()))?;
+        let latest_version = semver::Version::parse(latest).map_err(|e| before_commit(e.into()))?;
+        if latest_version < current_version && repair {
+            return Err(before_commit(anyhow!(
+                "cannot repair Pi runtime from an older registry version"
+            )));
+        }
+        if latest_version <= current_version && !repair {
+            return Ok(installed);
+        }
+    } else if if_outdated {
+        return Err(before_commit(anyhow!("cannot read installed Pi version")));
+    }
+    bootstrap_pi_package(&root, latest.as_deref().unwrap_or("latest"), repair)
+        .await
+        .map_err(before_commit)?;
+    let version = installed_pi_package_version(&root)
+        .context("cannot read installed Pi version")
+        .map_err(|source| OperationError::AfterCommit {
+            stage: "Pi runtime version",
+            source,
+        })?;
+    if installed_sources(&root)
+        .await
+        .map_err(|source| OperationError::AfterCommit {
+            stage: "Pi package discovery",
+            source,
+        })?
+        .is_empty()
+    {
+        pi_plugins::invalidate(&root)
+            .await
+            .map_err(|source| OperationError::AfterCommit {
+                stage: "Pi runtime invalidation",
+                source,
+            })?;
+    } else {
+        after_change(&root).await?;
+    }
+    Ok(version)
+}
+
+pub async fn set_npm_registry(value: &str) -> Result<String, OperationError> {
+    let root = pi_plugins::root().map_err(before_commit)?;
+    let _lock = operation_lock(&root).await.map_err(before_commit)?;
+    let registry = pi_plugins::set_npm_registry(value).map_err(before_commit)?;
+    if pi_plugins::pi_cli_path(&root).is_file() {
+        pi_plugins::invalidate(&root)
+            .await
+            .map_err(|source| OperationError::AfterCommit {
+                stage: "Pi runtime invalidation",
+                source,
+            })?;
+    }
+    Ok(registry)
+}
+
 pub async fn auth_login(provider: &str, no_browser: bool) -> Result<usize, OperationError> {
     let root = pi_plugins::root().map_err(before_commit)?;
     let _lock = operation_lock(&root).await.map_err(before_commit)?;
@@ -419,9 +564,9 @@ async fn require_registered_provider(provider: &str) -> anyhow::Result<()> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
         "invalid Pi provider identifier"
     );
-    let state = status().await?;
+    let state = bridge_catalog().await?.0;
     ensure!(
-        state.discovered_providers.iter().any(|id| id == provider),
+        state.providers.iter().any(|id| id == provider),
         "Pi plugin provider {provider} is not loaded"
     );
     Ok(())
@@ -878,6 +1023,16 @@ fn bridge_http() -> anyhow::Result<&'static reqwest::Client> {
         .map_err(|error| anyhow!("create Pi bridge HTTP client: {error}"))
 }
 
+fn market_http() -> anyhow::Result<&'static reqwest::Client> {
+    static HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
+        crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+            .timeout(Duration::from_secs(5))
+            .build()
+    });
+    HTTP.as_ref()
+        .map_err(|error| anyhow!("create npm registry client: {error}"))
+}
+
 async fn installed_sources(root: &Path) -> anyhow::Result<Vec<String>> {
     let settings = match tokio::fs::read(root.join("agent/settings.json")).await {
         Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
@@ -962,15 +1117,22 @@ async fn bootstrap(root: &Path) -> anyhow::Result<()> {
     if pi_plugins::pi_cli_path(root).is_file() {
         return Ok(());
     }
+    bootstrap_pi_package(root, "latest", false).await
+}
+
+async fn bootstrap_pi_package(root: &Path, version: &str, repair: bool) -> anyhow::Result<()> {
     let npm = agent_cli::find_command("npm").context("Pi plugins require npm")?;
     let mut command = Command::new(npm);
-    pi_plugins::configure_pi_command(&mut command, root);
+    pi_plugins::configure_pi_command(&mut command, root)?;
     platform::prepare_background_tokio_command(&mut command);
-    let spec = format!("{PI_PACKAGE}@{PI_VERSION}");
+    let spec = format!("{PI_PACKAGE}@{version}");
     command
         .args(["install", "--no-audit", "--no-fund", "--prefix"])
         .arg(root)
         .arg(spec);
+    if repair {
+        command.arg("--force");
+    }
     quiet_command(command, "install isolated Pi runtime").await?;
     ensure!(
         pi_plugins::pi_cli_path(root).is_file(),
@@ -983,7 +1145,7 @@ fn pi_command(root: &Path) -> anyhow::Result<Command> {
     let cli = pi_plugins::pi_cli_path(root);
     ensure!(cli.is_file(), "Pi plugin runtime is not initialized");
     let mut command = Command::new(pi_plugins::node()?);
-    pi_plugins::configure_pi_command(&mut command, root);
+    pi_plugins::configure_pi_command(&mut command, root)?;
     command.arg(cli);
     Ok(command)
 }

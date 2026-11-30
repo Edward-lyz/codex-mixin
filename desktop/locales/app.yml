@@ -77,6 +77,21 @@ plugins.runtime:
 plugins.runtime_pending:
   en: "Set up on first install"
   zh-CN: "首次安装插件时初始化"
+plugins.runtime_unknown:
+  en: "Version unavailable"
+  zh-CN: "无法读取版本"
+plugins.upgrade_runtime:
+  en: "Update Pi"
+  zh-CN: "更新 Pi"
+plugins.latest_pi_version:
+  en: "Latest available: %{version}"
+  zh-CN: "最新可用版本：%{version}"
+plugins.update_check_failed:
+  en: "Could not check for Pi updates: %{error}"
+  zh-CN: "无法检查 Pi 更新：%{error}"
+plugins.auto_upgrade_stopped:
+  en: "Automatic Pi update failed after three attempts. Refresh to retry or update manually."
+  zh-CN: "Pi 自动更新连续失败三次。刷新后重试，或手动更新。"
 plugins.pi_version:
   en: "Pi %{version}"
   zh-CN: "Pi %{version}"
@@ -89,6 +104,12 @@ plugins.node_missing:
 plugins.npm_registry:
   en: "npm download source"
   zh-CN: "npm 下载源"
+plugins.registry_hint:
+  en: "Custom registry URL"
+  zh-CN: "自定义源地址"
+plugins.registry_save:
+  en: "Save"
+  zh-CN: "保存"
 plugins.model_summary:
   en: "%{providers} providers · %{models} models"
   zh-CN: "%{providers} 个服务商 · %{models} 个模型"
