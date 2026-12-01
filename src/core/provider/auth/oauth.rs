@@ -74,10 +74,10 @@ pub(crate) async fn login(
 }
 
 async fn login_inner(provider: &str, path: &Path, show_url: impl Fn(&str)) -> anyhow::Result<()> {
-    let google = matches!(provider, "agy" | "agy-business");
+    let google = provider == "agy";
     ensure!(
         google || provider == "official",
-        "OAuth login requires agy, agy-business or official"
+        "OAuth login requires agy or official"
     );
     let (client_id, secret) = if google {
         let (id, secret) = super::agy::oauth_client()?;
@@ -131,9 +131,6 @@ async fn login_inner(provider: &str, path: &Path, show_url: impl Fn(&str)) -> an
         "https://auth.openai.com/oauth/authorize"
     })?;
     let scope = match provider {
-        "agy-business" => {
-            "https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
-        }
         "agy" => {
             "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email"
         }
@@ -247,7 +244,7 @@ pub(super) fn login_document(provider: &str, mut tokens: Value) -> anyhow::Resul
             .is_some_and(|token| !token.is_empty()),
         "OAuth response is missing refresh_token"
     );
-    if matches!(provider, "agy" | "agy-business") {
+    if provider == "agy" {
         let seconds = tokens["expires_in"]
             .as_i64()
             .filter(|seconds| *seconds > 0)
@@ -261,19 +258,7 @@ pub(super) fn login_document(provider: &str, mut tokens: Value) -> anyhow::Resul
                 .context("OAuth expiry is out of range")?
                 .to_rfc3339()
         );
-        let method = if provider == "agy-business" {
-            // Persist the actual client with owned credentials so refresh never
-            // depends on another application's ADC or native token metadata.
-            if tokens.get("client_id").is_none() && tokens.get("client_secret").is_none() {
-                let (client_id, client_secret) = super::agy::oauth_client()?;
-                tokens["client_id"] = json!(client_id);
-                tokens["client_secret"] = json!(client_secret);
-            }
-            "gcp"
-        } else {
-            "consumer"
-        };
-        return Ok(json!({"auth_method":method,"token":tokens}));
+        return Ok(json!({"auth_method":"consumer","token":tokens}));
     }
     let claims = tokens["id_token"]
         .as_str()

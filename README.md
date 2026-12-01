@@ -142,7 +142,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 | `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API Key |
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API Key |
 | `deepseek` | DeepSeek | OpenAI Responses | API Key |
-| `agy` | Google Antigravity | Gemini | Google OAuth |
+| `agy` | Google Antigravity 个人版 | Gemini | 个人 Google OAuth，经官方 `agy` 恢复会话 |
 | `kiro` | Kiro | Anthropic Messages | 复用本机 Kiro / `kiro-cli` 登录 |
 | `opencode-go` | OpenCode Go | OpenAI Responses | API Key（自动附加会话亲和 Header） |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS 访问密钥 |

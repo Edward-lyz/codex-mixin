@@ -407,33 +407,11 @@ async fn send_probe(client: &Client, target: &ProbeTarget<'_>, mut body: Value) 
     if let Some(session) = target.session {
         body["metadata"] = json!({"user_id": session.hash_key.as_str()});
     }
-    let request = if target.provider.definition().preset_id.as_deref() == Some("agy-business") {
-        match crate::provider::agy_business::prepare_request(
-            client,
-            target.provider,
-            target.model,
-            body.clone(),
-            false,
-        )
-        .await
-        {
-            Ok((url, headers, payload)) => {
-                body = payload;
-                client.post(url).headers(headers)
-            }
-            Err(error) => {
-                return ProbeOutcome::indeterminate(format!(
-                    "AGY Business probe preparation failed: {error:#}"
-                ));
-            }
-        }
-    } else {
-        match target.native_headers {
-            Some(headers) => client.post(url.clone()).headers(headers.clone()),
-            None => target
-                .provider
-                .apply_auth_for_protocol(client.post(url), target.protocol),
-        }
+    let request = match target.native_headers {
+        Some(headers) => client.post(url).headers(headers.clone()),
+        None => target
+            .provider
+            .apply_auth_for_protocol(client.post(url), target.protocol),
     };
     let request = target
         .provider

@@ -3,7 +3,6 @@ pub use auth::official::{
     fetch_resource as fetch_official_resource,
 };
 pub(crate) mod agy;
-pub(crate) mod agy_business;
 pub(crate) mod auth;
 pub(crate) mod claude_code;
 pub(crate) mod kiro;

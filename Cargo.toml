@@ -86,6 +86,7 @@ console = "0.16.4"
 crossterm = "0.28.1"
 portable-pty = "0.9"
 vt100 = "0.15"
+prost = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

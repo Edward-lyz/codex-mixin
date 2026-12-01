@@ -49,10 +49,8 @@ impl ProviderCapabilities {
 
     pub fn annotate_providers(&self, providers: &mut [ProviderDefinition]) {
         for provider in providers {
-            if matches!(
-                provider.preset_id.as_deref(),
-                Some("agy" | "agy-business" | "kiro")
-            ) && provider.auth.api_key.trim().is_empty()
+            if matches!(provider.preset_id.as_deref(), Some("agy" | "kiro"))
+                && provider.auth.api_key.trim().is_empty()
             {
                 continue;
             }
@@ -69,10 +67,8 @@ impl ProviderCapabilities {
     pub fn annotate_provider(&self, provider: &mut ProviderDefinition) {
         // The native CLI owns account switching; its reports have no stable
         // account identifier, so persisted probe results cannot be attributed.
-        if matches!(
-            provider.preset_id.as_deref(),
-            Some("agy" | "agy-business" | "kiro")
-        ) && provider.auth.api_key.trim().is_empty()
+        if matches!(provider.preset_id.as_deref(), Some("agy" | "kiro"))
+            && provider.auth.api_key.trim().is_empty()
         {
             return;
         }

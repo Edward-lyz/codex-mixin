@@ -36,7 +36,6 @@ pub enum ProviderPreset {
     Custom,
     Official,
     Agy,
-    AgyBusiness,
     Kiro,
     BaiduOneApi,
     OpenRouter,
@@ -49,11 +48,10 @@ pub enum ProviderPreset {
 impl ProviderPreset {
     /// Display order everywhere presets are listed: accounts signed in on
     /// this machine, then API-key services, then the free-form Custom last.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Official,
         Self::ClaudeCode,
         Self::Agy,
-        Self::AgyBusiness,
         Self::Kiro,
         Self::OpenCodeGo,
         Self::BaiduOneApi,
@@ -68,7 +66,6 @@ impl ProviderPreset {
             "custom" => Ok(Self::Custom),
             "openai" | "official" => Ok(Self::Official),
             "agy" | "antigravity" => Ok(Self::Agy),
-            "agy-business" => Ok(Self::AgyBusiness),
             "kiro" => Ok(Self::Kiro),
             "baidu-oneapi" => Ok(Self::BaiduOneApi),
             "openrouter" => Ok(Self::OpenRouter),
@@ -260,7 +257,7 @@ impl ProviderSpec {
     }
 }
 
-static SPECS: [ProviderSpec; 11] = [
+static SPECS: [ProviderSpec; 10] = [
     ProviderSpec {
         preset: ProviderPreset::Custom,
         auth_mode: AuthMode::ApiKey,
@@ -320,37 +317,12 @@ static SPECS: [ProviderSpec; 11] = [
         quota_login: QuotaLogin::None,
         id: "agy",
         display_name: "Google Antigravity (agy)",
-        description: "Google Antigravity with account-scoped model discovery",
+        description: "Personal Google Antigravity with CLI conversation resume and account-scoped model discovery",
         icon: "agy",
         website_url: Some("https://antigravity.google"),
         protocol: ProviderProtocol::GoogleGemini,
         base_url: "https://daily-cloudcode-pa.googleapis.com",
         api_path: "/v1internal:streamGenerateContent",
-        anthropic_version: None,
-        image_generation_path: None,
-        model_source: ModelSourceSpec::Static,
-        models_dev_provider: Some("google"),
-        quota_url: None,
-        quota_currency: None,
-        quota_parser: ProviderQuotaParser::Generic,
-        declares_model_capabilities: true,
-        default_managed_auth_bridge: None,
-        seed_models: Vec::new,
-        request_policy: ProviderRequestPolicy::default,
-    },
-    ProviderSpec {
-        preset: ProviderPreset::AgyBusiness,
-        auth_mode: AuthMode::LocalOauth,
-        credential_url: None,
-        quota_login: QuotaLogin::None,
-        id: "agy-business",
-        display_name: "Antigravity Business",
-        description: "Gemini Enterprise license with a Google Cloud project and location",
-        icon: "agy",
-        website_url: Some("https://antigravity.google/docs/enterprise"),
-        protocol: ProviderProtocol::GoogleGemini,
-        base_url: "https://businessaicode.googleapis.com",
-        api_path: "/v1beta",
         anthropic_version: None,
         image_generation_path: None,
         model_source: ModelSourceSpec::Static,

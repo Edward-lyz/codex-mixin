@@ -161,8 +161,12 @@ where
                     .or_else(|| data.pointer("/response/usageMetadata"));
                 if let Some(usage) = usage {
                     state.usage.input_tokens = usage.get("promptTokenCount").and_then(Value::as_u64);
-                    state.usage.output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_u64);
                     state.usage.cached_tokens = usage.get("cachedContentTokenCount").and_then(Value::as_u64);
+                    let reasoning = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
+                    state.usage.reasoning_tokens = reasoning;
+                    state.usage.output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_u64)
+                        .map(|tokens| tokens.saturating_add(reasoning.unwrap_or(0)))
+                        .or(reasoning);
                 }
                 if let Some(sig) = data
                     .get("thoughtSignature")

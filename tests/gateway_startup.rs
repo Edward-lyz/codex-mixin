@@ -564,6 +564,7 @@ async fn running_gateway_serves_a_rotated_client_key() {
         failover_routes: Vec::new(),
         disabled_routes: Vec::new(),
         route_order: Vec::new(),
+        pi_npm_registry: None,
         context: Default::default(),
         providers: vec![provider.clone()],
     };

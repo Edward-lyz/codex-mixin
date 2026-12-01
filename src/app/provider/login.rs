@@ -11,7 +11,6 @@ pub async fn authorize_add(
     let profile = match preset {
         ProviderPreset::Official => "official",
         ProviderPreset::Agy => "agy",
-        ProviderPreset::AgyBusiness => "agy-business",
         _ => anyhow::bail!("this provider preset does not use browser OAuth"),
     };
     let path = match provider {

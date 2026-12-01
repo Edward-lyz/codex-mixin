@@ -147,10 +147,7 @@ pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvid
         );
         let key = if matches!(
             preset,
-            ProviderPreset::Official
-                | ProviderPreset::Agy
-                | ProviderPreset::AgyBusiness
-                | ProviderPreset::Kiro
+            ProviderPreset::Official | ProviderPreset::Agy | ProviderPreset::Kiro
         ) {
             input.key.unwrap_or_default()
         } else {

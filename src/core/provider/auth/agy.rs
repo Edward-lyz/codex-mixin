@@ -74,10 +74,35 @@ struct TokenRefreshResponse {
 }
 
 struct CachedToken {
-    access_token: String,
+    token: PersonalToken,
     expires_at: Instant,
     token_path: PathBuf,
     file_mtime: std::time::SystemTime,
+}
+
+#[derive(Clone)]
+pub(crate) struct PersonalToken {
+    access_token: String,
+    expiry: chrono::DateTime<chrono::Utc>,
+}
+
+impl PersonalToken {
+    pub(crate) fn cli_login(&self) -> anyhow::Result<Vec<u8>> {
+        ensure!(
+            self.expiry > chrono::Utc::now() + chrono::TimeDelta::seconds(60),
+            "AGY access token expires too soon to start a conversation"
+        );
+        // The CLI gets the selected account's access token. Refresh tokens
+        // remain under Mixin's credential lock.
+        Ok(serde_json::to_vec(&serde_json::json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": self.access_token,
+                "token_type": "Bearer",
+                "expiry": self.expiry.to_rfc3339(),
+            },
+        }))?)
+    }
 }
 
 static TOKEN_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedToken>>> =
@@ -95,18 +120,18 @@ pub async fn invalidate_agy_cache(path: &Path) {
 pub async fn get_agy_headers(
     provider: &crate::provider::ProviderDefinition,
 ) -> anyhow::Result<HeaderMap> {
-    let mut headers = credential_headers(provider).await?;
-    headers.insert(USER_AGENT, user_agent("consumer").await?);
+    let mut headers = build_header_map(&personal_token(provider).await?.access_token)?;
+    headers.insert(USER_AGENT, user_agent().await?);
     Ok(headers)
 }
 
 /// Builds the AGY User-Agent. The client token keeps the `antigravity/cli/<version>` spelling
 /// with the locally installed AGY CLI version, and `codex-mixin` is named as the actual sender.
-pub(crate) async fn user_agent(auth_method: &str) -> anyhow::Result<HeaderValue> {
+async fn user_agent() -> anyhow::Result<HeaderValue> {
     let mixin = format!("codex-mixin/{}", env!("CARGO_PKG_VERSION"));
     let value = match local_agy_version().await? {
-        Some(version) => format!("antigravity/cli/{version} ({mixin}; auth_method={auth_method})"),
-        None => format!("{mixin} (auth_method={auth_method})"),
+        Some(version) => format!("antigravity/cli/{version} ({mixin}; auth_method=consumer)"),
+        None => format!("{mixin} (auth_method=consumer)"),
     };
     Ok(HeaderValue::from_str(&value)?)
 }
@@ -141,9 +166,9 @@ async fn local_agy_version() -> anyhow::Result<Option<String>> {
 }
 
 #[allow(clippy::cognitive_complexity)]
-async fn credential_headers(
+pub(crate) async fn personal_token(
     provider: &crate::provider::ProviderDefinition,
-) -> anyhow::Result<HeaderMap> {
+) -> anyhow::Result<PersonalToken> {
     let mut lock = TOKEN_CACHE.lock().await;
     let now = Instant::now();
 
@@ -166,7 +191,7 @@ async fn credential_headers(
         && cached.file_mtime == file_mtime
         && cached.expires_at > now
     {
-        return build_header_map(&cached.access_token);
+        return Ok(cached.token.clone());
     }
 
     let raw = tokio::fs::read_to_string(&token_path)
@@ -174,25 +199,27 @@ async fn credential_headers(
         .with_context(|| format!("reading agy token file: {}", token_path.display()))?;
     let parsed: StoredTokenFile = serde_json::from_str(&raw)
         .with_context(|| format!("parsing agy token file: {}", token_path.display()))?;
+    ensure!(
+        matches!(
+            parsed.auth_method.as_deref(),
+            None | Some("consumer" | "oauth" | "oauth-personal")
+        ),
+        "AGY provider requires personal OAuth credentials"
+    );
     let stored = parsed
         .token
         .context("agy token file does not contain a 'token' object")?;
 
-    let remaining_secs = match &stored.expiry {
-        Some(exp) => {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
-                let remaining = dt.timestamp() - chrono::Utc::now().timestamp();
-                remaining.max(0) as u64
-            } else {
-                0
-            }
-        }
-        None => 0,
-    };
+    let remaining = stored.access_grant();
+    let remaining_secs = remaining.as_ref().map_or(0, |token| {
+        (token.expiry - chrono::Utc::now()).num_seconds().max(0) as u64
+    });
 
-    if remaining_secs > TOKEN_REFRESH_MARGIN_SECONDS && !stored.access_token.trim().is_empty() {
+    if remaining_secs > TOKEN_REFRESH_MARGIN_SECONDS
+        && let Some(token) = remaining.as_ref()
+    {
         let cached = CachedToken {
-            access_token: stored.access_token.clone(),
+            token: token.clone(),
             expires_at: now
                 .checked_add(Duration::from_secs(
                     remaining_secs - TOKEN_REFRESH_MARGIN_SECONDS,
@@ -202,7 +229,7 @@ async fn credential_headers(
             file_mtime,
         };
         lock.insert(token_path, cached);
-        return build_header_map(&stored.access_token);
+        return Ok(token.clone());
     }
 
     if let Some(stored_refresh) = &stored.refresh_token {
@@ -216,19 +243,23 @@ async fn credential_headers(
             let current = tokio::fs::read_to_string(&token_path).await?;
             if current != raw {
                 let latest = serde_json::from_str::<StoredTokenFile>(&current)
-                    .with_context(|| format!("parsing agy token file: {}", token_path.display()))?
+                    .with_context(|| format!("parsing agy token file: {}", token_path.display()))?;
+                ensure!(
+                    matches!(
+                        latest.auth_method.as_deref(),
+                        None | Some("consumer" | "oauth" | "oauth-personal")
+                    ),
+                    "AGY provider requires personal OAuth credentials"
+                );
+                let latest = latest
                     .token
                     .context("agy token file does not contain a 'token' object")?;
-                let fresh = latest.expiry.as_deref().is_some_and(|expiry| {
-                    chrono::DateTime::parse_from_rfc3339(expiry).is_ok_and(|expiry| {
-                        expiry.timestamp()
-                            > chrono::Utc::now().timestamp()
-                                + i64::try_from(TOKEN_REFRESH_MARGIN_SECONDS).unwrap_or(i64::MAX)
-                    })
-                });
-                if fresh && !latest.access_token.trim().is_empty() {
+                if let Some(token) = latest.access_grant()
+                    && (token.expiry - chrono::Utc::now()).num_seconds()
+                        > TOKEN_REFRESH_MARGIN_SECONDS as i64
+                {
                     lock.remove(&token_path);
-                    return build_header_map(&latest.access_token);
+                    return Ok(token);
                 }
                 // Refresh with the newest token; a rotated one invalidates ours.
                 if let Some(latest_refresh) = latest.refresh_token {
@@ -273,17 +304,20 @@ async fn credential_headers(
                 let valid_secs = expires_in
                     .saturating_sub(TOKEN_REFRESH_MARGIN_SECONDS)
                     .max(1);
+                let token = PersonalToken {
+                    access_token: refreshed.access_token,
+                    expiry,
+                };
                 let cached = CachedToken {
-                    access_token: refreshed.access_token.clone(),
+                    token: token.clone(),
                     expires_at: now
                         .checked_add(Duration::from_secs(valid_secs))
                         .context("AGY token expiry is out of range")?,
                     token_path: token_path.clone(),
                     file_mtime,
                 };
-                let token_str = refreshed.access_token;
                 lock.insert(token_path, cached);
-                return build_header_map(&token_str);
+                return Ok(token);
             }
             Err(error) => {
                 tracing::warn!(
@@ -294,12 +328,27 @@ async fn credential_headers(
         }
     }
 
-    if remaining_secs > 0 && !stored.access_token.trim().is_empty() {
+    if remaining_secs > 0
+        && let Some(token) = remaining
+    {
         tracing::warn!("using nearly-expired agy access token because refresh failed");
-        return build_header_map(&stored.access_token);
+        return Ok(token);
     }
 
     bail!("agy OAuth token is expired and could not be refreshed")
+}
+
+impl StoredOAuthToken {
+    fn access_grant(&self) -> Option<PersonalToken> {
+        if self.access_token.trim().is_empty() {
+            return None;
+        }
+        let expiry = chrono::DateTime::parse_from_rfc3339(self.expiry.as_deref()?).ok()?;
+        Some(PersonalToken {
+            access_token: self.access_token.clone(),
+            expiry: expiry.to_utc(),
+        })
+    }
 }
 
 async fn refresh_oauth_token(refresh_token: &str) -> anyhow::Result<TokenRefreshResponse> {

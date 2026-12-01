@@ -873,28 +873,31 @@ fn build_gemini_payload(
     provider: &ProviderRuntime,
     upstream_model_id: &str,
     mut request: Value,
+    resume: bool,
 ) -> Value {
     let api_url = provider.api_url_for_model(upstream_model_id);
-    if api_url.path().contains("/v1internal:") {
-        // AGY's private endpoint rejects mixed tools even with the public API flag.
-        // Preserve client functions; native Google Search requires a separate request.
-        if provider.definition().preset_id.as_deref() == Some("agy")
-            && let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut)
-            && tools
-                .iter()
-                .any(|tool| tool.get("functionDeclarations").is_some())
-            && tools.iter().any(|tool| tool.get("googleSearch").is_some())
-        {
-            tools.retain(|tool| tool.get("googleSearch").is_none());
-            if let Some(request) = request.as_object_mut() {
-                request.remove("toolConfig");
-            }
-            tracing::warn!(
-                provider_id = provider.id(),
-                model = upstream_model_id,
-                "AGY native Google Search omitted from mixed-tool request; function tools preserved"
-            );
+    let internal = api_url.path().contains("/v1internal:");
+    // AGY's private endpoint rejects mixed tools even with the public API flag.
+    // Preserve client functions; native Google Search requires a separate request.
+    if (resume || internal)
+        && provider.definition().preset_id.as_deref() == Some("agy")
+        && let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut)
+        && tools
+            .iter()
+            .any(|tool| tool.get("functionDeclarations").is_some())
+        && tools.iter().any(|tool| tool.get("googleSearch").is_some())
+    {
+        tools.retain(|tool| tool.get("googleSearch").is_none());
+        if let Some(request) = request.as_object_mut() {
+            request.remove("toolConfig");
         }
+        tracing::warn!(
+            provider_id = provider.id(),
+            model = upstream_model_id,
+            "AGY native Google Search omitted from mixed-tool request; function tools preserved"
+        );
+    }
+    if internal && !resume {
         json!({
             "project": "aicode-consumers",
             "model": upstream_model_id,
@@ -962,9 +965,9 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         body,
         advertised_thinking,
         headers,
+        wire_policy,
         ..
     } = ctx;
-    let agy_native = executor.upstream.agy_native_headers(provider).await?;
     let needs_max_tokens = body.get("max_output_tokens").is_none();
     let saved_reasoning = prepare_reasoning(body, advertised_thinking);
     if needs_max_tokens {
@@ -980,7 +983,20 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         object.remove("max_output_tokens");
     }
     let converted = converted?;
-    let mut payload = build_gemini_payload(provider, upstream_model_id, converted.request);
+    let downstream_body = response_metadata_request(body, downstream_model);
+    let effort = body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .filter(|_| advertised_thinking != Some(false));
+    let resume =
+        wire_policy.resume_conversation && !needs_gemini_http(&converted.request, body, effort);
+    if wire_policy.resume_conversation && !resume {
+        tracing::debug!(
+            provider_id = provider.id(),
+            "using Gemini HTTP for CLI-incompatible request options"
+        );
+    }
+    let request = build_gemini_payload(provider, upstream_model_id, converted.request, resume);
     let observation = record_provider_prefix(
         &executor.cache_shapes,
         provider.id(),
@@ -988,8 +1004,44 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         upstream_model_id,
         routing,
         &executor.client_identity(headers),
-        CacheShape::from_gemini(payload.get("request").unwrap_or(&payload)),
+        CacheShape::from_gemini(request.get("request").unwrap_or(&request)),
     );
+    let upstream = if resume {
+        executor
+            .upstream
+            .send_resumed_gemini(provider, upstream_model_id, request, effort)
+            .await?
+    } else {
+        send_gemini_http(
+            executor,
+            provider,
+            upstream_model_id,
+            catalog_slug,
+            routing,
+            request,
+        )
+        .await?
+        .bytes_stream()
+        .boxed()
+    };
+    Ok(map_gemini_sse_with_image_routes(
+        observe_upstream_cache_usage(upstream, observation),
+        downstream_body,
+        converted.tool_names,
+        executor.custom_image_routes(provider),
+    )
+    .boxed())
+}
+
+async fn send_gemini_http(
+    executor: &GatewayExecutor,
+    provider: &ProviderRuntime,
+    upstream_model_id: &str,
+    catalog_slug: &str,
+    routing: Option<&UpstreamRouting>,
+    mut payload: Value,
+) -> Result<reqwest::Response, GatewayError> {
+    let agy_native = executor.upstream.agy_native_headers(provider).await?;
     if let Some(headers) = agy_native.as_ref() {
         payload["project"] = json!(
             executor
@@ -1063,15 +1115,36 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         )
         .await?);
     }
-    // Gemini SSE mapper constructs response lifecycle events using downstream_body.
-    let downstream_body = response_metadata_request(body, downstream_model);
-    Ok(map_gemini_sse_with_image_routes(
-        observe_upstream_cache_usage(upstream.bytes_stream(), observation),
-        downstream_body,
-        converted.tool_names,
-        executor.custom_image_routes(provider),
-    )
-    .boxed())
+    Ok(upstream)
+}
+
+fn needs_gemini_http(request: &Value, body: &Value, effort: Option<&str>) -> bool {
+    // Preserve Gemini request options that the resumed CLI cannot enforce.
+    body.get("max_output_tokens").is_some()
+        || matches!(effort, Some("none" | "off"))
+        || request["generationConfig"]
+            .get("responseMimeType")
+            .is_some()
+        || body
+            .get("__mixin_gemini_generation_config")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| !fields.is_empty())
+        || ["temperature", "top_p", "top_k"]
+            .iter()
+            .any(|key| body.get(key).is_some())
+        || request["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .any(|part| part.get("inlineData").is_some() || part.get("fileData").is_some())
+        || request["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| tool.get("googleSearch").is_some())
+                && !tools
+                    .iter()
+                    .any(|tool| tool.get("functionDeclarations").is_some())
+        })
 }
 
 fn response_metadata_request(body: &Value, downstream_model: &str) -> Value {

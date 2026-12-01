@@ -24,6 +24,7 @@ use crate::pi_plugins::{SHARED_BRIDGE, is_managed_provider};
 use crate::provider::auth::ducx::DucxRuntime;
 use crate::provider::{ProviderProtocol, ProviderRuntime};
 
+mod agy;
 pub(crate) mod body;
 mod claude_code;
 mod ducx;
@@ -65,6 +66,7 @@ pub(crate) struct UpstreamAccess {
     responses_websockets: Arc<tokio::sync::Mutex<responses_websocket::ResponsesWebSockets>>,
     proxy_selection: crate::platform::proxy::ProxySelection,
     claude_code: Arc<claude_code::ClaudeCodeSessions>,
+    agy_workers: Arc<tokio::sync::Semaphore>,
     pi_bridge_client: Arc<tokio::sync::OnceCell<Client>>,
 }
 
@@ -86,6 +88,7 @@ impl UpstreamAccess {
             responses_websockets: Arc::default(),
             proxy_selection,
             claude_code: Arc::default(),
+            agy_workers: Arc::new(tokio::sync::Semaphore::new(agy::MAX_WORKERS)),
             pi_bridge_client: Arc::default(),
         }
     }
@@ -108,32 +111,6 @@ impl UpstreamAccess {
                 .send_pi_bridge_json(request, body)
                 .await
                 .map(|(response, _)| response);
-        }
-        if provider.definition().preset_id.as_deref() == Some("agy-business") {
-            let mut payload = serde_json::to_value(body)?;
-            let mut response = None;
-            for force in [false, true] {
-                let (url, headers, wire_payload) = crate::provider::agy_business::prepare_request(
-                    &self.client,
-                    provider,
-                    upstream_model_id,
-                    payload,
-                    force,
-                )
-                .await?;
-                let (reply, retained) = self
-                    .send_json_retaining(self.client.post(url).headers(headers), wire_payload, None)
-                    .await?;
-                payload = retained;
-                let unauthorized = reply.status() == reqwest::StatusCode::UNAUTHORIZED;
-                response = Some(reply);
-                if !unauthorized || force || !provider.definition().auth.api_key.is_empty() {
-                    break;
-                }
-            }
-            return response
-                .context("Business request was not executed")
-                .map_err(GatewayError::Other);
         }
         let url = if protocol == ProviderProtocol::GoogleGemini {
             let mut u = provider.api_url_for_model(upstream_model_id).into_owned();
@@ -178,22 +155,6 @@ impl UpstreamAccess {
         if is_managed_provider(provider.definition()) {
             let request = self.pi_bridge_request(protocol, hash_key).await?;
             return self.send_pi_bridge_json(request, body).await;
-        }
-        if provider.definition().preset_id.as_deref() == Some("agy-business") {
-            // Business wraps the supplied representation in a different wire
-            // envelope; retain its source for the caller's explicit retries.
-            let payload = serde_json::to_value(&body)?;
-            let response = self
-                .send_provider_json(
-                    provider,
-                    protocol,
-                    upstream_model_id,
-                    hash_key,
-                    native_headers,
-                    payload,
-                )
-                .await?;
-            return Ok((response, body));
         }
         let mut url = provider.api_url_for_model(upstream_model_id).into_owned();
         if protocol == ProviderProtocol::GoogleGemini

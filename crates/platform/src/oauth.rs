@@ -39,7 +39,7 @@ fn agy_auth_paths() -> Vec<PathBuf> {
     paths
 }
 
-pub fn agy_external_token_paths() -> [PathBuf; 2] {
+fn agy_external_token_paths() -> [PathBuf; 2] {
     [
         super::home_dir().join(".gemini/jetski-standalone-oauth-token"),
         super::home_dir().join(".gemini/antigravity-cli/antigravity-oauth-token"),
@@ -101,19 +101,6 @@ pub fn refresh_kiro_cli() -> anyhow::Result<()> {
     )
     .map(|_| ())
     .map_err(|_| anyhow::anyhow!("kiro-cli could not refresh its login; sign in again"))
-}
-
-pub fn agy_settings_path() -> PathBuf {
-    super::home_dir().join(".gemini/antigravity-cli/settings.json")
-}
-
-pub fn google_adc_path() -> PathBuf {
-    std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            super::home_dir().join(".config/gcloud/application_default_credentials.json")
-        })
 }
 
 pub fn agy_auth_path() -> Option<PathBuf> {

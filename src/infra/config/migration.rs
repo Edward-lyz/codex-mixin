@@ -59,7 +59,19 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         upgrade_aws_bedrock_sigv4_endpoint(&mut parsed);
         bootstrap_unrefreshed_selected_models(&mut parsed);
         backfill_data_report_executable(&mut parsed);
+        let providers_before_retirement = parsed.providers.len();
+        parsed.providers.retain(|provider| {
+            if provider.preset_id.as_deref() != Some("agy-business") {
+                return true;
+            }
+            tracing::warn!(provider = %provider.id, "skipping retired provider preset");
+            false
+        });
+        let retired_provider_removed = parsed.providers.len() < providers_before_retirement;
         drop_invalid_pi_plugin_providers(&mut parsed);
+        if retired_provider_removed {
+            disable_routes_for_dropped_providers(&mut parsed);
+        }
         parsed.apply_model_order();
         super::validate_cors_origins(&parsed.cors_allowed_origins)?;
         return Ok(parsed);
@@ -239,7 +251,7 @@ fn drop_invalid_pi_plugin_providers(config: &mut StoredGatewayConfig) {
     }
     // Routes that referenced the dropped models would otherwise fail every
     // later load and save.
-    disable_routes_for_dropped_pi_providers(config);
+    disable_routes_for_dropped_providers(config);
 }
 
 fn keep_disabled_pi_placeholder(
@@ -266,7 +278,7 @@ fn keep_disabled_pi_placeholder(
     }
 }
 
-fn disable_routes_for_dropped_pi_providers(config: &mut StoredGatewayConfig) {
+fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
     let Ok(providers) = ProviderRegistry::new(config.providers.clone()) else {
         return;
     };
@@ -285,7 +297,7 @@ fn disable_routes_for_dropped_pi_providers(config: &mut StoredGatewayConfig) {
         if !config.disabled_routes.contains(&route) {
             tracing::warn!(
                 route = %route,
-                "model route disabled because referenced Pi plugin provider was skipped"
+                "model route disabled because a referenced provider was skipped"
             );
             config.disabled_routes.push(route);
         }
@@ -383,6 +395,20 @@ fn bootstrap_unrefreshed_selected_models(config: &mut StoredGatewayConfig) {
     }
 }
 fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<StoredGatewayConfig> {
+    if legacy.provider_preset.as_deref() == Some("agy-business") {
+        let mut config = StoredGatewayConfig {
+            gateway_bind: legacy.gateway_bind,
+            gateway_api_key: legacy.gateway_api_key,
+            fusion_profiles: legacy.fusion_profiles,
+            ..Default::default()
+        };
+        tracing::warn!(
+            provider = "agy-business",
+            "skipping retired provider preset"
+        );
+        disable_routes_for_dropped_providers(&mut config);
+        return Ok(config);
+    }
     let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))?;
     let mut provider = preset.create(
         preset.default_id(),

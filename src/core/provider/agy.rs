@@ -12,6 +12,21 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 use super::{ProviderDefinition, ProviderModel, ProviderProtocol, ProviderRuntime};
 
+pub(super) const PRESET_ID: &str = "agy";
+
+#[derive(Debug)]
+pub(super) struct AgyAdapter;
+
+pub(super) static ADAPTER: AgyAdapter = AgyAdapter;
+
+impl super::adapter::ProviderAdapter for AgyAdapter {
+    fn wire_policy_for_model(&self, def: &ProviderDefinition, model: &str) -> super::WirePolicy {
+        let mut policy = super::adapter::base_wire_policy(def, model);
+        policy.resume_conversation = def.auth.api_key.trim().is_empty();
+        policy
+    }
+}
+
 pub(crate) fn require_native_account(provider: &ProviderDefinition) -> anyhow::Result<()> {
     ensure!(
         provider.auth.api_key.trim().is_empty(),

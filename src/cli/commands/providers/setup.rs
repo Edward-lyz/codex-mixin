@@ -148,7 +148,7 @@ pub(in crate::cli) async fn run(
             bin.display()
         );
     }
-    let oauth = matches!(preset, "openai" | "agy" | "agy-business" | "kiro")
+    let oauth = matches!(preset, "openai" | "agy" | "kiro")
         && key.as_deref().is_none_or(|key| key.trim().is_empty());
     let key = if oauth {
         String::new()
@@ -330,7 +330,7 @@ pub(in crate::cli) async fn run(
 }
 
 async fn authorize_existing_preset(preset: &str) -> anyhow::Result<()> {
-    if matches!(preset, "openai" | "agy" | "agy-business") {
+    if matches!(preset, "openai" | "agy") {
         codex_mixin::application::provider::login::authorize_add(
             ProviderPreset::parse(preset)?,
             None,

@@ -142,7 +142,7 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 | `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API key |
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API key |
 | `deepseek` | DeepSeek | OpenAI Responses | API key |
-| `agy` | Google Antigravity | Gemini | Google OAuth |
+| `agy` | Google Antigravity Personal | Gemini | Personal Google OAuth with conversation resume through `agy` |
 | `kiro` | Kiro | Anthropic Messages | Reuses local Kiro / `kiro-cli` login |
 | `opencode-go` | OpenCode Go | OpenAI Responses | API key (with session affinity header) |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS access key |

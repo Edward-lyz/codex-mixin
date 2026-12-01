@@ -501,7 +501,6 @@ pub fn remove_provider_config(
         preset,
         ProviderPreset::Official
             | ProviderPreset::Agy
-            | ProviderPreset::AgyBusiness
             | ProviderPreset::Kiro
             | ProviderPreset::ClaudeCode
     ) {

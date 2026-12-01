@@ -283,13 +283,13 @@ impl ProviderDefinition {
             super::ProviderPreset::Official => {
                 Some(crate::platform::oauth::account_oauth_path(&self.id))
             }
-            super::ProviderPreset::Agy
-            | super::ProviderPreset::AgyBusiness
-            | super::ProviderPreset::Kiro => Some(if self.id == preset.as_str() {
-                crate::platform::oauth::oauth_path(preset.as_str())
-            } else {
-                crate::platform::oauth::account_oauth_path(&self.id)
-            }),
+            super::ProviderPreset::Agy | super::ProviderPreset::Kiro => {
+                Some(if self.id == preset.as_str() {
+                    crate::platform::oauth::oauth_path(preset.as_str())
+                } else {
+                    crate::platform::oauth::account_oauth_path(&self.id)
+                })
+            }
             _ => None,
         }
     }
@@ -301,9 +301,7 @@ impl ProviderDefinition {
             .is_some_and(|preset| {
                 matches!(
                     preset,
-                    super::ProviderPreset::Agy
-                        | super::ProviderPreset::AgyBusiness
-                        | super::ProviderPreset::Kiro
+                    super::ProviderPreset::Agy | super::ProviderPreset::Kiro
                 ) && self.id == preset.as_str()
             })
     }
@@ -531,7 +529,7 @@ impl ProviderDefinition {
             || self.auth.is_configured()
             || matches!(
                 self.preset_id.as_deref(),
-                Some("openai" | "agy" | "agy-business" | "kiro" | "claude-code")
+                Some("openai" | "agy" | "kiro" | "claude-code")
             )
     }
 

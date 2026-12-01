@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::{AnthropicByteStream, UpstreamAccess};
 use crate::anthropic::{ContentBlock, Message, MessageRequest};
@@ -60,9 +60,56 @@ pub(crate) struct ClaudeCodeSessions {
 }
 
 #[derive(Clone)]
-struct Bridge {
+pub(super) struct Bridge {
     port: u16,
     desks: Desks,
+}
+
+/// Registration for a CLI that reads the caller's tools and resumes tool
+/// results from disk. It does not execute the MCP request on the gateway.
+pub(super) struct HistoryTools {
+    port: u16,
+    token: String,
+    desks: Desks,
+    _turn: watch::Sender<()>,
+}
+
+impl HistoryTools {
+    pub(super) fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp/{}", self.port, self.token)
+    }
+}
+
+impl Drop for HistoryTools {
+    fn drop(&mut self) {
+        if let Ok(mut desks) = self.desks.lock() {
+            desks.remove(&self.token);
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) fn register_history_tools(&self, tools: &[Value]) -> anyhow::Result<HistoryTools> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let (turn, wait_for_turn) = watch::channel(());
+        self.desks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CLI tool bridge lock failed"))?
+            .insert(
+                token.clone(),
+                Arc::new(ToolDesk {
+                    tools: tools.to_vec(),
+                    wait_for_turn: Some(wait_for_turn),
+                    ..Default::default()
+                }),
+            );
+        Ok(HistoryTools {
+            port: self.port,
+            token,
+            desks: self.desks.clone(),
+            _turn: turn,
+        })
+    }
 }
 
 /// Tools one CLI process sees, and the rendezvous between its MCP calls and
@@ -70,6 +117,7 @@ struct Bridge {
 #[derive(Default)]
 struct ToolDesk {
     tools: Vec<Value>,
+    wait_for_turn: Option<watch::Receiver<()>>,
     client_names: HashMap<String, String>,
     state: Mutex<DeskState>,
     announced: Notify,
@@ -222,21 +270,21 @@ impl UpstreamAccess {
 }
 
 impl ClaudeCodeSessions {
-    async fn bridge(&self) -> Result<Bridge, GatewayError> {
+    pub(super) async fn bridge(&self) -> Result<Bridge, GatewayError> {
         let bridge = self
             .bridge
             .get_or_try_init(|| async {
                 let desks: Desks = Arc::default();
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                     .await
-                    .context("bind the Claude Code tool bridge")?;
+                    .context("bind the local CLI tool bridge")?;
                 let port = listener.local_addr()?.port();
                 let app = Router::new()
                     .route("/mcp/{token}", post(mcp_call))
                     .with_state(desks.clone());
                 tokio::spawn(async move {
                     if let Err(error) = axum::serve(listener, app).await {
-                        tracing::error!(error = %error, "Claude Code tool bridge stopped");
+                        tracing::error!(error = %error, "local CLI tool bridge stopped");
                     }
                 });
                 Ok::<_, anyhow::Error>(Bridge { port, desks })
@@ -669,15 +717,24 @@ async fn mcp_call(
             "serverInfo": {"name": "codex-mixin", "version": env!("CARGO_PKG_VERSION")},
         }),
         Some("ping") => json!({}),
+        Some("server/discover") if desk.wait_for_turn.is_some() => json!({}),
         Some("tools/list") => json!({"tools": desk.tools}),
         Some("tools/call") => {
-            let name = params["name"].as_str().unwrap_or_default();
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let use_id = params["_meta"]["claudecode/toolUseId"].as_str();
-            match desk.call(name, &arguments, use_id).await {
+            let result = if let Some(turn) = &desk.wait_for_turn {
+                // Let the CLI report the call and exit while it is pending.
+                // The next CLI process gets the result from its history.
+                let _ = turn.clone().changed().await;
+                None
+            } else {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let use_id = params["_meta"]["claudecode/toolUseId"].as_str();
+                desk.call(name, &arguments, use_id).await
+            };
+            match result {
                 Some(result) => result,
                 None => {
                     return Json(json!({

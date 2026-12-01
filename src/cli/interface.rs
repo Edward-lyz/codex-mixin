@@ -59,7 +59,7 @@ fn provider_catalog() -> Value {
                 "id": spec.id,
                 "default_id": preset.default_id(),
                 "allow_multiple": true,
-                "browser_oauth": matches!(preset, ProviderPreset::Official | ProviderPreset::Agy | ProviderPreset::AgyBusiness),
+                "browser_oauth": matches!(preset, ProviderPreset::Official | ProviderPreset::Agy),
                 "display_name": spec.display_name,
                 "description": spec.description,
                 "icon": spec.icon,

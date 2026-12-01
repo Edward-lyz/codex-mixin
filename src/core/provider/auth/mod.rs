@@ -5,7 +5,6 @@
 //! its capture proxy, agy OAuth token management, and environment-sourced custom headers.
 
 pub(crate) mod agy;
-pub(crate) mod agy_business;
 pub(crate) mod aws_sigv4;
 pub(crate) mod capture;
 pub(crate) mod ducx;

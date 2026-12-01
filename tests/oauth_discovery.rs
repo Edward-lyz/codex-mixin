@@ -2,66 +2,44 @@ mod common;
 
 use serde_json::{Value, json};
 
-#[tokio::test]
-async fn business_authorization_reaches_the_bounded_browser_workflow() {
-    let error = codex_mixin::application::provider::login::authorize_add(
-        codex_mixin::provider::ProviderPreset::AgyBusiness,
-        None,
-        0,
-        |_| panic!("invalid timeout must not start browser authorization"),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("OAuth timeout"), "{error:#}");
-}
-
 #[test]
-fn business_add_reuses_owned_credentials_and_preserves_other_sessions() {
+fn retired_business_config_disables_routes_and_preserves_personal_login() {
+    use codex_mixin::config::{FailoverRoute, StoredGatewayConfig, load_stored_config_from_path};
+    use codex_mixin::provider::{ProviderModel, ProviderPreset};
+
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let oauth = root.join("oauth");
-    std::fs::create_dir(&oauth).unwrap();
+    let oauth = root.join("mixin/oauth");
+    let path = root.join("mixin/config.json");
+    std::fs::create_dir_all(&oauth).unwrap();
     let owned = br#"{"auth_method":"gcp","token":{"access_token":"fixture-business","expiry":"2099-01-01T00:00:00Z"}}"#;
     let personal = br#"{"auth_method":"consumer","token":{"access_token":"fixture-personal","expiry":"2099-01-01T00:00:00Z"}}"#;
     std::fs::write(oauth.join("agy-business.json"), owned).unwrap();
     std::fs::write(oauth.join("agy.json"), personal).unwrap();
-    let output = common::cli(root)
-        .args([
-            "--no-tui",
-            "--json-errors",
-            "providers",
-            "add",
-            "--preset",
-            "agy-business",
-        ])
-        .env("PATH", "")
-        .env(
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            root.join("absent-adc.json"),
-        )
-        .output()
-        .unwrap();
-    // Outbound traffic is blocked by tests/common. Reaching discovery proves
-    // the owned enterprise token was accepted without opening a browser.
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(!stderr.contains("Open this URL"), "{stderr}");
-    assert!(
-        !stderr.contains("AGY Business credentials are missing"),
-        "{stderr}"
-    );
-    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
-    assert_eq!(error["error"]["committed"], true, "{stderr}");
-    assert_eq!(error["error"]["stage"], "model discovery");
-    let config = codex_mixin::config::load_stored_config_from_path(&root.join("config.json"))
-        .unwrap()
-        .unwrap();
-    assert!(
-        config
-            .providers
-            .iter()
-            .any(|provider| provider.preset_id.as_deref() == Some("agy-business"))
-    );
+    let mut legacy = ProviderPreset::Agy.create("work", "");
+    legacy.preset_id = Some("agy-business".to_owned());
+    legacy.cached_models = vec![ProviderModel {
+        id: "legacy-model".to_owned(),
+        ..Default::default()
+    }];
+    legacy.selected_models = vec!["legacy-model".to_owned()];
+    let config = StoredGatewayConfig {
+        providers: vec![legacy],
+        failover_routes: vec![FailoverRoute {
+            id: Some("work-route".to_owned()),
+            source: "legacy-model-work".to_owned(),
+            fallbacks: vec!["official:gpt-5".to_owned()],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let loaded = load_stored_config_from_path(&path).unwrap().unwrap();
+    assert!(loaded.providers.is_empty());
+    assert_eq!(loaded.disabled_routes, ["auto/work-route"]);
+    let list = query(root, &["providers", "list", "--json"]);
+    let providers = list["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1, "{list}");
+    assert_eq!(providers[0]["id"], "agy", "{list}");
     assert_eq!(
         std::fs::read(oauth.join("agy-business.json")).unwrap(),
         owned

@@ -87,6 +87,8 @@ pub(crate) fn adapter_for(def: &ProviderDefinition) -> &'static dyn ProviderAdap
         || def.id == "baidu-oneapi"
     {
         &super::baidu::adapter::BAIDU_ONEAPI_ADAPTER
+    } else if def.preset_id.as_deref() == Some(super::agy::PRESET_ID) {
+        &super::agy::ADAPTER
     } else {
         &DEFAULT_ADAPTER
     }
@@ -110,6 +112,7 @@ pub(super) fn base_wire_policy(def: &ProviderDefinition, model: &str) -> WirePol
         unsigned_thinking_replay: false,
         retry_without_opaque_history: false,
         accept_upstream_reported_cost: super::types::is_managed_pi_provider(def),
+        resume_conversation: false,
     }
 }
 

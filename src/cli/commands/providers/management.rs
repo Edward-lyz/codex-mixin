@@ -71,7 +71,6 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
         preset,
         codex_mixin::provider::ProviderPreset::Official
             | codex_mixin::provider::ProviderPreset::Agy
-            | codex_mixin::provider::ProviderPreset::AgyBusiness
     ) && options
         .key
         .as_deref()

@@ -1,13 +1,42 @@
-# Antigravity provider
+# Personal Antigravity provider
 
-CLI/core owns model discovery, quota parsing and Gemini search translation.
-macOS, Windows and the Web panel consume the same CLI responses.
+Choose AGY in Add Provider or run `codex-mixin --no-tui providers add --preset agy`.
+Mixin reuses a local personal login when available. Pass `--reauthorize` to sign
+in again, or add `--id agy-2` to configure another account. Each account has its
+own credentials and its model slugs end in its provider ID.
+
+## Conversation resume
+
+Install the official `agy` CLI on the machine running the gateway. The gateway
+looks for it on `PATH` and in standard user and system executable directories.
+The conversation store and headless stream were verified with AGY CLI 1.5.20.
+[Antigravity CLI installation](https://antigravity.google/docs/install/)
+
+For personal OAuth text requests, Mixin writes prior messages, client tool
+calls and their results to a private temporary AGY conversation database. It
+restores the system instructions in that conversation, starts `agy --resume`
+with its ID, and sends the latest user input over stdin. The gateway translates
+AGY's streamed text, token counts and tool calls to the client's API format.
+The client executes its own tools and sends their results in the next request.
+[Antigravity CLI headless mode](https://antigravity.google/docs/cli/headless/)
+
+Each turn has a separate profile and workspace. Mixin passes the selected
+account's short-lived access token to the CLI, keeps refresh credentials in
+its OAuth store, and cleans up the profile after the CLI exits. The gateway
+runs up to four AGY CLI turns at a time and allows up to three minutes per turn.
+
+Explicit keys use Gemini HTTP. Personal requests also use Gemini HTTP for
+image or file inputs, standalone Google Search, explicit token caps or sampling
+settings, structured output, explicit `none` or `off` reasoning, and native
+Gemini generation settings. This path preserves the requested settings and
+search citations. Messages API calls carry a required `max_tokens` and use the
+HTTP path.
 
 ## Models and refresh
 
 The AGY preset starts without seed models. `providers discover <id>` directly
 calls `v1internal:fetchAvailableModels`. OAuth authentication, token renewal,
-project discovery and inference run in Rust; no AGY executable is required.
+project discovery, model discovery and quota reporting are handled by Mixin.
 For native OAuth, `loadCodeAssist` resolves the account's Cloud Code project.
 If that successful response has no usable project, core queries
 `listCloudAICompanionProjects` with the same credentials. Both responses accept
@@ -16,12 +45,8 @@ Only a real, nonempty project from those responses is cached by endpoint and
 credential and shared with inference/probes. Failed discovery is not cached;
 authentication, HTTP and invalid-response errors remain errors. Mixin does not
 invent a project ID or automatically onboard an account. If both reports have
-no project, complete the account's onboarding; Business credentials use the
-separate `agy-business` preset and its license discovery.
-Explicit provider keys never borrow the local OAuth account.
-
-The additional project report formats and read-only listing follow
-[Pi's AGY Business adapter](https://github.com/vini1006/pi-antigravity-business/blob/9e73ed6ab7280db2988cb90b0d3b5b3ce9937ccc/src/client/client.ts).
+no project, complete the personal account's onboarding. Explicit provider keys
+use their own credentials.
 
 The running gateway refreshes enabled AGY providers every 15 minutes. Failures
 back off to that interval and retain the last successful catalog, timestamp
@@ -47,13 +72,6 @@ Missing or invalid measurements produce an error rather than zero/full quota.
 Explicit provider keys use their own credentials for quota as well as models.
 Custom quota URLs continue through the existing parser.
 
-Choose AGY in Add Provider or run `codex-mixin --no-tui providers add --preset agy`.
-Add another account with `codex-mixin --no-tui providers add --preset agy --id agy-2`;
-repeat with `--reauthorize` to sign in again. Each additional account has its
-own credentials and its model slugs end in its provider ID.
-When a usable personal AGY login already exists on this machine, `providers add`
-reuses it and skips the browser; pass `--reauthorize` to sign in again.
-
 ## Automatic discovery
 
 Mixin also adopts a signed-in personal AGY account and a Kiro login without any
@@ -67,22 +85,23 @@ even when disabled. If the id `agy` or `kiro` already belongs to a different
 provider, discovery stops with an explicit error. Removing an auto-discovered
 provider records an ignore marker so it does not return; `providers add` for that
 preset clears the marker. Switching the signed-in account resets the old model
-directory. Business sign-ins and a bare Google ADC file are never adopted as
-personal AGY.
+directory. Loading a configuration with a retired Business provider removes
+that provider from the catalog and disables routes that reference its models.
 
 ## Network
 
-Login, token refresh, model discovery, catalog, and quota requests use the proxy
+Login, token refresh, model discovery, catalog, quota and Gemini HTTP requests use the proxy
 order: environment variable for the scheme, `ALL_PROXY`, the operating system's
 static proxy (macOS and Windows), then direct. Loopback addresses never use the
 system proxy. PAC/WPAD scripts and system SOCKS proxies are not supported, and a
-system proxy change takes effect after the gateway restarts.
+system proxy change takes effect after the gateway restarts. The CLI uses its
+own network stack for resumed turns.
 
 Browser login uses PKCE, a random state and a loopback callback. It defaults
 to 120 seconds and supports `--oauth-timeout-seconds` (1–300). Cancel in the
 form or use Ctrl-C in the CLI to stop waiting. Tokens are stored privately in Mixin's
 OAuth directory, next to its configuration, and renewed without running a CLI.
-Legacy OAuth files can still be read. A newly signed-in native account clears
+Legacy personal OAuth files can still be read. A newly signed-in native account clears
 old native AGY model directories while preserving selection intent; explicit-key
 providers keep their independent directory. Each native request is restricted
 to the supported Google HTTPS hosts. HTTP output and request duration are bounded.
@@ -94,23 +113,16 @@ stable account identifier. Explicit-key probe caches include the key fingerprint
 
 ## Search
 
-For Gemini models, Responses `web_search` and `web_search_preview` requests are
-translated to Gemini `googleSearch`, including requests with function tools.
-Grounding sources become Responses URL citation annotations and completed
+For Gemini models, standalone Responses `web_search` and `web_search_preview`
+requests use Gemini HTTP `googleSearch`. Requests with both search and client
+functions use the client functions. Grounding sources become Responses URL
+citation annotations and completed
 `web_search_call` output. UTF-8 grounding byte offsets become character offsets.
 Unsupported search options fail explicitly rather than silently losing filters.
 A search probe only reports support when the response contains search grounding;
 a successful HTTP status alone is inconclusive.
 
-This adapter covers Gemini native Google Search. AGY SDK `SEARCH_WEB` and
-`READ_URL_CONTENT` are agent tools; forwarding them for Claude or GPT requires
-an SDK execution adapter and is not implemented by the Gemini HTTP converter.
-Those models are not marked as supporting Google Search.
-
-References: [official CLI changelog](https://antigravity.google/docs/changelog?tab=cli),
-[official SDK tools](https://antigravity.google/docs/sdk/tools),
-[Gemini Google Search](https://ai.google.dev/gemini-api/docs/google-search/),
-[DSH native OAuth adapter](https://github.com/LiZhenNet/dsh-antigravity/blob/main/lib/index.js).
+[Gemini Google Search](https://ai.google.dev/gemini-api/docs/google-search/)
 
 ## Validation
 
