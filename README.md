@@ -37,6 +37,7 @@
 ## 核心亮点
 
 - **官方 Codex 无损共存**：以「官方账号模式」接入后，自定义模型直接并入官方模型选择器，与 GPT 并列；ChatGPT 登录、历史会话、移动端远程任务和语音照常可用，断开即恢复官方默认配置。
+- **Claude Code 与 AGY 原生会话桥接**：反代 Claude Code 与 Google Antigravity（AGY）时，先构造完整的真实会话历史（含消息、系统指令与工具调用记录），再通过官方 CLI `--resume` 恢复会话并直接模拟终端交互（PTY／ConPTY）获取输出，与原生客户端行为一致，避免计费异常与风控异常。
 - **四协议本地互转**：在 OpenAI Responses、Chat Completions、Anthropic Messages 与 Gemini 之间转换请求和流式响应（含思考内容与工具调用）。macOS、Windows、Linux 桌面端（GPUI）、Web 面板与 CLI 共用同一套 Rust 网关核心。
 - **可视化模型路由与融合**：每条路由对外暴露为 `auto/<名称>` 模型，支持三端流程图编辑与 `codex-mixin route`：
   - **故障转移**：原模型输出前报错（含额度用尽）或 30 秒无输出时，按顺序切换 1–4 个备用模型；

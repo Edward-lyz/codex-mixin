@@ -37,6 +37,7 @@
 ## Highlights
 
 - **Official Codex stays intact**: Connect Codex in Official Account mode and your custom models join the official model picker alongside GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working, and disconnecting restores the official OpenAI defaults.
+- **Native CLI resume for Claude Code & AGY**: When proxying Claude Code and Google Antigravity (AGY), Codex Mixin constructs a real local conversation history (messages, system instructions, and tool round trips), restores it via official CLI `--resume`, and simulates terminal I/O (PTY/ConPTY) to stream output—matching genuine client behavior to avoid billing anomalies and risk-control flags.
 - **Four-protocol local translation**: Translates requests and streaming responses—including reasoning content and tool calls—across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini. The macOS, Windows, and Linux desktop apps (GPUI), web panel, and CLI share one Rust gateway core.
 - **Visual routing and fusion (`auto/<name>`)**: Edit routes directly on a flow chart or with `codex-mixin route`:
   - **Failover**: Automatically switches across 1–4 fallback models when the source model errors before output (including exhausted quota) or produces nothing for 30 seconds;
