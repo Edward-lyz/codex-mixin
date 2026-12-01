@@ -9,6 +9,25 @@ use serde_json::{Value, json};
 
 use super::{ProviderModel, ProviderRuntime};
 
+/// The subscription CLI manages its own prompt cache, so Mixin never adds
+/// `cache_control` breakpoints to the requests it forwards.
+#[derive(Debug)]
+pub(super) struct ClaudeCodeAdapter;
+
+pub(super) static ADAPTER: ClaudeCodeAdapter = ClaudeCodeAdapter;
+
+impl super::adapter::ProviderAdapter for ClaudeCodeAdapter {
+    fn wire_policy_for_model(
+        &self,
+        def: &super::ProviderDefinition,
+        model: &str,
+    ) -> super::WirePolicy {
+        let mut policy = super::adapter::base_wire_policy(def, model);
+        policy.manages_prompt_cache = true;
+        policy
+    }
+}
+
 const FILE: &str = "claude-code-limits";
 const WINDOWS: [(&str, &str, &str); 2] = [("5h", "five_hour", "5h"), ("7d", "seven_day", "7d")];
 pub(crate) const CLI_NAME: &str = "claude";

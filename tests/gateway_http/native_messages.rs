@@ -475,3 +475,245 @@ async fn forwards_client_anthropic_beta_to_provider_messages() {
     );
     assert_eq!(captured[1]["__anthropic_beta"], "existing-beta");
 }
+
+/// Every `cache_control` breakpoint in a serialized Messages body.
+fn cache_control_blocks(body: &Value) -> Vec<Value> {
+    let tools = body["tools"].as_array().into_iter().flatten();
+    let system = body["system"].as_array().into_iter().flatten();
+    let messages = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten());
+    tools
+        .chain(system)
+        .chain(messages)
+        .filter(|block| block.get("cache_control").is_some())
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn responses_route_adds_anthropic_prompt_cache_breakpoints() {
+    // Anthropic caches only what a `cache_control` breakpoint opts in, and a
+    // Responses client cannot express one. Without these the gateway re-bills
+    // an unchanged prefix as fresh input on every round.
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway_with_config(test_config(upstream_url)).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&responses_request())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0];
+    let tools = body["tools"].as_array().unwrap();
+    let system = body["system"].as_array().unwrap();
+    let last_message = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        tools.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(
+        system.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(
+        last_message["content"].as_array().unwrap().last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(cache_control_blocks(body).len(), 3, "{body}");
+}
+
+#[tokio::test]
+async fn gemini_route_adds_anthropic_prompt_cache_breakpoints() {
+    // Gemini clients rely on the server's implicit cache and have no wire
+    // field for a breakpoint either, so the Gemini ingress needs the same
+    // treatment as Responses.
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway_with_config(test_config(upstream_url)).await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{gateway}/v1beta/models/DeepSeek-V4-Flash-custom:streamGenerateContent?alt=sse"
+        ))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&json!({
+            "systemInstruction": {"parts": [{"text": "be terse"}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "exec_command",
+                "description": "run a command",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+            }]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0];
+    assert_eq!(cache_control_blocks(body).len(), 3, "{body}");
+    let tools = body["tools"].as_array().unwrap();
+    let system = body["system"].as_array().unwrap();
+    let last_message = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        tools.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        system.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        last_message["content"].as_array().unwrap().last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+}
+
+#[tokio::test]
+async fn native_messages_direct_route_adds_prompt_cache_breakpoints() {
+    // The typed conversion drops `cache_control` from a native request that
+    // carries no opaque blocks, so the direct route attaches the gateway's own
+    // breakpoints instead of sending a body Anthropic will not cache.
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway_with_config(test_config(upstream_url)).await;
+    let request = json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "system": [{"type": "text", "text": "rules"}],
+        "messages": [{"role": "user", "content": "say hi"}],
+        "tools": [{"name": "exec_command", "description": "run", "input_schema": {"type": "object", "properties": {}}}]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0];
+    let tools = body["tools"].as_array().unwrap();
+    let system = body["system"].as_array().unwrap();
+    let last_message = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        tools.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(
+        system.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(
+        last_message["content"].as_array().unwrap().last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(cache_control_blocks(body).len(), 3, "{body}");
+}
+
+#[tokio::test]
+async fn native_messages_keep_client_prompt_cache_breakpoints() {
+    // A native Messages client that reaches the context loop keeps its own
+    // breakpoints verbatim, and one client breakpoint is enough to keep Mixin
+    // from adding its own: extra markers would change the client's cache layout
+    // and spend its budget.
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    let database = tempfile::tempdir().unwrap();
+    let gateway = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
+    let request = json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "system": [{"type": "text", "text": "rules"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "say hi"}]}],
+        "tools": [{"name": "exec_command", "description": "run", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "native-cache")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0];
+    assert_eq!(body["tools"][0], request["tools"][0], "{body}");
+    assert_eq!(body["system"][0], request["system"][0], "{body}");
+    assert_eq!(cache_control_blocks(body).len(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn native_messages_direct_route_skips_thinking_breakpoint() {
+    // Anthropic rejects `cache_control` on a reasoning block, so a transcript
+    // that ends on one keeps the breakpoint on the previous cacheable block.
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Thinking).await;
+    let gateway = spawn_gateway_with_config(test_config(upstream_url)).await;
+    let request = json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "system": [{"type": "text", "text": "rules"}],
+        "messages": [
+            {"role": "user", "content": "say hi"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm", "signature": "sig"}]}
+        ],
+        "tools": [{"name": "exec_command", "description": "run", "input_schema": {"type": "object"}}]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0];
+    assert_eq!(
+        body["messages"][1]["content"][0]["type"], "thinking",
+        "{body}"
+    );
+    assert!(
+        body["messages"][1]["content"][0]
+            .get("cache_control")
+            .is_none(),
+        "{body}"
+    );
+    // The breakpoint falls back to the newest cacheable block, the user turn.
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "{body}"
+    );
+    assert_eq!(cache_control_blocks(body).len(), 3, "{body}");
+}

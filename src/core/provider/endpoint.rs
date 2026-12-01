@@ -18,6 +18,13 @@ pub struct WirePolicy {
     pub accept_upstream_reported_cost: bool,
     pub(crate) resume_conversation: bool,
     pub(crate) system_prompt: SystemPromptPolicy,
+    /// The upstream transport accepts a pre-serialized Messages body. `false`
+    /// keeps the typed `MessageRequest` path because the provider rejects
+    /// opaque JSON blocks.
+    pub(crate) pre_serialized_body: bool,
+    /// The provider manages prompt caching on its own, so the gateway must not
+    /// add `cache_control` breakpoints to its requests.
+    pub(crate) manages_prompt_cache: bool,
 }
 
 /// How a provider treats the system prompt carried by an inbound request.

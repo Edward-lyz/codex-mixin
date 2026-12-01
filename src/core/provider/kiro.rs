@@ -4,6 +4,27 @@ use serde_json::{Value, json};
 use super::auth::kiro::KiroSession;
 use super::{ProviderModel, ProviderRuntime};
 
+pub(super) const PRESET_ID: &str = "kiro";
+
+/// Kiro signs every request with SigV4 and rejects opaque Messages blocks, so
+/// conversions keep the typed request instead of a pre-serialized body.
+#[derive(Debug)]
+pub(super) struct KiroAdapter;
+
+pub(super) static ADAPTER: KiroAdapter = KiroAdapter;
+
+impl super::adapter::ProviderAdapter for KiroAdapter {
+    fn wire_policy_for_model(
+        &self,
+        def: &super::ProviderDefinition,
+        model: &str,
+    ) -> super::WirePolicy {
+        let mut policy = super::adapter::base_wire_policy(def, model);
+        policy.pre_serialized_body = false;
+        policy
+    }
+}
+
 struct CachedProfile {
     key: Vec<u8>,
     region: String,

@@ -37,7 +37,9 @@ async fn keeps_the_provider_prompt_prefix_append_only_across_turns() {
     assert_eq!(recorded.len(), 2);
     // The provider only reuses its cache while the earlier prompt is an exact
     // prefix of the next one: same system and tool preamble, and every earlier
-    // message byte-identical in place.
+    // message unchanged in place. `cache_control` is excluded from that
+    // comparison: it is gateway metadata that moves to the newest turn, and the
+    // provider hashes the prompt blocks, not the breakpoints.
     assert_eq!(recorded[0]["system"], recorded[1]["system"]);
     assert_eq!(recorded[0]["tools"], recorded[1]["tools"]);
     let earlier = recorded[0]["messages"].as_array().unwrap();
@@ -46,7 +48,28 @@ async fn keeps_the_provider_prompt_prefix_append_only_across_turns() {
         current.len() > earlier.len(),
         "second turn did not append messages: {current:?}"
     );
-    assert_eq!(&current[..earlier.len()], earlier.as_slice());
+    assert_eq!(
+        strip_cache_control(&current[..earlier.len()]),
+        strip_cache_control(earlier)
+    );
+}
+
+/// Copy of `messages` without the `cache_control` markers the gateway injects.
+fn strip_cache_control(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks {
+                    if let Some(object) = block.as_object_mut() {
+                        object.remove("cache_control");
+                    }
+                }
+            }
+            message
+        })
+        .collect()
 }
 
 #[tokio::test]

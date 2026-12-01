@@ -68,6 +68,9 @@
           {
             "content": [
               {
+                "cache_control": {
+                  "type": "ephemeral"
+                },
                 "text": "say hi",
                 "type": "text"
               }
@@ -79,6 +82,9 @@
         "stream": true,
         "system": [
           {
+            "cache_control": {
+              "type": "ephemeral"
+            },
             "text": "You are terse.",
             "type": "text"
           }

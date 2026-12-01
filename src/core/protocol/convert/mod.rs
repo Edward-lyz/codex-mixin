@@ -6,6 +6,7 @@ use crate::anthropic::{ContentBlock, Message, MessageRequest, Tool};
 use crate::error::GatewayError;
 use crate::protocol::ThinkingMode;
 
+mod cache;
 pub(crate) mod collaboration;
 mod content;
 mod request;
@@ -13,6 +14,7 @@ mod thinking;
 mod tool_map;
 mod tools;
 
+pub(crate) use cache::add_anthropic_cache_breakpoints;
 pub(crate) use content::{
     agent_message_text, encode_anthropic_redacted_thinking, encode_anthropic_thinking,
     encode_anthropic_unsigned_thinking, encode_unsigned_thinking_replay, gateway_thinking_text,

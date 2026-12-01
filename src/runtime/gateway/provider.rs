@@ -368,17 +368,30 @@ async fn stream_anthropic_messages(
     };
     let send = |converted: crate::protocol::convert::ConvertedRequest| async move {
         let shape = CacheShape::from_anthropic(&converted.request);
-        let mut native_body = native_messages
-            .map(|(_, original)| {
-                crate::protocol::convert::native_messages_body(
-                    body,
-                    &converted.request,
-                    original,
-                    wire_policy.unsigned_thinking_replay,
-                    &compaction_secret,
-                )
-            })
-            .transpose()?;
+        let mut native_body = match native_messages {
+            Some((_, original)) => Some(crate::protocol::convert::native_messages_body(
+                body,
+                &converted.request,
+                original,
+                wire_policy.unsigned_thinking_replay,
+                &compaction_secret,
+            )?),
+            None => None,
+        };
+        // Responses, Chat Completions and Gemini clients cannot express an
+        // Anthropic cache breakpoint, so the converted body gets one per
+        // cacheable region. A native Messages body already carries the
+        // client's own breakpoints and the helper leaves those untouched.
+        // Kiro rejects a pre-serialized body and the Claude Code CLI manages
+        // its own prompt cache.
+        if wire_policy.pre_serialized_body && !wire_policy.manages_prompt_cache {
+            let mut outbound = match native_body.take() {
+                Some(body) => body,
+                None => serde_json::to_value(&converted.request)?,
+            };
+            crate::protocol::convert::add_anthropic_cache_breakpoints(&mut outbound);
+            native_body = Some(outbound);
+        }
         if provider.definition().preset_id.as_deref()
             == Some(crate::provider::CLAUDE_CODE_PRESET_ID)
         {

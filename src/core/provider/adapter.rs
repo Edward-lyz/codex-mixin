@@ -89,6 +89,10 @@ pub(crate) fn adapter_for(def: &ProviderDefinition) -> &'static dyn ProviderAdap
         &super::baidu::adapter::BAIDU_ONEAPI_ADAPTER
     } else if def.preset_id.as_deref() == Some(super::agy::PRESET_ID) {
         &super::agy::ADAPTER
+    } else if def.preset_id.as_deref() == Some(super::kiro::PRESET_ID) {
+        &super::kiro::ADAPTER
+    } else if def.preset_id.as_deref() == Some(super::CLAUDE_CODE_PRESET_ID) {
+        &super::claude_code::ADAPTER
     } else {
         &DEFAULT_ADAPTER
     }
@@ -114,6 +118,8 @@ pub(super) fn base_wire_policy(def: &ProviderDefinition, model: &str) -> WirePol
         accept_upstream_reported_cost: super::types::is_managed_pi_provider(def),
         resume_conversation: false,
         system_prompt: super::SystemPromptPolicy::Passthrough,
+        pre_serialized_body: true,
+        manages_prompt_cache: false,
     }
 }
 

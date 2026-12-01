@@ -768,7 +768,11 @@ async fn rewrites_named_unpaired_function_output_before_anthropic_conversion() {
         captured[0]["messages"],
         json!([{
             "role": "user",
-            "content": [{"type": "text", "text": "Continue from another thread."}]
+            "content": [{
+                "type": "text",
+                "text": "Continue from another thread.",
+                "cache_control": {"type": "ephemeral"}
+            }]
         }])
     );
 }

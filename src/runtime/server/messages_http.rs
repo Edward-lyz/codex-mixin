@@ -146,11 +146,13 @@ pub(super) async fn messages_body(
     let hash_key = routing.as_ref().map(|routing| routing.hash_key.clone());
     let client = state.gateway.client_identity(&headers);
     let shape = crate::gateway::CacheShape::from_anthropic(&request);
-    let mut passthrough_body = native_passthrough.then(|| {
+    let mut passthrough_body = if native_passthrough {
         let mut raw = std::mem::take(&mut body);
         raw["model"] = json!(upstream_model_id);
-        raw
-    });
+        Some(raw)
+    } else {
+        cache_breakpoint_body(provider, upstream_model_id, &request)?
+    };
     let first = state
         .upstream
         .anthropic_stream_with_web_search_retry(
@@ -428,6 +430,26 @@ fn normalize_content_block(block: &Value, native: bool) -> Result<ContentBlock, 
     })
 }
 
+/// Serializes a non-passthrough Messages request with prompt-cache
+/// breakpoints attached. Clients of the converted routes (Responses, Chat
+/// Completions, Gemini) cannot express an Anthropic breakpoint, so the
+/// outbound body carries one per cacheable region. An upstream that rejects a
+/// pre-serialized body, or one that manages its own prompt cache, keeps the
+/// typed request.
+fn cache_breakpoint_body(
+    provider: &crate::provider::ProviderRuntime,
+    upstream_model_id: &str,
+    request: &MessageRequest,
+) -> Result<Option<Value>, GatewayError> {
+    let policy = provider.endpoint_for_model(upstream_model_id).policy;
+    if !policy.pre_serialized_body || policy.manages_prompt_cache {
+        return Ok(None);
+    }
+    let mut outbound = serde_json::to_value(request)?;
+    crate::protocol::convert::add_anthropic_cache_breakpoints(&mut outbound);
+    Ok(Some(outbound))
+}
+
 /// Inputs shared by the direct Messages send and its 413 retry.
 struct NativeSend<'a> {
     state: &'a AppState,
@@ -467,11 +489,13 @@ impl NativeSend<'_> {
             self.upstream_model_id,
             self.native_protocol,
         )?;
-        let mut passthrough_body = self.native_passthrough.then(|| {
+        let mut passthrough_body = if self.native_passthrough {
             let mut raw = fallback_body;
             raw["model"] = json!(self.upstream_model_id);
-            raw
-        });
+            Some(raw)
+        } else {
+            cache_breakpoint_body(self.provider, self.upstream_model_id, &fallback_request)?
+        };
         Ok(self
             .state
             .upstream
