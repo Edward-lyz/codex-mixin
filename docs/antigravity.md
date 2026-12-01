@@ -34,10 +34,14 @@ at Antigravity-only facilities (artifacts, subagents, slash commands, skills,
 per-machine MCP servers) that the gateway does not provision.
 
 Mixin's own instructions still reach the model: thread-title requests, context
-management guidance and fusion analysis are appended after the snapshot instead
-of being discarded, and the CLI's tool bridge paragraph is appended to the
-conversation database as before. Token counting for the native Gemini endpoint
-counts the packaged prompt, not the client's replaced instructions.
+management guidance and fusion analysis ride with the request instead of being
+discarded, and the CLI's tool bridge paragraph is appended to the conversation
+database as before. Only the packaged prompt may occupy the system block,
+because an upstream prompt cache survives only while that block stays byte
+identical and Mixin's per-round notes change every turn; the notes therefore
+extend the appended messages, where a longer conversation still reuses the
+cached prefix. Token counting for the native Gemini endpoint counts the packaged
+prompt, not the client's replaced instructions.
 
 Each turn has a separate profile and workspace. Mixin passes the selected
 account's short-lived access token to the CLI, keeps refresh credentials in

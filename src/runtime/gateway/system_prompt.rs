@@ -10,6 +10,11 @@
 //!
 //! [`apply`] runs once per outbound provider request, before the protocol
 //! conversion, so every wire protocol sees the decision.
+//!
+//! Under a replacing policy the system block belongs to the provider and an
+//! upstream prompt cache only holds while that block stays byte identical, so
+//! marked messages are re-roled to `user` and extend the appended conversation
+//! instead of growing the system block every round.
 
 use serde_json::{Value, json};
 
@@ -64,6 +69,19 @@ pub(super) fn apply(body: &mut Value, policy: SystemPromptPolicy) {
             // developer messages go; marked items were injected by Mixin.
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
                 input.retain(is_kept_by_replacement);
+                // The provider owns the system block now, and an upstream cache
+                // only survives while that block stays byte identical. Mixin's
+                // own notes change every round, so they move to the appended
+                // message region: a longer prompt still reuses the prefix,
+                // a longer system block does not.
+                for item in input.iter_mut() {
+                    if matches!(
+                        item.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    ) {
+                        item["role"] = Value::String("user".to_owned());
+                    }
+                }
             }
         }
     }
