@@ -620,6 +620,31 @@ fn push_part(contents: &mut Vec<Value>, role: &str, part: Value) {
     }));
 }
 
+fn system_prompt_parts(item: &Value) -> Result<Vec<Value>, GatewayError> {
+    match item.get("content") {
+        Some(Value::String(text)) => Ok(vec![json!({"text": text})]),
+        Some(Value::Array(parts)) => {
+            let mut texts = Vec::with_capacity(parts.len());
+            for part in parts {
+                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
+                if !matches!(part_type, "input_text" | "output_text" | "text") {
+                    return Err(GatewayError::BadRequest(format!(
+                        "unsupported system content part type: {part_type}"
+                    )));
+                }
+                let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    GatewayError::BadRequest("system content part missing text".to_owned())
+                })?;
+                texts.push(json!({"text": text}));
+            }
+            Ok(texts)
+        }
+        _ => Err(GatewayError::BadRequest(
+            "system content must be a string or array".to_owned(),
+        )),
+    }
+}
+
 fn append_gemini_input_item(
     item: &Value,
     contents: &mut Vec<Value>,
@@ -643,32 +668,23 @@ fn append_gemini_input_item(
                 .and_then(Value::as_str)
                 .ok_or_else(|| GatewayError::BadRequest("message item missing role".to_owned()))?;
             match role {
-                "developer" | "system" => match item.get("content") {
-                    Some(Value::String(text)) => system_parts.push(json!({"text": text})),
-                    Some(Value::Array(parts)) => {
+                // Only the leading run of developer messages is a system prompt.
+                // Codex appends one later in the history every turn, such as
+                // `<workspace_context>`, and the gateway appends its own context
+                // notes; lifting those into `systemInstruction` would prepend new
+                // bytes ahead of the whole transcript and drop the provider's
+                // prefix cache on every single turn. They also belong at the point
+                // in time they describe, not at the top.
+                "developer" | "system" => {
+                    let parts = system_prompt_parts(item)?;
+                    if contents.is_empty() {
+                        system_parts.extend(parts);
+                    } else {
                         for part in parts {
-                            let part_type =
-                                part.get("type").and_then(Value::as_str).unwrap_or("text");
-                            if !matches!(part_type, "input_text" | "output_text" | "text") {
-                                return Err(GatewayError::BadRequest(format!(
-                                    "unsupported system content part type: {part_type}"
-                                )));
-                            }
-                            let text =
-                                part.get("text").and_then(Value::as_str).ok_or_else(|| {
-                                    GatewayError::BadRequest(
-                                        "system content part missing text".to_owned(),
-                                    )
-                                })?;
-                            system_parts.push(json!({"text": text}));
+                            push_part(contents, "user", part);
                         }
                     }
-                    _ => {
-                        return Err(GatewayError::BadRequest(
-                            "system content must be a string or array".to_owned(),
-                        ));
-                    }
-                },
+                }
                 "user" => {
                     append_gemini_content(item.get("content"), contents, "user")?;
                 }

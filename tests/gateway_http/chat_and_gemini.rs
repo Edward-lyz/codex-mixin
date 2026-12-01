@@ -1133,3 +1133,86 @@ async fn agy_keeps_the_wire_system_block_stable_across_rounds() {
     let wire = reqs[1].to_string();
     assert!(!wire.contains("CLIENT-INSTRUCTIONS-"), "{wire}");
 }
+
+#[tokio::test]
+async fn gemini_keeps_mid_history_developer_messages_out_of_the_system_block() {
+    // Only the leading run of developer messages is a system prompt. A client
+    // that appends one mid-history every turn (Codex's `<workspace_context>`)
+    // must extend the transcript instead of rewriting the cached prefix.
+    let (upstream_url, requests) = spawn_mock_gemini().await;
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-plain", "fixture-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    provider.base_url = upstream_url;
+    let gateway = spawn_gateway_with_config(GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let mut input = vec![json!({"type": "message", "role": "user", "content": "first turn"})];
+    for round in 0..2 {
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("thread-id", "developer-history-thread")
+            .json(&json!({
+                "model": "gemini-2.5-pro-gemini-plain",
+                "stream": true,
+                "instructions": "SYSTEM-RULES",
+                "input": input.clone(),
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let output = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{output}");
+        input.push(json!({"type": "message", "role": "assistant", "content": "ok"}));
+        input.push(json!({
+            "type": "message",
+            "role": "developer",
+            "content": format!("WORKSPACE-CONTEXT-{round}")
+        }));
+        input.push(json!({"type": "message", "role": "user", "content": format!("turn {round}")}));
+    }
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "two rounds must reach the provider");
+    let system = |request: &Value| request["systemInstruction"].clone();
+    assert_eq!(
+        system(&reqs[0])["parts"],
+        json!([{"text": "SYSTEM-RULES"}]),
+        "the leading instructions own the system block: {}",
+        reqs[0]
+    );
+    assert_eq!(
+        system(&reqs[0]),
+        system(&reqs[1]),
+        "a mid-history developer message must not rewrite the system block"
+    );
+    let contents = |request: &Value| -> String {
+        request["contents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let second = contents(&reqs[1]);
+    assert!(
+        second.contains("WORKSPACE-CONTEXT-0"),
+        "the appended developer message rides with the messages: {second}"
+    );
+    assert!(second.contains("first turn"), "{second}");
+}
