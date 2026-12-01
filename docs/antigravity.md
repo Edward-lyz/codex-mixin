@@ -14,11 +14,30 @@ The conversation store and headless stream were verified with AGY CLI 1.5.20.
 
 For personal OAuth text requests, Mixin writes prior messages, client tool
 calls and their results to a private temporary AGY conversation database. It
-restores the system instructions in that conversation, starts `agy --resume`
-with its ID, and sends the latest user input over stdin. The gateway translates
-AGY's streamed text, token counts and tool calls to the client's API format.
-The client executes its own tools and sends their results in the next request.
+starts `agy --resume` with its ID and sends the latest user input over stdin.
+The gateway translates AGY's streamed text, token counts and tool calls to the
+client's API format. The client executes its own tools and sends their results
+in the next request.
 [Antigravity CLI headless mode](https://antigravity.google/docs/cli/headless/)
+
+## System prompt
+
+Every request sent to the AGY provider drops the client's system prompt and
+carries the Antigravity agent prompt instead, on both the resume and the Gemini
+HTTP path and for personal OAuth accounts as well as explicit keys. The
+snapshot lives in `src/core/provider/agy/prompts/agent.txt` and is attached
+through the provider adapter's wire policy, so no client instructions reach the
+model and the conversation database records the replaced text. Refresh the
+snapshot when the CLI prompt changes; both transports pick it up. The file is
+trimmed to the sections that hold for any client, so the model is never pointed
+at Antigravity-only facilities (artifacts, subagents, slash commands, skills,
+per-machine MCP servers) that the gateway does not provision.
+
+Mixin's own instructions still reach the model: thread-title requests, context
+management guidance and fusion analysis are appended after the snapshot instead
+of being discarded, and the CLI's tool bridge paragraph is appended to the
+conversation database as before. Token counting for the native Gemini endpoint
+counts the packaged prompt, not the client's replaced instructions.
 
 Each turn has a separate profile and workspace. Mixin passes the selected
 account's short-lived access token to the CLI, keeps refresh credentials in

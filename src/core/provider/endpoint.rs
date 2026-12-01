@@ -17,6 +17,18 @@ pub struct WirePolicy {
     pub retry_without_opaque_history: bool,
     pub accept_upstream_reported_cost: bool,
     pub(crate) resume_conversation: bool,
+    pub(crate) system_prompt: SystemPromptPolicy,
+}
+
+/// How a provider treats the system prompt carried by an inbound request.
+///
+/// `Replace` swaps the client's instructions for the provider's own prompt
+/// before the request is sent upstream; the client prompt is not forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SystemPromptPolicy {
+    #[default]
+    Passthrough,
+    Replace(&'static str),
 }
 
 impl WirePolicy {

@@ -240,16 +240,15 @@ pub(crate) async fn stream_provider_response(
                 )
             })
             .unwrap_or(input.len());
-        input.insert(instruction_index, json!({
-            "type":"message", "role":"developer", "content":[{
-                "type":"input_text",
-                "text":format!("For this metadata task, return ONLY a valid JSON object with exactly two string fields: title and description. Do not use Markdown, labels, or code fences. Do not call any tools. The request to write plain text applies to the field values, not the response format. Keep the title concise and comfortably within the schema's maxLength. Follow this JSON schema: {}", format["schema"])
-            }]
-        }));
+        input.insert(instruction_index, super::system_prompt::internal_message("developer", format!("For this metadata task, return ONLY a valid JSON object with exactly two string fields: title and description. Do not use Markdown, labels, or code fences. Do not call any tools. The request to write plain text applies to the field values, not the response format. Keep the title concise and comfortably within the schema's maxLength. Follow this JSON schema: {}", format["schema"])));
         body["tools"] = json!([]);
         body["tool_choice"] = json!("none");
         body["parallel_tool_calls"] = json!(false);
     }
+    // The provider may replace the client system prompt; do it after every
+    // internal instruction above has been marked, and before the protocol
+    // conversion so all wire protocols share the decision.
+    super::system_prompt::apply(body, wire_policy.system_prompt);
     let ctx = ProviderRequestContext {
         executor,
         provider,

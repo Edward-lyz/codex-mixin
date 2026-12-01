@@ -113,6 +113,7 @@ pub(super) fn base_wire_policy(def: &ProviderDefinition, model: &str) -> WirePol
         retry_without_opaque_history: false,
         accept_upstream_reported_cost: super::types::is_managed_pi_provider(def),
         resume_conversation: false,
+        system_prompt: super::SystemPromptPolicy::Passthrough,
     }
 }
 

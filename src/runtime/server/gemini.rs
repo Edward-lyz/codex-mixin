@@ -108,11 +108,16 @@ pub(super) async fn generate(
             .get("tools")
             .map(|tools| crate::context::types::estimate_text_tokens(&tools.to_string()))
             .unwrap_or(0);
-        let system = converted
-            .get("instructions")
-            .and_then(Value::as_str)
-            .map(crate::context::types::estimate_text_tokens)
-            .unwrap_or(0);
+        // A provider that replaces the client system prompt sends its own, so
+        // the estimate follows the outbound text rather than the inbound one.
+        let system = match state.gateway.provider_system_prompt(model) {
+            Some(prompt) => crate::context::types::estimate_text_tokens(prompt),
+            None => converted
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(crate::context::types::estimate_text_tokens)
+                .unwrap_or(0),
+        };
         return Ok((
             [("x-codex-mixin-token-count", "estimated")],
             Json(json!({"totalTokens":input.saturating_add(tools).saturating_add(system)})),

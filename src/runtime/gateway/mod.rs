@@ -11,6 +11,7 @@ mod plan;
 mod provider;
 mod responses;
 mod router;
+mod system_prompt;
 
 pub(crate) use cache_shape::{
     CacheShape, CacheShapeTracker, FailedTurn, PrefixObservation, UpstreamCacheObserver,
@@ -28,6 +29,7 @@ pub(crate) use responses::{collect_response_stream, map_openai_responses_sse};
 pub(crate) use router::{
     AUTO_REVIEW_MODEL_SLUG, ModelRouter, ResolvedModelRoute, stable_session_routing,
 };
+pub(crate) use system_prompt::{INTERNAL_INSTRUCTIONS_FIELD, internal_message};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UpstreamRouting {

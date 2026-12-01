@@ -10,6 +10,8 @@ use serde_json::Value;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+mod prompt;
+
 use super::{ProviderDefinition, ProviderModel, ProviderProtocol, ProviderRuntime};
 
 pub(super) const PRESET_ID: &str = "agy";
@@ -20,9 +22,18 @@ pub(super) struct AgyAdapter;
 pub(super) static ADAPTER: AgyAdapter = AgyAdapter;
 
 impl super::adapter::ProviderAdapter for AgyAdapter {
+    /// Both AGY transports speak the Gemini wire: the CLI resume path and the
+    /// `v1internal` HTTP endpoint. Pinning the protocol keeps a manually
+    /// selected protocol from bypassing the Gemini-shaped payload and the
+    /// system-prompt policy that only that path applies.
+    fn protocol_for_model(&self, _def: &ProviderDefinition, _model: &str) -> ProviderProtocol {
+        ProviderProtocol::GoogleGemini
+    }
+
     fn wire_policy_for_model(&self, def: &ProviderDefinition, model: &str) -> super::WirePolicy {
         let mut policy = super::adapter::base_wire_policy(def, model);
         policy.resume_conversation = def.auth.api_key.trim().is_empty();
+        policy.system_prompt = super::SystemPromptPolicy::Replace(prompt::AGENT_SYSTEM_PROMPT);
         policy
     }
 }

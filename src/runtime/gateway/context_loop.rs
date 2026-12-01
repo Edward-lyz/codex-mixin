@@ -13,7 +13,7 @@ use crate::context::ContextEngine;
 use crate::context::TurnSample;
 use crate::context::TurnView;
 use crate::context::checkpoint;
-use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS, with_guidance};
+use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS};
 use crate::context::types::{SESSION_SEPARATOR, TOOL_COMPRESS, TOOL_DECOMPRESS, is_context_tool};
 use crate::error::GatewayError;
 use crate::protocol::ResponseStream;
@@ -657,11 +657,11 @@ fn compose_body(
     // instruction that changes every round would invalidate the provider prefix
     // cache, while an appended message only extends it.
     if !note.is_empty() {
-        input.push(json!({
-            "type": "message",
-            "role": if native_messages { "user" } else { "developer" },
-            "content": [{"type": "input_text", "text": format!("<context_state>\n{note}</context_state>")}],
-        }));
+        let text = format!("<context_state>\n{note}</context_state>");
+        input.push(super::internal_message(
+            if native_messages { "user" } else { "developer" },
+            text,
+        ));
     }
     body["input"] = Value::Array(input);
     let guidance = if inject_tools {
@@ -669,10 +669,10 @@ fn compose_body(
     } else {
         GUIDANCE_WITHOUT_TOOLS
     };
-    body["instructions"] = Value::String(with_guidance(
-        body.get("instructions").and_then(Value::as_str),
-        guidance,
-    ));
+    // Guidance is Mixin's own text: hand it over separately so a provider that
+    // replaces the client system prompt keeps it while passthrough providers
+    // receive the historical merged `instructions` value.
+    body[super::INTERNAL_INSTRUCTIONS_FIELD] = Value::String(guidance.to_owned());
     if let Some(object) = body.as_object_mut() {
         object.remove("previous_response_id");
     }

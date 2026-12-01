@@ -249,6 +249,22 @@ impl GatewayExecutor {
             .ok_or_else(|| GatewayError::BadRequest(format!("model is not routable: {model}")))
     }
 
+    /// System prompt the routed provider sends instead of the client's, when
+    /// its policy replaces it. Used by estimates that must count what actually
+    /// leaves the gateway.
+    pub(crate) fn provider_system_prompt(&self, model: &str) -> Option<&'static str> {
+        let resolved = self.providers.resolve_native_model(model)?;
+        match resolved
+            .provider
+            .endpoint_for_model(resolved.upstream_model_id)
+            .policy
+            .system_prompt
+        {
+            crate::provider::SystemPromptPolicy::Replace(prompt) => Some(prompt),
+            crate::provider::SystemPromptPolicy::Passthrough => None,
+        }
+    }
+
     pub(crate) fn web_search_enabled_for_custom_request(&self, body: &serde_json::Value) -> bool {
         let model = body
             .get("model")

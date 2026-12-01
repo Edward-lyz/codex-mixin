@@ -869,3 +869,145 @@ async fn agy_mixed_tools_complete() {
     assert!(output.contains("response.completed"), "{output}");
     assert!(!output.contains("response.failed"), "{output}");
 }
+
+#[tokio::test]
+async fn agy_replaces_client_system_prompt() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1internal:streamGenerateContent", post(
+            |axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+             axum::Json(body): axum::Json<Value>| async move {
+                requests.lock().unwrap().push(body);
+                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
+                    .unwrap()
+            }
+        ))
+        .with_state(requests.clone());
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Agy.create("agy-prompt", "fixture-key");
+    provider.base_url = spawn_router(app).await;
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-3.8-flash-high".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
+    let gateway = spawn_gateway_with_config(GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "gemini-3.8-flash-high-agy-prompt",
+            "stream": true,
+            "instructions": "CLIENT-INSTRUCTIONS-MARKER",
+            "input": [
+                {"type": "message", "role": "system", "content": "CLIENT-SYSTEM-MARKER"},
+                {"type": "message", "role": "developer", "content": "CLIENT-DEVELOPER-MARKER"},
+                {"type": "message", "role": "user", "content": "hello"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let output = response.text().await.unwrap();
+    assert!(output.contains("response.completed"), "{output}");
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let request = &reqs[0]["request"];
+    let parts = request["systemInstruction"]["parts"]
+        .as_array()
+        .expect("systemInstruction must be an array of parts");
+    assert_eq!(parts.len(), 1, "client system parts must collapse to one");
+    let prompt = parts[0]["text"].as_str().unwrap_or_default();
+    assert!(
+        prompt.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI assistant"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("<USER_REQUEST>"), "{prompt}");
+    let wire = reqs[0].to_string();
+    assert!(!wire.contains("CLIENT-INSTRUCTIONS-MARKER"), "{wire}");
+    assert!(!wire.contains("CLIENT-SYSTEM-MARKER"), "{wire}");
+    assert!(!wire.contains("CLIENT-DEVELOPER-MARKER"), "{wire}");
+    assert_eq!(request["contents"].as_array().unwrap().len(), 1);
+    assert_eq!(request["contents"][0]["parts"][0]["text"], "hello");
+}
+
+#[tokio::test]
+async fn agy_keeps_internal_instructions_after_system_prompt_replacement() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/v1internal:streamGenerateContent", post(
+            |axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+             axum::Json(body): axum::Json<Value>| async move {
+                requests.lock().unwrap().push(body);
+                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"title\\\":\\\"T\\\",\\\"description\\\":\\\"D\\\"}\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
+                    .unwrap()
+            }
+        ))
+        .with_state(requests.clone());
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Agy.create("agy-title", "fixture-key");
+    provider.base_url = spawn_router(app).await;
+    provider.codex_thread_title_model = Some("gemini-3.8-flash-high".to_owned());
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-3.8-flash-high".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
+    let gateway = spawn_gateway_with_config(GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header(
+            "x-codex-turn-metadata",
+            r#"{"thread_source":"thread_title"}"#,
+        )
+        .json(&json!({
+            "model": "gemini-3.8-flash-high-agy-title",
+            "stream": true,
+            "instructions": "CLIENT-INSTRUCTIONS-MARKER",
+            "input": [
+                {"type": "message", "role": "developer", "content": "CLIENT-DEVELOPER-MARKER"},
+                {"type": "message", "role": "user", "content": "summarize the thread"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let output = response.text().await.unwrap();
+    assert!(output.contains("response.completed"), "{output}");
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let request = &reqs[0]["request"];
+    let parts = request["systemInstruction"]["parts"]
+        .as_array()
+        .expect("systemInstruction must be an array of parts");
+    assert_eq!(
+        parts.len(),
+        2,
+        "packaged prompt then Mixin guidance: {}",
+        reqs[0]
+    );
+    let prompt = parts[0]["text"].as_str().unwrap_or_default();
+    assert!(
+        prompt.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI assistant"),
+        "{prompt}"
+    );
+    let guidance = parts[1]["text"].as_str().unwrap_or_default();
+    assert!(guidance.contains("For this metadata task"), "{guidance}");
+    assert!(guidance.contains("Follow this JSON schema"), "{guidance}");
+    let wire = reqs[0].to_string();
+    assert!(!wire.contains("CLIENT-INSTRUCTIONS-MARKER"), "{wire}");
+    assert!(!wire.contains("CLIENT-DEVELOPER-MARKER"), "{wire}");
+}

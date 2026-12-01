@@ -103,11 +103,9 @@ pub(super) fn inject_fusion_analysis(body: &mut Value, analysis: &str, panels: &
         }]);
     }
     if let Some(input) = input.as_array_mut() {
-        input.push(json!({
-            "type":"message",
-            "role":"developer",
-            "content":[{"type":"input_text","text":content}]
-        }));
+        // Marked as Mixin-injected: providers that replace the client system
+        // prompt still deliver this advisory block.
+        input.push(crate::gateway::internal_message("developer", content));
     }
 }
 
