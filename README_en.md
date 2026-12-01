@@ -42,6 +42,7 @@
   - **Failover**: Automatically switches across 1–4 fallback models when the source model errors before output (including exhausted quota) or produces nothing for 30 seconds;
   - **Fusion**: Runs 1–8 models in parallel, lets a judge model review, and produces a revised final reply;
   - **Schedule**: Routes requests by local time across 1–24 time slots. [Model routing details →](docs/model-routing.md)
+- **Extend providers with Pi plugins**: Directly reuse extension plugins from the Pi plugin marketplace (such as `pi-provider-workbuddy`) to add new model providers; synced models work alongside built-in presets in routing, usage tracking, and all connected agents (requires Node.js 22.19+).
 - **Context engine and per-reply usage**: Optional 3-tier context compression keeps the latest 10,000 tokens verbatim while letting the model search and restore earlier archived messages on demand; tracks tokens, cache hits, TTFT, and throughput for the latest 100,000 replies with menu bar / tray quota display. [Context engine details →](docs/context-engine.md)
 - **Minimal overhead, zero telemetry**: The background gateway uses **6.6 MiB** idle and **24.8 MiB** under 40 concurrent 1M-token requests. Listens on `127.0.0.1` by default with no analytics, tracking, or crash reporting; credentials and archives stay local, and Pi plugins launch with `PI_TELEMETRY=0`.
 
