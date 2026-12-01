@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 mod alma;
 mod aside;
 mod cindy;
+mod crommacode;
 mod dotenv;
 mod engine;
 mod hanako;
