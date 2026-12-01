@@ -40,6 +40,7 @@ pub enum DesktopApp {
     Hanako,
     Alma,
     Cindy,
+    CrommaCode,
 }
 
 impl DesktopApp {
@@ -68,6 +69,7 @@ impl DesktopApp {
         Self::Hanako,
         Self::Alma,
         Self::Cindy,
+        Self::CrommaCode,
     ];
 
     fn names(self) -> &'static [&'static str] {
@@ -104,6 +106,7 @@ impl DesktopApp {
             Self::Hanako => &["Hanako"],
             Self::Alma => &["Alma"],
             Self::Cindy => &["Cindy", "CindyGlobal"],
+            Self::CrommaCode => &["CrommaCode", "Cromma Code"],
         }
     }
 
@@ -128,6 +131,7 @@ impl DesktopApp {
                 "cindy",
                 "cindyglobal",
             ],
+            Self::CrommaCode => &["ai.cromma.bees"],
             // LaunchServices also resolves registered application names;
             // GIO and Windows expose the native display names directly.
             _ => &[],

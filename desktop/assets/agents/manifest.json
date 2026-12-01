@@ -253,5 +253,10 @@
     "file": "cindy.png",
     "template": false,
     "source": "magpie/internal/gui/assets/icons/cindy.png"
+  },
+  "crommacode": {
+    "file": "crommacode.png",
+    "template": false,
+    "source": "CrommaCode application icon"
   }
 }

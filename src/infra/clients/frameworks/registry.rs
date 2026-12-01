@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::clients::IntegrationStatus;
 
-use super::{FrameworkModel, alma, aside, cindy, hanako, zed};
+use super::{FrameworkModel, alma, aside, cindy, crommacode, hanako, zed};
 
 #[derive(Clone, Copy)]
 pub struct NativeAppDriver {
@@ -128,6 +128,12 @@ const CINDY_DRIVER: NativeAppDriver = NativeAppDriver {
     remove: cindy::remove,
 };
 
+const CROMMACODE_DRIVER: NativeAppDriver = NativeAppDriver {
+    status: crommacode::status,
+    install: crommacode::install,
+    remove: crommacode::remove,
+};
+
 const ALMA_DRIVER: NativeAppDriver = NativeAppDriver {
     status: alma::status,
     install: alma::install,
@@ -193,6 +199,7 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema("atomcode", "AtomCode"),
     FrameworkSpec::native_app("alma", "Alma", ALMA_DRIVER, false),
     FrameworkSpec::native_app("cindy", "Cindy", CINDY_DRIVER, true),
+    FrameworkSpec::native_app("crommacode", "CrommaCode", CROMMACODE_DRIVER, true),
 ];
 
 pub fn spec(id: &str) -> anyhow::Result<&'static FrameworkSpec> {

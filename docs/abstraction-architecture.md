@@ -149,7 +149,7 @@ sequenceDiagram
 
 - **两类 Agent 各自单表声明**：
   - **内置 Agent**（`codex`、`claude`、`claude-desktop`、`dsh`、`opencode`、`pi`）：由 `src/app/agents.rs` 的 `AGENTS: [AgentManifest; 6]` 统一声明 `id`、`name`、`disconnect_detail` 与 `check_managed` 函数指针，`integration_status` 直接分派，不再在状态查询里写 `match id`。
-  - **框架 Agent**（44 个，含声明式 Schema、原生桌面 App、厂商原生模型管理器）：由 `src/infra/clients/frameworks/registry.rs` 的 `FRAMEWORKS: &[FrameworkSpec]` 统一声明显示名、驱动类型（`FrameworkKind`）、可变字段（`free_fields`）、启动要求（`launch_required` / `client_auth_launch_required`）与断开前是否撤销 API key（`revoke_key_before_remove`）。
+  - **框架 Agent**（46 个，含声明式 Schema、原生桌面 App、厂商原生模型管理器）：由 `src/infra/clients/frameworks/registry.rs` 的 `FRAMEWORKS: &[FrameworkSpec]` 统一声明显示名、驱动类型（`FrameworkKind`）、可变字段（`free_fields`）、启动要求（`launch_required` / `client_auth_launch_required`）与断开前是否撤销 API key（`revoke_key_before_remove`）。
 - **核心引擎保持独立**：`src/infra/clients/frameworks/engine.rs` 继续专注声明式 JSON/TOML/YAML patch、journal 记录、恢复与漂移检测；Codex 断开继续保留“直接重置为 `model_provider = "openai"` 并归一历史 provider”的特殊契约。
 
 ### 2. UML 类图
@@ -207,7 +207,7 @@ classDiagram
     CliAgents --> AgentManifest : built-in agents
     CliAgents --> FrameworkSpec : framework metadata & flags
     FrameworkSpec ..> FrameworkEngine : Schema / NativeVendorModels
-    FrameworkSpec ..> NativeAppDriver : NativeApp (zed, aside, cindy, alma, hanako)
+    FrameworkSpec ..> NativeAppDriver : NativeApp (zed, aside, cindy, alma, hanako, crommacode)
 ```
 
 ### 3. 开发规则

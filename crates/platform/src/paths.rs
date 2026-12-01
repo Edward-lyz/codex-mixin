@@ -93,6 +93,15 @@ pub fn framework_app_root() -> anyhow::Result<PathBuf> {
     }
 }
 
+pub fn crommacode_provider_path() -> anyhow::Result<PathBuf> {
+    let root = match std::env::var_os("BEES_HOME").filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir_required()?.join(".cromma-bees"),
+    };
+    anyhow::ensure!(root.is_absolute(), "BEES_HOME must be an absolute path");
+    Ok(root.join("model-providers.json"))
+}
+
 pub fn reasonix_home() -> anyhow::Result<PathBuf> {
     if std::env::var_os("REASONIX_HOME").is_some() {
         return framework_home_path("REASONIX_HOME", ".reasonix");

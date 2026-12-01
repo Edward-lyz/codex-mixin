@@ -325,6 +325,10 @@ const SPECS: [AgentSpec; AGENT_VERSION_IDS.len()] = [
         desktop_app: Some(DesktopApp::Cindy),
         ..agent_spec("cindy", None, &[], &[])
     },
+    AgentSpec {
+        desktop_app: Some(DesktopApp::CrommaCode),
+        ..agent_spec("crommacode", Some("crommacode"), &[], &[])
+    },
 ];
 
 /// Common static spec shape; empty package lists mean no verified updater.
