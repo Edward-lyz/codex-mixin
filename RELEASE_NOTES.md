@@ -1,4 +1,24 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.2
+
+Codex Mixin 现通过官方 CLI 会话恢复与终端桥接转发个人 Antigravity 与 Claude Code 请求，支持 Pi 运行时及下载源管理，并恢复桌面端自动更新。
+
+### 特性新增
+
+- **Antigravity 个人账号会话恢复**。个人 OAuth 文本请求改为将消息历史、系统指令与工具调用写入临时会话库，再通过官方 `agy --resume` 恢复执行并流式回传；图片、独立联网搜索及显式参数等场景继续走 Gemini HTTP 路径。
+- **Pi 运行时升级与下载源配置**。桌面端与 CLI（`codex-mixin plugin upgrade-runtime`、`codex-mixin plugin registry`）支持读取已安装 Pi 版本、检查可用更新、手动或自动升级运行时，并切换 npm 下载源。
+
+### 体验优化
+
+- **桌面端静默自动更新**。后台检测到新版本后自动下载，并在主窗口隐藏且无未保存草稿、网关空闲满 30 分钟时自动重启完成更新。
+- **Claude Code 会话桥接**。优化工具桥接与历史会话恢复流程，客户端工具调用往返更稳定。
+- **配置兼容迁移与文档精简**。移除已下线的 `agy-business` 预设，加载包含该预设的旧配置时自动跳过并停用关联路由；精简中英文 README，突出官方 CLI 会话桥接与 Pi 插件扩展亮点。
+
+### BUG 修复
+
+- 修复 Homebrew Cask 在 macOS 上因版本限制与独立 CLI 冲突导致无法安装桌面端的问题。
+- 修复 Pi 插件状态读取编译期常量而非实际已安装 Pi 版本的问题。
+
 ## v1.0.1
 
 Codex Mixin 现可为 Antigravity 桌面应用提供第三方模型，并新增 Pi 插件支持和桌面用量图表。
@@ -472,6 +492,26 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.2
+
+Codex Mixin 現透過官方 CLI 工作階段恢復與終端橋接轉送個人 Antigravity 與 Claude Code 請求，支援 Pi 執行環境與下載源管理，並恢復桌面端自動更新。
+
+### 新增功能
+
+- **Antigravity 個人帳號工作階段恢復**。個人 OAuth 純文字請求改為將訊息歷史、系統指令與工具呼叫寫入暫存工作階段庫，再透過官方 `agy --resume` 恢復執行並串流回傳；圖片、獨立聯網搜尋及明確參數等情境繼續使用 Gemini HTTP 路徑。
+- **Pi 執行環境升級與下載源設定**。桌面端與 CLI（`codex-mixin plugin upgrade-runtime`、`codex-mixin plugin registry`）支援讀取已安裝的 Pi 版本、檢查可用更新、手動或自動升級執行環境，並切換 npm 下載源。
+
+### 體驗最佳化
+
+- **桌面端靜默自動更新**。背景偵測到新版本後自動下載，並在主視窗隱藏且無未儲存草稿、閘道閒置滿 30 分鐘時自動重新啟動完成更新。
+- **Claude Code 工作階段橋接**。最佳化工具橋接與歷史工作階段恢復流程，用戶端工具呼叫往返更穩定。
+- **設定相容遷移與文件精簡**。移除已下線的 `agy-business` 預設，載入包含該預設的舊設定時自動略過並停用關聯路由；精簡中英文 README，突顯官方 CLI 工作階段橋接與 Pi 外掛擴充亮點。
+
+### 問題修正
+
+- 修正 Homebrew Cask 在 macOS 上因版本限制與獨立 CLI 衝突導致無法安裝桌面端的問題。
+- 修正 Pi 外掛狀態讀取編譯期常數而非實際已安裝 Pi 版本的問題。
+
 ## v1.0.1
 
 Codex Mixin 現可為 Antigravity 桌面應用程式提供第三方模型，並新增 Pi 外掛支援和桌面用量圖表。
@@ -945,6 +985,26 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.2
+
+Codex Mixin now forwards personal Antigravity and Claude Code requests via official CLI session resume and terminal bridging, adds Pi runtime upgrade and npm registry management, and restores automatic desktop updates.
+
+### New features
+
+- **Personal Antigravity session resume.** Personal OAuth text requests now write prior messages, system instructions, and tool round trips to a temporary session store and resume via the official `agy --resume` CLI; image inputs, standalone Google Search, and explicit generation parameters continue via Gemini HTTP.
+- **Pi runtime upgrades and npm registry configuration.** The desktop console and CLI (`codex-mixin plugin upgrade-runtime`, `codex-mixin plugin registry`) now read the installed Pi version, check for updates, support manual and automatic runtime upgrades, and configure the npm download registry.
+
+### Improvements
+
+- **Automatic desktop updates.** Background update checks download new releases automatically and restart to apply them once windows are hidden with no unsaved drafts and the gateway has been idle for 30 minutes.
+- **Claude Code session bridge.** Refined tool registration and conversation history resumption for steadier client tool round trips.
+- **Legacy config migration and streamlined README.** Retired the `agy-business` preset—existing configs skip it and disable affected routes cleanly—and streamlined the READMEs around CLI resume bridging and Pi plugin marketplace providers.
+
+### Bug fixes
+
+- Fixed Homebrew Cask installation failures on macOS caused by macOS version constraints and formula conflict declarations.
+- Fixed Pi status reporting a compile-time constant instead of the actual installed Pi runtime version.
+
 ## v1.0.1
 
 Codex Mixin now connects third-party models to the Antigravity desktop app and adds Pi plugin support and desktop usage charts.
