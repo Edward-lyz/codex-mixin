@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/assets/banner.jpg" alt="Codex Mixin">
+  <img src="docs/assets/app-icon.png" width="88" alt="Codex Mixin Logo">
 </p>
 
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>Use any model in official Codex and 50 other coding agents</b><br>
-  A local model gateway written in Rust: minimal overhead, zero telemetry, and your data stays on your machine
+  <b>Use any model in official Codex and 51 coding agents</b><br>
+  A local model gateway written in Rust · Multi-protocol translation · Smart routing · Minimal overhead · Zero telemetry
 </p>
 
 <p align="center">
@@ -19,178 +19,65 @@
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
 
-<table>
-  <tr>
-    <td width="25%" valign="top"><b>Minimal overhead</b><br><sub>6.6 MiB idle in the background, 24.8 MiB with 40 concurrent 1M-token requests</sub></td>
-    <td width="25%" valign="top"><b>Zero telemetry</b><br><sub>No analytics, tracking, or crash reporting. Requests go only to the providers you configure</sub></td>
-    <td width="25%" valign="top"><b>Model routing and fusion</b><br><sub>Failover, multi-model fusion, and scheduled routes behind a single model name</sub></td>
-    <td width="25%" valign="top"><b>Plugin providers</b><br><sub>10 built-in presets plus custom endpoints, and Pi plugins for new providers</sub></td>
-  </tr>
-</table>
-
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="1000" alt="Codex Mixin failover routing with a primary model and ordered fallbacks"></a>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#interface">Interface</a> ·
+  <a href="#providers-and-agents">Providers & Agents</a> ·
+  <a href="#resource-usage">Resource Usage</a> ·
+  <a href="#documentation-and-license">Docs & License</a>
 </p>
 
 <p align="center">
-  <a href="#core-capabilities">Core Capabilities</a> ·
-  <a href="#resource-usage">Resource Usage</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#interface">Interface</a> ·
-  <a href="#providers">Providers</a> ·
-  <a href="#agent-integrations">Agents</a> ·
-  <a href="#documentation">Docs</a> ·
-  <a href="#faq">FAQ</a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin failover routing with a primary model and ordered fallbacks"></a>
 </p>
 
 ---
 
-## Core Capabilities
+## Highlights
 
-Codex Mixin runs on your machine, between your agents and your model providers. It converts requests and streaming responses across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini, including reasoning content and tool calls. The macOS, Windows, and Linux desktop apps share the same Rust gateway core with the CLI and web panel.
+- **Official Codex stays intact**: Connect Codex in Official Account mode and your custom models join the official model picker alongside GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working, and disconnecting restores the official OpenAI defaults.
+- **Four-protocol local translation**: Translates requests and streaming responses—including reasoning content and tool calls—across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini. The macOS, Windows, and Linux desktop apps (GPUI), web panel, and CLI share one Rust gateway core.
+- **Visual routing and fusion (`auto/<name>`)**: Edit routes directly on a flow chart or with `codex-mixin route`:
+  - **Failover**: Automatically switches across 1–4 fallback models when the source model errors before output (including exhausted quota) or produces nothing for 30 seconds;
+  - **Fusion**: Runs 1–8 models in parallel, lets a judge model review, and produces a revised final reply;
+  - **Schedule**: Routes requests by local time across 1–24 time slots. [Model routing details →](docs/model-routing.md)
+- **Context engine and per-reply usage**: Optional 3-tier context compression keeps the latest 10,000 tokens verbatim while letting the model search and restore earlier archived messages on demand; tracks tokens, cache hits, TTFT, and throughput for the latest 100,000 replies with menu bar / tray quota display. [Context engine details →](docs/context-engine.md)
+- **Minimal overhead, zero telemetry**: The background gateway uses **6.6 MiB** idle and **24.8 MiB** under 40 concurrent 1M-token requests. Listens on `127.0.0.1` by default with no analytics, tracking, or crash reporting; credentials and archives stay local, and Pi plugins launch with `PI_TELEMETRY=0`.
 
-### Minimal overhead
-
-With the main window closed, only the background gateway keeps running. It uses 6.6 MiB of memory when idle and 24.8 MiB with 40 concurrent requests of 1,000,000 tokens each. Under the same load, Magpie uses 549.7 MiB and CC Switch 382.4 MiB. With the full desktop UI loaded, 40 concurrent requests add only 15 MiB over idle. See [Resource Usage](#resource-usage) for conditions and full data.
-
-### Zero telemetry, data stays local
-
-Codex Mixin contains no analytics, tracking, or crash reporting, and runs no servers of its own. Session archives, usage records, context-compression data, and provider credentials are stored in the local state directory. The gateway listens on `127.0.0.1` by default.
-
-Every outbound request the gateway makes is listed below. Each one serves a specific feature and carries no usage data:
+<details>
+<summary>View all outbound requests made by the gateway (zero usage data sent)</summary>
 
 | Destination | When |
 | --- | --- |
 | Model providers you add | Forwarding agent requests, refreshing model lists, testing connections, probing model capabilities |
-| `models.dev` | Filling in context windows, capabilities, and prices; falls back to a local cache or bundled snapshot |
-| GitHub | Checking for and downloading Codex Mixin updates; reading the official Codex model catalog; fetching the reference answer for Web Search probes |
+| `models.dev` | Filling in context windows, capabilities, and prices; falls back to local cache or bundled snapshot |
+| GitHub | Checking/downloading updates; reading the official Codex model catalog; fetching Web Search probe references |
 | npm registry (`registry.npmmirror.com` by default, configurable) or Homebrew | Installing and upgrading Pi plugins; checking and upgrading agent versions |
-| Community-run public DoH service | Only after you enable [ECH direct connection for official GPT](docs/ech-gpt.md) |
-| Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI, to download the sign-in component |
+| Community-run public DoH service | Only after enabling [ECH direct connection for official GPT](docs/ech-gpt.md) |
+| Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI |
 
-Pi plugin processes always start with `PI_TELEMETRY=0`.
-
-### Model routing and fusion: one model name, a group of models behind it
-
-Each route appears as an `auto/<name>` model that every connected client can pick from its model list. All three interfaces let you edit routes directly on a flow chart; the CLI uses `codex-mixin route`.
-
-| Route type | Behavior |
-| --- | --- |
-| Failover | When the source model errors before producing output (including exhausted quota), or produces nothing for 30 seconds, the gateway switches to 1–4 fallback models in order |
-| Fusion | 1–8 models answer in parallel, a judge model reviews, and a final model revises and replies |
-| Schedule | Requests go to different models by local time, across 1–24 time slots |
-
-See [Model routing](docs/model-routing.md) for triggers, limits, and coverage.
-
-### Extend providers with plugins
-
-Ten built-in provider presets cover OpenAI, Claude Code, DeepSeek, OpenRouter, Google Antigravity, Kiro, Amazon Bedrock, and more, and any compatible endpoint can be added as Custom. For providers beyond the presets, install a Pi plugin from Plugins → Marketplace, for example `pi-provider-workbuddy` for WorkBuddy China and International. Models synced by a plugin work like built-in ones: they can join routes, count toward usage, and are available to every connected agent. See [Providers](#providers) and [Use Pi plugins as providers](#use-pi-plugins-as-providers).
-
-### Official Codex stays intact
-
-Connect Codex in Official Account mode and your custom models join the official model picker, next to GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working. Connecting and disconnecting never touch the Codex session database or account state; after you disconnect, the Codex configuration returns to the official OpenAI defaults. See [Agent Integrations](#agent-integrations) for the other 50 agents.
-
-### Context engine: compress history, keep the originals restorable
-
-The gateway keeps an archive of original messages and a compressed view for each session. The model compresses older history itself through internal tools injected by the gateway, and searches or restores the originals when it needs them; the most recent 10,000 tokens always stay verbatim. Compression has three tiers, with rules ported from Billion Context.
-
-The engine is off by default. Enable it with `codex-mixin context config set --enabled true` or the console switch. See [Context engine](docs/context-engine.md) for supported request paths and every setting.
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="Context engine settings and session statistics in the desktop console"></a><br>
-      <sub><b>Console</b> · Sessions, compressions, tokens saved</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="docs/assets/context-engine-comparison.svg"><img src="docs/assets/context-engine-comparison.svg" alt="Built-in compaction compared with archived, tiered context management"></a><br>
-      <sub><b>Mechanism</b> · Built-in compaction vs. archived tiers</sub>
-    </td>
-  </tr>
-</table>
-
-### Usage, reply by reply
-
-The latest 100,000 replies are kept locally with tokens, cache hits, reasoning cost, first-token latency, and output speed for each one. Failed replies are recorded too. The menu bar and tray show provider quota directly.
-
----
-
-## Resource Usage
-
-On November 24, 2026, Codex Mixin 1.0.0, Magpie 0.1.4734, and CC Switch 4.0.40 were measured against a controlled local upstream on an Apple M2 with 16 GiB RAM and macOS 27.2. Each request contained 1,000,000 text tokens and two 1024 × 768 PNGs, at 0, 10, 20, and 40 concurrent requests.
-
-In **standard mode**, the full desktop UI was loaded and its window hidden:
-
-| Measurement | Codex Mixin | Magpie | CC Switch |
-| --- | ---: | ---: | ---: |
-| Idle memory | **160.9 MiB** | 182.5 MiB | 182.5 MiB |
-| 10 active requests | **164.9 MiB** | 390.3 MiB | 317.3 MiB |
-| 20 active requests | **167.7 MiB** | 397.3 MiB | 346.0 MiB |
-| 40 active requests | **175.6 MiB** | 637.6 MiB | 602.7 MiB |
-| CPU · 40 active requests | **1.492%** | 5.822% | 1.721% |
-
-<p align="center">
-  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/normal-en.svg"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/normal-en.svg" width="1000" alt="Standard mode physical memory and gateway CPU at 0, 10, 20, and 40 active requests"></a>
-</p>
-
-In **lightweight mode**, the main window was closed and the background service kept running. Magpie sampling began after its WebContent and GPU processes had both exited:
-
-| Measurement | Codex Mixin | Magpie | CC Switch |
-| --- | ---: | ---: | ---: |
-| Idle memory | **6.6 MiB** | 100.3 MiB | 30.2 MiB |
-| 10 active requests | **10.2 MiB** | 273.7 MiB | 140.2 MiB |
-| 20 active requests | **15.3 MiB** | 312.1 MiB | 299.0 MiB |
-| 40 active requests | **24.8 MiB** | 549.7 MiB | 382.4 MiB |
-| CPU · 40 active requests | 1.884% | 6.371% | **1.778%** |
-
-<p align="center">
-  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight-en.svg"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight-en.svg" width="1000" alt="Lightweight mode physical memory and gateway CPU at 0, 10, 20, and 40 active requests"></a>
-</p>
-
-Memory is the macOS physical footprint of the application process group; CPU is the single-core percentage for the gateway process and its waited-for children. Each value is the median of three consecutive 20-second window means. Each mode was measured in one ascending load run, so history and caches accumulated; all 210 requests in each run passed validation. The [benchmark report](docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md) contains the method, window ranges, raw samples, and validation data.
+</details>
 
 ---
 
 ## Quick Start
 
-### Install
+### Desktop App (Recommended)
 
-Download the package for your platform from [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest). You do not need Rust or a source build.
-
-The desktop app checks for updates automatically. You can also download and restart from Settings. macOS and Windows support background downloads and installation. The app waits for windows to close, drafts to be saved, and current operations to finish before restarting. If the gateway is running, it must be idle for at least 30 minutes. The app verifies updates with its built-in Ed25519 public key.
-
-| Platform | Install | Entry point |
-| --- | --- | --- |
-| macOS | Download the Apple Silicon or Intel `.dmg` and drag the app to Applications | Menu bar icon → Open Console |
-| Windows | Choose x86_64 or ARM64 (`aarch64`). Run `setup.exe` to install for your account, or extract the portable ZIP and run `Codex Mixin.exe` | System tray icon → Open Console |
-| Linux desktop | Extract the x86_64 or ARM64 `codex-mixin-app-*-linux-gnu.tar.gz` and run `./install.sh` | Application launcher → Codex Mixin |
-| Linux CLI | Extract `codex-mixin-cli-*-linux-musl.tar.gz` or install the `.deb`, then run `codex-mixin panel` | Open the address printed in the terminal |
+Download the package for your platform from [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) (macOS `.dmg`, Windows `setup.exe` or portable ZIP, Linux desktop `codex-mixin-app-*-linux-gnu.tar.gz` via `./install.sh`), or install on macOS with Homebrew:
 
 ```bash
-# Homebrew desktop app (macOS)
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
 brew install --cask edward-lyz/codex-mixin/codex-mixin
 ```
 
-For the standalone CLI on macOS or Linux, add the same tap and run `brew install --formula edward-lyz/codex-mixin/codex-mixin`. After switching to the desktop app, you can remove the standalone CLI with `brew uninstall --formula edward-lyz/codex-mixin/codex-mixin`.
+Open the console (menu bar / system tray → Open Console):
+1. Add a provider in **Providers** (API key or OAuth) and select the models you want;
+2. Connect installed clients in **Agents** (choose Official Account mode for Codex);
+3. Restart the client or open a new session and pick your model (disconnecting restores original configs).
 
-```bash
-# Docker: 8317 is the gateway, 8318 the control panel; get the panel URL and token from docker logs codex-mixin
-docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin
-```
-
-See [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) for system requirements, file names, and remote access.
-
-### Set up in the console
-
-1. On the Providers page, add a provider with an API key or OAuth sign-in.
-2. Select the models you want in the model list and save.
-3. On the Agents page, connect an installed client. For Codex, choose Official Account mode.
-4. Restart the client or open a new session, then pick a custom model in the model picker.
-
-To restore a client's original configuration, disconnect it on the same page.
-
-### Or use only the command line
+### CLI & Docker (Servers / Headless Linux)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts/install.sh | sh
@@ -200,14 +87,15 @@ codex-mixin service start
 curl http://127.0.0.1:8317/v1/models                      # a model list means it works
 ```
 
+- **Standalone CLI via Homebrew** (macOS / Linux): `brew install --formula edward-lyz/codex-mixin/codex-mixin`; run `codex-mixin panel` to manage via browser.
+- **Docker**: `docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin` (view the panel URL and token via `docker logs codex-mixin`).
+
 <details>
 <summary>Ports, remote access, and access keys</summary>
 
-The gateway listens only on `127.0.0.1:8317` by default. The Web panel listens on all interfaces on port 8318 and requires a token generated for each start. If a port is taken, either one falls back to a free port in 8000–9000.
+The gateway listens on `127.0.0.1:8317` by default; the web panel listens on all interfaces on port `8318` with a startup-generated token (falling back to a free port in `8000–9000` if busy).
 
-To let other devices reach the gateway, start it with `codex-mixin service start --bind 0.0.0.0:PORT`; the listen address is saved. When the gateway listens beyond localhost, its first start generates an `sk-` access key and prints it to the terminal. Requests from the local machine and private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10) need no key; any other source must send the key in the `Authorization: Bearer <key>` or `x-api-key` header, or the gateway returns 401. Manage multiple keys with `codex-mixin config keys list / create / revoke` or the Access Keys page of the control panel.
-
-See [Data and Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security) for the access boundaries.
+To expose the gateway beyond localhost, run `codex-mixin service start --bind 0.0.0.0:PORT`; the first non-localhost start generates an `sk-` access key. Local and private-network requests need no key, while external callers must send `Authorization: Bearer <key>` or `x-api-key`. Manage keys with `codex-mixin config keys` or the Access Keys page. See [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) and [Data and Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security).
 
 </details>
 
@@ -215,7 +103,7 @@ See [Data and Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-
 
 ## Interface
 
-The macOS, Windows, and Linux desktop apps share a GPUI interface, so the layout and workflows are consistent across all three platforms. Use the console to manage providers and models, connect agents, review usage, and configure the context engine and routing. The CLI and web panel can also manage the gateway.
+The macOS, Windows, and Linux desktop apps share one GPUI interface with feature parity across the web panel and CLI.
 
 <table>
   <tr>
@@ -225,63 +113,46 @@ The macOS, Windows, and Linux desktop apps share a GPUI interface, so the layout
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agents page showing installed client versions and connection toggles"></a><br>
-      <sub><b>Agents</b> · Installed versions and connection status</sub>
+      <sub><b>Agents</b> · Installed versions and one-click integration</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="Usage page showing daily token trends and per-model statistics"></a><br>
-      <sub><b>Usage</b> · Request counts, token trends, and model statistics</sub>
+      <sub><b>Usage</b> · Token trends, cache hits, and TTFT</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Settings.png"><img src="docs/assets/APP-Console-Settings.png" alt="Settings page showing app updates, gateway controls, configuration backups, and diagnostics"></a><br>
-      <sub><b>Settings</b> · Gateway, app updates, and configuration backups</sub>
+      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="Context engine settings and session statistics in the desktop console"></a><br>
+      <sub><b>Context</b> · Tiered compression and token savings</sub>
     </td>
   </tr>
 </table>
 
-More screens are in the [Product Tour](https://github.com/Edward-lyz/codex-mixin/wiki/Product-Tour).
-
 ---
 
-## Providers
+## Providers and Agents
 
-Choose one of these presets when adding a provider, or Custom for any other compatible endpoint. After adding one, you can test the connection, refresh the model list, and probe Reasoning, Function Calling, Tool Search, and Web Search support. Probing sends real requests and may consume quota.
-
-For multiple OAuth accounts, give each additional account a distinct ID, for example `codex-mixin --no-tui providers add --preset openai --id work --name Work` or `codex-mixin --no-tui providers add --preset agy --id agy-2`. Add `--reauthorize` to sign in again. Model slugs include the ID, such as `gpt-5.5-work`. For an independent Claude Code account, obtain a token with `claude setup-token`, then use `--preset claude-code --id work-claude --key @env:CLAUDE_SETUP_TOKEN`.
+### Built-in Presets & Pi Plugins
 
 | Preset | Provider | Upstream protocol | Authentication |
 | --- | --- | --- | --- |
 | `openai` | OpenAI | OpenAI Responses | ChatGPT OAuth |
-| `claude-code` | Claude Code | Anthropic Messages | Reuses the local Claude Code login and calls the official `claude` through the built-in PTY/ConPTY bridge |
-| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages; GPT models use OpenAI Responses | API key |
+| `claude-code` | Claude Code | Anthropic Messages | Local login via built-in PTY/ConPTY bridge to `claude` (or `setup-token`) |
+| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API key |
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API key |
 | `deepseek` | DeepSeek | OpenAI Responses | API key |
 | `agy` | Google Antigravity | Gemini | Google OAuth |
-| `kiro` | Kiro | Anthropic Messages | Reuses the local Kiro / `kiro-cli` login |
-| `opencode-go` | OpenCode Go | OpenAI Responses | API key, with a session affinity header |
+| `kiro` | Kiro | Anthropic Messages | Reuses local Kiro / `kiro-cli` login |
+| `opencode-go` | OpenCode Go | OpenAI Responses | API key (with session affinity header) |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS access key |
 | `custom` | Any compatible endpoint | OpenAI Responses (default) | Custom headers and key |
 
-The Claude Code subscription reuses your local login and runs the official interactive `claude` through a built-in PTY/ConPTY bridge, with streaming output, MCP tool round trips, and in-process session reuse. This path requires Claude Code to be installed, and stream capture depends on its Bun runtime; an incompatible runtime produces an explicit error.
+- **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
+- **Pi plugins** (requires Node.js 22.19+): Install provider plugins such as `pi-provider-workbuddy` under **Plugins → Marketplace**, sign in, and click **Sync Models**—synced models work in routes and usage tracking like built-in providers.
 
-### Use Pi plugins as providers
+### 51 Supported Agents
 
-Codex Mixin 1.0.1 can add model providers registered by Pi plugins to the gateway. Running plugins requires Node.js 22.19 or later. For example, `pi-provider-workbuddy` adds models from WorkBuddy's China and global services.
-
-1. In the desktop console or web panel, open Plugins → Marketplace and install `pi-provider-workbuddy`.
-2. Open the plugin from Installed. Sign in to the provider if required, then select Sync Models.
-3. Find the synced models under Providers. Connect a client from Agents to use the models through the gateway.
-
-<p align="center">
-  <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" width="1000" alt="WorkBuddy provider plugin details and Sync Models button in the Codex Mixin desktop app"></a>
-</p>
-
----
-
-## Agent Integrations
-
-51 agents are supported. 48 of them use custom models through the gateway, and disconnecting restores the managed fields while keeping unrelated configuration. Cursor CLI, Copilot CLI, and Devin manage vendor-native models through vendor accounts. Prerequisites for each client are in the [Agent contracts](docs/agent-integration-contracts.md).
+**48 agents** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites.
 
 <details>
 <summary>Show all 51 agents</summary>
@@ -519,71 +390,28 @@ Codex Mixin 1.0.1 can add model providers registered by Pi plugins to the gatewa
 
 ---
 
-## Documentation
+## Resource Usage
 
-Guides live in the [GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki):
+Measured on Nov 24, 2026 (Apple M2, 16 GiB RAM, macOS 27.2) comparing Codex Mixin 1.0.0, Magpie 0.1.4734, and CC Switch 4.0.40 under concurrent requests of 1,000,000 text tokens + two 1024×768 PNGs (physical footprint medians across three 20s windows):
 
-- [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) and [Quick Start](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start)
-- [Providers and models](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models)
-- [Client integrations](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations)
-- [Usage and quota](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota)
-- [Configuration backup and restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore)
-- [CLI reference](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference)
-- [Troubleshooting](https://github.com/Edward-lyz/codex-mixin/wiki/Troubleshooting) and [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
+| Mode · Metric | Codex Mixin | Magpie | CC Switch |
+| --- | ---: | ---: | ---: |
+| Lightweight (background only) · Idle memory | **6.6 MiB** | 100.3 MiB | 30.2 MiB |
+| Lightweight (background only) · 40 concurrent | **24.8 MiB** | 549.7 MiB | 382.4 MiB |
+| Standard (full desktop UI) · Idle memory | **160.9 MiB** | 182.5 MiB | 182.5 MiB |
+| Standard (full desktop UI) · 40 concurrent | **175.6 MiB** | 637.6 MiB | 602.7 MiB |
+| Standard (full desktop UI) · 40-concurrency CPU | **1.492%** | 5.822% | 1.721% |
 
-Design and mechanism documents live in the repository:
+<p align="center">
+  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight-en.svg"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight-en.svg" width="900" alt="Lightweight mode physical memory and gateway CPU at 0, 10, 20, and 40 active requests"></a>
+</p>
 
-- [Architecture and module boundaries](docs/architecture.md)
-- [Model routing](docs/model-routing.md)
-- [Long-context engine](docs/context-engine.md)
-- [Agent integration contracts](docs/agent-integration-contracts.md)
-- [Google Antigravity](docs/antigravity.md)
-- [ECH for official GPT (experimental)](docs/ech-gpt.md)
-- [Browser CORS allowlist](docs/cors.md)
-
-For version changes, see [RELEASE_NOTES.md](RELEASE_NOTES.md).
+Full 0/10/20/40-concurrency data, standard-mode charts, methodology, and validation logs are in the [benchmark report](docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md).
 
 ---
 
-## FAQ
+## Documentation and License
 
-<details>
-<summary>Can I keep ChatGPT sign-in and official GPT models?</summary>
-
-Yes. Connect Codex in Official Account mode. Custom models join the official model picker, while sign-in, session history, and mobile remote tasks remain available. Connecting and disconnecting do not change the Codex session database or account state. See [Client integrations](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations).
-
-</details>
-
-<details>
-<summary>Do all 51 agents use custom gateway models?</summary>
-
-48 support gateway configuration or native-app integration. Cursor CLI, Copilot CLI, and Devin manage vendor-native models through vendor accounts. Native applications and terminal launches have specific prerequisites; see the [Agent contracts](docs/agent-integration-contracts.md).
-
-</details>
-
-<details>
-<summary>How do I use the panel on a remote Linux machine?</summary>
-
-Extract the release archive and run `./codex-mixin panel`. Keep the process running and open the printed address using a reachable host address. The panel listens on all interfaces on port 8318 (falling back to a free port in 8000–9000 if taken) and requires the token generated at startup. See [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) and [Data and Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security).
-
-</details>
-
-<details>
-<summary>Does the context engine compress every request?</summary>
-
-It is off by default. When enabled, it requires a session ID and a supported request path: Responses and mappable native Anthropic Messages content can enter the shared loop; hosted tools and native content that cannot be mapped faithfully pass through. See [Context engine](docs/context-engine.md).
-
-</details>
-
-<details>
-<summary>Are exported backups encrypted?</summary>
-
-No. Backups contain API keys and use Base64 encoding. Treat them as credentials. See [Configuration backup and restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore).
-
-</details>
-
----
-
-## License
-
-Codex Mixin is licensed under [CC BY-NC 4.0](LICENSE): you may use, modify and redistribute it with attribution, but not for commercial purposes. Contact the author for commercial licensing. Third-party notices are in [NOTICE](NOTICE).
+- **Guides ([GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki))**: [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) · [Quick Start](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start) · [Providers & Models](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models) · [Client Integrations](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations) · [Usage & Quota](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota) · [Backup & Restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [CLI Reference](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference) · [Data & Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
+- **Design & specs**: [Architecture](docs/architecture.md) · [Model routing](docs/model-routing.md) · [Context engine](docs/context-engine.md) · [Agent contracts](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [ECH for official GPT](docs/ech-gpt.md) · [CORS allowlist](docs/cors.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
+- **License**: [CC BY-NC 4.0](LICENSE) (non-commercial use; contact the author for commercial licensing). Third-party notices are in [NOTICE](NOTICE).

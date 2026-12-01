@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/assets/banner.jpg" alt="Codex Mixin">
+  <img src="docs/assets/app-icon.png" width="88" alt="Codex Mixin Logo">
 </p>
 
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>让官方 Codex 和 50 款 Agent 用上任何模型</b><br>
-  Rust 编写的本地模型网关：极低开销，零遥测，数据只留在本机
+  <b>让官方 Codex 和 51 款 Coding Agent 用上任何模型</b><br>
+  Rust 编写的本地模型网关 · 多协议转换 · 智能路由 · 极低开销 · 零遥测
 </p>
 
 <p align="center">
@@ -19,176 +19,65 @@
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
 
-<table>
-  <tr>
-    <td width="25%" valign="top"><b>极低开销</b><br><sub>后台空闲 6.6 MiB，40 路 1M token 并发请求 24.8 MiB</sub></td>
-    <td width="25%" valign="top"><b>零遥测</b><br><sub>没有统计、埋点和崩溃上报，请求只发往你配置的供应商</sub></td>
-    <td width="25%" valign="top"><b>模型路由与融合</b><br><sub>故障转移、多模型融合、定时路由，对外只是一个模型名</sub></td>
-    <td width="25%" valign="top"><b>插件扩展供应商</b><br><sub>10 个内置预设与自定义端点，另可安装 Pi 插件接入新供应商</sub></td>
-  </tr>
-</table>
-
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="1000" alt="Codex Mixin 路由页的故障转移配置，显示入口模型与备用顺序"></a>
+  <a href="#核心亮点">核心亮点</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#界面">界面</a> ·
+  <a href="#供应商与-agent">供应商与 Agent</a> ·
+  <a href="#资源占用">资源占用</a> ·
+  <a href="#文档与许可">文档与许可</a>
 </p>
 
 <p align="center">
-  <a href="#核心能力">核心能力</a> ·
-  <a href="#资源占用">资源占用</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#界面">界面</a> ·
-  <a href="#供应商">供应商</a> ·
-  <a href="#agent-接入">Agent 接入</a> ·
-  <a href="#文档">文档</a> ·
-  <a href="#faq">FAQ</a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin 路由页的故障转移配置，显示入口模型与备用顺序"></a>
 </p>
 
 ---
 
-## 核心能力
+## 核心亮点
 
-Codex Mixin 运行在本机，位于 Agent 与模型供应商之间。它在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 四种协议之间转换请求与流式响应，包括思考内容和工具调用。macOS、Windows 和 Linux 桌面应用与 CLI、Web 面板共用同一套 Rust 网关核心。
+- **官方 Codex 无损共存**：以「官方账号模式」接入后，自定义模型直接并入官方模型选择器，与 GPT 并列；ChatGPT 登录、历史会话、移动端远程任务和语音照常可用，断开即恢复官方默认配置。
+- **四协议本地互转**：在 OpenAI Responses、Chat Completions、Anthropic Messages 与 Gemini 之间转换请求和流式响应（含思考内容与工具调用）。macOS、Windows、Linux 桌面端（GPUI）、Web 面板与 CLI 共用同一套 Rust 网关核心。
+- **可视化模型路由与融合**：每条路由对外暴露为 `auto/<名称>` 模型，支持三端流程图编辑与 `codex-mixin route`：
+  - **故障转移**：原模型输出前报错（含额度用尽）或 30 秒无输出时，按顺序切换 1–4 个备用模型；
+  - **多模型融合**：1–8 个模型并行作答，裁判模型评审，最终模型修改并回复；
+  - **定时路由**：按本地时间分 1–24 个时段路由到不同模型。[详见模型路由 →](docs/model-routing.md)
+- **上下文引擎与逐次用量**：可选的三级分层压缩始终保留最近 10,000 tokens 原文，更早历史由模型按需检索或恢复原消息；本地记录最近 100,000 次回复的 Token、缓存命中、首字延迟和输出速度，并在菜单栏／托盘展示额度。[详见上下文引擎 →](docs/context-engine.md)
+- **极低开销，本地零遥测**：关闭窗口后后台网关空闲仅占 **6.6 MiB** 内存（40 路 1M-token 并发 **24.8 MiB**）；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报，凭据与归档只留在本机，Pi 插件固定 `PI_TELEMETRY=0`。
 
-### 极低开销
-
-关闭主窗口后，只有后台网关继续运行：空闲占用 6.6 MiB 内存，40 路并发、每路 1,000,000 token 的请求下为 24.8 MiB。同样条件下 Magpie 为 549.7 MiB，CC Switch 为 382.4 MiB。打开完整桌面界面时，40 路并发也只比空闲多 15 MiB。测量条件与完整数据见 [资源占用](#资源占用)。
-
-### 零遥测，数据只留在本机
-
-Codex Mixin 不包含任何统计、埋点或崩溃上报，也不运营自己的服务器。会话归档、用量记录、上下文压缩数据和供应商凭据都保存在本机状态目录。网关默认只监听 `127.0.0.1`。
-
-网关发起的全部外发请求如下，每一项都服务于具体功能，不携带使用数据：
+<details>
+<summary>查看网关全部外发请求（均服务于具体功能，不携带使用数据）</summary>
 
 | 目的地 | 触发时机 |
 | --- | --- |
 | 你添加的模型供应商 | 转发 Agent 请求、刷新模型列表、测试连接、探测模型能力 |
-| `models.dev` | 补全模型的上下文窗口、能力和价格；失败时使用本地缓存或内置快照 |
-| GitHub | 检查和下载 Codex Mixin 更新；读取官方 Codex 模型目录；探测 Web Search 能力时取参考答案 |
-| npm 源（默认 `registry.npmmirror.com`，可更换）或 Homebrew | 安装、升级 Pi 插件，查询或升级 Agent 版本 |
+| `models.dev` | 补全模型上下文窗口、能力与价格；失败时使用本地缓存或内置快照 |
+| GitHub | 检查与下载更新；读取官方 Codex 模型目录；探测 Web Search 能力时取参考答案 |
+| npm 源（默认 `registry.npmmirror.com`，可换）或 Homebrew | 安装、升级 Pi 插件，查询或升级 Agent 版本 |
 | 社区公益 DoH 服务 | 仅在手动开启 [官方 GPT 的 ECH 直连](docs/ech-gpt.md) 后 |
 | 百度 BOS | 仅在 Baidu OneAPI 配置 DUCX 登录时下载登录组件 |
 
-Pi 插件进程启动时固定设置 `PI_TELEMETRY=0`。
-
-### 模型路由与融合：一个模型名背后是一组模型
-
-每条路由对外是一个 `auto/<名称>` 模型，所有接入的客户端都能在模型列表里选到它。三端都可以直接在流程图上编辑路由，命令行使用 `codex-mixin route`。
-
-| 路由类型 | 行为 |
-| --- | --- |
-| 故障转移 | 原模型在输出前报错（包括额度用尽），或 30 秒内没有输出，按顺序切换到 1–4 个备用模型 |
-| 模型融合 | 1–8 个模型并行作答，裁判模型评审，最终模型修改并回复 |
-| 定时路由 | 按本地时间把请求交给不同模型，支持 1–24 个时段 |
-
-触发条件、上限与覆盖范围见 [模型路由](docs/model-routing.md)。
-
-### 插件扩展供应商
-
-内置 10 个供应商预设，覆盖 OpenAI、Claude Code、DeepSeek、OpenRouter、Google Antigravity、Kiro、Amazon Bedrock 等，任意兼容端点可用「自定义」接入。内置预设之外的供应商，可以在「插件」→「市场」安装 Pi 插件接入，例如用 `pi-provider-workbuddy` 接入 WorkBuddy 国内版和国际版。插件同步的模型与内置供应商的模型一样，可以加入路由、计入用量、提供给所有接入的 Agent。见 [供应商](#供应商) 和 [用 Pi 插件接入供应商](#用-pi-插件接入供应商)。
-
-### 官方 Codex 原样保留
-
-Codex 以「官方账号模式」接入后，自定义模型加入官方模型选择器，与 GPT 并列。ChatGPT 登录、历史会话、移动端远程任务和语音照常可用。接入和断开都不改动 Codex 的会话数据库与账号状态；断开后，Codex 配置恢复为官方 OpenAI 默认配置。其余 50 款 Agent 的接入方式见 [Agent 接入](#agent-接入)。
-
-### 上下文引擎：压缩历史，原文可恢复
-
-网关为每个会话保存原始消息归档和一份压缩视图。模型通过网关注入的内部工具自行压缩较早的历史，需要时检索或恢复原文；最近 10,000 tokens 始终保持原文。压缩分三级，规则移植自 Billion Context。
-
-引擎默认关闭，用 `codex-mixin context config set --enabled true` 或控制台开关启用。适用的请求路径与全部配置项见 [上下文引擎](docs/context-engine.md)。
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="桌面控制台中的上下文引擎设置与会话统计"></a><br>
-      <sub><b>控制台</b> · 会话数、压缩次数、节省的 Token</sub>
-    </td>
-    <td width="50%" align="center">
-      <a href="docs/assets/context-engine-comparison.svg"><img src="docs/assets/context-engine-comparison.svg" alt="内置压缩与归档式分层上下文管理的机制对比"></a><br>
-      <sub><b>机制示意</b> · 内置压缩与归档式分层管理</sub>
-    </td>
-  </tr>
-</table>
-
-### 用量逐次可查
-
-本地保留最近 100,000 次回复，记录每次的 Token、缓存命中、思考消耗、首字延迟和输出速度，失败的回复同样入账。菜单栏和托盘直接显示供应商额度。
-
----
-
-## 资源占用
-
-2026-11-24 在 Apple M2、16 GiB 内存、macOS 27.2 上，使用 Codex Mixin 1.0.0、Magpie 0.1.4734 和 CC Switch 4.0.40 连接本机受控上游。每个请求包含 1,000,000 文本 token 和两张 1024 × 768 PNG，分别测量 0、10、20、40 路并发。
-
-**标准模式**下加载完整桌面界面并隐藏窗口：
-
-| 测量项 | Codex Mixin | Magpie | CC Switch |
-| --- | ---: | ---: | ---: |
-| 空闲内存 | **160.9 MiB** | 182.5 MiB | 182.5 MiB |
-| 10 路活动请求 | **164.9 MiB** | 390.3 MiB | 317.3 MiB |
-| 20 路活动请求 | **167.7 MiB** | 397.3 MiB | 346.0 MiB |
-| 40 路活动请求 | **175.6 MiB** | 637.6 MiB | 602.7 MiB |
-| CPU · 40 路活动请求 | **1.492%** | 5.822% | 1.721% |
-
-<p align="center">
-  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/normal.png"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/normal.png" width="1000" alt="标准模式下 0、10、20、40 路活动请求的物理内存与网关 CPU 实测曲线"></a>
-</p>
-
-**轻量模式**下关闭主窗口并保留后台服务；Magpie 在 WebContent 和 GPU 进程均退出后开始采样：
-
-| 测量项 | Codex Mixin | Magpie | CC Switch |
-| --- | ---: | ---: | ---: |
-| 空闲内存 | **6.6 MiB** | 100.3 MiB | 30.2 MiB |
-| 10 路活动请求 | **10.2 MiB** | 273.7 MiB | 140.2 MiB |
-| 20 路活动请求 | **15.3 MiB** | 312.1 MiB | 299.0 MiB |
-| 40 路活动请求 | **24.8 MiB** | 549.7 MiB | 382.4 MiB |
-| CPU · 40 路活动请求 | 1.884% | 6.371% | **1.778%** |
-
-<p align="center">
-  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight.png"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight.png" width="1000" alt="轻量模式下 0、10、20、40 路活动请求的物理内存与网关 CPU 实测曲线"></a>
-</p>
-
-内存为应用进程组的 macOS 物理占用，CPU 为网关进程及其已等待子进程的单核占比；各值取三个连续 20 秒窗口均值的中位数。每种模式各进行一次逐档升压，历史和缓存会累积；每轮 210 条请求均通过校验。测量方法、各窗口范围、原始采样和校验数据见 [基准报告](docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md)。
+</details>
 
 ---
 
 ## 快速开始
 
-### 安装
+### 桌面端（推荐）
 
-从 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) 下载对应平台的发布包，无需安装 Rust 或从源码编译。桌面 App 会自动检查新版本，也可在「设置」里下载并重启。macOS 和 Windows 支持后台下载和安装。关闭窗口、保存草稿并完成当前操作后，运行中的网关空闲满 30 分钟才会自动重启 App。更新包用内置的 Ed25519 公钥校验签名。
-
-| 平台 | 安装 | 入口 |
-| --- | --- | --- |
-| macOS | 下载 Apple Silicon 或 Intel 的 `.dmg`，将 App 拖入「应用程序」 | 菜单栏图标 →「打开控制台…」 |
-| Windows | 选择 x86_64 或 ARM64（`aarch64`），运行 `setup.exe` 安装到当前用户，或解压便携 ZIP 后运行 `Codex Mixin.exe` | 系统托盘图标 →「打开控制台」 |
-| Linux 桌面 | 选择 x86_64 或 ARM64 的 `codex-mixin-app-*-linux-gnu.tar.gz`，解压后运行 `./install.sh` | 应用启动器 → Codex Mixin |
-| Linux 命令行 | 解压 `codex-mixin-cli-*-linux-musl.tar.gz` 或安装 `.deb`，运行 `codex-mixin panel` | 浏览器打开终端打印的地址 |
+从 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) 下载对应安装包（macOS `.dmg`、Windows `setup.exe` 或便携 ZIP、Linux 桌面 `codex-mixin-app-*-linux-gnu.tar.gz` 运行 `./install.sh`），或通过 Homebrew 安装：
 
 ```bash
-# Homebrew（macOS）安装桌面 App
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
 brew install --cask edward-lyz/codex-mixin/codex-mixin
 ```
 
-只需要 CLI 时，添加同一个 tap 后运行 `brew install --formula edward-lyz/codex-mixin/codex-mixin`（macOS / Linux）。改用桌面 App 后，可用 `brew uninstall --formula edward-lyz/codex-mixin/codex-mixin` 移除独立 CLI。
+打开控制台（菜单栏／系统托盘图标 → 打开控制台）：
+1. 在 **服务商** 添加供应商并完成 API Key 或 OAuth 授权，勾选要启用的模型；
+2. 在 **Agent** 一键接入已安装的客户端（Codex 选择「官方账号模式」）；
+3. 重启客户端或新建会话，在模型选择器中挑选模型即可（断开即恢复客户端原配置）。
 
-```bash
-# Docker：8317 是网关，8318 是控制面板；面板地址和 token 用 docker logs codex-mixin 查看
-docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin
-```
-
-系统要求、文件名和远程访问方法见 [安装指南](https://github.com/Edward-lyz/codex-mixin/wiki/Installation)。
-
-### 在控制台配置
-
-1. 在「服务商」页添加供应商，填写 API Key 或完成 OAuth 登录。
-2. 在模型列表中勾选要使用的模型并保存。
-3. 在「Agent」页接入已安装的客户端。接入 Codex 时选择「官方账号模式」。
-4. 重启客户端或打开新会话，在模型选择器中选择自定义模型。
-
-需要恢复客户端原配置时，在同一页面断开接入。
-
-### 或者只用命令行
+### 命令行与容器（Linux 服务器 / 无桌面环境）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts/install.sh | sh
@@ -198,14 +87,15 @@ codex-mixin service start
 curl http://127.0.0.1:8317/v1/models                      # 返回模型列表即成功
 ```
 
+- **Homebrew 独立 CLI**（macOS / Linux）：`brew install --formula edward-lyz/codex-mixin/codex-mixin`；远程管理可运行 `codex-mixin panel` 打开 Web 面板。
+- **Docker**：`docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin`（面板地址和 Token 通过 `docker logs codex-mixin` 查看）。
+
 <details>
 <summary>端口、远程访问与访问密钥</summary>
 
-网关默认只监听本机 `127.0.0.1:8317`，Web 面板默认监听所有网卡的 8318 端口并要求本次启动生成的 Token；端口被占用时，两者都回退到 8000–9000 的空闲端口。
+网关默认监听 `127.0.0.1:8317`，Web 面板监听所有网卡 `8318` 端口并要求启动时生成的 Token（端口冲突时自动回退至 `8000–9000`）。
 
-需要让其他设备访问网关时，用 `codex-mixin service start --bind 0.0.0.0:PORT` 启动，监听地址会被保存。监听本机以外的地址时，网关首次启动会生成一个 `sk-` 开头的访问密钥并打印在终端。本机和局域网（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、169.254.0.0/16、fc00::/7、fe80::/10）的请求不需要密钥；其他来源必须在 `Authorization: Bearer <key>` 或 `x-api-key` 头里携带密钥，否则返回 401。多把密钥用 `codex-mixin config keys list / create / revoke` 或控制面板的「访问密钥」页管理。
-
-访问边界详见 [数据与安全](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security)。
+需要跨设备访问网关时，使用 `codex-mixin service start --bind 0.0.0.0:PORT` 启动；首次非本机监听会自动生成 `sk-` 密钥。本机与局域网私网请求无需密钥，其他来源需通过 `Authorization: Bearer <key>` 或 `x-api-key` 认证，可用 `codex-mixin config keys` 或控制面板「访问密钥」页管理。详见 [安装指南](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) 与 [数据与安全](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security)。
 
 </details>
 
@@ -213,73 +103,56 @@ curl http://127.0.0.1:8317/v1/models                      # 返回模型列表�
 
 ## 界面
 
-macOS、Windows 和 Linux 桌面应用采用同一套 GPUI 界面，页面布局和操作方式在三个平台上一致。你可以在控制台管理服务商和模型、接入 Agent、查看用量，也可以配置上下文引擎和路由。CLI 和 Web 面板同样可以管理网关。
+macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、Web 面板与 CLI 保持一致的能力边界。
 
 <table>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Models.png"><img src="docs/assets/APP-Console-Models.png" alt="服务商页的模型列表、勾选状态和上下文窗口"></a><br>
-      <sub><b>服务商</b> · 模型选择、上下文窗口与能力</sub>
+      <sub><b>服务商</b> · 模型选择、上下文窗口与能力探测</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agent 页的客户端版本与接入开关"></a><br>
-      <sub><b>Agent</b> · 安装版本与接入状态</sub>
+      <sub><b>Agent</b> · 客户端版本检查与一键接入／断开</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="用量页的每日 Token 趋势与按模型统计"></a><br>
-      <sub><b>用量</b> · 请求数、Token 趋势与模型统计</sub>
+      <sub><b>用量</b> · 请求趋势、缓存命中与首字延迟</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Settings.png"><img src="docs/assets/APP-Console-Settings.png" alt="设置页的应用更新、网关控制、配置备份和诊断"></a><br>
-      <sub><b>设置</b> · 网关、应用更新与配置备份</sub>
+      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="桌面控制台中的上下文引擎设置与会话统计"></a><br>
+      <sub><b>上下文</b> · 分层压缩规则与会话节省统计</sub>
     </td>
   </tr>
 </table>
 
-更多界面见 [产品展示](https://github.com/Edward-lyz/codex-mixin/wiki/Product-Tour)。
-
 ---
 
-## 供应商
+## 供应商与 Agent
 
-添加供应商时可选择以下预设，其余兼容端点选择「自定义」。添加后可测试连接、刷新模型列表并探测 Reasoning、Function Calling、Tool Search、Web Search 能力；探测会发送真实请求，可能消耗额度。
+### 内置供应商预设与 Pi 插件
 
-添加多个 OAuth 账号时，为每个额外账号指定不同 ID，例如 `codex-mixin --no-tui providers add --preset openai --id work --name Work` 或 `codex-mixin --no-tui providers add --preset agy --id agy-2`。重新登录时追加 `--reauthorize`；模型名称带账号 ID 后缀，例如 `gpt-5.5-work`。Claude Code 可通过 `claude setup-token` 获取令牌，并使用 `--preset claude-code --id work-claude --key @env:CLAUDE_SETUP_TOKEN` 添加独立账号。
-
-| 预设 | 供应商 | 上游协议 | 鉴权 |
+| 预设 | 供应商 | 上游协议 | 鉴权方式 |
 | --- | --- | --- | --- |
 | `openai` | OpenAI 官方 | OpenAI Responses | ChatGPT OAuth |
-| `claude-code` | Claude Code | Anthropic Messages | 复用本机 Claude Code 登录，经内置 PTY／ConPTY 桥接调用官方 `claude` |
-| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages；GPT 系列走 OpenAI Responses | API Key |
+| `claude-code` | Claude Code | Anthropic Messages | 复用本机登录，经内置 PTY／ConPTY 桥接官方 `claude`（或 `setup-token`） |
+| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API Key |
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API Key |
 | `deepseek` | DeepSeek | OpenAI Responses | API Key |
 | `agy` | Google Antigravity | Gemini | Google OAuth |
 | `kiro` | Kiro | Anthropic Messages | 复用本机 Kiro / `kiro-cli` 登录 |
-| `opencode-go` | OpenCode Go | OpenAI Responses | API Key，自动附加会话亲和 Header |
+| `opencode-go` | OpenCode Go | OpenAI Responses | API Key（自动附加会话亲和 Header） |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS 访问密钥 |
 | `custom` | 任意兼容端点 | OpenAI Responses（默认） | 自定义 Header 与 Key |
 
-Claude Code 订阅复用本机登录，通过内置的 PTY／ConPTY 桥接运行官方交互式 `claude`，支持流式输出、MCP 工具往返和进程内会话复用。此路径需要安装 Claude Code，流式采集依赖其 Bun 运行时；运行时不兼容时会明确报错。
+- **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
+- **Pi 插件扩展**（需 Node.js 22.19+）：在控制台「插件 → 市场」安装 Pi 供应商插件（如 `pi-provider-workbuddy`），授权后点击「同步模型」即可与内置供应商一样参与路由和用量统计。
 
-### 用 Pi 插件接入供应商
+### 支持 51 款 Agent
 
-Codex Mixin 1.0.1 支持把 Pi 插件注册的模型供应商接入网关，运行插件需要 Node.js 22.19 或更新版本。例如，`pi-provider-workbuddy` 可以接入 WorkBuddy 国内版和国际版的模型。
-
-1. 在桌面控制台或 Web 面板打开「插件」→「市场」，搜索并安装 `pi-provider-workbuddy`。
-2. 在「已安装」里管理插件。如需授权，选择相应的供应商登录，再点「同步模型」。
-3. 在「服务商」查看同步后的模型，在「Agent」接入客户端后即可通过网关使用。
-
-<p align="center">
-  <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" width="1000" alt="Codex Mixin 插件页中的 WorkBuddy 供应商插件详情与同步模型按钮"></a>
-</p>
-
----
-
-## Agent 接入
-
-支持 51 款 Agent。其中 48 款经网关使用自定义模型，断开时恢复托管字段并保留无关配置；Cursor CLI、Copilot CLI、Devin 使用厂商账号管理厂商原生模型。各客户端的接入前提见 [接入契约](docs/agent-integration-contracts.md)。
+其中 **48 款** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
 
 <details>
 <summary>展开 51 款 Agent 列表</summary>
@@ -517,77 +390,29 @@ Codex Mixin 1.0.1 支持把 Pi 插件注册的模型供应商接入网关，运�
 
 ---
 
-## 文档
+## 资源占用
 
-使用教程在 [GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki)：
+2026-11-24 在 Apple M2（16 GiB、macOS 27.2）上以每路 1,000,000 文本 token + 两张 1024×768 PNG 的并发请求实测（Codex Mixin 1.0.0、Magpie 0.1.4734、CC Switch 4.0.40；物理内存取三个连续 20 秒窗口均值中位数）：
 
-- [安装](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) 与 [快速上手](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start)
-- [供应商与模型](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models)
-- [客户端接入](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations)
-- [用量与额度](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota)
-- [配置备份与恢复](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore)
-- [CLI 参考](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference)
-- [故障排查](https://github.com/Edward-lyz/codex-mixin/wiki/Troubleshooting) 与 [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
+| 模式 · 测量项 | Codex Mixin | Magpie | CC Switch |
+| --- | ---: | ---: | ---: |
+| 轻量模式（仅后台网关）· 空闲内存 | **6.6 MiB** | 100.3 MiB | 30.2 MiB |
+| 轻量模式（仅后台网关）· 40 路并发 | **24.8 MiB** | 549.7 MiB | 382.4 MiB |
+| 标准模式（完整桌面 UI）· 空闲内存 | **160.9 MiB** | 182.5 MiB | 182.5 MiB |
+| 标准模式（完整桌面 UI）· 40 路并发 | **175.6 MiB** | 637.6 MiB | 602.7 MiB |
+| 标准模式（完整桌面 UI）· 40 路 CPU | **1.492%** | 5.822% | 1.721% |
 
-设计与机制文档在仓库内：
+<p align="center">
+  <a href="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight.png"><img src="docs/benchmarks/2026-11-24-desktop-resource-repeat/lightweight.png" width="900" alt="轻量模式下 0、10、20、40 路活动请求的物理内存与网关 CPU 实测曲线"></a>
+</p>
 
-- [架构与模块边界](docs/architecture.md)
-- [模型路由](docs/model-routing.md)
-- [长上下文引擎](docs/context-engine.md)
-- [Agent 接入契约](docs/agent-integration-contracts.md)
-- [Google Antigravity](docs/antigravity.md)
-- [官方 GPT 的 ECH 直连（实验性）](docs/ech-gpt.md)
-- [浏览器跨域白名单](docs/cors.md)
-
-版本变更见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+完整 0/10/20/40 路阶梯数据、标准模式曲线、测量方法与校验数据见 [基准报告](docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md)。
 
 ---
 
-## FAQ
+## 文档与许可
 
-<details>
-<summary>接入后还能用 ChatGPT 登录和官方 GPT 吗？</summary>
-
-可以。Codex 选择「官方账号模式」接入后，自定义模型加入官方模型选择器，登录、历史会话与移动端远程任务继续可用。接入和断开都不改动 Codex 的会话数据库与账号状态。详见 [客户端接入](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations)。
-
-</details>
-
-<details>
-<summary>51 款 Agent 都能使用自定义网关模型吗？</summary>
-
-48 款支持网关配置或原生应用接入；Cursor CLI、Copilot CLI、Devin 通过厂商账号管理厂商原生模型。原生应用和终端启动各有前提，见 [接入契约](docs/agent-integration-contracts.md)。
-
-</details>
-
-<details>
-<summary>远程 Linux 开发机怎么打开面板？</summary>
-
-解压发布包后运行 `./codex-mixin panel`，保持进程运行，使用可访问的主机地址打开终端打印的面板地址。面板默认监听所有网卡的 8318 端口（被占用时回退到 8000–9000 的空闲端口），需要本次启动生成的 Token。详见 [安装指南](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) 和 [数据与安全](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security)。
-
-</details>
-
-<details>
-<summary>上下文引擎会压缩所有请求吗？</summary>
-
-默认关闭。开启后需要会话标识和支持的请求路径：Responses 及可保真映射的原生 Anthropic Messages 内容可进入共享回路；托管工具及无法保真映射的原生内容继续直通。详见 [上下文引擎](docs/context-engine.md)。
-
-</details>
-
-<details>
-<summary>导出的备份文件加密了吗？</summary>
-
-没有。备份包含 API Key，使用 Base64 编码，请按凭据妥善保管。详见 [配置备份与恢复](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore)。
-
-</details>
-
----
-
-## 许可证
-
-本项目以 [CC BY-NC 4.0](LICENSE) 授权：可以自由使用、修改和再分发，需署名，不得用于商业目的。商业授权请联系作者。第三方声明见 [NOTICE](NOTICE)。
-
----
-
-## Links
-
-- [Linux Do](https://linux.do/)
+- **使用教程（[GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki)）**：[安装](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) · [快速上手](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start) · [供应商与模型](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models) · [客户端接入](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations) · [用量与额度](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota) · [备份与恢复](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [CLI 参考](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference) · [数据与安全](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
+- **设计与机制**：[架构边界](docs/architecture.md) · [模型路由](docs/model-routing.md) · [长上下文引擎](docs/context-engine.md) · [Agent 接入契约](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [官方 GPT 的 ECH 直连](docs/ech-gpt.md) · [CORS 白名单](docs/cors.md) · [版本变更](RELEASE_NOTES.md)
+- **许可证**：本项目以 [CC BY-NC 4.0](LICENSE) 授权（非商业使用，商业授权请联系作者），第三方声明见 [NOTICE](NOTICE)。
+- **Links**：[Linux Do](https://linux.do/)
