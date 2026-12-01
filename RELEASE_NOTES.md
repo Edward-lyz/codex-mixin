@@ -1,4 +1,22 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.3
+
+AGY 请求现在运行在 Antigravity CLI 自带的系统提示词上，转换到 Anthropic 的请求会自动带上缓存断点；同时修复官方模型与 Claude 桌面版截图场景的 400 错误。
+
+### 特性新增
+
+- **AGY 使用 CLI 原生系统提示词**。发给 AGY Provider 的请求会移除客户端的系统提示词，改用打包的 Antigravity CLI 提示词（身份、准则与沟通风格），Mixin 自身的上下文指令通过内部旁路保留，线上提示词不再随客户端框架变化。
+- **Anthropic 缓存断点**。经网关转换到 Anthropic 的请求会自动标注 prompt cache 断点（最后一个客户端工具、最后一个系统块与最新消息块，最多 3 个）；客户端已自带断点时保持原样。
+
+### 体验优化
+
+- **前缀缓存更稳**。每轮注入的上下文状态改为追加在用户消息区，系统块逐轮保持一致；Gemini 转换只把开头连续的一段系统消息放进系统块，中途追加的开发者消息降级为用户消息。多轮长会话的上游缓存复用率明显提高。
+
+### BUG 修复
+
+- 修复官方模型（如 `gpt-6.2-sol`）报 `Unsupported parameter: __mixin_internal_instructions` 的问题：官方路径转发前会清理网关内部字段。
+- 修复 Claude 桌面版等严格校验的上游拒绝工具结果内嵌图片并返回 `Extra inputs are not permitted` 的问题：工具结果中的图片与文档改为放在同一条用户消息的相邻块中。
+
 ## v1.0.2
 
 Codex Mixin 现通过官方 CLI 会话恢复与终端桥接转发个人 Antigravity 与 Claude Code 请求，支持 Pi 运行时及下载源管理，并恢复桌面端自动更新。
@@ -492,6 +510,24 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.3
+
+AGY 請求現在執行在 Antigravity CLI 內建的系統提示詞上，轉換到 Anthropic 的請求會自動帶上快取斷點；同時修正官方模型與 Claude 桌面版截圖情境的 400 錯誤。
+
+### 特性新增
+
+- **AGY 使用 CLI 原生系統提示詞**。送往 AGY Provider 的請求會移除客戶端的系統提示詞，改用打包的 Antigravity CLI 提示詞（身分、準則與溝通風格），Mixin 自身的上下文指令透過內部旁路保留，線上提示詞不再隨客戶端框架變動。
+- **Anthropic 快取斷點**。經閘道轉換到 Anthropic 的請求會自動標註 prompt cache 斷點（最後一個客戶端工具、最後一個系統區塊與最新訊息區塊，最多 3 個）；客戶端自帶斷點時維持原樣。
+
+### 體驗最佳化
+
+- **前綴快取更穩定**。每輪注入的上下文狀態改為附加在使用者訊息區，系統區塊逐輪保持一致；Gemini 轉換只把開頭連續的一段系統訊息放進系統區塊，中途附加的開發者訊息降級為使用者訊息。多輪長工作階段的上游快取重用率明顯提高。
+
+### BUG 修正
+
+- 修正官方模型（如 `gpt-6.2-sol`）回報 `Unsupported parameter: __mixin_internal_instructions` 的問題：官方路徑轉送前會清理閘道內部欄位。
+- 修正 Claude 桌面版等嚴格校驗的上游拒絕工具結果內嵌圖片並回傳 `Extra inputs are not permitted` 的問題：工具結果中的圖片與文件改為放在同一則使用者訊息的相鄰區塊中。
+
 ## v1.0.2
 
 Codex Mixin 現透過官方 CLI 工作階段恢復與終端橋接轉送個人 Antigravity 與 Claude Code 請求，支援 Pi 執行環境與下載源管理，並恢復桌面端自動更新。
@@ -985,6 +1021,24 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.3
+
+AGY requests now run on the Antigravity CLI system prompt, Anthropic-bound requests carry prompt-cache breakpoints, and two 400 errors are fixed for official models and Claude Desktop screenshots.
+
+### New features
+
+- **AGY runs on the CLI system prompt.** Requests to the AGY provider drop the client system prompt and use the bundled Antigravity CLI prompt (identity, guidelines, and communication style) instead. Mixin's own context instructions stay on an internal side channel, so the wire prompt no longer follows whichever framework the client uses.
+- **Anthropic prompt-cache breakpoints.** Requests converted to Anthropic now carry explicit prompt-cache breakpoints (the last client tool, the last system block, and the newest message block, at most three). Client-provided breakpoints are left untouched.
+
+### Improvements
+
+- **Steadier prefix caches.** The per-round context note now appends in the user region so the system block stays byte-identical across rounds, and the Gemini conversion keeps only the leading run of system messages in the system block while later developer messages become user messages. Multi-round sessions reuse far more of the upstream prefix.
+
+### Bug fixes
+
+- Fix official models such as `gpt-6.2-sol` failing with `Unsupported parameter: __mixin_internal_instructions` by stripping gateway bookkeeping before the official path forwards a request.
+- Fix strict upstreams, including Claude Desktop, rejecting images nested in tool results with `Extra inputs are not permitted`: tool-result media now travels as sibling blocks in the same user message.
+
 ## v1.0.2
 
 Codex Mixin now forwards personal Antigravity and Claude Code requests via official CLI session resume and terminal bridging, adds Pi runtime upgrade and npm registry management, and restores automatic desktop updates.
