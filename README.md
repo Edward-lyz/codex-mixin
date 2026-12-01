@@ -1,11 +1,12 @@
 <p align="center">
-  <img src="docs/assets/app-icon.png" width="96" alt="Codex Mixin Logo">
+  <img src="docs/assets/banner.jpg" alt="Codex Mixin">
 </p>
 
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>让官方 Codex 用上任何模型, 无缝连接所有主流框架</b>
+  <b>让官方 Codex 和 50 款 Agent 用上任何模型</b><br>
+  Rust 编写的本地模型网关：极低开销，零遥测，数据只留在本机
 </p>
 
 <p align="center">
@@ -17,6 +18,15 @@
   <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey"></a>
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
+
+<table>
+  <tr>
+    <td width="25%" valign="top"><b>极低开销</b><br><sub>后台空闲 6.6 MiB，40 路 1M token 并发请求 24.8 MiB</sub></td>
+    <td width="25%" valign="top"><b>零遥测</b><br><sub>没有统计、埋点和崩溃上报，请求只发往你配置的供应商</sub></td>
+    <td width="25%" valign="top"><b>模型路由与融合</b><br><sub>故障转移、多模型融合、定时路由，对外只是一个模型名</sub></td>
+    <td width="25%" valign="top"><b>插件扩展供应商</b><br><sub>10 个内置预设与自定义端点，另可安装 Pi 插件接入新供应商</sub></td>
+  </tr>
+</table>
 
 <p align="center">
   <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="1000" alt="Codex Mixin 路由页的故障转移配置，显示入口模型与备用顺序"></a>
@@ -37,13 +47,30 @@
 
 ## 核心能力
 
-Codex Mixin 运行在本机，位于 Agent 与模型供应商之间。它在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 四种协议之间转换请求与流式响应，包括思考内容和工具调用。macOS、Windows 和 Linux 桌面应用与 CLI、Web 面板共用同一套网关核心。
+Codex Mixin 运行在本机，位于 Agent 与模型供应商之间。它在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 四种协议之间转换请求与流式响应，包括思考内容和工具调用。macOS、Windows 和 Linux 桌面应用与 CLI、Web 面板共用同一套 Rust 网关核心。
 
-### 官方 Codex 原样保留
+### 极低开销
 
-Codex 以「官方账号模式」接入后，自定义模型加入官方模型选择器，与 GPT 并列。ChatGPT 登录、历史会话、移动端远程任务和语音照常可用。接入和断开都不改动 Codex 的会话数据库与账号状态；断开后，Codex 配置恢复为官方 OpenAI 默认配置。
+关闭主窗口后，只有后台网关继续运行：空闲占用 6.6 MiB 内存，40 路并发、每路 1,000,000 token 的请求下为 24.8 MiB。同样条件下 Magpie 为 549.7 MiB，CC Switch 为 382.4 MiB。打开完整桌面界面时，40 路并发也只比空闲多 15 MiB。测量条件与完整数据见 [资源占用](#资源占用)。
 
-### 模型路由：一个模型名背后是一组模型
+### 零遥测，数据只留在本机
+
+Codex Mixin 不包含任何统计、埋点或崩溃上报，也不运营自己的服务器。会话归档、用量记录、上下文压缩数据和供应商凭据都保存在本机状态目录。网关默认只监听 `127.0.0.1`。
+
+网关发起的全部外发请求如下，每一项都服务于具体功能，不携带使用数据：
+
+| 目的地 | 触发时机 |
+| --- | --- |
+| 你添加的模型供应商 | 转发 Agent 请求、刷新模型列表、测试连接、探测模型能力 |
+| `models.dev` | 补全模型的上下文窗口、能力和价格；失败时使用本地缓存或内置快照 |
+| GitHub | 检查和下载 Codex Mixin 更新；读取官方 Codex 模型目录；探测 Web Search 能力时取参考答案 |
+| npm 源（默认 `registry.npmmirror.com`，可更换）或 Homebrew | 安装、升级 Pi 插件，查询或升级 Agent 版本 |
+| 社区公益 DoH 服务 | 仅在手动开启 [官方 GPT 的 ECH 直连](docs/ech-gpt.md) 后 |
+| 百度 BOS | 仅在 Baidu OneAPI 配置 DUCX 登录时下载登录组件 |
+
+Pi 插件进程启动时固定设置 `PI_TELEMETRY=0`。
+
+### 模型路由与融合：一个模型名背后是一组模型
 
 每条路由对外是一个 `auto/<名称>` 模型，所有接入的客户端都能在模型列表里选到它。三端都可以直接在流程图上编辑路由，命令行使用 `codex-mixin route`。
 
@@ -54,6 +81,14 @@ Codex 以「官方账号模式」接入后，自定义模型加入官方模型�
 | 定时路由 | 按本地时间把请求交给不同模型，支持 1–24 个时段 |
 
 触发条件、上限与覆盖范围见 [模型路由](docs/model-routing.md)。
+
+### 插件扩展供应商
+
+内置 10 个供应商预设，覆盖 OpenAI、Claude Code、DeepSeek、OpenRouter、Google Antigravity、Kiro、Amazon Bedrock 等，任意兼容端点可用「自定义」接入。内置预设之外的供应商，可以在「插件」→「市场」安装 Pi 插件接入，例如用 `pi-provider-workbuddy` 接入 WorkBuddy 国内版和国际版。插件同步的模型与内置供应商的模型一样，可以加入路由、计入用量、提供给所有接入的 Agent。见 [供应商](#供应商) 和 [用 Pi 插件接入供应商](#用-pi-插件接入供应商)。
+
+### 官方 Codex 原样保留
+
+Codex 以「官方账号模式」接入后，自定义模型加入官方模型选择器，与 GPT 并列。ChatGPT 登录、历史会话、移动端远程任务和语音照常可用。接入和断开都不改动 Codex 的会话数据库与账号状态；断开后，Codex 配置恢复为官方 OpenAI 默认配置。其余 50 款 Agent 的接入方式见 [Agent 接入](#agent-接入)。
 
 ### 上下文引擎：压缩历史，原文可恢复
 
@@ -221,7 +256,6 @@ macOS、Windows 和 Linux 桌面应用采用同一套 GPUI 界面，页面布局
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API Key |
 | `deepseek` | DeepSeek | OpenAI Responses | API Key |
 | `agy` | Google Antigravity | Gemini | Google OAuth |
-| `agy-business` | Antigravity Business | Gemini | Google OAuth 或 GCP ADC 凭据，需填项目与区域 |
 | `kiro` | Kiro | Anthropic Messages | 复用本机 Kiro / `kiro-cli` 登录 |
 | `opencode-go` | OpenCode Go | OpenAI Responses | API Key，自动附加会话亲和 Header |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS 访问密钥 |

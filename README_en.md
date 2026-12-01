@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/assets/app-icon.png" width="96" alt="Codex Mixin Logo">
+  <img src="docs/assets/banner.jpg" alt="Codex Mixin">
 </p>
 
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>Use any model in official Codex. Official GPT models and ChatGPT sign-in stay as they are.</b><br>
-  A local model gateway written in Rust: configure providers once, and Codex plus 50 coding agents share one model list.
+  <b>Use any model in official Codex and 50 other coding agents</b><br>
+  A local model gateway written in Rust: minimal overhead, zero telemetry, and your data stays on your machine
 </p>
 
 <p align="center">
@@ -18,6 +18,15 @@
   <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey"></a>
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
+
+<table>
+  <tr>
+    <td width="25%" valign="top"><b>Minimal overhead</b><br><sub>6.6 MiB idle in the background, 24.8 MiB with 40 concurrent 1M-token requests</sub></td>
+    <td width="25%" valign="top"><b>Zero telemetry</b><br><sub>No analytics, tracking, or crash reporting. Requests go only to the providers you configure</sub></td>
+    <td width="25%" valign="top"><b>Model routing and fusion</b><br><sub>Failover, multi-model fusion, and scheduled routes behind a single model name</sub></td>
+    <td width="25%" valign="top"><b>Plugin providers</b><br><sub>10 built-in presets plus custom endpoints, and Pi plugins for new providers</sub></td>
+  </tr>
+</table>
 
 <p align="center">
   <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="1000" alt="Codex Mixin failover routing with a primary model and ordered fallbacks"></a>
@@ -38,13 +47,30 @@
 
 ## Core Capabilities
 
-Codex Mixin runs on your machine, between your agents and your model providers. It converts requests and streaming responses across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini, including reasoning content and tool calls. The macOS, Windows, and Linux desktop apps share the gateway core with the CLI and web panel.
+Codex Mixin runs on your machine, between your agents and your model providers. It converts requests and streaming responses across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini, including reasoning content and tool calls. The macOS, Windows, and Linux desktop apps share the same Rust gateway core with the CLI and web panel.
 
-### Official Codex stays intact
+### Minimal overhead
 
-Connect Codex in Official Account mode and your custom models join the official model picker, next to GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working. Connecting and disconnecting never touch the Codex session database or account state; after you disconnect, the Codex configuration returns to the official OpenAI defaults.
+With the main window closed, only the background gateway keeps running. It uses 6.6 MiB of memory when idle and 24.8 MiB with 40 concurrent requests of 1,000,000 tokens each. Under the same load, Magpie uses 549.7 MiB and CC Switch 382.4 MiB. With the full desktop UI loaded, 40 concurrent requests add only 15 MiB over idle. See [Resource Usage](#resource-usage) for conditions and full data.
 
-### Model routing: one model name, a group of models behind it
+### Zero telemetry, data stays local
+
+Codex Mixin contains no analytics, tracking, or crash reporting, and runs no servers of its own. Session archives, usage records, context-compression data, and provider credentials are stored in the local state directory. The gateway listens on `127.0.0.1` by default.
+
+Every outbound request the gateway makes is listed below. Each one serves a specific feature and carries no usage data:
+
+| Destination | When |
+| --- | --- |
+| Model providers you add | Forwarding agent requests, refreshing model lists, testing connections, probing model capabilities |
+| `models.dev` | Filling in context windows, capabilities, and prices; falls back to a local cache or bundled snapshot |
+| GitHub | Checking for and downloading Codex Mixin updates; reading the official Codex model catalog; fetching the reference answer for Web Search probes |
+| npm registry (`registry.npmmirror.com` by default, configurable) or Homebrew | Installing and upgrading Pi plugins; checking and upgrading agent versions |
+| Community-run public DoH service | Only after you enable [ECH direct connection for official GPT](docs/ech-gpt.md) |
+| Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI, to download the sign-in component |
+
+Pi plugin processes always start with `PI_TELEMETRY=0`.
+
+### Model routing and fusion: one model name, a group of models behind it
 
 Each route appears as an `auto/<name>` model that every connected client can pick from its model list. All three interfaces let you edit routes directly on a flow chart; the CLI uses `codex-mixin route`.
 
@@ -55,6 +81,14 @@ Each route appears as an `auto/<name>` model that every connected client can pic
 | Schedule | Requests go to different models by local time, across 1–24 time slots |
 
 See [Model routing](docs/model-routing.md) for triggers, limits, and coverage.
+
+### Extend providers with plugins
+
+Ten built-in provider presets cover OpenAI, Claude Code, DeepSeek, OpenRouter, Google Antigravity, Kiro, Amazon Bedrock, and more, and any compatible endpoint can be added as Custom. For providers beyond the presets, install a Pi plugin from Plugins → Marketplace, for example `pi-provider-workbuddy` for WorkBuddy China and International. Models synced by a plugin work like built-in ones: they can join routes, count toward usage, and are available to every connected agent. See [Providers](#providers) and [Use Pi plugins as providers](#use-pi-plugins-as-providers).
+
+### Official Codex stays intact
+
+Connect Codex in Official Account mode and your custom models join the official model picker, next to GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working. Connecting and disconnecting never touch the Codex session database or account state; after you disconnect, the Codex configuration returns to the official OpenAI defaults. See [Agent Integrations](#agent-integrations) for the other 50 agents.
 
 ### Context engine: compress history, keep the originals restorable
 
@@ -224,7 +258,6 @@ For multiple OAuth accounts, give each additional account a distinct ID, for exa
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API key |
 | `deepseek` | DeepSeek | OpenAI Responses | API key |
 | `agy` | Google Antigravity | Gemini | Google OAuth |
-| `agy-business` | Antigravity Business | Gemini | Google OAuth or GCP ADC credentials, with project and region required |
 | `kiro` | Kiro | Anthropic Messages | Reuses the local Kiro / `kiro-cli` login |
 | `opencode-go` | OpenCode Go | OpenAI Responses | API key, with a session affinity header |
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS access key |
