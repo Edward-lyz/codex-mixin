@@ -304,6 +304,11 @@ pub fn responses_to_gemini(
             }
         }
         Some(Value::Array(items)) => {
+            // Tracked explicitly instead of inferred from `contents`: items that
+            // carry no wire content (empty user text, reasoning, tool call
+            // bookkeeping) leave `contents` empty while they still end the
+            // leading run, and a developer message after them is history.
+            let mut leading_system = true;
             for item in items {
                 append_gemini_input_item(
                     item,
@@ -311,7 +316,9 @@ pub fn responses_to_gemini(
                     &mut system_parts,
                     &call_to_tool_name,
                     is_gemini,
+                    leading_system,
                 )?;
+                leading_system &= is_system_message(item);
             }
         }
         Some(_) => {
@@ -645,12 +652,27 @@ fn system_prompt_parts(item: &Value) -> Result<Vec<Value>, GatewayError> {
     }
 }
 
+/// True for the message items that carry prompt text instead of conversation
+/// turns: an untyped or `message` item whose role is `developer` or `system`.
+fn is_system_message(item: &Value) -> bool {
+    let is_message = item
+        .get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|item_type| item_type == "message");
+    is_message
+        && matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("developer" | "system")
+        )
+}
+
 fn append_gemini_input_item(
     item: &Value,
     contents: &mut Vec<Value>,
     system_parts: &mut Vec<Value>,
     call_to_tool_name: &std::collections::HashMap<String, String>,
     is_gemini: bool,
+    leading_system: bool,
 ) -> Result<(), GatewayError> {
     let item_type = item
         .get("type")
@@ -677,10 +699,20 @@ fn append_gemini_input_item(
                 // in time they describe, not at the top.
                 "developer" | "system" => {
                     let parts = system_prompt_parts(item)?;
-                    if contents.is_empty() {
+                    if leading_system {
                         system_parts.extend(parts);
                     } else {
                         for part in parts {
+                            // Same rule as the user and assistant text above:
+                            // an empty text part is still a new byte range on
+                            // the wire, so it never rides with the messages.
+                            if part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                            {
+                                continue;
+                            }
                             push_part(contents, "user", part);
                         }
                     }
@@ -880,6 +912,10 @@ fn append_gemini_input_item(
             push_part(contents, "user", json!({"text": text}));
         }
         "compaction" => {
+            // A compaction summary does belong in the system block: it replaces
+            // messages that used to sit ahead of the transcript. It is added
+            // once per compaction rather than once per turn, so the prefix it
+            // moves is paid for at compaction time, not on every request.
             let token = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)

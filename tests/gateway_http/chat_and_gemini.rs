@@ -1215,4 +1215,21 @@ async fn gemini_keeps_mid_history_developer_messages_out_of_the_system_block() {
         "the appended developer message rides with the messages: {second}"
     );
     assert!(second.contains("first turn"), "{second}");
+    let holder = reqs[1]["contents"]
+        .as_array()
+        .expect("contents must be an array")
+        .iter()
+        .find(|content| {
+            content["parts"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["text"].as_str() == Some("WORKSPACE-CONTEXT-0"))
+            })
+        })
+        .expect("the developer text must ride in contents");
+    assert_eq!(
+        holder["role"], "user",
+        "a history message may only join a user turn, never a Gemini role of its own: {}",
+        reqs[1]
+    );
 }
