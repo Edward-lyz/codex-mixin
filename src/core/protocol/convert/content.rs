@@ -572,3 +572,62 @@ pub(crate) fn tool_output_for_anthropic(output: Option<&Value>) -> Result<Value,
         )),
     }
 }
+
+/// Move media out of `tool_result.content` and into the enclosing user turn.
+///
+/// Anthropic-compatible upstreams disagree about what `tool_result.content`
+/// may carry. The Messages API accepts image and document blocks there, while
+/// stricter proxies model the content as text only and reject the rest with a
+/// validation error such as `content.0.tool_result.content.1.image.source:
+/// Extra inputs are not permitted`. Raising the media to the surrounding user
+/// message is valid for every one of them, so a tool result keeps its text and
+/// the media follows the block that produced it.
+pub(crate) fn hoist_tool_result_media(body: &mut Value) {
+    const PLACEHOLDER: &str = "(the tool attached media; it follows in this turn)";
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut hoisted: Vec<Value> = Vec::new();
+        let mut insert_at = None;
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(content) = block.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = hoisted.len();
+            let mut kept = Vec::with_capacity(content.len());
+            for part in content.drain(..) {
+                if matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("image" | "document")
+                ) {
+                    hoisted.push(part);
+                } else {
+                    kept.push(part);
+                }
+            }
+            *content = kept;
+            if hoisted.len() == before {
+                continue;
+            }
+            insert_at = Some(index);
+            if content.is_empty() {
+                content.push(json!({"type": "text", "text": PLACEHOLDER}));
+            }
+        }
+        if let Some(index) = insert_at {
+            let tail = blocks.split_off(index + 1);
+            blocks.extend(hoisted);
+            blocks.extend(tail);
+        }
+    }
+}

@@ -86,12 +86,29 @@ async fn replays_tool_images_as_markers_and_forwards_only_the_fresh_one() {
         ])
     );
     // The fresh result is new in this request, so inlining it costs no cached
-    // prefix and the model can actually look at the screenshot.
+    // prefix and the model can actually look at the screenshot. The image rides
+    // beside the tool result, not inside it, because stricter Anthropic
+    // upstreams only model text there.
     assert_eq!(
-        tool_results[1]["content"][0],
-        json!({"type":"text","text":"latest screenshot"})
+        tool_results[1]["content"],
+        json!([{"type":"text","text":"latest screenshot"}])
     );
-    let source = &tool_results[1]["content"][1]["source"];
+    let fresh_turn = upstream_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        })
+        .expect("the fresh tool image left the conversation entirely");
+    let source = &fresh_turn["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "image")
+        .expect("the fresh tool image is not a block of its own")["source"];
     assert_eq!(source["type"], "base64");
     assert_eq!(source["media_type"], "image/jpeg");
     assert!(

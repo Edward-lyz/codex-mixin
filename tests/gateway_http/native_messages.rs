@@ -717,3 +717,82 @@ async fn native_messages_direct_route_skips_thinking_breakpoint() {
     );
     assert_eq!(cache_control_blocks(body).len(), 3, "{body}");
 }
+
+fn screenshot_tool_result_body() -> Value {
+    json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "take a screenshot"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "preview_screenshot", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "text", "text": "screenshot attached"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}}
+                ]}
+            ]}
+        ]
+    })
+}
+
+// Codex Mixin forwards Messages traffic to Anthropic-compatible upstreams that
+// disagree on what a tool result may carry. The Messages API accepts media
+// blocks there; stricter proxies model text only and answer a request with a
+// screenshot in a tool result with `content.0.tool_result.content.1.image.source:
+// Extra inputs are not permitted`. The media therefore travels as its own block
+// of the same user turn, which every upstream accepts.
+#[tokio::test]
+async fn anthropic_messages_raise_tool_result_media_into_the_user_turn() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let config = test_config(upstream_url);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&screenshot_tool_result_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    let requests = requests.lock().unwrap();
+    let turn = &requests[0]["messages"][2]["content"];
+    assert_eq!(turn[0]["type"], "tool_result", "{turn}");
+    assert_eq!(
+        turn[0]["content"],
+        json!([{"type": "text", "text": "screenshot attached"}]),
+        "{turn}"
+    );
+    assert_eq!(turn[1]["type"], "image", "{turn}");
+    assert_eq!(
+        turn[1]["source"],
+        json!({"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}),
+        "{turn}"
+    );
+    assert_eq!(turn.as_array().map(Vec::len), Some(2), "{turn}");
+}
+
+#[tokio::test]
+async fn anthropic_messages_leave_text_only_tool_results_alone() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let config = test_config(upstream_url);
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut body = screenshot_tool_result_body();
+    body["messages"][2]["content"][0]["content"] = json!([{"type": "text", "text": "ok"}]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    let requests = requests.lock().unwrap();
+    let turn = &requests[0]["messages"][2]["content"];
+    assert_eq!(turn.as_array().map(Vec::len), Some(1), "{turn}");
+    assert_eq!(turn[0]["content"], json!([{"type": "text", "text": "ok"}]));
+}

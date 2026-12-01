@@ -389,6 +389,9 @@ async fn stream_anthropic_messages(
                 Some(body) => body,
                 None => serde_json::to_value(&converted.request)?,
             };
+            // Stricter Anthropic-compatible proxies only model text inside a
+            // tool result, so media travels beside the block that produced it.
+            crate::protocol::convert::hoist_tool_result_media(&mut outbound);
             crate::protocol::convert::add_anthropic_cache_breakpoints(&mut outbound);
             native_body = Some(outbound);
         }

@@ -218,8 +218,20 @@ function verifyAnthropic() {
       .find((block) => block.type === "tool_result");
 
   const fresh = toolResult(first);
-  const image = fresh.content.find((block) => block.type === "image");
+  // Tool media rides next to the tool result, not inside it: Anthropic
+  // accepts both shapes, while stricter proxies only model text in a tool
+  // result and reject the rest.
+  const siblingImage = (body, block) =>
+    body.messages
+      .filter((message) => Array.isArray(message.content) && message.content.includes(block))
+      .flatMap((message) => message.content)
+      .find((candidate) => candidate.type === "image");
+  const image = siblingImage(first, fresh);
   check("anthropic turn 1: fresh tool result keeps the screenshot", Boolean(image));
+  check(
+    "anthropic turn 1: tool result content stays text-only",
+    !fresh.content.some((block) => block.type === "image"),
+  );
   if (image) {
     const [width, height] = imageDimensions(
       `data:${image.source.media_type};base64,${image.source.data}`,

@@ -18,7 +18,7 @@ pub(crate) use cache::add_anthropic_cache_breakpoints;
 pub(crate) use content::{
     agent_message_text, encode_anthropic_redacted_thinking, encode_anthropic_thinking,
     encode_anthropic_unsigned_thinking, encode_unsigned_thinking_replay, gateway_thinking_text,
-    is_gateway_thinking,
+    hoist_tool_result_media, is_gateway_thinking,
 };
 pub use request::ConvertedRequest;
 pub(crate) use request::{native_messages_body, responses_to_anthropic};

@@ -446,6 +446,9 @@ fn cache_breakpoint_body(
         return Ok(None);
     }
     let mut outbound = serde_json::to_value(request)?;
+    // Stricter Anthropic-compatible proxies only model text inside a tool
+    // result, so media travels beside the block that produced it.
+    crate::protocol::convert::hoist_tool_result_media(&mut outbound);
     crate::protocol::convert::add_anthropic_cache_breakpoints(&mut outbound);
     Ok(Some(outbound))
 }
