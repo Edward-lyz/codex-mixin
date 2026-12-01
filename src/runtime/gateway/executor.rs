@@ -22,7 +22,7 @@ use crate::protocol::ResponseStream;
 use crate::protocol::sse::{
     SseDecoder, encode_event, encode_raw_event, event_contains_response_metadata,
 };
-use crate::provider::{ProviderRegistry, ProviderRuntime};
+use crate::provider::{ProviderRegistry, ProviderRuntime, SystemPromptPolicy};
 use crate::upstream::UpstreamAccess;
 use crate::web_search::WebSearchCapabilities;
 
@@ -502,6 +502,7 @@ impl GatewayExecutor {
         headers: &HeaderMap,
         body: serde_json::Value,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
         let model = body
             .get("model")
@@ -582,6 +583,7 @@ impl GatewayExecutor {
         headers: &HeaderMap,
         body: serde_json::Value,
     ) -> Result<OfficialSendResult, GatewayError> {
+        let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
         let observation = self.official_prefix_observation(headers, &body)?;
         let (mut response, body, plaintext_collaboration) = self
@@ -688,6 +690,16 @@ impl GatewayExecutor {
         .await
         .map(|stream| (stream, body))
     }
+}
+
+/// The official backend is a Responses endpoint of its own, not a policy
+/// provider, but the context loop still stages Mixin's guidance in the
+/// body-level sidecar field. Folding it back here keeps that internal
+/// bookkeeping off the wire, where the upstream rejects it as an unknown
+/// parameter.
+fn restore_official_body(mut body: serde_json::Value) -> serde_json::Value {
+    super::system_prompt::apply(&mut body, SystemPromptPolicy::Passthrough);
+    body
 }
 
 /// Protocol preparation that every outbound model request needs. Kept apart

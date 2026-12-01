@@ -674,3 +674,41 @@ async fn handles_one_hundred_parallel_streams() {
     });
     join_all(jobs).await;
 }
+
+#[tokio::test]
+async fn official_route_never_sends_context_bookkeeping_fields() {
+    let database = tempfile::tempdir().unwrap();
+    let database_path = database.path().join("context.db");
+    let (gateway_url, requests, _, _codex_home) = spawn_gateway_with_mock_official_context(
+        OfficialWebSocketBehavior::Persistent,
+        Duration::from_secs(30),
+        &database_path,
+    )
+    .await;
+    let mut request = responses_request();
+    request["model"] = json!("gpt-5.5");
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("thread-id", "official-bookkeeping")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let recorded = requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "one round: {recorded:?}");
+    let sent = recorded[0].to_string();
+    assert!(
+        !sent.contains("__mixin_internal"),
+        "internal bookkeeping reached the official backend: {sent}"
+    );
+    let instructions = recorded[0]["instructions"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        instructions.contains("<context_management>"),
+        "context guidance must still reach the model: {instructions}"
+    );
+}
