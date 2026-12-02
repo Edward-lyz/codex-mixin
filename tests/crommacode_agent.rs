@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use codex_mixin::clients::frameworks;
@@ -19,7 +19,7 @@ const ACCOUNT_ID: &str = "codex-mixin-crommacode";
 
 fn original_store() -> String {
     r#"{
-  "version": 3,
+  "version": 1,
   "accounts": [
     {
       "id": "user-account",
@@ -81,14 +81,14 @@ fn assert_state(manifest: &Path, expected: &str) {
 
 struct ServiceGuard<'a> {
     root: &'a Path,
-    bees_home: &'a Path,
+    crommacode_home: &'a Path,
 }
 
 impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
         let mut command = common::cli(self.root);
         let mut child = command
-            .env("BEES_HOME", self.bees_home)
+            .env("CROMMACODE_HOME", self.crommacode_home)
             .args(["service", "stop", "--force"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -109,12 +109,12 @@ impl Drop for ServiceGuard<'_> {
     }
 }
 
-async fn run_cli(root: &Path, bees_home: &Path, arguments: &[&str]) -> Output {
+async fn run_cli(root: &Path, crommacode_home: &Path, arguments: &[&str]) -> Output {
     let stdout = root.join("cli.stdout");
     let stderr = root.join("cli.stderr");
     let mut command = common::tokio_cli(root);
     command
-        .env("BEES_HOME", bees_home)
+        .env("CROMMACODE_HOME", crommacode_home)
         .args(["--no-tui", "--json-errors"])
         .args(arguments)
         .stdin(Stdio::null())
@@ -153,24 +153,64 @@ fn managed_account(store: &Value) -> &Value {
         .expect("managed CrommaCode account")
 }
 
+fn installed_crommacode() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CROMMACODE_CLI").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = PathBuf::from("/Applications/CrommaCode.app/Contents/MacOS/crommacode");
+        path.is_file().then_some(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+fn assert_native_provider(binary: &Path, home: &Path, harness: &str, protocol: &str) {
+    let output = Command::new(binary)
+        .env("CROMMACODE_HOME", home)
+        .env("HOME", home.parent().unwrap())
+        .env("USERPROFILE", home.parent().unwrap())
+        .args(["providers", "--harness", harness, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "crommacode providers failed for {harness}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let provider = listing["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["provider"] == ACCOUNT_ID)
+        .unwrap_or_else(|| panic!("CrommaCode did not list {ACCOUNT_ID} for {harness}"));
+    assert_eq!(provider["source"], "store");
+    assert_eq!(provider["harness"], harness);
+    assert_eq!(provider["protocol"], protocol);
+    assert_eq!(provider["default_model"], "fixture-model-fixture");
+}
+
 #[tokio::test]
 async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let root = root.as_path();
-    let bees_home = root.join("bees");
-    let store_path = bees_home.join("model-providers.json");
-    fs::create_dir_all(&bees_home).unwrap();
+    let crommacode_home = root.join("crommacode");
+    let store_path = crommacode_home.join("model-providers.json");
+    fs::create_dir_all(&crommacode_home).unwrap();
     let original = original_store();
     fs::write(&store_path, &original).unwrap();
     configure_gateway(root);
     let manifest = framework_manifest(root);
     let _guard = ServiceGuard {
         root,
-        bees_home: &bees_home,
+        crommacode_home: &crommacode_home,
     };
 
-    let listed = run_cli(root, &bees_home, &["agent", "list", "--json"]).await;
+    let listed = run_cli(root, &crommacode_home, &["agent", "list", "--json"]).await;
     assert_success(&listed, "agent list");
     let listing: Value = serde_json::from_slice(&listed.stdout).unwrap();
     let row = listing["agents"]
@@ -181,21 +221,53 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
         .expect("CrommaCode must be present in the native agent catalog");
     assert_eq!(row["name"], "CrommaCode");
     assert_eq!(row["integration"]["state"], "unmanaged");
+    assert_eq!(row["integration"]["mode"], "orchestrator");
 
-    let connected = run_cli(root, &bees_home, &["agent", "connect", "crommacode"]).await;
+    let connected = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
     assert_success(&connected, "first CrommaCode connect");
     assert_state(&manifest, "managed");
     let first_applied = fs::read(&store_path).unwrap();
     let first_store = read_json(&store_path);
     let expected_account = managed_account(&first_store).clone();
-    let runtime = &expected_account["runtimes"]["claude-code"];
-    assert_eq!(runtime["protocol"], "anthropic-messages");
-    assert_eq!(runtime["request_path"], "/messages");
-    assert_eq!(runtime["models"][0]["id"], "fixture-model-fixture");
     assert_eq!(expected_account["auth"], "none");
+    let runtimes = expected_account["runtimes"].as_object().unwrap();
+    assert_eq!(runtimes.len(), 5);
+    let claude_base = runtimes["claude-code"]["base_url"].as_str().unwrap();
+    let v1 = format!("{claude_base}/v1");
+    for (harness, protocol, request_path, base) in [
+        (
+            "claude-code",
+            "anthropic-messages",
+            "/messages",
+            claude_base,
+        ),
+        ("codex", "openai-responses", "/responses", v1.as_str()),
+        ("dsh", "openai-responses", "/responses", v1.as_str()),
+        ("pi", "openai-chat", "/chat/completions", v1.as_str()),
+        ("omp", "openai-chat", "/chat/completions", v1.as_str()),
+    ] {
+        let runtime = &runtimes[harness];
+        assert_eq!(runtime["protocol"], protocol);
+        assert_eq!(runtime["request_path"], request_path);
+        assert_eq!(runtime["base_url"].as_str(), Some(base));
+        assert_eq!(runtime["models_url"], format!("{claude_base}/v1/models"));
+        assert_eq!(runtime["models"][0]["id"], "fixture-model-fixture");
+    }
+
+    if let Some(binary) = installed_crommacode() {
+        for (harness, protocol) in [
+            ("claude-code", "anthropic-messages"),
+            ("codex", "openai-responses"),
+            ("dsh", "openai-responses"),
+            ("pi", "openai-chat"),
+            ("omp", "openai-chat"),
+        ] {
+            assert_native_provider(&binary, &crommacode_home, harness, protocol);
+        }
+    }
 
     std::thread::sleep(Duration::from_secs(2));
-    let repeated = run_cli(root, &bees_home, &["agent", "connect", "crommacode"]).await;
+    let repeated = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
     assert_success(&repeated, "repeated CrommaCode connect");
     assert_eq!(
         fs::read(&store_path).unwrap(),
@@ -228,7 +300,12 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
     fs::write(&store_path, serde_json::to_vec_pretty(&drift).unwrap()).unwrap();
     assert_state(&manifest, "drift");
     let drift_bytes = fs::read(&store_path).unwrap();
-    let refused = run_cli(root, &bees_home, &["agent", "disconnect", "crommacode"]).await;
+    let refused = run_cli(
+        root,
+        &crommacode_home,
+        &["agent", "disconnect", "crommacode"],
+    )
+    .await;
     assert!(
         !refused.status.success(),
         "disconnect must refuse an edited managed account"
@@ -246,7 +323,12 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
 
     fs::write(&store_path, serde_json::to_vec_pretty(&concurrent).unwrap()).unwrap();
     assert_state(&manifest, "managed");
-    let disconnected = run_cli(root, &bees_home, &["agent", "disconnect", "crommacode"]).await;
+    let disconnected = run_cli(
+        root,
+        &crommacode_home,
+        &["agent", "disconnect", "crommacode"],
+    )
+    .await;
     assert_success(&disconnected, "CrommaCode disconnect with concurrent edits");
     assert_state(&manifest, "unmanaged");
     let preserved = read_json(&store_path);
@@ -267,9 +349,14 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
     assert_eq!(preserved["bindings"]["claude-code"], "user-account-2");
 
     fs::write(&store_path, &original).unwrap();
-    let connected = run_cli(root, &bees_home, &["agent", "connect", "crommacode"]).await;
+    let connected = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
     assert_success(&connected, "second CrommaCode connect");
-    let disconnected = run_cli(root, &bees_home, &["agent", "disconnect", "crommacode"]).await;
+    let disconnected = run_cli(
+        root,
+        &crommacode_home,
+        &["agent", "disconnect", "crommacode"],
+    )
+    .await;
     assert_success(&disconnected, "second CrommaCode disconnect");
     assert_eq!(
         fs::read(&store_path).unwrap(),
@@ -277,9 +364,24 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
         "disconnect must restore untouched original bytes"
     );
 
+    let without_bindings = "{\n  \"version\": 1,\n  \"accounts\": []\n}\n";
+    fs::write(&store_path, without_bindings).unwrap();
+    let connected = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
+    assert_success(&connected, "CrommaCode connect without bindings");
+    let minimal = read_json(&store_path);
+    assert!(minimal.get("bindings").is_none());
+    let disconnected = run_cli(
+        root,
+        &crommacode_home,
+        &["agent", "disconnect", "crommacode"],
+    )
+    .await;
+    assert_success(&disconnected, "CrommaCode disconnect without bindings");
+    assert_eq!(fs::read(&store_path).unwrap(), without_bindings.as_bytes());
+
     let corrupt = b"{\n";
     fs::write(&store_path, corrupt).unwrap();
-    let failed = run_cli(root, &bees_home, &["agent", "connect", "crommacode"]).await;
+    let failed = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
     assert!(
         !failed.status.success(),
         "connect must fail closed for malformed JSON"
@@ -290,9 +392,9 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
         "malformed provider JSON must never be overwritten"
     );
 
-    let unsupported = original_store().replace("\"version\": 3", "\"version\": 2");
+    let unsupported = original_store().replace("\"version\": 1", "\"version\": 2");
     fs::write(&store_path, &unsupported).unwrap();
-    let failed = run_cli(root, &bees_home, &["agent", "connect", "crommacode"]).await;
+    let failed = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
     assert!(
         !failed.status.success(),
         "connect must fail closed for unsupported store versions"
