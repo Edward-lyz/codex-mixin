@@ -245,14 +245,13 @@ impl UpstreamAccess {
         // A bound instance must still hold the account it was pinned to. Older
         // unbound instances keep the preset's legacy lookup.
         let auth = match definition.oauth.as_ref() {
-            Some(binding) => {
-                let account_id = binding
-                    .account_id
-                    .as_deref()
-                    .context("official account needs re-authorization")?;
-                crate::provider::auth::official::headers_for_account(&path, account_id, &cache)
-                    .await
-            }
+            Some(binding) => match binding.account_id.as_deref() {
+                Some(account_id) => {
+                    crate::provider::auth::official::headers_for_account(&path, account_id, &cache)
+                        .await
+                }
+                None => crate::provider::auth::official::headers_unbound(&path, &cache).await,
+            },
             None => crate::provider::auth::official::headers(&path, &cache).await,
         };
         let (authorization, account_id) = auth.map_err(GatewayError::Other)?;
@@ -266,7 +265,9 @@ impl UpstreamAccess {
             }
         }
         headers.insert(header::AUTHORIZATION, authorization);
-        headers.insert("chatgpt-account-id", account_id);
+        if let Some(account_id) = account_id {
+            headers.insert("chatgpt-account-id", account_id);
+        }
         Ok(Some(headers))
     }
 

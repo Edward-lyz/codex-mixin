@@ -54,10 +54,7 @@ async fn authorize_openai(
     let candidate =
         crate::provider::auth::oauth::login_candidate("official", timeout_seconds, show_url)
             .await?;
-    let account_id = candidate
-        .account_id()
-        .context("authorized OpenAI credentials do not contain an account ID")?
-        .to_owned();
+    let account_id = candidate.account_id().map(str::to_owned);
     let bytes = candidate.bytes()?;
     let provider_id = provider.map(|provider| provider.id.clone());
     // The identity is re-validated against the configuration read inside the
@@ -69,7 +66,15 @@ async fn authorize_openai(
                 path: path.clone(),
                 bytes,
             },
-            |config| bind_openai_account(config, provider_id.as_deref(), draft, &path, &account_id),
+            |config| {
+                bind_openai_account(
+                    config,
+                    provider_id.as_deref(),
+                    draft,
+                    &path,
+                    account_id.as_deref(),
+                )
+            },
         )
     })
     .await
@@ -89,7 +94,7 @@ fn bind_openai_account(
     requested_id: Option<&str>,
     draft: Option<(ProviderDefinition, Option<String>)>,
     credential_path: &Path,
-    account_id: &str,
+    account_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let index = match requested_id {
         Some(id) => config
@@ -121,7 +126,9 @@ fn bind_openai_account(
         );
         anyhow::ensure!(
             !provider.oauth.as_ref().is_some_and(|binding| {
-                binding.account_id.is_some() && !binding.account_matches(account_id)
+                account_id.is_some_and(|account_id| {
+                    binding.account_id.is_some() && !binding.account_matches(account_id)
+                })
             }),
             "provider {} is bound to a different ChatGPT account; sign into that account again, or add the new account under another provider ID",
             provider.id
@@ -131,10 +138,12 @@ fn bind_openai_account(
         if Some(other_index) == index {
             continue;
         }
-        anyhow::ensure!(
-            !holds_account(other, account_id)?,
-            "this ChatGPT account is already configured; sign into a different account, for example in a private browser window"
-        );
+        if let Some(account_id) = account_id {
+            anyhow::ensure!(
+                !holds_account(other, account_id)?,
+                "this ChatGPT account is already configured; sign into a different account, for example in a private browser window"
+            );
+        }
     }
     let provider_id = match (index, draft) {
         (Some(index), None) => {
@@ -153,7 +162,7 @@ fn bind_openai_account(
             };
             provider.oauth = Some(ProviderOAuthBinding::new(
                 source,
-                Some(account_id.to_owned()),
+                account_id.map(str::to_owned),
             ));
             provider.id.clone()
         }
@@ -161,7 +170,7 @@ fn bind_openai_account(
             let provider_id = provider.id.clone();
             provider.oauth = Some(ProviderOAuthBinding::new(
                 OAuthCredentialSource::Account,
-                Some(account_id.to_owned()),
+                account_id.map(str::to_owned),
             ));
             super::add_provider_config(config, provider, gateway_api_key)?;
             provider_id
@@ -175,7 +184,7 @@ fn bind_openai_account(
                 allocate_default_provider_id(config.providers.iter().map(|p| p.id.as_str()));
             let legacy = LegacyDefaultAccount {
                 source: OAuthCredentialSource::Main,
-                account_id: Some(account_id.to_owned()),
+                account_id: account_id.map(str::to_owned),
             };
             config.providers.push(default_openai_instance(
                 &provider_id,

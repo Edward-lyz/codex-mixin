@@ -315,17 +315,48 @@ pub(super) fn login_document(provider: &str, mut tokens: Value) -> anyhow::Resul
         );
         return Ok(json!({"auth_method":"consumer","token":tokens}));
     }
-    let claims = tokens["id_token"]
-        .as_str()
-        .and_then(jwt_claims)
-        .context("OpenAI OAuth response has no account claims")?;
-    tokens["account_id"] = claims
-        .pointer("/https://api.openai.com/auth/chatgpt_account_id")
-        .and_then(Value::as_str)
-        .filter(|account| !account.is_empty())
-        .map(|account| json!(account))
-        .context("OpenAI OAuth response is missing account_id")?;
+    // Workspace (ChatGPT Business) logins can omit the account claim; the
+    // upstream Codex CLI treats it as optional and then sends no
+    // chatgpt-account-id header.
+    let account = account_id_from_tokens(&tokens);
+    if let Some(account) = account {
+        tokens["account_id"] = json!(account);
+    } else {
+        tracing::warn!(
+            "OpenAI OAuth response names no ChatGPT account; sending requests without chatgpt-account-id"
+        );
+    }
     Ok(
         json!({"auth_mode":"chatgpt","tokens":tokens,"last_refresh":chrono::Utc::now().to_rfc3339()}),
     )
+}
+
+fn account_id_from_tokens(tokens: &Value) -> Option<String> {
+    if let Some(account) = tokens
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|account| !account.is_empty())
+    {
+        return Some(account.to_owned());
+    }
+    for token in ["id_token", "access_token"] {
+        let Some(claims) = tokens
+            .get(token)
+            .and_then(Value::as_str)
+            .and_then(jwt_claims)
+        else {
+            continue;
+        };
+        if let Some(account) = account_id_from_claims(&claims) {
+            return Some(account.to_owned());
+        }
+    }
+    None
+}
+
+fn account_id_from_claims(claims: &Value) -> Option<&str> {
+    claims
+        .pointer("/https://api.openai.com/auth/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .filter(|account| !account.is_empty())
 }

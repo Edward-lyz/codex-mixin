@@ -109,11 +109,21 @@ pub fn default_account_issue(config: &GatewayConfig) -> Option<DefaultAccountIss
     let Some(binding) = provider.oauth.as_ref() else {
         return Some(DefaultAccountIssue::Unavailable);
     };
-    let Some(expected) = binding.account_id.as_deref() else {
-        return Some(DefaultAccountIssue::AccountUnverified);
-    };
     let Some(path) = config.default_openai_auth_path.as_deref() else {
         return Some(DefaultAccountIssue::CredentialMissing);
+    };
+    let Some(expected) = binding.account_id.as_deref() else {
+        // A workspace login can name no ChatGPT account; it stays ready only
+        // while the credential still names none.
+        return match (
+            crate::provider::official_auth_available_at(path),
+            crate::provider::official_account_id_at(path),
+        ) {
+            (Ok(true), Ok(None)) => None,
+            (Ok(true), Ok(Some(_))) => Some(DefaultAccountIssue::AccountUnverified),
+            (Ok(false), _) => Some(DefaultAccountIssue::CredentialMissing),
+            (Err(_), _) | (_, Err(_)) => Some(DefaultAccountIssue::Unreadable),
+        };
     };
     match crate::provider::official_account_id_at(path) {
         Ok(Some(found)) if found == expected => None,

@@ -73,7 +73,7 @@ fn query_value(uri: &Uri, name: &str) -> Option<String> {
 enum RealtimeWebsocketAuth<'a> {
     Official {
         authorization: axum::http::HeaderValue,
-        account_id: axum::http::HeaderValue,
+        account_id: Option<axum::http::HeaderValue>,
     },
     Provider(&'a ProviderRuntime),
 }
@@ -168,7 +168,9 @@ async fn connect_realtime_ws(
                 account_id,
             } => {
                 request_headers.insert(header::AUTHORIZATION, authorization);
-                request_headers.insert("chatgpt-account-id", account_id);
+                if let Some(account_id) = account_id {
+                    request_headers.insert("chatgpt-account-id", account_id);
+                }
             }
             RealtimeWebsocketAuth::Provider(provider) => {
                 apply_provider_websocket_auth(provider, request_headers)?

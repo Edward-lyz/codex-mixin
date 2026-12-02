@@ -183,7 +183,9 @@ async fn connect_official_responses_ws(
         let request_headers = request.headers_mut();
         let (authorization, account_id) = state.upstream.official_auth().await?;
         request_headers.insert(header::AUTHORIZATION, authorization);
-        request_headers.insert("chatgpt-account-id", account_id);
+        if let Some(account_id) = account_id {
+            request_headers.insert("chatgpt-account-id", account_id);
+        }
         for &name in FORWARDED_OFFICIAL_HEADERS {
             if let Some(value) = headers.get(name) {
                 request_headers.insert(name, value.clone());

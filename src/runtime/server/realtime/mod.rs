@@ -76,16 +76,16 @@ pub(super) async fn realtime_call(
                 .map_err(|_| GatewayError::BadRequest("invalid official Codex URL".to_owned()))?
                 .extend(["realtime", "calls"]);
             set_official_call_query(&mut url, uri.query(), is_live);
-            let request = forward_official_headers(
-                state
-                    .upstream
-                    .official_request(reqwest::Method::POST, url)
-                    .await?
-                    .header(header::AUTHORIZATION, authorization)
-                    .header("chatgpt-account-id", account_id),
-                &headers,
-            )
-            .json(&json!({"sdp": sdp, "session": session}));
+            let mut request = state
+                .upstream
+                .official_request(reqwest::Method::POST, url)
+                .await?
+                .header(header::AUTHORIZATION, authorization);
+            if let Some(account_id) = account_id {
+                request = request.header("chatgpt-account-id", account_id);
+            }
+            let request = forward_official_headers(request, &headers)
+                .json(&json!({"sdp": sdp, "session": session}));
             let upstream = state.upstream.send_official(request).await?;
             (upstream, None)
         }

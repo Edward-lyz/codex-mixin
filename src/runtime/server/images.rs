@@ -116,19 +116,19 @@ async fn forward_official_image_request(
         .official_auth()
         .await
         .map_err(GatewayError::Other)?;
-    let request = forward_official_headers(
-        state
-            .upstream
-            .official_request(
-                reqwest::Method::POST,
-                reqwest::Url::parse(&url).map_err(|error| GatewayError::Other(error.into()))?,
-            )
-            .await?
-            .header(header::AUTHORIZATION, authorization)
-            .header("chatgpt-account-id", account_id)
-            .header(header::ACCEPT, "application/json"),
-        headers,
-    );
+    let mut request = state
+        .upstream
+        .official_request(
+            reqwest::Method::POST,
+            reqwest::Url::parse(&url).map_err(|error| GatewayError::Other(error.into()))?,
+        )
+        .await?
+        .header(header::AUTHORIZATION, authorization)
+        .header(header::ACCEPT, "application/json");
+    if let Some(account_id) = account_id {
+        request = request.header("chatgpt-account-id", account_id);
+    }
+    let request = forward_official_headers(request, headers);
     let upstream = state
         .upstream
         .send_json(request, body.clone(), None)

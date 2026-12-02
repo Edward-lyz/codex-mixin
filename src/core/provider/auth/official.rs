@@ -17,7 +17,7 @@ pub(crate) struct CachedOfficialAuth {
     modified: Option<(SystemTime, u64)>,
     expires: Instant,
     authorization: HeaderValue,
-    account: HeaderValue,
+    account: Option<HeaderValue>,
 }
 
 fn effective_path(path: &Path) -> PathBuf {
@@ -56,7 +56,7 @@ fn read_document(path: &Path) -> anyhow::Result<Option<Value>> {
 }
 
 pub fn available(path: &Path) -> anyhow::Result<bool> {
-    Ok(account_id(path)?.is_some())
+    available_at(&effective_path(path))
 }
 
 pub fn account_id(path: &Path) -> anyhow::Result<Option<String>> {
@@ -72,33 +72,36 @@ pub fn account_id_at(path: &Path) -> anyhow::Result<Option<String>> {
     let Some(document) = read_document(path)? else {
         return Ok(None);
     };
-    let (_, account) = auth_pair(&document)?;
-    Ok(Some(account.to_str()?.to_owned()))
+    Ok(document_account(&document).map(str::to_owned))
 }
 
 /// Whether exactly `path` holds a usable login. See [`account_id_at`].
 pub fn available_at(path: &Path) -> anyhow::Result<bool> {
-    Ok(account_id_at(path)?.is_some())
+    let Some(document) = read_document(path)? else {
+        return Ok(false);
+    };
+    Ok(document
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty()))
 }
 
-fn auth_pair(document: &Value) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+fn auth_pair(document: &Value) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
     let token = document
         .pointer("/tokens/access_token")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .context("official OAuth access_token is missing")?;
-    let account = document
-        .pointer("/tokens/account_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("official OAuth account_id is missing")?;
-    Ok((format!("Bearer {token}").parse()?, account.parse()?))
+    let account = document_account(document)
+        .map(HeaderValue::from_str)
+        .transpose()?;
+    Ok((format!("Bearer {token}").parse()?, account))
 }
 
 pub(crate) async fn headers(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
     headers_at(&effective_path(path), cache).await
 }
 
@@ -109,8 +112,28 @@ pub(crate) async fn headers(
 pub(crate) async fn headers_at(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, HeaderValue)> {
-    headers_checked(path, None, cache).await
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+    headers_checked(path, AccountExpectation::Any, cache).await
+}
+
+/// Headers for an instance whose binding names no ChatGPT account.
+///
+/// The login must still name no account. A credential that later gains an
+/// identity was never validated against it, and spending from it would bypass
+/// the binding check that marks such logins unverified.
+pub(crate) async fn headers_unbound(
+    path: &Path,
+    cache: &Mutex<Option<CachedOfficialAuth>>,
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+    headers_checked(path, AccountExpectation::None, cache).await
+}
+
+/// Account identity a caller is willing to spend from.
+#[derive(Clone, Copy)]
+enum AccountExpectation<'a> {
+    Any,
+    Exact(&'a str),
+    None,
 }
 
 /// Identity expected from a bound login, checked before a refresh can rotate
@@ -127,6 +150,22 @@ fn ensure_bound_account(account: Option<&str>, expected: &str) -> anyhow::Result
     }
 }
 
+fn ensure_expected_account(
+    account: Option<&str>,
+    expectation: AccountExpectation<'_>,
+) -> anyhow::Result<()> {
+    match expectation {
+        AccountExpectation::Any => Ok(()),
+        AccountExpectation::Exact(expected) => ensure_bound_account(account, expected),
+        AccountExpectation::None => match account {
+            None => Ok(()),
+            Some(_) => anyhow::bail!(
+                "the provider login now names a ChatGPT account; re-authorize the provider"
+            ),
+        },
+    }
+}
+
 fn document_account(document: &Value) -> Option<&str> {
     document
         .pointer("/tokens/account_id")
@@ -136,9 +175,9 @@ fn document_account(document: &Value) -> Option<&str> {
 
 async fn headers_checked(
     path: &Path,
-    expected_account: Option<&str>,
+    expectation: AccountExpectation<'_>,
     cache: &Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
     let path = path.to_owned();
     let modified = match tokio::fs::metadata(&path).await {
         Ok(metadata) => Some((metadata.modified()?, metadata.len())),
@@ -149,18 +188,20 @@ async fn headers_checked(
     if let Some(cached) = cache.as_ref().filter(|cached| {
         cached.path == path && cached.modified == modified && cached.expires > Instant::now()
     }) {
-        if let Some(expected) = expected_account {
-            ensure_bound_account(cached.account.to_str().ok(), expected)?;
-        }
+        ensure_expected_account(
+            cached
+                .account
+                .as_ref()
+                .and_then(|account| account.to_str().ok()),
+            expectation,
+        )?;
         return Ok((cached.authorization.clone(), cached.account.clone()));
     }
     let read_path = path.clone();
     let mut document = tokio::task::spawn_blocking(move || read_document(&read_path))
         .await??
         .context("official OAuth login is missing; run providers add --preset openai")?;
-    if let Some(expected) = expected_account {
-        ensure_bound_account(document_account(&document), expected)?;
-    }
+    ensure_expected_account(document_account(&document), expectation)?;
     if needs_refresh(&document) {
         // Imported official sessions are read-only. Rotating their refresh token
         // independently can sign the official app out of its existing session.
@@ -176,14 +217,10 @@ async fn headers_checked(
         document = tokio::task::spawn_blocking(move || read_document(&latest_path))
             .await??
             .context("owned OAuth credentials disappeared during refresh")?;
-        if let Some(expected) = expected_account {
-            ensure_bound_account(document_account(&document), expected)?;
-        }
+        ensure_expected_account(document_account(&document), expectation)?;
         if needs_refresh(&document) {
             document = refresh_owned(document, &path).await?;
-            if let Some(expected) = expected_account {
-                ensure_bound_account(document_account(&document), expected)?;
-            }
+            ensure_expected_account(document_account(&document), expectation)?;
         }
     }
     let (authorization, account) = auth_pair(&document)?;
@@ -206,8 +243,8 @@ pub(crate) async fn headers_for_account(
     path: &Path,
     account_id: &str,
     cache: &Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, HeaderValue)> {
-    headers_checked(path, Some(account_id), cache).await
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+    headers_checked(path, AccountExpectation::Exact(account_id), cache).await
 }
 
 fn needs_refresh(document: &Value) -> bool {
@@ -306,10 +343,10 @@ pub async fn fetch_openai_account_resource(
     let (authorization, account) = match definition.oauth.as_ref() {
         Some(binding) => {
             let path = binding.path(&definition.id);
-            let account_id = binding.account_id.as_deref().context(
-                "the provider login is not confirmed; re-authorize the provider before refreshing",
-            )?;
-            headers_for_account(&path, account_id, &cache).await?
+            match binding.account_id.as_deref() {
+                Some(account_id) => headers_for_account(&path, account_id, &cache).await?,
+                None => headers_unbound(&path, &cache).await?,
+            }
         }
         None => {
             let path = crate::platform::oauth::account_oauth_path(&definition.id);
@@ -321,7 +358,7 @@ pub async fn fetch_openai_account_resource(
 
 async fn fetch_with_headers(
     authorization: HeaderValue,
-    account: HeaderValue,
+    account: Option<HeaderValue>,
     models: bool,
 ) -> anyhow::Result<Value> {
     let endpoint = if models {
@@ -329,13 +366,15 @@ async fn fetch_with_headers(
     } else {
         reqwest::Url::parse("https://chatgpt.com/backend-api/wham/usage")?
     };
-    let request = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+    let mut request = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
         .build()?
         .get(endpoint)
         .header("authorization", authorization)
-        .header("chatgpt-account-id", account.clone())
         .header("originator", "codex_cli_rs")
         .timeout(Duration::from_secs(20));
+    if let Some(account) = account.as_ref() {
+        request = request.header("chatgpt-account-id", account);
+    }
     let limit = if models {
         MAX_CATALOG_BYTES
     } else {
@@ -357,8 +396,8 @@ async fn fetch_with_headers(
     }
     let mut value: Value =
         serde_json::from_slice(&bytes).context("invalid official provider response JSON")?;
-    if models {
-        value["codex_mixin_account_id"] = json!(account.to_str()?);
+    if models && let Some(account) = account.as_ref().and_then(|account| account.to_str().ok()) {
+        value["codex_mixin_account_id"] = json!(account);
     }
     Ok(value)
 }

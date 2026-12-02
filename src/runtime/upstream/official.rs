@@ -59,7 +59,7 @@ impl UpstreamAccess {
     /// compatibility path. The account check makes a swapped credential file a
     /// re-authorization request instead of silently spending another account's
     /// quota.
-    pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+    pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
         let provider = self
             .config
             .default_openai_provider()
@@ -73,10 +73,6 @@ impl UpstreamAccess {
             .oauth
             .as_ref()
             .context("the default ChatGPT account has no credential binding")?;
-        let account_id = binding
-            .account_id
-            .as_deref()
-            .context("the default ChatGPT account needs re-authorization")?;
         let path = self
             .config
             .default_openai_auth_path
@@ -86,7 +82,12 @@ impl UpstreamAccess {
             let mut caches = self.official_account_auth.lock().await;
             caches.entry(path.to_owned()).or_default().clone()
         };
-        crate::provider::auth::official::headers_for_account(path, account_id, &cache).await
+        match binding.account_id.as_deref() {
+            Some(account_id) => {
+                crate::provider::auth::official::headers_for_account(path, account_id, &cache).await
+            }
+            None => crate::provider::auth::official::headers_unbound(path, &cache).await,
+        }
     }
 
     /// Read the inbound Codex CLI login used to authenticate loopback clients.
@@ -94,7 +95,9 @@ impl UpstreamAccess {
     /// This keeps the legacy lookup (Mixin's own login first, then the Codex
     /// CLI path) and is deliberately separate from outbound auth: a client
     /// presenting the local Codex bearer still works after its account moves.
-    pub(crate) async fn official_inbound_auth(&self) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+    pub(crate) async fn official_inbound_auth(
+        &self,
+    ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
         read_codex_official_auth(&self.config.codex_auth_path, &self.official_auth_cache).await
     }
 
@@ -139,7 +142,7 @@ impl UpstreamAccess {
                 .try_official_responses_websocket(
                     url.clone(),
                     headers,
-                    (&authorization, &account_id),
+                    (&authorization, account_id.as_ref()),
                     serde_json::to_value(&body)
                         .map_err(|error| GatewayError::Other(error.into()))?,
                 )
@@ -147,14 +150,15 @@ impl UpstreamAccess {
         {
             return Ok((response, body));
         }
-        let request = forward_official_headers(
-            self.official_request(reqwest::Method::POST, url)
-                .await?
-                .header(header::AUTHORIZATION, authorization)
-                .header("chatgpt-account-id", account_id)
-                .header(header::ACCEPT, "text/event-stream"),
-            headers,
-        );
+        let mut request = self
+            .official_request(reqwest::Method::POST, url)
+            .await?
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::ACCEPT, "text/event-stream");
+        if let Some(account_id) = account_id {
+            request = request.header("chatgpt-account-id", account_id);
+        }
+        let request = forward_official_headers(request, headers);
         self.send_json_retaining(request, body, None).await
     }
 }
@@ -306,6 +310,6 @@ fn is_foreign_reasoning(item: &Value) -> bool {
 pub(crate) async fn read_codex_official_auth(
     auth_path: &std::path::Path,
     cache: &tokio::sync::Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
     crate::provider::auth::official::headers(auth_path, cache).await
 }
