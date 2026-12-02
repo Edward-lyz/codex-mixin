@@ -94,11 +94,16 @@ pub fn framework_app_root() -> anyhow::Result<PathBuf> {
 }
 
 pub fn crommacode_provider_path() -> anyhow::Result<PathBuf> {
-    let root = match std::env::var_os("BEES_HOME").filter(|value| !value.is_empty()) {
-        Some(value) => PathBuf::from(value),
-        None => home_dir_required()?.join(".cromma-bees"),
+    let (variable, root) = if let Some(value) =
+        std::env::var_os("CROMMACODE_HOME").filter(|value| !value.is_empty())
+    {
+        ("CROMMACODE_HOME", PathBuf::from(value))
+    } else if let Some(value) = std::env::var_os("BEES_HOME").filter(|value| !value.is_empty()) {
+        ("BEES_HOME", PathBuf::from(value))
+    } else {
+        ("CROMMACODE_HOME", home_dir_required()?.join(".crommacode"))
     };
-    anyhow::ensure!(root.is_absolute(), "BEES_HOME must be an absolute path");
+    anyhow::ensure!(root.is_absolute(), "{variable} must be an absolute path");
     Ok(root.join("model-providers.json"))
 }
 

@@ -977,6 +977,9 @@ agents.mode.native_credentials:
 agents.mode.native_runtime:
   en: "Native runtime"
   zh-CN: "原生运行时"
+agents.mode.orchestrator:
+  en: "Orchestration client"
+  zh-CN: "编排客户端"
 agents.not_detected:
   en: "Installer not detected"
   zh-CN: "未检测到安装程序"

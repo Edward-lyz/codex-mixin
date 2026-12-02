@@ -5,7 +5,7 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>让官方 Codex 和 52 款 Coding Agent 用上任何模型</b><br>
+  <b>让官方 Codex 和 51 款 Coding Agent 用上任何模型，并接入 CrommaCode 编排客户端</b><br>
   Rust 编写的本地模型网关 · 多协议转换 · 智能路由 · 极低开销 · 零遥测
 </p>
 
@@ -152,12 +152,12 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 - **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
 - **Pi 插件扩展**（需 Node.js 22.19+）：在控制台「插件 → 市场」安装 Pi 供应商插件（如 `pi-provider-workbuddy`），授权后点击「同步模型」即可与内置供应商一样参与路由和用量统计。
 
-### 支持 52 款 Agent
+### 支持 51 款 Coding Agent 与 CrommaCode 编排客户端
 
-其中 **49 款** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
+其中 **48 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 本身不是 Agent 引擎，而是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
 
 <details>
-<summary>展开 52 款 Agent 列表</summary>
+<summary>展开完整接入列表</summary>
 
 <table>
   <tr>
@@ -387,7 +387,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
     </td>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/crommacode.png" width="36" height="36" alt="CrommaCode logo"><br>
-      <sub>CrommaCode</sub>
+      <sub>CrommaCode · 编排客户端</sub>
     </td>
   </tr>
 </table>

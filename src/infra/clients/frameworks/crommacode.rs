@@ -10,7 +10,8 @@ use crate::clients::IntegrationStatus;
 
 const ACCOUNT_ID: &str = "codex-mixin-crommacode";
 const RECORD_KIND: &str = "crommacode";
-const DETAIL: &str = "CrommaCode receives a dedicated provider for its claude-code runtime. Disconnect removes only that provider and preserves other accounts, bindings, and edits.";
+const MODE: &str = "orchestrator";
+const DETAIL: &str = "CrommaCode is an agent orchestration client. Codex Mixin is registered as a model provider for Claude Code, Codex, DSH, Pi, and Oh My Pi. Disconnect removes only that provider and preserves other accounts, bindings, and edits.";
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -49,12 +50,12 @@ fn parse_store(path: &Path, original: String) -> anyhow::Result<Store> {
         .as_object()
         .context("CrommaCode provider store must be an object")?;
     anyhow::ensure!(
-        object.get("version").and_then(Value::as_u64) == Some(3),
+        object.get("version").and_then(Value::as_u64) == Some(1),
         "unsupported CrommaCode provider store version"
     );
     anyhow::ensure!(
         object.get("accounts").is_some_and(Value::is_array)
-            && object.get("bindings").is_some_and(Value::is_object),
+            && object.get("bindings").is_none_or(Value::is_object),
         "invalid CrommaCode provider store"
     );
     Ok(Store { original, value })
@@ -130,6 +131,27 @@ fn validate_base(base: &str) -> anyhow::Result<String> {
     Ok(base.trim_end_matches('/').to_owned())
 }
 
+fn runtime(
+    gateway_base: &str,
+    base: &str,
+    protocol: &str,
+    request_path: &str,
+    models: &[Value],
+) -> Value {
+    let first = &models[0];
+    json!({
+        "base_url": base,
+        "protocol": protocol,
+        "request_path": request_path,
+        "models_url": format!("{gateway_base}/v1/models"),
+        "models": models,
+        "default_model": first["id"],
+        "small_model": first["id"],
+        "effort": null,
+        "max_output": first["max_output"]
+    })
+}
+
 fn account(base: &str, models: &[FrameworkModel]) -> anyhow::Result<Value> {
     let base = validate_base(base)?;
     anyhow::ensure!(
@@ -164,18 +186,7 @@ fn account(base: &str, models: &[FrameworkModel]) -> anyhow::Result<Value> {
             }))
         })
         .collect::<anyhow::Result<_>>()?;
-    let first = &entries[0];
-    let runtime = json!({
-        "base_url": base,
-        "protocol": "anthropic-messages",
-        "request_path": "/messages",
-        "models_url": format!("{base}/v1/models"),
-        "models": entries,
-        "default_model": first["id"],
-        "small_model": first["id"],
-        "effort": null,
-        "max_output": first["max_output"]
-    });
+    let v1 = format!("{base}/v1");
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -185,10 +196,16 @@ fn account(base: &str, models: &[FrameworkModel]) -> anyhow::Result<Value> {
         "name": "Codex Mixin",
         "spec_id": null,
         "auth": "none",
-        "runtimes": {"claude-code": runtime},
+        "runtimes": {
+            "claude-code": runtime(&base, &base, "anthropic-messages", "/messages", &entries),
+            "codex": runtime(&base, &v1, "openai-responses", "/responses", &entries),
+            "dsh": runtime(&base, &v1, "openai-responses", "/responses", &entries),
+            "pi": runtime(&base, &v1, "openai-chat", "/chat/completions", &entries),
+            "omp": runtime(&base, &v1, "openai-chat", "/chat/completions", &entries)
+        },
         "enabled": true,
         "sort_order": 0,
-        "updated_at": updated_at
+        "updated_at": updated_at,
     }))
 }
 
@@ -220,13 +237,13 @@ fn managed_status(store: &Store, expected: &Value) -> IntegrationStatus {
     match current_account(store) {
         Ok(Some(account)) if account == expected => IntegrationStatus {
             state: "managed",
-            mode: Some("native_app"),
+            mode: Some(MODE),
             detail: DETAIL,
             error: None,
         },
         Ok(Some(_)) => IntegrationStatus {
             state: "drift",
-            mode: Some("native_app"),
+            mode: Some(MODE),
             detail: DETAIL,
             error: Some(
                 "The Codex Mixin provider was edited in CrommaCode; restore or remove it there, then disconnect to clear the stale record."
@@ -235,7 +252,7 @@ fn managed_status(store: &Store, expected: &Value) -> IntegrationStatus {
         },
         Ok(None) => IntegrationStatus {
             state: "drift",
-            mode: Some("native_app"),
+            mode: Some(MODE),
             detail: DETAIL,
             error: Some(
                 "The managed Codex Mixin provider is missing from CrommaCode; disconnect before reconnecting."
@@ -244,7 +261,7 @@ fn managed_status(store: &Store, expected: &Value) -> IntegrationStatus {
         },
         Err(error) => IntegrationStatus {
             state: "error",
-            mode: Some("native_app"),
+            mode: Some(MODE),
             detail: DETAIL,
             error: Some(format!("{error:#}")),
         },
@@ -255,7 +272,7 @@ pub(super) fn status(manifest: &Path) -> anyhow::Result<IntegrationStatus> {
     let Some(record) = record(manifest)? else {
         return Ok(IntegrationStatus {
             state: "unmanaged",
-            mode: Some("native_app"),
+            mode: Some(MODE),
             detail: DETAIL,
             error: None,
         });

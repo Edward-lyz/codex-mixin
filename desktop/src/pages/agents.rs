@@ -106,6 +106,7 @@ impl Integration {
             Some("native_credentials") => Some(t!("agents.mode.native_credentials")),
             Some("native_runtime") => Some(t!("agents.mode.native_runtime")),
             Some("native_app") => Some(t!("agents.mode.native_app")),
+            Some("orchestrator") => Some(t!("agents.mode.orchestrator")),
             Some("confirmed_import") => Some(t!("agents.mode.confirmed_import")),
             _ => None,
         };
