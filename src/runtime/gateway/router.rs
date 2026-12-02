@@ -9,10 +9,6 @@ pub(crate) const AUTO_REVIEW_MODEL_SLUG: &str = AUTO_REVIEW_MODEL_ID;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedModelRoute {
-    Official {
-        endpoint: BoundResponsesEndpoint,
-        upstream_model_id: String,
-    },
     Fusion {
         profile_id: String,
     },
@@ -20,7 +16,21 @@ pub(crate) enum ResolvedModelRoute {
         catalog_slug: String,
         provider_id: String,
         upstream_model_id: String,
+        native_responses: Option<Box<BoundResponsesEndpoint>>,
     },
+}
+
+impl ResolvedModelRoute {
+    pub(crate) fn native_responses(&self) -> Option<(&BoundResponsesEndpoint, &str)> {
+        match self {
+            Self::Provider {
+                native_responses: Some(endpoint),
+                upstream_model_id,
+                ..
+            } => Some((endpoint, upstream_model_id)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +85,7 @@ impl<'a> ModelRouter<'a> {
                 catalog_slug: model.to_owned(),
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
+                native_responses: None,
             });
         }
         if model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)
@@ -86,6 +97,7 @@ impl<'a> ModelRouter<'a> {
                 catalog_slug: resolved.catalog_slug.to_owned(),
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
+                native_responses: None,
             });
         }
         if model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)

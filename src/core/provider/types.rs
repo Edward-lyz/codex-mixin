@@ -528,7 +528,7 @@ impl ProviderDefinition {
             "provider {} display name must not be empty",
             self.id
         );
-        validate_base_url(&self.id, &self.base_url)?;
+        validate_base_url(self)?;
         for (model, context_window) in &self.model_context_overrides {
             ensure!(
                 *context_window > 0,
@@ -862,8 +862,9 @@ fn validate_path(provider_id: &str, label: &str, path: &str) -> anyhow::Result<(
     Ok(())
 }
 
-fn validate_base_url(provider_id: &str, base_url: &str) -> anyhow::Result<()> {
-    let url = reqwest::Url::parse(base_url)
+fn validate_base_url(provider: &ProviderDefinition) -> anyhow::Result<()> {
+    let provider_id = &provider.id;
+    let url = reqwest::Url::parse(&provider.base_url)
         .map_err(|error| anyhow::anyhow!("provider {provider_id} has invalid base URL: {error}"))?;
     ensure!(
         matches!(url.scheme(), "http" | "https"),
@@ -876,6 +877,24 @@ fn validate_base_url(provider_id: &str, base_url: &str) -> anyhow::Result<()> {
             && url.fragment().is_none(),
         "provider {provider_id} base URL must not contain credentials, query parameters, or fragments"
     );
+    if provider.preset_id.as_deref() == Some("openai") {
+        let spec = super::spec_for(Some("openai"));
+        // The subprocess gateway fixtures use an HTTP loopback backend.
+        let local_fixture = cfg!(debug_assertions)
+            && url.scheme() == "http"
+            && url.host().is_some_and(|host| match host {
+                url::Host::Ipv4(address) => address.is_loopback(),
+                url::Host::Ipv6(address) => address.is_loopback(),
+                url::Host::Domain(host) => host == "localhost",
+            });
+        ensure!(
+            local_fixture
+                || (url.as_str().trim_end_matches('/') == spec.base_url
+                    && provider.api_path == spec.api_path
+                    && provider.protocol == spec.protocol),
+            "provider {provider_id} must use the Codex Responses endpoint with ChatGPT OAuth"
+        );
+    }
     Ok(())
 }
 

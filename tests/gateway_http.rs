@@ -283,6 +283,20 @@ fn configure_default_official_fixture(config: &mut GatewayConfig, auth_path: std
         OAuthCredentialSource::ExternalCodex,
         Some("account-1".to_owned()),
     ));
+    provider.cached_models = [
+        "gpt-5.5",
+        "gpt-5.5-codex",
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+    ]
+    .into_iter()
+    .map(|id| ProviderModel {
+        id: id.to_owned(),
+        ..Default::default()
+    })
+    .collect();
     match config.official_selected_models.clone() {
         Some(selected) => {
             provider.model_selection = ModelSelectionMode::Selected;

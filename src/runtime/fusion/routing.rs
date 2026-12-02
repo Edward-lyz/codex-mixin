@@ -1,18 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FusionModelProvider {
-    Official,
-    Provider,
-}
-
-pub(super) fn resolve_fusion_model(reference: &str) -> (FusionModelProvider, String) {
-    if let Some(model) = reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
-        return (FusionModelProvider::Official, model.to_owned());
-    }
-    (FusionModelProvider::Provider, reference.to_owned())
-}
-
 /// Fusion runs on every new user turn of a session: the panel advises, the
 /// judge synthesizes, and the final model answers. Tool continuations within
 /// that turn go straight to the final model, which owns the edits.

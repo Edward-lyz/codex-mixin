@@ -176,13 +176,15 @@ pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<Pr
             .as_ref()
             .and_then(|binding| binding.account_id.clone()))
     })?;
-    let Some(mut catalog) = catalog else {
-        return Ok(Vec::new());
+    let models = match catalog.filter(is_official_account_catalog) {
+        Some(mut catalog) => {
+            if let Some(stored) = load_stored_config_read_only()? {
+                apply_official_context_overrides(&mut catalog, &stored.official_model_contexts)?;
+            }
+            official_models_from_catalog(&catalog)?
+        }
+        None => provider.cached_models.clone(),
     };
-    if let Some(stored) = load_stored_config_read_only()? {
-        apply_official_context_overrides(&mut catalog, &stored.official_model_contexts)?;
-    }
-    let models = official_models_from_catalog(&catalog)?;
     Ok(match provider.model_selection {
         ModelSelectionMode::Selected => {
             filter_selected_models(models, Some(provider.selected_models.as_slice()))

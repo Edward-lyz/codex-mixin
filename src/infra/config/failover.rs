@@ -143,15 +143,35 @@ pub fn validate_failover_model_references(
     routes: &[FailoverRoute],
     providers: &ProviderRegistry,
 ) -> anyhow::Result<()> {
+    let default = providers
+        .providers()
+        .iter()
+        .find(|provider| provider.definition().is_default_account_binding());
+    let mut anonymous_sources = HashSet::new();
     for route in routes {
+        let mut targets = HashSet::new();
         for reference in route.models() {
-            if reference.starts_with(OFFICIAL_MODEL_PREFIX) {
-                continue;
-            }
-            if providers.resolve(reference).is_none() {
-                anyhow::bail!(
-                    "failover route {} references unavailable provider model {reference}",
-                    route.source
+            let target = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+                Some(model) => (default.map_or("official", |provider| provider.id()), model),
+                None => {
+                    let resolved = providers.resolve(reference).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failover route {} references unavailable provider model {reference}",
+                            route.source
+                        )
+                    })?;
+                    (resolved.provider.id(), resolved.upstream_model_id)
+                }
+            };
+            anyhow::ensure!(
+                targets.insert(target),
+                "failover route {} repeats the same provider model via {reference}",
+                route.source
+            );
+            if route.id.is_none() && reference == &route.source {
+                anyhow::ensure!(
+                    anonymous_sources.insert(target),
+                    "duplicate anonymous failover source: {reference}"
                 );
             }
         }

@@ -107,9 +107,20 @@ impl GatewayExecutor {
 
     /// True when the request must go through a `RequestPlan` instead of the
     /// official passthrough: context management or a configured failover.
-    pub(crate) fn plan_required(&self, body: &serde_json::Value) -> bool {
+    pub(crate) fn plan_required(
+        &self,
+        body: &serde_json::Value,
+        route: &super::ResolvedModelRoute,
+    ) -> bool {
         self.context_required(body)
-            || super::failover::official_route_configured(&self.config.failover_routes, body)
+            || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, .. }
+                if super::failover::route_for(
+                    &self.config.failover_routes,
+                    self,
+                    provider_id,
+                    upstream_model_id,
+                    body["model"].as_str(),
+                ).is_some())
     }
 
     pub(crate) fn context_required(&self, body: &serde_json::Value) -> bool {
@@ -149,57 +160,44 @@ impl GatewayExecutor {
                         model == format!("{}{id}", crate::config::LEGACY_FUSION_MODEL_PREFIX)
                     })
             })
-            .and_then(|route| {
-                route
-                    .source
-                    .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
-            })
+            .map(|route| route.source.as_str())
             .unwrap_or(model);
+        if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
+            return self.default_model_route(model, upstream_model);
+        }
         let custom_result = super::ModelRouter::new(
             &self.config.fusion_profiles,
             &self.config.failover_routes,
             &self.providers,
         )
         .resolve(model);
-        if custom_result.is_ok()
-            || self.providers.resolve_known(model).is_some()
-            || !crate::provider::is_official_model_slug(model)
-        {
+        if let Ok(route) = custom_result {
+            return self.bind_model_route(route);
+        }
+        if self.providers.resolve_known(model).is_some() {
             return custom_result;
         }
         let auto_review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
-        // The auxiliary review model belongs to the custom providers, so its
-        // fallback below stays reachable when no default account exists at all.
-        if let Some(default_provider) = self.config.default_openai_provider() {
-            if !auto_review && !default_provider.enabled {
-                // The account still exists, so a selected official model must not
-                // silently fall through to "unknown model slug".
-                return Err(GatewayError::BadRequest(format!(
-                    "the default ChatGPT account provider {} is disabled",
-                    default_provider.id
-                )));
-            }
-            if !auto_review
-                && default_provider.model_selection == crate::provider::ModelSelectionMode::Selected
-                && !default_provider
-                    .selected_models
+        let default_model = self
+            .config
+            .default_openai_provider()
+            .and_then(|default| self.providers.provider(&default.id))
+            .and_then(|provider| {
+                provider
+                    .definition()
+                    .cached_models
                     .iter()
-                    .any(|selected| selected.eq_ignore_ascii_case(model))
-            {
-                return Err(GatewayError::BadRequest(format!(
-                    "official model is not selected: {model}"
-                )));
-            }
-            // `All` accepts any official slug, including one the cached directory
-            // has not seen yet: the old unset selection had the same reach.
-            if let Ok(endpoint) = self.upstream.default_responses_endpoint()
-                && self.upstream.bound_responses_auth(&endpoint).await.is_ok()
-            {
-                return Ok(super::ResolvedModelRoute::Official {
-                    endpoint,
-                    upstream_model_id: model.to_owned(),
-                });
-            }
+                    .find(|candidate| candidate.id.eq_ignore_ascii_case(model))
+            });
+        if let Some(default_model) = default_model {
+            return self.default_model_route(model, &default_model.id);
+        }
+        if auto_review
+            && let Ok(route) = self.default_model_route(model, super::AUTO_REVIEW_MODEL_SLUG)
+            && let Some((endpoint, _)) = route.native_responses()
+            && self.upstream.bound_responses_auth(endpoint).await.is_ok()
+        {
+            return Ok(route);
         }
         if auto_review
             && let Some(resolved) = self
@@ -210,9 +208,75 @@ impl GatewayExecutor {
                 catalog_slug: resolved.catalog_slug.to_owned(),
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
+                native_responses: None,
             });
         }
         custom_result
+    }
+
+    fn bind_model_route(
+        &self,
+        mut route: super::ResolvedModelRoute,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        if let super::ResolvedModelRoute::Provider {
+            provider_id,
+            native_responses,
+            ..
+        } = &mut route
+            && self
+                .config
+                .default_openai_provider()
+                .is_some_and(|provider| provider.id == *provider_id)
+        {
+            *native_responses = Some(Box::new(self.default_responses_endpoint()?));
+        }
+        Ok(route)
+    }
+
+    fn default_model_route(
+        &self,
+        catalog_slug: &str,
+        upstream_model_id: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        let endpoint = self.default_responses_endpoint()?;
+        if self
+            .config
+            .default_openai_provider()
+            .is_some_and(|provider| {
+                provider.model_selection == crate::provider::ModelSelectionMode::Selected
+                    && !upstream_model_id.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
+                    && !provider
+                        .selected_models
+                        .iter()
+                        .any(|model| model.eq_ignore_ascii_case(upstream_model_id))
+            })
+        {
+            return Err(GatewayError::BadRequest(format!(
+                "official model is not selected: {upstream_model_id}"
+            )));
+        }
+        Ok(super::ResolvedModelRoute::Provider {
+            catalog_slug: catalog_slug.to_owned(),
+            provider_id: endpoint.provider_id.clone(),
+            upstream_model_id: upstream_model_id.to_owned(),
+            native_responses: Some(Box::new(endpoint)),
+        })
+    }
+
+    pub(crate) fn resolve_model_reference(
+        &self,
+        reference: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        if let Some(model) = reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
+            return self.default_model_route(reference, model);
+        }
+        let resolved = self.resolved_provider_model(reference)?;
+        self.bind_model_route(super::ResolvedModelRoute::Provider {
+            catalog_slug: resolved.catalog_slug.to_owned(),
+            provider_id: resolved.provider.id().to_owned(),
+            upstream_model_id: resolved.upstream_model_id.to_owned(),
+            native_responses: None,
+        })
     }
 
     pub(crate) async fn resolve_responses_route(
@@ -232,14 +296,33 @@ impl GatewayExecutor {
             let slug = crate::provider::catalog_model_slug(selected, &provider.id);
             // Explicit title mappings fail if unavailable; spending official
             // quota would violate the user's selected routing policy.
-            return super::ModelRouter::new(
-                &self.config.fusion_profiles,
-                &self.config.failover_routes,
-                &self.providers,
-            )
-            .resolve(&slug);
+            return self.bind_model_route(
+                super::ModelRouter::new(
+                    &self.config.fusion_profiles,
+                    &self.config.failover_routes,
+                    &self.providers,
+                )
+                .resolve(&slug)?,
+            );
         }
-        self.resolve_model_route(model).await
+        let resolved = self.resolve_model_route(model).await;
+        if resolved.is_err()
+            && crate::provider::is_official_model_slug(model)
+            && self.providers.resolve_known(model).is_none()
+            && headers
+                .get("x-codex-originator")
+                .or_else(|| headers.get("originator"))
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|originator| originator.to_ascii_lowercase().starts_with("codex"))
+            && let Ok(route) = self.default_model_route(model, model)
+        {
+            tracing::debug!(
+                model,
+                "using the Codex compatibility model alias without cached metadata"
+            );
+            return Ok(route);
+        }
+        resolved
     }
 
     pub(crate) fn resolved_provider_model(
@@ -378,7 +461,15 @@ impl GatewayExecutor {
         plan: &mut RequestPlan,
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
-        let route = super::failover::route_for(&self.config.failover_routes, plan);
+        let route = super::failover::route_for(
+            &self.config.failover_routes,
+            self,
+            &plan.target.provider_id,
+            &plan.target.upstream_model_id,
+            plan.downstream_model
+                .as_deref()
+                .or_else(|| plan.body["model"].as_str()),
+        );
         let mut body = std::mem::take(&mut plan.body);
         let Some(route) = route else {
             let body = prepare_body(body, &plan.target).await?;
@@ -487,36 +578,31 @@ impl GatewayExecutor {
         body: serde_json::Value,
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
-        match &plan.target {
-            UpstreamTarget::Official {
-                endpoint,
-                upstream_model_id,
-            } => {
+        let target = &plan.target;
+        match &target.native_responses {
+            Some(endpoint) => {
                 let real_request = self.warmup.note_official(&body, headers);
                 let (stream, body) = self
-                    .stream_official(endpoint, upstream_model_id, headers, body)
+                    .stream_official(endpoint, &target.upstream_model_id, headers, body)
                     .await?;
                 let stream = self.warmup.track_real_stream(stream, real_request);
                 let stream = match plan.downstream_model.as_deref() {
-                    Some(model) => rewrite_response_model(stream, model.to_owned()),
-                    None => stream,
+                    Some(model) if model != target.upstream_model_id => {
+                        rewrite_response_model(stream, model.to_owned())
+                    }
+                    _ => stream,
                 };
                 Ok((stream, body))
             }
-            UpstreamTarget::Provider {
-                catalog_slug,
-                provider_id,
-                upstream_model_id,
-                routing,
-            } => {
+            None => {
                 self.stream_provider(
                     body,
                     ProviderStreamPlan {
                         downstream_model: plan.downstream_model.as_deref(),
-                        catalog_slug,
-                        provider_id,
-                        upstream_model_id,
-                        routing: routing.as_ref(),
+                        catalog_slug: &target.catalog_slug,
+                        provider_id: &target.provider_id,
+                        upstream_model_id: &target.upstream_model_id,
+                        routing: target.routing.as_ref(),
                         native_messages: plan.native_messages.as_ref(),
                     },
                     headers,
@@ -751,7 +837,7 @@ async fn prepare_body(
     body: serde_json::Value,
     target: &UpstreamTarget,
 ) -> Result<serde_json::Value, GatewayError> {
-    if matches!(target, UpstreamTarget::Provider { .. }) {
+    if target.native_responses.is_none() {
         return prepare_provider_body(body).await;
     }
     let (body, image_stats) = normalize_provider_images_blocking(body).await?;

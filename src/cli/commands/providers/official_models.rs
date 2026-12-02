@@ -62,6 +62,17 @@ pub(in crate::cli) async fn refresh_official_models() -> anyhow::Result<usize> {
         let mut catalog =
             codex_mixin::provider::fetch_openai_account_resource(&provider, true).await?;
         catalog["codex_mixin_source"] = serde_json::json!(OFFICIAL_ACCOUNT_CATALOG_URL);
+        let models = official_models_from_catalog(&catalog)?;
+        anyhow::ensure!(
+            !models.is_empty(),
+            "ChatGPT account returned no visible models"
+        );
+        codex_mixin::application::provider::commit_discovered_models(
+            &provider.id,
+            &provider,
+            models,
+            None,
+        )?;
         return write_official_models_cache(&catalog, &official_models_cache_path());
     }
     refresh_official_models_to_path(OFFICIAL_CATALOG_URL, &official_models_cache_path()).await

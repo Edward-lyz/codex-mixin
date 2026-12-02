@@ -378,7 +378,7 @@ impl ProviderRegistry {
                 };
                 insert_route(&runtimes, &runtime, &mut known_routes, &slug, &target)?;
             }
-            for upstream_model_id in &runtime.definition.selected_models {
+            for upstream_model_id in &runtime.definition.effective_selected_models() {
                 let slug = catalog_model_slug(upstream_model_id, runtime.id());
                 validate_catalog_slug(&slug)?;
                 let model_index = runtime
