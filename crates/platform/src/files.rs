@@ -13,6 +13,29 @@ pub fn executable_file_name(stem: &str) -> String {
     format!("{stem}{EXECUTABLE_SUFFIX}")
 }
 
+/// Replace `link` with a symlink to `target`. A directory link on Windows, a
+/// plain symlink elsewhere. The new link is renamed over the old one, and
+/// renaming a symlink replaces the link itself, so the name is never dropped.
+pub fn replace_symlink(link: &Path, target: &Path) -> std::io::Result<()> {
+    let temporary = link.with_file_name(format!(
+        ".{}.link-{}",
+        link.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("link"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temporary);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &temporary)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, &temporary)?;
+    if let Err(error) = fs::rename(&temporary, link) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Privacy of a file as far as the OS permission model can express it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerOnlyStatus {

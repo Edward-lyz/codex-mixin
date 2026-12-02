@@ -47,9 +47,11 @@ pub(in crate::cli) async fn ensure_managed_ducx() -> anyhow::Result<PathBuf> {
         .join(executable_file_name("ducx"));
     let client = download_client()?;
     if !executable.is_file() {
-        crate::cli::progress_step("Preparing DUCX authentication");
-        let version = latest_version(&client).await?;
-        install_package(&client, &version, &ducx_root, &install_home, &executable).await?;
+        if !repoint_versioned_symlink(&install_home.join(".baidu-cx"))? {
+            crate::cli::progress_step("Preparing DUCX authentication");
+            let version = latest_version(&client).await?;
+            install_package(&client, &version, &ducx_root, &install_home, &executable).await?;
+        }
     } else if let Err(error) =
         upgrade_if_outdated(&client, &ducx_root, &install_home, &executable).await
     {
@@ -103,6 +105,34 @@ async fn upgrade_if_outdated(
     }
     crate::cli::progress_step("Updating DUCX authentication package");
     install_package(client, &latest, ducx_root, install_home, executable).await
+}
+
+/// Older installs activated a versioned directory through an absolute link.
+/// Returns whether a launcher is reachable afterwards, retargeting the link
+/// first when Baidu CX has replaced the directory it names.
+pub(in crate::cli) fn repoint_versioned_symlink(root: &Path) -> anyhow::Result<bool> {
+    let active = root.join("baidu-cx");
+    // Current installs keep a real directory here. Only a link can be
+    // retargeted; anything else falls through to a fresh download.
+    if !fs::symlink_metadata(&active).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(false);
+    }
+    if active
+        .join("bin")
+        .join(executable_file_name("ducx"))
+        .is_file()
+    {
+        return Ok(true);
+    }
+    // A missing launcher is not always a dangling link: a fresh install has no
+    // link at all and should fall through to the download.
+    if codex_mixin::provider::auth::ducx::retarget_versioned_install(root).is_err() {
+        return Ok(false);
+    }
+    Ok(root
+        .join("baidu-cx/bin")
+        .join(executable_file_name("ducx"))
+        .is_file())
 }
 
 /// Remove what a DUCX self-update leaves behind: the previous version, the
