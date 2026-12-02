@@ -184,7 +184,7 @@ async fn replays_legacy_collaboration_calls_for_declared_tools_only() {
 
 fn official_account_fixture(official_url: String, context_enabled: bool) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    let mut provider = ProviderPreset::Official.create("official-fixture", "");
+    let mut provider = ProviderPreset::OpenAi.create("official-fixture", "");
     provider.base_url = official_url;
     provider.api_path = "/v1/responses".to_owned();
     provider.model_source = ProviderModelSource::Static;

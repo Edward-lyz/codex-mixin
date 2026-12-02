@@ -60,20 +60,82 @@ pub(crate) async fn login(
     timeout_seconds: u64,
     show_url: impl Fn(&str),
 ) -> anyhow::Result<()> {
+    login_candidate(provider, timeout_seconds, show_url)
+        .await?
+        .save(path)
+        .await
+}
+
+/// Credentials from a completed browser login, not written anywhere yet.
+///
+/// The control plane validates the account (duplicate, swapped, conflicting
+/// binding) before saving, so a rejected login can never overwrite the
+/// credentials that are in use.
+pub(crate) struct OAuthLoginCandidate {
+    provider: String,
+    document: Value,
+}
+
+impl OAuthLoginCandidate {
+    // The provider control plane checks the candidate before saving it, so that
+    // a duplicate or swapped account never overwrites the login in use.
+    #[allow(dead_code)]
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn account_id(&self) -> Option<&str> {
+        self.document
+            .pointer("/tokens/account_id")
+            .and_then(Value::as_str)
+    }
+
+    /// Credential bytes exactly as `save` would write them, so the control
+    /// plane can publish the login and its provider binding atomically.
+    #[allow(dead_code)]
+    pub(crate) fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        serde_json::to_vec(&self.document).context("serialize OAuth credentials")
+    }
+
+    /// Persist the candidate and drop caches that outlived the old account.
+    pub(crate) async fn save(self, path: &Path) -> anyhow::Result<()> {
+        let bytes = self.bytes()?;
+        let owned = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _lock = crate::platform::oauth::lock_oauth(&owned)?;
+            crate::platform::oauth::save_oauth(&owned, &bytes)
+        })
+        .await??;
+        if self.provider == "agy" {
+            super::agy::invalidate_agy_cache(path).await;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn login_candidate(
+    provider: &str,
+    timeout_seconds: u64,
+    show_url: impl Fn(&str),
+) -> anyhow::Result<OAuthLoginCandidate> {
     ensure!(
         (1..=300).contains(&timeout_seconds),
         "OAuth timeout must be between 1 and 300 seconds"
     );
     let mut shutdown = crate::platform::ShutdownSignal::install()?;
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(timeout_seconds), login_inner(provider, path, show_url)) => {
+        result = tokio::time::timeout(Duration::from_secs(timeout_seconds), login_candidate_inner(provider, show_url)) => {
             result.context("OAuth login timed out; refresh to check any completed steps")?
         }
         _ = shutdown.recv() => anyhow::bail!("OAuth login cancelled"),
     }
 }
 
-async fn login_inner(provider: &str, path: &Path, show_url: impl Fn(&str)) -> anyhow::Result<()> {
+async fn login_candidate_inner(
+    provider: &str,
+    show_url: impl Fn(&str),
+) -> anyhow::Result<OAuthLoginCandidate> {
     let google = provider == "agy";
     ensure!(
         google || provider == "official",
@@ -185,17 +247,10 @@ async fn login_inner(provider: &str, path: &Path, show_url: impl Fn(&str)) -> an
     )
     .await?;
     let document = login_document(provider, tokens)?;
-    let owned = path.to_owned();
-    let bytes = serde_json::to_vec(&document)?;
-    tokio::task::spawn_blocking(move || {
-        let _lock = crate::platform::oauth::lock_oauth(&owned)?;
-        crate::platform::oauth::save_oauth(&owned, &bytes)
+    Ok(OAuthLoginCandidate {
+        provider: provider.to_owned(),
+        document,
     })
-    .await??;
-    if google {
-        super::agy::invalidate_agy_cache(path).await;
-    }
-    Ok(())
 }
 
 pub(super) async fn token_request(

@@ -1644,6 +1644,14 @@ function providerIcon(provider, size = 28) {
   return h("span", { class: "svc-icon-wrap" }, icon, badge);
 }
 
+// Providers advertise the actions the backend supports for them. Payloads from
+// an older CLI carry no list, so the previous split stays in effect there: the
+// official row was read-only and every configured row could be managed.
+function providerCan(provider, action) {
+  if (Array.isArray(provider.available_actions)) return provider.available_actions.includes(action);
+  return provider.kind !== "official" || action === "refresh_catalog";
+}
+
 function providerHealth(provider) {
   if (!provider.enabled) return { tone: "", text: t("停用") };
   if (provider.readiness === "degraded") return { tone: "is-bad", text: t("需要处理") };
@@ -1806,7 +1814,7 @@ function serviceList(providers, selected) {
     }
     list.append(row);
   }
-  const remove = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": t("删除服务商"), text: "\u2212", disabled: selected.kind !== "configured" || state.busy, "data-action": "" });
+  const remove = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": t("删除服务商"), text: "\u2212", disabled: !providerCan(selected, "remove") || state.busy, "data-action": "" });
   remove.addEventListener("click", () => runAction(remove, "provider_remove", { id: selected.id }, { ok: t("服务商已删除"), confirm: [t("删除 {0}？", providerName(selected)), t("这会移除该服务商的配置与模型选择，操作无法撤销。"), t("删除")] }));
   return h(
     "aside",
@@ -1818,9 +1826,18 @@ function serviceList(providers, selected) {
 function serviceHeader(provider) {
   const official = provider.kind === "official";
   const health = providerHealth(provider);
-  const badge = official ? h("span", { class: "badge badge-ok", text: t("官方") }) : provider.enabled ? h("span", { class: `badge ${health.tone === "is-bad" ? "badge-bad" : "badge-ok"}`, text: health.tone === "is-bad" ? t("需要处理") : t("配置就绪") }) : h("span", { class: "badge", text: t("停用") });
+  const binding = official ? provider.binding_state || null : null;
+  // The official row is the default ChatGPT account. It is an ordinary instance
+  // now, so it reports its own state instead of a fixed read-only badge.
+  const badge = official
+    ? !provider.enabled
+      ? h("span", { class: "badge", text: t("停用") })
+      : binding && binding !== "ready"
+        ? h("span", { class: "badge badge-bad", text: t("需要重新授权") })
+        : h("span", { class: "badge badge-ok", text: t("官方") })
+    : provider.enabled ? h("span", { class: `badge ${health.tone === "is-bad" ? "badge-bad" : "badge-ok"}`, text: health.tone === "is-bad" ? t("需要处理") : t("配置就绪") }) : h("span", { class: "badge", text: t("停用") });
   const refreshed = provider.models_refreshed_at_ms ? t("上次刷新 {0}", new Date(provider.models_refreshed_at_ms).toLocaleString("zh-CN", { hour12: false })) : t("尚未刷新");
-  const sub = [official ? t("官方服务商 · 只读") : provider.id, t("已加入 {0} / 可选 {1}", (provider.selected_models || []).length, (provider.cached_models || []).length), refreshed].join(" · ");
+  const sub = [official ? t("官方服务商 · {0}", provider.instance_id || provider.id) : provider.id, t("已加入 {0} / 可选 {1}", (provider.selected_models || []).length, (provider.cached_models || []).length), refreshed].join(" · ");
   const tabList = provider.plugin_managed
     ? [["models", t("模型")], ["plugin", t("插件与额度")], ["connection", t("连接设置")]]
     : [["models", t("模型")], ["connection", t("连接设置")]];
@@ -1832,14 +1849,18 @@ function serviceHeader(provider) {
     }
     render({ animate: false });
   }, t("详情页面"));
-  const items = official
-    ? [{ label: t("刷新模型列表"), run: () => runAction(null, "refresh_codex_catalog", null, { ok: t("官方模型目录已刷新") }) }]
-    : [
-        { label: t("检查模型接口"), run: () => testProvider(provider) },
-        { label: t("刷新模型列表"), run: () => runAction(null, "provider_discover", { id: provider.id }, { ok: t("模型列表已刷新") }) },
-        "-",
-        { label: provider.enabled ? t("停用服务商") : t("启用服务商"), run: () => runAction(null, provider.enabled ? "provider_disable" : "provider_enable", { id: provider.id }, { ok: provider.enabled ? t("已停用") : t("已启用") }) },
-      ];
+  const items = [];
+  if (providerCan(provider, "test")) items.push({ label: t("检查模型接口"), run: () => testProvider(provider) });
+  if (providerCan(provider, "refresh_catalog")) {
+    items.push({ label: t("刷新模型列表"), run: official
+      ? () => runAction(null, "refresh_codex_catalog", null, { ok: t("官方模型目录已刷新") })
+      : () => runAction(null, "provider_discover", { id: provider.id }, { ok: t("模型列表已刷新") }) });
+  }
+  const toggle = provider.enabled ? "disable" : "enable";
+  if (providerCan(provider, toggle)) {
+    items.push("-");
+    items.push({ label: provider.enabled ? t("停用服务商") : t("启用服务商"), run: () => runAction(null, provider.enabled ? "provider_disable" : "provider_enable", { id: provider.id }, { ok: provider.enabled ? t("已停用") : t("已启用") }) });
+  }
   return h(
     "header",
     { class: "svc-head" },

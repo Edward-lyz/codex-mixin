@@ -867,12 +867,14 @@ async fn switches_between_official_and_custom_models_on_one_websocket() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request = format!("{websocket_url}/v1/responses")
@@ -1065,12 +1067,14 @@ async fn proxies_realtime_voice_websocket_to_official_backend() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request =
@@ -1159,12 +1163,14 @@ async fn maps_realtime_webrtc_call_to_official_backend_shape() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let boundary = "codex-realtime-call-boundary";
     let multipart = format!(
@@ -1220,12 +1226,14 @@ async fn maps_official_live_call_to_official_backend_shape() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let boundary = "codex-realtime-call-boundary";
     let multipart = format!(
@@ -1511,12 +1519,14 @@ async fn provider_qualified_realtime_model_overrides_available_official_oauth() 
         .selected_models
         .push("gpt-realtime-1.5".to_owned());
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request = format!("{websocket_url}/v1/realtime?model=gpt-realtime-1.5-custom")
@@ -1555,12 +1565,14 @@ async fn auxiliary_realtime_provider_overrides_available_official_oauth() {
         ..ProviderModel::default()
     });
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request = format!("{websocket_url}/v1/realtime?model=gpt-realtime-1.5")
@@ -1689,12 +1701,14 @@ async fn reconnects_official_upstream_without_resetting_client_websocket() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request = format!("{websocket_url}/v1/responses")
@@ -2093,12 +2107,14 @@ async fn keeps_client_websocket_open_after_partial_official_response_disconnect(
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
     let mut request = format!("{websocket_url}/v1/responses")

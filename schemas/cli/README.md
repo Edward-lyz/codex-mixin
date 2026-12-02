@@ -21,3 +21,5 @@ JSON Schema (draft 2020-12) for the stdout of `codex-mixin <command> --json`. Na
 | `codex-mixin route models --json` | [route-models.schema.json](route-models.schema.json) |
 | `codex-mixin status --json` | [status.schema.json](status.schema.json) |
 | `codex-mixin usage --json` | [usage.schema.json](usage.schema.json) |
+
+`providers list --json` still publishes exactly one `id: "official"` / `kind: "official"` / `preset_id: null` row for the default ChatGPT account, which is now an ordinary provider instance. That row additionally reports the real instance behind it (`instance_id`, `preset`, `model_selection`, `oauth_binding_source`, `binding_state`) and the actions the backend supports for it (`available_actions`, also present on configured rows). `interface --json` describes the same instance under `default_account` and advertises the feature through `capabilities.default_account_projection` and `capabilities.provider_available_actions`; consumers that do not read these fields keep the previous view.

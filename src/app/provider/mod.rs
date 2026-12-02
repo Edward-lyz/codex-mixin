@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use crate::config::{StoredGatewayConfig, mutate_stored_config};
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
-    ModelDiscoveryChanges, ProviderDefinition, ProviderModel, ProviderPreset, ProviderProtocol,
-    ProviderQuotaParser, apply_discovered_models, catalog_model_slug,
+    DefaultOpenAiAccount, ModelDiscoveryChanges, ProviderDefinition, ProviderModel, ProviderPreset,
+    ProviderProtocol, ProviderQuotaParser, apply_discovered_models, catalog_model_slug,
 };
 use crate::web_search::WebSearchCapabilities;
 
@@ -207,7 +207,8 @@ fn apply_quota(provider: &mut ProviderDefinition, quota: &DiscoveredQuota) {
 pub fn set_provider_enabled(id: &str, enabled: bool) -> Result<(), OperationError> {
     commit_provider_change(|config| {
         require_providers(config)?;
-        provider_mut(config, id)?.enabled = enabled;
+        let id = resolved_provider_id(config, id)?;
+        provider_mut(config, &id)?.enabled = enabled;
         Ok(())
     })?;
     invalidate_provider_caches()
@@ -354,6 +355,7 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
     let mut owned_oauth_path = None;
     let renames = commit_provider_change(|config| {
         require_providers(config)?;
+        let id = resolved_provider_id(config, id)?;
         owned_oauth_path = config
             .providers
             .iter()
@@ -373,7 +375,7 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
             .iter()
             .find(|provider| provider.id == id && provider.discovered_credential.is_some())
             .and_then(|provider| provider.preset_id.clone());
-        remove_provider_config(config, id)
+        remove_provider_config(config, &id)
     })?;
     if let Some(path) = owned_oauth_path {
         after_provider_commit("OAuth credential removal", || {
@@ -449,18 +451,85 @@ fn provider_mut<'a>(
         .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
 }
 
+/// The published name of the default ChatGPT account in the version 1 CLI.
+///
+/// It is not a provider ID any more: the account is an ordinary `openai` preset
+/// instance, and this alias resolves through the persisted mapping.
+pub const DEFAULT_ACCOUNT_PROVIDER_ID: &str = "official";
+
+/// The stored provider an operator-supplied provider ID refers to.
+///
+/// An exact provider ID always wins, so a user instance that happens to be
+/// named `openai` is never mistaken for the default ChatGPT account. The legacy
+/// `official` alias resolves only through the recorded default-account instance,
+/// falling back to the credential binding for a configuration that has not been
+/// written since the account was projected.
+pub fn resolve_provider_id(config: &StoredGatewayConfig, id: &str) -> Option<String> {
+    if config.providers.iter().any(|provider| provider.id == id) {
+        return Some(id.to_owned());
+    }
+    if id != DEFAULT_ACCOUNT_PROVIDER_ID {
+        return None;
+    }
+    let mapped = config
+        .default_openai_account
+        .as_ref()
+        .and_then(|mapping| mapping.instance_id());
+    if let Some(mapped) = mapped {
+        return config
+            .providers
+            .iter()
+            .any(|provider| provider.id == mapped && provider.is_default_account_binding())
+            .then(|| mapped.to_owned());
+    }
+    config
+        .providers
+        .iter()
+        .find(|provider| provider.is_default_account_binding())
+        .map(|provider| provider.id.clone())
+}
+
+fn resolved_provider_id(config: &StoredGatewayConfig, id: &str) -> anyhow::Result<String> {
+    resolve_provider_id(config, id).ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+}
+
+/// The instance that carries the default ChatGPT account, if this configuration
+/// still holds one. Read-only: it projects the account when the configuration
+/// predates the migration, exactly like the runtime does.
+pub fn default_account_provider() -> anyhow::Result<Option<ProviderDefinition>> {
+    Ok(crate::config::effective_stored_config()?
+        .providers
+        .into_iter()
+        .find(ProviderDefinition::is_default_account_binding))
+}
+
+/// Whether an operator-supplied provider ID names the default ChatGPT account.
+///
+/// `official` keeps meaning the default account even after it was removed, so
+/// the published commands stay valid; the answer is then just "no instance".
+pub fn is_default_account_reference(id: &str) -> anyhow::Result<bool> {
+    if id == DEFAULT_ACCOUNT_PROVIDER_ID {
+        return Ok(true);
+    }
+    Ok(default_account_provider()?.is_some_and(|provider| provider.id == id))
+}
+
 pub fn reorder_provider_config(
     config: &mut StoredGatewayConfig,
     ids: &[String],
 ) -> anyhow::Result<()> {
     require_providers(config)?;
+    let ids = ids
+        .iter()
+        .map(|id| resolved_provider_id(config, id))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(
         ids.len() == config.providers.len(),
         "provider reorder requires all {} provider IDs in the desired order",
         config.providers.len()
     );
     let mut seen = HashSet::new();
-    for id in ids {
+    for id in &ids {
         anyhow::ensure!(
             seen.insert(id),
             "provider reorder contains duplicate provider ID: {id}"
@@ -472,7 +541,7 @@ pub fn reorder_provider_config(
     }
     let mut reordered = Vec::with_capacity(config.providers.len());
     let mut remaining = std::mem::take(&mut config.providers);
-    for id in ids {
+    for id in &ids {
         let index = remaining
             .iter()
             .position(|provider| provider.id == *id)
@@ -493,13 +562,21 @@ pub fn remove_provider_config(
         .position(|provider| provider.id == id)
         .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
     let removed = config.providers.remove(index);
+    if removed.is_default_account_binding() {
+        // Record the removal in the same commit, so the next read does not
+        // project the account back from its still untouched login file. The
+        // credential itself is not ours to delete.
+        let mut mapping = DefaultOpenAiAccount::new(removed.id.clone());
+        mapping.suppress();
+        config.default_openai_account = Some(mapping);
+    }
     let Some(preset_id) = removed.preset_id else {
         return Ok(Vec::new());
     };
     let preset = ProviderPreset::parse(&preset_id)?;
     if matches!(
         preset,
-        ProviderPreset::Official
+        ProviderPreset::OpenAi
             | ProviderPreset::Agy
             | ProviderPreset::Kiro
             | ProviderPreset::ClaudeCode

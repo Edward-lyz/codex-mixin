@@ -579,12 +579,14 @@ async fn retries_official_responses_after_a_413() {
     let mut config = test_config(custom_url);
     config.official_responses_url = format!("{official_url}/backend-api/codex/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let mut request = responses_request();
     request["model"] = json!("gpt-5.5");

@@ -6,8 +6,9 @@
 //! [`spec_for`] whenever it needs preset behavior or display metadata.
 
 use super::types::{
-    AwsSigV4AuthConfig, ProviderAuthConfig, ProviderAuthHeader, ProviderDefinition, ProviderModel,
-    ProviderModelSource, ProviderProtocol, ProviderQuotaParser, ProviderRequestPolicy,
+    AwsSigV4AuthConfig, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
+    ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
+    ProviderRequestPolicy,
 };
 
 pub const OPEN_CODE_GO_PRESET_ID: &str = "opencode-go";
@@ -34,7 +35,7 @@ pub fn aws_bedrock_runtime_base_url(region: &str) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderPreset {
     Custom,
-    Official,
+    OpenAi,
     Agy,
     Kiro,
     BaiduOneApi,
@@ -49,7 +50,7 @@ impl ProviderPreset {
     /// Display order everywhere presets are listed: accounts signed in on
     /// this machine, then API-key services, then the free-form Custom last.
     pub const ALL: [Self; 10] = [
-        Self::Official,
+        Self::OpenAi,
         Self::ClaudeCode,
         Self::Agy,
         Self::Kiro,
@@ -64,7 +65,7 @@ impl ProviderPreset {
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         match value {
             "custom" => Ok(Self::Custom),
-            "openai" | "official" => Ok(Self::Official),
+            "openai" | "official" => Ok(Self::OpenAi),
             "agy" | "antigravity" => Ok(Self::Agy),
             "kiro" => Ok(Self::Kiro),
             "baidu-oneapi" => Ok(Self::BaiduOneApi),
@@ -96,6 +97,9 @@ impl ProviderPreset {
             .join(", ")
     }
 
+    /// Legacy id of this preset's implicit account. The migrated default
+    /// account is allocated an ordinary instance id (see
+    /// `allocate_default_provider_id`) and is never created under `official`.
     pub fn default_id(self) -> &'static str {
         if self.is_virtual() {
             "official"
@@ -105,7 +109,7 @@ impl ProviderPreset {
     }
 
     pub fn is_virtual(self) -> bool {
-        self == Self::Official
+        self == Self::OpenAi
     }
 
     pub fn spec(self) -> &'static ProviderSpec {
@@ -232,6 +236,8 @@ impl ProviderSpec {
                 api_key: api_key.into(),
                 aws_sigv4: None,
             },
+            oauth: None,
+            model_selection: ModelSelectionMode::Selected,
             anthropic_version: self.anthropic_version.map(str::to_owned),
             anthropic_beta: None,
             image_generation_path: self.image_generation_path.map(str::to_owned),
@@ -286,7 +292,7 @@ static SPECS: [ProviderSpec; 10] = [
         request_policy: ProviderRequestPolicy::default,
     },
     ProviderSpec {
-        preset: ProviderPreset::Official,
+        preset: ProviderPreset::OpenAi,
         auth_mode: AuthMode::LocalOauth,
         credential_url: None,
         quota_login: QuotaLogin::None,

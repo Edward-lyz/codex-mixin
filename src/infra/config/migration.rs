@@ -1,7 +1,5 @@
 use super::StoredGatewayConfig;
-use crate::config::{
-    ensure_config_version, validate_failover_model_references, validate_fusion_model_references,
-};
+use crate::config::{validate_failover_model_references, validate_fusion_model_references};
 use crate::provider::CONFIG_VERSION;
 use crate::provider::ProviderModel;
 use crate::provider::ProviderModelSource;
@@ -40,6 +38,16 @@ struct LegacyStoredGatewayConfig {
     #[serde(default)]
     fusion_profiles: Vec<crate::config::FusionProfile>,
 }
+/// Version recorded by a stored configuration, before any in-memory upgrade.
+///
+/// Callers that need to distinguish a stored version 2 file from a current one
+/// read it here, so the version stays available after `parse_stored_config`
+/// upgrades the parsed value.
+pub(super) fn stored_config_version(raw: &str) -> Option<u32> {
+    let document: serde_json::Value = serde_json::from_str(raw).ok()?;
+    u32::try_from(document.get("config_version")?.as_u64()?).ok()
+}
+
 pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConfig> {
     let mut document: serde_json::Value = serde_json::from_str(raw)?;
     migrate_legacy_ducc_config(&mut document);
@@ -48,7 +56,12 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         .and_then(serde_json::Value::as_u64)
     {
         let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
-        ensure_config_version(u32::try_from(version).context("config_version is too large")?)?;
+        ensure_readable_config_version(
+            u32::try_from(version).context("config_version is too large")?,
+        )?;
+        // The file keeps its version until the next explicit write, which
+        // upgrades it to the current one under the configuration lock.
+        parsed.config_version = CONFIG_VERSION;
         upgrade_deepseek_quota_defaults(&mut parsed);
         upgrade_deepseek_responses_endpoint(&mut parsed);
         upgrade_agy_endpoint(&mut parsed);
@@ -108,6 +121,20 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
     backfill_data_report_executable(&mut migrated);
     migrated.apply_model_order();
     Ok(migrated)
+}
+
+/// Config versions this binary can read.
+///
+/// A version 2 file is upgraded in memory only. The first explicit write then
+/// persists the current version together with the rollback snapshot, so an old
+/// binary cannot silently write back a downgraded configuration.
+fn ensure_readable_config_version(version: u32) -> anyhow::Result<()> {
+    if !matches!(version, 2 | CONFIG_VERSION) {
+        anyhow::bail!(
+            "unsupported config version {version}; expected {CONFIG_VERSION}. Recreate the provider configuration"
+        );
+    }
+    Ok(())
 }
 
 fn upgrade_baidu_image_generation_defaults(config: &mut StoredGatewayConfig) {
@@ -410,6 +437,17 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         return Ok(config);
     }
     let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))?;
+    if preset == ProviderPreset::OpenAi {
+        // The default ChatGPT account is not an API-key provider. Its login is
+        // projected as a normal `openai` instance on read, so the legacy file
+        // only carries over the gateway-level settings.
+        return Ok(StoredGatewayConfig {
+            gateway_bind: legacy.gateway_bind,
+            gateway_api_key: legacy.gateway_api_key,
+            fusion_profiles: legacy.fusion_profiles,
+            ..Default::default()
+        });
+    }
     let mut provider = preset.create(
         preset.default_id(),
         legacy.upstream_api_key.unwrap_or_default(),
@@ -478,6 +516,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         disabled_routes: Vec::new(),
         route_order: Vec::new(),
         pi_npm_registry: None,
+        default_openai_account: None,
         providers: vec![provider],
     })
 }

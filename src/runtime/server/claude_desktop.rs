@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::clients::claude_desktop::{route_id, route_model};
 use crate::gateway_access::GatewayClient;
@@ -66,50 +68,20 @@ async fn model_catalog(state: &AppState) -> Result<Vec<Value>, GatewayError> {
             )
         })
         .collect::<Vec<_>>();
-    if !state.config.accept_codex_oauth {
-        return Ok(models);
-    }
-    // Mirror the routing predicate: only advertise official IDs when a real
-    // OAuth login can serve them. A bare auth.json in API-key mode cannot, and
-    // advertising it makes Desktop offer models the gateway then rejects.
-    let auth_path = state.config.codex_auth_path.clone();
-    let official_available =
-        tokio::task::spawn_blocking(move || crate::provider::official_auth_available(&auth_path))
-            .await
-            .map_err(|error| anyhow::anyhow!("official credential check failed: {error}"))??;
-    if !official_available {
-        return Ok(models);
-    }
-    // The CLI profile includes selected official models as well as providers.
-    // Discovery must advertise the same official IDs, without a network refresh.
-    let official_ids = match &state.config.official_selected_models {
-        Some(ids) => ids.clone(),
-        None => {
-            let path = crate::config::stored_config_path().with_file_name("official-models.json");
-            let bytes = match tokio::fs::read(path).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(models),
-                Err(error) => return Err(error.into()),
-            };
-            let catalog: Value = serde_json::from_slice(&bytes)?;
-            catalog
-                .get("models")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    GatewayError::Other(anyhow::anyhow!("official catalog has no models array"))
-                })?
-                .iter()
-                .filter(|model| model["visibility"] != "hide")
-                .map(|model| {
-                    model["slug"].as_str().map(str::to_owned).ok_or_else(|| {
-                        GatewayError::Other(anyhow::anyhow!("official catalog model has no slug"))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        }
-    };
-    for id in official_ids {
-        let model = model_info(&id, &id);
+    // Mirror the routing predicate: only advertise official IDs when the bound
+    // default account can actually serve them. A bare auth.json in API-key mode
+    // cannot, and advertising it makes Desktop offer models the gateway then
+    // rejects.
+    let config = Arc::clone(&state.config);
+    // IDs, not the fetched directory: a selected model must be offered even
+    // before the first catalog refresh, because the route already accepts it.
+    let official = tokio::task::spawn_blocking(move || {
+        crate::catalog::official_models::selected_official_model_ids(&config)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("official catalog loader failed: {error}"))??;
+    for official_id in official {
+        let model = model_info(&official_id, &official_id);
         if !models.iter().any(|listed| listed["id"] == model["id"]) {
             models.push(model);
         }

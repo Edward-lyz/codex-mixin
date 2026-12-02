@@ -1004,7 +1004,7 @@ impl CliProviderPreset {
     pub(super) fn as_provider_preset(self) -> ProviderPreset {
         match self {
             Self::Custom => ProviderPreset::Custom,
-            Self::Official => ProviderPreset::Official,
+            Self::Official => ProviderPreset::OpenAi,
             Self::Agy => ProviderPreset::Agy,
             Self::Kiro => ProviderPreset::Kiro,
             Self::BaiduOneApi => ProviderPreset::BaiduOneApi,
@@ -1025,7 +1025,7 @@ impl From<ProviderPreset> for CliProviderPreset {
     fn from(value: ProviderPreset) -> Self {
         match value {
             ProviderPreset::Custom => Self::Custom,
-            ProviderPreset::Official => Self::Official,
+            ProviderPreset::OpenAi => Self::Official,
             ProviderPreset::Agy => Self::Agy,
             ProviderPreset::Kiro => Self::Kiro,
             ProviderPreset::BaiduOneApi => Self::BaiduOneApi,

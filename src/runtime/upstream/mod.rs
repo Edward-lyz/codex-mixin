@@ -234,17 +234,28 @@ impl UpstreamAccess {
         if provider.definition().preset_id.as_deref() != Some("openai") {
             return Ok(None);
         }
-        let path = provider
-            .definition()
-            .owned_oauth_path()
+        let definition = provider.definition();
+        let path = definition
+            .oauth_credential_path()
             .context("official account OAuth path is missing")?;
         let cache = {
             let mut caches = self.official_account_auth.lock().await;
             caches.entry(path.clone()).or_default().clone()
         };
-        let (authorization, account_id) = crate::provider::auth::official::headers(&path, &cache)
-            .await
-            .map_err(GatewayError::Other)?;
+        // A bound instance must still hold the account it was pinned to. Older
+        // unbound instances keep the preset's legacy lookup.
+        let auth = match definition.oauth.as_ref() {
+            Some(binding) => {
+                let account_id = binding
+                    .account_id
+                    .as_deref()
+                    .context("official account needs re-authorization")?;
+                crate::provider::auth::official::headers_for_account(&path, account_id, &cache)
+                    .await
+            }
+            None => crate::provider::auth::official::headers(&path, &cache).await,
+        };
+        let (authorization, account_id) = auth.map_err(GatewayError::Other)?;
         let mut headers = reqwest::header::HeaderMap::new();
         for &name in FORWARDED_OFFICIAL_HEADERS {
             if let Some(value) = incoming.get(name) {

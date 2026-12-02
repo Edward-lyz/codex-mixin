@@ -120,7 +120,8 @@ pub fn select_provider_models(
     }
     commit_provider_change(|config| {
         require_providers(config)?;
-        let provider = provider_mut(config, id)?;
+        let id = super::resolved_provider_id(config, id)?;
+        let provider = provider_mut(config, &id)?;
         let context_only = models.is_empty()
             && (!model_contexts.is_empty()
                 || !clear_model_contexts.is_empty()

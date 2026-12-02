@@ -21,6 +21,17 @@ use codex_mixin::platform::write_atomic_if_changed;
 
 pub(in crate::cli) const OFFICIAL_PROVIDER_ID: &str = "official";
 
+fn default_account_id() -> anyhow::Result<Option<String>> {
+    Ok(
+        codex_mixin::application::provider::default_account_provider()?.and_then(|provider| {
+            provider
+                .oauth
+                .filter(|binding| binding.state(&provider.id).is_ready())
+                .and_then(|binding| binding.account_id)
+        }),
+    )
+}
+
 pub(in crate::cli) fn load_official_models() -> anyhow::Result<Vec<ProviderModel>> {
     load_official_catalog()?.map_or_else(
         || Ok(Vec::new()),
@@ -28,14 +39,11 @@ pub(in crate::cli) fn load_official_models() -> anyhow::Result<Vec<ProviderModel
     )
 }
 pub(in crate::cli) fn load_official_catalog() -> anyhow::Result<Option<Value>> {
-    let auth_path = crate::cli::commands::connect::codex::codex_home_path().join("auth.json");
-    codex_mixin::catalog::official_models::load_official_catalog(&auth_path)
+    codex_mixin::catalog::official_models::load_official_catalog(default_account_id)
 }
 
 pub(in crate::cli) fn load_official_account_catalog() -> anyhow::Result<Option<Value>> {
-    let current = codex_mixin::provider::official_account_id(
-        &crate::cli::commands::connect::codex::codex_home_path().join("auth.json"),
-    )?;
+    let current = default_account_id()?;
     let Some(current) = current else {
         return Ok(None);
     };
@@ -50,9 +58,9 @@ pub(in crate::cli) fn load_official_account_catalog() -> anyhow::Result<Option<V
 }
 
 pub(in crate::cli) async fn refresh_official_models() -> anyhow::Result<usize> {
-    let auth = crate::cli::commands::connect::codex::codex_home_path().join("auth.json");
-    if codex_mixin::provider::official_auth_available(&auth)? {
-        let mut catalog = codex_mixin::provider::fetch_official_resource(&auth, true).await?;
+    if let Some(provider) = codex_mixin::application::provider::default_account_provider()? {
+        let mut catalog =
+            codex_mixin::provider::fetch_openai_account_resource(&provider, true).await?;
         catalog["codex_mixin_source"] = serde_json::json!(OFFICIAL_ACCOUNT_CATALOG_URL);
         return write_official_models_cache(&catalog, &official_models_cache_path());
     }

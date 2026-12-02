@@ -219,10 +219,11 @@ impl ProvidersPage {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        // The official provider is built in; only added providers can be removed.
+        // The backend advertises which rows can be removed; the default ChatGPT
+        // account is an ordinary instance now, so it is no longer always built in.
         let removable = self
             .selected_provider(cx)
-            .filter(|provider| !provider.is_official())
+            .filter(|provider| provider.supports_action("remove"))
             .map(|provider| (provider.id.clone(), provider.display_name.clone()));
         let can_remove = removable.is_some() && !is_busy(cx);
         let rows = self.providers(cx).iter().map(|provider| {

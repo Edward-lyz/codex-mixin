@@ -1,6 +1,7 @@
 pub use auth::official::{
-    account_id as official_account_id, available as official_auth_available,
-    fetch_resource as fetch_official_resource,
+    account_id as official_account_id, account_id_at as official_account_id_at,
+    available as official_auth_available, available_at as official_auth_available_at,
+    fetch_openai_account_resource, fetch_resource as fetch_official_resource,
 };
 pub(crate) mod agy;
 pub(crate) mod auth;
@@ -9,6 +10,12 @@ pub(crate) mod kiro;
 pub use agy::{AgyQuotaWindow, fetch_agy_quota};
 pub use auth::oauth::OAUTH_LOGIN_TIMEOUT_SECONDS;
 pub use claude_code::fetch_claude_code_quota;
+mod default_account;
+pub use default_account::{
+    DefaultOpenAiAccount, LegacyDefaultAccount, allocate_default_provider_id,
+    backfill_named_openai_bindings, default_openai_instance, inspect_legacy_default_account,
+    project_default_openai_account, validate_default_openai_account,
+};
 pub use kiro::fetch_kiro_quota;
 mod adapter;
 pub mod baidu;
@@ -16,6 +23,10 @@ pub mod capabilities;
 mod discovery;
 mod endpoint;
 pub(crate) mod local_oauth;
+mod oauth_binding;
+pub use oauth_binding::{
+    OAuthBindingIssue, OAuthBindingState, OAuthCredentialSource, ProviderOAuthBinding,
+};
 mod model_alias;
 mod model_order;
 mod pricing;
@@ -51,9 +62,10 @@ pub use spec::{
 };
 pub use types::{
     AwsSigV4AuthConfig, BaiduAuthBridge, CONFIG_VERSION, MANUAL_MODEL_CONTEXT_WINDOW,
-    MIN_MODEL_REFRESH_INTERVAL_SECONDS, ModelRefreshPolicy, ProviderAuthConfig, ProviderAuthHeader,
-    ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
-    ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, is_managed_pi_provider,
+    MIN_MODEL_REFRESH_INTERVAL_SECONDS, ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig,
+    ProviderAuthHeader, ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol,
+    ProviderQuotaParser, ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy,
+    is_managed_pi_provider,
 };
 
 pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;

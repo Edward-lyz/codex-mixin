@@ -32,6 +32,24 @@ pub(in crate::cli) fn show_config(json_output: bool, scope: ConfigScope) -> anyh
                 _ => config.bind,
             };
             let providers = redacted_providers(&config.providers);
+            let default_official = config.default_openai_provider().map(|provider| {
+                // Readiness is judged on the gateway's pinned credential path,
+                // not on a path re-derived from the current environment.
+                let readiness = codex_mixin::catalog::official_models::default_account_issue(&config)
+                    .map_or("ready", |issue| issue.as_str());
+                serde_json::json!({
+                    "id": provider.id,
+                    "enabled": provider.enabled,
+                    "credential_source": provider.oauth.as_ref().map(|binding| binding.source.as_str()),
+                    "account_id": provider.oauth.as_ref().and_then(|binding| binding.account_id.clone()),
+                    "auth_path": config.default_openai_auth_path,
+                    "model_selection": match provider.model_selection {
+                        codex_mixin::provider::ModelSelectionMode::Selected => "selected",
+                        codex_mixin::provider::ModelSelectionMode::All => "all",
+                    },
+                    "readiness": readiness,
+                })
+            });
             let value = serde_json::json!({
                 "path": path,
                 "bind": bind.to_string(),
@@ -43,6 +61,7 @@ pub(in crate::cli) fn show_config(json_output: bool, scope: ConfigScope) -> anyh
                 "codex_auth_path": config.codex_auth_path,
                 "gateway_api_key": config.gateway_api_key.as_ref().map(|_| "<redacted>"),
                 "accept_codex_oauth": config.accept_codex_oauth,
+                "default_openai_provider": default_official,
                 "thinking_mode": format!("{:?}", config.thinking_mode),
                 "enable_web_search_tool": config.enable_web_search_tool,
                 "web_search_tool_type": config.web_search_tool_type,

@@ -2,21 +2,35 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use codex_mixin::catalog::apply_official_context_overrides;
-use codex_mixin::provider::{ModelDiscoveryChanges, redact_provider_error};
+use codex_mixin::provider::{ModelDiscoveryChanges, ModelSelectionMode, redact_provider_error};
 use serde_json::json;
 
 use crate::cli::commands::providers::official_models::{
-    OFFICIAL_PROVIDER_ID, available_official_ids, load_official_catalog, load_official_models,
-    refresh_official_models, same_account_catalog,
+    available_official_ids, load_official_catalog, load_official_models, refresh_official_models,
+    same_account_catalog,
 };
 use crate::cli::commands::providers::{
     TestProviderOptions, mutate_and_invalidate, normalize_model_ids,
 };
 use crate::cli::refresh_default_managed_codex_catalog;
 
+/// `official` still names the default ChatGPT account; the canonical provider
+/// instance ID names the same account once the projection exists.
+fn is_default_account(id: &str) -> anyhow::Result<bool> {
+    codex_mixin::application::provider::is_default_account_reference(id)
+}
+
+/// Probe bookkeeping writes by provider ID, so the published alias is resolved
+/// before the probe records anything.
+fn resolve_provider(id: &str) -> anyhow::Result<String> {
+    let config = crate::cli::commands::providers::required_config()?;
+    codex_mixin::application::provider::resolve_provider_id(&config, id)
+        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+}
+
 pub(crate) async fn discover_models(id: &str) -> anyhow::Result<()> {
     let changes = discover_models_with_output(id, false).await?;
-    if id == OFFICIAL_PROVIDER_ID {
+    if is_default_account(id)? {
         // Account-only metadata such as speed tiers is not represented by
         // ProviderModel, so it can change without a model-list delta.
         refresh_default_managed_codex_catalog().await?;
@@ -36,7 +50,7 @@ pub(crate) async fn discover_models_with_output(
     id: &str,
     quiet: bool,
 ) -> anyhow::Result<ModelDiscoveryChanges> {
-    if id == OFFICIAL_PROVIDER_ID {
+    if is_default_account(id)? {
         crate::cli::progress_step("Refreshing model list for provider official");
         let previous_catalog = load_official_catalog()?;
         let previous_models = load_official_models()?;
@@ -202,6 +216,8 @@ pub(crate) async fn probe_new_models(
     refresh_clients: bool,
 ) -> anyhow::Result<()> {
     let config = crate::cli::commands::providers::required_config()?;
+    let id = codex_mixin::application::provider::resolve_provider_id(&config, id)
+        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
     let provider = config
         .providers
         .iter()
@@ -212,7 +228,7 @@ pub(crate) async fn probe_new_models(
     }
     if !provider.enabled {
         tracing::info!(
-            provider_id = id,
+            provider_id = %id,
             models = model_ids.join(","),
             "skipping automatic capability probe for a disabled provider"
         );
@@ -221,7 +237,7 @@ pub(crate) async fn probe_new_models(
         ));
         return Ok(());
     }
-    probe_models(id, Some(model_ids), true, true, refresh_clients).await
+    probe_models(&id, Some(model_ids), true, true, refresh_clients).await
 }
 
 async fn probe_models(
@@ -231,8 +247,9 @@ async fn probe_models(
     fallback_only: bool,
     refresh_clients: bool,
 ) -> anyhow::Result<()> {
+    let id = resolve_provider(id)?;
     let summary = codex_mixin::application::provider::models::probe_provider_models(
-        id,
+        &id,
         model_ids,
         fallback_only,
         refresh_clients,
@@ -332,7 +349,7 @@ pub(crate) async fn select_models(
             "model context override is both set and cleared: {model}"
         );
     }
-    if id == OFFICIAL_PROVIDER_ID {
+    if is_default_account(id)? {
         let available_models = load_official_models()?;
         let available_ids = available_official_ids(&available_models);
         for model in &models {
@@ -381,6 +398,30 @@ pub(crate) async fn select_models(
             config.official_model_contexts.extend(model_contexts);
             for model in clear_model_contexts {
                 config.official_model_contexts.remove(&model);
+            }
+            // The default account is an ordinary instance now, and the runtime
+            // and the managed Codex catalog read that instance. Keep the legacy
+            // view and the instance in one commit so they cannot drift apart; an
+            // absent instance (removed account) is never recreated here.
+            if let Some(provider) = config
+                .providers
+                .iter_mut()
+                .find(|provider| provider.is_default_account_binding())
+            {
+                provider.model_order = config.official_model_order;
+                provider.model_context_overrides = config.official_model_contexts.clone();
+                match &config.official_selected_models {
+                    Some(selected) => {
+                        provider.model_selection = ModelSelectionMode::Selected;
+                        provider.selected_models = selected.clone();
+                        provider.apply_model_order();
+                    }
+                    None => {
+                        provider.model_selection = ModelSelectionMode::All;
+                        provider.selected_models.clear();
+                    }
+                }
+                provider.validate()?;
             }
             Ok(())
         })?;

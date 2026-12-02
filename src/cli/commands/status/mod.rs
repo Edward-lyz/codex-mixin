@@ -9,7 +9,7 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const HEALTH_PROBE_RETRY_DELAY: Duration = Duration::from_millis(400);
 
-use codex_mixin::config::{GatewayConfig, load_stored_config, stored_config_path};
+use codex_mixin::config::{GatewayConfig, stored_config_path};
 use codex_mixin::provider::{ProviderDefinition, ProviderReadinessStatus};
 use codex_mixin::server::AppState;
 use console::style;
@@ -26,8 +26,11 @@ pub(in crate::cli) use quota::quota;
 pub(in crate::cli) use usage::{usage, usage_daily, usage_series, usage_turns};
 
 pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
-    if load_stored_config()?.is_none_or(|config| config.providers.is_empty())
-        && !crate::cli::commands::providers::official_provider_is_available()?
+    let config = GatewayConfig::from_stored_config()?;
+    // The inbound Codex login is not an outbound credential, so readiness is
+    // judged on the pinned default instance only.
+    if config.providers.is_empty()
+        && !codex_mixin::catalog::official_models::default_account_ready(&config)
     {
         if json_output {
             println!(
@@ -45,7 +48,6 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let config = GatewayConfig::from_stored_config()?;
     let snapshot = gateway_snapshot(&config).await?;
     let GatewaySnapshot {
         daemon: metadata,

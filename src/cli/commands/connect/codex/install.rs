@@ -110,7 +110,10 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     )
     .await?;
     if let Some(template) = &mut template {
-        filter_official_catalog(template, gateway_config.official_selected_models.as_deref())?;
+        filter_official_catalog(
+            template,
+            default_official_selection(&gateway_config).as_deref(),
+        )?;
     }
     crate::cli::progress_step("Fetching available models");
     let models = state.fetch_models().await?;

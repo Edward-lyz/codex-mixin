@@ -343,11 +343,41 @@ pub struct Provider {
     pub pi_plugin_package: Option<String>,
     #[serde(default)]
     pub pi_provider_id: Option<String>,
+    /// Preset the instance really uses; the published `official` row projects
+    /// the default ChatGPT account, whose preset is always `openai`.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Real instance ID behind the published `official` row.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub model_selection: Option<String>,
+    #[serde(default)]
+    pub oauth_binding_source: Option<String>,
+    #[serde(default)]
+    pub binding_state: Option<String>,
+    /// Actions the backend supports for this row. Empty from older CLIs.
+    #[serde(default)]
+    pub available_actions: Vec<String>,
 }
 
 impl Provider {
     pub fn is_official(&self) -> bool {
         self.kind == "official"
+    }
+
+    /// Whether the backend advertises `action` for this row.
+    ///
+    /// Older CLIs send no action list at all, so the previous split stays in
+    /// effect: the `official` row was read-only and every configured row could
+    /// be managed.
+    pub fn supports_action(&self, action: &str) -> bool {
+        if self.available_actions.is_empty() {
+            return !self.is_official() || action == "refresh_catalog";
+        }
+        self.available_actions
+            .iter()
+            .any(|available| available == action)
     }
 
     pub fn is_healthy(&self) -> bool {

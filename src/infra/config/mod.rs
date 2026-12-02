@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::provider::{CONFIG_VERSION, ProviderDefinition, ProviderRegistry};
+use crate::provider::{CONFIG_VERSION, DefaultOpenAiAccount, ProviderDefinition, ProviderRegistry};
 
 mod context;
 mod cors;
@@ -30,6 +30,8 @@ pub use fusion::{
 };
 mod migration;
 mod storage;
+#[allow(unused_imports)] // Consumed by the provider control plane.
+pub(crate) use storage::{PendingOAuthWrite, mutate_stored_config_with_credential};
 pub use storage::{
     ensure_compaction_secret, ensure_gateway_api_key, ensure_gateway_client_key,
     export_stored_config, gateway_client_key_exists, import_stored_config, load_stored_config,
@@ -67,6 +69,16 @@ pub use crate::protocol::ThinkingMode;
 pub struct GatewayConfig {
     pub bind: SocketAddr,
     pub providers: Vec<ProviderDefinition>,
+    /// Instance that holds the legacy default ChatGPT account.
+    ///
+    /// Kept out of `providers` on purpose: PR 1 must not register the migrated
+    /// account's models as public routes or catalog entries yet. `None` means
+    /// the account was never onboarded or was removed.
+    pub default_openai_provider: Option<ProviderDefinition>,
+    /// Credential path for the default account, resolved at build time from the
+    /// instance binding. Outbound code uses this instead of guessing from the
+    /// inbound compatibility path (`codex_auth_path`).
+    pub default_openai_auth_path: Option<PathBuf>,
     pub official_responses_url: String,
     pub official_ech_proxy: bool,
     pub official_ech_fallback_reason: Option<String>,
@@ -90,6 +102,14 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// The provider instance that holds the legacy default ChatGPT account.
+    ///
+    /// Outbound callers use this instead of guessing from the preset or from
+    /// whichever provider happens to carry credentials.
+    pub fn default_openai_provider(&self) -> Option<&ProviderDefinition> {
+        self.default_openai_provider.as_ref()
+    }
+
     pub fn from_stored_config() -> anyhow::Result<Self> {
         let stored_config = match load_stored_config()? {
             Some(config) => config,
@@ -99,7 +119,7 @@ impl GatewayConfig {
                         || !crate::provider::local_oauth::discover(&[])?.is_empty(),
                     "provider configuration is missing; run providers add --preset openai or add another provider"
                 );
-                StoredGatewayConfig::default()
+                initial_stored_config()?
             }
         };
         Self::from_stored_config_value(stored_config)
@@ -130,7 +150,31 @@ impl GatewayConfig {
         stored_config.providers =
             crate::provider::local_oauth::runtime_providers(stored_config.providers)?;
         stored_config.apply_model_order();
+        // PR 1 keeps the migrated default account out of the public provider
+        // set: it must not add routes or catalog entries yet. Outbound callers
+        // reach it through the explicit fields below.
+        let default_openai_provider_id = stored_config
+            .default_openai_account
+            .as_ref()
+            .and_then(DefaultOpenAiAccount::instance_id)
+            .map(str::to_owned);
+        let mut default_openai_provider = None;
+        if let Some(provider_id) = default_openai_provider_id {
+            let index = stored_config.providers.iter().position(|provider| {
+                provider.id == provider_id && provider.is_default_account_binding()
+            });
+            if let Some(index) = index {
+                default_openai_provider = Some(stored_config.providers.remove(index));
+            }
+        }
+        let default_openai_auth_path = default_openai_provider.as_ref().and_then(|provider| {
+            provider
+                .oauth
+                .as_ref()
+                .map(|binding| binding.path(&provider.id))
+        });
         if stored_config.providers.is_empty()
+            && default_openai_provider.is_none()
             && !crate::provider::official_auth_available(&default_codex_auth_path())?
         {
             anyhow::bail!(
@@ -157,6 +201,8 @@ impl GatewayConfig {
         let config = Self {
             bind,
             providers: stored_config.providers,
+            default_openai_provider,
+            default_openai_auth_path,
             official_responses_url: "https://chatgpt.com/backend-api/codex/responses".to_owned(),
             codex_auth_path: default_codex_auth_path(),
             gateway_api_key: stored_config.gateway_api_key,
@@ -309,6 +355,13 @@ pub struct StoredGatewayConfig {
     pub pi_npm_registry: Option<String>,
     #[serde(default, skip_serializing_if = "ContextSettings::is_default")]
     pub context: ContextSettings,
+    /// Which instance holds the legacy default ChatGPT account, and whether
+    /// the user removed it.
+    ///
+    /// Only the instance ID and the removal tombstone live here; the account
+    /// ID stays on the instance binding so each fact has one owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_openai_account: Option<DefaultOpenAiAccount>,
     pub providers: Vec<ProviderDefinition>,
 }
 
@@ -344,9 +397,79 @@ impl Default for StoredGatewayConfig {
             route_order: Vec::new(),
             pi_npm_registry: None,
             context: ContextSettings::default(),
+            default_openai_account: None,
             providers: Vec::new(),
         }
     }
+}
+
+/// Stored configuration used when the first explicit write creates the file.
+///
+/// A missing configuration still has to honour a local Codex login: the legacy
+/// default account is projected here so the first commit persists it once,
+/// instead of re-deriving it from whichever login exists later.
+pub(crate) fn initial_stored_config() -> anyhow::Result<StoredGatewayConfig> {
+    initial_stored_config_at(&stored_config_path())
+}
+
+/// Configuration every read-only consumer shares, including a missing file.
+///
+/// Control-plane callers must use this instead of projecting a login
+/// themselves, so `providers list`, status output and startup probes all see
+/// the same instance. Reading never writes: the projection is persisted by the
+/// first explicit commit.
+pub fn effective_stored_config() -> anyhow::Result<StoredGatewayConfig> {
+    // Read paths must not create `{file}.lock`; writers replace the file
+    // atomically, so a lock-free read still sees a complete configuration.
+    match load_stored_config_read_only()? {
+        Some(config) => Ok(config),
+        None => initial_stored_config(),
+    }
+}
+
+pub fn effective_stored_config_at(path: &Path) -> anyhow::Result<StoredGatewayConfig> {
+    match storage::load_stored_config_from_path_unlocked(path)? {
+        Some(config) => Ok(config),
+        None => initial_stored_config_at(path),
+    }
+}
+
+/// First-write configuration for an explicit configuration path.
+///
+/// Callers that operate on another path (tests, alternate state directories)
+/// must project from that location, never from the process-global one.
+pub(crate) fn initial_stored_config_at(path: &Path) -> anyhow::Result<StoredGatewayConfig> {
+    let mut config = StoredGatewayConfig::default();
+    apply_default_account_projection(&mut config, path)?;
+    Ok(config)
+}
+
+/// Project the legacy default login into the stored providers, in memory only.
+///
+/// Read paths call this so `providers list` and startup probes see the same
+/// instance the gateway uses without writing the configuration. Only the first
+/// explicit write persists the result.
+pub(crate) fn apply_default_account_projection(
+    stored: &mut StoredGatewayConfig,
+    config_path: &Path,
+) -> anyhow::Result<()> {
+    let mapping = stored.default_openai_account.clone();
+    // Only the configuration in use may consult the Codex CLI login in HOME;
+    // an arbitrary configuration file is inspected next to itself.
+    let include_external_codex = config_path == stored_config_path();
+    let projection = crate::provider::project_default_openai_account(
+        &mut stored.providers,
+        mapping.as_ref(),
+        stored.official_selected_models.clone(),
+        &stored.official_model_order,
+        &stored.official_model_contexts,
+        config_path,
+        include_external_codex,
+    )?;
+    if let Some(mapping) = projection {
+        stored.default_openai_account = Some(mapping);
+    }
+    Ok(())
 }
 
 fn gateway_client_keys_are_empty(keys: &crate::gateway_access::GatewayClientKeys) -> bool {

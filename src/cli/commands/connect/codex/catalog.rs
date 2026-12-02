@@ -47,7 +47,10 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         None
     };
     if let Some(template) = &mut template {
-        filter_official_catalog(template, gateway_config.official_selected_models.as_deref())?;
+        filter_official_catalog(
+            template,
+            default_official_selection(&gateway_config).as_deref(),
+        )?;
     }
     let metadata = load_model_metadata_resolver().await?;
     let catalog = generated_codex_catalog(
@@ -82,6 +85,22 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         println!("catalog managed models: {}", summary.managed_model_count);
     }
     Ok(())
+}
+
+/// Selection the managed Codex catalog may advertise for the default account.
+///
+/// `None` means the account exposes every catalog model (`All`); `Some` is the
+/// explicit allow-list (`Selected`). The gateway-level
+/// `official_selected_models` is legacy inbound state and no longer governs
+/// outbound traffic, so it must not filter the managed catalog.
+pub(in crate::cli) fn default_official_selection(config: &GatewayConfig) -> Option<Vec<String>> {
+    let provider = config.default_openai_provider()?;
+    match provider.model_selection {
+        codex_mixin::provider::ModelSelectionMode::Selected => {
+            Some(provider.effective_selected_models())
+        }
+        codex_mixin::provider::ModelSelectionMode::All => None,
+    }
 }
 
 pub(in crate::cli) fn managed_catalog_settings(
@@ -357,7 +376,7 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
     let gateway_config = GatewayConfig::from_stored_config()?;
     filter_official_catalog(
         &mut official_catalog,
-        gateway_config.official_selected_models.as_deref(),
+        default_official_selection(&gateway_config).as_deref(),
     )?;
     let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
     let stored_config = load_stored_config()?

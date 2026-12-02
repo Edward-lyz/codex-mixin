@@ -2,20 +2,35 @@
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
-pub fn oauth_path(provider: &str) -> PathBuf {
-    let config = std::env::var_os("CODEX_GATEWAY_CONFIG")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| super::home_dir().join(".codex-mixin/config.json"));
-    config
+/// OAuth directory next to a specific configuration file.
+///
+/// Read-only projections use this so inspecting a configuration never falls
+/// back to the process-global location.
+pub fn oauth_path_at(config_path: &Path, provider: &str) -> PathBuf {
+    config_path
         .with_file_name("oauth")
         .join(format!("{provider}.json"))
 }
 
-pub fn account_oauth_path(provider_id: &str) -> PathBuf {
-    oauth_path("accounts")
+pub fn account_oauth_path_at(config_path: &Path, provider_id: &str) -> PathBuf {
+    oauth_path_at(config_path, "accounts")
         .with_file_name("accounts")
         .join(format!("{provider_id}.json"))
+}
+
+pub fn oauth_path(provider: &str) -> PathBuf {
+    oauth_path_at(&config_path(), provider)
+}
+
+pub fn account_oauth_path(provider_id: &str) -> PathBuf {
+    account_oauth_path_at(&config_path(), provider_id)
+}
+
+fn config_path() -> PathBuf {
+    std::env::var_os("CODEX_GATEWAY_CONFIG")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| super::home_dir().join(".codex-mixin/config.json"))
 }
 
 pub fn codex_auth_path() -> PathBuf {

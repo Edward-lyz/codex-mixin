@@ -73,9 +73,9 @@ pub(super) async fn resolve_realtime_route<'a>(
         });
     }
 
-    if state.config.accept_codex_oauth
-        && let Ok((authorization, account_id)) = state.upstream.official_auth().await
-    {
+    // Only a usable default account binding can serve official realtime; the
+    // inbound Codex login (`accept_codex_oauth`) is not an outbound credential.
+    if let Ok((authorization, account_id)) = state.upstream.official_auth().await {
         return Ok(RealtimeRoute::Official {
             authorization,
             account_id,

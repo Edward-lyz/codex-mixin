@@ -88,6 +88,12 @@
           "auxiliary_model_upstream": {
             "type": "boolean"
           },
+          "available_actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "baidu_auth_bridge": {
             "type": [
               "null",
@@ -99,6 +105,12 @@
           },
           "base_url": {
             "type": "string"
+          },
+          "binding_state": {
+            "type": [
+              "null",
+              "string"
+            ]
           },
           "cached_models": {
             "type": "array",
@@ -187,6 +199,12 @@
               "string"
             ]
           },
+          "instance_id": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "kind": {
             "type": "string"
           },
@@ -200,6 +218,9 @@
             }
           },
           "model_order": {
+            "type": "string"
+          },
+          "model_selection": {
             "type": "string"
           },
           "model_source": {
@@ -219,7 +240,19 @@
           "new_models": {
             "type": "array"
           },
+          "oauth_binding_source": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "preset_id": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "preset": {
             "type": [
               "null",
               "string"

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue};
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -51,8 +52,49 @@ pub(crate) fn forward_official_headers(
 }
 
 impl UpstreamAccess {
-    /// Read the official Codex auth pair from disk, cached by file mtime/size.
+    /// Read the bound default ChatGPT account's auth pair.
+    ///
+    /// Outbound official traffic follows the instance that owns the default
+    /// account: its credential path and pinned account, never the inbound
+    /// compatibility path. The account check makes a swapped credential file a
+    /// re-authorization request instead of silently spending another account's
+    /// quota.
     pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+        let provider = self
+            .config
+            .default_openai_provider()
+            .context("the default ChatGPT account is not configured")?;
+        anyhow::ensure!(
+            provider.enabled,
+            "the default ChatGPT account provider {} is disabled",
+            provider.id
+        );
+        let binding = provider
+            .oauth
+            .as_ref()
+            .context("the default ChatGPT account has no credential binding")?;
+        let account_id = binding
+            .account_id
+            .as_deref()
+            .context("the default ChatGPT account needs re-authorization")?;
+        let path = self
+            .config
+            .default_openai_auth_path
+            .as_deref()
+            .context("the default ChatGPT account credential path is missing")?;
+        let cache = {
+            let mut caches = self.official_account_auth.lock().await;
+            caches.entry(path.to_owned()).or_default().clone()
+        };
+        crate::provider::auth::official::headers_for_account(path, account_id, &cache).await
+    }
+
+    /// Read the inbound Codex CLI login used to authenticate loopback clients.
+    ///
+    /// This keeps the legacy lookup (Mixin's own login first, then the Codex
+    /// CLI path) and is deliberately separate from outbound auth: a client
+    /// presenting the local Codex bearer still works after its account moves.
+    pub(crate) async fn official_inbound_auth(&self) -> anyhow::Result<(HeaderValue, HeaderValue)> {
         read_codex_official_auth(&self.config.codex_auth_path, &self.official_auth_cache).await
     }
 

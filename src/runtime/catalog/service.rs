@@ -148,7 +148,7 @@ impl CatalogService {
         // Antigravity Desktop allocates up to 32 entries for gateway models.
         const MODEL_LIMIT: usize = 32;
         let mut models = self.provider_models();
-        if models.len() < MODEL_LIMIT && self.config.accept_codex_oauth {
+        if models.len() < MODEL_LIMIT {
             let config = Arc::clone(&self.config);
             let official = tokio::task::spawn_blocking(move || {
                 super::official_models::selected_official_models(&config)

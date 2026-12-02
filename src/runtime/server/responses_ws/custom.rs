@@ -34,7 +34,7 @@ fn owned_account_collaboration_tool(
     };
     let tools = body.get("tools")?.as_array()?;
     let provider = state.providers.provider(provider_id)?;
-    if provider.definition().preset_id.as_deref() != Some(ProviderPreset::Official.as_str()) {
+    if provider.definition().preset_id.as_deref() != Some(ProviderPreset::OpenAi.as_str()) {
         return None;
     }
     tools

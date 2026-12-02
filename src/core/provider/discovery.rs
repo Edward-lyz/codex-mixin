@@ -153,10 +153,9 @@ pub async fn discover_provider_models(
     definition: &ProviderDefinition,
 ) -> anyhow::Result<Vec<ProviderModel>> {
     if definition.preset_id.as_deref() == Some("openai") {
-        let path = definition
-            .owned_oauth_path()
-            .context("official account OAuth path is missing")?;
-        let catalog = super::fetch_official_resource(&path, true).await?;
+        // Reads the path the provider is bound to, and requires the pinned
+        // account to match when the binding recorded one.
+        let catalog = super::fetch_openai_account_resource(definition, true).await?;
         return official_models_from_catalog(&catalog);
     }
     let provider = ProviderRuntime::new(definition.clone(), &|name| std::env::var(name).ok())?;

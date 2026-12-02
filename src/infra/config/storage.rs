@@ -27,6 +27,12 @@ struct EncryptedConfig {
     ciphertext: String,
 }
 pub fn ensure_compaction_secret() -> anyhow::Result<String> {
+    // Replaying a checkpoint with an existing secret needs no config write.
+    if let Some(secret) =
+        load_stored_config_read_only()?.and_then(|config| config.compaction_secret)
+    {
+        return Ok(secret);
+    }
     let mut secret = None;
     mutate_stored_config(|config| {
         if config.compaction_secret.is_none() {
@@ -109,7 +115,7 @@ pub fn load_stored_config() -> anyhow::Result<Option<StoredGatewayConfig>> {
 /// directory. Reads stay safe because writers replace the configuration
 /// atomically.
 pub fn load_stored_config_read_only() -> anyhow::Result<Option<StoredGatewayConfig>> {
-    load_stored_config_from_path_unlocked(&stored_config_path(), false)
+    load_stored_config_from_path_unlocked(&stored_config_path())
 }
 pub fn load_stored_config_from_path(
     path: &std::path::Path,
@@ -118,26 +124,35 @@ pub fn load_stored_config_from_path(
         return Ok(None);
     }
     let _lock = lock_stored_config(path, LockPurpose::Read)?;
-    load_stored_config_from_path_unlocked(path, true)
+    load_stored_config_from_path_unlocked(path)
 }
 
-fn load_stored_config_from_path_unlocked(
+/// Read without taking the writer lock and without writing anything.
+///
+/// Writers replace the configuration atomically, so a lock-free read never sees
+/// a partial file. Read paths must not create `{file}.lock` or upgrade content.
+pub(crate) fn load_stored_config_from_path_unlocked(
     path: &std::path::Path,
-    migrate_plaintext: bool,
 ) -> anyhow::Result<Option<StoredGatewayConfig>> {
     if !path.exists() {
         return Ok(None);
     }
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw)?;
+    let (plaintext, _encrypted) = decrypt_config_if_needed(path, &raw)?;
     let text = std::str::from_utf8(&plaintext)
         .with_context(|| format!("decode {} as UTF-8", path.display()))?;
-    let parsed = parse_stored_config(text)
+    let stored_version = super::migration::stored_config_version(text);
+    let mut parsed = parse_stored_config(text)
         .map_err(|error| anyhow!("parse {}: {error:#}", path.display()))?;
-    if migrate_plaintext && !encrypted {
-        backup_legacy_config_if_needed(path)?;
-        save_stored_config_to_path_unlocked(path, &parsed)?;
+    if stored_version == Some(2) {
+        // Version 2 named OpenAI accounts predate bindings. Their login is read
+        // next to this configuration file, never from the process-wide path.
+        crate::provider::backfill_named_openai_bindings(&mut parsed.providers, path);
     }
+    // The default ChatGPT account is projected from its login on read so every
+    // reader sees the same instance. Reading never writes, encrypts or upgrades
+    // anything: the first explicit commit persists the projection.
+    super::apply_default_account_projection(&mut parsed, path)?;
     Ok(Some(parsed))
 }
 pub fn save_stored_config(config: &StoredGatewayConfig) -> anyhow::Result<PathBuf> {
@@ -155,12 +170,194 @@ pub fn mutate_stored_config_at_path<T>(
     mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let _lock = lock_stored_config(path, LockPurpose::Write)?;
-    let mut config = load_stored_config_from_path_unlocked(path, false)?.unwrap_or_default();
+    let mut config = match load_stored_config_from_path_unlocked(path)? {
+        Some(config) => config,
+        None => super::initial_stored_config_at(path)?,
+    };
     let result = mutation(&mut config)?;
     backup_legacy_config_if_needed(path)?;
     save_stored_config_to_path_unlocked(path, &config)?;
     Ok(result)
 }
+
+/// Credential bytes to publish together with a provider change.
+#[allow(dead_code)] // Consumed by the provider control plane.
+pub(crate) struct PendingOAuthWrite {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Commit a provider change and the login it binds in one step.
+///
+/// The configuration lock is taken first, then the login lock, and the
+/// replacement login is only read after `mutation` validates the fresh
+/// configuration. A failure in either write restores the login that was in use,
+/// so a rejected authorization can never leave the provider bound to a login
+/// that was never saved.
+#[allow(dead_code)] // Consumed by the provider control plane.
+pub(crate) fn mutate_stored_config_with_credential<T>(
+    credential: PendingOAuthWrite,
+    mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        credential.path != crate::platform::oauth::codex_auth_path(),
+        "refusing to overwrite the external Codex login; it belongs to the Codex CLI"
+    );
+    let path = stored_config_path();
+    let _lock = lock_stored_config(&path, LockPurpose::Write)?;
+    let _login_lock = crate::platform::oauth::lock_oauth(&credential.path)?;
+    let mut config = match load_stored_config_from_path_unlocked(&path)? {
+        Some(config) => config,
+        None => super::initial_stored_config_at(&path)?,
+    };
+    let result = mutation(&mut config)?;
+    // Rollback data for the configuration must exist before the login is
+    // published: a legacy version 1 file keeps its backup, and a version 2 file
+    // is snapshotted, both under this same writer lock. If either cannot be
+    // written the commit stops before the login changes.
+    backup_legacy_config_if_needed(&path)?;
+    write_migration_snapshot_if_needed(&path)?;
+    // Read the login only after the mutation validated: the caller cannot hand
+    // in a stale copy of what is on disk.
+    let previous = read_login_snapshot(&credential.path)?;
+    if let Err(error) = crate::platform::oauth::save_oauth(&credential.path, &credential.bytes) {
+        return Err(match restore_login(&credential.path, previous.as_deref()) {
+            Ok(()) => error,
+            Err(rollback) => {
+                anyhow!("{error:#}; the previous login could not be restored: {rollback:#}")
+            }
+        });
+    }
+    if let Err(error) = save_stored_config_to_path_unlocked(&path, &config) {
+        return Err(match restore_login(&credential.path, previous.as_deref()) {
+            Ok(()) => error,
+            Err(rollback) => anyhow!(
+                "{error:#}; the provider change failed and the previous login could not be restored: {rollback:#}"
+            ),
+        });
+    }
+    Ok(result)
+}
+
+#[allow(dead_code)] // Used by mutate_stored_config_with_credential.
+fn read_login_snapshot(path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("read the login being replaced at {}", path.display())),
+    }
+}
+
+#[allow(dead_code)] // Used by mutate_stored_config_with_credential.
+fn restore_login(path: &std::path::Path, previous: Option<&[u8]>) -> anyhow::Result<()> {
+    match previous {
+        Some(bytes) => crate::platform::oauth::save_oauth(path, bytes),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+        },
+    }
+}
+/// Snapshot the version 2 configuration before it is replaced by the current
+/// version, in the same writer lock as the replacement.
+///
+/// The snapshot is the original file itself when it was already encrypted (the
+/// same key decrypts both), or the plaintext wrapped by `encrypt_config`, so a
+/// rollback is a plain file restore. Version 1 files keep their existing
+/// `.v1.backup`; a missing configuration has nothing to roll back to.
+fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw)?;
+    let version = serde_json::from_slice::<serde_json::Value>(&plaintext)
+        .ok()
+        .and_then(|document| document.get("config_version").cloned())
+        .and_then(|version| version.as_u64());
+    let Some(2) = version else {
+        return Ok(());
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("invalid config filename: {}", path.display()))?;
+    let snapshot_path = path.with_file_name(format!("{file_name}.v3-migration.backup"));
+    if snapshot_path.exists() {
+        verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        return Ok(());
+    }
+    let content = if encrypted {
+        raw
+    } else {
+        // Keep the rollback file encrypted like the configuration it replaces.
+        encrypt_config(path, plaintext.clone())?
+    };
+    let directory = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".config-snapshot.")
+        .tempfile_in(directory)
+        .with_context(|| format!("create migration snapshot in {}", directory.display()))?;
+    set_private_file_permissions(temporary.path())?;
+    temporary
+        .write_all(&content)
+        .context("write migration snapshot")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("sync migration snapshot")?;
+    // `persist_noclobber` never replaces a snapshot that already exists.
+    match temporary.persist_noclobber(&snapshot_path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_migration_snapshot(&snapshot_path, path, &plaintext)
+        }
+        Err(error) => Err(error.error)
+            .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
+    }
+}
+
+/// Refuse to treat an unrelated file as the migration snapshot.
+fn verify_migration_snapshot(
+    snapshot_path: &std::path::Path,
+    config_path: &std::path::Path,
+    expected_plaintext: &[u8],
+) -> anyhow::Result<()> {
+    let raw = fs::read(snapshot_path)
+        .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
+    let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).with_context(|| {
+        format!(
+            "migration snapshot {} was not written by this configuration; restore or remove it before upgrading",
+            snapshot_path.display()
+        )
+    })?;
+    if !encrypted {
+        anyhow::bail!(
+            "migration snapshot {} is not encrypted; restore or remove it before upgrading",
+            snapshot_path.display()
+        );
+    }
+    if plaintext != expected_plaintext {
+        anyhow::bail!(
+            "migration snapshot {} does not hold the configuration being replaced; restore or remove it before upgrading",
+            snapshot_path.display()
+        );
+    }
+    let version = serde_json::from_slice::<serde_json::Value>(&plaintext)
+        .ok()
+        .and_then(|document| document.get("config_version").cloned())
+        .and_then(|version| version.as_u64());
+    if version != Some(2) {
+        anyhow::bail!(
+            "migration snapshot {} is not a version 2 configuration; restore or remove it before upgrading",
+            snapshot_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn backup_legacy_config_if_needed(path: &std::path::Path) -> anyhow::Result<()> {
     if !path.exists() {
         return Ok(());
@@ -206,6 +403,10 @@ fn save_stored_config_to_path_unlocked(
     config: &StoredGatewayConfig,
 ) -> anyhow::Result<()> {
     ensure_config_version(config.config_version)?;
+    crate::provider::validate_default_openai_account(
+        &config.providers,
+        config.default_openai_account.as_ref(),
+    )?;
     super::validate_cors_origins(&config.cors_allowed_origins)?;
     let providers = ProviderRegistry::new(config.providers.clone())?;
     validate_fusion_profiles(&config.fusion_profiles)?;
@@ -240,6 +441,7 @@ fn save_stored_config_to_path_unlocked(
     {
         anyhow::bail!("route id {id} is used by more than one route");
     }
+    write_migration_snapshot_if_needed(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
