@@ -300,11 +300,14 @@ pub fn claude_code_setup_token() -> Option<String> {
     {
         return Some(token);
     }
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
     type CachedToken = Option<(Instant, Option<String>)>;
     static CACHE: OnceLock<Mutex<CachedToken>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some((at, token)) = &*cache
         && at.elapsed() < Duration::from_secs(30)
     {

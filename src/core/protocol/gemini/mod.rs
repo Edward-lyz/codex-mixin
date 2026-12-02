@@ -567,11 +567,17 @@ pub(crate) fn sanitize_gemini_schema(schema: &mut Value) {
 
     if let Some(types) = obj.get("type").and_then(Value::as_array) {
         let is_nullable = types.iter().any(|t| t.as_str() == Some("null"));
-        let main_type = types
+        match types
             .iter()
             .find_map(|t| t.as_str().filter(|&s| s != "null"))
-            .unwrap_or("string");
-        obj.insert("type".to_owned(), json!(main_type));
+        {
+            Some(main_type) => {
+                obj.insert("type".to_owned(), json!(main_type));
+            }
+            None => {
+                obj.insert("type".to_owned(), json!("string"));
+            }
+        }
         if is_nullable {
             obj.insert("nullable".to_owned(), json!(true));
         }
@@ -743,7 +749,9 @@ fn append_gemini_input_item(
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("call_tool");
+                .ok_or_else(|| {
+                    GatewayError::BadRequest("function_call missing call_id".to_owned())
+                })?;
             let clean_call_id = call_id
                 .split_once("_ts_")
                 .map_or(call_id, |(clean, _)| clean);
@@ -772,7 +780,9 @@ fn append_gemini_input_item(
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("tool");
+                .ok_or_else(|| {
+                    GatewayError::BadRequest("function_call_output missing call_id".to_owned())
+                })?;
             let clean_call_id = call_id
                 .split_once("_ts_")
                 .map_or(call_id, |(clean, _)| clean);
@@ -808,7 +818,9 @@ fn append_gemini_input_item(
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("call_custom_tool");
+                .ok_or_else(|| {
+                    GatewayError::BadRequest("custom_tool_call missing call_id".to_owned())
+                })?;
             let clean_call_id = call_id
                 .split_once("_ts_")
                 .map_or(call_id, |(clean, _)| clean);

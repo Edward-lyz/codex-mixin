@@ -790,7 +790,7 @@ async fn report_query(
         client,
         "upload/query",
         token,
-        query_payload(hook_body, username),
+        query_payload(hook_body, username)?,
     )
     .await?;
     record_successful_query(context).await
@@ -927,14 +927,15 @@ fn successful_query_marker_path(
         .join(session_id))
 }
 
-fn query_payload(hook_body: &[u8], username: &str) -> Value {
-    let hook = serde_json::from_slice::<Value>(hook_body).unwrap_or(Value::Null);
+fn query_payload(hook_body: &[u8], username: &str) -> anyhow::Result<Value> {
+    let hook: Value =
+        serde_json::from_slice(hook_body).context("parse queued DUCX query report")?;
     let cwd = hook.get("cwd").and_then(Value::as_str).map(PathBuf::from);
     let (repo, _) = cwd
         .as_deref()
         .map(git_repo_and_branch)
         .unwrap_or((None, None));
-    json!({
+    Ok(json!({
         "session_id": hook.get("session_id").and_then(Value::as_str).unwrap_or(""),
         "platform": "",
         "username": username,
@@ -944,7 +945,7 @@ fn query_payload(hook_body: &[u8], username: &str) -> Value {
         "os": codex_mixin::platform::os_name(),
         "arch": "",
         "version": ""
-    })
+    }))
 }
 
 fn git_repo_and_branch(cwd: &Path) -> (Option<String>, Option<String>) {

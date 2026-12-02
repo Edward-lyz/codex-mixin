@@ -547,11 +547,13 @@ impl PipeReader {
 fn redact(value: &str, secrets: &[Secret]) -> String {
     let mut value = value.to_owned();
     for secret in secrets.iter().filter(|secret| !secret.value.is_empty()) {
-        let encoded = serde_json::to_string(&secret.value).unwrap_or_default();
-        let encoded = encoded.trim_matches('"');
-        value = value
-            .replace(encoded, "<redacted>")
-            .replace(&secret.value, "<redacted>");
+        if let Ok(encoded) = serde_json::to_string(&secret.value) {
+            let encoded = encoded.trim_matches('"');
+            if !encoded.is_empty() {
+                value = value.replace(encoded, "<redacted>");
+            }
+        }
+        value = value.replace(&secret.value, "<redacted>");
     }
     value
 }

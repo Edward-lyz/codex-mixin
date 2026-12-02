@@ -27,6 +27,7 @@ rust-embed = { version = "8.7", features = ["include-exclude"] }
 rust-i18n = "4.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+semver = "1.0"
 smol = "2"
 sys-locale = "0.3"
 # The KSNI backend talks D-Bus from its own thread on Linux, so it needs no

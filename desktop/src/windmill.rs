@@ -48,11 +48,10 @@ static ROTOR: LazyLock<Option<Arc<RenderImage>>> = LazyLock::new(|| {
             );
             let mut pixels = frame.take();
             // Tiny-skia gives premultiplied RGBA, GPUI uploads straight BGRA.
-            for pixel in pixels.chunks_exact_mut(4) {
-                let alpha = u16::from(pixel[3]);
-                if alpha != 0 {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                if let Some(alpha) = std::num::NonZeroU16::new(u16::from(pixel[3])) {
                     for channel in &mut pixel[..3] {
-                        *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha) as u8;
+                        *channel = ((u16::from(*channel) * 255 + alpha.get() / 2) / alpha) as u8;
                     }
                     pixel.swap(0, 2);
                 }

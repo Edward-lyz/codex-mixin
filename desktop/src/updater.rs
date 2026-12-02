@@ -97,15 +97,15 @@ struct GlobalUpdater(Entity<Updater>);
 
 impl Global for GlobalUpdater {}
 
-/// Compares dotted numeric versions; anything unparsable compares as zero.
+/// Whether `latest` is newer than `current` in semantic version order, which
+/// places a final release ahead of its pre-releases (1.0.3 > 1.0.3-rc1).
+/// Returns `false` if either side is not a semantic version.
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |version: &str| -> Vec<u64> {
-        version
-            .split(['.', '-'])
-            .map(|part| part.parse().unwrap_or(0))
-            .collect()
-    };
-    parse(latest) > parse(current)
+    let parse = |version: &str| semver::Version::parse(version.trim().trim_start_matches('v')).ok();
+    match (parse(latest), parse(current)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
 }
 
 impl Updater {

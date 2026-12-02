@@ -659,8 +659,7 @@ pub async fn run_command(name: &str, args: &str) -> anyhow::Result<serde_json::V
         .send()
         .await?;
     let result = checked_bridge_response(response).await?.json().await?;
-    pi_plugins::invalidate(&root).await?;
-    let _ = sync_models(&root).await;
+    after_change(&root).await?;
     Ok(result)
 }
 

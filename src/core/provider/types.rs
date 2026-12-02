@@ -56,7 +56,7 @@ pub enum BaiduAuthBridge {
 pub struct ProviderAuthConfig {
     pub header: ProviderAuthHeader,
     pub api_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aws_sigv4: Option<AwsSigV4AuthConfig>,
 }
 
@@ -74,7 +74,7 @@ impl ProviderAuthConfig {
 pub struct AwsSigV4AuthConfig {
     pub access_key_id: String,
     pub secret_access_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_token: Option<String>,
     pub region: String,
     pub service: String,
@@ -117,13 +117,13 @@ pub enum ProviderQuotaParser {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ProviderRequestPolicy {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_affinity_header: Option<String>,
     #[serde(default)]
     pub mcp_bridge_for_fable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_headers_from_env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub baidu_auth_bridge: Option<BaiduAuthBridge>,
     #[serde(
         default,
@@ -132,11 +132,11 @@ pub struct ProviderRequestPolicy {
     )]
     pub ducx_executable: Option<PathBuf>,
     /// Dedicated Baidu data-report binary, independent of the auth core.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data_report_executable: Option<PathBuf>,
     /// Client token captured from a managed data-report warmup and reused by
     /// the Mixin reporter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data_report_client_token: Option<String>,
     /// Report Baidu AI code-usage events through Mixin-managed hooks.
     #[serde(default)]
@@ -156,37 +156,37 @@ pub struct ProviderModel {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub manually_added: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub price_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_context_window: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProviderProtocol>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_image: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_web_search: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_tool_search: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_function_tools: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capability_probe_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities_probed_at_ms: Option<u64>,
 }
 
@@ -217,42 +217,42 @@ pub struct ProviderDefinition {
     /// Upstream model that answers Codex guardian auto review while this
     /// provider owns the auxiliary upstream. Empty keeps auto review on the
     /// official model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_review_model: Option<String>,
     /// Selected model for Codex requests explicitly marked thread_title.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_thread_title_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
     pub protocol: ProviderProtocol,
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub website_url: Option<String>,
     pub api_path: String,
     pub model_source: ProviderModelSource,
     pub auth: ProviderAuthConfig,
     /// Credential file and account this instance is bound to. `None` keeps the
     /// preset's legacy credential lookup (AGY/Kiro/Claude Code discovery).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth: Option<ProviderOAuthBinding>,
     /// How [`Self::selected_models`] is interpreted.
     #[serde(default)]
     pub model_selection: ModelSelectionMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub anthropic_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub anthropic_beta: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_generation_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_auth_cookie: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_currency: Option<String>,
     #[serde(default)]
     pub quota_parser: ProviderQuotaParser,
@@ -268,24 +268,24 @@ pub struct ProviderDefinition {
     pub cached_models: Vec<ProviderModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_overrides: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub models_refreshed_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub models_refresh_error: Option<String>,
     /// Set when Mixin found this account in a supported local login instead of
     /// the user adding it. Holds a fingerprint of the account identity so a
     /// switched account invalidates the cached model directory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub discovered_credential: Option<String>,
     /// Background model-list refresh chosen for this provider. `None` keeps
     /// the gateway default of refreshing on every cycle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_refresh: Option<ModelRefreshPolicy>,
     /// Installed Pi package source (e.g. `npm:pi-workbuddy-hub`) that owns this provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_plugin_package: Option<String>,
     /// Provider identifier registered inside the isolated Pi runtime (e.g. `workbuddy`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_provider_id: Option<String>,
 }
 

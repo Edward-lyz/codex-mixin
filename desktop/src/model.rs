@@ -22,9 +22,7 @@ pub struct PluginStatus {
     pub npm_registry: String,
     #[serde(default)]
     pub npm_registry_choices: Vec<String>,
-    #[serde(default)]
     pub latest_pi_version: Option<String>,
-    #[serde(default)]
     pub pi_update_error: Option<String>,
     #[serde(default)]
     pub pi_update_available: bool,
@@ -41,7 +39,6 @@ pub struct PluginProvider {
     pub mixin_provider_id: String,
     #[serde(default)]
     pub display_name: String,
-    #[serde(default)]
     pub package: Option<String>,
     #[serde(default)]
     pub model_count: usize,
@@ -73,7 +70,6 @@ pub struct PluginCommandArgument {
     pub value: String,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -89,7 +85,6 @@ pub struct MarketPackage {
 pub struct PluginCommand {
     pub name: String,
     pub description: String,
-    #[serde(default)]
     pub package: Option<String>,
     #[serde(default)]
     pub arguments: Vec<PluginCommandArgument>,
@@ -196,18 +191,12 @@ pub struct GatewayActivity {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ServiceStatus {
     pub configured: bool,
-    #[serde(default)]
     pub gateway: Option<String>,
-    #[serde(default)]
     pub endpoint: Option<String>,
-    #[serde(default)]
     pub gateway_version: Option<String>,
     pub activity: Option<GatewayActivity>,
-    #[serde(default)]
     pub provider_readiness: Option<String>,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub official_ech: Option<EchStatus>,
     #[serde(default)]
     providers: ServiceProviders,
@@ -279,7 +268,6 @@ pub struct ServiceReadiness {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EchStatus {
     pub enabled: bool,
-    #[serde(default)]
     pub fallback_reason: Option<String>,
 }
 
@@ -299,62 +287,40 @@ pub struct Provider {
     pub protocol: String,
     pub selected_models: Vec<String>,
     pub cached_models: Vec<ProviderModel>,
-    #[serde(default)]
     pub preset_id: Option<String>,
-    #[serde(default)]
     pub base_url: Option<String>,
-    #[serde(default)]
     pub website_url: Option<String>,
-    #[serde(default)]
     pub api_path: Option<String>,
-    #[serde(default)]
     pub image_generation_path: Option<String>,
     #[serde(default)]
     pub api_key_configured: bool,
-    #[serde(default)]
     pub model_order: Option<String>,
     #[serde(default)]
     pub model_context_overrides: BTreeMap<String, u64>,
-    #[serde(default)]
     pub models_refreshed_at_ms: Option<i64>,
-    #[serde(default)]
     pub last_model_refresh_error: Option<String>,
     #[serde(default)]
     pub unavailable_selected_models: Vec<String>,
-    #[serde(default)]
     pub model_refresh: Option<ModelRefresh>,
-    #[serde(default)]
     pub quota_username: Option<String>,
-    #[serde(default)]
     pub quota_workspace_id: Option<String>,
-    #[serde(default)]
     pub aws_region: Option<String>,
-    #[serde(default)]
     pub baidu_auth_bridge: Option<String>,
     #[serde(default)]
     pub baidu_code_report: bool,
-    #[serde(default)]
     pub auto_review_model: Option<String>,
-    #[serde(default)]
     pub codex_thread_title_model: Option<String>,
     #[serde(default)]
     pub plugin_managed: bool,
-    #[serde(default)]
     pub pi_plugin_package: Option<String>,
-    #[serde(default)]
     pub pi_provider_id: Option<String>,
     /// Preset the instance really uses; the published `official` row projects
     /// the default ChatGPT account, whose preset is always `openai`.
-    #[serde(default)]
     pub preset: Option<String>,
     /// Real instance ID behind the published `official` row.
-    #[serde(default)]
     pub instance_id: Option<String>,
-    #[serde(default)]
     pub model_selection: Option<String>,
-    #[serde(default)]
     pub oauth_binding_source: Option<String>,
-    #[serde(default)]
     pub binding_state: Option<String>,
     /// Actions the backend supports for this row. Empty from older CLIs.
     #[serde(default)]
@@ -395,17 +361,11 @@ pub struct ModelRefresh {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ProviderModel {
     pub id: String,
-    #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub context_window: Option<u64>,
-    #[serde(default)]
     pub source_context_window: Option<u64>,
-    #[serde(default)]
     pub supports_image: Option<bool>,
-    #[serde(default)]
     pub supports_function_tools: Option<bool>,
-    #[serde(default)]
     pub supports_thinking: Option<bool>,
 }
 
@@ -455,24 +415,15 @@ pub struct ProtocolOption {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct QuotaEntry {
-    #[serde(default)]
     pub quota_id: Option<String>,
     pub label: String,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub limit: Option<f64>,
-    #[serde(default)]
     pub used: Option<f64>,
-    #[serde(default)]
     pub remaining: Option<f64>,
-    #[serde(default)]
     pub unit: Option<String>,
-    #[serde(default)]
     pub currency: Option<String>,
-    #[serde(default)]
     pub reset_at: Option<String>,
-    #[serde(default)]
     pub window_seconds: Option<u64>,
 }
 
@@ -602,7 +553,6 @@ impl QuotaEntry {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct UsageSeriesBucket {
     pub bucket_start_ms: i64,
-    #[serde(default)]
     pub provider_id: Option<String>,
     #[serde(default)]
     pub requests: u64,
@@ -620,7 +570,6 @@ pub struct UsageSeriesBucket {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct BenchmarkStatus {
-    #[serde(default)]
     pub snapshot: Option<BenchmarkSnapshot>,
 }
 
@@ -632,7 +581,6 @@ pub struct BenchmarkSnapshot {
     pub total_models: usize,
     #[serde(default)]
     pub results: Vec<BenchmarkResult>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -641,9 +589,7 @@ pub struct BenchmarkResult {
     pub provider_id: String,
     pub upstream_model: String,
     pub status: String,
-    #[serde(default)]
     pub ttft_ms: Option<f64>,
-    #[serde(default)]
     pub tps: Option<f64>,
 }
 

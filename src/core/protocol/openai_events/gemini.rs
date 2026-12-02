@@ -229,16 +229,30 @@ where
                             return;
                         }
 
-                        let chunk_func_calls: Vec<(&Value, &str, String)> = parts
-                            .iter()
-                            .filter_map(|p| {
-                                let func_call = p.get("functionCall")?;
-                                let name = func_call.get("name").and_then(Value::as_str).unwrap_or("");
-                                let args = func_call.get("args").cloned().unwrap_or(json!({}));
-                                let args_str = serde_json::to_string(&args).unwrap_or_default();
-                                Some((p, name, args_str))
-                            })
-                            .collect();
+                        let mut chunk_func_calls: Vec<(&Value, &str, String)> = Vec::new();
+                        for part in parts {
+                            let Some(func_call) = part.get("functionCall") else {
+                                continue;
+                            };
+                            let Some(name) = func_call
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.trim().is_empty())
+                            else {
+                                if let Some(combined) = coalesce_events(&mut pending) {
+                                    yield Ok(combined);
+                                }
+                                if let Some(failed) = state.emit_failed(
+                                    "Gemini upstream functionCall missing name".to_owned(),
+                                ) {
+                                    yield Ok(failed);
+                                }
+                                return;
+                            };
+                            let args = func_call.get("args").cloned().unwrap_or(json!({}));
+                            let args_str = args.to_string();
+                            chunk_func_calls.push((part, name, args_str));
+                        }
 
                         if !chunk_func_calls.is_empty() {
                             pending.extend(state.finish_chat_reasoning());
