@@ -240,6 +240,7 @@ pub struct UsagePage {
     /// Per-provider hourly buckets for the last 24h (feeds 5h mini bars & 24h spend).
     hourly_by_provider: Vec<UsageSeriesBucket>,
     hourly_loading: bool,
+    hourly_error: Option<SharedString>,
     limits_open: bool,
     show_all_providers: bool,
     turns: Option<Vec<Turn>>,
@@ -342,6 +343,7 @@ impl UsagePage {
             traffic_error: None,
             hourly_by_provider: Vec::new(),
             hourly_loading: false,
+            hourly_error: None,
             limits_open: true,
             show_all_providers: false,
             turns: None,
@@ -480,8 +482,12 @@ impl UsagePage {
             let result = task.await;
             page.update(cx, |page, cx| {
                 page.hourly_loading = false;
-                if let Ok(buckets) = result {
-                    page.hourly_by_provider = buckets;
+                match result {
+                    Ok(buckets) => {
+                        page.hourly_by_provider = buckets;
+                        page.hourly_error = None;
+                    }
+                    Err(error) => page.hourly_error = Some(error.message.into()),
                 }
                 cx.notify();
             })
@@ -1122,6 +1128,14 @@ impl UsagePage {
         v_flex()
             .gap_3()
             .child(header)
+            .when_some(self.hourly_error.clone(), |section, error| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child(format!("{}: {error}", t!("usage.load_failed"))),
+                )
+            })
             .when(open, |section| {
                 if quota_cards.is_empty() {
                     section.child(

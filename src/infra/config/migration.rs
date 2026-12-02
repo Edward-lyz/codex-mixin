@@ -13,27 +13,16 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct LegacyStoredGatewayConfig {
-    #[serde(default)]
     gateway_bind: Option<String>,
-    #[serde(default)]
     provider_preset: Option<String>,
-    #[serde(default)]
     upstream_kind: Option<String>,
-    #[serde(default)]
     upstream_base_url: Option<String>,
-    #[serde(default)]
     upstream_messages_path: Option<String>,
-    #[serde(default)]
     upstream_models_path: Option<String>,
-    #[serde(default)]
     upstream_image_generation_path: Option<String>,
-    #[serde(default)]
     upstream_api_key: Option<String>,
-    #[serde(default)]
     gateway_api_key: Option<String>,
-    #[serde(default)]
     quota_url: Option<String>,
-    #[serde(default)]
     quota_username: Option<String>,
     #[serde(default)]
     fusion_profiles: Vec<crate::config::FusionProfile>,
@@ -50,15 +39,15 @@ pub(super) fn stored_config_version(raw: &str) -> Option<u32> {
 
 pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConfig> {
     let mut document: serde_json::Value = serde_json::from_str(raw)?;
-    migrate_legacy_ducc_config(&mut document);
     if let Some(version) = document
         .get("config_version")
         .and_then(serde_json::Value::as_u64)
     {
-        let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
         ensure_readable_config_version(
             u32::try_from(version).context("config_version is too large")?,
         )?;
+        migrate_legacy_ducc_config(&mut document);
+        let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
         // The file keeps its version until the next explicit write, which
         // upgrades it to the current one under the configuration lock.
         parsed.config_version = CONFIG_VERSION;

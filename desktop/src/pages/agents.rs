@@ -124,7 +124,9 @@ struct AgentArtwork {
 fn artwork() -> &'static HashMap<String, AgentArtwork> {
     static ARTWORK: OnceLock<HashMap<String, AgentArtwork>> = OnceLock::new();
     ARTWORK.get_or_init(|| {
-        serde_json::from_str(include_str!("../../assets/agents/manifest.json")).unwrap_or_default()
+        serde_json::from_str(include_str!("../../assets/agents/manifest.json"))
+            .inspect_err(|error| eprintln!("cannot load the agent artwork manifest: {error}"))
+            .unwrap_or_default()
     })
 }
 

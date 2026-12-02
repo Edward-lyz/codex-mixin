@@ -576,7 +576,14 @@ async fn action(
         };
     }
     let parsed = if action.prints_json() {
-        serde_json::from_str(&stdout).unwrap_or(Value::Null)
+        serde_json::from_str(&stdout).map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            failure: CliFailure::panel(
+                "invalid_output",
+                format!("parse action output: {error}"),
+                Value::Null,
+            ),
+        })?
     } else {
         Value::Null
     };
@@ -637,7 +644,21 @@ async fn action_stream(
             }
         }
         let parsed = if action.prints_json() {
-            serde_json::from_str(&stdout).unwrap_or(Value::Null)
+            match serde_json::from_str(&stdout) {
+                Ok(value) => value,
+                Err(error) => {
+                    let mut event = CliFailure::panel(
+                        "invalid_output",
+                        format!("parse action output: {error}"),
+                        Value::Null,
+                    )
+                    .to_json();
+                    event["type"] = json!("error");
+                    drop(_guard);
+                    let _ = events.send(event).await;
+                    return;
+                }
+            }
         } else {
             Value::Null
         };

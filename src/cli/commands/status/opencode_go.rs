@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codex_mixin::provider::ProviderDefinition;
@@ -243,12 +244,57 @@ pub(crate) fn parse_opencode_go_usage_html(html: &str) -> Option<Vec<OpenCodeGoW
     (!windows.is_empty()).then_some(windows)
 }
 
+fn ssr_window_patterns(field: &str) -> Option<(&'static Regex, &'static Regex)> {
+    const NUMBER: &str = r"(-?\d+(?:\.\d+)?)";
+    static ROLLING_USAGE_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"rollingUsage:\$R\[\d+\]=\{{[^}}]*usagePercent:{NUMBER}[^}}]*resetInSec:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    static ROLLING_RESET_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"rollingUsage:\$R\[\d+\]=\{{[^}}]*resetInSec:{NUMBER}[^}}]*usagePercent:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    static WEEKLY_USAGE_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"weeklyUsage:\$R\[\d+\]=\{{[^}}]*usagePercent:{NUMBER}[^}}]*resetInSec:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    static WEEKLY_RESET_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"weeklyUsage:\$R\[\d+\]=\{{[^}}]*resetInSec:{NUMBER}[^}}]*usagePercent:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    static MONTHLY_USAGE_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"monthlyUsage:\$R\[\d+\]=\{{[^}}]*usagePercent:{NUMBER}[^}}]*resetInSec:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    static MONTHLY_RESET_FIRST: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"monthlyUsage:\$R\[\d+\]=\{{[^}}]*resetInSec:{NUMBER}[^}}]*usagePercent:{NUMBER}[^}}]*\}}"
+        ))
+    });
+    match field {
+        "rollingUsage" => Some((
+            ROLLING_USAGE_FIRST.as_ref().ok()?,
+            ROLLING_RESET_FIRST.as_ref().ok()?,
+        )),
+        "weeklyUsage" => Some((
+            WEEKLY_USAGE_FIRST.as_ref().ok()?,
+            WEEKLY_RESET_FIRST.as_ref().ok()?,
+        )),
+        "monthlyUsage" => Some((
+            MONTHLY_USAGE_FIRST.as_ref().ok()?,
+            MONTHLY_RESET_FIRST.as_ref().ok()?,
+        )),
+        _ => None,
+    }
+}
+
 fn parse_opencode_go_ssr_window(html: &str, field: &str) -> Option<(f64, f64)> {
-    let number = r"(-?\d+(?:\.\d+)?)";
-    let usage_first = Regex::new(&format!(
-        r"{field}:\$R\[\d+\]=\{{[^}}]*usagePercent:{number}[^}}]*resetInSec:{number}[^}}]*\}}"
-    ))
-    .ok()?;
+    let (usage_first, reset_first) = ssr_window_patterns(field)?;
     if let Some(captures) = usage_first.captures(html) {
         let usage = captures.get(1)?.as_str().parse::<f64>().ok()?;
         let reset = captures.get(2)?.as_str().parse::<f64>().ok()?;
@@ -256,10 +302,6 @@ fn parse_opencode_go_ssr_window(html: &str, field: &str) -> Option<(f64, f64)> {
             return Some((usage, reset));
         }
     }
-    let reset_first = Regex::new(&format!(
-        r"{field}:\$R\[\d+\]=\{{[^}}]*resetInSec:{number}[^}}]*usagePercent:{number}[^}}]*\}}"
-    ))
-    .ok()?;
     let captures = reset_first.captures(html)?;
     let reset = captures.get(1)?.as_str().parse::<f64>().ok()?;
     let usage = captures.get(2)?.as_str().parse::<f64>().ok()?;
@@ -267,8 +309,9 @@ fn parse_opencode_go_ssr_window(html: &str, field: &str) -> Option<(f64, f64)> {
 }
 
 fn parse_opencode_go_data_slot_windows(html: &str) -> HashMap<String, (f64, f64)> {
+    static USAGE_NUMBER: LazyLock<Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)?"));
     let mut windows = HashMap::new();
-    let usage_number = Regex::new(r"\d+(?:\.\d+)?").ok();
     for item in html.split("data-slot=\"usage-item\"") {
         let label = item
             .split("data-slot=\"usage-label\">")
@@ -280,7 +323,7 @@ fn parse_opencode_go_data_slot_windows(html: &str) -> HashMap<String, (f64, f64)
         let usage = match item
             .split("data-slot=\"usage-value\">")
             .nth(1)
-            .and_then(|value| usage_number.as_ref()?.find(value))
+            .and_then(|value| USAGE_NUMBER.as_ref().ok()?.find(value))
             .and_then(|matched| matched.as_str().parse::<f64>().ok())
             .filter(|value| value.is_finite())
         {
@@ -315,6 +358,15 @@ fn parse_opencode_go_data_slot_windows(html: &str) -> HashMap<String, (f64, f64)
 }
 
 fn parse_opencode_go_reset_time(value: &str) -> Option<f64> {
+    static DURATION_UNITS: LazyLock<Result<[(f64, Regex); 4], regex::Error>> =
+        LazyLock::new(|| {
+            Ok([
+                (86400.0, Regex::new(r"(\d+(?:\.\d+)?)\s*days?")?),
+                (3600.0, Regex::new(r"(\d+(?:\.\d+)?)\s*hours?")?),
+                (60.0, Regex::new(r"(\d+(?:\.\d+)?)\s*minutes?")?),
+                (1.0, Regex::new(r"(\d+(?:\.\d+)?)\s*seconds?")?),
+            ])
+        });
     let normalized = value
         .to_ascii_lowercase()
         .replace("resets in", "")
@@ -327,16 +379,8 @@ fn parse_opencode_go_reset_time(value: &str) -> Option<f64> {
     }
     let mut total = 0.0;
     let mut found = false;
-    for (multiplier, suffix) in [
-        (86400.0, r"days?"),
-        (3600.0, r"hours?"),
-        (60.0, r"minutes?"),
-        (1.0, r"seconds?"),
-    ] {
-        if let Some(captures) = Regex::new(&format!(r"(\d+(?:\.\d+)?)\s*{suffix}"))
-            .ok()?
-            .captures(&normalized)
-        {
+    for (multiplier, pattern) in DURATION_UNITS.as_ref().ok()?.iter() {
+        if let Some(captures) = pattern.captures(&normalized) {
             let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
             total += value * multiplier;
             found = true;
@@ -346,10 +390,11 @@ fn parse_opencode_go_reset_time(value: &str) -> Option<f64> {
 }
 
 pub(crate) fn parse_opencode_go_billing_html(html: &str) -> Option<OpenCodeGoBilling> {
+    static BILLING_FIELD: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(r"\b(balance|monthlyLimit|monthlyUsage)\s*:\s*(\d+(?:\.\d+)?)\b")
+    });
     let mut fields = HashMap::new();
-    let field_re =
-        Regex::new(r"\b(balance|monthlyLimit|monthlyUsage)\s*:\s*(\d+(?:\.\d+)?)\b").ok()?;
-    for captures in field_re.captures_iter(html) {
+    for captures in BILLING_FIELD.as_ref().ok()?.captures_iter(html) {
         fields.insert(
             captures.get(1)?.as_str().to_owned(),
             captures.get(2)?.as_str().parse::<f64>().ok()?,
@@ -374,10 +419,11 @@ pub(crate) fn parse_opencode_go_billing_html(html: &str) -> Option<OpenCodeGoBil
 }
 
 fn parse_opencode_go_data_slot_billing(html: &str) -> Option<OpenCodeGoBilling> {
+    static DOLLAR_AMOUNT: LazyLock<Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)"));
     let mut balance_usd = None;
     let mut monthly_limit_usd = None;
     let mut monthly_usage_usd = None;
-    let dollar_amount = Regex::new(r"\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)").ok()?;
     for item in html.split("data-slot=\"billing-item\"") {
         let label = item
             .split("data-slot=\"billing-label\">")
@@ -389,7 +435,7 @@ fn parse_opencode_go_data_slot_billing(html: &str) -> Option<OpenCodeGoBilling> 
         let Some(value) = item
             .split("data-slot=\"billing-value\">")
             .nth(1)
-            .and_then(|value| dollar_amount.captures(value))
+            .and_then(|value| DOLLAR_AMOUNT.as_ref().ok()?.captures(value))
             .and_then(|captures| captures.get(1))
             .and_then(|matched| matched.as_str().replace(',', "").parse::<f64>().ok())
         else {

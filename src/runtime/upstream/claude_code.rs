@@ -9,7 +9,7 @@
 //! request's tool results answer that call so the same process continues.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::platform::claude_interactive::{InteractiveChild, InteractiveInput};
@@ -82,9 +82,10 @@ impl HistoryTools {
 
 impl Drop for HistoryTools {
     fn drop(&mut self) {
-        if let Ok(mut desks) = self.desks.lock() {
-            desks.remove(&self.token);
-        }
+        self.desks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.token);
     }
 }
 
@@ -149,13 +150,19 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Drop result senders too: a disconnected CLI must not leave MCP
         // requests holding this desk alive indefinitely.
-        if let Ok(mut state) = self.desk.state.lock() {
+        {
+            let mut state = self
+                .desk
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             state.waiters.clear();
             state.results.clear();
         }
-        if let Ok(mut desks) = self.desks.lock() {
-            desks.remove(&self.token);
-        }
+        self.desks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.token);
     }
 }
 
@@ -359,7 +366,8 @@ impl ToolDesk {
     }
 
     fn announce(&self, id: String, name: String, input: Value) {
-        if let Ok(mut state) = self.state.lock() {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.pending.push(id.clone());
             state.announced.push_back((id, name, input));
         }
@@ -369,14 +377,13 @@ impl ToolDesk {
     fn pending(&self) -> Vec<String> {
         self.state
             .lock()
-            .map(|state| state.pending.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .clone()
     }
 
     fn deliver(&self, results: Vec<(String, Value)>) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, result) in results {
             state.pending.retain(|pending| pending != &id);
             match state.waiters.remove(&id) {
@@ -396,7 +403,8 @@ impl ToolDesk {
         let deadline = tokio::time::Instant::now() + ANNOUNCE_WAIT;
         let id = loop {
             let notified = self.announced.notified();
-            if let Ok(mut state) = self.state.lock() {
+            {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let position =
                     state
                         .announced
@@ -416,7 +424,7 @@ impl ToolDesk {
             }
         };
         let receiver = {
-            let mut state = self.state.lock().ok()?;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(result) = state.results.remove(&id) {
                 return Some(result);
             }
@@ -636,9 +644,11 @@ async fn spawn_session(
             }
         }
     });
-    if let Ok(mut desks) = bridge.desks.lock() {
-        desks.insert(token.clone(), desk.clone());
-    }
+    bridge
+        .desks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(token.clone(), desk.clone());
     Ok(Session {
         _child: child,
         stdin,
@@ -683,7 +693,17 @@ fn track_tool_block(
                 let input = if input.trim().is_empty() {
                     json!({})
                 } else {
-                    serde_json::from_str(&input).unwrap_or(Value::Null)
+                    match serde_json::from_str(&input) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            tracing::warn!(
+                                tool = %name,
+                                error = %error,
+                                "invalid tool_use partial_json from Claude Code stream"
+                            );
+                            Value::Null
+                        }
+                    }
                 };
                 desk.announce(id, name, input);
             }
@@ -700,8 +720,9 @@ async fn mcp_call(
 ) -> Response {
     let desk = desks
         .lock()
-        .ok()
-        .and_then(|desks| desks.get(&token).cloned());
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&token)
+        .cloned();
     let Some(desk) = desk else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -799,7 +820,13 @@ fn opening(messages: &[Message]) -> (Vec<Value>, Vec<Value>) {
                     ContentBlock::Text { .. } | ContentBlock::Image { .. }
                 )
             })
-            .filter_map(|block| serde_json::to_value(block).ok()),
+            .filter_map(|block| {
+                serde_json::to_value(block)
+                    .inspect_err(|error| {
+                        tracing::warn!(error = %error, "cannot serialize Claude Code input block");
+                    })
+                    .ok()
+            }),
     );
     if content.is_empty() {
         content.push(json!({"type": "text", "text": CONTINUE_PROMPT}));
@@ -823,9 +850,11 @@ fn history_message(message: &Message) -> Option<Value> {
         .filter_map(|block| match block {
             ContentBlock::Text { text } if text.is_empty() => None,
             ContentBlock::Text { .. } if only_notes => None,
-            ContentBlock::Text { .. } | ContentBlock::Image { .. } => {
-                serde_json::to_value(block).ok()
-            }
+            ContentBlock::Text { .. } | ContentBlock::Image { .. } => serde_json::to_value(block)
+                .inspect_err(|error| {
+                    tracing::warn!(error = %error, "cannot serialize Claude Code history block");
+                })
+                .ok(),
             ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
             ContentBlock::ToolUse { id, name, input } => Some(json!({
                 "type": "tool_use",
