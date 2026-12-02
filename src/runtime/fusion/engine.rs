@@ -510,7 +510,12 @@ fn fusion_request_plan(
             body.as_object_mut()
                 .expect("responses request must be an object")
                 .remove("max_output_tokens");
-            RequestPlan::official(body, downstream_model)
+            RequestPlan::official(
+                executor.default_responses_endpoint()?,
+                model,
+                body,
+                downstream_model,
+            )
         }
         FusionModelProvider::Provider => {
             let resolved = executor.resolved_provider_model(&model)?;

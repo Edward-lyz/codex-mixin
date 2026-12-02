@@ -61,11 +61,12 @@ impl UpstreamAccess {
     pub(super) async fn try_official_responses_websocket(
         &self,
         mut url: reqwest::Url,
+        provider_id: &str,
         headers: &HeaderMap,
         (authorization, account_id): (&HeaderValue, &HeaderValue),
         mut body: Value,
     ) -> Result<Option<reqwest::Response>, GatewayError> {
-        let Some(key) = socket_key(headers, authorization, account_id) else {
+        let Some(key) = socket_key(&url, provider_id, headers, authorization, account_id) else {
             return Ok(None);
         };
         let scheme = match url.scheme() {
@@ -322,6 +323,8 @@ impl UpstreamAccess {
 }
 
 fn socket_key(
+    url: &reqwest::Url,
+    provider_id: &str,
     headers: &HeaderMap,
     authorization: &HeaderValue,
     account_id: &HeaderValue,
@@ -332,6 +335,10 @@ fn socket_key(
         .or_else(|| headers.get("x-session-id"))
         .filter(|value| !value.is_empty())?;
     let mut key = ring::digest::Context::new(&SHA256);
+    for identity in [url.as_str(), provider_id] {
+        key.update(&identity.len().to_le_bytes());
+        key.update(identity.as_bytes());
+    }
     let stable_headers = FORWARDED_OFFICIAL_HEADERS
         .iter()
         .copied()

@@ -33,11 +33,9 @@ const STATUS_ITEM_ID: &str = "failover_status";
 fn source_reference(plan: &RequestPlan) -> Option<String> {
     match &plan.target {
         UpstreamTarget::Provider { catalog_slug, .. } => Some(catalog_slug.clone()),
-        UpstreamTarget::Official => plan
-            .body
-            .get("model")
-            .and_then(Value::as_str)
-            .map(|model| format!("{OFFICIAL_MODEL_PREFIX}{model}")),
+        UpstreamTarget::Official {
+            upstream_model_id, ..
+        } => Some(format!("{OFFICIAL_MODEL_PREFIX}{upstream_model_id}")),
     }
 }
 
@@ -221,7 +219,12 @@ pub(super) fn fallback_plan(
         if let Some(fields) = body.as_object_mut() {
             fields.remove("max_output_tokens");
         }
-        return RequestPlan::official(body, downstream_model);
+        return RequestPlan::official(
+            executor.default_responses_endpoint()?,
+            model.to_owned(),
+            body,
+            downstream_model,
+        );
     }
     let routing = super::stable_session_routing(headers, &body)?;
     let resolved = executor.resolved_provider_model(fallback)?;

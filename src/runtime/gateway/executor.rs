@@ -151,7 +151,6 @@ impl GatewayExecutor {
             &self.config.fusion_profiles,
             &self.config.failover_routes,
             &self.providers,
-            false,
         )
         .resolve(model);
         if custom_result.is_ok()
@@ -185,8 +184,13 @@ impl GatewayExecutor {
             }
             // `All` accepts any official slug, including one the cached directory
             // has not seen yet: the old unset selection had the same reach.
-            if self.upstream.official_auth().await.is_ok() {
-                return Ok(super::ResolvedModelRoute::Official);
+            if let Ok(endpoint) = self.upstream.default_responses_endpoint()
+                && self.upstream.bound_responses_auth(&endpoint).await.is_ok()
+            {
+                return Ok(super::ResolvedModelRoute::Official {
+                    endpoint,
+                    upstream_model_id: model.to_owned(),
+                });
             }
         }
         if auto_review
@@ -224,7 +228,6 @@ impl GatewayExecutor {
                 &self.config.fusion_profiles,
                 &self.config.failover_routes,
                 &self.providers,
-                false,
             )
             .resolve(&slug);
         }
@@ -477,8 +480,13 @@ impl GatewayExecutor {
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         match &plan.target {
-            UpstreamTarget::Official => {
-                let (stream, body) = self.stream_official(headers, body).await?;
+            UpstreamTarget::Official {
+                endpoint,
+                upstream_model_id,
+            } => {
+                let (stream, body) = self
+                    .stream_official(endpoint, upstream_model_id, headers, body)
+                    .await?;
                 let stream = match plan.downstream_model.as_deref() {
                     Some(model) => rewrite_response_model(stream, model.to_owned()),
                     None => stream,
@@ -510,9 +518,12 @@ impl GatewayExecutor {
 
     pub(crate) async fn stream_official(
         &self,
+        endpoint: &crate::upstream::BoundResponsesEndpoint,
+        upstream_model_id: &str,
         headers: &HeaderMap,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
         let model = body
@@ -523,7 +534,7 @@ impl GatewayExecutor {
         let observation = self.official_prefix_observation(headers, &body)?;
         let (mut upstream, body, plaintext_collaboration) = self
             .upstream
-            .send_official_responses(headers, body, false)
+            .send_official_responses(endpoint, headers, body, false)
             .await?;
         if upstream.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let (fallback_body, stats) =
@@ -536,7 +547,7 @@ impl GatewayExecutor {
                 );
                 upstream = self
                     .upstream
-                    .send_official_responses(headers, fallback_body, false)
+                    .send_official_responses(endpoint, headers, fallback_body, false)
                     .await?
                     .0;
             }
@@ -591,15 +602,18 @@ impl GatewayExecutor {
     /// observation so the server layer can wrap it with passthrough status.
     pub(crate) async fn send_official(
         &self,
+        endpoint: &crate::upstream::BoundResponsesEndpoint,
+        upstream_model_id: &str,
         headers: &HeaderMap,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
     ) -> Result<OfficialSendResult, GatewayError> {
+        body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
         let observation = self.official_prefix_observation(headers, &body)?;
         let (mut response, body, plaintext_collaboration) = self
             .upstream
-            .send_official_responses(headers, body, true)
+            .send_official_responses(endpoint, headers, body, true)
             .await?;
         if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let (fallback_body, stats) = normalize_provider_images_for_fallback(body).await?;
@@ -611,7 +625,7 @@ impl GatewayExecutor {
                 );
                 response = self
                     .upstream
-                    .send_official_responses(headers, fallback_body, false)
+                    .send_official_responses(endpoint, headers, fallback_body, false)
                     .await?
                     .0;
             }
@@ -621,6 +635,14 @@ impl GatewayExecutor {
             observation,
             plaintext_collaboration,
         })
+    }
+
+    pub(crate) fn default_responses_endpoint(
+        &self,
+    ) -> Result<crate::upstream::BoundResponsesEndpoint, GatewayError> {
+        self.upstream
+            .default_responses_endpoint()
+            .map_err(GatewayError::Other)
     }
 
     pub(crate) fn official_prefix_observation(

@@ -3,10 +3,14 @@ use serde_json::Value;
 use super::ResolvedModelRoute;
 use crate::error::GatewayError;
 use crate::gateway::UpstreamRouting;
+use crate::upstream::BoundResponsesEndpoint;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UpstreamTarget {
-    Official,
+    Official {
+        endpoint: BoundResponsesEndpoint,
+        upstream_model_id: String,
+    },
     Provider {
         catalog_slug: String,
         provider_id: String,
@@ -32,7 +36,13 @@ impl RequestPlan {
     ) -> Result<Self, GatewayError> {
         require_streaming(&body)?;
         let target = match route {
-            ResolvedModelRoute::Official => UpstreamTarget::Official,
+            ResolvedModelRoute::Official {
+                endpoint,
+                upstream_model_id,
+            } => UpstreamTarget::Official {
+                endpoint,
+                upstream_model_id,
+            },
             ResolvedModelRoute::Provider {
                 catalog_slug,
                 provider_id,
@@ -58,12 +68,17 @@ impl RequestPlan {
     }
 
     pub(crate) fn official(
+        endpoint: BoundResponsesEndpoint,
+        upstream_model_id: String,
         body: Value,
         downstream_model: Option<String>,
     ) -> Result<Self, GatewayError> {
         require_streaming(&body)?;
         Ok(Self {
-            target: UpstreamTarget::Official,
+            target: UpstreamTarget::Official {
+                endpoint,
+                upstream_model_id,
+            },
             body,
             downstream_model,
             native_messages: None,
