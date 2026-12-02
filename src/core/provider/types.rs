@@ -5,7 +5,9 @@ use anyhow::ensure;
 use reqwest::header::HeaderName;
 use serde::{Deserialize, Serialize};
 
-pub const CONFIG_VERSION: u32 = 2;
+use super::oauth_binding::{OAuthBindingState, OAuthCredentialSource, ProviderOAuthBinding};
+
+pub const CONFIG_VERSION: u32 = 3;
 pub const MANUAL_MODEL_CONTEXT_WINDOW: u64 = 128_000;
 pub(crate) const AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
 
@@ -188,6 +190,22 @@ pub struct ProviderModel {
     pub capabilities_probed_at_ms: Option<u64>,
 }
 
+/// How a provider's `selected_models` list is interpreted.
+///
+/// [`Self::All`] carries the pre-provider "unrestricted" default-account
+/// setting: every model the account's live directory offers. It is never
+/// materialized into `selected_models`, so changing the directory or the model
+/// order does not rewrite the stored selection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSelectionMode {
+    /// `selected_models` lists the models this provider serves.
+    #[default]
+    Selected,
+    /// Every model of the provider's catalog is selected; the list stays empty.
+    All,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ProviderDefinition {
     pub id: String,
@@ -213,6 +231,13 @@ pub struct ProviderDefinition {
     pub api_path: String,
     pub model_source: ProviderModelSource,
     pub auth: ProviderAuthConfig,
+    /// Credential file and account this instance is bound to. `None` keeps the
+    /// preset's legacy credential lookup (AGY/Kiro/Claude Code discovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<ProviderOAuthBinding>,
+    /// How [`Self::selected_models`] is interpreted.
+    #[serde(default)]
+    pub model_selection: ModelSelectionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,12 +302,22 @@ pub struct ModelRefreshPolicy {
 pub const MIN_MODEL_REFRESH_INTERVAL_SECONDS: u64 = 30;
 
 impl ProviderDefinition {
+    /// OAuth credential file Mixin owns and may delete with this instance.
+    ///
+    /// A bound main or external Codex login always returns `None`: removing the
+    /// provider must never delete the legacy default login.
     pub fn owned_oauth_path(&self) -> Option<std::path::PathBuf> {
         let preset = super::ProviderPreset::parse(self.preset_id.as_deref()?).ok()?;
         match preset {
-            super::ProviderPreset::Official => {
-                Some(crate::platform::oauth::account_oauth_path(&self.id))
-            }
+            super::ProviderPreset::OpenAi => match self.oauth.as_ref() {
+                Some(binding) => binding
+                    .source
+                    .is_mixin_owned()
+                    .then(|| binding.path(&self.id)),
+                // Instances from before bindings kept their login in the
+                // per-instance account file; that file stays Mixin's to remove.
+                None => Some(crate::platform::oauth::account_oauth_path(&self.id)),
+            },
             super::ProviderPreset::Agy | super::ProviderPreset::Kiro => {
                 Some(if self.id == preset.as_str() {
                     crate::platform::oauth::oauth_path(preset.as_str())
@@ -292,6 +327,64 @@ impl ProviderDefinition {
             }
             _ => None,
         }
+    }
+
+    /// Credential file this instance reads for login, inference, discovery and
+    /// quota. A stored binding decides the source; otherwise the preset's
+    /// legacy path applies.
+    pub fn oauth_credential_path(&self) -> Option<std::path::PathBuf> {
+        self.oauth
+            .as_ref()
+            .map(|binding| binding.path(&self.id))
+            .or_else(|| self.owned_oauth_path())
+    }
+
+    /// Whether this instance backs the migrated default account.
+    pub fn is_default_account_binding(&self) -> bool {
+        self.oauth
+            .as_ref()
+            .is_some_and(ProviderOAuthBinding::is_default_account)
+    }
+
+    /// Read-only credential health of a bound instance. `None` for providers
+    /// that do not use an OAuth binding.
+    pub fn oauth_binding_state(&self) -> Option<OAuthBindingState> {
+        self.oauth.as_ref().map(|binding| binding.state(&self.id))
+    }
+
+    /// Models this provider currently serves. [`ModelSelectionMode::All`]
+    /// projects the live directory instead of storing a list.
+    pub fn effective_selected_models(&self) -> Vec<String> {
+        if self.model_selection == ModelSelectionMode::Selected {
+            return self.selected_models.clone();
+        }
+        let mut models = self
+            .cached_models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| super::compare_model_ids(left, right));
+        self.model_order.apply(&mut models);
+        models
+    }
+
+    /// Whether this provider serves `model_id` under its selection mode.
+    pub fn selects_model(&self, model_id: &str) -> bool {
+        match self.model_selection {
+            ModelSelectionMode::Selected => self
+                .selected_models
+                .iter()
+                .any(|selected| selected == model_id),
+            ModelSelectionMode::All => self.cached_models.iter().any(|model| model.id == model_id),
+        }
+    }
+
+    /// Drop the cached account directory after the bound credential changed.
+    pub fn invalidate_account_catalog(&mut self) {
+        self.cached_models.clear();
+        self.new_models.clear();
+        self.models_refreshed_at_ms = None;
+        self.models_refresh_error = Some(super::local_oauth::PENDING_REFRESH.to_owned());
     }
 
     pub fn is_legacy_oauth_instance(&self) -> bool {
@@ -323,6 +416,32 @@ impl ProviderDefinition {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_provider_id(&self.id)?;
+        if let Some(binding) = &self.oauth {
+            let preset = self.preset_id.as_deref();
+            match binding.source {
+                OAuthCredentialSource::Main | OAuthCredentialSource::ExternalCodex => {
+                    ensure!(
+                        preset == Some("openai"),
+                        "provider {} can bind a main or external Codex login only to the openai preset",
+                        self.id
+                    );
+                }
+                OAuthCredentialSource::Account => {
+                    ensure!(
+                        matches!(preset, Some("openai" | "agy" | "kiro" | "claude-code")),
+                        "provider {} cannot bind an OAuth account for preset {preset:?}",
+                        self.id
+                    );
+                }
+            }
+        }
+        if self.model_selection == ModelSelectionMode::All {
+            ensure!(
+                self.selected_models.is_empty(),
+                "provider {} selects every model, so it cannot list selected models",
+                self.id
+            );
+        }
         ensure!(
             !self.display_name.trim().is_empty(),
             "provider {} display name must not be empty",
@@ -494,6 +613,17 @@ impl ProviderDefinition {
                 self.id
             );
         }
+        let selection_scope = if self.model_selection == ModelSelectionMode::All {
+            self.cached_models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>()
+        } else {
+            self.selected_models
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
         if let Some(auto_review_model) = self.auto_review_model.as_deref().map(str::trim) {
             ensure!(
                 !auto_review_model.is_empty(),
@@ -501,7 +631,7 @@ impl ProviderDefinition {
                 self.id
             );
             ensure!(
-                self.selected_models
+                selection_scope
                     .iter()
                     .any(|selected| selected.eq_ignore_ascii_case(auto_review_model)),
                 "provider {} auto review model {auto_review_model} is not one of its selected models",
@@ -510,11 +640,7 @@ impl ProviderDefinition {
         }
         if let Some(model) = self.codex_thread_title_model.as_deref() {
             ensure!(
-                !model.trim().is_empty()
-                    && self
-                        .selected_models
-                        .iter()
-                        .any(|selected| selected == model),
+                !model.trim().is_empty() && selection_scope.contains(&model),
                 "provider {} thread title model {model} is not one of its selected models",
                 self.id
             );
@@ -538,7 +664,7 @@ impl ProviderDefinition {
             return;
         };
         if !self
-            .selected_models
+            .effective_selected_models()
             .iter()
             .any(|selected| selected.eq_ignore_ascii_case(auto_review_model))
         {
@@ -552,13 +678,12 @@ impl ProviderDefinition {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<HashSet<_>>();
-        let unavailable_selected_model_count = self
-            .selected_models
+        let selected_models = self.effective_selected_models();
+        let unavailable_selected_model_count = selected_models
             .iter()
             .filter(|model| !available_models.contains(model.as_str()))
             .count();
-        let routable_model_count = self
-            .selected_models
+        let routable_model_count = selected_models
             .len()
             .saturating_sub(unavailable_selected_model_count);
         let mut issues = Vec::new();
@@ -584,7 +709,7 @@ impl ProviderDefinition {
         ProviderReadiness {
             status,
             routable_model_count,
-            selected_model_count: self.selected_models.len(),
+            selected_model_count: selected_models.len(),
             available_model_count: self.cached_models.len(),
             unavailable_selected_model_count,
             models_refreshed_at_ms: self.models_refreshed_at_ms,

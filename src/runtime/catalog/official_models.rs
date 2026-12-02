@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
 
 use crate::config::{GatewayConfig, load_stored_config_read_only, stored_config_path};
 use crate::provider::{
-    ProviderModel, compare_model_ids, official_account_id, official_auth_available,
-    official_models_from_catalog,
+    ModelSelectionMode, ProviderModel, compare_model_ids, official_models_from_catalog,
 };
 
 use super::{apply_official_context_overrides, load_template_catalog};
@@ -23,12 +22,15 @@ pub fn official_template_cache_path() -> PathBuf {
     stored_config_path().with_file_name(OFFICIAL_TEMPLATE_CACHE_FILE)
 }
 
-pub fn load_official_catalog(auth_path: &Path) -> anyhow::Result<Option<Value>> {
+/// Load the catalog for the account selected by the caller's credential binding.
+pub fn load_official_catalog(
+    current_account: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Option<Value>> {
     let catalog = match load_template_catalog(Some(&official_models_cache_path()))? {
         Some(catalog) => Some(catalog),
         None => load_template_catalog(None)?,
     };
-    let account_catalog = catalog_for_current_account(catalog, || official_account_id(auth_path))?;
+    let account_catalog = catalog_for_current_account(catalog, current_account)?;
     if let Some(account_catalog) = account_catalog.as_ref()
         && is_official_account_catalog(account_catalog)
         && let Some(mut template) = load_template_catalog(Some(&official_template_cache_path()))?
@@ -64,22 +66,119 @@ pub fn is_official_account_catalog(catalog: &Value) -> bool {
             .is_some_and(|account| !account.is_empty())
 }
 
-/// Return the selected cached models for the authenticated official account.
-pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<ProviderModel>> {
-    if !config.accept_codex_oauth || !official_auth_available(&config.codex_auth_path)? {
+/// Why the migrated default account cannot serve outbound traffic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DefaultAccountIssue {
+    /// No default instance, or the instance carries no credential binding.
+    Unavailable,
+    Disabled,
+    CredentialMissing,
+    Unreadable,
+    AccountUnverified,
+    AccountChanged,
+}
+
+impl DefaultAccountIssue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Disabled => "disabled",
+            Self::CredentialMissing => "credential_missing",
+            Self::Unreadable => "unreadable",
+            Self::AccountUnverified => "account_unverified",
+            Self::AccountChanged => "account_changed",
+        }
+    }
+}
+
+/// Readiness of the migrated default account on the gateway's pinned path.
+///
+/// [`crate::provider::ProviderOAuthBinding::state`] re-derives the credential
+/// file from the environment, but outbound auth reads the path
+/// `GatewayConfig` pinned at load time. Readiness is judged on that same file
+/// so routing, catalog, and status can never inspect a different login (a
+/// relocated config, or an in-process test, would otherwise read the user's
+/// real Codex home).
+pub fn default_account_issue(config: &GatewayConfig) -> Option<DefaultAccountIssue> {
+    let Some(provider) = config.default_openai_provider() else {
+        return Some(DefaultAccountIssue::Unavailable);
+    };
+    if !provider.enabled {
+        return Some(DefaultAccountIssue::Disabled);
+    }
+    let Some(binding) = provider.oauth.as_ref() else {
+        return Some(DefaultAccountIssue::Unavailable);
+    };
+    let Some(expected) = binding.account_id.as_deref() else {
+        return Some(DefaultAccountIssue::AccountUnverified);
+    };
+    let Some(path) = config.default_openai_auth_path.as_deref() else {
+        return Some(DefaultAccountIssue::CredentialMissing);
+    };
+    match crate::provider::official_account_id_at(path) {
+        Ok(Some(found)) if found == expected => None,
+        Ok(_) => Some(DefaultAccountIssue::AccountChanged),
+        Err(_) => Some(DefaultAccountIssue::Unreadable),
+    }
+}
+
+/// Whether the migrated default account can serve outbound traffic.
+pub fn default_account_ready(config: &GatewayConfig) -> bool {
+    default_account_issue(config).is_none()
+}
+
+/// Official model IDs the default account advertises, without needing a
+/// catalog fetch.
+///
+/// A selected list is authoritative before the first directory refresh: the
+/// route accepts exactly those IDs, so a client catalog must offer them too.
+/// `All` has no such list and can only enumerate what the directory knows.
+pub fn selected_official_model_ids(config: &GatewayConfig) -> anyhow::Result<Vec<String>> {
+    let Some(provider) = config.default_openai_provider() else {
+        return Ok(Vec::new());
+    };
+    if !default_account_ready(config) {
         return Ok(Vec::new());
     }
-    let Some(mut catalog) = load_official_catalog(&config.codex_auth_path)? else {
+    match provider.model_selection {
+        ModelSelectionMode::Selected => Ok(provider.effective_selected_models()),
+        ModelSelectionMode::All => Ok(selected_official_models(config)?
+            .into_iter()
+            .map(|model| model.id)
+            .collect()),
+    }
+}
+
+/// Return the selected cached models for the authenticated official account.
+pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<ProviderModel>> {
+    let Some(provider) = config.default_openai_provider() else {
+        return Ok(Vec::new());
+    };
+    // Readiness follows the pinned default instance. The inbound compatibility
+    // login is unrelated: a Codex CLI login on disk must not advertise models
+    // for an account the outbound path cannot use.
+    if !default_account_ready(config) {
+        return Ok(Vec::new());
+    }
+    let catalog = load_official_catalog(|| {
+        Ok(provider
+            .oauth
+            .as_ref()
+            .and_then(|binding| binding.account_id.clone()))
+    })?;
+    let Some(mut catalog) = catalog else {
         return Ok(Vec::new());
     };
     if let Some(stored) = load_stored_config_read_only()? {
         apply_official_context_overrides(&mut catalog, &stored.official_model_contexts)?;
     }
     let models = official_models_from_catalog(&catalog)?;
-    Ok(filter_selected_models(
-        models,
-        config.official_selected_models.as_deref(),
-    ))
+    Ok(match provider.model_selection {
+        ModelSelectionMode::Selected => {
+            filter_selected_models(models, Some(provider.selected_models.as_slice()))
+        }
+        ModelSelectionMode::All => filter_selected_models(models, None),
+    })
 }
 
 fn filter_selected_models(

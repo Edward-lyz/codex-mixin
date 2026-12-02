@@ -9,6 +9,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
     let value = json!({
         "protocol_version": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
+        "default_account": default_account_view(),
         "provider_catalog": provider_catalog(),
         "paths": {
             "state": std::path::absolute(crate::cli::runtime::state_dir())?,
@@ -25,6 +26,11 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "pi_plugins": true,
             "pi_plugin_events": true,
             "provider_oauth_login": true,
+            // The default ChatGPT account is an ordinary provider instance; the
+            // published `official` row projects it, and every row advertises the
+            // actions it really supports.
+            "default_account_projection": true,
+            "provider_available_actions": true,
             "model_ordering": true,
             "agent_versions": true,
             "fusion_model_options": true,
@@ -50,6 +56,30 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the published `official` provider row comes from.
+///
+/// A configuration that cannot be read is reported as "no instance" instead of
+/// failing the whole interface description, so old shells keep working.
+fn default_account_view() -> Value {
+    let provider = codex_mixin::application::provider::default_account_provider()
+        .ok()
+        .flatten();
+    let binding_state = provider.as_ref().and_then(|provider| {
+        provider.oauth_binding_state().map(|state| match state {
+            codex_mixin::provider::OAuthBindingState::Ready { .. } => "ready",
+            codex_mixin::provider::OAuthBindingState::ReauthRequired(issue) => issue.as_str(),
+        })
+    });
+    json!({
+        "alias": codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID,
+        "preset": ProviderPreset::OpenAi.as_str(),
+        "instance_id": provider.as_ref().map(|provider| &provider.id),
+        "enabled": provider.as_ref().map(|provider| provider.enabled),
+        "model_selection": provider.as_ref().map(|provider| provider.model_selection),
+        "binding_state": binding_state,
+    })
+}
+
 fn provider_catalog() -> Value {
     let presets: Vec<_> = ProviderPreset::ALL
         .iter()
@@ -59,7 +89,7 @@ fn provider_catalog() -> Value {
                 "id": spec.id,
                 "default_id": preset.default_id(),
                 "allow_multiple": true,
-                "browser_oauth": matches!(preset, ProviderPreset::Official | ProviderPreset::Agy),
+                "browser_oauth": matches!(preset, ProviderPreset::OpenAi | ProviderPreset::Agy),
                 "display_name": spec.display_name,
                 "description": spec.description,
                 "icon": spec.icon,

@@ -7,10 +7,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
-
-use crate::catalog::load_template_catalog;
-use crate::config::{GatewayConfig, stored_config_path};
+use crate::config::GatewayConfig;
 use crate::error::GatewayError;
 use crate::provider::{ProviderRegistry, catalog_model_slug};
 
@@ -82,45 +79,15 @@ async fn official_benchmark_models(
 ) -> Result<Vec<String>, GatewayError> {
     let official_requested =
         provider_filters.is_empty() || provider_filters.iter().any(|id| id == "official");
-    if !official_requested || !config.accept_codex_oauth {
+    // Outbound official traffic follows the default account instance; the
+    // inbound `accept_codex_oauth` switch only authenticates loopback clients.
+    if !official_requested {
         return Ok(Vec::new());
     }
     let config = Arc::clone(config);
     tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
-        if !crate::provider::official_auth_available(&config.codex_auth_path)? {
-            return Ok(Vec::new());
-        }
-        let cache = stored_config_path().with_file_name("official-models.json");
-        let catalog = match load_template_catalog(Some(&cache))? {
-            Some(catalog) => Some(catalog),
-            None => load_template_catalog(None)?,
-        };
-        if let Some(account) = catalog
-            .as_ref()
-            .and_then(|value| value.get("codex_mixin_account_id"))
-            .and_then(Value::as_str)
-            && crate::provider::official_account_id(&config.codex_auth_path)?.as_deref()
-                != Some(account)
-        {
-            return Ok(Vec::new());
-        }
-        let available = catalog
-            .as_ref()
-            .and_then(|value| value.get("models"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|model| model.get("slug").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        match &config.official_selected_models {
-            Some(selected) => Ok(selected
-                .iter()
-                .filter(|model| available.contains(model))
-                .cloned()
-                .collect()),
-            None => Ok(available),
-        }
+        let models = crate::catalog::official_models::selected_official_models(&config)?;
+        Ok(models.into_iter().map(|model| model.id).collect())
     })
     .await
     .map_err(|error| anyhow::anyhow!("official catalog loader failed: {error}"))?

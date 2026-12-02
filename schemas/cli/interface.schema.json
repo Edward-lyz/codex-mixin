@@ -34,6 +34,9 @@
         "cors_configuration": {
           "type": "boolean"
         },
+        "default_account_projection": {
+          "type": "boolean"
+        },
         "fusion_model_options": {
           "type": "boolean"
         },
@@ -49,6 +52,9 @@
         "model_routes": {
           "type": "boolean"
         },
+        "provider_available_actions": {
+          "type": "boolean"
+        },
         "official_ech_proxy": {
           "type": "boolean"
         },
@@ -60,6 +66,41 @@
         },
         "structured_errors": {
           "type": "boolean"
+        }
+      }
+    },
+    "default_account": {
+      "type": "object",
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "preset": {
+          "type": "string"
+        },
+        "instance_id": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "enabled": {
+          "type": [
+            "null",
+            "boolean"
+          ]
+        },
+        "model_selection": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "binding_state": {
+          "type": [
+            "null",
+            "string"
+          ]
         }
       }
     },

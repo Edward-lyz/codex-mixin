@@ -118,12 +118,14 @@ async fn proxies_codex_image_generation_to_official_backend() {
     config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let request = json!({
         "prompt": "draw the Codex logo",
@@ -165,12 +167,14 @@ async fn proxies_codex_image_edits_to_official_backend() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let request = json!({
         "images": [{"image_url":"data:image/png;base64,aW1hZ2U="}],
@@ -240,12 +244,14 @@ async fn codex_thread_title_mapping_routes_http_and_websocket_without_official_q
         config.providers[0].codex_thread_title_model = Some("DeepSeek-V4-Flash".to_owned());
         config.enable_web_search_tool = true;
         let codex_home = tempfile::tempdir().unwrap();
-        config.codex_auth_path = codex_home.path().join("auth.json");
+        let auth_path = codex_home.path().join("auth.json");
         std::fs::write(
-            &config.codex_auth_path,
+            &auth_path,
             r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
         )
         .unwrap();
+        config.codex_auth_path = auth_path.clone();
+        super::configure_default_official_fixture(&mut config, auth_path);
         let gateway_url = spawn_gateway_with_config(config).await;
         let mut body = responses_request();
         body["model"] = json!("gpt-6-luna");
@@ -397,12 +403,14 @@ async fn codex_thread_title_mapping_never_falls_back_when_selected_model_is_miss
         .push("gpt-missing".to_owned());
     config.providers[0].codex_thread_title_model = Some("gpt-missing".to_owned());
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let mut body = responses_request();
     body["model"] = json!("gpt-6-luna");
@@ -438,12 +446,14 @@ async fn review_override_routes_http_without_auxiliary_switch() {
         ..ProviderModel::default()
     });
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let mut request = responses_request();
     request["model"] = json!("codex-auto-review");
@@ -574,10 +584,12 @@ async fn routes_official_gpt_and_custom_gpt_aliases_separately() {
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     let original_auth =
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#;
-    std::fs::write(&config.codex_auth_path, original_auth).unwrap();
+    std::fs::write(&auth_path, original_auth).unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 

@@ -3,10 +3,14 @@ use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
 use codex_mixin::config::{
-    GatewayConfig, StoredGatewayConfig, load_stored_config, mutate_stored_config,
+    GatewayConfig, StoredGatewayConfig, effective_stored_config, load_stored_config,
+    mutate_stored_config,
 };
 use codex_mixin::provider::capabilities::ProviderCapabilities;
-use codex_mixin::provider::{ProviderModel, ProviderProtocol, spec_for};
+use codex_mixin::provider::{
+    ModelSelectionMode, OAuthBindingState, ProviderDefinition, ProviderModel, ProviderProtocol,
+    spec_for,
+};
 use codex_mixin::web_search::WebSearchCapabilities;
 use console::style;
 use serde_json::json;
@@ -56,13 +60,26 @@ pub(in crate::cli) struct TestProviderOptions {
 }
 
 pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
-    let mut config = load_stored_config()?.unwrap_or_default();
-    let official_available = official_provider_is_available()?;
+    // Listing is a read-only query, so it reads the effective configuration:
+    // the default ChatGPT account instance is projected in memory, and nothing
+    // is written, locked, or probed.
+    let mut config = effective_stored_config()?;
     // Listing never saves anything: logins not saved yet are shown as they
     // will be served once the gateway starts.
     config.providers = codex_mixin::application::provider::runtime_providers(std::mem::take(
         &mut config.providers,
     ))?;
+    // Routes still resolve against the default account instance, so compute the
+    // warnings before its row is split off below.
+    let route_issues = route_reference_issues(&config)?;
+    // The default account keeps its published single row, so its instance is
+    // not listed as a configured provider.
+    let official_provider = config
+        .providers
+        .iter()
+        .position(ProviderDefinition::is_default_account_binding)
+        .map(|index| config.providers.remove(index));
+    let official_available = official_provider.is_some();
     let runtime_config = (!config.providers.is_empty())
         .then(GatewayConfig::from_stored_config)
         .transpose()?;
@@ -76,7 +93,6 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             capabilities.annotate_provider(provider);
         }
     }
-    let route_issues = route_reference_issues(&config)?;
     if json_output {
         let mut providers = config
             .providers
@@ -84,7 +100,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             .map(|provider| {
                 let readiness = provider.readiness();
                 let auth_configured = if provider.preset_id.as_deref() == Some("openai") {
-                    match provider.owned_oauth_path() {
+                    match provider.oauth_credential_path() {
                         Some(path) => codex_mixin::provider::official_auth_available(&path)?,
                         None => false,
                     }
@@ -170,12 +186,20 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                         json!(provider.pi_plugin_package),
                     );
                     obj.insert("pi_provider_id".to_owned(), json!(provider.pi_provider_id));
+                    obj.insert("model_selection".to_owned(), json!(provider.model_selection));
+                    let actions = [
+                        "test",
+                        "refresh_catalog",
+                        if provider.enabled { "disable" } else { "enable" },
+                        "remove",
+                    ];
+                    obj.insert("available_actions".to_owned(), json!(actions));
                 }
                 Ok(item)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if official_available {
-            providers.insert(0, official_provider_view(&config, load_official_models()?));
+        if let Some(official) = &official_provider {
+            providers.insert(0, official_provider_view(official, load_official_models()?));
         }
         println!(
             "{}",
@@ -223,7 +247,19 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             )
         })
         .collect();
-    if official_available {
+    if let Some(provider) = &official_provider {
+        // The state column keeps the published "managed" wording; the status
+        // column now reflects the instance instead of always reading healthy.
+        let status = if !provider.enabled {
+            "disabled"
+        } else if provider
+            .oauth_binding_state()
+            .is_some_and(|state| !state.is_ready())
+        {
+            "degraded"
+        } else {
+            "healthy"
+        };
         table_rows.insert(
             0,
             (
@@ -233,7 +269,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                 "responses",
                 "-".to_owned(),
                 "-".to_owned(),
-                "healthy".to_owned(),
+                status.to_owned(),
             ),
         );
     }
@@ -290,21 +326,15 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn official_provider_is_available() -> anyhow::Result<bool> {
-    codex_mixin::provider::official_auth_available(
-        &crate::cli::commands::connect::codex::codex_home_path().join("auth.json"),
-    )
-}
-
 fn official_provider_view(
-    config: &StoredGatewayConfig,
+    provider: &ProviderDefinition,
     mut cached_models: Vec<ProviderModel>,
 ) -> serde_json::Value {
     cached_models
         .sort_by(|left, right| codex_mixin::provider::compare_model_ids(&left.id, &right.id));
     for model in &mut cached_models {
         model.source_context_window = model.context_window;
-        if let Some(&context_window) = config.official_model_contexts.get(&model.id) {
+        if let Some(&context_window) = provider.model_context_overrides.get(&model.id) {
             model.context_window = Some(context_window);
         }
     }
@@ -312,23 +342,51 @@ fn official_provider_view(
         .iter()
         .map(|model| model.id.as_str())
         .collect::<HashSet<_>>();
-    let mut selected_models = config.official_selected_models.as_ref().map_or_else(
-        || cached_models.iter().map(|model| model.id.clone()).collect(),
-        Clone::clone,
-    );
-    config.official_model_order.apply(&mut selected_models);
+    // The instance decides whether the account exposes the whole directory or
+    // an explicit selection. An unset legacy selection migrated to `All`.
+    let mut selected_models = match provider.model_selection {
+        ModelSelectionMode::All => cached_models.iter().map(|model| model.id.clone()).collect(),
+        ModelSelectionMode::Selected => provider.selected_models.clone(),
+    };
+    provider.model_order.apply(&mut selected_models);
     let unavailable_selected_models = selected_models
         .iter()
         .filter(|model| !available_models.contains(model.as_str()))
         .collect::<Vec<_>>();
     let routable_model_count = selected_models.len() - unavailable_selected_models.len();
     let needs_refresh = cached_models.is_empty();
-    json!({
+    let binding_state = match provider.oauth_binding_state() {
+        Some(OAuthBindingState::Ready { .. }) => "ready",
+        Some(OAuthBindingState::ReauthRequired(issue)) => issue.as_str(),
+        None => "unavailable",
+    };
+    let mut readiness_issues = Vec::new();
+    if needs_refresh {
+        readiness_issues.push("Official account model directory needs a refresh".to_owned());
+    }
+    if binding_state != "ready" {
+        readiness_issues.push(format!(
+            "ChatGPT account login is not ready: {binding_state}"
+        ));
+    }
+    let mut available_actions = vec!["reauth", "refresh_catalog", "select_models"];
+    available_actions.push(if provider.enabled {
+        "disable"
+    } else {
+        "enable"
+    });
+    available_actions.push("remove");
+    let readiness_status = if readiness_issues.is_empty() {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    let mut view = json!({
         "id": "official",
         "kind": "official",
         "icon": "openai",
         "display_name": "OpenAI",
-        "enabled": true,
+        "enabled": provider.enabled,
         "auxiliary_model_upstream": false,
         "auto_review_model": null,
         "codex_thread_title_model": null,
@@ -349,18 +407,41 @@ fn official_provider_view(
         "custom_headers_from_env": {},
         "baidu_auth_bridge": null,
         "baidu_code_report": false,
+        "model_refresh": provider.model_refresh,
         "selected_models": selected_models,
-        "model_order": config.official_model_order,
+        "model_order": provider.model_order,
         "new_models": [],
         "unavailable_selected_models": unavailable_selected_models,
         "cached_models": cached_models,
-        "model_context_overrides": config.official_model_contexts,
+        "model_context_overrides": provider.model_context_overrides,
         "models_refreshed_at_ms": official_models_refreshed_at_ms(),
-        "last_model_refresh_error": null,
-        "readiness": if needs_refresh { "degraded" } else { "healthy" },
-        "readiness_issues": if needs_refresh { vec!["Official account model directory needs a refresh"] } else { Vec::<&str>::new() },
+        "last_model_refresh_error": if needs_refresh { provider.models_refresh_error.clone() } else { None },
+        "readiness": readiness_status,
+        "readiness_issues": readiness_issues,
         "routable_model_count": routable_model_count,
-    })
+    });
+    // Additive fields: `id`/`kind`/`preset_id` keep the published v1
+    // projection, and these name the real instance that serves the account.
+    if let Some(object) = view.as_object_mut() {
+        object.insert("instance_id".to_owned(), json!(provider.id));
+        object.insert("preset".to_owned(), json!("openai"));
+        object.insert(
+            "model_selection".to_owned(),
+            json!(provider.model_selection),
+        );
+        object.insert(
+            "oauth_binding_source".to_owned(),
+            json!(
+                provider
+                    .oauth
+                    .as_ref()
+                    .map(|binding| binding.source.as_str())
+            ),
+        );
+        object.insert("binding_state".to_owned(), json!(binding_state));
+        object.insert("available_actions".to_owned(), json!(available_actions));
+    }
+    view
 }
 
 fn official_models_refreshed_at_ms() -> Option<u64> {

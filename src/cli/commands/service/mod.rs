@@ -597,9 +597,7 @@ fn dynamic_providers() -> anyhow::Result<Vec<ProviderModelRefreshTarget>> {
         .map(|stored| model_refresh_targets(&stored.providers))
         .unwrap_or_default();
     let config = GatewayConfig::from_stored_config()?;
-    if config.accept_codex_oauth
-        && codex_mixin::provider::official_auth_available(&config.codex_auth_path)?
-    {
+    if codex_mixin::catalog::official_models::default_account_ready(&config) {
         providers.insert(
             0,
             ProviderModelRefreshTarget {

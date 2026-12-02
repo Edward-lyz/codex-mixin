@@ -60,12 +60,25 @@ pub fn available(path: &Path) -> anyhow::Result<bool> {
 }
 
 pub fn account_id(path: &Path) -> anyhow::Result<Option<String>> {
-    let path = effective_path(path);
-    let Some(document) = read_document(&path)? else {
+    account_id_at(&effective_path(path))
+}
+
+/// Read the account ID of exactly `path`.
+///
+/// Unlike [`account_id`], a Codex CLI path is not redirected to Mixin's own
+/// login. Provider bindings use this so a stored credential source never
+/// silently resolves to a different account.
+pub fn account_id_at(path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(document) = read_document(path)? else {
         return Ok(None);
     };
     let (_, account) = auth_pair(&document)?;
     Ok(Some(account.to_str()?.to_owned()))
+}
+
+/// Whether exactly `path` holds a usable login. See [`account_id_at`].
+pub fn available_at(path: &Path) -> anyhow::Result<bool> {
+    Ok(account_id_at(path)?.is_some())
 }
 
 fn auth_pair(document: &Value) -> anyhow::Result<(HeaderValue, HeaderValue)> {
@@ -86,7 +99,47 @@ pub(crate) async fn headers(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, HeaderValue)> {
-    let path = effective_path(path);
+    headers_at(&effective_path(path), cache).await
+}
+
+/// Read authorization headers from exactly `path`.
+///
+/// External Codex logins stay read-only: an expired token is reported instead
+/// of being refreshed, because rotating it would sign the Codex app out.
+pub(crate) async fn headers_at(
+    path: &Path,
+    cache: &Mutex<Option<CachedOfficialAuth>>,
+) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+    headers_checked(path, None, cache).await
+}
+
+/// Identity expected from a bound login, checked before a refresh can rotate
+/// another account's token.
+fn ensure_bound_account(account: Option<&str>, expected: &str) -> anyhow::Result<()> {
+    match account {
+        Some(found) if found == expected => Ok(()),
+        Some(_) => anyhow::bail!(
+            "the provider login belongs to a different ChatGPT account; re-authorize the provider"
+        ),
+        None => anyhow::bail!(
+            "the provider login does not name the bound ChatGPT account; re-authorize the provider"
+        ),
+    }
+}
+
+fn document_account(document: &Value) -> Option<&str> {
+    document
+        .pointer("/tokens/account_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+async fn headers_checked(
+    path: &Path,
+    expected_account: Option<&str>,
+    cache: &Mutex<Option<CachedOfficialAuth>>,
+) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+    let path = path.to_owned();
     let modified = match tokio::fs::metadata(&path).await {
         Ok(metadata) => Some((metadata.modified()?, metadata.len())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -96,12 +149,18 @@ pub(crate) async fn headers(
     if let Some(cached) = cache.as_ref().filter(|cached| {
         cached.path == path && cached.modified == modified && cached.expires > Instant::now()
     }) {
+        if let Some(expected) = expected_account {
+            ensure_bound_account(cached.account.to_str().ok(), expected)?;
+        }
         return Ok((cached.authorization.clone(), cached.account.clone()));
     }
     let read_path = path.clone();
     let mut document = tokio::task::spawn_blocking(move || read_document(&read_path))
         .await??
         .context("official OAuth login is missing; run providers add --preset openai")?;
+    if let Some(expected) = expected_account {
+        ensure_bound_account(document_account(&document), expected)?;
+    }
     if needs_refresh(&document) {
         // Imported official sessions are read-only. Rotating their refresh token
         // independently can sign the official app out of its existing session.
@@ -117,8 +176,14 @@ pub(crate) async fn headers(
         document = tokio::task::spawn_blocking(move || read_document(&latest_path))
             .await??
             .context("owned OAuth credentials disappeared during refresh")?;
+        if let Some(expected) = expected_account {
+            ensure_bound_account(document_account(&document), expected)?;
+        }
         if needs_refresh(&document) {
             document = refresh_owned(document, &path).await?;
+            if let Some(expected) = expected_account {
+                ensure_bound_account(document_account(&document), expected)?;
+            }
         }
     }
     let (authorization, account) = auth_pair(&document)?;
@@ -130,6 +195,19 @@ pub(crate) async fn headers(
         account: account.clone(),
     });
     Ok((authorization, account))
+}
+
+/// Headers for an instance whose binding pinned `account_id`.
+///
+/// Reads exactly `path` (no main-to-external fallback) and refuses a login that
+/// now belongs to another account, so a replaced file can never silently serve
+/// a different account.
+pub(crate) async fn headers_for_account(
+    path: &Path,
+    account_id: &str,
+    cache: &Mutex<Option<CachedOfficialAuth>>,
+) -> anyhow::Result<(HeaderValue, HeaderValue)> {
+    headers_checked(path, Some(account_id), cache).await
 }
 
 fn needs_refresh(document: &Value) -> bool {
@@ -167,6 +245,7 @@ async fn refresh_owned(mut document: Value, path: &Path) -> anyhow::Result<Value
         }
     }
     document["last_refresh"] = json!(chrono::Utc::now().to_rfc3339());
+    ensure_refreshed_account(&document)?;
     let owned = path.to_owned();
     let bytes = serde_json::to_vec(&document)?;
     tokio::task::spawn_blocking(move || crate::platform::oauth::save_oauth(&owned, &bytes))
@@ -174,9 +253,77 @@ async fn refresh_owned(mut document: Value, path: &Path) -> anyhow::Result<Value
     Ok(document)
 }
 
+/// Refuse to persist a refresh that rotated to another ChatGPT account.
+///
+/// A refresh response can name a different account than the file it was
+/// requested for; the stored `/tokens/account_id` must agree with the claims of
+/// the refreshed tokens, and the check happens before the file is written.
+fn ensure_refreshed_account(document: &Value) -> anyhow::Result<()> {
+    let expected = document
+        .pointer("/tokens/account_id")
+        .and_then(Value::as_str)
+        .filter(|account| !account.is_empty());
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    for key in ["id_token", "access_token"] {
+        let Some(claims) = document["tokens"][key]
+            .as_str()
+            .and_then(super::oauth::jwt_claims)
+        else {
+            continue;
+        };
+        let found = claims
+            .pointer("/https://api.openai.com/auth/chatgpt_account_id")
+            .and_then(Value::as_str)
+            .filter(|account| !account.is_empty());
+        if let Some(found) = found {
+            ensure!(
+                found == expected,
+                "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn fetch_resource(path: &Path, models: bool) -> anyhow::Result<Value> {
     let cache = Mutex::new(None);
     let (authorization, account) = headers(path, &cache).await?;
+    fetch_with_headers(authorization, account, models).await
+}
+
+/// Fetch models or quota for exactly the account a provider instance binds.
+///
+/// A bound instance reads its recorded credential source only, and refuses to
+/// fall back to another login or to serve an unconfirmed account. A legacy
+/// named account without a binding reads its own per-instance login exactly.
+pub async fn fetch_openai_account_resource(
+    definition: &crate::provider::ProviderDefinition,
+    models: bool,
+) -> anyhow::Result<Value> {
+    let cache = Mutex::new(None);
+    let (authorization, account) = match definition.oauth.as_ref() {
+        Some(binding) => {
+            let path = binding.path(&definition.id);
+            let account_id = binding.account_id.as_deref().context(
+                "the provider login is not confirmed; re-authorize the provider before refreshing",
+            )?;
+            headers_for_account(&path, account_id, &cache).await?
+        }
+        None => {
+            let path = crate::platform::oauth::account_oauth_path(&definition.id);
+            headers_at(&path, &cache).await?
+        }
+    };
+    fetch_with_headers(authorization, account, models).await
+}
+
+async fn fetch_with_headers(
+    authorization: HeaderValue,
+    account: HeaderValue,
+    models: bool,
+) -> anyhow::Result<Value> {
     let endpoint = if models {
         models_url().await?
     } else {

@@ -23,7 +23,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     let timeout = options
         .oauth_timeout_seconds
         .unwrap_or(codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS);
-    if preset == codex_mixin::provider::ProviderPreset::Official {
+    if preset == codex_mixin::provider::ProviderPreset::OpenAi {
         anyhow::ensure!(
             options
                 .key
@@ -39,13 +39,29 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                 && options.header_env.is_empty(),
             "the OpenAI OAuth preset uses the official account and endpoint"
         );
-        if options
-            .id
-            .as_deref()
-            .is_none_or(|id| matches!(id, "official" | "openai"))
-        {
+        let names_default_account = match options.id.as_deref() {
+            None | Some(codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID) => true,
+            Some(id) => {
+                // `openai` may also be a real instance the user added; only the
+                // instance that already holds the default account keeps the
+                // default-account form. An absent legacy `openai` keeps the
+                // published meaning, while any other new ID names a fresh
+                // instance that is authorized through the normal path below.
+                let config = codex_mixin::config::load_stored_config()?.unwrap_or_default();
+                config
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == id)
+                    .map_or(
+                        id == codex_mixin::provider::ProviderPreset::OpenAi.as_str(),
+                        codex_mixin::provider::ProviderDefinition::is_default_account_binding,
+                    )
+            }
+        };
+        if names_default_account {
             codex_mixin::application::provider::login::authorize_add(
                 preset,
+                None,
                 None,
                 timeout,
                 |url| {
@@ -69,13 +85,12 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     // exists or the user asked to sign in again.
     let browser_oauth = matches!(
         preset,
-        codex_mixin::provider::ProviderPreset::Official
-            | codex_mixin::provider::ProviderPreset::Agy
+        codex_mixin::provider::ProviderPreset::OpenAi | codex_mixin::provider::ProviderPreset::Agy
     ) && options
         .key
         .as_deref()
         .is_none_or(|key| key.trim().is_empty())
-        && (preset == codex_mixin::provider::ProviderPreset::Official
+        && (preset == codex_mixin::provider::ProviderPreset::OpenAi
             || options
                 .id
                 .as_deref()
@@ -99,6 +114,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
             codex_mixin::application::provider::login::authorize_add(
                 preset,
                 Some(existing),
+                None,
                 timeout,
                 |url| {
                     crate::cli::progress_step(&format!(
@@ -126,15 +142,20 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
             "provider {} already exists; choose a different provider ID",
             prepared.id
         );
-        codex_mixin::application::provider::login::authorize_add(
-            preset,
-            Some(&prepared.provider),
-            timeout,
-            |url| {
-                crate::cli::progress_step(&format!("Open this URL to authorize, or cancel: {url}"));
-            },
-        )
-        .await?;
+        if preset == codex_mixin::provider::ProviderPreset::Agy {
+            codex_mixin::application::provider::login::authorize_add(
+                preset,
+                Some(&prepared.provider),
+                None,
+                timeout,
+                |url| {
+                    crate::cli::progress_step(&format!(
+                        "Open this URL to authorize, or cancel: {url}"
+                    ));
+                },
+            )
+            .await?;
+        }
     }
     let mut detected_protocol = None;
     let mut protocol_probe_error = None;
@@ -152,19 +173,37 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     }
     let configured_protocol =
         crate::cli::commands::providers::protocol_name(prepared.provider.protocol);
-    let fresh_credential = browser_oauth
+    let chatgpt_account = preset == codex_mixin::provider::ProviderPreset::OpenAi;
+    let fresh_credential = (browser_oauth && !chatgpt_account)
         .then(|| {
             (!prepared.provider.is_legacy_oauth_instance())
                 .then(|| prepared.provider.owned_oauth_path())
                 .flatten()
         })
         .flatten();
-    if let Err(error) = codex_mixin::application::provider::add_provider(
-        prepared.provider,
-        prepared.gateway_api_key,
-    ) {
+    let commit = if chatgpt_account {
+        codex_mixin::application::provider::login::authorize_add(
+            preset,
+            None,
+            Some((prepared.provider, prepared.gateway_api_key)),
+            timeout,
+            |url| {
+                crate::cli::progress_step(&format!("Open this URL to authorize, or cancel: {url}"));
+            },
+        )
+        .await
+    } else {
+        codex_mixin::application::provider::add_provider(
+            prepared.provider,
+            prepared.gateway_api_key,
+        )
+        .map_err(anyhow::Error::from)
+    };
+    if let Err(error) = commit {
         // The browser login wrote a credential for an instance that was never saved.
-        if let (Some(path), OperationError::BeforeCommit { .. }) = (fresh_credential, &error) {
+        if let (Some(path), Some(OperationError::BeforeCommit { .. })) =
+            (fresh_credential, error.downcast_ref::<OperationError>())
+        {
             for file in [path.clone(), path.with_extension("lock")] {
                 if let Err(cleanup) = std::fs::remove_file(&file)
                     && cleanup.kind() != std::io::ErrorKind::NotFound
@@ -176,7 +215,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                 }
             }
         }
-        return Err(error.into());
+        return Err(error);
     }
     after_provider_commit("imagegen skill sync", sync_imagegen_skill)?;
     println!("provider added: {}", prepared.id);

@@ -49,7 +49,8 @@ use codex_mixin::config::{
 use codex_mixin::config::{GatewayConfig, ThinkingMode};
 use codex_mixin::protocol::sse::drain_events;
 use codex_mixin::provider::{
-    ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol, ProviderRegistry,
+    ModelSelectionMode, OAuthCredentialSource, ProviderModel, ProviderModelSource,
+    ProviderOAuthBinding, ProviderPreset, ProviderProtocol, ProviderRegistry,
     ProviderRequestPolicy, apply_discovered_models, aws_bedrock_aksk_provider,
     discover_provider_models,
 };
@@ -242,6 +243,8 @@ fn test_config(upstream_base_url: String) -> GatewayConfig {
         .map(|model| model.id.clone())
         .collect();
     GatewayConfig {
+        default_openai_provider: None,
+        default_openai_auth_path: None,
         context: Default::default(),
         bind: "127.0.0.1:0".parse().unwrap(),
         providers: vec![provider],
@@ -266,6 +269,32 @@ fn test_config(upstream_base_url: String) -> GatewayConfig {
         fusion_profiles: Vec::new(),
         failover_routes: Vec::new(),
     }
+}
+
+/// Binds the fixture's Codex login as the default outbound ChatGPT account.
+///
+/// PR1 sends official traffic only through the default provider instance, so a
+/// fixture that writes a login must also point that instance at it.
+/// `codex_auth_path` stays in place because it still authenticates inbound
+/// loopback Codex clients.
+fn configure_default_official_fixture(config: &mut GatewayConfig, auth_path: std::path::PathBuf) {
+    let mut provider = ProviderPreset::OpenAi.create("openai", "");
+    provider.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::ExternalCodex,
+        Some("account-1".to_owned()),
+    ));
+    match config.official_selected_models.clone() {
+        Some(selected) => {
+            provider.model_selection = ModelSelectionMode::Selected;
+            provider.selected_models = selected;
+        }
+        None => {
+            provider.model_selection = ModelSelectionMode::All;
+            provider.selected_models.clear();
+        }
+    }
+    config.default_openai_provider = Some(provider);
+    config.default_openai_auth_path = Some(auth_path);
 }
 
 fn configure_baidu_policy(config: &mut GatewayConfig) {
@@ -1942,12 +1971,14 @@ async fn mock_official_gateway_config(
     config.request_timeout = request_timeout;
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    configure_default_official_fixture(&mut config, auth_path);
     (
         config,
         official_requests,

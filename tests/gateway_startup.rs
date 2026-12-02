@@ -346,6 +346,7 @@ async fn startup_does_not_wait_for_official_catalog_network() {
             cors_allowed_origins: StoredGatewayConfig::default().cors_allowed_origins,
             gateway_client_keys: codex_mixin::gateway_access::GatewayClientKeys::default(),
             compaction_secret: None,
+            default_openai_account: None,
             official_ech_fallback_reason: None,
             official_ech_proxy: false,
             official_selected_models: None,
@@ -470,6 +471,7 @@ async fn first_start_accepts_client_key_created_during_client_sync() {
             cors_allowed_origins: StoredGatewayConfig::default().cors_allowed_origins,
             gateway_client_keys: codex_mixin::gateway_access::GatewayClientKeys::default(),
             compaction_secret: None,
+            default_openai_account: None,
             official_ech_fallback_reason: None,
             official_ech_proxy: false,
             official_selected_models: Some(Vec::new()),
@@ -566,6 +568,7 @@ async fn running_gateway_serves_a_rotated_client_key() {
         route_order: Vec::new(),
         pi_npm_registry: None,
         context: Default::default(),
+        default_openai_account: None,
         providers: vec![provider.clone()],
     };
     save_stored_config_to_path(&gateway_config_path, &stored_config("rotation-before")).unwrap();

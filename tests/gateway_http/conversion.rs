@@ -941,14 +941,16 @@ async fn converts_anthropic_messages_for_official_models() {
     let mut config = test_config(custom_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
-    config.gateway_client_keys.claude_desktop = Some("desktop-key".to_owned());
+    config.codex_auth_path = auth_path.clone();
     config.official_selected_models = Some(vec!["gpt-5.5".to_owned()]);
+    super::configure_default_official_fixture(&mut config, auth_path);
+    config.gateway_client_keys.claude_desktop = Some("desktop-key".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
@@ -1032,15 +1034,17 @@ async fn claude_desktop_hides_official_models_without_oauth_tokens() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(upstream_url);
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     // API-key mode: auth.json exists, but nothing can serve official models.
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"OPENAI_API_KEY":"sk-test","auth_mode":"apikey"}"#,
     )
     .unwrap();
-    config.gateway_client_keys.claude_desktop = Some("desktop-key".to_owned());
+    config.codex_auth_path = auth_path.clone();
     config.official_selected_models = Some(vec!["gpt-5.6-terra".to_owned()]);
+    super::configure_default_official_fixture(&mut config, auth_path);
+    config.gateway_client_keys.claude_desktop = Some("desktop-key".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let catalog: Value = reqwest::Client::new()
@@ -1348,7 +1352,8 @@ async fn materializes_local_compaction_before_switching_to_official_model() {
     .unwrap();
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
-    config.codex_auth_path = auth_path;
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 
@@ -1761,7 +1766,8 @@ async fn forwards_official_compact_request_and_opaque_token() {
     config.providers[0].cached_models.clear();
     config.providers[0].selected_models.clear();
     config.official_responses_url = format!("{official_url}/v1/responses");
-    config.codex_auth_path = auth_path;
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
     let request_body = json!({
         "model": "gpt-5.5",
@@ -2073,12 +2079,14 @@ async fn custom_image_tool_uses_official_backend_without_upstream_image_endpoint
     let mut config = test_config(upstream_url);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()

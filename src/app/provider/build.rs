@@ -99,8 +99,10 @@ pub struct PreparedProvider {
 pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvider> {
     let preset = ProviderPreset::parse(input.preset.trim())?;
     let id = input.id.unwrap_or_else(|| preset.default_id().to_owned());
+    // Only the published `official` alias is reserved: a user instance may take
+    // the ID `openai`, and the default account then allocates `openai-codex`.
     anyhow::ensure!(
-        preset != ProviderPreset::Official || !matches!(id.as_str(), "official" | "openai"),
+        preset != ProviderPreset::OpenAi || id != super::DEFAULT_ACCOUNT_PROVIDER_ID,
         "the main official OAuth account must be added through its authorization workflow"
     );
     anyhow::ensure!(
@@ -147,7 +149,7 @@ pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvid
         );
         let key = if matches!(
             preset,
-            ProviderPreset::Official | ProviderPreset::Agy | ProviderPreset::Kiro
+            ProviderPreset::OpenAi | ProviderPreset::Agy | ProviderPreset::Kiro
         ) {
             input.key.unwrap_or_default()
         } else {

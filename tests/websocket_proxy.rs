@@ -10,7 +10,10 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use codex_mixin::config::{GatewayConfig, ThinkingMode};
-use codex_mixin::provider::{ProviderModel, ProviderPreset, ProviderProtocol};
+use codex_mixin::provider::{
+    ModelSelectionMode, OAuthCredentialSource, ProviderModel, ProviderOAuthBinding, ProviderPreset,
+    ProviderProtocol,
+};
 use codex_mixin::server::{AppState, router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -206,7 +209,9 @@ fn test_config(official_responses_url: String, codex_auth_path: PathBuf) -> Gate
         ..ProviderModel::default()
     }];
     provider.selected_models = vec!["custom-model".to_owned()];
-    GatewayConfig {
+    let mut config = GatewayConfig {
+        default_openai_provider: None,
+        default_openai_auth_path: Some(codex_auth_path.clone()),
         context: Default::default(),
         bind: "127.0.0.1:0".parse().unwrap(),
         providers: vec![provider],
@@ -230,7 +235,17 @@ fn test_config(official_responses_url: String, codex_auth_path: PathBuf) -> Gate
         web_search_max_uses: Some(3),
         fusion_profiles: Vec::new(),
         failover_routes: Vec::new(),
-    }
+    };
+    // PR1 sends official traffic through the default provider instance only.
+    let mut default_provider = ProviderPreset::OpenAi.create("openai", "");
+    default_provider.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::ExternalCodex,
+        Some("account-1".to_owned()),
+    ));
+    default_provider.model_selection = ModelSelectionMode::All;
+    default_provider.selected_models.clear();
+    config.default_openai_provider = Some(default_provider);
+    config
 }
 
 async fn spawn_router(app: Router) -> String {

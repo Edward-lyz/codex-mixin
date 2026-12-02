@@ -10,6 +10,8 @@ fn config() -> GatewayConfig {
     let mut provider = ProviderPreset::Custom.create("custom", "upstream-key");
     provider.base_url = "http://127.0.0.1:9".to_owned();
     GatewayConfig {
+        default_openai_provider: None,
+        default_openai_auth_path: None,
         context: Default::default(),
         bind: "127.0.0.1:0".parse().unwrap(),
         providers: vec![provider],

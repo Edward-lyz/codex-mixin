@@ -456,12 +456,14 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
     configure_baidu_policy(&mut config);
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
-    config.codex_auth_path = codex_home.path().join("auth.json");
+    let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
-        &config.codex_auth_path,
+        &auth_path,
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
+    config.codex_auth_path = auth_path.clone();
+    super::configure_default_official_fixture(&mut config, auth_path);
     config.fusion_profiles = vec![FusionProfile {
         id: "mixed".to_owned(),
         mode: Default::default(),

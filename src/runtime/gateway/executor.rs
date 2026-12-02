@@ -160,25 +160,36 @@ impl GatewayExecutor {
         {
             return custom_result;
         }
-        if !model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
-            && self
-                .config
-                .official_selected_models
-                .as_ref()
-                .is_some_and(|selected| {
-                    !selected
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(model))
-                })
-        {
-            return Err(GatewayError::BadRequest(format!(
-                "official model is not selected: {model}"
-            )));
+        let auto_review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
+        // The auxiliary review model belongs to the custom providers, so its
+        // fallback below stays reachable when no default account exists at all.
+        if let Some(default_provider) = self.config.default_openai_provider() {
+            if !auto_review && !default_provider.enabled {
+                // The account still exists, so a selected official model must not
+                // silently fall through to "unknown model slug".
+                return Err(GatewayError::BadRequest(format!(
+                    "the default ChatGPT account provider {} is disabled",
+                    default_provider.id
+                )));
+            }
+            if !auto_review
+                && default_provider.model_selection == crate::provider::ModelSelectionMode::Selected
+                && !default_provider
+                    .selected_models
+                    .iter()
+                    .any(|selected| selected.eq_ignore_ascii_case(model))
+            {
+                return Err(GatewayError::BadRequest(format!(
+                    "official model is not selected: {model}"
+                )));
+            }
+            // `All` accepts any official slug, including one the cached directory
+            // has not seen yet: the old unset selection had the same reach.
+            if self.upstream.official_auth().await.is_ok() {
+                return Ok(super::ResolvedModelRoute::Official);
+            }
         }
-        if self.config.accept_codex_oauth && self.upstream.official_auth().await.is_ok() {
-            return Ok(super::ResolvedModelRoute::Official);
-        }
-        if model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
+        if auto_review
             && let Some(resolved) = self
                 .providers
                 .resolve_available_model(super::AUTO_REVIEW_MODEL_SLUG)
@@ -293,7 +304,7 @@ impl GatewayExecutor {
         let Some(actual) = bearer_token(headers) else {
             return false;
         };
-        let Ok((authorization, _)) = self.upstream.official_auth().await else {
+        let Ok((authorization, _)) = self.upstream.official_inbound_auth().await else {
             return false;
         };
         authorization

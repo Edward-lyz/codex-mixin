@@ -334,6 +334,7 @@ async fn authorize_existing_preset(preset: &str) -> anyhow::Result<()> {
         codex_mixin::application::provider::login::authorize_add(
             ProviderPreset::parse(preset)?,
             None,
+            None,
             codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,
             |url| {
                 crate::cli::progress_step(&format!("Open this URL to authorize, or cancel: {url}"))
