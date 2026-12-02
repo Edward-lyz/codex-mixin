@@ -1,17 +1,39 @@
 use super::auth::check_gateway_auth;
 use super::*;
 use crate::provider::ProviderProtocol;
-use crate::upstream::forward_official_headers;
+use crate::upstream::{BoundResponsesEndpoint, forward_official_headers};
+use std::time::{Duration, Instant};
 
 mod routing;
 mod transport;
 
 use routing::{
-    RealtimeRoute, official_codex_base_url, provider_realtime_url, resolve_realtime_route,
-    rewrite_custom_call_location, set_mapped_query, set_official_call_query,
+    RealtimeRoute, provider_realtime_url, resolve_realtime_route, rewrite_custom_call_location,
+    set_mapped_query, set_official_call_query,
 };
 
 const REALTIME_CALL_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_NATIVE_CALLS: usize = 128;
+const NATIVE_CALL_TTL: Duration = Duration::from_secs(60 * 60);
+
+pub(super) struct NativeRealtimeCall {
+    id: String,
+    credential: Option<ring::digest::Digest>,
+    session: Option<String>,
+    endpoint: BoundResponsesEndpoint,
+    expires_at: Instant,
+}
+
+fn realtime_client_scope(
+    headers: &HeaderMap,
+) -> Result<(Option<ring::digest::Digest>, Option<String>), GatewayError> {
+    let credential = crate::gateway_access::bearer_token(headers)
+        .map(|token| ring::digest::digest(&ring::digest::SHA256, token.as_bytes()));
+    let session = super::auth::stable_session_routing(headers, &Value::Null)?
+        .filter(|routing| !routing.derived)
+        .map(|routing| routing.session_id);
+    Ok((credential, session))
+}
 
 pub(super) async fn realtime_ws(
     State(state): State<AppState>,
@@ -66,20 +88,28 @@ pub(super) async fn realtime_call(
     let requested_model = session.get("model").and_then(Value::as_str);
     let route = resolve_realtime_route(&state, requested_model).await?;
     let is_live = uri.path() == "/v1/live";
-    let (upstream, provider_id) = match route {
-        RealtimeRoute::Official {
-            authorization,
-            account_id,
+    let (upstream, provider_id, native_endpoint) = match route {
+        RealtimeRoute::Native {
+            endpoint,
+            upstream_model_id,
         } => {
-            let mut url = official_codex_base_url(&state)?;
-            url.path_segments_mut()
-                .map_err(|_| GatewayError::BadRequest("invalid official Codex URL".to_owned()))?
-                .extend(["realtime", "calls"]);
+            if let Some(model) = upstream_model_id {
+                session["model"] = Value::String(model);
+            }
+            let mut url = endpoint
+                .url
+                .join("realtime/calls")
+                .map_err(|error| GatewayError::Other(error.into()))?;
             set_official_call_query(&mut url, uri.query(), is_live);
+            let (authorization, account_id) = state
+                .upstream
+                .bound_responses_auth(&endpoint)
+                .await
+                .map_err(GatewayError::Other)?;
             let request = forward_official_headers(
                 state
                     .upstream
-                    .official_request(reqwest::Method::POST, url)
+                    .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
                     .await?
                     .header(header::AUTHORIZATION, authorization)
                     .header("chatgpt-account-id", account_id),
@@ -87,7 +117,7 @@ pub(super) async fn realtime_call(
             )
             .json(&json!({"sdp": sdp, "session": session}));
             let upstream = state.upstream.send_official(request).await?;
-            (upstream, None)
+            (upstream, None, Some(endpoint))
         }
         RealtimeRoute::Provider {
             provider,
@@ -103,7 +133,10 @@ pub(super) async fn realtime_call(
             let multipart = encode_realtime_multipart(&boundary, &sdp, &session);
             let request = forward_official_headers(
                 provider.apply_auth_for_protocol(
-                    state.upstream.request(reqwest::Method::POST, url).await?,
+                    state
+                        .upstream
+                        .request(reqwest::Method::POST, url, provider.id())
+                        .await?,
                     ProviderProtocol::OpenAiResponses,
                 ),
                 &headers,
@@ -116,6 +149,7 @@ pub(super) async fn realtime_call(
             (
                 state.upstream.send_official(request).await?,
                 Some(provider.id()),
+                None,
             )
         }
     };
@@ -132,6 +166,35 @@ pub(super) async fn realtime_call(
             "realtime call endpoint returned {status}: {}",
             String::from_utf8_lossy(&body)
         )));
+    }
+    if let Some(endpoint) = native_endpoint
+        && let Some(id) = location
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split('?').next())
+            .and_then(|path| path.trim_end_matches('/').rsplit('/').next())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+    {
+        let (credential, session) = realtime_client_scope(&headers)?;
+        let mut calls = state.realtime_calls.lock().await;
+        let now = Instant::now();
+        calls.retain(|call| call.expires_at > now && call.id != id);
+        if calls.len() == MAX_NATIVE_CALLS {
+            calls.pop_front();
+        }
+        calls.push_back(NativeRealtimeCall {
+            id: id.to_owned(),
+            credential,
+            session,
+            endpoint: *endpoint,
+            expires_at: now + NATIVE_CALL_TTL,
+        });
     }
     let mut response = Response::builder().status(status);
     if let Some(content_type) = content_type {

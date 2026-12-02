@@ -518,7 +518,7 @@ async fn forward_official_compact(
     let request = forward_official_headers(
         state
             .upstream
-            .official_request(reqwest::Method::POST, url)
+            .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
             .await?
             .header(header::AUTHORIZATION, authorization)
             .header("chatgpt-account-id", account_id)

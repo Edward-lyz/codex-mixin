@@ -57,7 +57,9 @@ type OfficialAuthSlot = Arc<tokio::sync::Mutex<Option<CachedOfficialAuth>>>;
 pub(crate) struct UpstreamAccess {
     config: Arc<GatewayConfig>,
     client: Client,
+    official_client: Client,
     official_ech: Arc<crate::ech::OfficialEch>,
+    provider_ech: Arc<HashMap<String, crate::ech::OfficialEch>>,
     official_direct_client: Arc<tokio::sync::OnceCell<Client>>,
     official_auth_cache: OfficialAuthSlot,
     official_account_auth: Arc<tokio::sync::Mutex<HashMap<PathBuf, OfficialAuthSlot>>>,
@@ -75,11 +77,36 @@ impl UpstreamAccess {
         config: Arc<GatewayConfig>,
         client: Client,
         proxy_selection: crate::platform::proxy::ProxySelection,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        let official_client = proxy_selection
+            .clone()
+            .apply(Client::builder())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(config.request_timeout)
+            .pool_max_idle_per_host(16)
+            .build()?;
+        let legacy_ech = crate::config::EchSettings {
+            enabled: config.official_ech_proxy,
+            fallback_reason: config.official_ech_fallback_reason.clone(),
+        };
+        let provider_ech = config
+            .providers
+            .iter()
+            .chain(config.default_openai_provider())
+            .map(|provider| {
+                let settings = config.provider_ech.get(&provider.id).unwrap_or(&legacy_ech);
+                (
+                    provider.id.clone(),
+                    crate::ech::OfficialEch::new(Some(provider.id.clone()), settings.clone()),
+                )
+            })
+            .collect();
+        Ok(Self {
             config,
             client,
-            official_ech: Arc::new(crate::ech::OfficialEch::default()),
+            official_client,
+            official_ech: Arc::new(crate::ech::OfficialEch::new(None, legacy_ech)),
+            provider_ech: Arc::new(provider_ech),
             official_direct_client: Arc::new(tokio::sync::OnceCell::new()),
             official_auth_cache: Arc::new(tokio::sync::Mutex::new(None)),
             official_account_auth: Arc::default(),
@@ -90,7 +117,7 @@ impl UpstreamAccess {
             claude_code: Arc::default(),
             agy_workers: Arc::new(tokio::sync::Semaphore::new(agy::MAX_WORKERS)),
             pi_bridge_client: Arc::default(),
-        }
+        })
     }
 
     pub(crate) async fn send_provider_json<T>(
@@ -121,7 +148,9 @@ impl UpstreamAccess {
         } else {
             provider.api_url_for_model(upstream_model_id).into_owned()
         };
-        let base = self.request(reqwest::Method::POST, url).await?;
+        let base = self
+            .request(reqwest::Method::POST, url, provider.id())
+            .await?;
         let official_headers = if provider.definition().preset_id.as_deref() == Some("openai")
             && native_headers.is_none()
         {
@@ -162,7 +191,9 @@ impl UpstreamAccess {
         {
             url.query_pairs_mut().append_pair("alt", "sse");
         }
-        let base = self.request(reqwest::Method::POST, url).await?;
+        let base = self
+            .request(reqwest::Method::POST, url, provider.id())
+            .await?;
         let official_headers = if provider.definition().preset_id.as_deref() == Some("openai")
             && native_headers.is_none()
         {
@@ -290,27 +321,26 @@ impl UpstreamAccess {
         &self,
         method: reqwest::Method,
         url: reqwest::Url,
+        provider_id: &str,
     ) -> Result<reqwest::RequestBuilder, GatewayError> {
         if crate::ech::is_official_url(&url) {
-            return self.official_request(method, url).await;
+            return self.official_request(method, url, provider_id).await;
         }
         Ok(self.client.request(method, url))
     }
 
-    pub(crate) fn official_ech_active(&self) -> bool {
-        self.config.official_ech_proxy && !self.official_ech.disabled()
+    fn ech_transport(&self, provider_id: Option<&str>) -> &crate::ech::OfficialEch {
+        provider_id
+            .and_then(|id| self.provider_ech.get(id))
+            .unwrap_or(&self.official_ech)
     }
 
-    pub(crate) fn official_is_direct(&self) -> bool {
-        self.official_ech.disabled() || self.config.official_ech_fallback_reason.is_some()
+    pub(crate) fn official_is_direct(&self, provider_id: &str) -> bool {
+        self.ech_transport(Some(provider_id)).fell_back()
     }
 
-    async fn official_default_client(&self) -> Result<(Client, OfficialTransport), GatewayError> {
-        if !self.official_is_direct() {
-            return Ok((self.client.clone(), OfficialTransport::Default));
-        }
-        let client = self
-            .official_direct_client
+    async fn official_fallback_client(&self) -> Result<&Client, GatewayError> {
+        self.official_direct_client
             .get_or_try_init(|| async {
                 // After an ECH failure the official path returns to the ordinary
                 // network policy: environment, then system static proxy, then direct.
@@ -320,20 +350,22 @@ impl UpstreamAccess {
                     .timeout(self.config.request_timeout)
                     .build()
             })
-            .await?;
-        Ok((client.clone(), OfficialTransport::DirectFallback))
+            .await
+            .map_err(GatewayError::Http)
     }
 
     pub(crate) async fn official_request(
         &self,
         method: reqwest::Method,
         url: reqwest::Url,
+        provider_id: &str,
     ) -> Result<reqwest::RequestBuilder, GatewayError> {
-        if self.official_ech_active() {
+        let ech = self.ech_transport(Some(provider_id));
+        let official_host = crate::ech::is_official_url(&url);
+        if official_host && ech.active() {
             let attempt = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                self.official_ech
-                    .connection(&url, self.config.request_timeout),
+                ech.connection(&url, self.config.request_timeout),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -343,18 +375,23 @@ impl UpstreamAccess {
                     return attach_trace(
                         connection.client.request(method, url),
                         OfficialTransport::Ech(connection.transport_id),
+                        Some(provider_id),
                     )
                     .map_err(GatewayError::Http);
                 }
-                Err(error) => self
-                    .official_ech
-                    .disable(error)
-                    .await
-                    .map_err(GatewayError::Other)?,
+                Err(error) => ech.disable(error).await.map_err(GatewayError::Other)?,
             }
         }
-        let (client, transport) = self.official_default_client().await?;
-        attach_trace(client.request(method, url), transport).map_err(GatewayError::Http)
+        let (client, transport) = if official_host && ech.fell_back() {
+            (
+                self.official_fallback_client().await?,
+                OfficialTransport::DirectFallback,
+            )
+        } else {
+            (&self.official_client, OfficialTransport::Default)
+        };
+        attach_trace(client.request(method, url), transport, Some(provider_id))
+            .map_err(GatewayError::Http)
     }
 
     pub(crate) async fn send_official(
@@ -367,25 +404,26 @@ impl UpstreamAccess {
         let trace =
             trace.or_else(|| official.then(|| TransportTrace::new(OfficialTransport::Untracked)));
         let retry = request.try_clone();
-        let result = match trace {
+        let result = match &trace {
             Some(trace) => trace.execute(&client, request).await,
             None => client.execute(request).await,
         };
         match result {
-            Err(error) if trace.is_some_and(TransportTrace::uses_ech) && error.is_connect() => {
-                self.official_ech
+            Err(error)
+                if trace.as_ref().is_some_and(TransportTrace::uses_ech) && error.is_connect() =>
+            {
+                let trace = trace
+                    .context("ECH request trace is missing")
+                    .map_err(GatewayError::Other)?;
+                self.ech_transport(trace.provider_id.as_deref())
                     .disable(error.without_url().into())
                     .await
                     .map_err(GatewayError::Other)?;
                 if let Some(retry) = retry {
-                    let trace = trace
-                        .ok_or_else(|| {
-                            GatewayError::Other(anyhow::anyhow!("ECH request trace is missing"))
-                        })?
-                        .direct_retry();
-                    let (client, _) = self.official_default_client().await?;
+                    let client = self.official_fallback_client().await?;
                     return trace
-                        .execute(&client, retry)
+                        .direct_retry()
+                        .execute(client, retry)
                         .await
                         .map_err(GatewayError::Http);
                 }
@@ -400,15 +438,14 @@ impl UpstreamAccess {
     pub(crate) async fn official_tls(
         &self,
         url: &reqwest::Url,
+        provider_id: &str,
     ) -> anyhow::Result<Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
-        if !self.official_ech_active() {
+        let ech = self.ech_transport(Some(provider_id));
+        if !crate::ech::is_official_url(url) || !ech.active() {
             return Ok(None);
         }
         let connect = async {
-            let connection = self
-                .official_ech
-                .connection(url, self.config.request_timeout)
-                .await?;
+            let connection = ech.connection(url, self.config.request_timeout).await?;
             let host = crate::ech::official_host(url)?;
             let (stream, _) = crate::ech::connect_tls(host, &connection, true).await?;
             Ok::<_, anyhow::Error>(stream)
@@ -420,7 +457,7 @@ impl UpstreamAccess {
         {
             Ok(stream) => Ok(Some(stream)),
             Err(error) => {
-                self.official_ech.disable(error).await?;
+                ech.disable(error).await?;
                 Ok(None)
             }
         }
@@ -475,6 +512,7 @@ impl UpstreamAccess {
                 .request(
                     reqwest::Method::POST,
                     provider.api_url_for_model(&request.model).into_owned(),
+                    provider.id(),
                 )
                 .await?;
             let mut upstream_request = match &native {

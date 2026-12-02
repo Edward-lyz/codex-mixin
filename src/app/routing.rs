@@ -165,14 +165,21 @@ fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec
         ModelRoute::Failover(route) => route.models().collect::<Vec<_>>(),
     };
     let mut missing = Vec::new();
+    let default = providers
+        .providers()
+        .iter()
+        .find(|provider| provider.definition().is_default_account_binding());
     for reference in references {
-        if reference.starts_with(OFFICIAL_MODEL_PREFIX)
-            || providers.resolve(reference).is_some()
-            || missing.iter().any(|model| model == reference)
-        {
-            continue;
+        let available = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+            Some(model) => default.is_none_or(|provider| {
+                crate::config::validate_official_model_selection(provider.definition(), model)
+                    .is_ok()
+            }),
+            None => providers.resolve(reference).is_some(),
+        };
+        if !available && !missing.contains(reference) {
+            missing.push(reference.clone());
         }
-        missing.push(reference.clone());
     }
     missing
 }

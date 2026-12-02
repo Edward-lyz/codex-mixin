@@ -10,22 +10,22 @@ use crate::cli::commands::status::opencode_go::{
 
 pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> anyhow::Result<()> {
     let stored = load_stored_config()?.unwrap_or_default();
-    // The migrated default account is the only outbound ChatGPT credential in
-    // PR1; the inbound Codex login must not make an "official" quota row appear.
     let config = codex_mixin::config::GatewayConfig::from_stored_config().ok();
     let default_official = config.as_ref().and_then(|config| {
         codex_mixin::catalog::official_models::default_account_ready(config)
             .then(|| config.default_openai_provider().cloned())
             .flatten()
     });
-    let official_enabled = default_official.is_some();
+    let default_id = default_official
+        .as_ref()
+        .map(|provider| provider.id.as_str());
     let registry = ProviderRegistry::new(codex_mixin::application::provider::runtime_providers(
         stored.providers,
     )?)?;
-    if registry.providers().is_empty() && !official_enabled {
+    if registry.providers().is_empty() && default_id.is_none() {
         anyhow::bail!("provider configuration is missing");
     }
-    validate_quota_filter(&registry, official_enabled, provider_filter)?;
+    validate_quota_filter(&registry, default_id, provider_filter)?;
     let client = codex_mixin::platform::proxy::auto_proxy(reqwest::Client::builder())
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -34,7 +34,8 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
         .iter()
         .enumerate()
         .filter(|(_, provider)| {
-            provider.definition().enabled
+            !provider.definition().is_default_account_binding()
+                && provider.definition().enabled
                 && provider_filter.is_none_or(|filter| filter == provider.id())
         })
         .map(|(index, provider)| {
@@ -43,7 +44,7 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                 let mut provider_results = Vec::new();
                 if provider.definition().preset_id.as_deref() == Some("openai") {
                     let result = async {
-                        let value = codex_mixin::provider::fetch_openai_account_resource(
+                        let value = codex_mixin::application::ech::fetch_openai_account_resource(
                             provider.definition(),
                             false,
                         )
@@ -204,9 +205,16 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
         .collect::<Vec<_>>();
     let mut results = results;
     if let Some(provider) = default_official.as_ref()
-        && provider_filter.is_none_or(|filter| filter == "official")
+        && provider_filter.is_none_or(|filter| filter == "official" || filter == provider.id)
     {
-        results.extend(fetch_official_quota_results(provider).await);
+        let mut rows = fetch_official_quota_results(provider).await;
+        if provider_filter == default_id {
+            for row in &mut rows {
+                row["provider_id"] = serde_json::json!(provider.id);
+                row["provider_display_name"] = serde_json::json!(provider.display_name);
+            }
+        }
+        results.extend(rows);
     }
     if json_output {
         println!("{}", serde_json::to_string_pretty(&results)?);
@@ -239,14 +247,14 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
 
 pub(super) fn validate_quota_filter(
     registry: &ProviderRegistry,
-    official_enabled: bool,
+    default_id: Option<&str>,
     provider_filter: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(provider_id) = provider_filter else {
         return Ok(());
     };
-    if provider_id == "official" {
-        if official_enabled {
+    if provider_id == "official" || Some(provider_id) == default_id {
+        if default_id.is_some() {
             return Ok(());
         }
         anyhow::bail!("official provider is unavailable outside Codex OAuth proxy mode");
@@ -264,7 +272,8 @@ async fn fetch_official_quota_results(
     provider: &codex_mixin::provider::ProviderDefinition,
 ) -> Vec<serde_json::Value> {
     let result = async {
-        let value = codex_mixin::provider::fetch_openai_account_resource(provider, false).await?;
+        let value =
+            codex_mixin::application::ech::fetch_openai_account_resource(provider, false).await?;
         official_quota_rows(&value)
     }
     .await;

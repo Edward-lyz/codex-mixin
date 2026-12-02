@@ -203,7 +203,12 @@ async fn connect_official_responses_ws(
     }
     let official_socket = tokio::time::timeout(
         state.config.request_timeout,
-        connect_official_websocket(request, &state.upstream, state.websocket_proxy_env()),
+        connect_official_websocket(
+            request,
+            &state.upstream,
+            state.websocket_proxy_env(),
+            &endpoint.provider_id,
+        ),
     )
     .await
     .map_err(|_| {

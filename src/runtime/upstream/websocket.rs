@@ -33,17 +33,18 @@ pub(crate) async fn connect_official_websocket<R>(
     request: R,
     upstream: &crate::upstream::UpstreamAccess,
     proxy_env: &ProxySelection,
+    provider_id: &str,
 ) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>>
 where
     R: IntoClientRequest + Unpin,
 {
     let request = request.into_client_request()?;
     let url = reqwest::Url::parse(&request.uri().to_string())?;
-    let stream = if let Some(tls) = upstream.official_tls(&url).await? {
+    let stream = if let Some(tls) = upstream.official_tls(&url, provider_id).await? {
         tokio_tungstenite_proxy::client_async(request, MaybeTlsStream::Rustls(tls))
             .await?
             .0
-    } else if upstream.official_is_direct() {
+    } else if crate::ech::is_official_url(&url) && upstream.official_is_direct(provider_id) {
         connect_upstream_websocket(request, &ProxySelection::default()).await?
     } else {
         connect_upstream_websocket(request, proxy_env).await?

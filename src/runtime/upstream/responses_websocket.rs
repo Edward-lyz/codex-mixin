@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,7 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 #[derive(Default)]
 pub(super) struct ResponsesWebSockets {
     idle: VecDeque<IdleSocket>,
-    unsupported_until: Option<Instant>,
+    unsupported_until: HashMap<(String, reqwest::Url), Instant>,
 }
 
 struct IdleSocket {
@@ -82,12 +82,12 @@ impl UpstreamAccess {
         {
             return Ok(None);
         }
+        let endpoint = (provider_id.to_owned(), url.clone());
         let idle = {
             let mut pool = self.responses_websockets.lock().await;
-            if pool
-                .unsupported_until
-                .is_some_and(|until| until > Instant::now())
-            {
+            let now = Instant::now();
+            pool.unsupported_until.retain(|_, until| *until > now);
+            if pool.unsupported_until.contains_key(&endpoint) {
                 return Ok(None);
             }
             pool.idle
@@ -120,7 +120,7 @@ impl UpstreamAccess {
                 Some(entry.socket)
             }
             (None, _) => {
-                self.connect_responses_websocket(url, headers, authorization, account_id)
+                self.connect_responses_websocket(endpoint, headers, authorization, account_id)
                     .await?
             }
         };
@@ -254,11 +254,12 @@ impl UpstreamAccess {
 
     async fn connect_responses_websocket(
         &self,
-        url: reqwest::Url,
+        endpoint: (String, reqwest::Url),
         incoming: &HeaderMap,
         authorization: &HeaderValue,
         account_id: &HeaderValue,
     ) -> Result<Option<Socket>, GatewayError> {
+        let (provider_id, url) = &endpoint;
         let mut request = url
             .as_str()
             .into_client_request()
@@ -281,7 +282,7 @@ impl UpstreamAccess {
         );
         let result = tokio::time::timeout(
             HANDSHAKE_TIMEOUT.min(self.config.request_timeout),
-            connect_official_websocket(request, self, &self.proxy_selection),
+            connect_official_websocket(request, self, &self.proxy_selection, provider_id),
         )
         .await;
         match result {
@@ -303,8 +304,11 @@ impl UpstreamAccess {
                     _ => Some(HANDSHAKE_COOLDOWN),
                 };
                 if let Some(cooldown) = cooldown {
-                    self.responses_websockets.lock().await.unsupported_until =
-                        Some(Instant::now() + cooldown);
+                    self.responses_websockets
+                        .lock()
+                        .await
+                        .unsupported_until
+                        .insert(endpoint, Instant::now() + cooldown);
                 }
                 tracing::info!(
                     ?status,
@@ -313,8 +317,11 @@ impl UpstreamAccess {
                 Ok(None)
             }
             Err(_) => {
-                self.responses_websockets.lock().await.unsupported_until =
-                    Some(Instant::now() + HANDSHAKE_COOLDOWN);
+                self.responses_websockets
+                    .lock()
+                    .await
+                    .unsupported_until
+                    .insert(endpoint, Instant::now() + HANDSHAKE_COOLDOWN);
                 tracing::info!("official Responses WebSocket handshake timed out; using HTTP");
                 Ok(None)
             }

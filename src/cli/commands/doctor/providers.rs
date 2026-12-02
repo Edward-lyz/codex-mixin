@@ -62,7 +62,8 @@ pub(super) async fn check_doctor_provider(
             ..base
         };
     }
-    if provider.model_source == ProviderModelSource::Static {
+    let openai = provider.preset_id.as_deref() == Some("openai");
+    if provider.model_source == ProviderModelSource::Static && !openai {
         return DoctorProviderCheck {
             message: format!(
                 "static model source is healthy with {} routable model(s); no paid inference was performed",
@@ -92,25 +93,14 @@ pub(super) async fn check_doctor_provider(
         };
     }
     let started = Instant::now();
-    // Official GPT hosts may need the ECH transport for the catalog request.
-    let discovery_client = match reqwest::Url::parse(&provider.base_url) {
-        Ok(url) => codex_mixin::application::ech::http_client_for_url(
-            &client,
-            &url,
-            Duration::from_secs(30),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                provider_id = %provider.id,
-                error = %format!("{error:#}"),
-                "doctor could not prepare the ECH client; using the plain client"
-            );
-            client.clone()
-        }),
-        Err(_) => client.clone(),
+    let models = if openai {
+        codex_mixin::application::ech::fetch_openai_account_resource(&provider, true)
+            .await
+            .and_then(|catalog| codex_mixin::provider::official_models_from_catalog(&catalog))
+    } else {
+        discover_models_with_ech(&client, &provider).await
     };
-    match discover_provider_models(&discovery_client, &provider).await {
+    match models {
         Ok(models) => DoctorProviderCheck {
             message: format!(
                 "models endpoint healthy; returned {} model(s) in {} ms; no paid inference was performed",
@@ -139,4 +129,29 @@ pub(super) async fn check_doctor_provider(
             }
         }
     }
+}
+
+async fn discover_models_with_ech(
+    client: &reqwest::Client,
+    provider: &ProviderDefinition,
+) -> anyhow::Result<Vec<codex_mixin::provider::ProviderModel>> {
+    let discovery_client = match reqwest::Url::parse(&provider.base_url) {
+        Ok(url) => codex_mixin::application::ech::http_client_for_url(
+            client,
+            &url,
+            Duration::from_secs(30),
+            Some(&provider.id),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                provider_id = %provider.id,
+                error = %format!("{error:#}"),
+                "doctor could not prepare the ECH client; using the plain client"
+            );
+            client.clone()
+        }),
+        Err(_) => client.clone(),
+    };
+    discover_provider_models(&discovery_client, provider).await
 }

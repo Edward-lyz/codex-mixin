@@ -195,6 +195,10 @@ pub fn validate_fusion_model_references(
     profiles: &[FusionProfile],
     providers: &ProviderRegistry,
 ) -> anyhow::Result<()> {
+    let default = providers
+        .providers()
+        .iter()
+        .find(|provider| provider.definition().is_default_account_binding());
     for profile in profiles {
         let references = match profile.mode {
             FusionMode::Orchestration => profile
@@ -216,6 +220,12 @@ pub fn validate_fusion_model_references(
                     "fusion profile {} contains an empty official model reference",
                     profile.id
                 );
+                if let Some(provider) = default {
+                    super::validate_official_model_selection(
+                        provider.definition(),
+                        official_model,
+                    )?;
+                }
                 continue;
             }
             anyhow::ensure!(

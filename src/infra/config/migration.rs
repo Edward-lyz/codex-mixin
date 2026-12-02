@@ -508,6 +508,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         compaction_secret: None,
         official_ech_fallback_reason: None,
         official_ech_proxy: false,
+        provider_ech: Default::default(),
         official_selected_models: None,
         official_model_order: Default::default(),
         official_model_contexts: Default::default(),

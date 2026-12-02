@@ -22,6 +22,8 @@ pub struct AppState {
     pub(crate) gateway: Arc<GatewayExecutor>,
     websocket_proxy_env: ProxySelection,
     pub(super) image_routes: ImageRouteRegistry,
+    pub(super) realtime_calls:
+        Arc<tokio::sync::Mutex<std::collections::VecDeque<super::realtime::NativeRealtimeCall>>>,
     pub(super) benchmarks: ModelBenchmarkManager,
     /// Per-session provider prompt-prefix shapes, used to report where the
     /// upstream prefix cache was lost.
@@ -131,7 +133,7 @@ impl AppState {
             Arc::clone(&config),
             client,
             websocket_proxy_env.clone(),
-        ));
+        )?);
         let image_routes = ImageRouteRegistry::default();
         let cache_shapes = Arc::new(CacheShapeTracker::with_usage(
             usage.with_providers(&config.providers),
@@ -161,6 +163,7 @@ impl AppState {
             gateway,
             websocket_proxy_env,
             image_routes,
+            realtime_calls: Arc::default(),
             benchmarks: ModelBenchmarkManager::from_default_path(),
             cache_shapes,
             web_search_capabilities,

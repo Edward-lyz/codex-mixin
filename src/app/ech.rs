@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, ensure};
 use serde::Serialize;
 
-use crate::config::{load_stored_config, mutate_stored_config};
+use crate::config::{EchSettings, StoredGatewayConfig, load_stored_config, mutate_stored_config};
 use crate::ech::{OfficialEch, PLUS_DOH};
 use crate::provider::auth::official;
 use crate::upstream::transport_log::{
@@ -20,10 +20,16 @@ pub struct EchStatus {
 }
 
 pub fn status() -> anyhow::Result<EchStatus> {
+    status_for_provider(None)
+}
+
+pub fn status_for_provider(provider_id: Option<&str>) -> anyhow::Result<EchStatus> {
     let stored = load_stored_config()?.unwrap_or_default();
+    require_provider(&stored, provider_id)?;
+    let settings = stored.ech_settings(provider_id.or_else(|| default_provider_id(&stored)));
     Ok(EchStatus {
-        enabled: stored.official_ech_proxy,
-        fallback_reason: stored.official_ech_fallback_reason,
+        enabled: settings.enabled,
+        fallback_reason: settings.fallback_reason,
         doh_url: PLUS_DOH,
         hosts: ["chatgpt.com", "api.openai.com"],
     })
@@ -38,19 +44,61 @@ pub async fn http_client_for_url(
     default: &reqwest::Client,
     url: &reqwest::Url,
     timeout: Duration,
+    provider_id: Option<&str>,
 ) -> anyhow::Result<reqwest::Client> {
-    crate::ech::provider_http_client(default, url, timeout).await
+    crate::ech::provider_http_client(default, url, timeout, provider_id).await
 }
 
-pub fn set_enabled(enabled: bool) -> anyhow::Result<()> {
+pub async fn fetch_openai_account_resource(
+    provider: &crate::provider::ProviderDefinition,
+    models: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let url = reqwest::Url::parse("https://chatgpt.com/")?;
+    let client = crate::ech::provider_http_client(
+        &official::official_client()?,
+        &url,
+        Duration::from_secs(20),
+        Some(&provider.id),
+    )
+    .await?;
+    official::fetch_openai_account_resource_with_client(&client, provider, models).await
+}
+
+fn require_provider(stored: &StoredGatewayConfig, provider_id: Option<&str>) -> anyhow::Result<()> {
+    if let Some(id) = provider_id {
+        ensure!(
+            stored.providers.iter().any(|provider| provider.id == id),
+            "unknown provider: {id}"
+        );
+    }
+    Ok(())
+}
+
+fn default_provider_id(stored: &StoredGatewayConfig) -> Option<&str> {
+    stored
+        .default_openai_account
+        .as_ref()
+        .and_then(crate::provider::DefaultOpenAiAccount::instance_id)
+}
+
+pub fn set_enabled(enabled: bool, provider_id: Option<&str>) -> anyhow::Result<()> {
     mutate_stored_config(|stored| {
-        stored.official_ech_proxy = enabled;
-        stored.official_ech_fallback_reason = None;
+        require_provider(stored, provider_id)?;
+        let provider_id = provider_id
+            .or_else(|| default_provider_id(stored))
+            .map(str::to_owned);
+        stored.set_ech_settings(
+            provider_id.as_deref(),
+            EchSettings {
+                enabled,
+                fallback_reason: None,
+            },
+        );
         Ok(())
     })
 }
 
-pub fn save_probe_result(probes: &[EchProbe]) -> anyhow::Result<bool> {
+pub fn save_probe_result(probes: &[EchProbe], provider_id: Option<&str>) -> anyhow::Result<bool> {
     ensure!(
         probes.len() == 2 && probes[0].host == "chatgpt.com" && probes[1].host == "api.openai.com",
         "incomplete official ECH probe"
@@ -70,8 +118,17 @@ pub fn save_probe_result(probes: &[EchProbe]) -> anyhow::Result<bool> {
             .join("; ")
     });
     mutate_stored_config(|stored| {
-        stored.official_ech_proxy = enabled;
-        stored.official_ech_fallback_reason = reason;
+        require_provider(stored, provider_id)?;
+        let provider_id = provider_id
+            .or_else(|| default_provider_id(stored))
+            .map(str::to_owned);
+        stored.set_ech_settings(
+            provider_id.as_deref(),
+            EchSettings {
+                enabled,
+                fallback_reason: reason,
+            },
+        );
         Ok(())
     })?;
     Ok(enabled)

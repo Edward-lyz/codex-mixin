@@ -290,7 +290,7 @@ fn ensure_refreshed_account(document: &Value) -> anyhow::Result<()> {
 pub async fn fetch_resource(path: &Path, models: bool) -> anyhow::Result<Value> {
     let cache = Mutex::new(None);
     let (authorization, account) = headers(path, &cache).await?;
-    fetch_with_headers(authorization, account, models).await
+    fetch_with_headers(&official_client()?, authorization, account, models).await
 }
 
 /// Fetch models or quota for exactly the account a provider instance binds.
@@ -299,6 +299,22 @@ pub async fn fetch_resource(path: &Path, models: bool) -> anyhow::Result<Value> 
 /// fall back to another login or to serve an unconfirmed account. A legacy
 /// named account without a binding reads its own per-instance login exactly.
 pub async fn fetch_openai_account_resource(
+    definition: &crate::provider::ProviderDefinition,
+    models: bool,
+) -> anyhow::Result<Value> {
+    fetch_openai_account_resource_with_client(&official_client()?, definition, models).await
+}
+
+pub(crate) fn official_client() -> anyhow::Result<reqwest::Client> {
+    Ok(
+        crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?,
+    )
+}
+
+pub(crate) async fn fetch_openai_account_resource_with_client(
+    client: &reqwest::Client,
     definition: &crate::provider::ProviderDefinition,
     models: bool,
 ) -> anyhow::Result<Value> {
@@ -316,10 +332,11 @@ pub async fn fetch_openai_account_resource(
             headers_at(&path, &cache).await?
         }
     };
-    fetch_with_headers(authorization, account, models).await
+    fetch_with_headers(client, authorization, account, models).await
 }
 
 async fn fetch_with_headers(
+    client: &reqwest::Client,
     authorization: HeaderValue,
     account: HeaderValue,
     models: bool,
@@ -329,8 +346,7 @@ async fn fetch_with_headers(
     } else {
         reqwest::Url::parse("https://chatgpt.com/backend-api/wham/usage")?
     };
-    let request = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
-        .build()?
+    let request = client
         .get(endpoint)
         .header("authorization", authorization)
         .header("chatgpt-account-id", account.clone())

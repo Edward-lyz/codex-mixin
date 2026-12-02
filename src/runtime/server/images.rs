@@ -22,11 +22,15 @@ pub(super) async fn image_generations(
                 "routed image request is missing its provider identity".to_owned(),
             )
         })?;
-        let provider = state.providers.provider(&provider_id).ok_or_else(|| {
-            GatewayError::BadRequest(format!(
-                "routed image request references unknown provider {provider_id}"
-            ))
-        })?;
+        let provider = state
+            .providers
+            .provider(&provider_id)
+            .filter(|provider| provider.definition().enabled)
+            .ok_or_else(|| {
+                GatewayError::BadRequest(format!(
+                    "routed image request provider {provider_id} is unavailable"
+                ))
+            })?;
         let url = provider
             .image_generation_url()
             .ok_or_else(|| {
@@ -56,11 +60,7 @@ pub(super) async fn image_generations(
         )));
     }
 
-    let url = state
-        .config
-        .official_image_generation_url()
-        .map_err(GatewayError::Other)?;
-    forward_official_image_request(&state, &headers, &body, url).await
+    forward_native_image_request(&state, &headers, body, "images/generations").await
 }
 
 async fn provider_image_request(
@@ -70,9 +70,16 @@ async fn provider_image_request(
 ) -> Result<reqwest::RequestBuilder, GatewayError> {
     let request = state
         .upstream
-        .request(reqwest::Method::POST, url)
+        .request(reqwest::Method::POST, url, provider.id())
         .await?
         .header(header::ACCEPT, "application/json");
+    if let Some(headers) = state
+        .upstream
+        .official_account_headers(provider, &HeaderMap::new())
+        .await?
+    {
+        return Ok(request.headers(headers));
+    }
     match state.upstream.native_auth_headers(provider).await? {
         Some(native) => Ok(request.headers(native)),
         None => Ok(provider.apply_auth(request)),
@@ -98,42 +105,40 @@ pub(super) async fn image_edits(
             "custom upstream image editing is not supported".to_owned(),
         ));
     }
-    let url = state
-        .config
-        .official_image_edit_url()
-        .map_err(GatewayError::Other)?;
-    forward_official_image_request(&state, &headers, &body, url).await
+    forward_native_image_request(&state, &headers, body, "images/edits").await
 }
 
-async fn forward_official_image_request(
+async fn forward_native_image_request(
     state: &AppState,
     headers: &HeaderMap,
-    body: &Value,
-    url: String,
+    body: Value,
+    path: &str,
 ) -> Result<Response, GatewayError> {
+    let endpoint = state
+        .upstream
+        .default_responses_endpoint()
+        .map_err(GatewayError::Other)?;
+    let url = endpoint
+        .url
+        .join(path)
+        .map_err(|error| GatewayError::Other(error.into()))?;
     let (authorization, account_id) = state
         .upstream
-        .official_auth()
+        .bound_responses_auth(&endpoint)
         .await
         .map_err(GatewayError::Other)?;
     let request = forward_official_headers(
         state
             .upstream
-            .official_request(
-                reqwest::Method::POST,
-                reqwest::Url::parse(&url).map_err(|error| GatewayError::Other(error.into()))?,
-            )
+            .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
             .await?
             .header(header::AUTHORIZATION, authorization)
             .header("chatgpt-account-id", account_id)
             .header(header::ACCEPT, "application/json"),
         headers,
     );
-    let upstream = state
-        .upstream
-        .send_json(request, body.clone(), None)
-        .await?;
-    proxy_image_response(upstream, "official").await
+    let upstream = state.upstream.send_json(request, body, None).await?;
+    proxy_image_response(upstream, &format!("provider {}", endpoint.provider_id)).await
 }
 
 async fn proxy_image_response(

@@ -42,6 +42,22 @@ pub use storage::{
 
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
 
+pub(crate) fn validate_official_model_selection(
+    provider: &ProviderDefinition,
+    model: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        provider.model_selection == crate::provider::ModelSelectionMode::All
+            || model.eq_ignore_ascii_case(crate::provider::AUTO_REVIEW_MODEL_ID)
+            || provider
+                .selected_models
+                .iter()
+                .any(|selected| selected.eq_ignore_ascii_case(model)),
+        "official model is not selected: {model}"
+    );
+    Ok(())
+}
+
 /// Default listener: loopback only on port 8317, falling back to a free port
 /// in 8000-9000 when it is taken. Binding wider generates a gateway API key
 /// that public peers must send.
@@ -82,6 +98,7 @@ pub struct GatewayConfig {
     pub official_responses_url: String,
     pub official_ech_proxy: bool,
     pub official_ech_fallback_reason: Option<String>,
+    pub provider_ech: BTreeMap<String, EchSettings>,
     pub codex_auth_path: PathBuf,
     pub gateway_api_key: Option<String>,
     pub gateway_api_keys: Vec<crate::gateway_access::GatewayApiKey>,
@@ -212,6 +229,7 @@ impl GatewayConfig {
             accept_codex_oauth: true,
             official_ech_fallback_reason: stored_config.official_ech_fallback_reason,
             official_ech_proxy: stored_config.official_ech_proxy,
+            provider_ech: stored_config.provider_ech,
             official_selected_models: stored_config.official_selected_models,
             default_max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             default_context_window: 1_000_000,
@@ -318,12 +336,42 @@ fn default_codex_auth_path() -> PathBuf {
     crate::platform::oauth::official_auth_path()
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EchSettings {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+impl StoredGatewayConfig {
+    pub(crate) fn ech_settings(&self, provider_id: Option<&str>) -> EchSettings {
+        provider_id
+            .and_then(|id| self.provider_ech.get(id))
+            .cloned()
+            .unwrap_or_else(|| EchSettings {
+                enabled: self.official_ech_proxy,
+                fallback_reason: self.official_ech_fallback_reason.clone(),
+            })
+    }
+
+    pub(crate) fn set_ech_settings(&mut self, provider_id: Option<&str>, settings: EchSettings) {
+        if let Some(id) = provider_id {
+            self.provider_ech.insert(id.to_owned(), settings);
+        } else {
+            self.official_ech_proxy = settings.enabled;
+            self.official_ech_fallback_reason = settings.fallback_reason;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoredGatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub official_ech_fallback_reason: Option<String>,
     #[serde(default)]
     pub official_ech_proxy: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_ech: BTreeMap<String, EchSettings>,
     pub config_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway_bind: Option<String>,
@@ -388,6 +436,7 @@ impl Default for StoredGatewayConfig {
             compaction_secret: None,
             official_ech_fallback_reason: None,
             official_ech_proxy: false,
+            provider_ech: BTreeMap::new(),
             official_selected_models: None,
             official_model_order: Default::default(),
             official_model_contexts: BTreeMap::new(),
