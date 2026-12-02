@@ -62,7 +62,7 @@ impl UpstreamAccess {
         &self,
         mut url: reqwest::Url,
         headers: &HeaderMap,
-        (authorization, account_id): (&HeaderValue, &HeaderValue),
+        (authorization, account_id): (&HeaderValue, Option<&HeaderValue>),
         mut body: Value,
     ) -> Result<Option<reqwest::Response>, GatewayError> {
         let Some(key) = socket_key(headers, authorization, account_id) else {
@@ -256,7 +256,7 @@ impl UpstreamAccess {
         url: reqwest::Url,
         incoming: &HeaderMap,
         authorization: &HeaderValue,
-        account_id: &HeaderValue,
+        account_id: Option<&HeaderValue>,
     ) -> Result<Option<Socket>, GatewayError> {
         let mut request = url
             .as_str()
@@ -273,7 +273,9 @@ impl UpstreamAccess {
             headers.remove(name);
         }
         headers.insert(header::AUTHORIZATION, authorization.clone());
-        headers.insert("chatgpt-account-id", account_id.clone());
+        if let Some(account_id) = account_id {
+            headers.insert("chatgpt-account-id", account_id.clone());
+        }
         headers.insert(
             "openai-beta",
             HeaderValue::from_static(RESPONSES_WEBSOCKET_BETA),
@@ -324,7 +326,7 @@ impl UpstreamAccess {
 fn socket_key(
     headers: &HeaderMap,
     authorization: &HeaderValue,
-    account_id: &HeaderValue,
+    account_id: Option<&HeaderValue>,
 ) -> Option<Digest> {
     headers
         .get("thread-id")
@@ -338,7 +340,7 @@ fn socket_key(
         .filter(|name| !TURN_METADATA_HEADERS.iter().any(|(turn, _)| name == turn))
         .chain(["authorization", "x-api-key"])
         .map(|name| headers.get(name));
-    for value in [Some(authorization), Some(account_id)]
+    for value in [Some(authorization), account_id]
         .into_iter()
         .chain(stable_headers)
     {

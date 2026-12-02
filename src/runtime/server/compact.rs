@@ -507,16 +507,16 @@ async fn forward_official_compact(
         ))
     })?;
     url.set_path(&format!("{path}/responses/compact"));
-    let request = forward_official_headers(
-        state
-            .upstream
-            .official_request(reqwest::Method::POST, url)
-            .await?
-            .header(header::AUTHORIZATION, authorization)
-            .header("chatgpt-account-id", account_id)
-            .header(header::ACCEPT, "application/json, text/event-stream"),
-        headers,
-    );
+    let mut request = state
+        .upstream
+        .official_request(reqwest::Method::POST, url)
+        .await?
+        .header(header::AUTHORIZATION, authorization)
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(account_id) = account_id {
+        request = request.header("chatgpt-account-id", account_id);
+    }
+    let request = forward_official_headers(request, headers);
     let upstream = state.upstream.send_json(request, body, None).await?;
     let status = upstream.status();
     let content_type = upstream

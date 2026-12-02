@@ -93,13 +93,27 @@ impl ProviderOAuthBinding {
     pub fn state(&self, provider_id: &str) -> OAuthBindingState {
         let path = self.path(provider_id);
         let Some(expected) = self.account_id.as_deref() else {
-            // Without a pinned account any readable login could be a different
-            // account, so this binding is never reported ready.
-            return OAuthBindingState::ReauthRequired(if path.is_file() {
-                OAuthBindingIssue::AccountUnverified { path }
-            } else {
-                OAuthBindingIssue::CredentialMissing { path }
-            });
+            // A workspace login can legitimately name no ChatGPT account. It is
+            // ready only while the credential still names none; a login that
+            // now names an account may belong to someone else.
+            return match (
+                super::auth::official::available_at(&path),
+                super::auth::official::account_id_at(&path),
+            ) {
+                (Ok(true), Ok(None)) => OAuthBindingState::Ready { account_id: None },
+                (Ok(true), Ok(Some(_))) => {
+                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::AccountUnverified { path })
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::Unreadable {
+                        path,
+                        message: format!("{error:#}"),
+                    })
+                }
+                (Ok(false), _) => {
+                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::CredentialMissing { path })
+                }
+            };
         };
         match super::auth::official::account_id_at(&path) {
             Ok(Some(found)) if found == expected => OAuthBindingState::Ready {

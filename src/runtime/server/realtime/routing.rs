@@ -6,7 +6,7 @@ const OPENAI_LIVE_BASE_URL: &str = "https://api.openai.com/v1";
 pub(super) enum RealtimeRoute<'a> {
     Official {
         authorization: axum::http::HeaderValue,
-        account_id: axum::http::HeaderValue,
+        account_id: Option<axum::http::HeaderValue>,
     },
     Provider {
         provider: &'a ProviderRuntime,
