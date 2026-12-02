@@ -35,7 +35,7 @@ pub(crate) struct ProviderResponseRequest<'a> {
     pub(crate) downstream_model: Option<&'a str>,
     pub(crate) headers: &'a axum::http::HeaderMap,
     pub(crate) native_messages: Option<&'a (crate::anthropic::MessageRequest, Value)>,
-    // Only the authenticated benchmark control plane sets this; never read from a wire body.
+    // Only internal control-plane callers may set this.
     pub(crate) authorized_control_plane: bool,
 }
 
@@ -52,6 +52,7 @@ struct ProviderRequestContext<'a> {
     native_messages: Option<&'a (crate::anthropic::MessageRequest, Value)>,
     headers: &'a axum::http::HeaderMap,
     wire_policy: WirePolicy,
+    track_warmup: bool,
 }
 
 async fn authorize_provider_request(
@@ -99,6 +100,30 @@ pub(crate) async fn stream_provider_response(
     let protocol = endpoint.protocol;
     let wire_policy = endpoint.policy;
     let advertised_thinking = provider.model_supports_thinking(upstream_model_id);
+    let track_warmup = !authorized_control_plane
+        && !is_thread_title
+        && provider
+            .definition()
+            .cache_warmup_policy()
+            .is_some_and(|policy| policy.enabled);
+    let native_warmup = protocol == ProviderProtocol::GoogleGemini
+        || provider.definition().preset_id.as_deref()
+            == Some(crate::provider::CLAUDE_CODE_PRESET_ID);
+    let real_request = (track_warmup && !native_warmup)
+        .then(|| {
+            executor.warmup.note_responses(&ProviderResponseRequest {
+                body,
+                catalog_slug,
+                provider_id,
+                upstream_model_id,
+                routing,
+                downstream_model: None,
+                headers,
+                native_messages,
+                authorized_control_plane,
+            })
+        })
+        .flatten();
     let mut updates = Vec::new();
     if (protocol != ProviderProtocol::OpenAiResponses || is_thread_title)
         && let Some(input) = body.get("input").and_then(Value::as_array)
@@ -263,6 +288,7 @@ pub(crate) async fn stream_provider_response(
         native_messages,
         headers,
         wire_policy,
+        track_warmup,
     };
     let result = match protocol {
         ProviderProtocol::AnthropicMessages => stream_anthropic_messages(ctx).await,
@@ -290,7 +316,7 @@ pub(crate) async fn stream_provider_response(
             restore_optional_field_in_map(target, setting, previous);
         }
     }
-    result
+    result.map(|stream| executor.warmup.track_real_stream(stream, real_request))
 }
 
 async fn stream_anthropic_messages(
@@ -309,6 +335,7 @@ async fn stream_anthropic_messages(
         native_messages,
         headers,
         wire_policy,
+        track_warmup,
     } = ctx;
     let body: &Value = body;
     let mut downstream_body = response_metadata_request(body, downstream_model);
@@ -402,12 +429,16 @@ async fn stream_anthropic_messages(
         {
             // One CLI process per client thread; the affinity hash may be
             // shared by a forked subagent and would mix their processes.
-            let real_request = executor.warmup.note_claude(
-                provider.id(),
-                routing.map(|routing| routing.session_id.as_str()),
-                &converted.request,
-                started_at,
-            );
+            let real_request = if track_warmup {
+                executor.warmup.note_claude(
+                    provider.id(),
+                    routing.map(|routing| routing.session_id.as_str()),
+                    &converted.request,
+                    started_at,
+                )
+            } else {
+                None
+            };
             let upstream = executor
                 .upstream
                 .send_claude_code(
@@ -943,6 +974,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         advertised_thinking,
         headers,
         wire_policy,
+        track_warmup,
         ..
     } = ctx;
     let needs_max_tokens = body.get("max_output_tokens").is_none();
@@ -980,17 +1012,21 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
     } else {
         super::warmup::AgyWarmupTransport::Http
     };
-    let real_request = executor.warmup.note_agy(
-        provider.id(),
-        routing.map(|routing| routing.session_id.as_str()),
-        upstream_model_id,
-        super::warmup::AgyWarmupRequest {
-            request: request.clone(),
-            effort,
-            transport,
-        },
-        started_at,
-    );
+    let real_request = if track_warmup {
+        executor.warmup.note_agy(
+            provider.id(),
+            routing.map(|routing| routing.session_id.as_str()),
+            upstream_model_id,
+            super::warmup::AgyWarmupRequest {
+                request: request.clone(),
+                effort,
+                transport,
+            },
+            started_at,
+        )
+    } else {
+        None
+    };
     let observation = record_provider_prefix(
         &executor.cache_shapes,
         provider.id(),

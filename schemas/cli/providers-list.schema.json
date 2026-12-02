@@ -193,12 +193,6 @@
           "id": {
             "type": "string"
           },
-          "image_generation_path": {
-            "type": [
-              "null",
-              "string"
-            ]
-          },
           "instance_id": {
             "type": [
               "null",

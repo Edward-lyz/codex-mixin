@@ -146,7 +146,6 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                         .as_ref()
                         .and_then(|aws| aws.session_token.as_deref())
                         .is_some_and(|token| !token.is_empty()),
-                    "image_generation_path": provider.image_generation_path,
                     "quota_url": provider.quota_url,
                     "quota_username": provider.quota_username,
                     "quota_workspace_id": provider.quota_workspace_id,
@@ -405,7 +404,6 @@ fn official_provider_view(
         "api_path": "/responses",
         "model_source": {"kind": "static"},
         "api_key_configured": true,
-        "image_generation_path": null,
         "quota_url": null,
         "quota_username": null,
         "quota_workspace_id": null,

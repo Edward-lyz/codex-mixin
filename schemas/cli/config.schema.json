@@ -113,12 +113,6 @@
           "id": {
             "type": "string"
           },
-          "image_generation_path": {
-            "type": [
-              "null",
-              "string"
-            ]
-          },
           "last_model_refresh_error": {
             "type": "null"
           },

@@ -115,7 +115,7 @@ async fn proxies_codex_image_generation_to_official_backend() {
     let (official_url, official_requests, auth_headers, account_headers, _, _) =
         spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
     let mut config = test_config(upstream_url);
-    config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
+    config.providers[0].preset_id = Some("baidu-oneapi".to_owned());
     config.official_responses_url = format!("{official_url}/v1/responses");
     let codex_home = tempfile::tempdir().unwrap();
     let auth_path = codex_home.path().join("auth.json");

@@ -243,8 +243,6 @@ pub struct ProviderDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anthropic_beta: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_generation_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_username: Option<String>,
@@ -317,7 +315,7 @@ pub struct CacheWarmupPolicy {
 impl Default for CacheWarmupPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             interval_seconds: CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS,
             max_duration_seconds: CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS,
         }
@@ -449,30 +447,17 @@ impl ProviderDefinition {
     }
 
     pub fn cache_warmup_policy(&self) -> Option<CacheWarmupPolicy> {
-        let preset = self
-            .preset_id
-            .as_deref()
-            .and_then(|id| super::ProviderPreset::parse(id).ok())?;
-        matches!(
-            preset,
-            super::ProviderPreset::Agy | super::ProviderPreset::ClaudeCode
-        )
-        .then(|| self.cache_warmup.unwrap_or_default())
+        self.cache_warmup
     }
 
     pub fn quota_warmup_policy(&self) -> Option<&QuotaWarmupPolicy> {
-        (self.preset_id.as_deref() == Some("openai"))
-            .then_some(self.quota_warmup.as_ref())
-            .flatten()
+        self.quota_warmup
+            .as_ref()
+            .filter(|_| matches!(self.preset_id.as_deref(), Some("openai" | "agy")))
     }
 
     fn validate_warmup(&self) -> anyhow::Result<()> {
         if let Some(policy) = self.cache_warmup {
-            ensure!(
-                self.cache_warmup_policy().is_some(),
-                "provider {} supports cache warmup only with AGY or Claude Code",
-                self.id
-            );
             ensure!(
                 policy.interval_seconds >= CACHE_WARMUP_MIN_INTERVAL_SECONDS
                     && policy.max_duration_seconds >= policy.interval_seconds,
@@ -484,7 +469,7 @@ impl ProviderDefinition {
         if let Some(policy) = &self.quota_warmup {
             ensure!(
                 self.quota_warmup_policy().is_some(),
-                "provider {} supports quota warmup only with OpenAI",
+                "provider {} supports quota warmup only with OpenAI or AGY",
                 self.id
             );
             let mut seen = HashSet::new();
@@ -554,9 +539,6 @@ impl ProviderDefinition {
         validate_path(&self.id, "API", &self.api_path)?;
         if let ProviderModelSource::OpenAiCompatible { path } = &self.model_source {
             validate_path(&self.id, "models", path)?;
-        }
-        if let Some(path) = &self.image_generation_path {
-            validate_path(&self.id, "image generation", path)?;
         }
         if let Some(header) = &self.request_policy.session_affinity_header {
             ensure!(

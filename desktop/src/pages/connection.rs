@@ -37,7 +37,6 @@ struct Inputs {
     base_url: Entity<InputState>,
     website: Entity<InputState>,
     api_path: Entity<InputState>,
-    image_path: Entity<InputState>,
     key: Entity<InputState>,
     quota_username: Entity<InputState>,
     workspace: Entity<InputState>,
@@ -59,8 +58,6 @@ pub struct ConnectionView {
     protocol: Option<String>,
     bridge: String,
     report: bool,
-    review_model: Option<String>,
-    title_model: Option<String>,
     cache_warmup: bool,
     quota_warmup: bool,
     quota_warmup_model: Option<String>,
@@ -136,12 +133,6 @@ impl ConnectionView {
                 false,
                 cx,
             ),
-            image_path: input(
-                text(&saved.image_generation_path),
-                "/v1/images/generations".into(),
-                false,
-                cx,
-            ),
             key: input(String::new(), keep.clone(), true, cx),
             quota_username: input(text(&saved.quota_username), "".into(), false, cx),
             workspace: input(text(&saved.quota_workspace_id), "".into(), false, cx),
@@ -196,8 +187,6 @@ impl ConnectionView {
                 .clone()
                 .unwrap_or_else(|| "disabled".to_owned()),
             report: saved.baidu_code_report,
-            review_model: saved.auto_review_model.clone(),
-            title_model: saved.codex_thread_title_model.clone(),
             cache_warmup: cache_warmup.enabled,
             quota_warmup: quota_warmup.enabled,
             quota_warmup_model: quota_warmup.model,
@@ -219,8 +208,6 @@ impl ConnectionView {
                 .clone()
                 .unwrap_or_else(|| "disabled".to_owned());
             self.report = provider.baidu_code_report;
-            self.review_model = provider.auto_review_model.clone();
-            self.title_model = provider.codex_thread_title_model.clone();
         }
         self.provider = Some(provider);
         cx.notify();
@@ -276,7 +263,6 @@ impl ConnectionView {
                 ("--display-name", &self.inputs.name),
                 ("--base-url", &self.inputs.base_url),
                 ("--website-url", &self.inputs.website),
-                ("--image-generation-path", &self.inputs.image_path),
             ] {
                 let value = Self::value(state, cx);
                 if !value.is_empty() {
@@ -288,11 +274,6 @@ impl ConnectionView {
         if let Some(saved) = &self.provider {
             if saved.website_url.is_some() && Self::value(&self.inputs.website, cx).is_empty() {
                 args.extend(["--website-url".to_owned(), String::new()]);
-            }
-            if saved.image_generation_path.is_some()
-                && Self::value(&self.inputs.image_path, cx).is_empty()
-            {
-                args.push("--clear-image-generation".to_owned());
             }
             if saved.quota_workspace_id.is_some()
                 && preset.quota_credentials_required
@@ -373,18 +354,6 @@ impl ConnectionView {
                 &mut args,
             );
         }
-        if !creating {
-            match &self.review_model {
-                Some(model) => args.extend(["--auto-review-model".to_owned(), model.clone()]),
-                None => args.push("--clear-auto-review-model".to_owned()),
-            }
-            match &self.title_model {
-                Some(model) => {
-                    args.extend(["--codex-thread-title-model".to_owned(), model.clone()])
-                }
-                None => args.push("--clear-codex-thread-title-model".to_owned()),
-            }
-        }
         let label = if creating {
             t!("connection.add_label")
         } else {
@@ -406,52 +375,44 @@ impl ConnectionView {
         )
     }
 
-    fn effective_preset_id(&self) -> Option<&str> {
-        let provider = self.provider.as_ref()?;
-        provider.preset.as_deref().or(provider.preset_id.as_deref())
-    }
-
-    fn supports_cache_warmup(&self) -> bool {
-        matches!(
-            self.effective_preset_id(),
-            Some("agy" | "antigravity" | "claude-code")
-        )
-    }
-
     fn supports_quota_warmup(&self) -> bool {
-        self.effective_preset_id() == Some("openai")
+        self.provider.as_ref().is_some_and(|provider| {
+            matches!(
+                provider.preset.as_deref().or(provider.preset_id.as_deref()),
+                Some("openai" | "agy" | "antigravity")
+            )
+        })
     }
 
     fn append_warmup_args(&self, args: &mut Vec<String>, cx: &App) {
-        if self.supports_cache_warmup() {
-            args.extend(["--cache-warmup".to_owned(), self.cache_warmup.to_string()]);
-            let interval = Self::value(&self.inputs.cache_warmup_interval, cx);
-            if !interval.is_empty() {
-                args.extend(["--cache-warmup-interval-seconds".to_owned(), interval]);
-            }
-            let duration = Self::value(&self.inputs.cache_warmup_duration, cx);
-            if !duration.is_empty() {
-                args.extend(["--cache-warmup-max-duration-seconds".to_owned(), duration]);
-            }
+        args.extend(["--cache-warmup".to_owned(), self.cache_warmup.to_string()]);
+        let interval = Self::value(&self.inputs.cache_warmup_interval, cx);
+        if !interval.is_empty() {
+            args.extend(["--cache-warmup-interval-seconds".to_owned(), interval]);
         }
-        if self.supports_quota_warmup() {
-            args.extend(["--quota-warmup".to_owned(), self.quota_warmup.to_string()]);
-            let times = Self::value(&self.inputs.quota_warmup_times, cx)
-                .split(',')
-                .map(str::trim)
-                .filter(|time| !time.is_empty())
-                .collect::<Vec<_>>()
-                .join(",");
-            if times.is_empty() {
-                args.push("--clear-quota-warmup-times".to_owned());
-            } else {
-                args.extend(["--quota-warmup-times".to_owned(), times]);
-            }
-            if let Some(model) = &self.quota_warmup_model {
-                args.extend(["--quota-warmup-model".to_owned(), model.clone()]);
-            } else {
-                args.push("--clear-quota-warmup-model".to_owned());
-            }
+        let duration = Self::value(&self.inputs.cache_warmup_duration, cx);
+        if !duration.is_empty() {
+            args.extend(["--cache-warmup-max-duration-seconds".to_owned(), duration]);
+        }
+        if !self.supports_quota_warmup() {
+            return;
+        }
+        args.extend(["--quota-warmup".to_owned(), self.quota_warmup.to_string()]);
+        let times = Self::value(&self.inputs.quota_warmup_times, cx)
+            .split(',')
+            .map(str::trim)
+            .filter(|time| !time.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if times.is_empty() {
+            args.push("--clear-quota-warmup-times".to_owned());
+        } else {
+            args.extend(["--quota-warmup-times".to_owned(), times]);
+        }
+        if let Some(model) = &self.quota_warmup_model {
+            args.extend(["--quota-warmup-model".to_owned(), model.clone()]);
+        } else {
+            args.push("--clear-quota-warmup-model".to_owned());
         }
     }
 
@@ -509,7 +470,7 @@ fn field(label: impl Into<SharedString>, state: &Entity<InputState>) -> Field {
 }
 
 /// A dropdown that picks one of `options`, where `None` means "not set".
-fn choice_button(
+pub(super) fn choice_button(
     id: &'static str,
     current: Option<String>,
     none_label: Option<SharedString>,
@@ -681,7 +642,6 @@ impl ConnectionView {
             })
             .when(advanced && !oauth, |form| {
                 form.child(field(t!("connection.website"), &self.inputs.website))
-                    .child(field(t!("connection.image_path"), &self.inputs.image_path))
                     .when(preset.custom_endpoint, |form| {
                         form.child(field(t!("connection.api_path"), &self.inputs.api_path))
                     })
@@ -754,64 +714,6 @@ impl ConnectionView {
                 form.child(field("OpenCode Go workspace ID", &self.inputs.workspace))
                     .child(field(t!("connection.cookie"), &self.inputs.cookie))
             })
-            .when(!creating, |form| self.override_fields(form, cx))
-    }
-
-    fn override_fields(&self, form: Form, cx: &mut Context<Self>) -> Form {
-        let models: Vec<(String, SharedString)> = self
-            .provider
-            .as_ref()
-            .map(|provider| {
-                let mut ids = provider.selected_models.to_vec();
-                if ids.is_empty() {
-                    ids.extend(provider.cached_models.iter().map(|model| model.id.clone()));
-                }
-                ids.into_iter()
-                    .map(|model| (model.clone(), model.into()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let review_view = cx.entity().downgrade();
-        let title_view = review_view.clone();
-        form.child(
-            Field::new()
-                .label(tr!("connection.review_model"))
-                .description(tr!("connection.override_hint"))
-                .child(choice_button(
-                    "review-model",
-                    self.review_model.clone(),
-                    Some(t!("connection.follow_default").into()),
-                    models.clone(),
-                    move |model, cx| {
-                        review_view
-                            .update(cx, |view, cx| {
-                                view.review_model = model;
-                                view.dirty = true;
-                                cx.notify();
-                            })
-                            .ok();
-                    },
-                )),
-        )
-        .child(
-            Field::new()
-                .label(tr!("connection.title_model"))
-                .child(choice_button(
-                    "title-model",
-                    self.title_model.clone(),
-                    Some(t!("connection.follow_default").into()),
-                    models,
-                    move |model, cx| {
-                        title_view
-                            .update(cx, |view, cx| {
-                                view.title_model = model;
-                                view.dirty = true;
-                                cx.notify();
-                            })
-                            .ok();
-                    },
-                )),
-        )
     }
 
     fn render_cache_warmup(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1207,7 +1109,7 @@ impl Render for ConnectionView {
                 cx,
             ));
         }
-        if self.supports_cache_warmup() {
+        if self.provider.is_some() {
             body = body.child(self.render_cache_warmup(cx));
         }
         if self.supports_quota_warmup() {

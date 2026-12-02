@@ -2239,18 +2239,6 @@ function connectionTab(provider) {
       formRow("Auth Cookie", h("div", { class: "card-actions" }, inlineSecret("quota_auth_cookie", provider.quota_auth_cookie_configured), provider.quota_auth_cookie_configured ? clearButton(t("清除额度凭据"), provider, { clear_quota_workspace_id: true, clear_quota_auth_cookie: true }, t("额度凭据已清除")) : null)),
     ));
   }
-  const modelOptions = (provider.selected_models || []).map((id) => [id, id]);
-  const reviewEnabled = h("input", { class: "switch", type: "checkbox", role: "switch", name: "review_override", checked: Boolean(provider.auto_review_model), disabled: !modelOptions.length, "aria-label": t("Codex 审查模型覆盖") });
-  const review = selectControl("auto_review_model", modelOptions, provider.auto_review_model || modelOptions[0]?.[0]);
-  const titleEnabled = h("input", { class: "switch", type: "checkbox", role: "switch", name: "title_override", checked: Boolean(provider.codex_thread_title_model), disabled: !modelOptions.length, "aria-label": t("Codex 会话命名模型覆盖") });
-  const title = selectControl("codex_thread_title_model", modelOptions, provider.codex_thread_title_model || modelOptions[0]?.[0]);
-  const syncOverrides = () => {
-    review.hidden = !reviewEnabled.checked;
-    title.hidden = !titleEnabled.checked;
-  };
-  reviewEnabled.addEventListener("change", syncOverrides);
-  titleEnabled.addEventListener("change", syncOverrides);
-  syncOverrides();
   const advanced = [];
   if (definition.quota_username_required) {
     advanced.push(
@@ -2258,12 +2246,7 @@ function connectionTab(provider) {
       formRow(t("上报 AI 代码使用数据"), h("input", { class: "switch", type: "checkbox", role: "switch", name: "baidu_code_report", checked: Boolean(provider.baidu_code_report), "aria-label": t("上报 AI 代码使用数据") })),
     );
   }
-  advanced.push(
-    formRow(t("绘图接口路径"), inlineInput("image_generation_path", provider.image_generation_path, { placeholder: "/v1/images/generations" })),
-    formRow(t("Codex 审查模型覆盖"), h("div", { class: "form" }, reviewEnabled, review), t("关闭时使用默认审查路由")),
-    formRow(t("Codex 会话命名模型覆盖"), h("div", { class: "form" }, titleEnabled, title), t("仅覆盖会话命名请求，普通对话保留原模型")),
-  );
-  groups.push(h("details", { class: "fgroup fgroup-details", open: true }, h("summary", { class: "fgroup-title", text: t("高级选项") }), h("div", { class: "fgroup-body" }, ...advanced)));
+  if (advanced.length) groups.push(formGroup(t("高级选项"), ...advanced));
 
   const apply = submitButton(t("应用更改"));
   const reset = h("button", { class: "btn btn-ghost", type: "button", text: t("放弃更改"), onclick: () => render({ animate: false }) });
@@ -2313,20 +2296,6 @@ function connectionChanges(provider, values) {
     if (values.baidu_code_report !== Boolean(provider.baidu_code_report)) options.baidu_code_report = values.baidu_code_report;
   }
   text("quota_workspace_id", provider.quota_workspace_id);
-  if (values.image_generation_path !== (provider.image_generation_path || "")) {
-    if (values.image_generation_path) options.image_generation_path = values.image_generation_path;
-    else options.clear_image_generation = true;
-  }
-  const reviewModel = values.review_override ? values.auto_review_model : "";
-  if ((reviewModel || "") !== (provider.auto_review_model || "")) {
-    if (reviewModel) options.auto_review_model = reviewModel;
-    else options.clear_auto_review_model = true;
-  }
-  const titleModel = values.title_override ? values.codex_thread_title_model : "";
-  if ((titleModel || "") !== (provider.codex_thread_title_model || "")) {
-    if (titleModel) options.codex_thread_title_model = titleModel;
-    else options.clear_codex_thread_title_model = true;
-  }
   return options;
 }
 
@@ -3528,6 +3497,38 @@ RENDERERS.plugins = () => {
 
 // ---------- System ----------
 
+function frameworkSettingsCard() {
+  const providers = configuredProviders();
+  const rows = [
+    [t("Codex 审查模型覆盖"), "auto_review_model", "clear_auto_review_model"],
+    [t("Codex 会话命名模型覆盖"), "codex_thread_title_model", "clear_codex_thread_title_model"],
+  ].map(([label, flag, clearFlag]) => {
+    const owner = providers.find((provider) => provider[flag]);
+    const choices = [];
+    for (const provider of providers) {
+      const models = new Set(provider.enabled ? provider.selected_models || [] : []);
+      if (provider[flag]) models.add(provider[flag]);
+      for (const model of models) choices.push({ provider, model });
+    }
+    const current = choices.findIndex(({ provider, model }) => provider === owner && model === owner[flag]);
+    const options = [["", t("关闭 · 使用 Codex 默认模型")], ...choices.map(({ provider, model }, index) => [String(index), `${provider.display_name} / ${model}`])];
+    const control = selectControl(flag, options, current < 0 ? "" : String(current));
+    const form = h("form", { class: "svc-form" }, formRow(label, control), h("div", { class: "form-actions" }, submitButton(t("应用更改"))));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = formValues(form)[flag];
+      const chosen = value === "" ? null : choices[Number(value)];
+      if (chosen) {
+        runAction(event.submitter, "provider_update", { id: chosen.provider.id, options: { [flag]: chosen.model } }, { ok: t("设置已应用") });
+      } else if (owner) {
+        runAction(event.submitter, "provider_update", { id: owner.id, options: { [clearFlag]: true } }, { ok: t("设置已应用") });
+      }
+    });
+    return form;
+  });
+  return card(t("框架设置"), null, h("div", { class: "rows" }, ...rows));
+}
+
 RENDERERS.system = () => {
   const panel = state.snapshot.panel || {};
   const status = state.snapshot.status || {};
@@ -3541,6 +3542,7 @@ RENDERERS.system = () => {
   ];
   return [
     exposureNotice(),
+    frameworkSettingsCard(),
     card(t("维护"), null, h("div", { class: "rows", style: { margin: "0 -18px -16px" } }, ...maintenance.map(([title, text, button]) => h("div", { class: "row" }, h("div", { class: "row-main" }, h("div", { class: "row-title", text: title }), h("div", { class: "row-sub", text })), button)))),
     card(
       t("环境"),

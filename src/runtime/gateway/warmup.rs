@@ -4,18 +4,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::StreamExt;
+use axum::http::HeaderMap;
+use bytes::Bytes;
+use futures_util::{StreamExt, stream::BoxStream};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
+use super::{
+    GatewayExecutor, UpstreamRouting,
+    provider::{ProviderResponseRequest, stream_provider_response},
+};
 use crate::anthropic::{ContentBlock, Message, MessageRequest};
 use crate::error::GatewayError;
 use crate::gateway::{
     CacheShape, CacheShapeTracker, observe_upstream_cache_usage, record_provider_prefix,
 };
-use crate::protocol::ResponseStream;
 use crate::protocol::sse::SseDecoder;
 use crate::provider::ProviderRegistry;
 use crate::upstream::UpstreamAccess;
@@ -33,6 +38,7 @@ const WARMUP_PROMPT: &str = "Reply with exactly OK and do not use any tools.";
 pub(crate) enum WarmupKind {
     ClaudeCode,
     Agy,
+    Responses,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +92,16 @@ impl TargetKey {
 enum StoredRequest {
     Claude(Box<MessageRequest>),
     Agy(Value),
+    Responses(Box<ResponsesWarmupRequest>),
+}
+
+#[derive(Clone)]
+struct ResponsesWarmupRequest {
+    body: Value,
+    catalog_slug: String,
+    routing: Option<UpstreamRouting>,
+    headers: HeaderMap,
+    native_messages: Option<(MessageRequest, Value)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -179,7 +195,23 @@ enum WarmupRunResult {
     Deferred,
 }
 
+impl From<WarmupStreamSummary> for WarmupRunResult {
+    fn from(summary: WarmupStreamSummary) -> Self {
+        match summary.terminal {
+            WarmupTerminal::Completed => match summary.cache_read {
+                Some(0) => WarmupRunResult::CacheMiss,
+                Some(tokens) => WarmupRunResult::CacheRead(tokens),
+                None => WarmupRunResult::Unavailable(
+                    "provider did not report cache usage for the warmup".to_owned(),
+                ),
+            },
+            WarmupTerminal::Failed(error) => WarmupRunResult::Failed(error),
+        }
+    }
+}
+
 pub(crate) struct WarmupManager {
+    config: Arc<crate::config::GatewayConfig>,
     providers: Arc<ProviderRegistry>,
     upstream: Arc<UpstreamAccess>,
     cache_shapes: Arc<CacheShapeTracker>,
@@ -193,6 +225,12 @@ pub(crate) struct RealRequestGuard {
     generation: u64,
     started_at: Instant,
     completed: bool,
+}
+
+impl RealRequestGuard {
+    pub(crate) fn complete(&mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for RealRequestGuard {
@@ -220,17 +258,54 @@ impl Drop for AgyWarmupRunGuard {
 
 impl WarmupManager {
     pub(crate) fn new(
+        config: Arc<crate::config::GatewayConfig>,
         providers: Arc<ProviderRegistry>,
         upstream: Arc<UpstreamAccess>,
         cache_shapes: Arc<CacheShapeTracker>,
     ) -> Self {
         Self {
+            config,
             providers,
             upstream,
             cache_shapes,
             agy_warmup_active: AtomicBool::new(false),
             state: Mutex::new(WarmupState::default()),
         }
+    }
+
+    fn definition(&self, provider_id: &str) -> Option<&crate::provider::ProviderDefinition> {
+        self.config
+            .default_openai_provider()
+            .filter(|provider| provider.id == provider_id)
+            .or_else(|| {
+                self.providers
+                    .provider(provider_id)
+                    .map(crate::provider::ProviderRuntime::definition)
+            })
+    }
+
+    pub(crate) fn note_official(
+        self: &Arc<Self>,
+        body: &Value,
+        headers: &HeaderMap,
+    ) -> Option<RealRequestGuard> {
+        let definition = self.config.default_openai_provider()?;
+        if !definition
+            .cache_warmup_policy()
+            .is_some_and(|policy| policy.enabled)
+            || super::router::is_codex_thread_title(headers, body).unwrap_or_default()
+        {
+            return None;
+        }
+        let model = body.get("model")?.as_str()?;
+        let routing = super::stable_session_routing(headers, body).ok().flatten();
+        self.store_responses(
+            body,
+            (&definition.id, model, model),
+            routing.as_ref(),
+            headers,
+            None,
+        )
     }
 
     pub(crate) fn note_claude(
@@ -276,6 +351,67 @@ impl WarmupManager {
         )
     }
 
+    pub(crate) fn note_responses(
+        self: &Arc<Self>,
+        request: &ProviderResponseRequest<'_>,
+    ) -> Option<RealRequestGuard> {
+        self.store_responses(
+            request.body,
+            (
+                request.provider_id,
+                request.upstream_model_id,
+                request.catalog_slug,
+            ),
+            request.routing,
+            request.headers,
+            request.native_messages,
+        )
+    }
+
+    fn store_responses(
+        self: &Arc<Self>,
+        body: &Value,
+        (provider_id, model, catalog_slug): (&str, &str, &str),
+        routing: Option<&UpstreamRouting>,
+        request_headers: &HeaderMap,
+        native_messages: Option<&(MessageRequest, Value)>,
+    ) -> Option<RealRequestGuard> {
+        if body
+            .get("previous_response_id")
+            .is_some_and(|id| !id.is_null())
+        {
+            return None;
+        }
+        let started_at = Instant::now();
+        let mut headers = HeaderMap::new();
+        for name in [
+            "thread-id",
+            "session-id",
+            "session_id",
+            "x-session-id",
+            "anthropic-beta",
+        ] {
+            for value in request_headers.get_all(name) {
+                headers.append(name, value.clone());
+            }
+        }
+        let stored = StoredRequest::Responses(Box::new(ResponsesWarmupRequest {
+            body: body.clone(),
+            catalog_slug: catalog_slug.to_owned(),
+            routing: routing.cloned(),
+            headers,
+            native_messages: native_messages.cloned(),
+        }));
+        let key = TargetKey::new(
+            provider_id,
+            model.to_owned(),
+            WarmupKind::Responses,
+            routing.map(|routing| routing.session_id.as_str()),
+            &stored,
+        );
+        self.note(key, stored, None, None, started_at)
+    }
+
     fn note(
         self: &Arc<Self>,
         key: TargetKey,
@@ -285,9 +421,8 @@ impl WarmupManager {
         started_at: Instant,
     ) -> Option<RealRequestGuard> {
         let policy = self
-            .providers
-            .provider(&key.provider_id)
-            .and_then(|provider| provider.definition().cache_warmup_policy());
+            .definition(&key.provider_id)
+            .and_then(crate::provider::ProviderDefinition::cache_warmup_policy);
         let policy = policy.filter(|policy| policy.enabled);
         // Serialization can touch a large request body, so keep it out of the
         // shared warmup lock and skip it entirely when warmup is off.
@@ -361,11 +496,11 @@ impl WarmupManager {
         }
     }
 
-    pub(crate) fn track_real_stream(
+    pub(crate) fn track_real_stream<E: Send + 'static>(
         &self,
-        stream: ResponseStream,
+        stream: BoxStream<'static, Result<Bytes, E>>,
         guard: Option<RealRequestGuard>,
-    ) -> ResponseStream {
+    ) -> BoxStream<'static, Result<Bytes, E>> {
         if guard.is_none() {
             return stream;
         }
@@ -425,7 +560,11 @@ impl WarmupManager {
         statuses
     }
 
-    pub(crate) async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        executor: Arc<GatewayExecutor>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
         let mut tasks = JoinSet::new();
         loop {
             if *shutdown.borrow() {
@@ -444,13 +583,13 @@ impl WarmupManager {
                 break;
             }
             while tasks.try_join_next().is_some() {}
-            self.claim_due(&mut tasks);
+            self.claim_due(&executor, &mut tasks);
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
 
-    fn claim_due(self: &Arc<Self>, tasks: &mut JoinSet<()>) {
+    fn claim_due(self: &Arc<Self>, executor: &Arc<GatewayExecutor>, tasks: &mut JoinSet<()>) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut retired = Vec::new();
@@ -465,11 +604,10 @@ impl WarmupManager {
             if target.stopped_reason.is_some() {
                 continue;
             }
-            let provider = self.providers.provider(&key.provider_id);
+            let provider = self.definition(&key.provider_id);
             if provider.is_none_or(|provider| {
-                !provider.definition().enabled
+                !provider.enabled
                     || provider
-                        .definition()
                         .cache_warmup_policy()
                         .is_none_or(|policy| !policy.enabled)
             }) {
@@ -503,8 +641,9 @@ impl WarmupManager {
                 interval: target.interval,
             };
             let manager = Arc::clone(self);
+            let executor = Arc::clone(executor);
             let abort = tasks.spawn(async move {
-                manager.run_job(job).await;
+                manager.run_job(&executor, job).await;
             });
             target.abort = Some(abort);
         }
@@ -515,7 +654,7 @@ impl WarmupManager {
         }
     }
 
-    async fn run_job(self: Arc<Self>, job: WarmupJob) {
+    async fn run_job(self: Arc<Self>, executor: &GatewayExecutor, job: WarmupJob) {
         let _agy_guard = if job.kind == WarmupKind::Agy {
             if self
                 .agy_warmup_active
@@ -532,14 +671,74 @@ impl WarmupManager {
             None
         };
         let deadline = tokio::time::Instant::from_std(job.expires_at);
-        let result = match tokio::time::timeout_at(deadline, self.execute_job(&job)).await {
+        let result = match tokio::time::timeout_at(deadline, self.execute_job(executor, &job)).await
+        {
             Ok(result) => result,
             Err(_) => WarmupRunResult::Expired,
         };
         self.finish_job(job, result);
     }
 
-    async fn execute_job(&self, job: &WarmupJob) -> WarmupRunResult {
+    async fn execute_job(&self, executor: &GatewayExecutor, job: &WarmupJob) -> WarmupRunResult {
+        if let StoredRequest::Responses(request) = &job.request {
+            let mut body = request.body.clone();
+            if let Some(Value::String(input)) = body.get("input") {
+                body["input"] =
+                    serde_json::json!([{"type":"message","role":"user","content":input}]);
+            }
+            let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+                return WarmupRunResult::Failed("warmup request has no input array".to_owned());
+            };
+            input.push(serde_json::json!({
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": WARMUP_PROMPT}]
+            }));
+            body["stream"] = Value::Bool(true);
+            body["store"] = Value::Bool(false);
+            body["max_output_tokens"] = serde_json::json!(16);
+            if body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+            {
+                body["tool_choice"] = serde_json::json!("none");
+            }
+            let mut native_messages = request.native_messages.clone();
+            if let Some((native, original)) = native_messages.as_mut() {
+                native.tool_choice = Some(serde_json::json!({"type":"none"}));
+                original["tool_choice"] = serde_json::json!({"type":"none"});
+            }
+            let stream = if self
+                .config
+                .default_openai_provider()
+                .is_some_and(|provider| provider.id == job.key.provider_id)
+            {
+                executor
+                    .stream_official(&request.headers, body)
+                    .await
+                    .map(|(stream, _)| stream)
+            } else {
+                stream_provider_response(
+                    executor,
+                    ProviderResponseRequest {
+                        body: &mut body,
+                        catalog_slug: &request.catalog_slug,
+                        provider_id: &job.key.provider_id,
+                        upstream_model_id: &job.key.model,
+                        routing: request.routing.as_ref(),
+                        downstream_model: None,
+                        headers: &request.headers,
+                        native_messages: native_messages.as_ref(),
+                        authorized_control_plane: true,
+                    },
+                )
+                .await
+            };
+            return match stream {
+                Ok(stream) => WarmupRunResult::from(consume_warmup_stream(stream).await),
+                Err(error) => WarmupRunResult::Failed(error_text(error)),
+            };
+        }
         let Some(provider) = self.providers.provider(&job.key.provider_id) else {
             return WarmupRunResult::Failed("provider is no longer available".to_owned());
         };
@@ -656,16 +855,7 @@ impl WarmupManager {
         };
         let summary =
             consume_warmup_stream(observe_upstream_cache_usage(stream, observation)).await;
-        match summary.terminal {
-            WarmupTerminal::Completed => match summary.cache_read {
-                Some(0) => WarmupRunResult::CacheMiss,
-                Some(tokens) => WarmupRunResult::CacheRead(tokens),
-                None => WarmupRunResult::Unavailable(
-                    "provider did not report cache usage for the warmup".to_owned(),
-                ),
-            },
-            WarmupTerminal::Failed(error) => WarmupRunResult::Failed(error),
-        }
+        WarmupRunResult::from(summary)
     }
 
     fn finish_job(&self, job: WarmupJob, result: WarmupRunResult) {
@@ -779,6 +969,7 @@ impl WarmupKind {
         match self {
             Self::ClaudeCode => "claude_code",
             Self::Agy => "agy",
+            Self::Responses => "responses",
         }
     }
 }
@@ -906,7 +1097,10 @@ fn visit_cache_tokens(value: &Value, found: &mut Option<u64>) {
             for (name, value) in object {
                 if matches!(
                     name.as_str(),
-                    "cache_read_input_tokens" | "cachedContentTokenCount" | "cache_read_tokens"
+                    "cache_read_input_tokens"
+                        | "cachedContentTokenCount"
+                        | "cache_read_tokens"
+                        | "cached_tokens"
                 ) && let Some(tokens) = value.as_u64()
                 {
                     *found = Some(found.map_or(tokens, |current| current.max(tokens)));
@@ -1026,6 +1220,9 @@ fn serialized_len(request: &StoredRequest) -> usize {
     let value = match request {
         StoredRequest::Claude(request) => serde_json::to_vec(request),
         StoredRequest::Agy(request) => serde_json::to_vec(request),
+        StoredRequest::Responses(request) => {
+            serde_json::to_vec(&(&request.body, &request.native_messages))
+        }
     };
     value.map_or(MAX_REQUEST_BYTES.saturating_add(1), |bytes| bytes.len())
 }
@@ -1037,6 +1234,9 @@ fn session_key(session: Option<&str>, request: &StoredRequest) -> String {
     let serialized = match request {
         StoredRequest::Claude(request) => serde_json::to_vec(request),
         StoredRequest::Agy(request) => serde_json::to_vec(request),
+        StoredRequest::Responses(request) => {
+            serde_json::to_vec(&(&request.body, &request.native_messages))
+        }
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     serialized.unwrap_or_default().hash(&mut hasher);

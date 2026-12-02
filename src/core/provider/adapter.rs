@@ -16,6 +16,16 @@ pub(crate) trait ProviderAdapter: Send + Sync + std::fmt::Debug {
         None
     }
 
+    fn image_generation_path(&self, def: &ProviderDefinition) -> Option<String> {
+        let suffix = match def.protocol {
+            ProviderProtocol::OpenAiResponses => "/responses",
+            ProviderProtocol::OpenAiChat => "/chat/completions",
+            _ => return None,
+        };
+        let prefix = def.api_path.trim_end_matches('/').strip_suffix(suffix)?;
+        Some(format!("{prefix}/images/generations"))
+    }
+
     fn models_api_path<'a>(&self, def: &'a ProviderDefinition) -> Option<&'a str> {
         match &def.model_source {
             ProviderModelSource::OpenAiCompatible { path } => Some(path.as_str()),

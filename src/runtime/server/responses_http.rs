@@ -136,6 +136,11 @@ async fn forward_official_responses(
         .and_then(Value::as_str)
         .unwrap_or("official")
         .to_owned();
+    let real_request = if body.get("stream").and_then(Value::as_bool) == Some(false) {
+        None
+    } else {
+        state.gateway.warmup.note_official(&body, headers)
+    };
     let sent = state.gateway.send_official(headers, body).await?;
     let status = sent.response.status();
     let content_type = sent
@@ -156,6 +161,10 @@ async fn forward_official_responses(
         sent.response.bytes_stream(),
         sent.observation,
     );
+    let stream = state
+        .gateway
+        .warmup
+        .track_real_stream(futures_util::StreamExt::boxed(stream), real_request);
     let body = if sent.plaintext_collaboration {
         Body::from_stream(crate::gateway::map_openai_responses_sse(
             stream,

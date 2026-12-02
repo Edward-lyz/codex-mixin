@@ -18,7 +18,7 @@ Read this file at `__SKILL_PATH__` before acting. Do not search for another imag
 
 For image generation, always run `__PYTHON__ __SCRIPT_QUOTED__`. Do not call the built-in `image_gen` tool for generation: it bypasses Codex Mixin provider routing. Do not stop to ask for `OPENAI_API_KEY` or install Python packages.
 
-The CLI uses only the Python standard library and sends image requests through the local Codex Mixin gateway. Image generation uses the enabled provider marked for voice, automatic review, and other auxiliary tasks when that provider configures an image generation path. With no auxiliary provider selected, the gateway uses the official Codex image backend.
+The CLI uses only the Python standard library and sends image requests through the local Codex Mixin gateway. Image generation uses the enabled auxiliary provider's standard image endpoint when one is available. With no auxiliary provider selected, the gateway uses the official Codex image backend.
 
 Run `__PYTHON__ scripts/image_gen.py generate --prompt <prompt> --out <path>`. The image model is fixed to `gpt-image-2` and cannot be overridden. Optional arguments include `--n`, `--size`, `--quality`, `--background`, `--output-format`, `--force`, and `--dry-run`. Put final assets in the user's requested location, or in the current project when no location is specified. Report the generated file paths.
 

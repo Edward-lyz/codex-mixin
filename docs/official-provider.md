@@ -62,8 +62,8 @@ Login failure after credentials have been saved reports the failing stage and
 
 ## Scheduled allowance requests
 
-Each OpenAI account can send a short request at selected local times to start
-its allowance window. Scheduling is disabled by default. Choose a selected
+OpenAI and AGY providers can send a short request at selected local times to trigger
+its allowance window. Scheduling is disabled by default. Choose an enabled
 upstream model and one or more `HH:MM` times in the provider form, or run
 
 ```sh

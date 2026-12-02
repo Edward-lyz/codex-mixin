@@ -206,7 +206,7 @@ impl GatewayExecutor {
             "stream": true,
             "store": false
         });
-        let catalog_slug = format!("{}/{}", definition.id, model);
+        let catalog_slug = crate::provider::catalog_model_slug(model, &definition.id);
         let headers = HeaderMap::new();
         let request = tokio::time::timeout(self.config.request_timeout, async {
             let stream = if self
@@ -255,10 +255,7 @@ impl GatewayExecutor {
                     &error.to_string(),
                 )),
             ),
-            Some(Err(_)) => (
-                "timed_out",
-                Some("OpenAI quota warmup timed out".to_owned()),
-            ),
+            Some(Err(_)) => ("timed_out", Some("Quota warmup timed out".to_owned())),
             None => (
                 "cancelled",
                 Some("Gateway stopped during quota warmup".to_owned()),

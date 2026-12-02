@@ -243,7 +243,6 @@ pub(in crate::cli) async fn run(
             protocol: None,
             api_path: None,
             models_path: None,
-            image_generation_path: None,
             quota_url: None,
             quota_username,
             quota_workspace_id: None,

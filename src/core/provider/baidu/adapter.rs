@@ -20,6 +20,10 @@ impl ProviderAdapter for BaiduOneApiAdapter {
         (def.model_source == ProviderModelSource::BaiduOneApi).then_some("/v1/responses")
     }
 
+    fn image_generation_path(&self, _def: &ProviderDefinition) -> Option<String> {
+        Some("/v1/images/generations".to_owned())
+    }
+
     fn models_api_path<'a>(&self, def: &'a ProviderDefinition) -> Option<&'a str> {
         match &def.model_source {
             ProviderModelSource::BaiduOneApi => Some("/openapi/v2/available_models"),

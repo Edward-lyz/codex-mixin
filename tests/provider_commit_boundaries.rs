@@ -60,11 +60,7 @@ fn provider_update_persists_cache_and_quota_warmup() {
     let defaults = list_providers(directory.path(), &config_path);
     assert_eq!(
         listed_provider(&defaults, "agy")["cache_warmup"],
-        serde_json::json!({
-            "enabled": true,
-            "interval_seconds": 240,
-            "max_duration_seconds": 1200
-        })
+        serde_json::Value::Null
     );
     assert_eq!(
         listed_provider(&defaults, "openai-work")["quota_warmup"],
@@ -233,7 +229,7 @@ fn provider_update_persists_cache_and_quota_warmup() {
 }
 
 #[test]
-fn provider_update_rejects_cache_warmup_for_unsupported_preset() {
+fn provider_update_enables_cache_warmup_for_custom_provider() {
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("gateway.json");
     let mut custom = ProviderPreset::Custom.create("custom", "upstream-key");
@@ -260,14 +256,18 @@ fn provider_update_rejects_cache_warmup_for_unsupported_preset() {
         .env("CODEX_GATEWAY_CONFIG", &config_path)
         .output()
         .unwrap();
-    assert!(!output.status.success());
     assert!(
+        output.status.success(),
+        "{}",
         String::from_utf8_lossy(&output.stderr)
-            .contains("cache warmup is supported by AGY and Claude Code")
     );
 
     let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
-    assert_eq!(stored.providers[0].cache_warmup, None);
+    assert!(
+        stored.providers[0]
+            .cache_warmup
+            .is_some_and(|policy| policy.enabled)
+    );
 }
 
 #[test]

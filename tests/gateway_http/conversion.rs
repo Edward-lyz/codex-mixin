@@ -1959,7 +1959,7 @@ async fn preserves_namespaced_tool_call_for_codex_executor() {
 async fn custom_image_tool_calls_configured_upstream_generation_endpoint() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ImageTool).await;
     let mut config = test_config(upstream_url);
-    config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
+    config.providers[0].preset_id = Some("baidu-oneapi".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
@@ -2009,7 +2009,6 @@ async fn openai_chat_image_tool_calls_configured_upstream_generation_endpoint() 
     let (upstream_url, requests) = spawn_mock_openai_image_chat().await;
     let mut config = test_config(upstream_url);
     configure_openai_chat(&mut config, "/chat/completions");
-    config.providers[0].image_generation_path = Some("/images/generations".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
@@ -2053,7 +2052,7 @@ async fn auxiliary_provider_receives_unmarked_image_generation_requests() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ImageTool).await;
     let mut config = test_config(upstream_url);
     config.providers[0].auxiliary_model_upstream = true;
-    config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
+    config.providers[0].preset_id = Some("baidu-oneapi".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
@@ -2137,7 +2136,7 @@ async fn custom_image_tool_uses_official_backend_without_upstream_image_endpoint
 async fn custom_image_generation_endpoint_failure_is_explicit() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::ImageToolFailure).await;
     let mut config = test_config(upstream_url);
-    config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
+    config.providers[0].preset_id = Some("baidu-oneapi".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
@@ -2177,7 +2176,7 @@ async fn custom_image_generation_endpoint_failure_is_explicit() {
 async fn rejects_unknown_custom_image_route_marker_without_official_fallback() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ImageTool).await;
     let mut config = test_config(upstream_url);
-    config.providers[0].image_generation_path = Some("/v1/images/generations".to_owned());
+    config.providers[0].preset_id = Some("baidu-oneapi".to_owned());
     let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()

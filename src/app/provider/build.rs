@@ -29,7 +29,6 @@ pub struct AddProviderInput {
     pub protocol: Option<String>,
     pub api_path: Option<String>,
     pub models_path: Option<String>,
-    pub image_generation_path: Option<String>,
     pub quota_url: Option<String>,
     pub quota_username: Option<String>,
     pub quota_workspace_id: Option<String>,
@@ -63,8 +62,6 @@ pub struct UpdateProviderInput {
     pub protocol: Option<String>,
     pub api_path: Option<String>,
     pub models_path: Option<String>,
-    pub image_generation_path: Option<String>,
-    pub clear_image_generation: bool,
     pub quota_url: Option<String>,
     pub clear_quota: bool,
     pub quota_username: Option<String>,
@@ -233,9 +230,6 @@ pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvid
             .collect();
         provider.selected_models = models;
     }
-    if let Some(path) = input.image_generation_path {
-        provider.image_generation_path = Some(normalize_path("image generation path", path)?);
-    }
     if let Some(url) = input.quota_url {
         provider.quota_url = Some(normalize_base_url(url)?);
     }
@@ -375,12 +369,6 @@ pub fn update_provider_from_input(
             path: normalize_path("models path", path).map_err(before_commit)?,
         };
     }
-    if input.clear_image_generation {
-        provider.image_generation_path = None;
-    } else if let Some(path) = input.image_generation_path {
-        provider.image_generation_path =
-            Some(normalize_path("image generation path", path).map_err(before_commit)?);
-    }
     if input.clear_header_env {
         provider.request_policy.custom_headers_from_env.clear();
     }
@@ -440,9 +428,7 @@ fn apply_warmup_update(
         || input.cache_warmup_interval_seconds.is_some()
         || input.cache_warmup_max_duration_seconds.is_some()
     {
-        let mut policy = provider
-            .cache_warmup_policy()
-            .ok_or_else(|| anyhow::anyhow!("cache warmup is supported by AGY and Claude Code"))?;
+        let mut policy = provider.cache_warmup_policy().unwrap_or_default();
         if let Some(enabled) = input.cache_warmup {
             policy.enabled = enabled;
         }

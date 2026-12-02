@@ -1,9 +1,9 @@
 # Codex thread title routing
 
-On macOS, Windows, and Web, in a configured Provider's advanced options, enable **Codex 会话命名模型覆盖**
-below the review override, then choose one of that Provider's selected models.
+In **Settings > Framework Settings**, choose a provider and model under
+**Session naming model**.
 The review and session naming overrides work independently.
-Saving a mapping clears the mapping on other Providers. Disable the switch to
+Saving a mapping clears the mapping on other Providers. Choose **Off** to
 restore normal title routing. A disabled Provider does not route titles.
 
 Equivalent CLI commands, from the repository's built CLI or an installed build:

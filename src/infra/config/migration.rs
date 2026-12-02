@@ -19,7 +19,6 @@ struct LegacyStoredGatewayConfig {
     upstream_base_url: Option<String>,
     upstream_messages_path: Option<String>,
     upstream_models_path: Option<String>,
-    upstream_image_generation_path: Option<String>,
     upstream_api_key: Option<String>,
     gateway_api_key: Option<String>,
     quota_url: Option<String>,
@@ -56,7 +55,6 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         upgrade_agy_endpoint(&mut parsed);
         upgrade_opencode_go_quota_defaults(&mut parsed);
         upgrade_opencode_go_transport(&mut parsed);
-        upgrade_baidu_image_generation_defaults(&mut parsed);
         upgrade_aws_bedrock_model_source(&mut parsed);
         upgrade_aws_bedrock_sigv4_endpoint(&mut parsed);
         bootstrap_unrefreshed_selected_models(&mut parsed);
@@ -126,15 +124,6 @@ fn ensure_readable_config_version(version: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn upgrade_baidu_image_generation_defaults(config: &mut StoredGatewayConfig) {
-    for provider in &mut config.providers {
-        if provider.preset_id.as_deref() == Some("baidu-oneapi")
-            && provider.image_generation_path.is_none()
-        {
-            provider.image_generation_path = Some("/v1/images/generations".to_owned());
-        }
-    }
-}
 fn upgrade_aws_bedrock_model_source(config: &mut StoredGatewayConfig) {
     for provider in &mut config.providers {
         if provider.preset_id.as_deref() == Some("aws-bedrock")
@@ -469,10 +458,6 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
             path: normalize_legacy_path(path),
         };
     }
-    provider.image_generation_path = legacy
-        .upstream_image_generation_path
-        .filter(|path| !path.trim().is_empty())
-        .map(normalize_legacy_path);
     if let Some(quota_url) = legacy.quota_url.filter(|url| !url.trim().is_empty()) {
         provider.quota_url = Some(quota_url.trim().to_owned());
     }

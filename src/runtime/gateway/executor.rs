@@ -71,6 +71,7 @@ impl GatewayExecutor {
         context: Option<Arc<ContextEngine>>,
     ) -> Self {
         let warmup = Arc::new(super::warmup::WarmupManager::new(
+            Arc::clone(&config),
             Arc::clone(&providers),
             Arc::clone(&upstream),
             Arc::clone(&cache_shapes),
@@ -485,7 +486,9 @@ impl GatewayExecutor {
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         match &plan.target {
             UpstreamTarget::Official => {
+                let real_request = self.warmup.note_official(&body, headers);
                 let (stream, body) = self.stream_official(headers, body).await?;
+                let stream = self.warmup.track_real_stream(stream, real_request);
                 let stream = match plan.downstream_model.as_deref() {
                     Some(model) => rewrite_response_model(stream, model.to_owned()),
                     None => stream,

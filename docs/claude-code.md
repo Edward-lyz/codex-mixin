@@ -46,8 +46,8 @@ discovered from the gateway environment is stored on the discovered
 
 ## Cache warmup
 
-Claude Code and AGY providers enable cache warmup by default. After a real
-request completes, the gateway replays its prefix with a short request to
+Session keepalive is available per provider and is off by default. Once enabled,
+the gateway replays a successful request's prefix with a short request to
 reply `OK` every 240 seconds, for up to 1,200 seconds from the real request's
 start. Claude warmup uses a separate CLI conversation. Cache misses stop
 warmup until the next real request.

@@ -291,7 +291,6 @@ pub struct Provider {
     pub base_url: Option<String>,
     pub website_url: Option<String>,
     pub api_path: Option<String>,
-    pub image_generation_path: Option<String>,
     #[serde(default)]
     pub api_key_configured: bool,
     pub model_order: Option<String>,
@@ -360,7 +359,7 @@ pub struct ModelRefresh {
     pub interval_seconds: u64,
 }
 
-/// Background prompt-cache keepalive policy for AGY and Claude Code.
+/// Background prompt-cache keepalive policy for one provider.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct CacheWarmup {
     pub enabled: bool,
@@ -373,14 +372,14 @@ pub struct CacheWarmup {
 impl Default for CacheWarmup {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             interval_seconds: Some(240),
             max_duration_seconds: Some(1_200),
         }
     }
 }
 
-/// Scheduled allowance-window warmup for an OpenAI provider.
+/// Scheduled allowance-window warmup for an OpenAI or AGY provider.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct QuotaWarmup {
     pub enabled: bool,

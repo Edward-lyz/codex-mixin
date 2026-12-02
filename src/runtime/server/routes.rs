@@ -164,9 +164,9 @@ fn spawn_cache_warmup(
     state: &AppState,
     stopped: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let warmup = Arc::clone(&state.gateway.warmup);
+    let gateway = Arc::clone(&state.gateway);
     tokio::spawn(async move {
-        warmup.run(stopped).await;
+        Arc::clone(&gateway.warmup).run(gateway, stopped).await;
     })
 }
 

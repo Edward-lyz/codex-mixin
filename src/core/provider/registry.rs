@@ -55,8 +55,8 @@ impl ProviderRuntime {
             .map(|path| endpoint_url(&definition.base_url, path))
             .transpose()
             .with_context(|| format!("provider {} models URL", definition.id))?;
-        let image_generation_url = definition
-            .image_generation_path
+        let image_generation_url = adapter
+            .image_generation_path(&definition)
             .as_deref()
             .map(|path| endpoint_url(&definition.base_url, path))
             .transpose()

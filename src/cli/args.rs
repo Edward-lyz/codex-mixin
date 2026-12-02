@@ -689,7 +689,7 @@ pub(super) enum ProviderCommand {
     Add(AddProviderArgs),
     /// Update an existing provider.
     Update(UpdateProviderArgs),
-    /// Inspect cache keepwarm targets and scheduled OpenAI allowance requests.
+    /// Inspect session keepalive targets and scheduled OpenAI or AGY allowance requests.
     Warmup {
         #[arg(long)]
         json: bool,
@@ -763,8 +763,6 @@ pub(super) struct AddProviderArgs {
     #[arg(long, hide = true)]
     pub(super) models_path: Option<String>,
     #[arg(long)]
-    pub(super) image_generation_path: Option<String>,
-    #[arg(long)]
     pub(super) quota_url: Option<String>,
     #[arg(long, help = "Quota username; required by the baidu-oneapi preset")]
     pub(super) quota_username: Option<String>,
@@ -827,10 +825,6 @@ pub(super) struct UpdateProviderArgs {
     #[arg(long, hide = true)]
     pub(super) models_path: Option<String>,
     #[arg(long)]
-    pub(super) image_generation_path: Option<String>,
-    #[arg(long)]
-    pub(super) clear_image_generation: bool,
-    #[arg(long)]
     pub(super) quota_url: Option<String>,
     #[arg(long)]
     pub(super) clear_quota: bool,
@@ -885,14 +879,14 @@ pub(super) struct UpdateProviderArgs {
     /// Seconds between background model-list refreshes for this provider.
     #[arg(long, value_name = "SECONDS")]
     pub(super) model_refresh_interval_seconds: Option<u64>,
-    /// Keep the most recently used AGY or Claude Code prompt prefixes warm.
+    /// Keep recently used session prompt prefixes warm for this provider.
     #[arg(long, value_name = "BOOL")]
     pub(super) cache_warmup: Option<bool>,
     #[arg(long, value_name = "SECONDS")]
     pub(super) cache_warmup_interval_seconds: Option<u64>,
     #[arg(long, value_name = "SECONDS")]
     pub(super) cache_warmup_max_duration_seconds: Option<u64>,
-    /// Start an OpenAI allowance window with a brief scheduled request.
+    /// Start an OpenAI or AGY allowance window with a brief scheduled request.
     #[arg(long, value_name = "BOOL")]
     pub(super) quota_warmup: Option<bool>,
     #[arg(
@@ -930,7 +924,6 @@ impl From<AddProviderArgs> for AddProviderInput {
             protocol: args.protocol,
             api_path: args.api_path,
             models_path: args.models_path,
-            image_generation_path: args.image_generation_path,
             quota_url: args.quota_url,
             quota_username: args.quota_username,
             quota_workspace_id: args.quota_workspace_id,
@@ -966,8 +959,6 @@ impl From<UpdateProviderArgs> for UpdateProviderInput {
             protocol: args.protocol,
             api_path: args.api_path,
             models_path: args.models_path,
-            image_generation_path: args.image_generation_path,
-            clear_image_generation: args.clear_image_generation,
             quota_url: args.quota_url,
             clear_quota: args.clear_quota,
             quota_username: args.quota_username,

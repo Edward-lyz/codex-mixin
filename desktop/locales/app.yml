@@ -611,9 +611,6 @@ connection.protocol_auto:
 connection.api_path:
   en: "API path"
   zh-CN: "API 路径"
-connection.image_path:
-  en: "Image generation path"
-  zh-CN: "图像生成路径"
 connection.key_optional:
   en: "API Key (optional, local OAuth when empty)"
   zh-CN: "API Key（可选，留空使用本地 OAuth）"
@@ -651,14 +648,14 @@ connection.code_report:
   en: "Report code changes to OneAPI"
   zh-CN: "向 OneAPI 上报代码变更"
 connection.cache_warmup:
-  en: "Cache warmup"
-  zh-CN: "缓存预热"
+  en: "Session keepalive"
+  zh-CN: "会话保温"
 connection.cache_warmup_detail:
-  en: "Keeps the most recent AGY or Claude Code prompt prefix warm in the background."
-  zh-CN: "在后台保持最近一次 AGY 或 Claude Code 请求的前缀缓存。"
+  en: "Keeps the session prompt cache warm in the background."
+  zh-CN: "在后台维持会话的前缀缓存。"
 connection.cache_warmup_enabled_detail:
-  en: "Uses the last successful request for this provider."
-  zh-CN: "使用该服务商最近一次成功请求作为预热内容。"
+  en: "Uses the most recent successful request in each session."
+  zh-CN: "使用各会话最近一次成功请求。"
 connection.cache_warmup_interval:
   en: "Refresh interval (s)"
   zh-CN: "刷新间隔（秒）"
@@ -669,11 +666,11 @@ connection.cache_warmup_duration:
   en: "Keep alive (s)"
   zh-CN: "保持时长（秒）"
 connection.quota_warmup:
-  en: "Quota warmup"
-  zh-CN: "额度预热"
+  en: "Scheduled quota request"
+  zh-CN: "定时触发额度"
 connection.quota_warmup_detail:
-  en: "Starts an OpenAI allowance window with a short scheduled request."
-  zh-CN: "按计划发送一次短请求，提前启动 OpenAI 额度窗口。"
+  en: "Sends a short request on schedule to start the provider's allowance window."
+  zh-CN: "按计划发送短请求，触发服务商的额度窗口。"
 connection.quota_warmup_enabled_detail:
   en: "Runs once at each local time while the gateway is active."
   zh-CN: "网关运行时，在每个本地时间点执行一次。"
@@ -1277,6 +1274,12 @@ settings.autostart_detail:
 settings.backup:
   en: "Backup"
   zh-CN: "配置备份"
+settings.framework:
+  en: "Framework settings"
+  zh-CN: "框架设置"
+settings.model_override_off:
+  en: "Off · Codex default"
+  zh-CN: "关闭 · 使用 Codex 默认模型"
 settings.backup_detail:
   en: "Backups are Base64 text, not encryption. Keep them private."
   zh-CN: "备份是 Base64 文本，并非加密，请妥善保管。"

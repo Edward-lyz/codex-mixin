@@ -112,7 +112,6 @@ pub(crate) fn redacted_providers(
                     "region": aws.region,
                     "service": aws.service,
                 })),
-                "image_generation_path": provider.image_generation_path,
                 "quota_url": provider.quota_url,
                 "quota_username": provider.quota_username,
                 "quota_workspace_id": provider.quota_workspace_id,

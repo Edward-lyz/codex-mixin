@@ -181,6 +181,7 @@ async fn handle_official_ws_request(
                 return Ok(());
             }
         };
+    let mut real_request;
     let observation = {
         if let Some(continuation) = request_history.as_mut() {
             let original_input = std::mem::replace(
@@ -190,6 +191,11 @@ async fn handle_official_ws_request(
             let previous_response_id = body
                 .as_object_mut()
                 .and_then(|request| request.remove("previous_response_id"));
+            real_request = context
+                .state
+                .gateway
+                .warmup
+                .note_official(&body, context.headers);
             let observation = context
                 .state
                 .gateway
@@ -204,6 +210,11 @@ async fn handle_official_ws_request(
             }
             observation?
         } else {
+            real_request = context
+                .state
+                .gateway
+                .warmup
+                .note_official(&body, context.headers);
             context
                 .state
                 .gateway
@@ -219,6 +230,11 @@ async fn handle_official_ws_request(
         &mut usage_observer,
     )
     .await?;
+    if context.official_state.is_some()
+        && let Some(guard) = &mut real_request
+    {
+        guard.complete();
+    }
     if let Some((error, response_id)) = request_error {
         *context.official_state = None;
         tracing::warn!(model, error = %error, "official responses websocket request failed");
