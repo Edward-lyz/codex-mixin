@@ -125,26 +125,8 @@ pub(super) async fn generate(
             .into_response());
     }
     let route = state.gateway.resolve_model_route(model).await?;
-    let stream = if let ResolvedModelRoute::Official {
-        endpoint,
-        upstream_model_id,
-    } = route
-    {
-        state
-            .gateway
-            .stream(
-                RequestPlan::official(
-                    endpoint,
-                    upstream_model_id,
-                    converted,
-                    Some(model.to_owned()),
-                )?,
-                &headers,
-            )
-            .await?
-    } else {
-        super::responses_http::stream_custom_responses(&state, &headers, converted, route).await?
-    };
+    let stream =
+        super::responses_http::stream_custom_responses(&state, &headers, converted, route).await?;
     if !streaming {
         let collected = crate::gateway::collect_response_stream(stream).await?;
         return Ok(Json(inbound::from_collected(collected, model)?).into_response());

@@ -9,7 +9,7 @@ use futures_util::{StreamExt, TryFutureExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{FusionMode, FusionProfile, OFFICIAL_MODEL_PREFIX};
+use crate::config::{FusionMode, FusionProfile};
 use crate::error::GatewayError;
 use crate::gateway::{GatewayExecutor, RequestPlan, UpstreamRouting, collect_response_stream};
 use crate::protocol::ResponseStream;

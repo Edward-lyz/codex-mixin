@@ -28,17 +28,11 @@ pub(super) async fn responses(
             return super::compact::compact_custom_provider_for_model(body, &requested_model);
         }
     }
-    if let ResolvedModelRoute::Official {
-        endpoint,
-        upstream_model_id,
-    } = route
+    if let Some((endpoint, upstream_model_id)) = route.native_responses()
+        && !state.gateway.plan_required(&body, &route)
     {
-        if state.gateway.plan_required(&body) {
-            let plan = RequestPlan::official(endpoint, upstream_model_id, body, None)?;
-            return sse_response(state.gateway.stream(plan, &headers).await?);
-        }
         let (body, _) = crate::images::normalize_provider_images_blocking(body).await?;
-        return forward_official_responses(&state, &endpoint, &upstream_model_id, &headers, body)
+        return forward_official_responses(&state, endpoint, upstream_model_id, &headers, body)
             .await;
     }
     let stream = stream_custom_responses(&state, &headers, body, route).await?;
@@ -47,9 +41,6 @@ pub(super) async fn responses(
 
 fn log_responses_route(requested_model: &str, route: &ResolvedModelRoute) {
     match &route {
-        ResolvedModelRoute::Official { .. } => {
-            tracing::info!(catalog_slug = %requested_model, route = "official", "routing responses request");
-        }
         ResolvedModelRoute::Fusion { profile_id } => {
             tracing::info!(
                 catalog_slug = %requested_model,
@@ -83,7 +74,6 @@ pub(super) async fn stream_custom_responses(
     let provider_routing = crate::gateway::stable_session_routing(headers, &body)?;
     let downstream_model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     match route {
-        ResolvedModelRoute::Official { .. } => unreachable!("official route returned above"),
         provider_route @ ResolvedModelRoute::Provider { .. } => {
             let plan =
                 RequestPlan::from_route(provider_route, body, provider_routing, downstream_model)?;
@@ -166,12 +156,18 @@ async fn forward_official_responses(
         sent.response.bytes_stream(),
         sent.observation,
     );
-    let body = if sent.plaintext_collaboration {
+    let body = if model != upstream_model_id && content_type.starts_with("application/json") {
+        let mut response = super::request_body::parse_json(Body::from_stream(stream)).await?;
+        if let Some(response_model) = response.get_mut("model") {
+            *response_model = Value::String(model);
+        }
+        Body::from(response.to_string())
+    } else if sent.plaintext_collaboration || model != upstream_model_id {
         Body::from_stream(crate::gateway::map_openai_responses_sse(
             stream,
-            model.clone(),
+            upstream_model_id.to_owned(),
             model,
-            true,
+            sent.plaintext_collaboration,
         ))
     } else {
         Body::from_stream(stream)

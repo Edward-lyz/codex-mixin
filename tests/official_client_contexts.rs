@@ -158,7 +158,10 @@ async fn official_contexts_reach_clients() {
     .unwrap();
     fs::write(
         directory.path().join("official-models.json"),
-        serde_json::to_vec(&json!({"models":[{
+        serde_json::to_vec(&json!({
+            "codex_mixin_source":"https://chatgpt.com/backend-api/codex/models",
+            "codex_mixin_account_id":"account-1",
+            "models":[{
             "slug":"gpt-test", "display_name":"GPT Test",
             "context_window":272000, "max_context_window":1050000
         }]}))

@@ -90,16 +90,24 @@ impl CatalogService {
     }
 
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
-        let mut models = self.provider_models();
+        let mut models = self.provider_models()?;
         self.web_search_capabilities.annotate_models(&mut models);
         self.append_fusion_models(&mut models);
         Ok(models)
     }
 
-    fn provider_models(&self) -> Vec<ModelInfo> {
+    fn provider_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
         let mut models = Vec::new();
         for provider in self.providers.providers() {
-            for upstream_model_id in &provider.definition().selected_models {
+            let selected = if provider.definition().is_default_account_binding() {
+                super::official_models::selected_official_models(&self.config)?
+                    .into_iter()
+                    .map(|model| model.id)
+                    .collect()
+            } else {
+                provider.definition().effective_selected_models()
+            };
+            for upstream_model_id in &selected {
                 let slug = catalog_model_slug(upstream_model_id, provider.id());
                 let Some(resolved) = self.providers.resolve(&slug) else {
                     continue;
@@ -141,13 +149,13 @@ impl CatalogService {
                 });
             }
         }
-        models
+        Ok(models)
     }
 
     pub(crate) async fn antigravity_models(&self) -> Result<Vec<Value>, GatewayError> {
         // Antigravity Desktop allocates up to 32 entries for gateway models.
         const MODEL_LIMIT: usize = 32;
-        let mut models = self.provider_models();
+        let mut models = self.provider_models()?;
         if models.len() < MODEL_LIMIT {
             let config = Arc::clone(&self.config);
             let official = tokio::task::spawn_blocking(move || {

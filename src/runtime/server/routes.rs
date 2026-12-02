@@ -190,6 +190,12 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     let mut healthy = 0;
     let mut degraded = 0;
     for provider in state.providers.providers() {
+        if provider.definition().is_default_account_binding()
+            && crate::catalog::official_models::default_account_ready(&state.config)
+        {
+            healthy += 1;
+            continue;
+        }
         match provider.definition().readiness().status {
             crate::provider::ProviderReadinessStatus::Healthy => healthy += 1,
             crate::provider::ProviderReadinessStatus::Degraded => degraded += 1,

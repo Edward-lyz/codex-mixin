@@ -32,20 +32,16 @@ pub(super) async fn messages_body(
         .to_owned();
     let requested_model = requested_model.as_str();
     let route = state.gateway.resolve_model_route(requested_model).await?;
-    if let ResolvedModelRoute::Official {
-        endpoint,
-        upstream_model_id,
-    } = route
-    {
+    if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;
         let responses_body = crate::protocol::anthropic_compat::message_request_to_responses(
             &request,
             requested_model,
         )?;
-        let plan = RequestPlan::official(
-            endpoint,
-            upstream_model_id,
+        let plan = RequestPlan::from_route(
+            route,
             responses_body,
+            None,
             Some(requested_model.to_owned()),
         )?;
         return responses_compatible_message(

@@ -87,17 +87,16 @@ async fn route_responses_ws(
             official_state: &mut official_state,
             custom_state: &mut custom_state,
         };
-        if let Ok(ResolvedModelRoute::Official {
-            endpoint,
-            upstream_model_id,
-        }) = state
+        if let Ok(route) = state
             .gateway
             .resolve_responses_route(&model, &headers, &body)
             .await
-            && !state.gateway.plan_required(&body)
+            && let Some((endpoint, upstream_model_id)) = route.native_responses()
+            && !state.gateway.plan_required(&body, &route)
         {
-            body["model"] = Value::String(upstream_model_id.clone());
-            handle_official_ws_request(&mut context, &endpoint, body, &upstream_model_id).await?;
+            body["model"] = Value::String(upstream_model_id.to_owned());
+            handle_official_ws_request(&mut context, endpoint, body, (upstream_model_id, &model))
+                .await?;
             continue;
         }
 
@@ -157,8 +156,9 @@ async fn handle_official_ws_request(
     context: &mut ResponsesWsContext<'_>,
     endpoint: &crate::upstream::BoundResponsesEndpoint,
     body: Value,
-    model: &str,
+    models: (&str, &str),
 ) -> anyhow::Result<()> {
+    let (model, _) = models;
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let body = crate::upstream::normalize_official_responses_body(body)?;
     let (mut body, _) = crate::images::normalize_provider_images_blocking(body).await?;
@@ -230,7 +230,7 @@ async fn handle_official_ws_request(
         endpoint,
         session,
         &mut body,
-        model,
+        models,
         &mut request_history,
         &mut usage_observer,
     )

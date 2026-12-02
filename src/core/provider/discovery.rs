@@ -675,14 +675,17 @@ pub fn apply_discovered_models(
         .iter()
         .map(|model| model.id.as_str())
         .collect::<HashSet<_>>();
-    if provider.preset_id.as_deref() != Some("agy") {
+    let preserve_selection = provider.is_default_account_binding()
+        || provider.model_selection == super::ModelSelectionMode::All;
+    if provider.preset_id.as_deref() != Some("agy") && !preserve_selection {
         provider
             .model_context_overrides
             .retain(|model, _| available_models.contains(model.as_str()));
     }
     let first_successful_refresh = provider.models_refreshed_at_ms.is_none();
     let mut changes = ModelDiscoveryChanges::default();
-    if first_successful_refresh
+    if !preserve_selection
+        && first_successful_refresh
         && (provider.preset_id.as_deref() != Some("agy") || provider.selected_models.is_empty())
     {
         provider.selected_models = models
@@ -717,12 +720,13 @@ pub fn apply_discovered_models(
             })
             .map(|model| model.id.clone())
             .collect();
-        if provider.preset_id.as_deref() != Some("agy") {
+        if provider.preset_id.as_deref() != Some("agy") && !preserve_selection {
             provider
                 .selected_models
                 .retain(|model| available_models.contains(model.as_str()));
         }
-        if provider.preset_id.as_deref() != Some("agy")
+        if !preserve_selection
+            && provider.preset_id.as_deref() != Some("agy")
             && !changes.added.is_empty()
             && changes.added.len() < AUTO_SELECT_NEW_MODEL_LIMIT
         {

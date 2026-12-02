@@ -70,8 +70,52 @@ impl AppState {
         let context_database = crate::context::database_path_with(&env_lookup)?;
         let context_database =
             (config.context.enabled || context_database.exists()).then_some(context_database);
+        let mut runtime_providers = config.providers.clone();
+        if let Some(default) = config.default_openai_provider() {
+            let mut default = default.clone();
+            for model in crate::catalog::official_models::selected_official_models(&config)? {
+                if !default
+                    .cached_models
+                    .iter()
+                    .any(|cached| cached.id == model.id)
+                {
+                    default.cached_models.push(model);
+                }
+            }
+            let legacy_references = config
+                .failover_routes
+                .iter()
+                .flat_map(crate::config::FailoverRoute::models)
+                .chain(config.fusion_profiles.iter().flat_map(|profile| {
+                    profile
+                        .panel_models
+                        .iter()
+                        .chain([&profile.judge_model, &profile.final_model])
+                        .chain(profile.time_routes.iter().map(|route| &route.model))
+                }))
+                .filter_map(|reference| {
+                    reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
+                });
+            // Explicit legacy selections and route references are addressable
+            // during cold start, independently of the published catalogue.
+            let legacy_models: Vec<&str> = match default.model_selection {
+                crate::provider::ModelSelectionMode::Selected => {
+                    default.selected_models.iter().map(String::as_str).collect()
+                }
+                crate::provider::ModelSelectionMode::All => legacy_references.collect(),
+            };
+            for id in legacy_models {
+                if !default.cached_models.iter().any(|model| model.id == id) {
+                    default.cached_models.push(crate::provider::ProviderModel {
+                        id: id.to_owned(),
+                        ..Default::default()
+                    });
+                }
+            }
+            runtime_providers.push(default);
+        }
         let providers = Arc::new(ProviderRegistry::new_with_env(
-            config.providers.clone(),
+            runtime_providers,
             env_lookup,
         )?);
         crate::config::validate_fusion_model_references(&config.fusion_profiles, &providers)?;

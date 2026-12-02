@@ -49,10 +49,11 @@ pub(super) async fn proxy_official_ws_request(
     endpoint: &BoundResponsesEndpoint,
     session: Option<String>,
     body: &mut Value,
-    model: &str,
+    models: (&str, &str),
     request_history: &mut Option<OfficialWebSocketState>,
     usage_observer: &mut Option<crate::gateway::UpstreamCacheObserver>,
 ) -> anyhow::Result<Option<(anyhow::Error, Option<String>)>> {
+    let (model, downstream_model) = models;
     let mut retry_available = true;
     loop {
         if context.official_socket.is_none()
@@ -94,6 +95,7 @@ pub(super) async fn proxy_official_ws_request(
             context.state.config.request_timeout,
             usage_observer.as_mut(),
             plaintext_collaboration,
+            downstream_model,
         )
         .await;
         collaboration::restore_request(body, saved);
@@ -220,6 +222,7 @@ async fn proxy_official_responses_ws(
     idle_timeout: Duration,
     mut usage_observer: Option<&mut crate::gateway::UpstreamCacheObserver>,
     plaintext_collaboration: bool,
+    downstream_model: &str,
 ) -> Result<OfficialWebSocketResponse, OfficialWebSocketRequestError> {
     tokio::time::timeout(
         idle_timeout,
@@ -287,6 +290,13 @@ async fn proxy_official_responses_ws(
             && let Some(observer) = usage_observer.as_deref_mut()
         {
             observer.observe_value(event);
+        }
+        if body["model"].as_str() != Some(downstream_model)
+            && let Some(event) = event.as_mut()
+            && let Some(model) = event.pointer_mut("/response/model")
+        {
+            *model = Value::String(downstream_model.to_owned());
+            message = TungsteniteMessage::Text(event.to_string().into());
         }
         if response_id.is_none() {
             response_id = event
@@ -358,7 +368,7 @@ async fn proxy_official_responses_ws(
                     Some(AxumWsMessage::Text(
                         crate::protocol::sse::response_failed_payload_with_error(
                             response_id.clone(),
-                            body.get("model").and_then(Value::as_str),
+                            Some(downstream_model),
                             error,
                         )
                         .to_string()

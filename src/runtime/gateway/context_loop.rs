@@ -166,17 +166,11 @@ impl ContextRun {
             plan.native_messages.is_some(),
         );
         let (first, _) = executor.send_round(&mut plan, &headers).await?;
-        let cache_metrics_available = match &plan.target {
-            super::plan::UpstreamTarget::Official { .. } => true,
-            super::plan::UpstreamTarget::Provider {
-                provider_id,
-                upstream_model_id,
-                ..
-            } => executor
+        let cache_metrics_available = plan.target.native_responses.is_some()
+            || executor
                 .cache_shapes
                 .usage()
-                .cache_metrics_available(provider_id, upstream_model_id),
-        };
+                .cache_metrics_available(&plan.target.provider_id, &plan.target.upstream_model_id);
         let turn_engine = Arc::clone(&self.engine);
         let turn_session = self.session.clone();
         let window_tokens = self.window_tokens;

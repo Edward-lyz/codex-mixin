@@ -244,6 +244,10 @@ fn test_config(official_responses_url: String, codex_auth_path: PathBuf) -> Gate
     ));
     default_provider.model_selection = ModelSelectionMode::All;
     default_provider.selected_models.clear();
+    default_provider.cached_models = vec![ProviderModel {
+        id: "gpt-5.5".to_owned(),
+        ..Default::default()
+    }];
     config.default_openai_provider = Some(default_provider);
     config
 }

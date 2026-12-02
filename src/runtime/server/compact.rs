@@ -39,9 +39,10 @@ pub(super) async fn compact(
         .and_then(Value::as_str)
         .ok_or_else(|| GatewayError::BadRequest("compact request missing model".to_owned()))?;
     match state.gateway.resolve_model_route(model).await? {
-        ResolvedModelRoute::Official {
-            endpoint,
+        ResolvedModelRoute::Provider {
+            native_responses: Some(endpoint),
             upstream_model_id,
+            ..
         } => forward_official_compact(&state, &endpoint, &upstream_model_id, &headers, body).await,
         ResolvedModelRoute::Provider { .. } => compact_custom_provider(body),
         ResolvedModelRoute::Fusion { profile_id } => {
@@ -65,9 +66,10 @@ async fn compact_fusion(
         .ok_or_else(|| GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}")))?;
     body["model"] = Value::String(final_model.clone());
     match state.gateway.resolve_model_route(&final_model).await? {
-        ResolvedModelRoute::Official {
-            endpoint,
+        ResolvedModelRoute::Provider {
+            native_responses: Some(endpoint),
             upstream_model_id,
+            ..
         } => forward_official_compact(state, &endpoint, &upstream_model_id, headers, body).await,
         ResolvedModelRoute::Provider { .. } => compact_custom_provider(body),
         ResolvedModelRoute::Fusion { .. } => Err(GatewayError::BadRequest(
@@ -307,8 +309,9 @@ pub(super) async fn prepare_v2_custom_compaction(
     route: &ResolvedModelRoute,
 ) -> Result<bool, GatewayError> {
     match route {
-        ResolvedModelRoute::Official { .. } => Ok(false),
-        ResolvedModelRoute::Provider { .. } => Ok(true),
+        ResolvedModelRoute::Provider {
+            native_responses, ..
+        } => Ok(native_responses.is_none()),
         ResolvedModelRoute::Fusion { profile_id } => {
             let final_model = state
                 .config
@@ -320,8 +323,14 @@ pub(super) async fn prepare_v2_custom_compaction(
                     GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}"))
                 })?;
             match state.gateway.resolve_model_route(&final_model).await? {
-                ResolvedModelRoute::Official { .. } => Ok(false),
-                ResolvedModelRoute::Provider { .. } => {
+                ResolvedModelRoute::Provider {
+                    native_responses: Some(_),
+                    ..
+                } => Ok(false),
+                ResolvedModelRoute::Provider {
+                    native_responses: None,
+                    ..
+                } => {
                     body["model"] = Value::String(final_model);
                     Ok(true)
                 }
