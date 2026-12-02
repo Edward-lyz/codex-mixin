@@ -15,10 +15,9 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use super::{GatewayExecutor, RequestPlan, UpstreamTarget};
+use super::{GatewayExecutor, RequestPlan, ResolvedModelRoute};
 use crate::config::{
-    FailoverActivity, FailoverRoute, FailoverSwitch, OFFICIAL_MODEL_PREFIX, load_failover_activity,
-    save_failover_activity,
+    FailoverActivity, FailoverRoute, FailoverSwitch, load_failover_activity, save_failover_activity,
 };
 use crate::error::GatewayError;
 use crate::protocol::ResponseStream;
@@ -29,27 +28,16 @@ const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STATUS_ITEM_ID: &str = "failover_status";
 
-/// Model reference of the plan in failover-route format.
-fn source_reference(plan: &RequestPlan) -> Option<String> {
-    match &plan.target {
-        UpstreamTarget::Provider { catalog_slug, .. } => Some(catalog_slug.clone()),
-        UpstreamTarget::Official {
-            upstream_model_id, ..
-        } => Some(format!("{OFFICIAL_MODEL_PREFIX}{upstream_model_id}")),
-    }
-}
-
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
-    plan: &RequestPlan,
+    executor: &GatewayExecutor,
+    provider_id: &str,
+    upstream_model_id: &str,
+    requested: Option<&str>,
 ) -> Option<&'a FailoverRoute> {
     if routes.is_empty() {
         return None;
     }
-    let requested = plan
-        .downstream_model
-        .as_deref()
-        .or_else(|| plan.body.get("model").and_then(Value::as_str));
     if let Some(id) = requested.and_then(|model| {
         model
             .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
@@ -57,23 +45,14 @@ pub(super) fn route_for<'a>(
     }) {
         return routes.iter().find(|route| route.id.as_deref() == Some(id));
     }
-    let source = source_reference(plan)?;
-    routes
-        .iter()
-        .find(|route| route.id.is_none() && route.source == source)
-}
-
-pub(super) fn official_route_configured(routes: &[FailoverRoute], body: &Value) -> bool {
-    body.get("model")
-        .and_then(Value::as_str)
-        .is_some_and(|model| {
-            routes.iter().any(|route| {
-                route.source.starts_with(OFFICIAL_MODEL_PREFIX)
-                    && (route.entry_model() == model
-                        || (route.id.is_none()
-                            && route.source == format!("{OFFICIAL_MODEL_PREFIX}{model}")))
-            })
-        })
+    routes.iter().find(|route| {
+        route.id.is_none()
+            && matches!(
+                executor.resolve_model_reference(&route.source),
+                Ok(ResolvedModelRoute::Provider { provider_id: source, upstream_model_id: model, .. })
+                    if source == provider_id && model == upstream_model_id
+            )
+    })
 }
 
 /// Settle one attempt. The last model passes through as is; earlier models
@@ -213,37 +192,30 @@ pub(super) fn fallback_plan(
         .downstream_model
         .clone()
         .or_else(|| body.get("model").and_then(Value::as_str).map(str::to_owned));
-    if let Some(model) = fallback.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+    let route = executor.resolve_model_reference(fallback)?;
+    let routing = super::stable_session_routing(headers, &body)?;
+    let native = if let Some((_, model)) = route.native_responses() {
         body["model"] = Value::String(model.to_owned());
         body["store"] = Value::Bool(false);
         if let Some(fields) = body.as_object_mut() {
             fields.remove("max_output_tokens");
         }
-        return RequestPlan::official(
-            executor.default_responses_endpoint()?,
-            model.to_owned(),
-            body,
-            downstream_model,
-        );
-    }
-    let routing = super::stable_session_routing(headers, &body)?;
-    let resolved = executor.resolved_provider_model(fallback)?;
-    let native = primary.native_messages.clone().filter(|_| {
-        resolved
-            .provider
-            .endpoint_for_model(resolved.upstream_model_id)
-            .protocol
-            == crate::provider::ProviderProtocol::AnthropicMessages
-    });
-    body["model"] = Value::String(fallback.to_owned());
-    let mut plan = RequestPlan::provider(
-        fallback.to_owned(),
-        resolved.provider.id().to_owned(),
-        resolved.upstream_model_id.to_owned(),
-        body,
-        routing,
-        downstream_model,
-    )?;
+        None
+    } else {
+        body["model"] = Value::String(fallback.to_owned());
+        primary.native_messages.clone().filter(|_| {
+            executor
+                .resolved_provider_model(fallback)
+                .is_ok_and(|resolved| {
+                    resolved
+                        .provider
+                        .endpoint_for_model(resolved.upstream_model_id)
+                        .protocol
+                        == crate::provider::ProviderProtocol::AnthropicMessages
+                })
+        })
+    };
+    let mut plan = RequestPlan::from_route(route, body, routing, downstream_model)?;
     plan.native_messages = native;
     Ok(plan)
 }

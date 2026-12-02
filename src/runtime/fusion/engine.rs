@@ -1,7 +1,6 @@
 use super::analysis::*;
 use super::prompts::*;
 use super::render::*;
-use super::routing::{FusionModelProvider, resolve_fusion_model};
 use super::types::*;
 use super::*;
 
@@ -482,33 +481,16 @@ fn fusion_request_plan(
     routing: Option<&UpstreamRouting>,
     downstream_model: Option<String>,
 ) -> Result<RequestPlan, GatewayError> {
-    let (provider, model) = resolve_fusion_model(model_reference);
-    body["model"] = Value::String(model.clone());
-    match provider {
-        FusionModelProvider::Official => {
-            body["store"] = Value::Bool(false);
-            body.as_object_mut()
-                .expect("responses request must be an object")
-                .remove("max_output_tokens");
-            RequestPlan::official(
-                executor.default_responses_endpoint()?,
-                model,
-                body,
-                downstream_model,
-            )
-        }
-        FusionModelProvider::Provider => {
-            let resolved = executor.resolved_provider_model(&model)?;
-            RequestPlan::provider(
-                model,
-                resolved.provider.id().to_owned(),
-                resolved.upstream_model_id.to_owned(),
-                body,
-                routing.cloned(),
-                downstream_model,
-            )
+    let route = executor.resolve_model_reference(model_reference)?;
+    body["model"] = Value::String(model_reference.to_owned());
+    if let Some((_, model)) = route.native_responses() {
+        body["model"] = Value::String(model.to_owned());
+        body["store"] = Value::Bool(false);
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("max_output_tokens");
         }
     }
+    RequestPlan::from_route(route, body, routing.cloned(), downstream_model)
 }
 
 fn restore_request_field(body: &mut Value, field: &str, original: Option<Value>) {

@@ -6,17 +6,12 @@ use crate::gateway::UpstreamRouting;
 use crate::upstream::BoundResponsesEndpoint;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum UpstreamTarget {
-    Official {
-        endpoint: BoundResponsesEndpoint,
-        upstream_model_id: String,
-    },
-    Provider {
-        catalog_slug: String,
-        provider_id: String,
-        upstream_model_id: String,
-        routing: Option<UpstreamRouting>,
-    },
+pub(crate) struct UpstreamTarget {
+    pub(crate) catalog_slug: String,
+    pub(crate) provider_id: String,
+    pub(crate) upstream_model_id: String,
+    pub(crate) routing: Option<UpstreamRouting>,
+    pub(crate) native_responses: Option<Box<BoundResponsesEndpoint>>,
 }
 
 #[derive(Clone, Debug)]
@@ -36,22 +31,17 @@ impl RequestPlan {
     ) -> Result<Self, GatewayError> {
         require_streaming(&body)?;
         let target = match route {
-            ResolvedModelRoute::Official {
-                endpoint,
-                upstream_model_id,
-            } => UpstreamTarget::Official {
-                endpoint,
-                upstream_model_id,
-            },
             ResolvedModelRoute::Provider {
                 catalog_slug,
                 provider_id,
                 upstream_model_id,
-            } => UpstreamTarget::Provider {
+                native_responses,
+            } => UpstreamTarget {
                 catalog_slug,
                 provider_id,
                 upstream_model_id,
                 routing,
+                native_responses,
             },
             ResolvedModelRoute::Fusion { profile_id } => {
                 return Err(GatewayError::BadRequest(format!(
@@ -61,24 +51,6 @@ impl RequestPlan {
         };
         Ok(Self {
             target,
-            body,
-            downstream_model,
-            native_messages: None,
-        })
-    }
-
-    pub(crate) fn official(
-        endpoint: BoundResponsesEndpoint,
-        upstream_model_id: String,
-        body: Value,
-        downstream_model: Option<String>,
-    ) -> Result<Self, GatewayError> {
-        require_streaming(&body)?;
-        Ok(Self {
-            target: UpstreamTarget::Official {
-                endpoint,
-                upstream_model_id,
-            },
             body,
             downstream_model,
             native_messages: None,
@@ -95,11 +67,12 @@ impl RequestPlan {
     ) -> Result<Self, GatewayError> {
         require_streaming(&body)?;
         Ok(Self {
-            target: UpstreamTarget::Provider {
+            target: UpstreamTarget {
                 catalog_slug,
                 provider_id,
                 upstream_model_id,
                 routing,
+                native_responses: None,
             },
             body,
             downstream_model,

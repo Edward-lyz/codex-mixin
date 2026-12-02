@@ -192,7 +192,8 @@ fn ensure_refresh_snapshot(
     anyhow::ensure!(
         current.base_url == snapshot.base_url
             && current.model_source == snapshot.model_source
-            && current.auth == snapshot.auth,
+            && current.auth == snapshot.auth
+            && current.oauth == snapshot.oauth,
         "provider {id} discovery settings changed during refresh; retry"
     );
     Ok(())
