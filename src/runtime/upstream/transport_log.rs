@@ -12,12 +12,13 @@ pub(crate) enum OfficialTransport {
     Untracked,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TransportTrace {
     request_id: Uuid,
     transport: OfficialTransport,
     attempt: u8,
     request_kind: &'static str,
+    pub(super) provider_id: Option<String>,
 }
 
 impl TransportTrace {
@@ -27,6 +28,7 @@ impl TransportTrace {
             transport,
             attempt: 1,
             request_kind: "gateway",
+            provider_id: None,
         }
     }
 
@@ -37,7 +39,7 @@ impl TransportTrace {
         }
     }
 
-    pub(crate) fn uses_ech(self) -> bool {
+    pub(crate) fn uses_ech(&self) -> bool {
         matches!(self.transport, OfficialTransport::Ech(_))
     }
 
@@ -49,7 +51,7 @@ impl TransportTrace {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self.transport {
             OfficialTransport::Ech(_) => "ech",
             OfficialTransport::DirectFallback => "direct_fallback",
@@ -58,7 +60,7 @@ impl TransportTrace {
         }
     }
 
-    fn transport_id(self) -> Uuid {
+    fn transport_id(&self) -> Uuid {
         match self.transport {
             OfficialTransport::Ech(id) => id,
             _ => Uuid::nil(),
@@ -66,7 +68,7 @@ impl TransportTrace {
     }
 
     pub(crate) async fn execute(
-        self,
+        &self,
         client: &Client,
         request: Request,
     ) -> reqwest::Result<Response> {
@@ -104,8 +106,11 @@ impl TransportTrace {
 pub(crate) fn attach_trace(
     builder: RequestBuilder,
     transport: OfficialTransport,
+    provider_id: Option<&str>,
 ) -> reqwest::Result<RequestBuilder> {
-    attach_trace_for(builder, TransportTrace::new(transport))
+    let mut trace = TransportTrace::new(transport);
+    trace.provider_id = provider_id.map(str::to_owned);
+    attach_trace_for(builder, trace)
 }
 
 pub(crate) fn attach_trace_for(

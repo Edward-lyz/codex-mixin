@@ -582,6 +582,7 @@ pub fn remove_provider_config(
         .position(|provider| provider.id == id)
         .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
     let removed = config.providers.remove(index);
+    config.provider_ech.remove(id);
     if removed.is_default_account_binding() {
         // Record the removal in the same commit, so the next read does not
         // project the account back from its still untouched login file. The
@@ -650,8 +651,15 @@ fn compact_generated_provider_ids(
             );
         }
     }
-    for (provider_index, _, new_id) in &renames {
+    let ech_settings: Vec<_> = renames
+        .iter()
+        .map(|(_, old_id, _)| config.provider_ech.remove(old_id))
+        .collect();
+    for ((provider_index, _, new_id), settings) in renames.iter().zip(ech_settings) {
         config.providers[*provider_index].id.clone_from(new_id);
+        if let Some(settings) = settings {
+            config.provider_ech.insert(new_id.clone(), settings);
+        }
     }
     for profile in &mut config.fusion_profiles {
         for reference in profile

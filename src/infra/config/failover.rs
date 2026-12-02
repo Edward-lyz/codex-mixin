@@ -152,7 +152,12 @@ pub fn validate_failover_model_references(
         let mut targets = HashSet::new();
         for reference in route.models() {
             let target = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
-                Some(model) => (default.map_or("official", |provider| provider.id()), model),
+                Some(model) => {
+                    if let Some(provider) = default {
+                        super::validate_official_model_selection(provider.definition(), model)?;
+                    }
+                    (default.map_or("official", |provider| provider.id()), model)
+                }
                 None => {
                     let resolved = providers.resolve(reference).ok_or_else(|| {
                         anyhow::anyhow!(

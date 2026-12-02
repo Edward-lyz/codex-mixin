@@ -525,7 +525,7 @@ async fn forward_official_compact(
     url.set_path(&format!("{path}/responses/compact"));
     let mut request = state
         .upstream
-        .official_request(reqwest::Method::POST, url)
+        .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
         .await?
         .header(header::AUTHORIZATION, authorization)
         .header(header::ACCEPT, "application/json, text/event-stream");

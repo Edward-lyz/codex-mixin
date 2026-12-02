@@ -60,7 +60,7 @@ pub(in crate::cli) fn load_official_account_catalog() -> anyhow::Result<Option<V
 pub(in crate::cli) async fn refresh_official_models() -> anyhow::Result<usize> {
     if let Some(provider) = codex_mixin::application::provider::default_account_provider()? {
         let mut catalog =
-            codex_mixin::provider::fetch_openai_account_resource(&provider, true).await?;
+            codex_mixin::application::ech::fetch_openai_account_resource(&provider, true).await?;
         catalog["codex_mixin_source"] = serde_json::json!(OFFICIAL_ACCOUNT_CATALOG_URL);
         let models = official_models_from_catalog(&catalog)?;
         anyhow::ensure!(

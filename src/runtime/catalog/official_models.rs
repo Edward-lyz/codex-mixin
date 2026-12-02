@@ -176,7 +176,7 @@ pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<Pr
             .as_ref()
             .and_then(|binding| binding.account_id.clone()))
     })?;
-    let models = match catalog.filter(is_official_account_catalog) {
+    let mut models = match catalog.filter(is_official_account_catalog) {
         Some(mut catalog) => {
             if let Some(stored) = load_stored_config_read_only()? {
                 apply_official_context_overrides(&mut catalog, &stored.official_model_contexts)?;
@@ -185,30 +185,23 @@ pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<Pr
         }
         None => provider.cached_models.clone(),
     };
-    Ok(match provider.model_selection {
-        ModelSelectionMode::Selected => {
-            filter_selected_models(models, Some(provider.selected_models.as_slice()))
-        }
-        ModelSelectionMode::All => filter_selected_models(models, None),
-    })
-}
-
-fn filter_selected_models(
-    mut models: Vec<ProviderModel>,
-    selected_models: Option<&[String]>,
-) -> Vec<ProviderModel> {
-    let Some(selected_models) = selected_models else {
+    if provider.model_selection == ModelSelectionMode::All {
         models.sort_by(|left, right| compare_model_ids(&left.id, &right.id));
-        return models;
-    };
-    let positions = selected_models
+        return Ok(models);
+    }
+    Ok(provider
+        .selected_models
         .iter()
-        .enumerate()
-        .map(|(index, model)| (model.as_str(), index))
-        .collect::<std::collections::HashMap<_, _>>();
-    models.retain(|model| positions.contains_key(model.id.as_str()));
-    models.sort_by_key(|model| positions.get(model.id.as_str()).copied());
-    models
+        .map(|id| {
+            let mut model = models
+                .iter()
+                .find(|model| model.id.eq_ignore_ascii_case(id))
+                .cloned()
+                .unwrap_or_default();
+            model.id.clone_from(id);
+            model
+        })
+        .collect())
 }
 
 pub fn apply_account_model_metadata(

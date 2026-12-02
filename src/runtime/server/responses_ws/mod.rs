@@ -165,7 +165,7 @@ async fn handle_official_ws_request(
     *context.custom_state = None;
     let session = crate::gateway::stable_session_routing(context.headers, &body)?
         .filter(|routing| !routing.derived)
-        .map(|routing| routing.hash_key);
+        .map(|routing| routing.context_hash_key);
     if context
         .official_state
         .as_ref()
@@ -271,7 +271,24 @@ async fn handle_custom_ws_request(
         route = "custom_ws",
         "routing responses websocket request"
     );
-    let next_state = run_custom_ws_request(context, &mut body).await;
+    let next_state: anyhow::Result<_> = async {
+        let session = crate::gateway::stable_session_routing(context.headers, &body)?
+            .filter(|routing| !routing.derived)
+            .map(|routing| routing.context_hash_key);
+        if context
+            .custom_state
+            .as_ref()
+            .is_some_and(|state| state.session != session)
+        {
+            *context.custom_state = None;
+        }
+        let mut state = run_custom_ws_request(context, &mut body).await?;
+        if let Some(state) = &mut state {
+            state.session = session;
+        }
+        Ok(state)
+    }
+    .await;
     match next_state {
         Ok(state) => *context.custom_state = state,
         Err(error) => {

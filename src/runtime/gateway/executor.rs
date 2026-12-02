@@ -239,21 +239,9 @@ impl GatewayExecutor {
         upstream_model_id: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
         let endpoint = self.default_responses_endpoint()?;
-        if self
-            .config
-            .default_openai_provider()
-            .is_some_and(|provider| {
-                provider.model_selection == crate::provider::ModelSelectionMode::Selected
-                    && !upstream_model_id.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
-                    && !provider
-                        .selected_models
-                        .iter()
-                        .any(|model| model.eq_ignore_ascii_case(upstream_model_id))
-            })
-        {
-            return Err(GatewayError::BadRequest(format!(
-                "official model is not selected: {upstream_model_id}"
-            )));
+        if let Some(provider) = self.config.default_openai_provider() {
+            crate::config::validate_official_model_selection(provider, upstream_model_id)
+                .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
         }
         Ok(super::ResolvedModelRoute::Provider {
             catalog_slug: catalog_slug.to_owned(),

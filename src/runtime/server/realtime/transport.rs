@@ -1,7 +1,7 @@
 use super::auth::check_gateway_auth;
 use super::routing::{
-    RealtimeRoute, official_codex_base_url, official_live_sideband_url, parse_custom_call_id,
-    provider_realtime_url, resolve_realtime_route, set_mapped_query,
+    RealtimeRoute, official_live_sideband_url, parse_custom_call_id, provider_realtime_url,
+    resolve_realtime_route, set_mapped_query,
 };
 use super::{AppState, GatewayError, ProviderRuntime};
 use crate::upstream::FORWARDED_OFFICIAL_HEADERS;
@@ -32,7 +32,10 @@ pub(super) async fn proxy_realtime_ws(
         let provider = state
             .providers
             .provider(provider_id)
-            .filter(|provider| provider.definition().enabled)
+            .filter(|provider| {
+                provider.definition().enabled
+                    && provider.definition().preset_id.as_deref() != Some("openai")
+            })
             .ok_or_else(|| {
                 GatewayError::BadRequest(format!(
                     "custom realtime provider {provider_id} is unavailable"
@@ -44,6 +47,50 @@ pub(super) async fn proxy_realtime_ws(
                 upstream_model_id: None,
             },
             Some(upstream_call_id.to_owned()),
+        )
+    } else if let Some(call_id) = requested_call_id {
+        let (credential, session) = super::realtime_client_scope(&headers)?;
+        let now = std::time::Instant::now();
+        let endpoint = state
+            .realtime_calls
+            .lock()
+            .await
+            .iter()
+            .find(|call| {
+                call.id == call_id
+                    && call.credential.as_ref().map(AsRef::as_ref)
+                        == credential.as_ref().map(AsRef::as_ref)
+                    && call.session == session
+                    && call.expires_at > now
+            })
+            .map(|call| call.endpoint.clone())
+            .ok_or_else(|| {
+                GatewayError::BadRequest(
+                    "realtime call is unavailable for this client and account".to_owned(),
+                )
+            })?;
+        let current = state
+            .providers
+            .provider(&endpoint.provider_id)
+            .ok_or_else(|| {
+                GatewayError::BadRequest("realtime call provider is unavailable".to_owned())
+            })?;
+        if state
+            .upstream
+            .provider_responses_endpoint(current)
+            .map_err(GatewayError::Other)?
+            != endpoint
+        {
+            return Err(GatewayError::BadRequest(
+                "realtime call account changed".to_owned(),
+            ));
+        }
+        (
+            RealtimeRoute::Native {
+                endpoint: Box::new(endpoint),
+                upstream_model_id: None,
+            },
+            Some(call_id.to_owned()),
         )
     } else {
         (
@@ -106,29 +153,29 @@ async fn connect_realtime_ws(
     upstream_call_id: Option<&str>,
 ) -> anyhow::Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> {
     let is_live = uri.path().starts_with("/v1/live");
-    let (mut url, auth) = match route {
-        RealtimeRoute::Official {
-            authorization,
-            account_id,
+    let (mut url, auth, provider_id) = match route {
+        RealtimeRoute::Native {
+            endpoint,
+            upstream_model_id,
         } => {
             let url = if is_live {
                 let call_id = upstream_call_id
                     .ok_or_else(|| anyhow::anyhow!("official live websocket requires a call id"))?;
                 official_live_sideband_url(call_id)?
             } else {
-                let mut url = official_codex_base_url(state)?;
-                url.path_segments_mut()
-                    .map_err(|_| anyhow::anyhow!("official realtime URL cannot be a base URL"))?
-                    .push("realtime");
-                url.set_query(uri.query());
+                let mut url = endpoint.url.join("realtime")?;
+                set_mapped_query(&mut url, uri.query(), upstream_model_id.as_deref(), None)?;
                 url
             };
+            let (authorization, account_id) =
+                state.upstream.bound_responses_auth(&endpoint).await?;
             (
                 url,
                 RealtimeWebsocketAuth::Official {
                     authorization,
                     account_id,
                 },
+                endpoint.provider_id,
             )
         }
         RealtimeRoute::Provider {
@@ -146,7 +193,11 @@ async fn connect_realtime_ws(
                 upstream_model_id,
                 (!is_live).then_some(upstream_call_id).flatten(),
             )?;
-            (url, RealtimeWebsocketAuth::Provider(provider))
+            (
+                url,
+                RealtimeWebsocketAuth::Provider(provider),
+                provider.id().to_owned(),
+            )
         }
     };
     let uses_official_ech = matches!(&auth, RealtimeWebsocketAuth::Official { .. })
@@ -184,7 +235,13 @@ async fn connect_realtime_ws(
     }
     let upstream = tokio::time::timeout(state.config.request_timeout, async {
         if uses_official_ech {
-            connect_official_websocket(request, &state.upstream, state.websocket_proxy_env()).await
+            connect_official_websocket(
+                request,
+                &state.upstream,
+                state.websocket_proxy_env(),
+                &provider_id,
+            )
+            .await
         } else {
             connect_upstream_websocket(request, state.websocket_proxy_env()).await
         }

@@ -22,6 +22,7 @@ pub(super) struct CustomWebSocketState {
     route: ResolvedModelRoute,
     history: Vec<Value>,
     collaboration_tool: Option<Value>,
+    pub(super) session: Option<String>,
 }
 
 fn owned_account_collaboration_tool(
@@ -150,6 +151,7 @@ async fn complete_custom_compaction(
         route,
         history,
         collaboration_tool,
+        session: None,
     })
 }
 
@@ -314,6 +316,7 @@ async fn proxy_custom_responses_ws(
         route,
         history,
         collaboration_tool,
+        session: None,
     }))
 }
 
@@ -453,5 +456,6 @@ async fn complete_custom_noop(
         route,
         history,
         collaboration_tool,
+        session: None,
     })
 }
