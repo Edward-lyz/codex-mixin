@@ -167,7 +167,7 @@ impl ContextRun {
         );
         let (first, _) = executor.send_round(&mut plan, &headers).await?;
         let cache_metrics_available = match &plan.target {
-            super::plan::UpstreamTarget::Official => true,
+            super::plan::UpstreamTarget::Official { .. } => true,
             super::plan::UpstreamTarget::Provider {
                 provider_id,
                 upstream_model_id,

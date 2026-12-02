@@ -2,13 +2,17 @@ use crate::config::{
     FUSION_MODEL_PREFIX, FailoverRoute, FusionProfile, LEGACY_FUSION_MODEL_PREFIX,
 };
 use crate::error::GatewayError;
-use crate::provider::{AUTO_REVIEW_MODEL_ID, ProviderRegistry, is_official_model_slug};
+use crate::provider::{AUTO_REVIEW_MODEL_ID, ProviderRegistry};
+use crate::upstream::BoundResponsesEndpoint;
 
 pub(crate) const AUTO_REVIEW_MODEL_SLUG: &str = AUTO_REVIEW_MODEL_ID;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedModelRoute {
-    Official,
+    Official {
+        endpoint: BoundResponsesEndpoint,
+        upstream_model_id: String,
+    },
     Fusion {
         profile_id: String,
     },
@@ -24,7 +28,6 @@ pub(crate) struct ModelRouter<'a> {
     fusion_profiles: &'a [FusionProfile],
     failover_routes: &'a [FailoverRoute],
     providers: &'a ProviderRegistry,
-    official_routes_enabled: bool,
 }
 
 impl<'a> ModelRouter<'a> {
@@ -32,13 +35,11 @@ impl<'a> ModelRouter<'a> {
         fusion_profiles: &'a [FusionProfile],
         failover_routes: &'a [FailoverRoute],
         providers: &'a ProviderRegistry,
-        official_routes_enabled: bool,
     ) -> Self {
         Self {
             fusion_profiles,
             failover_routes,
             providers,
-            official_routes_enabled,
         }
     }
 
@@ -108,9 +109,6 @@ impl<'a> ModelRouter<'a> {
                 "model {model} is not available: provider {} {reason}",
                 known.provider.id()
             )));
-        }
-        if self.official_routes_enabled && is_official_model_slug(model) {
-            return Ok(ResolvedModelRoute::Official);
         }
         Err(GatewayError::BadRequest(format!(
             "unknown model slug: {model}"

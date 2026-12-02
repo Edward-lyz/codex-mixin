@@ -14,8 +14,8 @@ use super::{
     OfficialWebSocket, ResponsesWsContext, take_custom_request_input, tungstenite_to_axum_message,
 };
 use crate::protocol::convert::collaboration::{self, NAMESPACE as COLLABORATION_NAMESPACE};
-use crate::upstream::FORWARDED_OFFICIAL_HEADERS;
 use crate::upstream::websocket::connect_official_websocket;
+use crate::upstream::{BoundResponsesEndpoint, FORWARDED_OFFICIAL_HEADERS};
 
 #[derive(Debug)]
 struct OfficialWebSocketRequestError {
@@ -26,6 +26,8 @@ struct OfficialWebSocketRequestError {
 
 #[derive(Debug)]
 pub(super) struct OfficialWebSocketState {
+    pub(super) endpoint: BoundResponsesEndpoint,
+    pub(super) session: Option<String>,
     response_id: String,
     model: String,
     pub(super) history: Vec<Value>,
@@ -44,6 +46,8 @@ enum OfficialWebSocketResponse {
 
 pub(super) async fn proxy_official_ws_request(
     context: &mut ResponsesWsContext<'_>,
+    endpoint: &BoundResponsesEndpoint,
+    session: Option<String>,
     body: &mut Value,
     model: &str,
     request_history: &mut Option<OfficialWebSocketState>,
@@ -54,6 +58,7 @@ pub(super) async fn proxy_official_ws_request(
         if context.official_socket.is_none()
             && let Err(error) = connect_and_expand_official_request(
                 context.state,
+                endpoint,
                 context.headers,
                 context.official_socket,
                 body,
@@ -112,6 +117,8 @@ pub(super) async fn proxy_official_ws_request(
                     .cloned()
                     .or(previous_tool);
                 *context.official_state = Some(OfficialWebSocketState {
+                    endpoint: endpoint.clone(),
+                    session,
                     response_id,
                     model: model.to_owned(),
                     history,
@@ -144,12 +151,13 @@ pub(super) async fn proxy_official_ws_request(
 
 async fn connect_and_expand_official_request(
     state: &AppState,
+    endpoint: &BoundResponsesEndpoint,
     headers: &HeaderMap,
     official_socket: &mut Option<OfficialWebSocket>,
     body: &mut Value,
     request_history: &mut Option<OfficialWebSocketState>,
 ) -> anyhow::Result<()> {
-    *official_socket = Some(connect_official_responses_ws(state, headers).await?);
+    *official_socket = Some(connect_official_responses_ws(state, endpoint, headers).await?);
     if let Some(previous) = request_history.take() {
         body["input"] = Value::Array(previous.history);
         body.as_object_mut()
@@ -175,13 +183,14 @@ async fn connect_and_expand_official_request(
 
 async fn connect_official_responses_ws(
     state: &AppState,
+    endpoint: &BoundResponsesEndpoint,
     headers: &HeaderMap,
 ) -> anyhow::Result<OfficialWebSocket> {
-    let websocket_url = websocket_url_from_http_url(&state.config.official_responses_url)?;
+    let websocket_url = websocket_url_from_http_url(endpoint.url.as_str())?;
     let mut request = websocket_url.into_client_request()?;
     {
         let request_headers = request.headers_mut();
-        let (authorization, account_id) = state.upstream.official_auth().await?;
+        let (authorization, account_id) = state.upstream.bound_responses_auth(endpoint).await?;
         request_headers.insert(header::AUTHORIZATION, authorization);
         if let Some(account_id) = account_id {
             request_headers.insert("chatgpt-account-id", account_id);

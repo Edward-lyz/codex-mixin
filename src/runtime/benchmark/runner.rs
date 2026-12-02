@@ -126,7 +126,12 @@ pub(super) async fn benchmark_request(
     let send = async {
         if target.provider.is_none() {
             return gateway
-                .stream_official(&headers, body)
+                .stream_official(
+                    &gateway.default_responses_endpoint()?,
+                    &target.upstream_model_id,
+                    &headers,
+                    body,
+                )
                 .await
                 .map(|(stream, _)| stream);
         }

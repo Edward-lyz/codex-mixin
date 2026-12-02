@@ -208,8 +208,12 @@ async fn proxy_custom_responses_ws(
     let provider_routing = stable_session_routing(headers, &body)?;
     let mut preserved_history = None;
     let (stream, returned_body) = match &route {
-        ResolvedModelRoute::Official => {
-            let plan = RequestPlan::official(body, None)?;
+        ResolvedModelRoute::Official {
+            endpoint,
+            upstream_model_id,
+        } => {
+            let plan =
+                RequestPlan::official(endpoint.clone(), upstream_model_id.clone(), body, None)?;
             if context_session.is_some() {
                 (state.gateway.stream(plan, headers).await?, None)
             } else {

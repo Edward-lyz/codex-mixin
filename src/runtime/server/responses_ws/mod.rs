@@ -87,15 +87,17 @@ async fn route_responses_ws(
             official_state: &mut official_state,
             custom_state: &mut custom_state,
         };
-        if matches!(
-            state
-                .gateway
-                .resolve_responses_route(&model, &headers, &body)
-                .await,
-            Ok(ResolvedModelRoute::Official)
-        ) && !state.gateway.plan_required(&body)
+        if let Ok(ResolvedModelRoute::Official {
+            endpoint,
+            upstream_model_id,
+        }) = state
+            .gateway
+            .resolve_responses_route(&model, &headers, &body)
+            .await
+            && !state.gateway.plan_required(&body)
         {
-            handle_official_ws_request(&mut context, body, &model).await?;
+            body["model"] = Value::String(upstream_model_id.clone());
+            handle_official_ws_request(&mut context, &endpoint, body, &upstream_model_id).await?;
             continue;
         }
 
@@ -153,6 +155,7 @@ async fn route_responses_ws(
 
 async fn handle_official_ws_request(
     context: &mut ResponsesWsContext<'_>,
+    endpoint: &crate::upstream::BoundResponsesEndpoint,
     body: Value,
     model: &str,
 ) -> anyhow::Result<()> {
@@ -160,6 +163,17 @@ async fn handle_official_ws_request(
     let body = crate::upstream::normalize_official_responses_body(body)?;
     let (mut body, _) = crate::images::normalize_provider_images_blocking(body).await?;
     *context.custom_state = None;
+    let session = crate::gateway::stable_session_routing(context.headers, &body)?
+        .filter(|routing| !routing.derived)
+        .map(|routing| routing.hash_key);
+    if context
+        .official_state
+        .as_ref()
+        .is_some_and(|state| state.endpoint != *endpoint || state.session != session)
+    {
+        *context.official_state = None;
+        *context.official_socket = None;
+    }
     tracing::debug!(
         model,
         route = "official_ws",
@@ -224,6 +238,8 @@ async fn handle_official_ws_request(
     let mut usage_observer = observation.map(crate::gateway::UpstreamCacheObserver::new);
     let request_error = proxy_official_ws_request(
         context,
+        endpoint,
+        session,
         &mut body,
         model,
         &mut request_history,
