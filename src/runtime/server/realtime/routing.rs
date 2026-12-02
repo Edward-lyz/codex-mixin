@@ -1,33 +1,18 @@
 use super::{AppState, GatewayError, ProviderRuntime};
+use crate::upstream::BoundResponsesEndpoint;
 
 const CUSTOM_CALL_ID_PREFIX: &str = "codex-mixin";
 const OPENAI_LIVE_BASE_URL: &str = "https://api.openai.com/v1";
 
 pub(super) enum RealtimeRoute<'a> {
-    Official {
-        authorization: axum::http::HeaderValue,
-        account_id: Option<axum::http::HeaderValue>,
+    Native {
+        endpoint: Box<BoundResponsesEndpoint>,
+        upstream_model_id: Option<String>,
     },
     Provider {
         provider: &'a ProviderRuntime,
         upstream_model_id: Option<&'a str>,
     },
-}
-
-pub(super) fn official_codex_base_url(state: &AppState) -> anyhow::Result<reqwest::Url> {
-    reqwest::Url::parse(
-        state
-            .config
-            .official_responses_url
-            .strip_suffix("/responses")
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "official responses URL must end with /responses: {}",
-                    state.config.official_responses_url
-                )
-            })?,
-    )
-    .map_err(Into::into)
 }
 
 pub(super) fn official_live_sideband_url(call_id: &str) -> anyhow::Result<reqwest::Url> {
@@ -45,40 +30,46 @@ pub(super) async fn resolve_realtime_route<'a>(
     requested_model: Option<&str>,
 ) -> Result<RealtimeRoute<'a>, GatewayError> {
     if let Some(requested_model) = requested_model
-        && let Some(resolved) = state.providers.resolve(requested_model)
-    {
-        return Ok(RealtimeRoute::Provider {
-            provider: resolved.provider,
-            upstream_model_id: Some(resolved.upstream_model_id),
-        });
-    }
-
-    if let Some(requested_model) = requested_model
         && let Some(resolved) = state.providers.resolve_known(requested_model)
-        && resolved.provider.definition().enabled
-        && resolved.model.is_some()
     {
-        return Ok(RealtimeRoute::Provider {
-            provider: resolved.provider,
-            upstream_model_id: Some(resolved.upstream_model_id),
-        });
+        if !resolved.provider.definition().enabled || resolved.model.is_none() {
+            return Err(GatewayError::BadRequest(format!(
+                "realtime model {requested_model} is unavailable"
+            )));
+        }
+        return realtime_provider_route(state, resolved.provider, resolved.upstream_model_id);
     }
 
     if let Some(requested_model) = requested_model
         && let Some(resolved) = state.providers.resolve_auxiliary_model(requested_model)
     {
-        return Ok(RealtimeRoute::Provider {
-            provider: resolved.provider,
-            upstream_model_id: Some(resolved.upstream_model_id),
-        });
+        return realtime_provider_route(state, resolved.provider, resolved.upstream_model_id);
     }
 
-    // Only a usable default account binding can serve official realtime; the
-    // inbound Codex login (`accept_codex_oauth`) is not an outbound credential.
-    if let Ok((authorization, account_id)) = state.upstream.official_auth().await {
-        return Ok(RealtimeRoute::Official {
-            authorization,
-            account_id,
+    if let Some(requested_model) = requested_model
+        && let Ok(route) = state.gateway.resolve_model_route(requested_model).await
+        && let Some((endpoint, upstream_model_id)) = route.native_responses()
+    {
+        return Ok(RealtimeRoute::Native {
+            endpoint: Box::new(endpoint.clone()),
+            upstream_model_id: Some(upstream_model_id.to_owned()),
+        });
+    }
+    if requested_model.is_none_or(|model| {
+        matches!(
+            model,
+            "gpt-realtime"
+                | "gpt-live-1-boulder-alpha"
+                | "gpt-realtime-mini"
+                | "gpt-realtime-1.5"
+                | "gpt-4o-realtime-preview"
+                | "gpt-4o-mini-realtime-preview"
+        )
+    }) && let Ok(endpoint) = state.upstream.default_responses_endpoint()
+    {
+        return Ok(RealtimeRoute::Native {
+            endpoint: Box::new(endpoint),
+            upstream_model_id: requested_model.map(str::to_owned),
         });
     }
 
@@ -91,7 +82,9 @@ pub(super) async fn resolve_realtime_route<'a>(
         .providers
         .providers()
         .iter()
-        .filter(|provider| provider.definition().enabled)
+        .filter(|provider| {
+            provider.definition().enabled && !provider.definition().is_default_account_binding()
+        })
         .filter_map(|provider| {
             provider
                 .definition()
@@ -116,6 +109,24 @@ pub(super) async fn resolve_realtime_route<'a>(
                 .any(|selected| selected == upstream_model_id)
         })
         .unwrap_or(&matches[0]);
+    realtime_provider_route(state, provider, upstream_model_id)
+}
+
+fn realtime_provider_route<'a>(
+    state: &AppState,
+    provider: &'a ProviderRuntime,
+    upstream_model_id: &'a str,
+) -> Result<RealtimeRoute<'a>, GatewayError> {
+    if provider.definition().preset_id.as_deref() == Some("openai") {
+        let endpoint = state
+            .upstream
+            .provider_responses_endpoint(provider)
+            .map_err(GatewayError::Other)?;
+        return Ok(RealtimeRoute::Native {
+            endpoint: Box::new(endpoint),
+            upstream_model_id: Some(upstream_model_id.to_owned()),
+        });
+    }
     Ok(RealtimeRoute::Provider {
         provider,
         upstream_model_id: Some(upstream_model_id),

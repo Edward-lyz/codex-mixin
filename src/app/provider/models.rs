@@ -8,8 +8,8 @@ use crate::config::{GatewayConfig, mutate_stored_config};
 use crate::provider::capabilities::{ProviderCapabilities, ProviderProbeSummary};
 use crate::provider::{
     AWS_BEDROCK_DEFAULT_REGION, AWS_BEDROCK_RUNTIME_SERVICE, AwsSigV4AuthConfig,
-    ProviderDefinition, ProviderModel, ProviderModelSource, aws_bedrock_runtime_base_url,
-    discover_provider_models, is_managed_pi_provider,
+    ModelSelectionMode, ProviderDefinition, ProviderModel, ProviderModelSource,
+    aws_bedrock_runtime_base_url, discover_provider_models, is_managed_pi_provider,
 };
 
 use super::super::error::OperationError;
@@ -78,9 +78,14 @@ pub fn apply_model_selection(
             .insert(model_id.clone(), *context_window);
     }
     let selected = models.iter().map(String::as_str).collect::<HashSet<_>>();
-    provider
-        .cached_models
-        .retain(|model| !model.manually_added || selected.contains(model.id.as_str()));
+    if !models.is_empty() {
+        provider.model_selection = ModelSelectionMode::Selected;
+    }
+    if provider.model_selection == ModelSelectionMode::Selected {
+        provider
+            .cached_models
+            .retain(|model| !model.manually_added || selected.contains(model.id.as_str()));
+    }
     let available = provider
         .cached_models
         .iter()
@@ -96,7 +101,7 @@ pub fn apply_model_selection(
     if provider
         .codex_thread_title_model
         .as_ref()
-        .is_some_and(|model| !provider.selected_models.contains(model))
+        .is_some_and(|model| !provider.selects_model(model))
     {
         provider.codex_thread_title_model = None;
     }
@@ -134,9 +139,16 @@ pub fn select_provider_models(
         let selection = if context_only {
             provider.selected_models.clone()
         } else {
+            provider.model_selection = ModelSelectionMode::Selected;
             models
         };
-        apply_model_selection(provider, selection, &model_contexts, &clear_model_contexts)
+        let default_account = provider.is_default_account_binding();
+        let models_to_probe =
+            apply_model_selection(provider, selection, &model_contexts, &clear_model_contexts)?;
+        if default_account && !context_only {
+            crate::app::routing::disable_unavailable_routes(config)?;
+        }
+        Ok(models_to_probe)
     })
     .and_then(|models_to_probe| {
         super::invalidate_web_search_cache()?;
@@ -201,6 +213,7 @@ pub async fn probe_provider_models(
         &client,
         &reqwest::Url::parse(&provider.base_url)?,
         Duration::from_secs(30),
+        Some(&provider.id),
     )
     .await?;
     let summary = ProviderCapabilities::probe_provider(client, &provider, &models).await?;
@@ -336,6 +349,15 @@ pub async fn test_provider(input: TestProviderInput) -> anyhow::Result<ProviderT
         super::discovery::apply_inferred_custom_endpoint(&mut provider, endpoint);
     }
     provider.validate()?;
+    if provider.preset_id.as_deref() == Some("openai") {
+        let catalog = crate::application::ech::fetch_openai_account_resource(&provider, true)
+            .await
+            .with_context(|| format!("provider test failed for {}", provider.id))?;
+        return Ok(ProviderTestResult {
+            mode: ProviderTestMode::ModelsEndpoint,
+            model_count: crate::provider::official_models_from_catalog(&catalog)?.len(),
+        });
+    }
     let (mode, model_count) = match provider.model_source {
         ProviderModelSource::Static
             if !matches!(
@@ -356,6 +378,7 @@ pub async fn test_provider(input: TestProviderInput) -> anyhow::Result<ProviderT
                 &client,
                 &reqwest::Url::parse(&provider.base_url)?,
                 Duration::from_secs(10),
+                Some(&provider.id),
             )
             .await?;
             let models = discover_provider_models(&client, &provider)

@@ -726,8 +726,6 @@ impl ProviderDefinition {
         Ok(())
     }
 
-    /// Drop an auto review model the provider no longer offers, so an upstream
-    /// model list change cannot invalidate the stored provider.
     pub fn has_configured_credentials(&self) -> bool {
         is_managed_pi_provider(self)
             || self.auth.is_configured()
@@ -737,6 +735,8 @@ impl ProviderDefinition {
             )
     }
 
+    /// Drop an auto review model the provider no longer offers, so an upstream
+    /// model list change cannot invalidate the stored provider.
     pub fn prune_stale_auto_review_model(&mut self) {
         let Some(auto_review_model) = self.auto_review_model.as_deref().map(str::trim) else {
             return;

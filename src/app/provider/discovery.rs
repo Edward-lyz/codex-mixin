@@ -124,10 +124,16 @@ pub async fn refresh_provider_models(id: &str) -> anyhow::Result<ProviderRefresh
     // this future keeps a construction failure on the same recorded
     // refresh-failure path as a failed catalog request.
     let discovery = async {
+        if provider.preset_id.as_deref() == Some("openai") {
+            let catalog =
+                crate::application::ech::fetch_openai_account_resource(&provider, true).await?;
+            return crate::provider::official_models_from_catalog(&catalog);
+        }
         let discovery_client = crate::ech::provider_http_client(
             &client,
             &reqwest::Url::parse(&provider.base_url)?,
             Duration::from_secs(30),
+            Some(&provider.id),
         )
         .await?;
         discover_provider_models(&discovery_client, &provider).await

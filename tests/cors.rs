@@ -17,6 +17,7 @@ fn config() -> GatewayConfig {
         providers: vec![provider],
         official_responses_url: "https://chatgpt.com/backend-api/codex/responses".to_owned(),
         official_ech_proxy: false,
+        provider_ech: Default::default(),
         official_ech_fallback_reason: None,
         codex_auth_path: std::path::PathBuf::from("/nonexistent/cors-test-auth.json"),
         gateway_api_key: Some("gateway-key".to_owned()),

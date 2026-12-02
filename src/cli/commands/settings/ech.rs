@@ -4,8 +4,8 @@ use crate::cli::args::EchCommand;
 
 pub(in crate::cli) async fn run(command: EchCommand) -> anyhow::Result<()> {
     match command {
-        EchCommand::Status { json } => {
-            let status = ech::status()?;
+        EchCommand::Status { json, provider } => {
+            let status = ech::status_for_provider(provider.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
@@ -34,11 +34,12 @@ pub(in crate::cli) async fn run(command: EchCommand) -> anyhow::Result<()> {
         EchCommand::Test { json } => {
             test(json).await?;
         }
-        EchCommand::Enable => {
+        EchCommand::Enable { provider } => {
+            ech::status_for_provider(provider.as_deref())?;
             crate::cli::progress_step("Testing official GPT ECH without credentials");
             let probes = ech::probe().await;
             print_probes(&probes, false)?;
-            let enabled = ech::save_probe_result(&probes)?;
+            let enabled = ech::save_probe_result(&probes, provider.as_deref())?;
             crate::cli::progress_step("Applying official GPT ECH setting");
             crate::cli::commands::service::restart_managed()
                 .await
@@ -56,8 +57,8 @@ pub(in crate::cli) async fn run(command: EchCommand) -> anyhow::Result<()> {
                 }.into());
             }
         }
-        EchCommand::Disable => {
-            ech::set_enabled(false)?;
+        EchCommand::Disable { provider } => {
+            ech::set_enabled(false, provider.as_deref())?;
             crate::cli::commands::service::restart_managed()
                 .await
                 .map_err(|error| OperationError::AfterCommit {

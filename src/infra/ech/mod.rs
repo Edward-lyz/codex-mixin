@@ -33,21 +33,33 @@ pub(crate) struct OfficialEch {
     cache: Mutex<HashMap<String, EchConnection>>,
     disabled: AtomicBool,
     config_path: std::path::PathBuf,
+    provider_id: Option<String>,
+    settings: crate::config::EchSettings,
 }
 
 impl Default for OfficialEch {
     fn default() -> Self {
-        Self {
-            cache: Mutex::new(HashMap::new()),
-            disabled: AtomicBool::new(false),
-            config_path: crate::config::stored_config_path(),
-        }
+        Self::new(None, crate::config::EchSettings::default())
     }
 }
 
 impl OfficialEch {
-    pub(crate) fn disabled(&self) -> bool {
-        self.disabled.load(Ordering::Acquire)
+    pub(crate) fn new(provider_id: Option<String>, settings: crate::config::EchSettings) -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            disabled: AtomicBool::new(false),
+            config_path: crate::config::stored_config_path(),
+            provider_id,
+            settings,
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.settings.enabled && !self.disabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fell_back(&self) -> bool {
+        self.disabled.load(Ordering::Acquire) || self.settings.fallback_reason.is_some()
     }
 
     pub(crate) async fn disable(&self, error: anyhow::Error) -> anyhow::Result<()> {
@@ -56,14 +68,28 @@ impl OfficialEch {
         }
         let reason = format!("{error:#}");
         let config_path = self.config_path.clone();
+        let provider_id = self.provider_id.clone();
+        let expected = self.settings.clone();
         tracing::warn!(
+            provider_id,
             reason,
             "official ECH disabled; restoring the ordinary network policy"
         );
         tokio::task::spawn_blocking(move || {
             crate::config::mutate_stored_config_at_path(&config_path, |stored| {
-                stored.official_ech_proxy = false;
-                stored.official_ech_fallback_reason = Some(reason);
+                if provider_id
+                    .as_ref()
+                    .is_none_or(|id| stored.providers.iter().any(|provider| &provider.id == id))
+                    && stored.ech_settings(provider_id.as_deref()) == expected
+                {
+                    stored.set_ech_settings(
+                        provider_id.as_deref(),
+                        crate::config::EchSettings {
+                            enabled: false,
+                            fallback_reason: Some(reason),
+                        },
+                    );
+                }
                 Ok(())
             })
         })
@@ -104,6 +130,7 @@ pub(crate) async fn provider_http_client(
     default: &Client,
     url: &Url,
     timeout: Duration,
+    provider_id: Option<&str>,
 ) -> anyhow::Result<Client> {
     if !is_official_url(url) {
         return Ok(default.clone());
@@ -112,8 +139,11 @@ pub(crate) async fn provider_http_client(
     let Some(stored) = stored else {
         return Ok(default.clone());
     };
-    if stored.official_ech_proxy {
-        let transport = OfficialEch::default();
+    let transport = OfficialEch::new(
+        provider_id.map(str::to_owned),
+        stored.ech_settings(provider_id),
+    );
+    if transport.active() {
         let attempt =
             tokio::time::timeout(Duration::from_secs(20), transport.connection(url, timeout))
                 .await
@@ -123,7 +153,7 @@ pub(crate) async fn provider_http_client(
             Ok(connection) => return Ok(connection.client),
             Err(error) => transport.disable(error).await?,
         }
-    } else if stored.official_ech_fallback_reason.is_none() {
+    } else if !transport.fell_back() {
         return Ok(default.clone());
     }
     Ok(Client::builder()

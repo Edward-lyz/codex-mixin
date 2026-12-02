@@ -420,7 +420,8 @@ impl ProviderRegistry {
 
     pub fn auxiliary_image_provider(&self) -> Option<&ProviderRuntime> {
         self.providers.iter().find(|provider| {
-            provider.definition().auxiliary_model_upstream
+            provider.definition().enabled
+                && provider.definition().auxiliary_model_upstream
                 && provider.image_generation_url().is_some()
         })
     }

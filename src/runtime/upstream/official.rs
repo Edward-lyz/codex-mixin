@@ -72,15 +72,6 @@ impl UpstreamAccess {
             .config
             .default_openai_provider()
             .context("the default ChatGPT account is not configured")?;
-        anyhow::ensure!(
-            provider.enabled,
-            "the default ChatGPT account provider {} is disabled",
-            provider.id
-        );
-        let binding = provider
-            .oauth
-            .as_ref()
-            .context("the default ChatGPT account has no credential binding")?;
         let path = self
             .config
             .default_openai_auth_path
@@ -89,6 +80,37 @@ impl UpstreamAccess {
         // Persisted startup always uses the Codex endpoint. A caller building
         // GatewayConfig directly can supply a local protocol fixture.
         let url = reqwest::Url::parse(&self.config.official_responses_url)?;
+        Self::bind_responses_endpoint(provider, url, path)
+    }
+
+    pub(crate) fn provider_responses_endpoint(
+        &self,
+        provider: &crate::provider::ProviderRuntime,
+    ) -> anyhow::Result<BoundResponsesEndpoint> {
+        if provider.definition().is_default_account_binding() {
+            return self.default_responses_endpoint();
+        }
+        let path = provider
+            .definition()
+            .oauth_credential_path()
+            .context("the ChatGPT account credential path is missing")?;
+        Self::bind_responses_endpoint(provider.definition(), provider.api_url().clone(), &path)
+    }
+
+    fn bind_responses_endpoint(
+        provider: &crate::provider::ProviderDefinition,
+        url: reqwest::Url,
+        path: &std::path::Path,
+    ) -> anyhow::Result<BoundResponsesEndpoint> {
+        anyhow::ensure!(
+            provider.enabled,
+            "the ChatGPT account provider {} is disabled",
+            provider.id
+        );
+        let binding = provider
+            .oauth
+            .as_ref()
+            .context("the ChatGPT account has no credential binding")?;
         let loopback = match url.host() {
             Some(url::Host::Ipv4(address)) => address.is_loopback(),
             Some(url::Host::Ipv6(address)) => address.is_loopback(),
@@ -116,11 +138,6 @@ impl UpstreamAccess {
             account_id: binding.account_id.clone(),
             auth_path: path.to_owned(),
         })
-    }
-
-    pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-        self.bound_responses_auth(&self.default_responses_endpoint()?)
-            .await
     }
 
     pub(crate) async fn bound_responses_auth(
@@ -213,7 +230,7 @@ impl UpstreamAccess {
             return Ok((response, body));
         }
         let mut request = self
-            .official_request(reqwest::Method::POST, url)
+            .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
             .await?
             .header(header::AUTHORIZATION, authorization)
             .header(header::ACCEPT, "text/event-stream");

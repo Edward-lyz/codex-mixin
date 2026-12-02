@@ -1091,13 +1091,21 @@ pub(super) fn requested_interactive_start(
 #[derive(Debug, Subcommand)]
 pub(super) enum EchCommand {
     /// Enable ECH after testing; failed tests restore direct official access.
-    Enable,
+    Enable {
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Disable ECH and restore the previous official transport.
-    Disable,
+    Disable {
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Read the saved setting; this does not access the network.
     Status {
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        provider: Option<String>,
     },
     /// Test DNS and TLS without sending credentials or model requests.
     Test {
