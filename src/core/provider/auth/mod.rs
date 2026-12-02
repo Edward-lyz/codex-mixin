@@ -7,7 +7,7 @@
 pub(crate) mod agy;
 pub(crate) mod aws_sigv4;
 pub(crate) mod capture;
-pub(crate) mod ducx;
+pub mod ducx;
 pub(crate) mod external;
 pub(crate) mod kiro;
 

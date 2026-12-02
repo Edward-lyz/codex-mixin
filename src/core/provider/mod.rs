@@ -3,7 +3,7 @@ pub use auth::official::{
     fetch_resource as fetch_official_resource,
 };
 pub(crate) mod agy;
-pub(crate) mod auth;
+pub mod auth;
 pub(crate) mod claude_code;
 pub(crate) mod kiro;
 pub use agy::{AgyQuotaWindow, fetch_agy_quota};
