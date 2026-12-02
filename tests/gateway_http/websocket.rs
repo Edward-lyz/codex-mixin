@@ -365,6 +365,197 @@ async fn locally_handles_v2_compaction_trigger_on_custom_websocket() {
 }
 
 #[tokio::test]
+async fn resumes_compacted_custom_websocket_on_a_new_connection() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    let database = tempfile::tempdir().unwrap();
+    let gateway_url = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
+    let websocket_url = gateway_url.replacen("http://", "ws://", 1);
+
+    let mut request = format!("{websocket_url}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-session-id", "compaction-resume".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+
+    let mut first = responses_request();
+    first.as_object_mut().unwrap().remove("stream");
+    first["type"] = json!("response.create");
+    socket
+        .send(WsMessage::Text(first.to_string().into()))
+        .await
+        .unwrap();
+    let first_frames = websocket_response_frames(&mut socket).await;
+    let first_response_id = first_frames
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap()["response"]["id"]
+        .clone();
+
+    let compact = json!({
+        "type": "response.create",
+        "model": "DeepSeek-V4-Flash-custom",
+        "previous_response_id": first_response_id,
+        "input": [{"type": "compaction_trigger"}]
+    });
+    socket
+        .send(WsMessage::Text(compact.to_string().into()))
+        .await
+        .unwrap();
+    let compact_frames = websocket_response_frames(&mut socket).await;
+    let joined = compact_frames.join("\n");
+    assert!(joined.contains("\"type\":\"compaction\""), "{joined}");
+    let compact_response_id = compact_frames
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap()["response"]["id"]
+        .clone();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    socket.send(WsMessage::Close(None)).await.unwrap();
+    drop(socket);
+
+    let mut resume_request = format!("{websocket_url}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    resume_request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    resume_request
+        .headers_mut()
+        .insert("x-session-id", "compaction-resume".parse().unwrap());
+    let (mut resumed_socket, _) = connect_async(resume_request).await.unwrap();
+    let follow_up = json!({
+        "type": "response.create",
+        "model": "DeepSeek-V4-Flash-custom",
+        "previous_response_id": compact_response_id,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "continue"}]
+        }],
+        "tools": []
+    });
+    resumed_socket
+        .send(WsMessage::Text(follow_up.to_string().into()))
+        .await
+        .unwrap();
+    let resumed_frames = websocket_response_frames(&mut resumed_socket)
+        .await
+        .join("\n");
+    assert!(
+        resumed_frames.contains("\"type\":\"response.completed\""),
+        "{resumed_frames}"
+    );
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let replayed = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(replayed.contains("say hi"), "{replayed}");
+    assert!(replayed.contains("hello codex"), "{replayed}");
+    assert!(replayed.contains("continue"), "{replayed}");
+}
+
+#[tokio::test]
+async fn resumes_custom_websocket_on_a_new_connection() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    let database = tempfile::tempdir().unwrap();
+    let gateway_url = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
+    let websocket_url = gateway_url.replacen("http://", "ws://", 1);
+
+    let mut request = format!("{websocket_url}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-session-id", "reconnect-resume".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+
+    let mut first = responses_request();
+    first.as_object_mut().unwrap().remove("stream");
+    first["type"] = json!("response.create");
+    socket
+        .send(WsMessage::Text(first.to_string().into()))
+        .await
+        .unwrap();
+    let first_response_id = websocket_response_frames(&mut socket)
+        .await
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap()["response"]["id"]
+        .clone();
+    socket.send(WsMessage::Close(None)).await.unwrap();
+    drop(socket);
+
+    let mut resume_request = format!("{websocket_url}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    resume_request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    resume_request
+        .headers_mut()
+        .insert("x-session-id", "reconnect-resume".parse().unwrap());
+    let (mut resumed_socket, _) = connect_async(resume_request).await.unwrap();
+    let follow_up = json!({
+        "type": "response.create",
+        "model": "DeepSeek-V4-Flash-custom",
+        "previous_response_id": first_response_id,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "continue"}]
+        }],
+        "tools": []
+    });
+    resumed_socket
+        .send(WsMessage::Text(follow_up.to_string().into()))
+        .await
+        .unwrap();
+    let resumed_frames = websocket_response_frames(&mut resumed_socket)
+        .await
+        .join("\n");
+    assert!(
+        resumed_frames.contains("\"type\":\"response.completed\""),
+        "{resumed_frames}"
+    );
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let replayed = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(replayed.contains("say hi"), "{replayed}");
+    assert!(replayed.contains("hello codex"), "{replayed}");
+    assert!(replayed.contains("continue"), "{replayed}");
+}
+
+#[tokio::test]
 async fn strips_websocket_envelope_before_baidu_responses_request() {
     let (upstream_url, requests) = spawn_baidu_protocol_upstream().await;
     let mut config = test_config(upstream_url);

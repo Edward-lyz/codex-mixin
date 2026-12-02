@@ -220,18 +220,26 @@ pub(super) async fn context_checkpoint(
         history_tip,
         &secret,
     )?;
+    let output = vec![json!({
+        "type": "compaction",
+        "id": format!("cmp_{}", Uuid::new_v4().simple()),
+        "created_by": "codex-mixin",
+        "encrypted_content": token
+    })];
+    let response_id = format!("resp_compact_{}", Uuid::new_v4().simple());
+    // The synthetic response is the parent of the client's next turn, even
+    // though no upstream call produced it. Recording it lets a reconnect or a
+    // new WebSocket connection resolve the id and replay its checkpoint.
+    engine
+        .record_response(&session, &response_id, view.revision, &output)
+        .map_err(GatewayError::Other)?;
     let response = json!({
-        "id": format!("resp_compact_{}", Uuid::new_v4().simple()),
+        "id": response_id,
         "object": "response",
         "created_at": unix_seconds()?,
         "status": "completed",
         "model": model,
-        "output": [{
-            "type": "compaction",
-            "id": format!("cmp_{}", Uuid::new_v4().simple()),
-            "created_by": "codex-mixin",
-            "encrypted_content": token
-        }]
+        "output": output
     });
     Ok(Some(response))
 }

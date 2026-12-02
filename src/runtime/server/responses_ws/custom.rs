@@ -62,7 +62,7 @@ pub(super) async fn run_custom_ws_request(
     context: &mut ResponsesWsContext<'_>,
     body: &mut Value,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
-    expand_custom_websocket_history(
+    let keep_chained_id = expand_custom_websocket_history(
         context.state,
         context.headers,
         body,
@@ -112,7 +112,7 @@ pub(super) async fn run_custom_ws_request(
         .await
         .map(Some);
     }
-    strip_custom_websocket_envelope(body);
+    strip_custom_websocket_envelope(body, keep_chained_id);
     proxy_custom_responses_ws(
         context.state,
         context.headers,
@@ -162,10 +162,12 @@ fn is_noop_responses_ws_request(body: &Value) -> bool {
         .is_some_and(Vec::is_empty)
 }
 
-fn strip_custom_websocket_envelope(body: &mut Value) {
+fn strip_custom_websocket_envelope(body: &mut Value, keep_chained_id: bool) {
     if let Some(body) = body.as_object_mut() {
         body.remove("type");
-        body.remove("previous_response_id");
+        if !keep_chained_id {
+            body.remove("previous_response_id");
+        }
     }
 }
 
@@ -329,20 +331,45 @@ async fn expand_custom_websocket_history(
     headers: &HeaderMap,
     body: &mut Value,
     state: Option<CustomWebSocketState>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some(previous_response_id) = body
         .get("previous_response_id")
         .and_then(Value::as_str)
         .map(str::to_owned)
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let state = state.ok_or_else(|| {
-        anyhow::anyhow!("unknown custom previous_response_id: {previous_response_id}")
-    })?;
-    if previous_response_id != state.response_id {
+    let incremental_input = body
+        .get_mut("input")
+        .map(Value::take)
+        .ok_or_else(|| anyhow::anyhow!("custom incremental input must be an array"))?;
+    let Value::Array(incremental_input) = incremental_input else {
+        anyhow::bail!("custom incremental input must be an array");
+    };
+    let state = state.filter(|state| state.response_id == previous_response_id);
+    let Some(state) = state else {
+        // A reconnect, or a compaction served by another HTTP request, drops
+        // the per-connection history while the client still chains its next
+        // turn to that response id. A named context session keeps the response
+        // anchors, including expired originals, so the gateway rebuilds the
+        // turn itself when the id stays in place.
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("custom request is missing model"))?;
+        let route = app_state
+            .gateway
+            .resolve_responses_route(model, headers, body)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        if !matches!(route, ResolvedModelRoute::Fusion { .. })
+            && chains_through_context(app_state, headers, body)?
+        {
+            body["input"] = Value::Array(incremental_input);
+            return Ok(true);
+        }
         anyhow::bail!("unknown custom previous_response_id: {previous_response_id}");
-    }
+    };
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -366,17 +393,30 @@ async fn expand_custom_websocket_history(
     {
         body["tools"] = Value::Array(vec![tool]);
     }
-    let incremental_input = body
-        .get_mut("input")
-        .map(Value::take)
-        .ok_or_else(|| anyhow::anyhow!("custom incremental input must be an array"))?;
-    let Value::Array(incremental_input) = incremental_input else {
-        anyhow::bail!("custom incremental input must be an array");
-    };
     let mut full_input = state.history;
     full_input.extend(incremental_input);
     body["input"] = Value::Array(full_input);
-    Ok(())
+    Ok(false)
+}
+
+/// A chained request can be served from the context archive when the
+/// connection-local history is gone. Only an explicitly named session is
+/// reproducible: derived identities depend on the request body, which a
+/// chained delta no longer carries.
+fn chains_through_context(
+    app_state: &AppState,
+    headers: &HeaderMap,
+    body: &Value,
+) -> anyhow::Result<bool> {
+    let Some(engine) = app_state.gateway.context_engine() else {
+        return Ok(false);
+    };
+    if !engine.is_enabled() {
+        return Ok(false);
+    }
+    crate::gateway::explicit_context_session(app_state.gateway.as_ref(), headers, body)
+        .map(|session| session.is_some())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 async fn complete_custom_noop(

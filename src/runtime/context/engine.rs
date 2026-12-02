@@ -328,6 +328,24 @@ impl ContextEngine {
             drop(store);
             return self.begin_turn(session, incoming, window_tokens);
         };
+        if output.iter().any(checkpoint::is_checkpoint_item) {
+            // A compaction response carries a checkpoint instead of assistant
+            // output. Replaying it as history would expose the opaque item, so
+            // resume through the same checkpoint path a live connection uses.
+            let mut items = output;
+            items.extend_from_slice(incoming);
+            drop(store);
+            let secret = crate::config::ensure_compaction_secret()
+                .map_err(|error| anyhow!(error.to_string()))?;
+            return self.begin_checkpoint_turn(
+                session,
+                None,
+                false,
+                &items,
+                &secret,
+                window_tokens,
+            );
+        }
         let Some(prefix_len) = prefix_len else {
             // Legacy mappings have no position anchor. Preserve their old
             // behavior while their originals are still available.
