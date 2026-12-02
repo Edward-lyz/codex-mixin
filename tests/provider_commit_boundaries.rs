@@ -3,9 +3,272 @@ use std::fs;
 use codex_mixin::config::{
     StoredGatewayConfig, load_stored_config_from_path, save_stored_config_to_path,
 };
-use codex_mixin::provider::ProviderPreset;
+use codex_mixin::provider::{CacheWarmupPolicy, ProviderModel, ProviderPreset, QuotaWarmupPolicy};
 
 mod common;
+
+fn list_providers(root: &std::path::Path, config_path: &std::path::Path) -> serde_json::Value {
+    let output = common::cli(root)
+        .args(["--no-tui", "--json-errors", "providers", "list", "--json"])
+        .env("CODEX_GATEWAY_CONFIG", config_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn listed_provider<'a>(listing: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    listing["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == id)
+        .unwrap_or_else(|| panic!("provider {id} missing from listing"))
+}
+
+#[test]
+fn provider_update_persists_cache_and_quota_warmup() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("gateway.json");
+    let agy_model = "gemini-3.8-flash-high";
+    let openai_model = "gpt-5.5";
+    let mut agy = ProviderPreset::Agy.create("agy", "");
+    agy.selected_models = vec![agy_model.to_owned()];
+    agy.cached_models = vec![ProviderModel {
+        id: agy_model.to_owned(),
+        ..ProviderModel::default()
+    }];
+    let mut openai = ProviderPreset::OpenAi.create("openai-work", "");
+    openai.selected_models = vec![openai_model.to_owned()];
+    openai.cached_models = vec![ProviderModel {
+        id: openai_model.to_owned(),
+        ..ProviderModel::default()
+    }];
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            providers: vec![agy, openai],
+            ..StoredGatewayConfig::default()
+        },
+    )
+    .unwrap();
+
+    let defaults = list_providers(directory.path(), &config_path);
+    assert_eq!(
+        listed_provider(&defaults, "agy")["cache_warmup"],
+        serde_json::json!({
+            "enabled": true,
+            "interval_seconds": 240,
+            "max_duration_seconds": 1200
+        })
+    );
+    assert_eq!(
+        listed_provider(&defaults, "openai-work")["quota_warmup"],
+        serde_json::Value::Null
+    );
+
+    let output = common::cli(directory.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "agy",
+            "--cache-warmup",
+            "false",
+            "--cache-warmup-interval-seconds",
+            "45",
+            "--cache-warmup-max-duration-seconds",
+            "120",
+        ])
+        .env("CODEX_GATEWAY_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = common::cli(directory.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "openai-work",
+            "--quota-warmup",
+            "true",
+            "--quota-warmup-times",
+            "09:00,18:00",
+            "--quota-warmup-model",
+            openai_model,
+        ])
+        .env("CODEX_GATEWAY_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    let agy = stored
+        .providers
+        .iter()
+        .find(|provider| provider.id == "agy")
+        .unwrap();
+    assert_eq!(
+        agy.cache_warmup,
+        Some(CacheWarmupPolicy {
+            enabled: false,
+            interval_seconds: 45,
+            max_duration_seconds: 120,
+        })
+    );
+    let openai = stored
+        .providers
+        .iter()
+        .find(|provider| provider.id == "openai-work")
+        .unwrap();
+    assert_eq!(
+        openai.quota_warmup,
+        Some(QuotaWarmupPolicy {
+            enabled: true,
+            local_times: vec!["09:00".to_owned(), "18:00".to_owned()],
+            model: Some(openai_model.to_owned()),
+        })
+    );
+
+    let listing = list_providers(directory.path(), &config_path);
+    assert_eq!(
+        listed_provider(&listing, "agy")["cache_warmup"],
+        serde_json::json!({
+            "enabled": false,
+            "interval_seconds": 45,
+            "max_duration_seconds": 120
+        })
+    );
+    assert_eq!(
+        listed_provider(&listing, "openai-work")["quota_warmup"],
+        serde_json::json!({
+            "enabled": true,
+            "local_times": ["09:00", "18:00"],
+            "model": openai_model
+        })
+    );
+
+    let output = common::cli(directory.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "openai-work",
+            "--quota-warmup",
+            "false",
+            "--clear-quota-warmup-times",
+        ])
+        .env("CODEX_GATEWAY_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    let openai = stored
+        .providers
+        .iter()
+        .find(|provider| provider.id == "openai-work")
+        .unwrap();
+    assert_eq!(
+        openai.quota_warmup,
+        Some(QuotaWarmupPolicy {
+            enabled: false,
+            local_times: Vec::new(),
+            model: Some(openai_model.to_owned()),
+        })
+    );
+
+    let output = common::cli(directory.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "openai-work",
+            "--quota-warmup",
+            "false",
+            "--clear-quota-warmup-model",
+        ])
+        .env("CODEX_GATEWAY_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    let openai = stored
+        .providers
+        .iter()
+        .find(|provider| provider.id == "openai-work")
+        .unwrap();
+    assert_eq!(
+        openai.quota_warmup,
+        Some(QuotaWarmupPolicy {
+            enabled: false,
+            local_times: Vec::new(),
+            model: None,
+        })
+    );
+}
+
+#[test]
+fn provider_update_rejects_cache_warmup_for_unsupported_preset() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("gateway.json");
+    let mut custom = ProviderPreset::Custom.create("custom", "upstream-key");
+    custom.base_url = "http://127.0.0.1:9".to_owned();
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            providers: vec![custom],
+            ..StoredGatewayConfig::default()
+        },
+    )
+    .unwrap();
+
+    let output = common::cli(directory.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "custom",
+            "--cache-warmup",
+            "true",
+        ])
+        .env("CODEX_GATEWAY_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("cache warmup is supported by AGY and Claude Code")
+    );
+
+    let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    assert_eq!(stored.providers[0].cache_warmup, None);
+}
 
 #[test]
 fn provider_update_expands_panel_secret_references() {

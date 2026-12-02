@@ -25,6 +25,10 @@ impl Drop for InteractiveChild {
 
 pub type InteractiveInput = tokio::sync::mpsc::Sender<Vec<Value>>;
 
+/// Subtitle of Claude Code's first-run theme picker. Profiles without a
+/// completed onboarding record draw it before accepting input.
+const ONBOARDING_TEXT: &str = "Choose the text style";
+
 /// The command must describe an interactive invocation, never print mode.
 /// `history` holds Messages API messages the session resumes from, so only
 /// new input goes through the terminal.
@@ -263,6 +267,12 @@ pub fn spawn(
                             rest.trim_start().starts_with(|c: char| c.is_ascii_digit())
                         })
                 });
+                // The title picker's `❯ ✔ Auto` line is not a numbered menu,
+                // so pasted input would otherwise be treated as ready.
+                anyhow::ensure!(
+                    !display.contains(ONBOARDING_TEXT),
+                    "interactive Claude is showing its first-run onboarding page; this Claude Code config directory has not finished onboarding (see docs/claude-code.md)"
+                );
                 if menu
                     && !trust_prompt
                     && last_dismiss.is_none_or(|at| at.elapsed() > Duration::from_secs(1))

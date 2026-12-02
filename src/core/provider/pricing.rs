@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -19,6 +19,18 @@ use serde::Deserialize;
 const PRICE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// models.dev's former name for its single long-context tier.
 const LEGACY_LONG_CONTEXT_TOKENS: u64 = 200_000;
+/// Antigravity overage is billed at Gemini Enterprise standard usage rates:
+/// https://antigravity.google/docs/plans
+/// https://cloud.google.com/model-garden/pricing (Global standard rates,
+/// checked 2026-12-02). models.dev does not list these agent model ids.
+const AGY_GEMINI_4_HYDROGEN: &str = "gemini-4-hydrogen";
+const AGY_GEMINI_3_8_FLASH: &str = "gemini-3-8-flash";
+/// 2027-01-01T00:00:00Z, when the published 3.8 Flash rates change.
+const AGY_GEMINI_3_8_FLASH_RATE_CHANGE_SECS: u64 = 1_798_761_600;
+/// Effort suffixes accepted by the AGY transport (runtime/upstream/agy
+/// `cli_effort`), stripped before matching a published model family.
+const AGY_EFFORT_SUFFIXES: [&str; 7] =
+    ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 /// First-party catalogs, used when no listing names its canonical vendor.
 const VENDOR_ORDER: [&str; 10] = [
     "openai",
@@ -354,6 +366,48 @@ impl ModelPrices {
             .cloned();
         memo.insert(model.to_owned(), found.clone());
         found
+    }
+
+    /// Published Antigravity rates for the two agent model families that
+    /// models.dev omits. `at` selects the Gemini 3.8 Flash rate card.
+    pub(crate) fn published_agy_price(model: &str, at: SystemTime) -> Option<Arc<ModelPrice>> {
+        let id = normalize(model);
+        let family = match id.rsplit_once('-') {
+            Some((family, suffix)) if AGY_EFFORT_SUFFIXES.contains(&suffix) => family,
+            _ => id.as_str(),
+        };
+        let rates = match family {
+            AGY_GEMINI_4_HYDROGEN => Rates {
+                input: 1.50,
+                output: 7.50,
+                cache_read: Some(0.075),
+                cache_write: None,
+            },
+            AGY_GEMINI_3_8_FLASH => {
+                let changed = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+                    >= AGY_GEMINI_3_8_FLASH_RATE_CHANGE_SECS;
+                if changed {
+                    Rates {
+                        input: 1.50,
+                        output: 7.50,
+                        cache_read: Some(0.15),
+                        cache_write: None,
+                    }
+                } else {
+                    Rates {
+                        input: 0.75,
+                        output: 3.75,
+                        cache_read: Some(0.075),
+                        cache_write: None,
+                    }
+                }
+            }
+            _ => return None,
+        };
+        Some(Arc::new(ModelPrice {
+            base: rates,
+            tiers: Vec::new(),
+        }))
     }
 }
 

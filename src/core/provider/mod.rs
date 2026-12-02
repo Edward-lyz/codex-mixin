@@ -61,10 +61,12 @@ pub use spec::{
     aws_bedrock_aksk_provider, aws_bedrock_mantle_base_url, aws_bedrock_runtime_base_url, spec_for,
 };
 pub use types::{
-    AwsSigV4AuthConfig, BaiduAuthBridge, CONFIG_VERSION, MANUAL_MODEL_CONTEXT_WINDOW,
-    MIN_MODEL_REFRESH_INTERVAL_SECONDS, ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig,
-    ProviderAuthHeader, ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol,
-    ProviderQuotaParser, ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy,
+    AwsSigV4AuthConfig, BaiduAuthBridge, CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS,
+    CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS, CACHE_WARMUP_MIN_INTERVAL_SECONDS, CONFIG_VERSION,
+    CacheWarmupPolicy, MANUAL_MODEL_CONTEXT_WINDOW, MIN_MODEL_REFRESH_INTERVAL_SECONDS,
+    ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
+    ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
+    ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, QuotaWarmupPolicy,
     is_managed_pi_provider,
 };
 

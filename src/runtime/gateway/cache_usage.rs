@@ -3,12 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::provider::{ModelPrices, ProviderPreset};
 use crate::usage::{
     PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, USAGE_DB_WRITE, UsageSeriesBucket,
     UsageSeriesWindow,
@@ -111,10 +112,7 @@ fn column_exists(connection: &Connection, table: &str, column: &str) -> anyhow::
     Ok(found)
 }
 
-fn load_persisted_usage(
-    path: &Path,
-    prices: &crate::provider::ModelPrices,
-) -> anyhow::Result<TokenUsageState> {
+fn load_persisted_usage(path: &Path) -> anyhow::Result<TokenUsageState> {
     let connection = Connection::open(path)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
     connection.execute_batch(
@@ -243,71 +241,153 @@ fn load_persisted_usage(
             },
         ))
     })?;
-    let mut state = TokenUsageState {
+    Ok(TokenUsageState {
         entries,
         daily_entries: daily_rows.collect::<Result<HashMap<_, _>, _>>()?,
-    };
-    drop(daily_statement);
-    price_legacy_rows(&connection, &mut state, prices)?;
-    Ok(state)
+    })
+}
+
+#[derive(Default)]
+struct LegacyDailyTotal {
+    request_count: u64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+    unpriced_request_count: u64,
+}
+
+impl LegacyDailyTotal {
+    fn covers(&self, usage: &ProviderTokenUsage) -> bool {
+        self.request_count == usage.request_count
+            && self.input_tokens == usage.input_tokens
+            && self.cache_read_tokens == usage.cache_read_tokens
+            && self.cache_creation_tokens == usage.cache_creation_tokens
+            && self.output_tokens == usage.output_tokens
+    }
 }
 
 /// Prices counters recorded before cost estimates existed, once, at base
 /// rates: their per-request prompt sizes, which select a long-context tier,
-/// are gone. A row whose model is still unpriced is retried next start.
+/// are gone. Only providers still configured are estimated, and Antigravity
+/// agent models use their published rates. A row whose model is still
+/// unpriced is retried next start.
 fn price_legacy_rows(
     connection: &Connection,
     state: &mut TokenUsageState,
     prices: &crate::provider::ModelPrices,
+    configured_providers: &HashSet<String>,
+    agy_providers: &HashSet<String>,
 ) -> anyhow::Result<()> {
-    let estimate = |usage: &mut ProviderTokenUsage| -> bool {
-        if usage.estimated_cost_usd.is_some() || usage.request_count == 0 {
-            return false;
-        }
-        let Some(price) = prices.lookup(&usage.model_id) else {
-            let changed = usage.unpriced_request_count != usage.request_count;
-            usage.unpriced_request_count = usage.request_count;
-            return changed;
-        };
-        usage.estimated_cost_usd = Some(price.base_cost_usd(
-            usage.input_tokens,
-            usage.cache_read_tokens,
-            usage.cache_creation_tokens,
-            usage.output_tokens,
-        ));
-        usage.unpriced_request_count = 0;
-        true
+    let price_at = |usage: &ProviderTokenUsage, at: SystemTime| -> Option<f64> {
+        prices
+            .lookup(&usage.model_id)
+            .or_else(|| {
+                agy_providers
+                    .contains(&usage.provider_id)
+                    .then(|| ModelPrices::published_agy_price(&usage.model_id, at))
+                    .flatten()
+            })
+            .map(|price| {
+                price.base_cost_usd(
+                    usage.input_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_creation_tokens,
+                    usage.output_tokens,
+                )
+            })
     };
     let transaction = connection.unchecked_transaction()?;
-    for usage in state.entries.values_mut() {
-        if estimate(usage) {
-            transaction.execute(
-                "UPDATE token_usage SET estimated_cost_usd = ?1, unpriced_request_count = ?2
-                 WHERE provider_id = ?3 AND model_id = ?4 AND estimated_cost_usd IS NULL",
-                params![
-                    usage.estimated_cost_usd,
-                    usage.unpriced_request_count,
-                    usage.provider_id,
-                    usage.model_id
-                ],
-            )?;
+    let now = SystemTime::now();
+    let mut daily_totals: HashMap<(String, String), LegacyDailyTotal> = HashMap::new();
+    for ((day, provider_id, model_id), usage) in &mut state.daily_entries {
+        let at = UNIX_EPOCH + Duration::from_secs(day.saturating_mul(86_400));
+        if configured_providers.contains(&usage.provider_id)
+            && usage.estimated_cost_usd.is_none()
+            && usage.request_count > 0
+        {
+            let changed = match price_at(usage, at) {
+                Some(cost) => {
+                    usage.estimated_cost_usd = Some(cost);
+                    usage.unpriced_request_count = 0;
+                    true
+                }
+                None => {
+                    let changed = usage.unpriced_request_count != usage.request_count;
+                    usage.unpriced_request_count = usage.request_count;
+                    changed
+                }
+            };
+            if changed {
+                transaction.execute(
+                    "UPDATE token_usage_daily SET estimated_cost_usd = ?1, unpriced_request_count = ?2
+                     WHERE day = ?3 AND provider_id = ?4 AND model_id = ?5
+                           AND estimated_cost_usd IS NULL",
+                    params![
+                        usage.estimated_cost_usd,
+                        usage.unpriced_request_count,
+                        *day,
+                        *provider_id,
+                        *model_id
+                    ],
+                )?;
+            }
         }
+        let total = daily_totals
+            .entry((provider_id.clone(), model_id.clone()))
+            .or_default();
+        total.request_count = total.request_count.saturating_add(usage.request_count);
+        total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+        total.cache_read_tokens = total
+            .cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
+        total.cache_creation_tokens = total
+            .cache_creation_tokens
+            .saturating_add(usage.cache_creation_tokens);
+        total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+        total.unpriced_request_count = total
+            .unpriced_request_count
+            .saturating_add(usage.unpriced_request_count);
+        total.estimated_cost_usd = match (total.estimated_cost_usd, usage.estimated_cost_usd) {
+            (Some(subtotal), Some(cost)) => Some(subtotal + cost),
+            (None, Some(cost)) => Some(cost),
+            (subtotal, None) => subtotal,
+        };
     }
-    for ((day, _, _), usage) in &mut state.daily_entries {
-        if estimate(usage) {
-            transaction.execute(
-                "UPDATE token_usage_daily SET estimated_cost_usd = ?1, unpriced_request_count = ?2
-                 WHERE day = ?3 AND provider_id = ?4 AND model_id = ?5
-                       AND estimated_cost_usd IS NULL",
-                params![
-                    usage.estimated_cost_usd,
-                    usage.unpriced_request_count,
-                    *day,
-                    usage.provider_id,
-                    usage.model_id
-                ],
-            )?;
+    for usage in state.entries.values_mut() {
+        if !configured_providers.contains(&usage.provider_id)
+            || usage.estimated_cost_usd.is_some()
+            || usage.request_count == 0
+        {
+            continue;
         }
+        // Sum daily costs when they cover this aggregate exactly. It preserves
+        // the rate card in effect for each day; the timestamp-less total cannot
+        // reconstruct that split itself.
+        match daily_totals.get(&(usage.provider_id.clone(), usage.model_id.clone())) {
+            Some(daily) if daily.covers(usage) => {
+                usage.estimated_cost_usd = daily.estimated_cost_usd;
+                usage.unpriced_request_count = daily.unpriced_request_count;
+            }
+            _ => match price_at(usage, now) {
+                Some(cost) => {
+                    usage.estimated_cost_usd = Some(cost);
+                    usage.unpriced_request_count = 0;
+                }
+                None => usage.unpriced_request_count = usage.request_count,
+            },
+        }
+        transaction.execute(
+            "UPDATE token_usage SET estimated_cost_usd = ?1, unpriced_request_count = ?2
+             WHERE provider_id = ?3 AND model_id = ?4 AND estimated_cost_usd IS NULL",
+            params![
+                usage.estimated_cost_usd,
+                usage.unpriced_request_count,
+                usage.provider_id,
+                usage.model_id
+            ],
+        )?;
     }
     transaction.commit().map_err(Into::into)
 }
@@ -546,6 +626,9 @@ pub(crate) struct TokenUsageAggregator {
     turns: TurnLedger,
     provider_adapters: HashMap<String, &'static dyn crate::provider::ProviderAdapter>,
     configured_providers: Option<HashSet<String>>,
+    /// Antigravity instances, whose unlisted agent models use published
+    /// Gemini standard rates as a provider-scoped fallback.
+    agy_providers: HashSet<String>,
     prices: crate::provider::LivePrices,
 }
 
@@ -556,7 +639,7 @@ impl TokenUsageAggregator {
             .map(|parent| parent.join("usage.sqlite3"));
         let prices = crate::provider::LivePrices::load();
         let state = match path.as_deref() {
-            Some(path) if path.exists() => load_persisted_usage(path, &prices.current())?,
+            Some(path) if path.exists() => load_persisted_usage(path)?,
             _ => TokenUsageState::default(),
         };
         Ok(Self {
@@ -565,6 +648,7 @@ impl TokenUsageAggregator {
             persist_path: path,
             provider_adapters: HashMap::new(),
             configured_providers: None,
+            agy_providers: HashSet::new(),
             prices,
         })
     }
@@ -572,21 +656,50 @@ impl TokenUsageAggregator {
     pub(crate) fn with_providers(
         mut self,
         providers: &[crate::provider::ProviderDefinition],
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         // Official forwarding is built in and has no custom provider entry.
         // Keep history on disk so re-adding a provider restores its usage.
-        self.configured_providers = Some(
-            providers
-                .iter()
-                .map(|provider| provider.id.clone())
-                .chain(std::iter::once("official".to_owned()))
-                .collect(),
-        );
+        let configured_providers: HashSet<String> = providers
+            .iter()
+            .map(|provider| provider.id.clone())
+            .chain(std::iter::once("official".to_owned()))
+            .collect();
         self.provider_adapters = providers
             .iter()
             .map(|provider| (provider.id.clone(), crate::provider::adapter_for(provider)))
             .collect();
-        self
+        self.agy_providers = providers
+            .iter()
+            .filter(|provider| {
+                provider
+                    .preset_id
+                    .as_deref()
+                    .and_then(|id| ProviderPreset::parse(id).ok())
+                    == Some(ProviderPreset::Agy)
+            })
+            .map(|provider| provider.id.clone())
+            .collect();
+        let prices = self.prices.current();
+        if let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) {
+            let connection = Connection::open(path)?;
+            connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+            let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+            price_legacy_rows(
+                &connection,
+                state,
+                &prices,
+                &configured_providers,
+                &self.agy_providers,
+            )?;
+            self.turns.price_legacy_rows(
+                path,
+                &prices,
+                &configured_providers,
+                &self.agy_providers,
+            )?;
+        }
+        self.configured_providers = Some(configured_providers);
+        Ok(self)
     }
 
     pub(crate) fn record_turn(&self, turn: TurnUsage) {
@@ -648,14 +761,24 @@ impl TokenUsageAggregator {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
             usage.reported_cost_usd.or_else(|| {
-                self.prices.current().lookup(model_id).map(|price| {
-                    price.cost_usd(
-                        usage.input_tokens.unwrap_or(0),
-                        usage.cache_read_tokens.unwrap_or(0),
-                        usage.cache_creation_tokens.unwrap_or(0),
-                        usage.output_tokens.unwrap_or(0),
-                    )
-                })
+                let prices = self.prices.current();
+                prices
+                    .lookup(model_id)
+                    .or_else(|| {
+                        if self.agy_providers.contains(provider_id) {
+                            ModelPrices::published_agy_price(model_id, SystemTime::now())
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|price| {
+                        price.cost_usd(
+                            usage.input_tokens.unwrap_or(0),
+                            usage.cache_read_tokens.unwrap_or(0),
+                            usage.cache_creation_tokens.unwrap_or(0),
+                            usage.output_tokens.unwrap_or(0),
+                        )
+                    })
             })
         } else {
             Some(0.0)

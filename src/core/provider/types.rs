@@ -281,6 +281,10 @@ pub struct ProviderDefinition {
     /// the gateway default of refreshing on every cycle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_refresh: Option<ModelRefreshPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_warmup: Option<CacheWarmupPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_warmup: Option<QuotaWarmupPolicy>,
     /// Installed Pi package source (e.g. `npm:pi-workbuddy-hub`) that owns this provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_plugin_package: Option<String>,
@@ -296,6 +300,36 @@ pub struct ProviderDefinition {
 pub struct ModelRefreshPolicy {
     pub enabled: bool,
     pub interval_seconds: u64,
+}
+
+pub const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
+pub const CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS: u64 = 1200;
+pub const CACHE_WARMUP_MIN_INTERVAL_SECONDS: u64 = 30;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CacheWarmupPolicy {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub max_duration_seconds: u64,
+}
+
+impl Default for CacheWarmupPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS,
+            max_duration_seconds: CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct QuotaWarmupPolicy {
+    pub enabled: bool,
+    pub local_times: Vec<String>,
+    pub model: Option<String>,
 }
 
 /// Shortest background refresh interval a provider may request.
@@ -414,8 +448,70 @@ impl ProviderDefinition {
             || crate::provider::spec_for(self.preset_id.as_deref()).declares_model_capabilities
     }
 
+    pub fn cache_warmup_policy(&self) -> Option<CacheWarmupPolicy> {
+        let preset = self
+            .preset_id
+            .as_deref()
+            .and_then(|id| super::ProviderPreset::parse(id).ok())?;
+        matches!(
+            preset,
+            super::ProviderPreset::Agy | super::ProviderPreset::ClaudeCode
+        )
+        .then(|| self.cache_warmup.unwrap_or_default())
+    }
+
+    pub fn quota_warmup_policy(&self) -> Option<&QuotaWarmupPolicy> {
+        (self.preset_id.as_deref() == Some("openai"))
+            .then_some(self.quota_warmup.as_ref())
+            .flatten()
+    }
+
+    fn validate_warmup(&self) -> anyhow::Result<()> {
+        if let Some(policy) = self.cache_warmup {
+            ensure!(
+                self.cache_warmup_policy().is_some(),
+                "provider {} supports cache warmup only with AGY or Claude Code",
+                self.id
+            );
+            ensure!(
+                policy.interval_seconds >= CACHE_WARMUP_MIN_INTERVAL_SECONDS
+                    && policy.max_duration_seconds >= policy.interval_seconds,
+                "provider {} cache warmup needs an interval of at least {} seconds and a duration at least as long as the interval",
+                self.id,
+                CACHE_WARMUP_MIN_INTERVAL_SECONDS
+            );
+        }
+        if let Some(policy) = &self.quota_warmup {
+            ensure!(
+                self.quota_warmup_policy().is_some(),
+                "provider {} supports quota warmup only with OpenAI",
+                self.id
+            );
+            let mut seen = HashSet::new();
+            for time in &policy.local_times {
+                let parsed = chrono::NaiveTime::parse_from_str(time, "%H:%M")?;
+                ensure!(
+                    parsed.format("%H:%M").to_string() == *time && seen.insert(time),
+                    "provider {} quota warmup times must be unique HH:MM values",
+                    self.id
+                );
+            }
+            ensure!(
+                !policy.enabled
+                    || (!policy.local_times.is_empty()
+                        && policy.model.as_deref().is_some_and(|model| {
+                            !model.trim().is_empty() && self.selects_model(model)
+                        })),
+                "provider {} quota warmup needs a local time and a selected upstream model",
+                self.id
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_provider_id(&self.id)?;
+        self.validate_warmup()?;
         if let Some(binding) = &self.oauth {
             let preset = self.preset_id.as_deref();
             match binding.source {

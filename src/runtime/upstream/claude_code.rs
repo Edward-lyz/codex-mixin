@@ -179,6 +179,14 @@ impl UpstreamAccess {
         request: &MessageRequest,
         thread: Option<&str>,
     ) -> Result<AnthropicByteStream, GatewayError> {
+        if crate::provider::claude_code::uses_isolated_profile(provider.id())
+            && provider.definition().auth.api_key.trim().is_empty()
+        {
+            return Err(GatewayError::Upstream(format!(
+                "Claude Code provider `{}` is not signed in; save its setup token before sending requests",
+                provider.id()
+            )));
+        }
         let sessions = self.claude_code.clone();
         let bridge = sessions.bridge().await?;
         let fingerprint = request_fingerprint(request);
@@ -501,6 +509,18 @@ async fn spawn_session(
 ) -> Result<Session, GatewayError> {
     let program = crate::platform::agent_cli::find_command(CLI_NAME)
         .context("Claude Code CLI `claude` was not found; install it and sign in")?;
+    let account_token = provider.definition().auth.api_key.trim();
+    let has_account_token = !account_token.is_empty();
+    let account_config_dir = if crate::provider::claude_code::uses_isolated_profile(provider.id()) {
+        let path = crate::platform::oauth::claude_code_account_config_dir(provider.id());
+        crate::platform::ensure_owner_only_dir(&path)
+            .context("create the isolated Claude Code account profile")?;
+        crate::platform::oauth::ensure_claude_code_onboarding(&path)
+            .context("finish onboarding for the isolated Claude Code account profile")?;
+        Some(path)
+    } else {
+        None
+    };
     let token = uuid::Uuid::new_v4().simple().to_string();
     let desk = Arc::new(ToolDesk::new(&request.tools));
     let mcp_config = json!({
@@ -522,7 +542,7 @@ async fn spawn_session(
         if (text.starts_with("CLAUDE_") || text.starts_with("ANTHROPIC_"))
             && text != "CLAUDE_CONFIG_DIR"
             && text != "CLAUDE_CODE_GIT_BASH_PATH"
-            && text != TOKEN_ENV
+            && (text != TOKEN_ENV || has_account_token)
         {
             command.env_remove(name);
         }
@@ -579,6 +599,9 @@ async fn spawn_session(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let Some(path) = account_config_dir.as_ref() {
+        command.env("CLAUDE_CONFIG_DIR", path);
+    }
     match request
         .thinking
         .as_ref()
@@ -608,9 +631,8 @@ async fn spawn_session(
     if let Some(effort) = request_effort(request) {
         command.args(["--effort", effort]);
     }
-    let api_key = provider.definition().auth.api_key.trim();
-    if !api_key.is_empty() {
-        command.env(TOKEN_ENV, api_key);
+    if !account_token.is_empty() {
+        command.env(TOKEN_ENV, account_token);
     }
     crate::platform::prepare_background_tokio_command(&mut command);
     let (child, stdin, mut source) = tokio::task::spawn_blocking(move || {

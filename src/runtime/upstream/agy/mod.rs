@@ -15,13 +15,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdout, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use uuid::Uuid;
 
 use super::UpstreamAccess;
 use crate::error::GatewayError;
 use crate::protocol::sse::encode_raw_event;
-use crate::provider::{ProviderRuntime, agy, auth};
+use crate::provider::{ProviderProtocol, ProviderRuntime, agy, auth};
 
 pub(super) const MAX_WORKERS: usize = 4;
 const AGENT: &str = "mixin-gateway";
@@ -42,6 +42,13 @@ struct Conversation {
 }
 
 impl UpstreamAccess {
+    pub(crate) fn reserve_agy_warmup(&self) -> Option<OwnedSemaphorePermit> {
+        let mut reserved = self.agy_workers.clone().try_acquire_many_owned(2).ok()?;
+        let permit = reserved.split(1)?;
+        drop(reserved);
+        Some(permit)
+    }
+
     pub(crate) async fn send_resumed_gemini(
         &self,
         provider: &ProviderRuntime,
@@ -49,13 +56,6 @@ impl UpstreamAccess {
         request: Value,
         effort: Option<&str>,
     ) -> Result<BoxStream<'static, Result<Bytes, reqwest::Error>>, GatewayError> {
-        let definition = provider.definition();
-        agy::require_native_account(definition)?;
-        let program = crate::platform::agent_cli::find_command("agy").ok_or_else(|| {
-            GatewayError::Upstream(
-                "Install Antigravity CLI (agy) to use the personal provider".to_owned(),
-            )
-        })?;
         let permit = self.agy_workers.clone().try_acquire_owned().map_err(|_| {
             GatewayError::UpstreamStatus {
                 status: reqwest::StatusCode::TOO_MANY_REQUESTS,
@@ -63,6 +63,25 @@ impl UpstreamAccess {
                 content_type: None,
                 context: "personal Antigravity transport".to_owned(),
             }
+        })?;
+        self.send_resumed_gemini_reserved(provider, model, request, effort, permit)
+            .await
+    }
+
+    pub(crate) async fn send_resumed_gemini_reserved(
+        &self,
+        provider: &ProviderRuntime,
+        model: &str,
+        request: Value,
+        effort: Option<&str>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<BoxStream<'static, Result<Bytes, reqwest::Error>>, GatewayError> {
+        let definition = provider.definition();
+        agy::require_native_account(definition)?;
+        let program = crate::platform::agent_cli::find_command("agy").ok_or_else(|| {
+            GatewayError::Upstream(
+                "Install Antigravity CLI (agy) to use the personal provider".to_owned(),
+            )
         })?;
         let login = auth::agy::personal_token(definition).await?.cli_login()?;
         let tools: Vec<Value> = request["tools"]
@@ -139,6 +158,121 @@ impl UpstreamAccess {
         Ok(Box::pin(stream::unfold(receiver, |mut receiver| async {
             receiver.recv().await.map(|bytes| (Ok(bytes), receiver))
         })))
+    }
+
+    pub(crate) async fn send_gemini_http(
+        &self,
+        provider: &ProviderRuntime,
+        upstream_model_id: &str,
+        catalog_slug: &str,
+        hash_key: Option<&str>,
+        mut payload: Value,
+    ) -> Result<reqwest::Response, GatewayError> {
+        let agy_native = self.agy_native_headers(provider).await?;
+        if let Some(headers) = agy_native.as_ref() {
+            payload["project"] = json!(self.agy_native_project(provider, headers).await?);
+        }
+        let (mut upstream, mut payload) = self
+            .send_provider_json_retaining(
+                provider,
+                ProviderProtocol::GoogleGemini,
+                upstream_model_id,
+                hash_key,
+                agy_native.as_ref(),
+                payload,
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::error!(
+                    provider_id = provider.id(),
+                    catalog_slug = %catalog_slug,
+                    upstream_model_id = %upstream_model_id,
+                    error = %crate::error::format_error_chain(error),
+                    "provider gemini generate content request failed before receiving a response"
+                );
+            })?;
+        if upstream.status() == reqwest::StatusCode::UNAUTHORIZED && agy_native.is_some() {
+            tracing::warn!(
+                provider_id = provider.id(),
+                "refreshing agy OAuth token after upstream rejected credentials"
+            );
+            if let Some(path) = if provider.definition().is_legacy_oauth_instance() {
+                crate::provider::auth::agy::resolve_agy_token_path()
+            } else {
+                provider.definition().owned_oauth_path()
+            } {
+                crate::provider::auth::agy::invalidate_agy_cache(&path).await;
+            }
+            let refreshed_headers = self.agy_native_headers(provider).await?;
+            let (response, retained_payload) = self
+                .send_provider_json_retaining(
+                    provider,
+                    ProviderProtocol::GoogleGemini,
+                    upstream_model_id,
+                    hash_key,
+                    refreshed_headers.as_ref(),
+                    payload,
+                )
+                .await?;
+            upstream = response;
+            payload = retained_payload;
+        }
+        if upstream.status() == reqwest::StatusCode::BAD_REQUEST {
+            upstream = self
+                .handle_gemini_bad_request(provider, upstream_model_id, hash_key, payload, upstream)
+                .await?;
+        }
+        if !upstream.status().is_success() {
+            return Err(super::body::response_error(
+                upstream,
+                format!("provider {} gemini endpoint", provider.id()),
+            )
+            .await?);
+        }
+        Ok(upstream)
+    }
+
+    async fn handle_gemini_bad_request(
+        &self,
+        provider: &ProviderRuntime,
+        upstream_model_id: &str,
+        hash_key: Option<&str>,
+        payload: Value,
+        upstream: reqwest::Response,
+    ) -> Result<reqwest::Response, GatewayError> {
+        let content_type = upstream
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .cloned();
+        let error_text = super::body::read_error_text(upstream).await?;
+        if error_text.contains("thought signature") || error_text.contains("thought_signature") {
+            tracing::warn!(
+                provider_id = provider.id(),
+                upstream_model_id = %upstream_model_id,
+                "upstream rejected thought signature, retrying with sentinel bypass"
+            );
+            let mut retry_payload = payload;
+            crate::protocol::gemini::sanitize_thought_signatures_in_gemini_payload(
+                &mut retry_payload,
+            );
+            let retry_headers = self.agy_native_headers(provider).await?;
+            self.send_provider_json(
+                provider,
+                ProviderProtocol::GoogleGemini,
+                upstream_model_id,
+                hash_key,
+                retry_headers.as_ref(),
+                retry_payload,
+            )
+            .await
+        } else {
+            Err(GatewayError::UpstreamStatus {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                body: error_text,
+                content_type,
+                context: format!("provider {} gemini endpoint", provider.id()),
+            })
+        }
     }
 }
 

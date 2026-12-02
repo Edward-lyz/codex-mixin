@@ -302,6 +302,8 @@ pub struct Provider {
     #[serde(default)]
     pub unavailable_selected_models: Vec<String>,
     pub model_refresh: Option<ModelRefresh>,
+    pub cache_warmup: Option<CacheWarmup>,
+    pub quota_warmup: Option<QuotaWarmup>,
     pub quota_username: Option<String>,
     pub quota_workspace_id: Option<String>,
     pub aws_region: Option<String>,
@@ -356,6 +358,36 @@ impl Provider {
 pub struct ModelRefresh {
     pub enabled: bool,
     pub interval_seconds: u64,
+}
+
+/// Background prompt-cache keepalive policy for AGY and Claude Code.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct CacheWarmup {
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub max_duration_seconds: Option<u64>,
+}
+
+impl Default for CacheWarmup {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: Some(240),
+            max_duration_seconds: Some(1_200),
+        }
+    }
+}
+
+/// Scheduled allowance-window warmup for an OpenAI provider.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct QuotaWarmup {
+    pub enabled: bool,
+    #[serde(default)]
+    pub local_times: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

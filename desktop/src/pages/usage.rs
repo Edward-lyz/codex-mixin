@@ -2,7 +2,7 @@
 //! before, plus a per-model breakdown.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike as _, Timelike as _};
 use gpui_kit::assets::IconName;
@@ -33,6 +33,8 @@ use crate::widgets::{Segmented, page_header, pill, status_dot};
 const RANGES: [u64; 4] = [1, 7, 30, 90];
 const SECONDS_PER_DAY: i64 = 86_400;
 const TRAFFIC_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const OVERVIEW_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 fn range_series_window(days: u64) -> &'static str {
     match days {
@@ -250,6 +252,8 @@ pub struct UsagePage {
     active: bool,
     /// Whether the Turn view reads new turns as they are recorded.
     follow: bool,
+    /// Last quota refresh started by this page, to avoid refreshing on every visit.
+    last_quota_refresh: Option<Instant>,
     failed_only: bool,
     selected_turn: Option<String>,
     /// Turns that arrived with the last read, drawn with an entrance.
@@ -328,6 +332,27 @@ impl UsagePage {
             }
         })
         .detach();
+        // Keep the Overview totals and provider series current while this page
+        // is visible. The 24h traffic chart has its own faster poll above.
+        cx.spawn(async move |page, cx| {
+            loop {
+                cx.background_executor().timer(OVERVIEW_POLL_INTERVAL).await;
+                let polled = page.update(cx, |page, cx| {
+                    if page.active && page.view == UsageView::Overview && !page.loading {
+                        page.reload_daily(cx);
+                        page.reload_hourly_by_provider(cx);
+                        page.refresh_quotas_if_due(cx);
+                        if page.traffic_open && RANGES[page.range] != 1 {
+                            page.reload_traffic(cx);
+                        }
+                    }
+                });
+                if polled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut page = Self {
             view: UsageView::Overview,
             range: 2,
@@ -351,6 +376,7 @@ impl UsagePage {
             turns_loading: false,
             active: true,
             follow: true,
+            last_quota_refresh: None,
             failed_only: false,
             selected_turn: None,
             fresh: HashSet::new(),
@@ -360,48 +386,24 @@ impl UsagePage {
         page.reload(cx);
         page.reload_traffic(cx);
         page.reload_hourly_by_provider(cx);
-        page.request_missing_quotas(cx);
+        page.refresh_quotas_if_due(cx);
         page
     }
 
     /// Called by the console when it shows or leaves this page.
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        let was_active = self.active;
         self.active = active;
-        if active {
+        if active && !was_active {
             if self.view == UsageView::Turns {
                 self.reload_turns(cx);
             } else {
-                self.reload_traffic(cx);
-                self.request_missing_quotas(cx);
+                self.reload(cx);
+                // Quota may have changed while the page was hidden. Reopening
+                // starts a read immediately; the background poll stays throttled.
+                self.refresh_quotas_now(cx);
             }
         }
-    }
-
-    fn request_missing_quotas(&self, cx: &mut Context<Self>) {
-        let store = Store::global(cx);
-        let missing: Vec<String> = store
-            .read(cx)
-            .providers
-            .value
-            .as_ref()
-            .map(|list| {
-                list.providers
-                    .iter()
-                    .filter(|provider| {
-                        provider.enabled && !store.read(cx).quotas.contains_key(&provider.id)
-                    })
-                    .map(|provider| provider.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if missing.is_empty() {
-            return;
-        }
-        store.update(cx, |store, cx| {
-            for id in &missing {
-                store.refresh_quota(id, cx);
-            }
-        });
     }
 
     fn refresh_all_quotas(&self, cx: &mut Context<Self>) {
@@ -424,6 +426,24 @@ impl UsagePage {
                 store.refresh_quota(id, cx);
             }
         });
+    }
+
+    fn refresh_quotas_if_due(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self
+            .last_quota_refresh
+            .is_some_and(|last| now.duration_since(last) < QUOTA_REFRESH_INTERVAL)
+        {
+            return;
+        }
+        self.refresh_quotas_now(cx);
+    }
+
+    fn refresh_quotas_now(&mut self, cx: &mut Context<Self>) {
+        // The store keeps one quota read in flight per provider, so forcing
+        // this on activation cannot stack requests.
+        self.last_quota_refresh = Some(Instant::now());
+        self.refresh_all_quotas(cx);
     }
 
     fn reload_traffic(&mut self, cx: &mut Context<Self>) {
@@ -554,6 +574,10 @@ impl UsagePage {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.reload_traffic(cx);
         self.reload_hourly_by_provider(cx);
+        self.reload_daily(cx);
+    }
+
+    fn reload_daily(&mut self, cx: &mut Context<Self>) {
         self.rows_generation = self.rows_generation.wrapping_add(1);
         let generation = self.rows_generation;
         self.loading = true;
@@ -1119,6 +1143,7 @@ impl UsagePage {
                             .icon(IconName::RefreshCw)
                             .loading(any_quota_loading || self.hourly_loading)
                             .on_click(cx.listener(|page, _, _, cx| {
+                                page.last_quota_refresh = Some(Instant::now());
                                 page.refresh_all_quotas(cx);
                                 page.reload_hourly_by_provider(cx);
                             })),

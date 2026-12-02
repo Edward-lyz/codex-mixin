@@ -28,6 +28,8 @@ use crate::store::{Change, Store};
 use crate::widgets::{provider_logo, row_divider, section, setting_row};
 
 const BRIDGE_OPTIONS: [&str; 2] = ["disabled", "ducx_loopback"];
+const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
+const CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS: u64 = 1_200;
 
 struct Inputs {
     id: Entity<InputState>,
@@ -45,6 +47,9 @@ struct Inputs {
     aws_session: Entity<InputState>,
     aws_region: Entity<InputState>,
     oauth_timeout: Entity<InputState>,
+    cache_warmup_interval: Entity<InputState>,
+    cache_warmup_duration: Entity<InputState>,
+    quota_warmup_times: Entity<InputState>,
 }
 
 pub struct ConnectionView {
@@ -56,6 +61,9 @@ pub struct ConnectionView {
     report: bool,
     review_model: Option<String>,
     title_model: Option<String>,
+    cache_warmup: bool,
+    quota_warmup: bool,
+    quota_warmup_model: Option<String>,
     dirty: bool,
     advanced: bool,
     _subscriptions: Vec<Subscription>,
@@ -100,6 +108,8 @@ impl ConnectionView {
                 state
             };
         let saved = provider.clone().unwrap_or_default();
+        let cache_warmup = saved.cache_warmup.clone().unwrap_or_default();
+        let quota_warmup = saved.quota_warmup.clone().unwrap_or_default();
         let keep: SharedString = if provider.is_some() {
             t!("connection.keep_secret").into()
         } else {
@@ -154,6 +164,30 @@ impl ConnectionView {
                 false,
                 cx,
             ),
+            cache_warmup_interval: input(
+                cache_warmup
+                    .interval_seconds
+                    .unwrap_or(CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS)
+                    .to_string(),
+                "".into(),
+                false,
+                cx,
+            ),
+            cache_warmup_duration: input(
+                cache_warmup
+                    .max_duration_seconds
+                    .unwrap_or(CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS)
+                    .to_string(),
+                "".into(),
+                false,
+                cx,
+            ),
+            quota_warmup_times: input(
+                quota_warmup.local_times.join(", "),
+                t!("connection.quota_warmup_times_placeholder").into(),
+                false,
+                cx,
+            ),
         };
         Self {
             protocol: provider.as_ref().map(|provider| provider.protocol.clone()),
@@ -164,6 +198,9 @@ impl ConnectionView {
             report: saved.baidu_code_report,
             review_model: saved.auto_review_model.clone(),
             title_model: saved.codex_thread_title_model.clone(),
+            cache_warmup: cache_warmup.enabled,
+            quota_warmup: quota_warmup.enabled,
+            quota_warmup_model: quota_warmup.model,
             provider,
             preset,
             inputs,
@@ -203,8 +240,21 @@ impl ConnectionView {
     /// Builds the `provider add|update` command, or `None` while the preset
     /// catalog is still loading.
     fn save_change(&self, cx: &App) -> Option<Change> {
-        let preset = self.preset_definition(cx)?;
+        if self.provider.as_ref().is_some_and(Provider::is_official) {
+            let mut args = vec![
+                "provider".to_owned(),
+                "update".to_owned(),
+                self.update_provider_id()?.to_owned(),
+            ];
+            self.append_warmup_args(&mut args, cx);
+            return Some(Change::new(t!("connection.save_label"), args).applied());
+        }
+        self.save_provider_change(cx)
+    }
+
+    fn save_provider_change(&self, cx: &App) -> Option<Change> {
         let creating = self.provider.is_none();
+        let preset = self.preset_definition(cx)?;
         let mut args = vec![
             "provider".to_owned(),
             if creating { "add" } else { "update" }.to_owned(),
@@ -216,8 +266,9 @@ impl ConnectionView {
             if !id.is_empty() && self.shows_id(&preset) {
                 args.extend(["--id".to_owned(), id]);
             }
-        } else if let Some(provider) = &self.provider {
-            args.push(provider.id.clone());
+        } else if self.provider.is_some() {
+            args.push(self.update_provider_id()?.to_owned());
+            self.append_warmup_args(&mut args, cx);
         }
         let oauth = creating && preset.auth_mode == "local_oauth";
         if !oauth {
@@ -342,6 +393,66 @@ impl ConnectionView {
         let mut change = Change::new(label, args).applied();
         change.secrets = secrets;
         Some(change)
+    }
+
+    fn update_provider_id(&self) -> Option<&str> {
+        let provider = self.provider.as_ref()?;
+        Some(
+            provider
+                .instance_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&provider.id),
+        )
+    }
+
+    fn effective_preset_id(&self) -> Option<&str> {
+        let provider = self.provider.as_ref()?;
+        provider.preset.as_deref().or(provider.preset_id.as_deref())
+    }
+
+    fn supports_cache_warmup(&self) -> bool {
+        matches!(
+            self.effective_preset_id(),
+            Some("agy" | "antigravity" | "claude-code")
+        )
+    }
+
+    fn supports_quota_warmup(&self) -> bool {
+        self.effective_preset_id() == Some("openai")
+    }
+
+    fn append_warmup_args(&self, args: &mut Vec<String>, cx: &App) {
+        if self.supports_cache_warmup() {
+            args.extend(["--cache-warmup".to_owned(), self.cache_warmup.to_string()]);
+            let interval = Self::value(&self.inputs.cache_warmup_interval, cx);
+            if !interval.is_empty() {
+                args.extend(["--cache-warmup-interval-seconds".to_owned(), interval]);
+            }
+            let duration = Self::value(&self.inputs.cache_warmup_duration, cx);
+            if !duration.is_empty() {
+                args.extend(["--cache-warmup-max-duration-seconds".to_owned(), duration]);
+            }
+        }
+        if self.supports_quota_warmup() {
+            args.extend(["--quota-warmup".to_owned(), self.quota_warmup.to_string()]);
+            let times = Self::value(&self.inputs.quota_warmup_times, cx)
+                .split(',')
+                .map(str::trim)
+                .filter(|time| !time.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if times.is_empty() {
+                args.push("--clear-quota-warmup-times".to_owned());
+            } else {
+                args.extend(["--quota-warmup-times".to_owned(), times]);
+            }
+            if let Some(model) = &self.quota_warmup_model {
+                args.extend(["--quota-warmup-model".to_owned(), model.clone()]);
+            } else {
+                args.push("--clear-quota-warmup-model".to_owned());
+            }
+        }
     }
 
     fn shows_id(&self, preset: &ProviderPreset) -> bool {
@@ -519,7 +630,9 @@ impl ConnectionView {
         let oauth = creating && preset.auth_mode == "local_oauth";
         let aws = preset.auth_mode == "aws_sigv4";
         let entity = cx.entity().downgrade();
-        let key_label: SharedString = if preset.api_key_required {
+        let key_label: SharedString = if preset.id == "claude-code" {
+            t!("connection.key_claude_code_setup_token").into()
+        } else if preset.api_key_required {
             "API Key".into()
         } else if preset.auth_mode == "local_session" {
             t!("connection.key_local_session").into()
@@ -649,10 +762,12 @@ impl ConnectionView {
             .provider
             .as_ref()
             .map(|provider| {
-                provider
-                    .selected_models
-                    .iter()
-                    .map(|model| (model.clone(), model.clone().into()))
+                let mut ids = provider.selected_models.to_vec();
+                if ids.is_empty() {
+                    ids.extend(provider.cached_models.iter().map(|model| model.id.clone()));
+                }
+                ids.into_iter()
+                    .map(|model| (model.clone(), model.into()))
                     .collect()
             })
             .unwrap_or_default();
@@ -696,6 +811,127 @@ impl ConnectionView {
                             .ok();
                     },
                 )),
+        )
+    }
+
+    fn render_cache_warmup(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let switch_view = cx.entity().downgrade();
+        let body = v_flex()
+            .child(setting_row(
+                t!("connection.enabled"),
+                Some(t!("connection.cache_warmup_enabled_detail").into()),
+                Switch::new("cache-warmup")
+                    .checked(self.cache_warmup)
+                    .on_change(move |enabled, _, cx| {
+                        switch_view
+                            .update(cx, |view, cx| {
+                                view.cache_warmup = *enabled;
+                                view.dirty = true;
+                                cx.notify();
+                            })
+                            .ok();
+                    }),
+                cx,
+            ))
+            .child(row_divider(cx))
+            .child(
+                div().p_4().child(
+                    Form::new()
+                        .label_layout(Axis::Horizontal)
+                        .label_width(px(180.0))
+                        .child(
+                            field(
+                                t!("connection.cache_warmup_interval"),
+                                &self.inputs.cache_warmup_interval,
+                            )
+                            .description(tr!("connection.cache_warmup_interval_hint")),
+                        )
+                        .child(field(
+                            t!("connection.cache_warmup_duration"),
+                            &self.inputs.cache_warmup_duration,
+                        )),
+                ),
+            );
+        section(
+            t!("connection.cache_warmup"),
+            Some(tr!("connection.cache_warmup_detail")),
+            body,
+            cx,
+        )
+    }
+
+    fn render_quota_warmup(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let switch_view = cx.entity().downgrade();
+        let model_view = cx.entity().downgrade();
+        let models: Vec<(String, SharedString)> = self
+            .provider
+            .as_ref()
+            .map(|provider| {
+                let mut ids = provider.selected_models.to_vec();
+                if ids.is_empty() {
+                    ids.extend(provider.cached_models.iter().map(|model| model.id.clone()));
+                }
+                ids.into_iter()
+                    .map(|model| (model.clone(), model.into()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = v_flex()
+            .child(setting_row(
+                t!("connection.enabled"),
+                Some(t!("connection.quota_warmup_enabled_detail").into()),
+                Switch::new("quota-warmup")
+                    .checked(self.quota_warmup)
+                    .on_change(move |enabled, _, cx| {
+                        switch_view
+                            .update(cx, |view, cx| {
+                                view.quota_warmup = *enabled;
+                                view.dirty = true;
+                                cx.notify();
+                            })
+                            .ok();
+                    }),
+                cx,
+            ))
+            .child(row_divider(cx))
+            .child(
+                div().p_4().child(
+                    Form::new()
+                        .label_layout(Axis::Horizontal)
+                        .label_width(px(180.0))
+                        .child(
+                            field(
+                                t!("connection.quota_warmup_times"),
+                                &self.inputs.quota_warmup_times,
+                            )
+                            .description(tr!("connection.quota_warmup_times_hint")),
+                        )
+                        .child(
+                            Field::new()
+                                .label(tr!("connection.quota_warmup_model"))
+                                .child(choice_button(
+                                    "quota-warmup-model",
+                                    self.quota_warmup_model.clone(),
+                                    Some(t!("connection.quota_warmup_select_model").into()),
+                                    models,
+                                    move |model, cx| {
+                                        model_view
+                                            .update(cx, |view, cx| {
+                                                view.quota_warmup_model = model;
+                                                view.dirty = true;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                    },
+                                )),
+                        ),
+                ),
+            );
+        section(
+            t!("connection.quota_warmup"),
+            Some(tr!("connection.quota_warmup_detail")),
+            body,
+            cx,
         )
     }
 }
@@ -970,6 +1206,12 @@ impl Render for ConnectionView {
                 div().p_4().child(form),
                 cx,
             ));
+        }
+        if self.supports_cache_warmup() {
+            body = body.child(self.render_cache_warmup(cx));
+        }
+        if self.supports_quota_warmup() {
+            body = body.child(self.render_quota_warmup(cx));
         }
         if let Some(provider) = self
             .provider

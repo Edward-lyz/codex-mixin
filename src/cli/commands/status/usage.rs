@@ -5,6 +5,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::runtime::*;
 
+pub(in crate::cli) async fn warmup_status(json_output: bool) -> anyhow::Result<()> {
+    let body = gateway_get("/v1/warmup", "").await?;
+    let value: serde_json::Value = serde_json::from_str(&body)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    for (kind, rows) in [("cache", &value["cache"]), ("quota", &value["quota"])] {
+        let rows = rows
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid {kind} warmup status"))?;
+        println!("{kind} warmup: {} entries", rows.len());
+        for row in rows {
+            println!("{}", row);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn usage(json_output: bool, days: Option<u64>) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
     let body = gateway_get("/v1/usage", &query).await?;
@@ -44,8 +63,13 @@ pub(crate) async fn usage(json_output: bool, days: Option<u64>) -> anyhow::Resul
             String::new()
         };
         let cost = cost_note(row.estimated_cost_usd);
+        let unpriced = if row.unpriced_request_count > 0 {
+            format!(", {} unpriced requests", row.unpriced_request_count)
+        } else {
+            String::new()
+        };
         println!(
-            "{}/{}: {} requests, {} uncached input tokens, {} cached tokens, {} cache creation tokens, {} output tokens{cache_hit}{errors}{cost}",
+            "{}/{}: {} requests, {} uncached input tokens, {} cached tokens, {} cache creation tokens, {} output tokens{cache_hit}{errors}{cost}{unpriced}",
             row.provider_id, row.model_id, requests, input, cached, creation, output
         );
     }
@@ -126,8 +150,13 @@ pub(crate) async fn usage_daily(json_output: bool, days: Option<u64>) -> anyhow:
             .map(|count| format!(", {count} failed"))
             .unwrap_or_default();
         let cost = cost_note(row["estimated_cost_usd"].as_f64());
+        let unpriced = row["unpriced_request_count"]
+            .as_u64()
+            .filter(|count| *count > 0)
+            .map(|count| format!(", {count} unpriced requests"))
+            .unwrap_or_default();
         println!(
-            "{day} {}/{}: {} requests, {} input, {} cached, {} output{errors}{cost}",
+            "{day} {}/{}: {} requests, {} input, {} cached, {} output{errors}{cost}{unpriced}",
             row["provider_id"].as_str().unwrap_or("?"),
             row["model_id"].as_str().unwrap_or("?"),
             requests,

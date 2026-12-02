@@ -18,6 +18,14 @@ pub(in crate::cli) async fn run(command: EchCommand) -> anyhow::Result<()> {
                     },
                     status.doh_url
                 );
+                println!(
+                    "Provider coverage:\n\
+                     OpenAI official (chatgpt.com, api.openai.com): covered\n\
+                     Claude Code official: not covered; model requests run inside the claude CLI, \
+                     and /plus DoH returns no ECH parameter for api.anthropic.com\n\
+                     AGY official: not covered; CLI model requests own TLS, and the gateway Google \
+                     Cloud Code path receives no usable ECH configuration from /plus DoH"
+                );
                 if let Some(reason) = status.fallback_reason {
                     println!("ECH off, ordinary network settings restored: {reason}");
                 }

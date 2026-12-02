@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/model-benchmarks",
             get(model_benchmarks).post(start_model_benchmarks),
         )
+        .route("/v1/warmup", get(warmup))
         .route("/v1/usage", get(token_usage))
         .route("/v1/usage/turns", get(token_usage_turns))
         .route("/v1/usage/daily", get(token_usage_daily))
@@ -83,53 +84,109 @@ pub async fn serve(config: GatewayConfig) -> anyhow::Result<()> {
         .map(|_| ())
 }
 
-pub async fn serve_on_listener(
-    mut config: GatewayConfig,
-    listener: tokio::net::TcpListener,
-    mut reload: tokio::sync::watch::Receiver<u64>,
-) -> anyhow::Result<ServeExit> {
-    let bind = listener.local_addr()?;
-    config.bind = bind;
-    let state = AppState::new(config)?;
-    let (maintenance_shutdown, mut maintenance_stopped) = tokio::sync::watch::channel(false);
-    let maintenance_task = state.gateway.context_engine().map(|engine| {
-        tokio::spawn(async move {
-            let mut delay = std::time::Duration::ZERO;
-            loop {
-                tokio::select! {
-                    _ = maintenance_stopped.changed() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                let engine = Arc::clone(&engine);
-                delay = std::time::Duration::from_secs(300);
-                match tokio::task::spawn_blocking(move || engine.maintain_archive()).await {
-                    Ok(Ok(true)) => delay = std::time::Duration::from_secs(5),
-                    Ok(Ok(false)) => {}
-                    Ok(Err(error)) => tracing::warn!(error = %format!("{error:#}"), "context maintenance deferred"),
-                    Err(error) => tracing::warn!(%error, "context maintenance task failed"),
-                }
+struct ServerTasks {
+    maintenance_shutdown: tokio::sync::watch::Sender<bool>,
+    context_maintenance: Option<tokio::task::JoinHandle<()>>,
+    auth_warmup: tokio::task::JoinHandle<()>,
+    cache_warmup: tokio::task::JoinHandle<()>,
+    quota_warmup: tokio::task::JoinHandle<()>,
+    probe: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServerTasks {
+    fn start(state: &AppState) -> Self {
+        let (maintenance_shutdown, maintenance_stopped) = tokio::sync::watch::channel(false);
+        Self {
+            context_maintenance: spawn_context_maintenance(state, maintenance_stopped.clone()),
+            auth_warmup: spawn_auth_warmup(state.clone()),
+            cache_warmup: spawn_cache_warmup(state, maintenance_stopped.clone()),
+            quota_warmup: spawn_quota_warmup(state, maintenance_stopped),
+            probe: spawn_probe(state),
+            maintenance_shutdown,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.maintenance_shutdown.send(true);
+        if let Some(task) = self.context_maintenance {
+            join_task("context maintenance", task).await;
+        }
+        if let Some(task) = self.probe {
+            task.abort();
+        }
+        self.auth_warmup.abort();
+        join_task("cache warmup", self.cache_warmup).await;
+        join_task("quota warmup", self.quota_warmup).await;
+    }
+}
+
+fn spawn_context_maintenance(
+    state: &AppState,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let engine = state.gateway.context_engine()?;
+    Some(tokio::spawn(async move {
+        let mut delay = std::time::Duration::ZERO;
+        loop {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
             }
-        })
-    });
-    let auth_warmup_state = state.clone();
-    let auth_warmup_task = tokio::spawn(async move {
-        if let Err(error) = auth_warmup_state
-            .upstream
-            .prewarm_providers(&auth_warmup_state.providers)
-            .await
-        {
+            let engine = Arc::clone(&engine);
+            delay = std::time::Duration::from_secs(300);
+            match tokio::task::spawn_blocking(move || engine.maintain_archive()).await {
+                Ok(Ok(true)) => delay = std::time::Duration::from_secs(5),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "context maintenance deferred"
+                    );
+                }
+                Err(error) => tracing::warn!(%error, "context maintenance task failed"),
+            }
+        }
+    }))
+}
+
+fn spawn_auth_warmup(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(error) = state.upstream.prewarm_providers(&state.providers).await {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "managed provider auth warmup failed"
             );
         }
-    });
-    let probe_state = state.clone();
-    let probe_task = state.config.enable_web_search_tool.then(|| {
+    })
+}
+
+fn spawn_cache_warmup(
+    state: &AppState,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let warmup = Arc::clone(&state.gateway.warmup);
+    tokio::spawn(async move {
+        warmup.run(stopped).await;
+    })
+}
+
+fn spawn_quota_warmup(
+    state: &AppState,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let gateway = Arc::clone(&state.gateway);
+    tokio::spawn(async move {
+        gateway.run_quota_warmup(stopped).await;
+    })
+}
+
+fn spawn_probe(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    let state = state.clone();
+    state.config.enable_web_search_tool.then(|| {
         tokio::spawn(async move {
-            match probe_state.fetch_models().await {
+            match state.fetch_models().await {
                 Ok(mut models) => {
-                    if let Err(error) = probe_state
+                    if let Err(error) = state
                         .probe_web_search_capabilities(&mut models, false)
                         .await
                     {
@@ -147,37 +204,58 @@ pub async fn serve_on_listener(
                 }
             }
         })
-    });
-    let mut shutdown = crate::platform::ShutdownSignal::install()?;
+    })
+}
+
+async fn join_task(name: &'static str, task: tokio::task::JoinHandle<()>) {
+    if let Err(error) = task.await {
+        tracing::warn!(%error, "join {name} task");
+    }
+}
+
+async fn wait_for_shutdown(
+    mut shutdown: crate::platform::ShutdownSignal,
+    mut reload: tokio::sync::watch::Receiver<u64>,
+    reload_requested: Arc<AtomicBool>,
+    maintenance_shutdown: tokio::sync::watch::Sender<bool>,
+) {
+    tokio::select! {
+        () = shutdown.recv() => {}
+        result = reload.changed() => {
+            if result.is_ok() {
+                reload_requested.store(true, Ordering::Release);
+            }
+        }
+    }
+    let _ = maintenance_shutdown.send(true);
+}
+
+pub async fn serve_on_listener(
+    mut config: GatewayConfig,
+    listener: tokio::net::TcpListener,
+    reload: tokio::sync::watch::Receiver<u64>,
+) -> anyhow::Result<ServeExit> {
+    let bind = listener.local_addr()?;
+    config.bind = bind;
+    let state = AppState::new(config)?;
+    let tasks = ServerTasks::start(&state);
+    let shutdown = crate::platform::ShutdownSignal::install()?;
     let reload_requested = Arc::new(AtomicBool::new(false));
     let shutdown_reload_requested = Arc::clone(&reload_requested);
+    let shutdown_signal = tasks.maintenance_shutdown.clone();
     tracing::info!(%bind, "codex-mixin listening");
     let result = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        tokio::select! {
-            () = shutdown.recv() => {}
-            result = reload.changed() => {
-                if result.is_ok() {
-                    shutdown_reload_requested.store(true, Ordering::Release);
-                }
-            }
-        }
-    })
+    .with_graceful_shutdown(wait_for_shutdown(
+        shutdown,
+        reload,
+        shutdown_reload_requested,
+        shutdown_signal,
+    ))
     .await;
-    let _ = maintenance_shutdown.send(true);
-    if let Some(task) = maintenance_task {
-        // A running SQLite operation must finish before its session lock drops.
-        if let Err(error) = task.await {
-            tracing::warn!(%error, "join context maintenance task");
-        }
-    }
-    if let Some(probe_task) = probe_task {
-        probe_task.abort();
-    }
-    auth_warmup_task.abort();
+    tasks.shutdown().await;
     result?;
     Ok(if reload_requested.load(Ordering::Acquire) {
         ServeExit::Reload
@@ -208,6 +286,20 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
         "activity": state.activity.snapshot(),
         "provider_readiness": provider_readiness,
     }))
+}
+
+async fn warmup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, GatewayError> {
+    check_gateway_auth(&state, &headers).await?;
+    let cache = state.gateway.warmup.snapshot();
+    let quota = state
+        .gateway
+        .quota_warmup_snapshot()
+        .await
+        .map_err(GatewayError::Other)?;
+    Ok(Json(json!({"cache": cache, "quota": quota})))
 }
 
 async fn models(

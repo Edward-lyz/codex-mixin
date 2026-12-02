@@ -410,6 +410,92 @@ impl TurnLedger {
         }
     }
 
+    /// Estimates old rows once, at base rates, for providers still configured.
+    /// Base rates match aggregate estimates whose per-request prompt tiers are
+    /// unavailable. A failed reply is free; an unpriced completed reply stays
+    /// unpriced and is retried next start.
+    pub(crate) fn price_legacy_rows(
+        &self,
+        path: &Path,
+        prices: &crate::provider::ModelPrices,
+        configured_providers: &HashSet<String>,
+        agy_providers: &HashSet<String>,
+    ) -> anyhow::Result<()> {
+        let mut write = USAGE_DB_WRITE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if write.as_ref().is_none_or(|(current, _)| current != path) {
+            *write = Some((path.to_path_buf(), Connection::open(path)?));
+        }
+        let Some((_, connection)) = write.as_mut() else {
+            anyhow::bail!("usage database connection is unavailable");
+        };
+        connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        ensure_turn_table(connection)?;
+        let mut statement = connection.prepare(
+            "SELECT id, at_ms, provider_id, upstream_model_id, input_tokens,
+                    cache_read_tokens, cache_creation_tokens, output_tokens, status
+             FROM token_usage_turns
+             WHERE estimated_cost_usd IS NULL",
+        )?;
+        let mut estimates = Vec::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let at_ms: u64 = row.get::<_, i64>(1)?.max(0) as u64;
+            let provider_id: String = row.get(2)?;
+            if !configured_providers.contains(&provider_id) {
+                continue;
+            }
+            let status: String = row.get(8)?;
+            let cost = if status == TurnStatus::Failed.as_str() {
+                Some(0.0)
+            } else {
+                let model_id: String = row.get(3)?;
+                let at = UNIX_EPOCH
+                    .checked_add(Duration::from_millis(at_ms))
+                    .unwrap_or_else(SystemTime::now);
+                let input_tokens = row.get::<_, Option<u64>>(4)?.unwrap_or(0);
+                let cache_read_tokens = row.get::<_, Option<u64>>(5)?.unwrap_or(0);
+                let cache_creation_tokens = row.get::<_, Option<u64>>(6)?.unwrap_or(0);
+                let output_tokens = row.get::<_, Option<u64>>(7)?.unwrap_or(0);
+                prices
+                    .lookup(&model_id)
+                    .or_else(|| {
+                        agy_providers
+                            .contains(&provider_id)
+                            .then(|| {
+                                crate::provider::ModelPrices::published_agy_price(&model_id, at)
+                            })
+                            .flatten()
+                    })
+                    .map(|price| {
+                        price.base_cost_usd(
+                            input_tokens,
+                            cache_read_tokens,
+                            cache_creation_tokens,
+                            output_tokens,
+                        )
+                    })
+            };
+            if let Some(cost) = cost {
+                estimates.push((id, cost));
+            }
+        }
+        drop(rows);
+        drop(statement);
+        let transaction = connection.unchecked_transaction()?;
+        for (id, cost) in estimates {
+            transaction.execute(
+                "UPDATE token_usage_turns SET estimated_cost_usd = ?1
+                 WHERE id = ?2 AND estimated_cost_usd IS NULL",
+                params![cost, id],
+            )?;
+        }
+        transaction.commit().map_err(Into::into)
+    }
+
     /// Bucketed counts from the turn ledger for short windows (`10m`, `1h`, `24h`).
     pub(crate) fn series(
         &self,
@@ -669,22 +755,7 @@ fn persist_turn(path: &Path, turn: &TurnUsage) -> anyhow::Result<()> {
     // blocking tasks; wait for the writer lock instead of dropping the row.
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-    connection.execute_batch(TURNS_SCHEMA)?;
-    let columns = turn_columns(connection)?;
-    for (column, definition) in TURN_STATUS_COLUMNS {
-        // Another process may add the column between the check and ALTER.
-        if !columns.iter().any(|existing| existing == column)
-            && let Err(error) = connection.execute(
-                &format!("ALTER TABLE token_usage_turns ADD COLUMN {column} {definition}"),
-                [],
-            )
-            && !turn_columns(connection)?
-                .iter()
-                .any(|existing| existing == column)
-        {
-            return Err(error.into());
-        }
-    }
+    ensure_turn_table(connection)?;
     connection.execute(
         "INSERT INTO token_usage_turns (
             at_ms, session, provider_id, catalog_slug, upstream_model_id, returned_model,
@@ -720,6 +791,26 @@ fn persist_turn(path: &Path, turn: &TurnUsage) -> anyhow::Result<()> {
         "DELETE FROM token_usage_turns WHERE id <= last_insert_rowid() - ?1",
         [MAX_TRACKED_TURNS as i64],
     )?;
+    Ok(())
+}
+
+fn ensure_turn_table(connection: &Connection) -> anyhow::Result<()> {
+    connection.execute_batch(TURNS_SCHEMA)?;
+    let columns = turn_columns(connection)?;
+    for (column, definition) in TURN_STATUS_COLUMNS {
+        // Another process may add the column between the check and ALTER.
+        if !columns.iter().any(|existing| existing == column)
+            && let Err(error) = connection.execute(
+                &format!("ALTER TABLE token_usage_turns ADD COLUMN {column} {definition}"),
+                [],
+            )
+            && !turn_columns(connection)?
+                .iter()
+                .any(|existing| existing == column)
+        {
+            return Err(error.into());
+        }
+    }
     Ok(())
 }
 

@@ -85,6 +85,14 @@ pub struct UpdateProviderInput {
     pub clear_codex_thread_title_model: bool,
     pub auto_refresh_models: Option<bool>,
     pub model_refresh_interval_seconds: Option<u64>,
+    pub cache_warmup: Option<bool>,
+    pub cache_warmup_interval_seconds: Option<u64>,
+    pub cache_warmup_max_duration_seconds: Option<u64>,
+    pub quota_warmup: Option<bool>,
+    pub quota_warmup_times: Vec<String>,
+    pub clear_quota_warmup_times: bool,
+    pub quota_warmup_model: Option<String>,
+    pub clear_quota_warmup_model: bool,
 }
 
 #[derive(Debug)]
@@ -308,6 +316,7 @@ pub fn update_provider_from_input(
     }
     apply_aws_auth_options(&mut provider, &input).map_err(before_commit)?;
     apply_quota_update(&mut provider, &input).map_err(before_commit)?;
+    apply_warmup_update(&mut provider, &input).map_err(before_commit)?;
     if let Some(name) = input.display_name {
         provider.display_name = required("display name", name).map_err(before_commit)?;
     }
@@ -421,6 +430,53 @@ pub fn update_provider_from_input(
         should_probe_protocol,
         should_refresh_capabilities: refresh,
     })
+}
+
+fn apply_warmup_update(
+    provider: &mut ProviderDefinition,
+    input: &UpdateProviderInput,
+) -> anyhow::Result<()> {
+    if input.cache_warmup.is_some()
+        || input.cache_warmup_interval_seconds.is_some()
+        || input.cache_warmup_max_duration_seconds.is_some()
+    {
+        let mut policy = provider
+            .cache_warmup_policy()
+            .ok_or_else(|| anyhow::anyhow!("cache warmup is supported by AGY and Claude Code"))?;
+        if let Some(enabled) = input.cache_warmup {
+            policy.enabled = enabled;
+        }
+        if let Some(interval) = input.cache_warmup_interval_seconds {
+            policy.interval_seconds = interval;
+        }
+        if let Some(duration) = input.cache_warmup_max_duration_seconds {
+            policy.max_duration_seconds = duration;
+        }
+        provider.cache_warmup = Some(policy);
+    }
+    if input.quota_warmup.is_some()
+        || !input.quota_warmup_times.is_empty()
+        || input.clear_quota_warmup_times
+        || input.quota_warmup_model.is_some()
+        || input.clear_quota_warmup_model
+    {
+        let mut policy = provider.quota_warmup.take().unwrap_or_default();
+        if let Some(enabled) = input.quota_warmup {
+            policy.enabled = enabled;
+        }
+        if input.clear_quota_warmup_times {
+            policy.local_times.clear();
+        } else if !input.quota_warmup_times.is_empty() {
+            policy.local_times = input.quota_warmup_times.clone();
+        }
+        if input.clear_quota_warmup_model {
+            policy.model = None;
+        } else if let Some(model) = &input.quota_warmup_model {
+            policy.model = Some(required("quota warmup model", model.clone())?);
+        }
+        provider.quota_warmup = Some(policy);
+    }
+    Ok(())
 }
 
 /// Merges the refresh flags into the provider's policy. Setting only one flag

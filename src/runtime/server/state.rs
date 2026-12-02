@@ -90,7 +90,7 @@ impl AppState {
         ));
         let image_routes = ImageRouteRegistry::default();
         let cache_shapes = Arc::new(CacheShapeTracker::with_usage(
-            usage.with_providers(&config.providers),
+            usage.with_providers(&config.providers)?,
         ));
         let context = match context_database {
             Some(path) => Some(Arc::new(crate::context::ContextEngine::open(

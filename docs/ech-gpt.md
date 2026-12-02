@@ -10,6 +10,18 @@
 
 第三方网关、本机服务、浏览器登录和其他进程都不受这个开关影响。[官方模型清单](official-model-catalog.md)从 GitHub 下载，也走普通网络。
 
+## 供应商覆盖范围
+
+ECH 只覆盖网关自己通过 rustls 建立的上游 TLS 连接。官方 `claude` 和 `agy` 子进程自行建立到供应商的连接，网关无法把 ECH transport 注入子进程。
+
+| 供应商 | 真实模型请求的发送方 | 是否覆盖 | 原因 |
+| --- | --- | --- | --- |
+| OpenAI 官方 | 网关 HTTP/SSE 和 WebSocket | 覆盖 `chatgpt.com`、`api.openai.com` | `/plus` DoH 返回包含 `ech` 参数的 HTTPS 记录 |
+| Claude Code 官方 | 本机 `claude` CLI 子进程 | 不覆盖 | CLI 自行持有 TLS；`api.anthropic.com` 的 `/plus` HTTPS 记录只有 `h2`，没有 `ech` 参数 |
+| AGY 官方 | 本机 `agy` CLI 子进程；部分请求由网关直接访问 Google Cloud Code | 不覆盖 | CLI 自行持有 TLS；`daily-cloudcode-pa.googleapis.com`、`cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com`、`aicode.googleapis.com` 的 `/plus` 查询没有 HTTPS 记录 |
+
+2026-12-02 使用 `/plus` 的无凭据 DoH 查询复核了上述结果。`api.anthropic.com` 返回一条 HTTPS ServiceMode 记录，参数为 `alpn=h2`、IPv4 和 IPv6 hint，没有 `ech`。AGY 使用的 Google 域名只要没有 HTTPS 记录，就不能执行现有的 `OfficialEch` 校验，也不会进入 ECH allowlist。
+
 ## 怎么连接
 
 - URL、HTTP Host 和证书校验仍使用官方域名，中间节点不需要解开 TLS。

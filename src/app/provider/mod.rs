@@ -353,6 +353,7 @@ pub fn reorder_providers(ids: &[String]) -> Result<(), OperationError> {
 pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
     let mut discovered_preset = None;
     let mut owned_oauth_path = None;
+    let mut owned_claude_profile_path = None;
     let renames = commit_provider_change(|config| {
         require_providers(config)?;
         let id = resolved_provider_id(config, id)?;
@@ -361,8 +362,16 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
             .iter()
             .find(|provider| provider.id == id)
             .and_then(|provider| {
-                if provider.preset_id.as_deref() == Some("claude-code") {
-                    (provider.id != "claude-code")
+                if provider.preset_id.as_deref() == Some(crate::provider::CLAUDE_CODE_PRESET_ID) {
+                    // A named provider owns its profile for as long as it
+                    // exists. Clearing its token first must not orphan that
+                    // profile; the default provider keeps the user's profile.
+                    if provider.id != crate::provider::CLAUDE_CODE_PRESET_ID {
+                        owned_claude_profile_path = Some(
+                            crate::platform::oauth::claude_code_account_config_dir(&provider.id),
+                        );
+                    }
+                    (provider.id != crate::provider::CLAUDE_CODE_PRESET_ID)
                         .then(|| crate::provider::claude_code::limits_path(&provider.id))
                 } else if provider.is_legacy_oauth_instance() {
                     None
@@ -388,6 +397,16 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
             }
             Ok(())
         })?;
+    }
+    if let Some(path) = owned_claude_profile_path {
+        after_provider_commit(
+            "Claude Code profile removal",
+            || match std::fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).context("remove owned Claude Code account profile"),
+            },
+        )?;
     }
     if let Some(preset_id) = discovered_preset {
         // Without this marker the next discovery would bring the login back.
