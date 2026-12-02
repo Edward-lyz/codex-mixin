@@ -689,6 +689,11 @@ pub(super) enum ProviderCommand {
     Add(AddProviderArgs),
     /// Update an existing provider.
     Update(UpdateProviderArgs),
+    /// Inspect cache keepwarm targets and scheduled OpenAI allowance requests.
+    Warmup {
+        #[arg(long)]
+        json: bool,
+    },
     /// Enable a provider.
     Enable { id: String },
     /// Disable a provider.
@@ -880,6 +885,30 @@ pub(super) struct UpdateProviderArgs {
     /// Seconds between background model-list refreshes for this provider.
     #[arg(long, value_name = "SECONDS")]
     pub(super) model_refresh_interval_seconds: Option<u64>,
+    /// Keep the most recently used AGY or Claude Code prompt prefixes warm.
+    #[arg(long, value_name = "BOOL")]
+    pub(super) cache_warmup: Option<bool>,
+    #[arg(long, value_name = "SECONDS")]
+    pub(super) cache_warmup_interval_seconds: Option<u64>,
+    #[arg(long, value_name = "SECONDS")]
+    pub(super) cache_warmup_max_duration_seconds: Option<u64>,
+    /// Start an OpenAI allowance window with a brief scheduled request.
+    #[arg(long, value_name = "BOOL")]
+    pub(super) quota_warmup: Option<bool>,
+    #[arg(
+        long,
+        value_name = "HH:MM",
+        value_delimiter = ',',
+        conflicts_with = "clear_quota_warmup_times"
+    )]
+    pub(super) quota_warmup_times: Vec<String>,
+    #[arg(long, conflicts_with = "quota_warmup_times")]
+    pub(super) clear_quota_warmup_times: bool,
+    #[arg(long, value_name = "MODEL")]
+    pub(super) quota_warmup_model: Option<String>,
+    /// Clear the quota warmup model override.
+    #[arg(long, conflicts_with = "quota_warmup_model")]
+    pub(super) clear_quota_warmup_model: bool,
 }
 
 impl From<AddProviderArgs> for AddProviderInput {
@@ -959,6 +988,14 @@ impl From<UpdateProviderArgs> for UpdateProviderInput {
             clear_codex_thread_title_model: args.clear_codex_thread_title_model,
             auto_refresh_models: args.auto_refresh_models,
             model_refresh_interval_seconds: args.model_refresh_interval_seconds,
+            cache_warmup: args.cache_warmup,
+            cache_warmup_interval_seconds: args.cache_warmup_interval_seconds,
+            cache_warmup_max_duration_seconds: args.cache_warmup_max_duration_seconds,
+            quota_warmup: args.quota_warmup,
+            quota_warmup_times: args.quota_warmup_times,
+            clear_quota_warmup_times: args.clear_quota_warmup_times,
+            quota_warmup_model: args.quota_warmup_model,
+            clear_quota_warmup_model: args.clear_quota_warmup_model,
         }
     }
 }

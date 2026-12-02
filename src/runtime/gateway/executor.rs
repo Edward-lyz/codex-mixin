@@ -44,6 +44,7 @@ pub(crate) struct GatewayExecutor {
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) upstream: Arc<UpstreamAccess>,
     pub(crate) cache_shapes: Arc<CacheShapeTracker>,
+    pub(crate) warmup: Arc<super::warmup::WarmupManager>,
     pub(crate) output_limits: Arc<super::output_limit::OutputLimitMemory>,
     web_search_capabilities: WebSearchCapabilities,
     image_routes: ImageRouteRegistry,
@@ -69,6 +70,11 @@ impl GatewayExecutor {
         image_routes: ImageRouteRegistry,
         context: Option<Arc<ContextEngine>>,
     ) -> Self {
+        let warmup = Arc::new(super::warmup::WarmupManager::new(
+            Arc::clone(&providers),
+            Arc::clone(&upstream),
+            Arc::clone(&cache_shapes),
+        ));
         let catalog = Arc::new(crate::catalog::CatalogService::new(
             Arc::clone(&config),
             Arc::clone(&providers),
@@ -79,6 +85,7 @@ impl GatewayExecutor {
             providers,
             upstream,
             cache_shapes,
+            warmup,
             output_limits: Arc::default(),
             web_search_capabilities,
             image_routes,

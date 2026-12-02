@@ -23,7 +23,7 @@ mod usage;
 
 pub(in crate::cli) use config::{export_config, import_config, show_config};
 pub(in crate::cli) use quota::quota;
-pub(in crate::cli) use usage::{usage, usage_daily, usage_series, usage_turns};
+pub(in crate::cli) use usage::{usage, usage_daily, usage_series, usage_turns, warmup_status};
 
 pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
     let config = GatewayConfig::from_stored_config()?;

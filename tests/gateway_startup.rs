@@ -1,12 +1,26 @@
 use std::fs;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use chrono::{Local, Timelike};
 use codex_mixin::config::{
-    StoredGatewayConfig, load_stored_config_from_path, save_stored_config_to_path,
+    GatewayConfig, StoredGatewayConfig, ThinkingMode, load_stored_config_from_path,
+    save_stored_config_to_path,
 };
-use codex_mixin::provider::{CONFIG_VERSION, ProviderModel, ProviderModelSource, ProviderPreset};
+use codex_mixin::provider::{
+    CONFIG_VERSION, ModelSelectionMode, OAuthCredentialSource, ProviderDefinition, ProviderModel,
+    ProviderModelSource, ProviderOAuthBinding, ProviderPreset, QuotaWarmupPolicy,
+};
+use codex_mixin::server::{ServeExit, serve_on_listener};
 use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
 use wait_timeout::ChildExt;
 
 mod common;
@@ -625,4 +639,802 @@ async fn running_gateway_serves_a_rotated_client_key() {
     );
     child.kill().await.unwrap();
     child.wait().await.unwrap();
+}
+
+#[derive(Clone, Debug)]
+struct QuotaWarmupRequest {
+    body: Value,
+    headers: HeaderMap,
+}
+
+type QuotaWarmupRequests = Arc<Mutex<Vec<QuotaWarmupRequest>>>;
+
+fn quota_warmup_sse(model: &str) -> String {
+    let event = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_quota_e2e",
+            "model": model,
+            "usage": {
+                "input_tokens": 12,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 3
+            }
+        }
+    });
+    format!("data: {event}\n\ndata: [DONE]\n\n")
+}
+
+fn record_quota_warmup_body(
+    requests: &QuotaWarmupRequests,
+    headers: HeaderMap,
+    body: String,
+) -> String {
+    let body: Value = serde_json::from_str(&body).expect("quota warmup body is JSON");
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .expect("quota warmup body has a model")
+        .to_owned();
+    requests
+        .lock()
+        .unwrap()
+        .push(QuotaWarmupRequest { body, headers });
+    model
+}
+
+fn quota_warmup_http_response(model: &str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        quota_warmup_sse(model),
+    )
+        .into_response()
+}
+
+async fn record_quota_warmup_request(
+    State(requests): State<QuotaWarmupRequests>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let model = record_quota_warmup_body(&requests, headers, body);
+    quota_warmup_http_response(&model)
+}
+
+async fn spawn_quota_warmup_upstream() -> (String, QuotaWarmupRequests) {
+    let requests = QuotaWarmupRequests::default();
+    let app = Router::new()
+        .route("/v1/responses", post(record_quota_warmup_request))
+        .with_state(Arc::clone(&requests));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), requests)
+}
+
+#[derive(Clone)]
+struct BlockingQuotaWarmupUpstream {
+    requests: QuotaWarmupRequests,
+    blocked_model: String,
+    blocked: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+struct BlockedQuotaWarmupUpstream {
+    url: String,
+    requests: QuotaWarmupRequests,
+    blocked: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+async fn record_blocking_quota_warmup_request(
+    State(state): State<BlockingQuotaWarmupUpstream>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let model = record_quota_warmup_body(&state.requests, headers, body);
+    if model == state.blocked_model {
+        state.blocked.notify_one();
+        state.release.notified().await;
+    }
+    quota_warmup_http_response(&model)
+}
+
+async fn spawn_blocking_quota_warmup_upstream(blocked_model: String) -> BlockedQuotaWarmupUpstream {
+    let requests = QuotaWarmupRequests::default();
+    let blocked = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let state = BlockingQuotaWarmupUpstream {
+        requests: Arc::clone(&requests),
+        blocked_model,
+        blocked: Arc::clone(&blocked),
+        release: Arc::clone(&release),
+    };
+    let app = Router::new()
+        .route("/v1/responses", post(record_blocking_quota_warmup_request))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    BlockedQuotaWarmupUpstream {
+        url: format!("http://{address}"),
+        requests,
+        blocked,
+        release,
+    }
+}
+
+struct QuotaWarmupServer {
+    address: std::net::SocketAddr,
+    reload: Option<tokio::sync::watch::Sender<u64>>,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<ServeExit>>>,
+}
+
+impl QuotaWarmupServer {
+    async fn start(config: GatewayConfig, gateway_key: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (reload, receiver) = tokio::sync::watch::channel(0);
+        let task = tokio::spawn(serve_on_listener(config, listener, receiver));
+        let server = Self {
+            address,
+            reload: Some(reload),
+            task: Some(task),
+        };
+        let client = reqwest::Client::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = client
+                    .get(format!("http://{address}/healthz"))
+                    .bearer_auth(gateway_key)
+                    .send()
+                    .await;
+                if response.is_ok_and(|response| response.status().is_success()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("quota warmup gateway did not become healthy");
+        server
+    }
+
+    async fn stop(mut self) -> ServeExit {
+        self.reload
+            .take()
+            .expect("quota warmup gateway was already stopped")
+            .send(1)
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.task
+                .take()
+                .expect("quota warmup gateway was already stopped"),
+        )
+        .await
+        .expect("quota warmup gateway did not stop")
+        .expect("quota warmup gateway task panicked")
+        .expect("quota warmup gateway failed")
+    }
+}
+
+impl Drop for QuotaWarmupServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct QuotaAccountFile {
+    path: std::path::PathBuf,
+}
+
+impl QuotaAccountFile {
+    fn new(provider_id: &str) -> Self {
+        let path = codex_mixin::platform::oauth::account_oauth_path(provider_id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"tokens":{"access_token":"quota-e2e-token","account_id":"account-1"}}"#,
+        )
+        .unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for QuotaAccountFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn quota_e2e_nonce() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{}-{nanos}", std::process::id())
+}
+
+fn configure_quota_default_provider(
+    id: String,
+    model: String,
+    enabled: bool,
+    local_time: String,
+) -> ProviderDefinition {
+    let mut provider = ProviderPreset::OpenAi.create(id, "");
+    provider.enabled = enabled;
+    provider.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::ExternalCodex,
+        Some("account-1".to_owned()),
+    ));
+    provider.model_selection = ModelSelectionMode::Selected;
+    provider.selected_models = vec![model.clone()];
+    provider.cached_models = vec![ProviderModel {
+        id: model.clone(),
+        ..ProviderModel::default()
+    }];
+    provider.quota_warmup = Some(QuotaWarmupPolicy {
+        enabled: true,
+        local_times: vec![local_time],
+        model: Some(model),
+    });
+    provider
+}
+
+fn configure_quota_named_provider(
+    id: String,
+    model: String,
+    upstream: &str,
+    local_time: String,
+) -> ProviderDefinition {
+    let mut provider = ProviderPreset::OpenAi.create(id, "named-quota-key");
+    provider.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::Account,
+        Some("account-1".to_owned()),
+    ));
+    provider.base_url = upstream.to_owned();
+    provider.api_path = "/v1/responses".to_owned();
+    provider.model_selection = ModelSelectionMode::Selected;
+    provider.selected_models = vec![model.clone()];
+    provider.cached_models = vec![ProviderModel {
+        id: model.clone(),
+        ..ProviderModel::default()
+    }];
+    provider.quota_warmup = Some(QuotaWarmupPolicy {
+        enabled: true,
+        local_times: vec![local_time],
+        model: Some(model),
+    });
+    provider
+}
+
+fn quota_warmup_config(
+    auth_path: std::path::PathBuf,
+    official_upstream: &str,
+    default_provider: ProviderDefinition,
+    providers: Vec<ProviderDefinition>,
+) -> GatewayConfig {
+    GatewayConfig {
+        default_openai_provider: Some(default_provider),
+        default_openai_auth_path: Some(auth_path.clone()),
+        context: Default::default(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        providers,
+        official_responses_url: format!("{official_upstream}/v1/responses"),
+        codex_auth_path: auth_path,
+        gateway_api_key: Some("quota-e2e-gateway-key".to_owned()),
+        gateway_api_keys: Vec::new(),
+        cors_allowed_origins: StoredGatewayConfig::default().cors_allowed_origins,
+        gateway_client_keys: codex_mixin::gateway_access::GatewayClientKeys::default(),
+        accept_codex_oauth: true,
+        official_ech_fallback_reason: None,
+        official_ech_proxy: false,
+        official_selected_models: None,
+        default_max_tokens: 8192,
+        default_context_window: 1_000_000,
+        request_timeout: Duration::from_secs(10),
+        thinking_mode: ThinkingMode::Off,
+        enable_web_search_tool: false,
+        web_search_tool_type: "web_search_20250305".to_owned(),
+        web_search_max_uses: Some(3),
+        fusion_profiles: Vec::new(),
+        failover_routes: Vec::new(),
+    }
+}
+
+async fn wait_for_warmup_requests(
+    requests: &QuotaWarmupRequests,
+    expected: usize,
+) -> Vec<QuotaWarmupRequest> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let recorded = requests.lock().unwrap().clone();
+            if recorded.len() >= expected {
+                break recorded;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("scheduled quota warmup did not reach the fake upstream")
+}
+
+async fn warmup_quota_entries(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+) -> Vec<Value> {
+    let response = client
+        .get(format!("http://{address}/v1/warmup"))
+        .bearer_auth("quota-e2e-gateway-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    body["quota"].as_array().unwrap().clone()
+}
+
+async fn warmup_quota_status(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    provider_id: &str,
+    local_slot: &str,
+) -> Option<Value> {
+    warmup_quota_entries(client, address)
+        .await
+        .into_iter()
+        .find(|entry| entry["provider_id"] == provider_id && entry["local_slot"] == local_slot)
+}
+
+async fn warmup_provider_status(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    provider_id: &str,
+) -> Option<Value> {
+    warmup_quota_entries(client, address)
+        .await
+        .into_iter()
+        .find(|entry| entry["provider_id"] == provider_id)
+}
+
+async fn wait_for_warmup_state(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    provider_id: &str,
+    expected: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = warmup_provider_status(client, address, provider_id).await {
+                assert_ne!(entry["state"], "failed", "quota warmup failed: {entry}");
+                if entry["state"] == expected {
+                    break entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("quota warmup never reached {expected}"))
+}
+
+async fn wait_for_completed_warmup(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    provider_id: &str,
+    local_slot: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = warmup_quota_status(client, address, provider_id, local_slot).await
+            {
+                assert_ne!(entry["state"], "failed", "quota warmup failed: {entry}");
+                if entry["state"] == "completed" {
+                    break entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("quota warmup never reached completed")
+}
+
+async fn wait_for_usage(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    provider_id: &str,
+    model_id: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("http://{address}/v1/usage"))
+                .bearer_auth("quota-e2e-gateway-key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let usage: Value = response.json().await.unwrap();
+            if let Some(entry) =
+                usage.as_array().unwrap().iter().find(|entry| {
+                    entry["provider_id"] == provider_id && entry["model_id"] == model_id
+                })
+            {
+                break entry.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("quota warmup usage was not recorded")
+}
+
+async fn align_to_start_of_warmup_minute() {
+    loop {
+        let second = Local::now().second();
+        if second <= 30 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(u64::from(60 - second))).await;
+    }
+}
+
+async fn wait_for_warmup_minute_window() {
+    let second = Local::now().second();
+    if second > 50 {
+        tokio::time::sleep(Duration::from_secs(u64::from(61 - second))).await;
+    }
+}
+
+#[tokio::test]
+async fn quota_warmup_runs_once_per_slot_for_official_and_named_openai() {
+    align_to_start_of_warmup_minute().await;
+    let now = Local::now();
+    let local_time = now.format("%H:%M").to_string();
+    let local_slot = now.format("%Y-%m-%dT%H:%M").to_string();
+    let nonce = quota_e2e_nonce();
+    let default_id = format!("quota-e2e-default-{nonce}");
+    let named_id = format!("quota-e2e-named-{nonce}");
+    let default_model = format!("quota-e2e-official-{nonce}");
+    let named_model = format!("quota-e2e-named-{nonce}");
+
+    let directory = tempfile::tempdir().unwrap();
+    let auth_path = directory.path().join("auth.json");
+    fs::write(
+        &auth_path,
+        r#"{"tokens":{"access_token":"quota-e2e-token","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let (upstream, requests) = spawn_quota_warmup_upstream().await;
+    let default_provider = configure_quota_default_provider(
+        default_id.clone(),
+        default_model.clone(),
+        true,
+        local_time.clone(),
+    );
+    let named_provider = configure_quota_named_provider(
+        named_id.clone(),
+        named_model.clone(),
+        &upstream,
+        local_time,
+    );
+    let named_account = QuotaAccountFile::new(&named_id);
+    let config = quota_warmup_config(auth_path, &upstream, default_provider, vec![named_provider]);
+
+    let server = QuotaWarmupServer::start(config.clone(), "quota-e2e-gateway-key").await;
+    let client = reqwest::Client::new();
+    let recorded = wait_for_warmup_requests(&requests, 2).await;
+    assert_eq!(
+        recorded.len(),
+        2,
+        "each scheduled provider warmup runs once"
+    );
+
+    let official = recorded
+        .iter()
+        .find(|request| request.body["model"] == default_model)
+        .expect("default provider used the official stream");
+    assert_eq!(official.body["stream"], true);
+    assert_eq!(official.body["store"], false);
+    assert_eq!(
+        official
+            .headers
+            .get(header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Bearer quota-e2e-token"
+    );
+    assert_eq!(
+        official
+            .headers
+            .get("chatgpt-account-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "account-1"
+    );
+
+    let named = recorded
+        .iter()
+        .find(|request| request.body["model"] == named_model)
+        .expect("named provider used the provider stream");
+    assert_eq!(named.body["stream"], true);
+    assert_eq!(named.body["store"], false);
+    assert_eq!(
+        named
+            .headers
+            .get(header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Bearer quota-e2e-token"
+    );
+    assert_eq!(
+        named
+            .headers
+            .get("chatgpt-account-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "account-1"
+    );
+
+    let default_status =
+        wait_for_completed_warmup(&client, server.address, &default_id, &local_slot).await;
+    assert_eq!(default_status["model"], default_model);
+    assert!(default_status["error"].is_null());
+    let named_status =
+        wait_for_completed_warmup(&client, server.address, &named_id, &local_slot).await;
+    assert_eq!(named_status["model"], named_model);
+
+    let official_usage = wait_for_usage(&client, server.address, "official", &default_model).await;
+    assert_eq!(official_usage["request_count"], 1);
+    assert_eq!(official_usage["input_tokens"], 12);
+    assert_eq!(official_usage["output_tokens"], 3);
+    let named_usage = wait_for_usage(&client, server.address, &named_id, &named_model).await;
+    assert_eq!(named_usage["request_count"], 1);
+    assert_eq!(named_usage["input_tokens"], 12);
+    assert_eq!(named_usage["output_tokens"], 3);
+
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "a later scheduler tick in the same slot must not send again"
+    );
+    let default_status =
+        wait_for_completed_warmup(&client, server.address, &default_id, &local_slot).await;
+    assert_eq!(default_status["state"], "completed");
+
+    assert_eq!(server.stop().await, ServeExit::Reload);
+    assert_eq!(
+        Local::now().format("%Y-%m-%dT%H:%M").to_string(),
+        local_slot
+    );
+
+    let restarted = QuotaWarmupServer::start(config, "quota-e2e-gateway-key").await;
+    assert_eq!(
+        Local::now().format("%Y-%m-%dT%H:%M").to_string(),
+        local_slot,
+        "restart dedupe must be checked in the original warmup slot"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "restarting in the same slot must reuse the persisted claim"
+    );
+    let restarted_status =
+        wait_for_completed_warmup(&client, restarted.address, &default_id, &local_slot).await;
+    assert_eq!(restarted_status["state"], "completed");
+    let restarted_usage =
+        wait_for_usage(&client, restarted.address, "official", &default_model).await;
+    assert_eq!(restarted_usage["request_count"], 1);
+    assert_eq!(restarted.stop().await, ServeExit::Reload);
+    drop(named_account);
+}
+
+#[tokio::test]
+async fn quota_warmup_runs_accounts_concurrently() {
+    wait_for_warmup_minute_window().await;
+    let local_time = Local::now().format("%H:%M").to_string();
+    let nonce = quota_e2e_nonce();
+    let default_id = format!("quota-e2e-blocked-default-{nonce}");
+    let named_id = format!("quota-e2e-before-release-{nonce}");
+    let default_model = format!("quota-e2e-blocked-official-{nonce}");
+    let named_model = format!("quota-e2e-before-release-{nonce}");
+
+    let directory = tempfile::tempdir().unwrap();
+    let auth_path = directory.path().join("auth.json");
+    fs::write(
+        &auth_path,
+        r#"{"tokens":{"access_token":"quota-e2e-token","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let upstream = spawn_blocking_quota_warmup_upstream(default_model.clone()).await;
+    let default_provider = configure_quota_default_provider(
+        default_id.clone(),
+        default_model.clone(),
+        true,
+        local_time.clone(),
+    );
+    let named_provider = configure_quota_named_provider(
+        named_id.clone(),
+        named_model.clone(),
+        &upstream.url,
+        local_time,
+    );
+    let named_account = QuotaAccountFile::new(&named_id);
+    let mut config = quota_warmup_config(
+        auth_path,
+        &upstream.url,
+        default_provider,
+        vec![named_provider],
+    );
+    config.request_timeout = Duration::from_secs(30);
+
+    let server = QuotaWarmupServer::start(config, "quota-e2e-gateway-key").await;
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), upstream.blocked.notified())
+        .await
+        .expect("default warmup did not reach the fake upstream");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_warmup_requests(&upstream.requests, 2),
+    )
+    .await
+    .expect("named warmup was serialized behind the blocked default account");
+
+    let default_status = warmup_provider_status(&client, server.address, &default_id)
+        .await
+        .expect("blocked default warmup was not recorded");
+    assert_eq!(default_status["state"], "attempting");
+
+    let named_status = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_warmup_state(&client, server.address, &named_id, "completed"),
+    )
+    .await
+    .expect("named warmup did not complete while the default account was blocked");
+    assert_eq!(named_status["model"], named_model);
+    let named_usage = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_usage(&client, server.address, &named_id, &named_model),
+    )
+    .await
+    .expect("named warmup usage was not recorded before the default account was released");
+    assert_eq!(named_usage["request_count"], 1);
+    assert_eq!(named_usage["input_tokens"], 12);
+    assert_eq!(named_usage["output_tokens"], 3);
+
+    upstream.release.notify_one();
+    let default_status =
+        wait_for_warmup_state(&client, server.address, &default_id, "completed").await;
+    assert_eq!(default_status["model"], default_model);
+    let default_usage = wait_for_usage(&client, server.address, "official", &default_model).await;
+    assert_eq!(default_usage["request_count"], 1);
+    assert_eq!(default_usage["input_tokens"], 12);
+    assert_eq!(default_usage["output_tokens"], 3);
+    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+
+    assert_eq!(server.stop().await, ServeExit::Reload);
+    drop(named_account);
+}
+
+#[tokio::test]
+async fn quota_warmup_shutdown_persists_cancelled_inflight() {
+    wait_for_warmup_minute_window().await;
+    let now = Local::now();
+    let local_time = now.format("%H:%M").to_string();
+    let unmatched = format!("{:02}:{:02}", (now.hour() + 12) % 24, now.minute());
+    let nonce = quota_e2e_nonce();
+    let provider_id = format!("quota-e2e-cancelled-{nonce}");
+    let model = format!("quota-e2e-cancelled-model-{nonce}");
+
+    let directory = tempfile::tempdir().unwrap();
+    let auth_path = directory.path().join("auth.json");
+    fs::write(
+        &auth_path,
+        r#"{"tokens":{"access_token":"quota-e2e-token","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let upstream = spawn_blocking_quota_warmup_upstream(model.clone()).await;
+    let provider =
+        configure_quota_default_provider(provider_id.clone(), model.clone(), true, local_time);
+    let mut config = quota_warmup_config(auth_path, &upstream.url, provider, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+
+    let server = QuotaWarmupServer::start(config.clone(), "quota-e2e-gateway-key").await;
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(5), upstream.blocked.notified())
+        .await
+        .expect("default warmup did not reach the fake upstream");
+    let inflight = warmup_provider_status(&client, server.address, &provider_id)
+        .await
+        .expect("inflight warmup was not recorded");
+    assert_eq!(inflight["state"], "attempting");
+
+    assert_eq!(server.stop().await, ServeExit::Reload);
+    upstream.release.notify_one();
+    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+
+    let mut readback_config = config;
+    readback_config
+        .default_openai_provider
+        .as_mut()
+        .unwrap()
+        .quota_warmup
+        .as_mut()
+        .unwrap()
+        .local_times = vec![unmatched];
+    let readback = QuotaWarmupServer::start(readback_config, "quota-e2e-gateway-key").await;
+    let cancelled =
+        wait_for_warmup_state(&client, readback.address, &provider_id, "cancelled").await;
+    assert!(cancelled["error"].is_string());
+    assert_eq!(readback.stop().await, ServeExit::Reload);
+}
+
+#[tokio::test]
+async fn quota_warmup_skips_disabled_and_unmatched_schedules() {
+    align_to_start_of_warmup_minute().await;
+    let nonce = quota_e2e_nonce();
+    let local_time = Local::now().format("%H:%M").to_string();
+    let unmatched = format!(
+        "{:02}:{:02}",
+        (Local::now().hour() + 12) % 24,
+        Local::now().minute()
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let auth_path = directory.path().join("auth.json");
+    fs::write(
+        &auth_path,
+        r#"{"tokens":{"access_token":"quota-e2e-token","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let (upstream, requests) = spawn_quota_warmup_upstream().await;
+
+    let disabled = configure_quota_default_provider(
+        format!("quota-e2e-disabled-{nonce}"),
+        format!("quota-e2e-disabled-model-{nonce}"),
+        false,
+        local_time.clone(),
+    );
+    let disabled_server = QuotaWarmupServer::start(
+        quota_warmup_config(auth_path.clone(), &upstream, disabled, Vec::new()),
+        "quota-e2e-gateway-key",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a disabled default provider must not warm up"
+    );
+    assert_eq!(disabled_server.stop().await, ServeExit::Reload);
+
+    let unmatched_provider = configure_quota_default_provider(
+        format!("quota-e2e-unmatched-{nonce}"),
+        format!("quota-e2e-unmatched-model-{nonce}"),
+        true,
+        unmatched,
+    );
+    let unmatched_server = QuotaWarmupServer::start(
+        quota_warmup_config(auth_path, &upstream, unmatched_provider, Vec::new()),
+        "quota-e2e-gateway-key",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "a schedule outside the local minute must not warm up"
+    );
+    assert_eq!(unmatched_server.stop().await, ServeExit::Reload);
 }

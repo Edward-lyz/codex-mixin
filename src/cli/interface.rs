@@ -44,6 +44,8 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "cors_configuration": true,
             "claude_desktop_routing": true,
             "official_ech_proxy": true,
+            "cache_warmup": true,
+            "quota_warmup": true,
             "cli_update": crate::cli::commands::update::cli_release_target().is_ok(),
         },
     });

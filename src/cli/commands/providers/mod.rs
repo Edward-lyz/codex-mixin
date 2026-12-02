@@ -178,6 +178,14 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                 });
                 if let Some(obj) = item.as_object_mut() {
                     obj.insert(
+                        "cache_warmup".to_owned(),
+                        json!(provider.cache_warmup_policy()),
+                    );
+                    obj.insert(
+                        "quota_warmup".to_owned(),
+                        json!(provider.quota_warmup_policy()),
+                    );
+                    obj.insert(
                         "plugin_managed".to_owned(),
                         json!(codex_mixin::provider::is_managed_pi_provider(provider)),
                     );
@@ -423,6 +431,14 @@ fn official_provider_view(
     // Additive fields: `id`/`kind`/`preset_id` keep the published v1
     // projection, and these name the real instance that serves the account.
     if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "cache_warmup".to_owned(),
+            json!(provider.cache_warmup_policy()),
+        );
+        object.insert(
+            "quota_warmup".to_owned(),
+            json!(provider.quota_warmup_policy()),
+        );
         object.insert("instance_id".to_owned(), json!(provider.id));
         object.insert("preset".to_owned(), json!("openai"));
         object.insert(

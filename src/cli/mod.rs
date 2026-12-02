@@ -484,6 +484,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Update { check, json } => update::run(check, json).await,
         Command::Providers { command } => match *command {
             ProviderCommand::List { json } => list_providers(json),
+            ProviderCommand::Warmup { json } => commands::status::warmup_status(json).await,
             ProviderCommand::Add(args) => {
                 let mut input = AddProviderInput::from(args);
                 // Auto-provision the managed DUCX install when the DUCX bridge is

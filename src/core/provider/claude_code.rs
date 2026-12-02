@@ -46,6 +46,13 @@ pub(crate) const INHERITED_ENV: [&str; 9] = [
     "ANTHROPIC_BASE_URL",
 ];
 pub(crate) const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// Only added accounts get a private CLI profile. The default `claude-code`
+/// provider keeps the user's own profile, which a token saved by discovery
+/// may already rely on. Every named provider belongs to its own account, so
+/// clearing its token must not make it fall back to the default login.
+pub(crate) fn uses_isolated_profile(provider_id: &str) -> bool {
+    provider_id != super::CLAUDE_CODE_PRESET_ID
+}
 /// The SDK handshake answers with the models the account can pick; it sends
 /// no model request, so listing costs no allowance.
 const INITIALIZE: &[u8] =
@@ -87,12 +94,19 @@ pub(crate) async fn discover_models(
         .env_remove("BUN_OPTIONS")
         .env_remove("NODE_OPTIONS")
         .current_dir(&workdir);
+    let token = provider.definition().auth.api_key.trim();
+    if uses_isolated_profile(provider.id()) && token.is_empty() {
+        anyhow::bail!(
+            "Claude Code provider `{}` is not signed in; save its setup token before refreshing models",
+            provider.id()
+        );
+    }
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
         if (text.starts_with("CLAUDE_") || text.starts_with("ANTHROPIC_"))
             && text != "CLAUDE_CONFIG_DIR"
             && text != "CLAUDE_CODE_GIT_BASH_PATH"
-            && text != TOKEN_ENV
+            && (text != TOKEN_ENV || !token.is_empty())
         {
             command.env_remove(name);
         }
@@ -102,7 +116,14 @@ pub(crate) async fn discover_models(
     for name in INHERITED_ENV {
         command.env_remove(name);
     }
-    let token = provider.definition().auth.api_key.trim();
+    if uses_isolated_profile(provider.id()) {
+        let profile = crate::platform::oauth::claude_code_account_config_dir(provider.id());
+        crate::platform::ensure_owner_only_dir(&profile)
+            .context("create the isolated Claude Code account profile")?;
+        crate::platform::oauth::ensure_claude_code_onboarding(&profile)
+            .context("finish onboarding for the isolated Claude Code account profile")?;
+        command.env("CLAUDE_CONFIG_DIR", profile);
+    }
     if !token.is_empty() {
         command.env(TOKEN_ENV, token);
     }

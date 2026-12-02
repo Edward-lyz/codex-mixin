@@ -4,6 +4,7 @@
 //! reuse through the real binary.
 #![cfg(unix)]
 
+use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -40,7 +41,7 @@ const mcp = async (method, params) => {
   return (await reply.json()).result;
 };
 function message(blocks, stop) {
-  ev({ type: 'message_start', message: { id: `msg_${turns}_${stop}`, type: 'message', role: 'assistant', model: 'fake', content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 } } });
+  ev({ type: 'message_start', message: { id: `msg_${turns}_${stop}`, type: 'message', role: 'assistant', model: 'fake', content: [], stop_reason: null, usage: { input_tokens: 3, cache_read_input_tokens: 3, output_tokens: 0 } } });
   blocks.forEach((block, index) => {
     if (block.type === 'text') {
       ev({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
@@ -62,6 +63,10 @@ const onInput = async text => {
   text = text.trim();
   turns += 1;
   out({ rate: limits });
+  if (text.includes('Reply with exactly OK')) {
+    message([{ type: 'text', text: 'OK' }], 'end_turn');
+    return;
+  }
   if (turns === 1) {
     await mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '1' } });
     const name = (await mcp('tools/list', {})).tools[0].name;
@@ -125,9 +130,13 @@ fn install_fake_cli(root: &Path) -> std::path::PathBuf {
     bin
 }
 
-async fn turn(address: SocketAddr, input: &[Value]) -> Vec<Value> {
+async fn request(
+    address: SocketAddr,
+    model: &str,
+    input: &[Value],
+) -> (reqwest::StatusCode, String) {
     let body = json!({
-        "model": MODEL,
+        "model": model,
         "stream": true,
         "instructions": "You are a coding agent.",
         "input": input,
@@ -138,16 +147,21 @@ async fn turn(address: SocketAddr, input: &[Value]) -> Vec<Value> {
             "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
         }],
     });
-    let text = reqwest::Client::new()
+    let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
         .header("thread-id", "claude-code-thread")
         .json(&body)
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    (status, text)
+}
+
+async fn turn(address: SocketAddr, input: &[Value]) -> Vec<Value> {
+    let (status, text) = request(address, MODEL, input).await;
+    assert!(status.is_success(), "Claude Code turn failed: {text}");
     let events: Vec<Value> = text
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -173,6 +187,261 @@ fn output_text(items: &[Value]) -> String {
         .flat_map(|item| item["content"].as_array().cloned().unwrap_or_default())
         .filter_map(|part| part["text"].as_str().map(str::to_owned))
         .collect()
+}
+
+fn write_claude_config(root: &Path) {
+    let mut provider = codex_mixin::provider::ProviderPreset::ClaudeCode.create("claude-code", "");
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "claude-sonnet-5-5".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["claude-sonnet-5-5".to_owned()];
+    provider.models_refreshed_at_ms = Some(1);
+    provider.cache_warmup = Some(codex_mixin::provider::CacheWarmupPolicy {
+        enabled: true,
+        interval_seconds: 30,
+        max_duration_seconds: 180,
+    });
+    codex_mixin::config::save_stored_config_to_path(
+        &root.join("config.json"),
+        &codex_mixin::config::StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_named_claude_code_provider_cleans_its_profile_after_key_clear() {
+    let root = tempfile::tempdir().unwrap();
+    let mut default =
+        codex_mixin::provider::ProviderPreset::ClaudeCode.create("claude-code", "user-token");
+    let mut named =
+        codex_mixin::provider::ProviderPreset::ClaudeCode.create("claude-work", "account-token");
+    let named_model = "claude-sonnet-5-5-claude-work";
+    // Keep background model discovery from starting the CLI before the
+    // request under test.
+    let no_refresh = Some(codex_mixin::provider::ModelRefreshPolicy {
+        enabled: false,
+        interval_seconds: 3600,
+    });
+    default.model_refresh = no_refresh;
+    named.model_refresh = no_refresh;
+    default.models_refreshed_at_ms = Some(1);
+    named.models_refreshed_at_ms = Some(1);
+    codex_mixin::config::save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &codex_mixin::config::StoredGatewayConfig {
+            providers: vec![default, named],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let named_profile = root.path().join("oauth/claude-code/claude-work");
+    let default_profile = root.path().join("oauth/claude-code/claude-code");
+    fs::create_dir_all(&named_profile).unwrap();
+    fs::write(named_profile.join(".claude.json"), "{}").unwrap();
+    fs::create_dir_all(&default_profile).unwrap();
+
+    let cleared = common::cli(root.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "update",
+            "claude-work",
+            "--clear-key",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cleared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+
+    let bin = install_fake_cli(root.path());
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let tap = root.path().join("claude-tap.jsonl");
+    let address: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut command = common::tokio_cli(root.path());
+    command
+        .env("PATH", path)
+        .env("CODEX_MIXIN_CLAUDE_TAP", &tap)
+        .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let gateway = Gateway(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "gateway did not listen");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let input = vec![json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Reply with exactly OK"}],
+    })];
+    let (status, body) = request(address, named_model, &input).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY,
+        "a cleared named Claude provider must reject the request: {body}"
+    );
+    assert!(
+        body.contains("claude-work") && body.contains("not signed in"),
+        "the error must name the signed-out provider: {body}"
+    );
+    assert!(
+        !tap.exists(),
+        "the request fell back to the default Claude login"
+    );
+    drop(gateway);
+
+    let removed = common::cli(root.path())
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "remove",
+            "claude-work",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!named_profile.exists(), "named provider profile remained");
+    assert!(
+        default_profile.exists(),
+        "the default provider profile was removed"
+    );
+}
+
+async fn warmup_status(address: SocketAddr) -> Value {
+    reqwest::get(format!("http://{address}/v1/warmup"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn cache_warmup_ledger(address: SocketAddr) -> Vec<Value> {
+    reqwest::get(format!("http://{address}/v1/usage/turns?limit=50"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn claude_code_cache_warmup_repeats_and_records_its_turn() {
+    let root = tempfile::tempdir().unwrap();
+    write_claude_config(root.path());
+    let bin = install_fake_cli(root.path());
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let address: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut command = common::tokio_cli(root.path());
+    command
+        .env("PATH", path)
+        .env(
+            "CODEX_MIXIN_CLAUDE_TAP",
+            root.path().join("claude-tap.jsonl"),
+        )
+        .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _gateway = Gateway(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "gateway did not listen");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let input = vec![json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "warm this prefix"}],
+    })];
+    let real = turn(address, &input).await;
+    assert!(
+        real.iter().any(|item| item["type"] == "function_call"),
+        "the real turn must establish a replayable request"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let first_run = loop {
+        let status = warmup_status(address).await;
+        let cache = status["cache"].as_array().cloned().unwrap_or_default();
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry["provider_id"] == "claude-code"
+                && entry["kind"] == "claude_code"
+                && entry["last_cache_read_tokens"]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens > 0)
+        }) {
+            break entry["last_run_at_ms"]
+                .as_u64()
+                .expect("warmup run timestamp");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "warmup did not complete: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let ledger = cache_warmup_ledger(address).await;
+    assert!(
+        ledger.iter().any(|turn| {
+            turn["client"] == "cache-warmup"
+                && turn["provider_id"] == "claude-code"
+                && turn["cache_read_tokens"]
+                    .as_u64()
+                    .is_some_and(|tokens| tokens > 0)
+        }),
+        "warmup must use the normal turn ledger: {ledger:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(75);
+    loop {
+        let status = warmup_status(address).await;
+        let repeated = status["cache"].as_array().is_some_and(|cache| {
+            cache.iter().any(|entry| {
+                entry["provider_id"] == "claude-code"
+                    && entry["kind"] == "claude_code"
+                    && entry["last_run_at_ms"]
+                        .as_u64()
+                        .is_some_and(|run| run > first_run)
+            })
+        });
+        if repeated {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "warmup did not repeat on its interval: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 #[tokio::test]

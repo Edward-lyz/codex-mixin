@@ -257,6 +257,8 @@ impl ProviderSpec {
             models_refresh_error: None,
             discovered_credential: None,
             model_refresh: None,
+            cache_warmup: None,
+            quota_warmup: None,
             pi_plugin_package: None,
             pi_provider_id: None,
         }
@@ -507,7 +509,7 @@ static SPECS: [ProviderSpec; 10] = [
         quota_login: QuotaLogin::None,
         id: CLAUDE_CODE_PRESET_ID,
         display_name: "ClaudeCode",
-        description: "Signed-in local Claude Code CLI; requests run through the official client",
+        description: "Claude Code subscription; requests run through the official client",
         icon: "claude",
         website_url: Some("https://claude.com/claude-code"),
         // The gateway converts to Messages; the transport hands that request

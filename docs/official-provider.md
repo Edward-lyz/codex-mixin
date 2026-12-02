@@ -18,6 +18,8 @@ Choose OpenAI (ChatGPT OAuth) in Add Provider, or run
 Add another ChatGPT account with `codex-mixin --no-tui providers add --preset openai --id work --name Work`.
 Its models use the `-work` suffix, for example `gpt-5.5-work`. Sign in to a
 different account or workspace; a private browser window can help select it.
+The virtual `official` entry remains the default account; named providers are
+independent routes selected by their model suffix.
 To sign in again, repeat the command with `--reauthorize`.
 There is no separate login command or toolbar entry.
 The CLI opens the authorization page and waits on the official loopback
@@ -57,6 +59,23 @@ callback. Cancel in the form or use Ctrl-C in the CLI. Cancellation stops only
 this operation and releases the callback listener, not the foreground app.
 Login failure after credentials have been saved reports the failing stage and
 `committed: true`. Browser authorization still requires user interaction.
+
+## Scheduled allowance requests
+
+Each OpenAI account can send a short request at selected local times to start
+its allowance window. Scheduling is disabled by default. Choose a selected
+upstream model and one or more `HH:MM` times in the provider form, or run
+
+```sh
+codex-mixin --no-tui providers update work --quota-warmup true --quota-warmup-times 09:00,14:00 --quota-warmup-model gpt-5.5
+codex-mixin --no-tui providers warmup --json
+```
+
+The gateway must be running at the scheduled time. Times use the gateway
+machine's local timezone. Each account and local time slot is claimed before
+sending, so restarting the gateway preserves duplicate prevention. Request
+usage is recorded in the regular ledger, and warmup status includes the model,
+time slot and completion or error state.
 
 References: [OpenAI authentication documentation](https://learn.chatgpt.com/docs/auth),
 [official callback/PKCE implementation](https://github.com/openai/codex/blob/main/codex-rs/login/src/server.rs),

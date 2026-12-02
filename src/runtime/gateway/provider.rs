@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -367,6 +368,7 @@ async fn stream_anthropic_messages(
         Ok::<_, GatewayError>(converted)
     };
     let send = |converted: crate::protocol::convert::ConvertedRequest| async move {
+        let started_at = Instant::now();
         let shape = CacheShape::from_anthropic(&converted.request);
         let mut native_body = match native_messages {
             Some((_, original)) => Some(crate::protocol::convert::native_messages_body(
@@ -400,6 +402,12 @@ async fn stream_anthropic_messages(
         {
             // One CLI process per client thread; the affinity hash may be
             // shared by a forked subagent and would mix their processes.
+            let real_request = executor.warmup.note_claude(
+                provider.id(),
+                routing.map(|routing| routing.session_id.as_str()),
+                &converted.request,
+                started_at,
+            );
             let upstream = executor
                 .upstream
                 .send_claude_code(
@@ -408,7 +416,7 @@ async fn stream_anthropic_messages(
                     routing.map(|routing| routing.session_id.as_str()),
                 )
                 .await?;
-            return Ok::<_, GatewayError>((upstream, shape, converted.tool_names));
+            return Ok::<_, GatewayError>((upstream, shape, converted.tool_names, real_request));
         }
         let upstream = executor
             .upstream
@@ -431,7 +439,7 @@ async fn stream_anthropic_messages(
                 &mut native_body,
             )
             .await?;
-        Ok::<_, GatewayError>((upstream, shape, converted.tool_names))
+        Ok::<_, GatewayError>((upstream, shape, converted.tool_names, None))
     };
     let declared_max_tokens = provider
         .model_max_output_tokens(upstream_model_id)
@@ -443,7 +451,7 @@ async fn stream_anthropic_messages(
     let converted = convert(default_max_tokens)?;
     let requested = converted.request.max_tokens;
     let defaulted = converted.max_tokens_defaulted;
-    let (upstream, shape, tool_names) = match send(converted).await {
+    let (upstream, shape, tool_names, real_request) = match send(converted).await {
         Err(GatewayError::UpstreamStatus {
             status,
             body: error_body,
@@ -486,14 +494,15 @@ async fn stream_anthropic_messages(
         shape,
     );
     let upstream = observe_upstream_cache_usage(upstream, observation);
-    Ok(map_anthropic_sse_with_image_routes(
+    let response = map_anthropic_sse_with_image_routes(
         upstream,
         downstream_body,
         tool_names,
         executor.custom_image_routes(provider),
         wire_policy.unsigned_thinking_replay,
     )
-    .boxed())
+    .boxed();
+    Ok(executor.warmup.track_real_stream(response, real_request))
 }
 
 async fn stream_openai_chat(
@@ -880,10 +889,6 @@ fn portable_reasoning_text(item: &Value) -> Option<String> {
         })
 }
 
-fn is_thought_signature_error(error_text: &str) -> bool {
-    error_text.contains("thought signature") || error_text.contains("thought_signature")
-}
-
 fn build_gemini_payload(
     provider: &ProviderRuntime,
     upstream_model_id: &str,
@@ -923,49 +928,6 @@ fn build_gemini_payload(
         })
     } else {
         request
-    }
-}
-
-async fn handle_gemini_bad_request(
-    executor: &GatewayExecutor,
-    provider: &ProviderRuntime,
-    upstream_model_id: &str,
-    routing: Option<&UpstreamRouting>,
-    payload: Value,
-    upstream: reqwest::Response,
-) -> Result<reqwest::Response, GatewayError> {
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .cloned();
-    let error_text = crate::upstream::body::read_error_text(upstream).await?;
-    if is_thought_signature_error(&error_text) {
-        tracing::warn!(
-            provider_id = provider.id(),
-            upstream_model_id = %upstream_model_id,
-            "upstream rejected thought signature, retrying with sentinel bypass"
-        );
-        let mut retry_payload = payload;
-        crate::protocol::gemini::sanitize_thought_signatures_in_gemini_payload(&mut retry_payload);
-        let retry_headers = executor.upstream.agy_native_headers(provider).await?;
-        executor
-            .upstream
-            .send_provider_json(
-                provider,
-                ProviderProtocol::GoogleGemini,
-                upstream_model_id,
-                routing.map(|routing| routing.hash_key.as_str()),
-                retry_headers.as_ref(),
-                retry_payload,
-            )
-            .await
-    } else {
-        Err(crate::error::GatewayError::UpstreamStatus {
-            status: reqwest::StatusCode::BAD_REQUEST,
-            body: error_text,
-            content_type,
-            context: format!("provider {} gemini endpoint", provider.id()),
-        })
     }
 }
 
@@ -1012,6 +974,23 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         );
     }
     let request = build_gemini_payload(provider, upstream_model_id, converted.request, resume);
+    let started_at = Instant::now();
+    let transport = if resume {
+        super::warmup::AgyWarmupTransport::Cli
+    } else {
+        super::warmup::AgyWarmupTransport::Http
+    };
+    let real_request = executor.warmup.note_agy(
+        provider.id(),
+        routing.map(|routing| routing.session_id.as_str()),
+        upstream_model_id,
+        super::warmup::AgyWarmupRequest {
+            request: request.clone(),
+            effort,
+            transport,
+        },
+        started_at,
+    );
     let observation = record_provider_prefix(
         &executor.cache_shapes,
         provider.id(),
@@ -1027,110 +1006,27 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
             .send_resumed_gemini(provider, upstream_model_id, request, effort)
             .await?
     } else {
-        send_gemini_http(
-            executor,
-            provider,
-            upstream_model_id,
-            catalog_slug,
-            routing,
-            request,
-        )
-        .await?
-        .bytes_stream()
-        .boxed()
+        executor
+            .upstream
+            .send_gemini_http(
+                provider,
+                upstream_model_id,
+                catalog_slug,
+                routing.map(|routing| routing.hash_key.as_str()),
+                request,
+            )
+            .await?
+            .bytes_stream()
+            .boxed()
     };
-    Ok(map_gemini_sse_with_image_routes(
+    let response = map_gemini_sse_with_image_routes(
         observe_upstream_cache_usage(upstream, observation),
         downstream_body,
         converted.tool_names,
         executor.custom_image_routes(provider),
     )
-    .boxed())
-}
-
-async fn send_gemini_http(
-    executor: &GatewayExecutor,
-    provider: &ProviderRuntime,
-    upstream_model_id: &str,
-    catalog_slug: &str,
-    routing: Option<&UpstreamRouting>,
-    mut payload: Value,
-) -> Result<reqwest::Response, GatewayError> {
-    let agy_native = executor.upstream.agy_native_headers(provider).await?;
-    if let Some(headers) = agy_native.as_ref() {
-        payload["project"] = json!(
-            executor
-                .upstream
-                .agy_native_project(provider, headers)
-                .await?
-        );
-    }
-    let (mut upstream, mut payload) = executor
-        .upstream
-        .send_provider_json_retaining(
-            provider,
-            ProviderProtocol::GoogleGemini,
-            upstream_model_id,
-            routing.map(|routing| routing.hash_key.as_str()),
-            agy_native.as_ref(),
-            payload,
-        )
-        .await
-        .inspect_err(|error| {
-            tracing::error!(
-                provider_id = provider.id(),
-                catalog_slug = %catalog_slug,
-                upstream_model_id = %upstream_model_id,
-                error = %crate::error::format_error_chain(error),
-                "provider gemini generate content request failed before receiving a response"
-            );
-        })?;
-    if upstream.status() == reqwest::StatusCode::UNAUTHORIZED && agy_native.is_some() {
-        tracing::warn!(
-            provider_id = provider.id(),
-            "refreshing agy OAuth token after upstream rejected credentials"
-        );
-        if let Some(path) = if provider.definition().is_legacy_oauth_instance() {
-            crate::provider::auth::agy::resolve_agy_token_path()
-        } else {
-            provider.definition().owned_oauth_path()
-        } {
-            crate::provider::auth::agy::invalidate_agy_cache(&path).await;
-        }
-        let refreshed_headers = executor.upstream.agy_native_headers(provider).await?;
-        let (response, retained_payload) = executor
-            .upstream
-            .send_provider_json_retaining(
-                provider,
-                ProviderProtocol::GoogleGemini,
-                upstream_model_id,
-                routing.map(|routing| routing.hash_key.as_str()),
-                refreshed_headers.as_ref(),
-                payload,
-            )
-            .await?;
-        upstream = response;
-        payload = retained_payload;
-    }
-    if upstream.status() == reqwest::StatusCode::BAD_REQUEST {
-        upstream = handle_gemini_bad_request(
-            executor,
-            provider,
-            upstream_model_id,
-            routing,
-            payload,
-            upstream,
-        )
-        .await?;
-    }
-    if !upstream.status().is_success() {
-        return Err(crate::upstream::body::response_error(
-            upstream,
-            format!("provider {} gemini endpoint", provider.id()),
-        )
-        .await?);
-    }
-    Ok(upstream)
+    .boxed();
+    Ok(executor.warmup.track_real_stream(response, real_request))
 }
 
 fn needs_gemini_http(request: &Value, body: &Value, effort: Option<&str>) -> bool {

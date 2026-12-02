@@ -26,6 +26,44 @@ pub fn account_oauth_path(provider_id: &str) -> PathBuf {
     account_oauth_path_at(&config_path(), provider_id)
 }
 
+/// Private Claude Code CLI profile owned by one configured provider instance.
+/// Named providers use this to keep native CLI state away from the user's
+/// default Claude login and from other Mixin accounts.
+pub fn claude_code_account_config_dir(provider_id: &str) -> PathBuf {
+    config_path()
+        .with_file_name("oauth")
+        .join("claude-code")
+        .join(provider_id)
+}
+
+/// Minimal `.claude.json` that records a completed Claude Code onboarding.
+const CLAUDE_CODE_ONBOARDING_PRESET: &[u8] = br#"{"hasCompletedOnboarding": true}"#;
+
+/// Mark a freshly created private Claude Code profile as onboarded.
+///
+/// Without this record the CLI opens a first-run theme picker that accepts
+/// pasted text, so the gateway's first message would land in the picker.
+/// An existing file belongs to the CLI or an earlier login; it is never
+/// overwritten or merged.
+pub fn ensure_claude_code_onboarding(config_dir: &Path) -> anyhow::Result<()> {
+    let path = config_dir.join(".claude.json");
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => {
+            return Err(error).context("create the isolated Claude Code onboarding state");
+        }
+    };
+    std::io::Write::write_all(&mut file, CLAUDE_CODE_ONBOARDING_PRESET)
+        .context("write the isolated Claude Code onboarding state")?;
+    super::restrict_owner_only_file(&path)
+        .context("restrict the isolated Claude Code onboarding state")
+}
+
 fn config_path() -> PathBuf {
     std::env::var_os("CODEX_GATEWAY_CONFIG")
         .filter(|path| !path.is_empty())

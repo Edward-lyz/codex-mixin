@@ -620,6 +620,9 @@ connection.key_optional:
 connection.key_local_session:
   en: "API Key (optional, native client sign-in when empty)"
   zh-CN: "API Key（可选，留空使用原生客户端登录）"
+connection.key_claude_code_setup_token:
+  en: "Claude Code setup token (`claude setup-token`)"
+  zh-CN: "Claude Code 设置令牌（`claude setup-token`）"
 connection.keep_secret:
   en: "Saved · leave empty to keep"
   zh-CN: "已保存 · 留空保留"
@@ -647,6 +650,48 @@ connection.bridge_ducx:
 connection.code_report:
   en: "Report code changes to OneAPI"
   zh-CN: "向 OneAPI 上报代码变更"
+connection.cache_warmup:
+  en: "Cache warmup"
+  zh-CN: "缓存预热"
+connection.cache_warmup_detail:
+  en: "Keeps the most recent AGY or Claude Code prompt prefix warm in the background."
+  zh-CN: "在后台保持最近一次 AGY 或 Claude Code 请求的前缀缓存。"
+connection.cache_warmup_enabled_detail:
+  en: "Uses the last successful request for this provider."
+  zh-CN: "使用该服务商最近一次成功请求作为预热内容。"
+connection.cache_warmup_interval:
+  en: "Refresh interval (s)"
+  zh-CN: "刷新间隔（秒）"
+connection.cache_warmup_interval_hint:
+  en: "Minimum 30 seconds."
+  zh-CN: "至少 30 秒。"
+connection.cache_warmup_duration:
+  en: "Keep alive (s)"
+  zh-CN: "保持时长（秒）"
+connection.quota_warmup:
+  en: "Quota warmup"
+  zh-CN: "额度预热"
+connection.quota_warmup_detail:
+  en: "Starts an OpenAI allowance window with a short scheduled request."
+  zh-CN: "按计划发送一次短请求，提前启动 OpenAI 额度窗口。"
+connection.quota_warmup_enabled_detail:
+  en: "Runs once at each local time while the gateway is active."
+  zh-CN: "网关运行时，在每个本地时间点执行一次。"
+connection.quota_warmup_times:
+  en: "Local times"
+  zh-CN: "本地时间"
+connection.quota_warmup_times_hint:
+  en: "Comma-separated 24-hour times, for example 09:00, 18:00."
+  zh-CN: "逗号分隔的 24 小时时间，例如 09:00, 18:00。"
+connection.quota_warmup_times_placeholder:
+  en: "09:00, 18:00"
+  zh-CN: "09:00, 18:00"
+connection.quota_warmup_model:
+  en: "Warmup model"
+  zh-CN: "预热模型"
+connection.quota_warmup_select_model:
+  en: "Choose a model"
+  zh-CN: "请选择模型"
 connection.cookie:
   en: "OpenCode Go cookie"
   zh-CN: "OpenCode Go Cookie"
