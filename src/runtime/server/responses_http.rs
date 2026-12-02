@@ -28,13 +28,18 @@ pub(super) async fn responses(
             return super::compact::compact_custom_provider_for_model(body, &requested_model);
         }
     }
-    if route == ResolvedModelRoute::Official {
+    if let ResolvedModelRoute::Official {
+        endpoint,
+        upstream_model_id,
+    } = route
+    {
         if state.gateway.plan_required(&body) {
-            let plan = RequestPlan::official(body, None)?;
+            let plan = RequestPlan::official(endpoint, upstream_model_id, body, None)?;
             return sse_response(state.gateway.stream(plan, &headers).await?);
         }
         let (body, _) = crate::images::normalize_provider_images_blocking(body).await?;
-        return forward_official_responses(&state, &headers, body).await;
+        return forward_official_responses(&state, &endpoint, &upstream_model_id, &headers, body)
+            .await;
     }
     let stream = stream_custom_responses(&state, &headers, body, route).await?;
     sse_response(stream)
@@ -42,7 +47,7 @@ pub(super) async fn responses(
 
 fn log_responses_route(requested_model: &str, route: &ResolvedModelRoute) {
     match &route {
-        ResolvedModelRoute::Official => {
+        ResolvedModelRoute::Official { .. } => {
             tracing::info!(catalog_slug = %requested_model, route = "official", "routing responses request");
         }
         ResolvedModelRoute::Fusion { profile_id } => {
@@ -78,7 +83,7 @@ pub(super) async fn stream_custom_responses(
     let provider_routing = crate::gateway::stable_session_routing(headers, &body)?;
     let downstream_model = body.get("model").and_then(Value::as_str).map(str::to_owned);
     match route {
-        ResolvedModelRoute::Official => unreachable!("official route returned above"),
+        ResolvedModelRoute::Official { .. } => unreachable!("official route returned above"),
         provider_route @ ResolvedModelRoute::Provider { .. } => {
             let plan =
                 RequestPlan::from_route(provider_route, body, provider_routing, downstream_model)?;
@@ -128,6 +133,8 @@ fn sse_response(stream: ResponseStream) -> Result<Response, GatewayError> {
 
 async fn forward_official_responses(
     state: &AppState,
+    endpoint: &crate::upstream::BoundResponsesEndpoint,
+    upstream_model_id: &str,
     headers: &HeaderMap,
     body: Value,
 ) -> Result<Response, GatewayError> {
@@ -141,7 +148,10 @@ async fn forward_official_responses(
     } else {
         state.gateway.warmup.note_official(&body, headers)
     };
-    let sent = state.gateway.send_official(headers, body).await?;
+    let sent = state
+        .gateway
+        .send_official(endpoint, upstream_model_id, headers, body)
+        .await?;
     let status = sent.response.status();
     let content_type = sent
         .response

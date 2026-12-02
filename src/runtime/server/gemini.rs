@@ -125,11 +125,20 @@ pub(super) async fn generate(
             .into_response());
     }
     let route = state.gateway.resolve_model_route(model).await?;
-    let stream = if route == ResolvedModelRoute::Official {
+    let stream = if let ResolvedModelRoute::Official {
+        endpoint,
+        upstream_model_id,
+    } = route
+    {
         state
             .gateway
             .stream(
-                RequestPlan::official(converted, Some(model.to_owned()))?,
+                RequestPlan::official(
+                    endpoint,
+                    upstream_model_id,
+                    converted,
+                    Some(model.to_owned()),
+                )?,
                 &headers,
             )
             .await?

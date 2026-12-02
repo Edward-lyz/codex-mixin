@@ -5,7 +5,6 @@ use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use futures_util::stream;
 use serde_json::{Value, json};
-use url::Url;
 use uuid::Uuid;
 
 use crate::config::ensure_compaction_secret;
@@ -16,7 +15,7 @@ use crate::protocol::compaction::{self, CompactionSummary};
 
 use super::auth::check_gateway_auth;
 use super::{AppState, *};
-use crate::upstream::forward_official_headers;
+use crate::upstream::{BoundResponsesEndpoint, forward_official_headers};
 
 const LOCAL_TRANSCRIPT_MAX_JSON_BYTES: usize = 48 * 1024;
 const EARLIER_TEXT_OMITTED: &str = "[earlier text omitted]\n";
@@ -40,7 +39,10 @@ pub(super) async fn compact(
         .and_then(Value::as_str)
         .ok_or_else(|| GatewayError::BadRequest("compact request missing model".to_owned()))?;
     match state.gateway.resolve_model_route(model).await? {
-        ResolvedModelRoute::Official => forward_official_compact(&state, &headers, body).await,
+        ResolvedModelRoute::Official {
+            endpoint,
+            upstream_model_id,
+        } => forward_official_compact(&state, &endpoint, &upstream_model_id, &headers, body).await,
         ResolvedModelRoute::Provider { .. } => compact_custom_provider(body),
         ResolvedModelRoute::Fusion { profile_id } => {
             compact_fusion(&state, &headers, body, &profile_id).await
@@ -63,7 +65,10 @@ async fn compact_fusion(
         .ok_or_else(|| GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}")))?;
     body["model"] = Value::String(final_model.clone());
     match state.gateway.resolve_model_route(&final_model).await? {
-        ResolvedModelRoute::Official => forward_official_compact(state, headers, body).await,
+        ResolvedModelRoute::Official {
+            endpoint,
+            upstream_model_id,
+        } => forward_official_compact(state, &endpoint, &upstream_model_id, headers, body).await,
         ResolvedModelRoute::Provider { .. } => compact_custom_provider(body),
         ResolvedModelRoute::Fusion { .. } => Err(GatewayError::BadRequest(
             "fusion final model cannot reference another fusion profile".to_owned(),
@@ -310,7 +315,7 @@ pub(super) async fn prepare_v2_custom_compaction(
     route: &ResolvedModelRoute,
 ) -> Result<bool, GatewayError> {
     match route {
-        ResolvedModelRoute::Official => Ok(false),
+        ResolvedModelRoute::Official { .. } => Ok(false),
         ResolvedModelRoute::Provider { .. } => Ok(true),
         ResolvedModelRoute::Fusion { profile_id } => {
             let final_model = state
@@ -323,7 +328,7 @@ pub(super) async fn prepare_v2_custom_compaction(
                     GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}"))
                 })?;
             match state.gateway.resolve_model_route(&final_model).await? {
-                ResolvedModelRoute::Official => Ok(false),
+                ResolvedModelRoute::Official { .. } => Ok(false),
                 ResolvedModelRoute::Provider { .. } => {
                     body["model"] = Value::String(final_model);
                     Ok(true)
@@ -490,17 +495,19 @@ fn utf8_tail(value: &str, max_bytes: usize) -> &str {
 
 async fn forward_official_compact(
     state: &AppState,
+    endpoint: &BoundResponsesEndpoint,
+    upstream_model_id: &str,
     headers: &HeaderMap,
-    body: Value,
+    mut body: Value,
 ) -> Result<Response, GatewayError> {
+    body["model"] = Value::String(upstream_model_id.to_owned());
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let (authorization, account_id) = state
         .upstream
-        .official_auth()
+        .bound_responses_auth(endpoint)
         .await
         .map_err(GatewayError::Other)?;
-    let mut url = Url::parse(&state.config.official_responses_url)
-        .map_err(|error| GatewayError::Other(error.into()))?;
+    let mut url = endpoint.url.clone();
     let path = url.path().strip_suffix("/responses").ok_or_else(|| {
         GatewayError::Other(anyhow::anyhow!(
             "official responses URL must end with /responses"

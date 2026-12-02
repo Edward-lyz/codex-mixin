@@ -39,6 +39,14 @@ pub(crate) const FORWARDED_OFFICIAL_HEADERS: &[&str] = &[
 
 pub(crate) use crate::provider::auth::official::CachedOfficialAuth;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundResponsesEndpoint {
+    pub(crate) provider_id: String,
+    pub(crate) url: reqwest::Url,
+    account_id: Option<String>,
+    auth_path: std::path::PathBuf,
+}
+
 pub(crate) fn forward_official_headers(
     mut request: reqwest::RequestBuilder,
     headers: &HeaderMap,
@@ -59,7 +67,7 @@ impl UpstreamAccess {
     /// compatibility path. The account check makes a swapped credential file a
     /// re-authorization request instead of silently spending another account's
     /// quota.
-    pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+    pub(crate) fn default_responses_endpoint(&self) -> anyhow::Result<BoundResponsesEndpoint> {
         let provider = self
             .config
             .default_openai_provider()
@@ -78,15 +86,65 @@ impl UpstreamAccess {
             .default_openai_auth_path
             .as_deref()
             .context("the default ChatGPT account credential path is missing")?;
+        // Persisted startup always uses the Codex endpoint. A caller building
+        // GatewayConfig directly can supply a local protocol fixture.
+        let url = reqwest::Url::parse(&self.config.official_responses_url)?;
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            None => false,
+        };
+        anyhow::ensure!(
+            (url.scheme() == "https"
+                && url.host_str() == Some("chatgpt.com")
+                && url.port_or_known_default() == Some(443)
+                && url.path() == "/backend-api/codex/responses")
+                || (url.scheme() == "http" && loopback && url.path().ends_with("/responses")),
+            "invalid endpoint for the bound Codex Responses account"
+        );
+        anyhow::ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Codex Responses endpoint must not include credentials, queries, or fragments"
+        );
+        Ok(BoundResponsesEndpoint {
+            provider_id: provider.id.clone(),
+            url,
+            account_id: binding.account_id.clone(),
+            auth_path: path.to_owned(),
+        })
+    }
+
+    pub(crate) async fn official_auth(&self) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+        self.bound_responses_auth(&self.default_responses_endpoint()?)
+            .await
+    }
+
+    pub(crate) async fn bound_responses_auth(
+        &self,
+        endpoint: &BoundResponsesEndpoint,
+    ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
         let cache = {
             let mut caches = self.official_account_auth.lock().await;
-            caches.entry(path.to_owned()).or_default().clone()
+            caches
+                .entry(endpoint.auth_path.clone())
+                .or_default()
+                .clone()
         };
-        match binding.account_id.as_deref() {
+        match endpoint.account_id.as_deref() {
             Some(account_id) => {
-                crate::provider::auth::official::headers_for_account(path, account_id, &cache).await
+                crate::provider::auth::official::headers_for_account(
+                    &endpoint.auth_path,
+                    account_id,
+                    &cache,
+                )
+                .await
             }
-            None => crate::provider::auth::official::headers_unbound(path, &cache).await,
+            None => crate::provider::auth::official::headers_unbound(&endpoint.auth_path, &cache)
+                .await,
         }
     }
 
@@ -108,6 +166,7 @@ impl UpstreamAccess {
     /// Opaque native messages remain opaque, including on upstream failures.
     pub(crate) async fn send_official_responses(
         &self,
+        endpoint: &BoundResponsesEndpoint,
         headers: &HeaderMap,
         mut body: Value,
         prefer_websocket: bool,
@@ -116,7 +175,7 @@ impl UpstreamAccess {
         let plaintext_collaboration = saved.active();
         let body = OfficialResponsesBody::new(body)?;
         let (response, body) = self
-            .send_official_body(headers, body, prefer_websocket)
+            .send_official_body(endpoint, headers, body, prefer_websocket)
             .await?;
         let mut body = body.0;
         crate::protocol::convert::collaboration::restore_request(&mut body, saved);
@@ -125,14 +184,16 @@ impl UpstreamAccess {
 
     async fn send_official_body(
         &self,
+        endpoint: &BoundResponsesEndpoint,
         headers: &HeaderMap,
         body: OfficialResponsesBody,
         prefer_websocket: bool,
     ) -> Result<(reqwest::Response, OfficialResponsesBody), GatewayError> {
-        let (authorization, account_id) =
-            self.official_auth().await.map_err(GatewayError::Other)?;
-        let url = reqwest::Url::parse(&self.config.official_responses_url)
-            .map_err(|error| GatewayError::Other(error.into()))?;
+        let (authorization, account_id) = self
+            .bound_responses_auth(endpoint)
+            .await
+            .map_err(GatewayError::Other)?;
+        let url = endpoint.url.clone();
         if prefer_websocket
             && url.path() == "/backend-api/codex/responses"
             && body.0.get("stream").and_then(Value::as_bool) == Some(true)
@@ -141,6 +202,7 @@ impl UpstreamAccess {
             && let Some(response) = self
                 .try_official_responses_websocket(
                     url.clone(),
+                    &endpoint.provider_id,
                     headers,
                     (&authorization, account_id.as_ref()),
                     serde_json::to_value(&body)
