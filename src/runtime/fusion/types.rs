@@ -45,6 +45,7 @@ pub(super) enum FusionPanelStatus {
 pub(super) struct FusionPanelDetail {
     pub(super) index: usize,
     pub(super) model: String,
+    pub(super) runner: Option<&'static str>,
     pub(super) status: FusionPanelStatus,
     pub(super) text: String,
 }
