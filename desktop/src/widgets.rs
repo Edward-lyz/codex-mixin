@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement,
+    Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, div, img,
-    prelude::FluentBuilder as _, relative, svg,
+    prelude::FluentBuilder as _, px, relative, svg,
 };
 
 use crate::theme;
@@ -113,11 +114,13 @@ impl RenderOnce for Segmented {
 }
 
 /// Provider logos drawn without their own fill are tinted like text.
-const TEMPLATE_PROVIDER_ICONS: &[&str] = &["openai", "baidu", "custom"];
+const TEMPLATE_PROVIDER_ICONS: &[&str] = &["openai", "baidu", "custom", "copilot"];
 
 pub fn provider_icon_path(icon: &str) -> SharedString {
     match icon {
         "agy" => "agents/agy.svg".into(),
+        "copilot" => "agents/copilot.svg".into(),
+        "gemini" => "agents/gemini.svg".into(),
         "aws" | "baidu" | "claude" | "custom" | "deepseek" | "kiro" | "openai" | "opencode"
         | "openrouter" => format!("providers/{icon}.svg").into(),
         _ => "providers/custom.svg".into(),
@@ -278,25 +281,63 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .child(label.into())
 }
 
-/// A label whose explanation appears on hover instead of as a second line.
-fn explained(label: SharedString, detail: Option<SharedString>) -> impl IntoElement {
+/// A subtle `?` icon that expands an explanatory popover on click and also
+/// previews the explanation on hover.
+pub fn help_tip(id: impl Into<SharedString>, detail: SharedString, cx: &App) -> impl IntoElement {
+    let id = id.into();
+    let colors = cx.theme().colors;
+    let popover_id = ElementId::Name(format!("help-popover-{id}").into());
+    let trigger_id = ElementId::Name(format!("help-trigger-{id}").into());
+    let popover_text = detail.clone();
+    Popover::new(popover_id)
+        .anchor(Anchor::BottomLeft)
+        .trigger(
+            Button::new(trigger_id)
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(
+                    Icon::new(IconName::CircleQuestionMark)
+                        .size(px(13.0))
+                        .text_color(colors.muted_foreground),
+                )
+                .tooltip(detail),
+        )
+        .content(move |_, _, cx| {
+            div()
+                .max_w(px(280.0))
+                .text_xs()
+                .line_height(relative(1.5))
+                .text_color(cx.theme().colors.popover_foreground)
+                .child(popover_text.clone())
+        })
+}
+
+/// A label whose explanation can be expanded from an inline `?` button.
+fn explained(label: SharedString, detail: Option<SharedString>, cx: &App) -> impl IntoElement {
     // Section titles and row labels can repeat on a page; the explanation
     // tells them apart, so hover state is never shared.
     let id = format!(
         "explained-{label}-{}",
         detail.as_deref().unwrap_or_default()
     );
-    div()
-        .id(ElementId::Name(id.into()))
-        .truncate()
-        .child(label)
+    h_flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .id(ElementId::Name(id.clone().into()))
+                .truncate()
+                .child(label),
+        )
         .when_some(detail, |label, detail| {
-            label.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+            label.child(help_tip(id, detail, cx))
         })
 }
 
 /// A titled group of settings rows. The title is a quiet label; its
-/// explanation shows on hover.
+/// explanation expands from an inline `?` icon when present.
 pub fn section(
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
@@ -312,7 +353,7 @@ pub fn section(
                 .text_xs()
                 .font_semibold()
                 .text_color(colors.muted_foreground)
-                .child(explained(title.into(), detail)),
+                .child(explained(title.into(), detail, cx)),
         )
         .child(
             v_flex()
@@ -327,12 +368,12 @@ pub fn section(
 }
 
 /// One row inside a [`section`]: the label on the left, its control on the
-/// right. The explanation shows when hovering the label.
+/// right. The explanation expands from an inline `?` icon when present.
 pub fn setting_row(
     label: impl Into<SharedString>,
     detail: Option<SharedString>,
     control: impl IntoElement,
-    _: &App,
+    cx: &App,
 ) -> impl IntoElement {
     h_flex()
         .gap_4()
@@ -345,7 +386,7 @@ pub fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .text_sm()
-                .child(explained(label.into(), detail)),
+                .child(explained(label.into(), detail, cx)),
         )
         .child(div().flex_none().child(control))
 }

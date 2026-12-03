@@ -209,7 +209,7 @@ pub(super) async fn check_gateway_models(
                         "gateway_models",
                         "Gateway models",
                         DoctorStatus::Error,
-                        "gateway /v1/models returned an empty list; Codex will have no models",
+                        "gateway /v1/models returned an empty list; connected clients will have no models",
                     )
                     .detail(url),
                     Some(ids),

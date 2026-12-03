@@ -2,6 +2,11 @@
 //! inside the "Add provider" dialog for a new one. Fields follow the preset
 //! the CLI describes in `interface --json`; validation stays in the CLI.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use crate::tr;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,9 +20,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnimationExt as _, App, AppContext as _, Axis, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnimationExt as _, App, AppContext as _, Axis, ClipboardItem, Context, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use rust_i18n::t;
 
@@ -25,7 +31,7 @@ use super::{is_busy, run_change, run_change_then};
 use crate::cli::Secret;
 use crate::model::{Provider, ProviderCatalog, ProviderPreset};
 use crate::store::{Change, Store};
-use crate::widgets::{provider_logo, row_divider, section, setting_row};
+use crate::widgets::{help_tip, provider_logo, row_divider, section, setting_row};
 
 const BRIDGE_OPTIONS: [&str; 2] = ["disabled", "ducx_loopback"];
 const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
@@ -58,6 +64,7 @@ pub struct ConnectionView {
     protocol: Option<String>,
     bridge: String,
     report: bool,
+    device_code: bool,
     cache_warmup: bool,
     quota_warmup: bool,
     quota_warmup_model: Option<String>,
@@ -88,6 +95,7 @@ impl ConnectionView {
             })
             .unwrap_or_else(|| catalog.default_preset.clone());
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&Store::global(cx), |_, _, cx| cx.notify()));
         let mut input =
             |value: String, placeholder: SharedString, masked: bool, cx: &mut Context<Self>| {
                 let state = cx.new(|cx| {
@@ -187,6 +195,7 @@ impl ConnectionView {
                 .clone()
                 .unwrap_or_else(|| "disabled".to_owned()),
             report: saved.baidu_code_report,
+            device_code: false,
             cache_warmup: cache_warmup.enabled,
             quota_warmup: quota_warmup.enabled,
             quota_warmup_model: quota_warmup.model,
@@ -328,11 +337,16 @@ impl ConnectionView {
         } else if !oauth {
             secret("--key", "CM_API_KEY", &self.inputs.key, &mut args);
         }
-        if oauth {
+        let uses_browser_oauth = creating
+            && (oauth || (preset.browser_oauth && self.inputs.key.read(cx).value().is_empty()));
+        if uses_browser_oauth {
             let timeout = Self::value(&self.inputs.oauth_timeout, cx);
             if !timeout.is_empty() {
                 args.extend(["--oauth-timeout-seconds".to_owned(), timeout]);
             }
+        }
+        if creating && preset.id == "openai" && self.device_code {
+            args.push("--device-code".to_owned());
         }
         if preset.quota_username_required {
             let username = Self::value(&self.inputs.quota_username, cx);
@@ -449,6 +463,7 @@ impl ConnectionView {
         }
         self.preset = preset;
         self.protocol = None;
+        self.device_code = false;
         cx.notify();
     }
 }
@@ -589,6 +604,7 @@ impl ConnectionView {
         let creating = self.provider.is_none();
         let advanced = !creating || self.advanced;
         let oauth = creating && preset.auth_mode == "local_oauth";
+        let interactive_oauth = creating && (oauth || preset.browser_oauth);
         let aws = preset.auth_mode == "aws_sigv4";
         let entity = cx.entity().downgrade();
         let key_label: SharedString = if preset.id == "claude-code" {
@@ -608,6 +624,15 @@ impl ConnectionView {
         let protocol_view = entity.clone();
         let bridge_view = entity.clone();
         let report_view = entity.clone();
+        let device_code_view = entity.clone();
+        let oauth_hint: SharedString =
+            if preset.id == "copilot" || (preset.id == "openai" && self.device_code) {
+                t!("connection.device_code_hint").into()
+            } else if preset.id == "claude-code" {
+                t!("connection.claude_oauth_hint").into()
+            } else {
+                t!("connection.oauth_hint").into()
+            };
         Form::new()
             .label_layout(Axis::Horizontal)
             .label_width(px(if creating { 124.0 } else { 150.0 }))
@@ -618,23 +643,31 @@ impl ConnectionView {
             })
             .when(preset.custom_endpoint, |form| {
                 form.child(
-                    Field::new()
-                        .label(tr!("connection.protocol"))
-                        .child(choice_button(
-                            "protocol",
-                            self.protocol.clone(),
-                            Some(t!("connection.protocol_auto").into()),
-                            protocols,
-                            move |protocol, cx| {
-                                protocol_view
-                                    .update(cx, |view, cx| {
-                                        view.protocol = protocol;
-                                        view.dirty = true;
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            },
-                        )),
+                    Field::new().label(tr!("connection.protocol")).child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(choice_button(
+                                "protocol",
+                                self.protocol.clone(),
+                                Some(t!("connection.protocol_auto").into()),
+                                protocols,
+                                move |protocol, cx| {
+                                    protocol_view
+                                        .update(cx, |view, cx| {
+                                            view.protocol = protocol;
+                                            view.dirty = true;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                },
+                            ))
+                            .child(help_tip(
+                                "connection-protocol",
+                                t!("connection.protocol_help").into(),
+                                cx,
+                            )),
+                    ),
                 )
             })
             .when(advanced && creating && self.shows_id(preset), |form| {
@@ -652,10 +685,37 @@ impl ConnectionView {
                     .child(field("AWS Session Token", &self.inputs.aws_session))
                     .child(field("AWS Region", &self.inputs.aws_region))
             })
-            .when(oauth, |form| {
+            .when(creating && preset.id == "openai", |form| {
+                form.child(
+                    Field::new().label_indent(true).child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("device-code")
+                                    .label(tr!("connection.device_code"))
+                                    .checked(self.device_code)
+                                    .on_change(move |checked, _, cx| {
+                                        device_code_view
+                                            .update(cx, |view, cx| {
+                                                view.device_code = *checked;
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                    }),
+                            )
+                            .child(help_tip(
+                                "connection-device-code",
+                                t!("connection.device_code_detail").into(),
+                                cx,
+                            )),
+                    ),
+                )
+            })
+            .when(interactive_oauth, |form| {
                 form.child(
                     field(t!("connection.oauth_timeout"), &self.inputs.oauth_timeout)
-                        .description(tr!("connection.oauth_hint")),
+                        .description(oauth_hint),
                 )
             })
             .when(preset.quota_username_required, |form| {
@@ -664,34 +724,42 @@ impl ConnectionView {
                     &self.inputs.quota_username,
                 ))
                 .child(
-                    Field::new()
-                        .label(tr!("connection.bridge"))
-                        .child(choice_button(
-                            "bridge",
-                            Some(self.bridge.clone()),
-                            None,
-                            BRIDGE_OPTIONS
-                                .iter()
-                                .map(|option| {
-                                    let label = if *option == "disabled" {
-                                        t!("connection.bridge_disabled")
-                                    } else {
-                                        t!("connection.bridge_ducx")
-                                    };
-                                    ((*option).to_owned(), label.into())
-                                })
-                                .collect(),
-                            move |bridge, cx| {
-                                bridge_view
-                                    .update(cx, |view, cx| {
-                                        view.bridge =
-                                            bridge.unwrap_or_else(|| "disabled".to_owned());
-                                        view.dirty = true;
-                                        cx.notify();
+                    Field::new().label(tr!("connection.bridge")).child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(choice_button(
+                                "bridge",
+                                Some(self.bridge.clone()),
+                                None,
+                                BRIDGE_OPTIONS
+                                    .iter()
+                                    .map(|option| {
+                                        let label = if *option == "disabled" {
+                                            t!("connection.bridge_disabled")
+                                        } else {
+                                            t!("connection.bridge_ducx")
+                                        };
+                                        ((*option).to_owned(), label.into())
                                     })
-                                    .ok();
-                            },
-                        )),
+                                    .collect(),
+                                move |bridge, cx| {
+                                    bridge_view
+                                        .update(cx, |view, cx| {
+                                            view.bridge =
+                                                bridge.unwrap_or_else(|| "disabled".to_owned());
+                                            view.dirty = true;
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                },
+                            ))
+                            .child(help_tip(
+                                "connection-bridge",
+                                t!("connection.bridge_help").into(),
+                                cx,
+                            )),
+                    ),
                 )
                 .child(
                     Field::new().label_indent(true).child(
@@ -1038,6 +1106,7 @@ impl Render for ConnectionView {
                 .child(self.render_preset_picker(cx))
                 .when_some(preset, |layout, preset| {
                     let show_advanced = preset.auth_mode != "local_oauth" || self.shows_id(&preset);
+                    let busy = Store::global(cx).read(cx).busy();
                     layout.child(
                         v_flex()
                             .id("new-provider-fields")
@@ -1075,6 +1144,57 @@ impl Render for ConnectionView {
                                     ),
                             )
                             .child(row_divider(cx))
+                            .when_some(busy, |pane, (label, detail)| {
+                                let copy_text = detail.clone().unwrap_or_else(|| label.clone());
+                                pane.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .p_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .bg(colors.secondary)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(colors.foreground)
+                                                        .child(label),
+                                                )
+                                                .when(detail.is_some(), |row| {
+                                                    row.child(
+                                                        Button::new("copy-add-progress")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Copy)
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        copy_text.to_string(),
+                                                                    ),
+                                                                );
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(detail, |card, text| {
+                                            card.child(
+                                                div()
+                                                    .w_full()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(text),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(self.render_fields(&preset, cx))
                             .when(show_advanced, |pane| {
                                 pane.child(
@@ -1168,11 +1288,24 @@ pub(super) fn confirm_remove_provider(id: &str, name: &str, window: &mut Window,
 /// Opens the "Add provider" dialog over the current window.
 pub fn open_add_provider(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| ConnectionView::new(None, window, cx));
+    let dialog_open = Arc::new(AtomicBool::new(true));
+    let submitting = Arc::new(AtomicBool::new(false));
     window.open_dialog(cx, move |dialog, _, cx| {
         let save_view = view.clone();
-        let ready = view.read(cx).preset_definition(cx).is_some() && !is_busy(cx);
+        let in_flight = submitting.load(Ordering::Acquire);
+        let ready = view.read(cx).preset_definition(cx).is_some() && !is_busy(cx) && !in_flight;
+        let close_open = dialog_open.clone();
+        let cancel_open = dialog_open.clone();
+        let save_open = dialog_open.clone();
+        let save_submitting = submitting.clone();
         dialog
             .title(SharedString::from(t!("connection.add_title")))
+            .close_button(!in_flight)
+            .overlay_closable(!in_flight)
+            .keyboard(!in_flight)
+            .on_close(move |_, _, _| {
+                close_open.store(false, Ordering::Release);
+            })
             .w(px(730.0))
             .child(div().h(px(370.0)).child(view.clone()))
             .footer(
@@ -1183,8 +1316,12 @@ pub fn open_add_provider(window: &mut Window, cx: &mut App) {
                     .child(
                         Button::new("cancel-add-provider")
                             .ghost()
+                            .disabled(in_flight)
                             .label(tr!("common.cancel"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .on_click(move |_, window, cx| {
+                                cancel_open.store(false, Ordering::Release);
+                                window.close_dialog(cx);
+                            }),
                     )
                     .child(
                         Button::new("confirm-add-provider")
@@ -1194,11 +1331,19 @@ pub fn open_add_provider(window: &mut Window, cx: &mut App) {
                             .label(tr!("connection.add_confirm"))
                             .on_click(move |_, window, cx| {
                                 // The dialog stays open on failure so nothing typed is lost.
+                                save_submitting.store(true, Ordering::Release);
                                 let saved = save_view.update(cx, |view, cx| view.save(cx));
+                                let open = save_open.clone();
+                                let submitting = save_submitting.clone();
                                 window
                                     .spawn(cx, async move |cx| {
-                                        if saved.await {
+                                        let ok = saved.await;
+                                        submitting.store(false, Ordering::Release);
+                                        if ok && open.load(Ordering::Acquire) {
+                                            open.store(false, Ordering::Release);
                                             cx.update(|window, cx| window.close_dialog(cx)).ok();
+                                        } else {
+                                            cx.update(|window, _| window.refresh()).ok();
                                         }
                                     })
                                     .detach();

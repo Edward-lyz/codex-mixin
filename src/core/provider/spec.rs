@@ -391,7 +391,7 @@ static SPECS: [ProviderSpec; 13] = [
         id: "copilot",
         display_name: "GitHub Copilot",
         description: "GitHub Copilot with device-code OAuth",
-        icon: "github",
+        icon: "copilot",
         website_url: Some("https://github.com/features/copilot"),
         protocol: ProviderProtocol::OpenAiChat,
         base_url: "https://api.githubcopilot.com",

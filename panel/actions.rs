@@ -181,6 +181,7 @@ enum OptionKind {
 const PROVIDER_ADD_OPTIONS: &[(&str, OptionKind)] = &[
     ("id", OptionKind::Text),
     ("reauthorize", OptionKind::Switch),
+    ("device_code", OptionKind::Switch),
     ("oauth_timeout_seconds", OptionKind::Text),
     ("key", OptionKind::Secret),
     ("aws_access_key_id", OptionKind::Secret),

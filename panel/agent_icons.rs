@@ -303,12 +303,20 @@ pub(super) const PROVIDER_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../desktop/assets/providers/claude.svg"),
     ),
     (
+        "copilot",
+        include_bytes!("../desktop/assets/agents/copilot.svg"),
+    ),
+    (
         "custom",
         include_bytes!("../desktop/assets/providers/custom.svg"),
     ),
     (
         "deepseek",
         include_bytes!("../desktop/assets/providers/deepseek.svg"),
+    ),
+    (
+        "gemini",
+        include_bytes!("../desktop/assets/agents/gemini.svg"),
     ),
     (
         "kiro",
