@@ -126,9 +126,8 @@ fn bind_openai_account(
         );
         anyhow::ensure!(
             !provider.oauth.as_ref().is_some_and(|binding| {
-                account_id.is_some_and(|account_id| {
-                    binding.account_id.is_some() && !binding.account_matches(account_id)
-                })
+                binding.account_id.is_some()
+                    && account_id.is_none_or(|account_id| !binding.account_matches(account_id))
             }),
             "provider {} is bound to a different ChatGPT account; sign into that account again, or add the new account under another provider ID",
             provider.id

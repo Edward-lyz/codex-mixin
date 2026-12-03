@@ -1204,6 +1204,12 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   border: 1px solid var(--ink-16);
   border-radius: 8px;
 }
+.operation-output.is-qr {
+  max-height: min(68vh, 620px);
+  font-size: clamp(6px, 1.35vw, 10px);
+  line-height: 1;
+  font-variant-ligatures: none;
+}
 .dialog[open] { animation: dialog-in var(--dur-spring) var(--spring) both; }
 .dialog.is-closing { animation: dialog-out 200ms var(--ease-in) both; }
 .dialog::backdrop {

@@ -875,7 +875,13 @@ pub(in crate::cli) async fn start(
     // Persist explicit binds too, so a wider `--bind` survives service restarts.
     persist_gateway_bind(actual_bind)?;
     let config_path = resolve_codex_config_path(None)?;
-    sync_managed_codex_gateway_base_url(&config_path, actual_bind)?;
+    if let Err(error) = sync_managed_codex_gateway_base_url(&config_path, actual_bind) {
+        tracing::error!(
+            path = %config_path.display(),
+            error = %format!("{error:#}"),
+            "failed to sync managed Codex gateway base_url; fix config.toml or run codex-mixin doctor to repair"
+        );
+    }
     // Service start is an explicit client-integration point: push the current
     // gateway client key into every installed client. A corrupted client must
     // not block the gateway from starting; report it and continue.

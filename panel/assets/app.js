@@ -373,6 +373,7 @@ async function runAction(button, action, params, messages = {}) {
   resultSummary.textContent = "";
   details.open = true;
   output.textContent = "";
+  output.classList.remove("is-qr");
   status.textContent = t("正在启动，请稍候…");
   connection.textContent = t("正在连接…");
   dismiss.textContent = t("取消操作");
@@ -415,6 +416,7 @@ async function runAction(button, action, params, messages = {}) {
       const plain = String(event.text).replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
       const stickToBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 40;
       output.textContent = (output.textContent + plain).slice(-65536);
+      output.classList.toggle("is-qr", /[█▀▄]/.test(output.textContent));
       if (stickToBottom) output.scrollTop = output.scrollHeight;
       for (const line of plain.split("\n")) {
         const progress = line.startsWith("MIXIN_PROGRESS ");
