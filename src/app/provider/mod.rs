@@ -367,14 +367,16 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
                     // A named provider owns its profile for as long as it
                     // exists. Clearing its token first must not orphan that
                     // profile; the default provider keeps the user's profile.
-                    if provider.id != crate::provider::CLAUDE_CODE_PRESET_ID {
+                    if crate::provider::claude_code::uses_isolated_profile(&provider.id) {
                         owned_claude_profile_path = Some(
                             crate::platform::oauth::claude_code_account_config_dir(&provider.id),
                         );
                     }
                     (provider.id != crate::provider::CLAUDE_CODE_PRESET_ID)
                         .then(|| crate::provider::claude_code::limits_path(&provider.id))
-                } else if provider.is_legacy_oauth_instance() {
+                } else if provider.is_legacy_oauth_instance()
+                    && matches!(provider.preset_id.as_deref(), Some("agy" | "kiro"))
+                {
                     None
                 } else {
                     provider.owned_oauth_path()
@@ -598,9 +600,12 @@ pub fn remove_provider_config(
     if matches!(
         preset,
         ProviderPreset::OpenAi
+            | ProviderPreset::ChatGptApi
             | ProviderPreset::Agy
             | ProviderPreset::Kiro
             | ProviderPreset::ClaudeCode
+            | ProviderPreset::GeminiCli
+            | ProviderPreset::Copilot
     ) {
         return Ok(Vec::new());
     }

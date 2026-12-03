@@ -1,12 +1,17 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, ensure};
 use reqwest::header::HeaderMap;
 use reqwest::{RequestBuilder, Url};
+use serde_json::Value;
 
 use super::adapter::{ProviderAdapter, adapter_for};
+use super::auth::chatgpt_api::ChatGptApiAuthStore;
+use super::auth::copilot::{API_VERSION_CHAT, CopilotAuthStore};
 use super::auth::external::resolve_custom_headers_from_env;
+use super::auth::gemini_cli::GeminiCliAuthStore;
 use super::endpoint::{EndpointSpec, WirePolicy};
 use super::types::{
     ProviderAuthHeader, ProviderDefinition, ProviderModel, ProviderProtocol, ProviderQuotaParser,
@@ -16,6 +21,26 @@ use super::types::{
 const FUSION_MODEL_PREFIX: &str = "auto/";
 const LEGACY_FUSION_MODEL_PREFIX: &str = "mixin/fusion/";
 const OFFICIAL_MODEL_PREFIX: &str = "official:";
+
+pub(super) struct ProviderAuthStores {
+    pub(super) chatgpt_api: ChatGptApiAuthStore,
+    pub(super) gemini_cli: GeminiCliAuthStore,
+    pub(super) copilot: CopilotAuthStore,
+}
+
+impl std::fmt::Debug for ProviderAuthStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderAuthStores").finish_non_exhaustive()
+    }
+}
+
+static OAUTH_STORES: LazyLock<Arc<ProviderAuthStores>> = LazyLock::new(|| {
+    Arc::new(ProviderAuthStores {
+        chatgpt_api: ChatGptApiAuthStore::new(),
+        gemini_cli: GeminiCliAuthStore::new(),
+        copilot: CopilotAuthStore::new(),
+    })
+});
 
 #[derive(Clone, Debug)]
 struct ProviderRouteTarget {
@@ -34,6 +59,7 @@ pub struct ProviderRuntime {
     image_generation_url: Option<Url>,
     quota_url: Option<Url>,
     custom_headers: HeaderMap,
+    pub(super) auth_stores: Arc<ProviderAuthStores>,
 }
 
 impl ProviderRuntime {
@@ -85,6 +111,7 @@ impl ProviderRuntime {
             image_generation_url,
             quota_url,
             custom_headers,
+            auth_stores: Arc::clone(&OAUTH_STORES),
         })
     }
 
@@ -94,6 +121,107 @@ impl ProviderRuntime {
 
     pub fn id(&self) -> &str {
         &self.definition.id
+    }
+
+    pub(crate) fn uses_code_assist_oauth(&self) -> bool {
+        self.definition.preset_id.as_deref() == Some(super::gemini_cli::PRESET_ID)
+    }
+
+    pub(crate) async fn code_assist_oauth(
+        &self,
+        client: &reqwest::Client,
+        model: &str,
+        rejected: Option<&str>,
+    ) -> anyhow::Result<(String, HeaderMap)> {
+        restrict_oauth_origin(
+            &self.api_url_for_model(model),
+            super::auth::gemini_cli::CODE_ASSIST_BASE,
+        )?;
+        let path = self
+            .definition
+            .oauth_credential_path()
+            .context("Gemini CLI OAuth credentials are missing")?;
+        let owned = self.definition.owned_oauth_path().as_ref() == Some(&path);
+        let auth = &self.auth_stores.gemini_cli;
+        if let Some(rejected) = rejected {
+            auth.invalidate(&path, rejected).await;
+        }
+        let project = auth.project_id(&path, owned, client).await?;
+        let token = auth.access_token(&path, owned, client).await?;
+        Ok((project, GeminiCliAuthStore::build_headers(&token, model)?))
+    }
+
+    pub(super) async fn chatgpt_api_headers(
+        &self,
+        client: &reqwest::Client,
+        url: &Url,
+        refreshed: bool,
+    ) -> anyhow::Result<HeaderMap> {
+        restrict_oauth_origin(url, "https://api.openai.com")?;
+        let path = self
+            .definition
+            .oauth_credential_path()
+            .context("ChatGPT API OAuth credentials are missing")?;
+        let auth = &self.auth_stores.chatgpt_api;
+        if refreshed {
+            auth.force_refresh_headers(&path, client).await
+        } else {
+            auth.bearer_headers(&path, client).await
+        }
+    }
+
+    pub(crate) async fn provider_http_oauth(
+        &self,
+        client: &reqwest::Client,
+        url: Url,
+        body: &Value,
+        refreshed: bool,
+    ) -> anyhow::Result<(Url, Option<HeaderMap>)> {
+        match self.definition.preset_id.as_deref() {
+            Some("chatgpt-api") => {
+                let headers = self.chatgpt_api_headers(client, &url, refreshed).await?;
+                Ok((url, Some(headers)))
+            }
+            Some(super::copilot::PRESET_ID) => {
+                let (url, headers) = self.copilot_request(client, url, body, refreshed).await?;
+                Ok((url, Some(headers)))
+            }
+            _ => Ok((url, None)),
+        }
+    }
+
+    async fn copilot_request(
+        &self,
+        client: &reqwest::Client,
+        url: Url,
+        body: &Value,
+        refreshed: bool,
+    ) -> anyhow::Result<(Url, HeaderMap)> {
+        let path = self
+            .definition
+            .oauth_credential_path()
+            .context("Copilot OAuth credentials are missing")?;
+        let auth = &self.auth_stores.copilot;
+        if refreshed {
+            auth.invalidate(&path);
+        }
+        let session = auth.session(&path, client).await?;
+        let configured_base = Url::parse(&self.definition.base_url)?;
+        let relative_path = url
+            .path()
+            .strip_prefix(configured_base.path().trim_end_matches('/'))
+            .filter(|path| path.starts_with('/'))
+            .context("Copilot model API path lies outside its configured base URL")?;
+        let mut api_url = endpoint_url(&session.api_base, relative_path)?;
+        api_url.set_query(url.query());
+        let (is_agent, has_vision) = super::copilot::request_features(body);
+        let headers = CopilotAuthStore::build_request_headers(
+            &session.token,
+            API_VERSION_CHAT,
+            is_agent,
+            has_vision,
+        )?;
+        Ok((api_url, headers))
     }
 
     pub fn display_name(&self) -> &str {
@@ -309,6 +437,16 @@ impl ProviderRuntime {
             Ok(None)
         }
     }
+}
+
+pub(super) fn restrict_oauth_origin(url: &Url, expected_base: &str) -> anyhow::Result<()> {
+    ensure!(
+        url.origin() == Url::parse(expected_base)?.origin()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "OAuth credentials are restricted to the configured provider's official HTTPS endpoint"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

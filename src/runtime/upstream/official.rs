@@ -230,16 +230,54 @@ impl UpstreamAccess {
         {
             return Ok((response, body));
         }
+        let request = self
+            .official_responses_request(endpoint, headers, authorization, account_id)
+            .await?;
+        let (response, body) = self.send_json_retaining(request, body, None).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok((response, body));
+        }
+        let refreshed =
+            crate::provider::auth::official::force_refresh_official_headers_for_binding(
+                &endpoint.auth_path,
+                &self.official_client,
+                endpoint.account_id.as_deref(),
+            )
+            .await?;
+        let Some((authorization, account_id)) = refreshed else {
+            return Ok((response, body));
+        };
+        tracing::warn!(
+            provider_id = endpoint.provider_id,
+            "retrying after upstream rejected OAuth credentials"
+        );
+        drop(response);
+        let request = self
+            .official_responses_request(endpoint, headers, authorization, account_id)
+            .await?;
+        self.send_json_retaining(request, body, None).await
+    }
+
+    async fn official_responses_request(
+        &self,
+        endpoint: &BoundResponsesEndpoint,
+        headers: &HeaderMap,
+        authorization: HeaderValue,
+        account_id: Option<HeaderValue>,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
         let mut request = self
-            .official_request(reqwest::Method::POST, url, &endpoint.provider_id)
+            .official_request(
+                reqwest::Method::POST,
+                endpoint.url.clone(),
+                &endpoint.provider_id,
+            )
             .await?
             .header(header::AUTHORIZATION, authorization)
             .header(header::ACCEPT, "text/event-stream");
         if let Some(account_id) = account_id {
             request = request.header("chatgpt-account-id", account_id);
         }
-        let request = forward_official_headers(request, headers);
-        self.send_json_retaining(request, body, None).await
+        Ok(forward_official_headers(request, headers))
     }
 }
 

@@ -9,9 +9,11 @@ use tokio::sync::Mutex;
 
 const MAX_AUTH_BYTES: u64 = 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
+const REFRESH_WINDOW_SECONDS: i64 = 300;
 const CODEX_VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 type CodexVersionCache = Option<(Option<String>, Instant)>;
 static CODEX_VERSION_CACHE: LazyLock<Mutex<CodexVersionCache>> = LazyLock::new(|| Mutex::new(None));
+pub(crate) type OfficialAuthHeaders = (HeaderValue, Option<HeaderValue>);
 pub(crate) struct CachedOfficialAuth {
     path: PathBuf,
     modified: Option<(SystemTime, u64)>,
@@ -72,7 +74,7 @@ pub fn account_id_at(path: &Path) -> anyhow::Result<Option<String>> {
     let Some(document) = read_document(path)? else {
         return Ok(None);
     };
-    Ok(document_account(&document).map(str::to_owned))
+    Ok(document_account(&document))
 }
 
 /// Whether exactly `path` holds a usable login. See [`account_id_at`].
@@ -86,13 +88,14 @@ pub fn available_at(path: &Path) -> anyhow::Result<bool> {
         .is_some_and(|token| !token.is_empty()))
 }
 
-fn auth_pair(document: &Value) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+fn auth_pair(document: &Value) -> anyhow::Result<OfficialAuthHeaders> {
     let token = document
         .pointer("/tokens/access_token")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .context("official OAuth access_token is missing")?;
     let account = document_account(document)
+        .as_deref()
         .map(HeaderValue::from_str)
         .transpose()?;
     Ok((format!("Bearer {token}").parse()?, account))
@@ -166,11 +169,30 @@ fn ensure_expected_account(
     }
 }
 
-fn document_account(document: &Value) -> Option<&str> {
+fn document_account(document: &Value) -> Option<String> {
     document
         .pointer("/tokens/account_id")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let tokens = &document["tokens"];
+            ["id_token", "access_token"]
+                .into_iter()
+                .find_map(|key| token_account(&tokens[key]))
+        })
+}
+
+fn token_account(token: &Value) -> Option<String> {
+    let claims = super::oauth::decode_jwt_payload(token.as_str()?)?;
+    super::oauth::account_id_from_claims(&claims).map(str::to_owned)
+}
+
+async fn read_owned_document(path: &Path) -> anyhow::Result<Option<Value>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_document(&path))
+        .await
+        .context("join official OAuth credentials read")?
 }
 
 async fn headers_checked(
@@ -197,31 +219,24 @@ async fn headers_checked(
         )?;
         return Ok((cached.authorization.clone(), cached.account.clone()));
     }
-    let read_path = path.clone();
-    let mut document = tokio::task::spawn_blocking(move || read_document(&read_path))
-        .await??
+    let mut document = read_owned_document(&path)
+        .await?
         .context("official OAuth login is missing; run providers add --preset openai")?;
-    ensure_expected_account(document_account(&document), expectation)?;
-    if needs_refresh(&document) {
-        // Imported official sessions are read-only. Rotating their refresh token
-        // independently can sign the official app out of its existing session.
+    ensure_expected_account(document_account(&document).as_deref(), expectation)?;
+    if path == crate::platform::oauth::codex_auth_path() {
         ensure!(
-            path != crate::platform::oauth::codex_auth_path(),
+            !expires_within(&document, 0),
             "local Codex OAuth access token expired; refresh the official session or run providers add --preset openai for independent renewal"
         );
-        let lock_path = path.clone();
-        let _refresh_lock =
-            tokio::task::spawn_blocking(move || crate::platform::oauth::lock_oauth(&lock_path))
-                .await??;
-        let latest_path = path.clone();
-        document = tokio::task::spawn_blocking(move || read_document(&latest_path))
-            .await??
-            .context("owned OAuth credentials disappeared during refresh")?;
-        ensure_expected_account(document_account(&document), expectation)?;
-        if needs_refresh(&document) {
-            document = refresh_owned(document, &path).await?;
-            ensure_expected_account(document_account(&document), expectation)?;
-        }
+    } else if expires_within(&document, REFRESH_WINDOW_SECONDS) {
+        document = refresh_owned(
+            document,
+            &path,
+            &official_client()?,
+            RefreshReason::Expiring,
+        )
+        .await?;
+        ensure_expected_account(document_account(&document).as_deref(), expectation)?;
     }
     let (authorization, account) = auth_pair(&document)?;
     *cache = Some(CachedOfficialAuth {
@@ -247,47 +262,173 @@ pub(crate) async fn headers_for_account(
     headers_checked(path, AccountExpectation::Exact(account_id), cache).await
 }
 
-fn needs_refresh(document: &Value) -> bool {
+fn expires_within(document: &Value, seconds: i64) -> bool {
     document
         .pointer("/tokens/access_token")
         .and_then(Value::as_str)
-        .and_then(super::oauth::jwt_claims)
+        .and_then(super::oauth::decode_jwt_payload)
         .and_then(|claims| claims["exp"].as_i64())
-        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + 60)
+        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + seconds)
 }
 
-async fn refresh_owned(mut document: Value, path: &Path) -> anyhow::Result<Value> {
-    let refresh = document
+#[derive(Clone, Copy)]
+enum RefreshReason {
+    Expiring,
+    UnauthorizedRecovery,
+}
+
+impl RefreshReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Expiring => "proactive_refresh",
+            Self::UnauthorizedRecovery => "unauthorized_recovery",
+        }
+    }
+}
+
+/// Force a token refresh for a Mixin-owned login after an upstream 401.
+pub(crate) async fn force_refresh_official_headers(
+    path: &Path,
+    client: &reqwest::Client,
+) -> anyhow::Result<Option<OfficialAuthHeaders>> {
+    force_refresh_checked(path, client, AccountExpectation::Any).await
+}
+
+/// Force a refresh while holding the provider's original account expectation.
+pub(crate) async fn force_refresh_official_headers_for_binding(
+    path: &Path,
+    client: &reqwest::Client,
+    expected_account: Option<&str>,
+) -> anyhow::Result<Option<OfficialAuthHeaders>> {
+    let expectation = expected_account.map_or(AccountExpectation::None, AccountExpectation::Exact);
+    force_refresh_checked(path, client, expectation).await
+}
+
+async fn force_refresh_checked(
+    path: &Path,
+    client: &reqwest::Client,
+    expectation: AccountExpectation<'_>,
+) -> anyhow::Result<Option<OfficialAuthHeaders>> {
+    if path == crate::platform::oauth::codex_auth_path() {
+        return Ok(None);
+    }
+    let Some(document) = read_owned_document(path).await? else {
+        return Ok(None);
+    };
+    ensure_expected_account(document_account(&document).as_deref(), expectation)?;
+    let refreshed =
+        refresh_owned(document, path, client, RefreshReason::UnauthorizedRecovery).await?;
+    ensure_expected_account(document_account(&refreshed).as_deref(), expectation)?;
+    auth_pair(&refreshed).map(Some)
+}
+
+fn refresh_token(document: &Value) -> Option<&str> {
+    document
         .pointer("/tokens/refresh_token")
         .and_then(Value::as_str)
-        .context("expired official OAuth credentials have no refresh_token")?;
-    let refreshed = super::oauth::token_request(
-        "https://auth.openai.com/oauth/token",
-        &[
-            ("grant_type", "refresh_token"),
-            ("client_id", super::oauth::OPENAI_CLIENT_ID),
-            ("refresh_token", refresh),
-        ],
-    )
-    .await?;
+        .filter(|token| !token.is_empty())
+}
+
+async fn refresh_owned(
+    original: Value,
+    path: &Path,
+    client: &reqwest::Client,
+    reason: RefreshReason,
+) -> anyhow::Result<Value> {
+    let path = path.to_owned();
+    let client = client.clone();
+    // The refresh and its file lock must outlive the triggering request.
+    tokio::spawn(async move {
+        let lock_path = path.clone();
+        let lock =
+            tokio::task::spawn_blocking(move || crate::platform::oauth::lock_oauth(&lock_path))
+                .await??;
+        let mut document = read_owned_document(&path)
+            .await?
+            .context("owned OAuth credentials disappeared during refresh")?;
+        let expected = document_account(&original);
+        ensure!(
+            document_account(&document) == expected,
+            "the ChatGPT login changed accounts during refresh; re-authorize the provider"
+        );
+        if refresh_token(&original) != refresh_token(&document)
+            || original["tokens"]["access_token"] != document["tokens"]["access_token"]
+        {
+            return Ok(document);
+        }
+        let refresh = refresh_token(&document)
+            .context("official OAuth credentials have no refresh_token; re-authorize the provider")?
+            .to_owned();
+        let refreshed = request_refresh(&client, &refresh, reason).await?;
+        ensure_refreshed_account(expected.as_deref(), &refreshed)?;
+        for key in ["access_token", "refresh_token", "id_token"] {
+            if let Some(token) = refreshed[key].as_str().filter(|token| !token.is_empty()) {
+                document["tokens"][key] = json!(token);
+            }
+        }
+        if let Some(account) = expected {
+            document["tokens"]["account_id"] = json!(account);
+        }
+        document["last_refresh"] = json!(chrono::Utc::now().to_rfc3339());
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let latest = read_document(&path)?
+                .context("owned OAuth credentials disappeared during refresh")?;
+            if refresh_token(&latest) != Some(refresh.as_str()) {
+                return Ok(latest);
+            }
+            crate::platform::oauth::save_oauth(&path, &serde_json::to_vec(&document)?)?;
+            Ok(document)
+        })
+        .await
+        .context("join official OAuth credentials update")?
+    })
+    .await
+    .context("join official OAuth refresh")?
+}
+
+async fn request_refresh(
+    client: &reqwest::Client,
+    refresh: &str,
+    reason: RefreshReason,
+) -> anyhow::Result<Value> {
+    let request = client
+        .post(super::oauth::OPENAI_TOKEN_URL)
+        .timeout(Duration::from_secs(20))
+        .json(&json!({
+            "client_id": super::oauth::OPENAI_CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+            "refresh_reason": reason.as_str(),
+        }));
+    let response = super::oauth::openai_oauth_request(request).send().await?;
+    let status = response.status();
+    let body = super::oauth::oauth_response_body(response).await?;
+    if !status.is_success() {
+        let detail = std::str::from_utf8(&body)
+            .ok()
+            .and_then(super::oauth::extract_oauth_error);
+        let detail = detail.as_deref().unwrap_or("no error details");
+        let reauthorize = [
+            "invalid_grant",
+            "refresh_token_reused",
+            "refresh_token_invalidated",
+            "refresh_token_expired",
+        ];
+        if reauthorize.iter().any(|code| detail.contains(code)) {
+            anyhow::bail!("OpenAI refresh requires re-authentication ({status}): {detail}");
+        }
+        anyhow::bail!("OpenAI refresh endpoint returned {status}: {detail}");
+    }
+    let refreshed: Value =
+        serde_json::from_slice(&body).context("invalid OpenAI refresh response")?;
     ensure!(
         refreshed["access_token"]
             .as_str()
             .is_some_and(|token| !token.is_empty()),
         "OpenAI refresh response has no access_token"
     );
-    for key in ["access_token", "refresh_token", "id_token"] {
-        if refreshed.get(key).is_some() {
-            document["tokens"][key] = refreshed[key].clone();
-        }
-    }
-    document["last_refresh"] = json!(chrono::Utc::now().to_rfc3339());
-    ensure_refreshed_account(&document)?;
-    let owned = path.to_owned();
-    let bytes = serde_json::to_vec(&document)?;
-    tokio::task::spawn_blocking(move || crate::platform::oauth::save_oauth(&owned, &bytes))
-        .await??;
-    Ok(document)
+    Ok(refreshed)
 }
 
 /// Refuse to persist a refresh that rotated to another ChatGPT account.
@@ -295,25 +436,19 @@ async fn refresh_owned(mut document: Value, path: &Path) -> anyhow::Result<Value
 /// A refresh response can name a different account than the file it was
 /// requested for; the stored `/tokens/account_id` must agree with the claims of
 /// the refreshed tokens, and the check happens before the file is written.
-fn ensure_refreshed_account(document: &Value) -> anyhow::Result<()> {
-    let expected = document_account(document);
-    for key in ["id_token", "access_token"] {
-        let Some(claims) = document["tokens"][key]
-            .as_str()
-            .and_then(super::oauth::jwt_claims)
-        else {
-            continue;
-        };
-        if let Some(found) = super::oauth::account_id_from_claims(&claims) {
-            match expected {
-                Some(expected) => ensure!(
-                    found == expected,
-                    "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
-                ),
-                None => anyhow::bail!(
-                    "the refreshed ChatGPT login now names a ChatGPT account; re-authorize the provider"
-                ),
+fn ensure_refreshed_account(expected: Option<&str>, refreshed: &Value) -> anyhow::Result<()> {
+    for account in ["id_token", "access_token"]
+        .into_iter()
+        .filter_map(|key| token_account(&refreshed[key]))
+    {
+        match expected {
+            None => {
+                anyhow::bail!("refreshed OpenAI token unexpectedly introduced a ChatGPT account_id")
             }
+            Some(expected) => ensure!(
+                account == expected,
+                "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
+            ),
         }
     }
     Ok(())

@@ -52,6 +52,7 @@ pub(crate) const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// clearing its token must not make it fall back to the default login.
 pub(crate) fn uses_isolated_profile(provider_id: &str) -> bool {
     provider_id != super::CLAUDE_CODE_PRESET_ID
+        || crate::platform::oauth::claude_code_isolated_login_exists(provider_id)
 }
 /// The SDK handshake answers with the models the account can pick; it sends
 /// no model request, so listing costs no allowance.
@@ -95,9 +96,13 @@ pub(crate) async fn discover_models(
         .env_remove("NODE_OPTIONS")
         .current_dir(&workdir);
     let token = provider.definition().auth.api_key.trim();
-    if uses_isolated_profile(provider.id()) && token.is_empty() {
+    let isolated = uses_isolated_profile(provider.id());
+    if isolated
+        && token.is_empty()
+        && !crate::platform::oauth::claude_code_isolated_login_exists(provider.id())
+    {
         anyhow::bail!(
-            "Claude Code provider `{}` is not signed in; save its setup token before refreshing models",
+            "Claude Code provider `{}` is not signed in; authorize it before refreshing models",
             provider.id()
         );
     }
@@ -106,7 +111,7 @@ pub(crate) async fn discover_models(
         if (text.starts_with("CLAUDE_") || text.starts_with("ANTHROPIC_"))
             && text != "CLAUDE_CONFIG_DIR"
             && text != "CLAUDE_CODE_GIT_BASH_PATH"
-            && (text != TOKEN_ENV || !token.is_empty())
+            && (text != TOKEN_ENV || isolated || !token.is_empty())
         {
             command.env_remove(name);
         }
@@ -116,7 +121,7 @@ pub(crate) async fn discover_models(
     for name in INHERITED_ENV {
         command.env_remove(name);
     }
-    if uses_isolated_profile(provider.id()) {
+    if isolated {
         let profile = crate::platform::oauth::claude_code_account_config_dir(provider.id());
         crate::platform::ensure_owner_only_dir(&profile)
             .context("create the isolated Claude Code account profile")?;

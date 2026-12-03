@@ -120,67 +120,36 @@ impl UpstreamAccess {
         })
     }
 
-    pub(crate) async fn send_provider_json<T>(
+    pub(crate) async fn send_provider_json(
         &self,
         provider: &ProviderRuntime,
         protocol: ProviderProtocol,
         upstream_model_id: &str,
         hash_key: Option<&str>,
         native_headers: Option<&reqwest::header::HeaderMap>,
-        body: T,
-    ) -> Result<reqwest::Response, GatewayError>
-    where
-        T: serde::Serialize + Send + 'static,
-    {
-        if is_managed_provider(provider.definition()) {
-            let request = self.pi_bridge_request(protocol, hash_key).await?;
-            return self
-                .send_pi_bridge_json(request, body)
-                .await
-                .map(|(response, _)| response);
-        }
-        let url = if protocol == ProviderProtocol::GoogleGemini {
-            let mut u = provider.api_url_for_model(upstream_model_id).into_owned();
-            if !u.query_pairs().any(|(k, _)| k == "alt") {
-                u.query_pairs_mut().append_pair("alt", "sse");
-            }
-            u
-        } else {
-            provider.api_url_for_model(upstream_model_id).into_owned()
-        };
-        let base = self
-            .request(reqwest::Method::POST, url, provider.id())
-            .await?;
-        let official_headers = if provider.definition().preset_id.as_deref() == Some("openai")
-            && native_headers.is_none()
-        {
-            self.official_account_headers(provider, &reqwest::header::HeaderMap::new())
-                .await?
-        } else {
-            None
-        };
-        let authenticated = match native_headers.or(official_headers.as_ref()) {
-            Some(headers) => base.headers(headers.clone()),
-            None => provider.apply_auth_for_protocol(base, protocol),
-        };
-        let request = provider
-            .apply_session_affinity(authenticated, hash_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream");
-        self.send_json(request, body, None).await
+        body: Value,
+    ) -> Result<reqwest::Response, GatewayError> {
+        self.send_provider_json_retaining(
+            provider,
+            protocol,
+            upstream_model_id,
+            hash_key,
+            native_headers,
+            body,
+        )
+        .await
+        .map(|(response, _)| response)
     }
 
-    pub(crate) async fn send_provider_json_retaining<T>(
+    pub(crate) async fn send_provider_json_retaining(
         &self,
         provider: &ProviderRuntime,
         protocol: ProviderProtocol,
         upstream_model_id: &str,
         hash_key: Option<&str>,
         native_headers: Option<&reqwest::header::HeaderMap>,
-        body: T,
-    ) -> Result<(reqwest::Response, T), GatewayError>
-    where
-        T: serde::Serialize + Send + 'static,
-    {
+        body: Value,
+    ) -> Result<(reqwest::Response, Value), GatewayError> {
         if is_managed_provider(provider.definition()) {
             let request = self.pi_bridge_request(protocol, hash_key).await?;
             return self.send_pi_bridge_json(request, body).await;
@@ -191,25 +160,106 @@ impl UpstreamAccess {
         {
             url.query_pairs_mut().append_pair("alt", "sse");
         }
-        let base = self
-            .request(reqwest::Method::POST, url, provider.id())
+        let (target, oauth_headers) = provider
+            .provider_http_oauth(&self.client, url.clone(), &body, false)
             .await?;
-        let official_headers = if provider.definition().preset_id.as_deref() == Some("openai")
-            && native_headers.is_none()
-        {
+        let official_headers = if native_headers.is_none() {
             self.official_account_headers(provider, &reqwest::header::HeaderMap::new())
                 .await?
         } else {
             None
         };
-        let authenticated = match native_headers.or(official_headers.as_ref()) {
+        let headers = oauth_headers
+            .as_ref()
+            .or(native_headers)
+            .or(official_headers.as_ref());
+        let request = self
+            .provider_json_request(provider, protocol, hash_key, target, headers)
+            .await?;
+        let (response, body) = self.send_json_retaining(request, body, None).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok((response, body));
+        }
+        let (target, refreshed) = if oauth_headers.is_some() {
+            provider
+                .provider_http_oauth(&self.client, url, &body, true)
+                .await?
+        } else {
+            (
+                url,
+                self.refresh_official_account_headers(provider, headers)
+                    .await?,
+            )
+        };
+        let Some(refreshed) = refreshed else {
+            return Ok((response, body));
+        };
+        tracing::warn!(
+            provider_id = provider.id(),
+            "retrying after upstream rejected OAuth credentials"
+        );
+        drop(response);
+        let request = self
+            .provider_json_request(provider, protocol, hash_key, target, Some(&refreshed))
+            .await?;
+        self.send_json_retaining(request, body, None).await
+    }
+
+    async fn provider_json_request(
+        &self,
+        provider: &ProviderRuntime,
+        protocol: ProviderProtocol,
+        hash_key: Option<&str>,
+        url: reqwest::Url,
+        headers: Option<&reqwest::header::HeaderMap>,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+        let base = self
+            .request(reqwest::Method::POST, url, provider.id())
+            .await?;
+        let authenticated = match headers {
             Some(headers) => base.headers(headers.clone()),
             None => provider.apply_auth_for_protocol(base, protocol),
         };
-        let request = provider
+        Ok(provider
             .apply_session_affinity(authenticated, hash_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream");
-        self.send_json_retaining(request, body, None).await
+            .header(reqwest::header::ACCEPT, "text/event-stream"))
+    }
+
+    async fn refresh_official_account_headers(
+        &self,
+        provider: &ProviderRuntime,
+        headers: Option<&reqwest::header::HeaderMap>,
+    ) -> anyhow::Result<Option<reqwest::header::HeaderMap>> {
+        use crate::provider::auth::official::{
+            force_refresh_official_headers, force_refresh_official_headers_for_binding,
+        };
+
+        let definition = provider.definition();
+        if definition.preset_id.as_deref() != Some("openai") {
+            return Ok(None);
+        }
+        let path = definition
+            .oauth_credential_path()
+            .context("official account OAuth path is missing")?;
+        let auth = if let Some(binding) = &definition.oauth {
+            force_refresh_official_headers_for_binding(
+                &path,
+                &self.official_client,
+                binding.account_id.as_deref(),
+            )
+            .await?
+        } else {
+            force_refresh_official_headers(&path, &self.official_client).await?
+        };
+        Ok(auth.map(|(authorization, account_id)| {
+            let mut headers = headers.cloned().unwrap_or_default();
+            headers.insert(header::AUTHORIZATION, authorization);
+            headers.remove("chatgpt-account-id");
+            if let Some(account_id) = account_id {
+                headers.insert("chatgpt-account-id", account_id);
+            }
+            headers
+        }))
     }
 
     async fn pi_bridge_request(

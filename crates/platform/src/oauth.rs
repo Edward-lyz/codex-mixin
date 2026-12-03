@@ -26,6 +26,67 @@ pub fn account_oauth_path(provider_id: &str) -> PathBuf {
     account_oauth_path_at(&config_path(), provider_id)
 }
 
+pub fn gemini_cli_oauth_path() -> PathBuf {
+    std::env::var_os("GEMINI_CLI_OAUTH_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| super::home_dir().join(".gemini/oauth_creds.json"))
+}
+
+pub fn gemini_cli_env_path() -> PathBuf {
+    super::home_dir().join(".gemini/.env")
+}
+
+pub fn gemini_cli_user_agent(model: &str) -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("GeminiCLI/0.61.0/{model} ({os}; {arch}; terminal)")
+}
+
+pub fn copilot_local_token_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut append = |base: &Path| {
+        for name in ["apps.json", "hosts.json"] {
+            let path = base.join("github-copilot").join(name);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    };
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
+        append(Path::new(&path));
+    }
+    append(&super::home_dir().join(".config"));
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+        append(Path::new(&path));
+    }
+    paths
+}
+
+/// Read or create the installation ID owned by Mixin. This API blocks on disk.
+pub fn chatgpt_api_host_id() -> anyhow::Result<String> {
+    let path = oauth_path("official").with_file_name("chatgpt-api-host-id");
+    let _lock = lock_oauth(&path)?;
+    match std::fs::read_to_string(&path) {
+        Ok(value) if !value.trim().is_empty() => return Ok(value.trim().to_owned()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("read ChatGPT API host ID"),
+    }
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    save_oauth(&path, id.as_bytes()).context("save ChatGPT API host ID")?;
+    Ok(id)
+}
+
 /// Private Claude Code CLI profile owned by one configured provider instance.
 /// Named providers use this to keep native CLI state away from the user's
 /// default Claude login and from other Mixin accounts.
@@ -34,6 +95,38 @@ pub fn claude_code_account_config_dir(provider_id: &str) -> PathBuf {
         .with_file_name("oauth")
         .join("claude-code")
         .join(provider_id)
+}
+
+pub fn ensure_claude_code_isolated_dir(provider_id: &str) -> anyhow::Result<PathBuf> {
+    let path = claude_code_account_config_dir(provider_id);
+    std::fs::create_dir_all(&path).context("create isolated Claude Code configuration")?;
+    super::restrict_owner_only_dir(&path).context("restrict isolated Claude Code configuration")?;
+    Ok(path)
+}
+
+pub fn claude_code_isolated_login_exists(provider_id: &str) -> bool {
+    use std::io::Read;
+    let path = claude_code_account_config_dir(provider_id);
+    if std::fs::metadata(path.join(".credentials.json"))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    {
+        return true;
+    }
+    let mut record = Vec::new();
+    let Ok(file) = std::fs::File::open(path.join(".claude.json")) else {
+        return false;
+    };
+    const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
+    if file
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut record)
+        .is_err()
+        || record.len() as u64 > MAX_STATE_BYTES
+    {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&record)
+        .is_ok_and(|state| state["oauthAccount"].is_object())
 }
 
 /// Minimal `.claude.json` that records a completed Claude Code onboarding.

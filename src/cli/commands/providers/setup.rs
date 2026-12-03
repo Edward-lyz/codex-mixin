@@ -148,7 +148,8 @@ pub(in crate::cli) async fn run(
             bin.display()
         );
     }
-    let oauth = matches!(preset, "openai" | "agy" | "kiro")
+    let provider_preset = ProviderPreset::parse(preset)?;
+    let oauth = (provider_preset.supports_oauth_login() || provider_preset == ProviderPreset::Kiro)
         && key.as_deref().is_none_or(|key| key.trim().is_empty());
     let key = if oauth {
         String::new()
@@ -210,7 +211,18 @@ pub(in crate::cli) async fn run(
             "provider {preset} already exists with another preset; choose another provider ID"
         );
         if oauth {
-            authorize_existing_preset(preset).await?;
+            if provider_preset.supports_oauth_login() {
+                codex_mixin::application::provider::login::authorize_add(
+                    provider_preset,
+                    (provider_preset != ProviderPreset::OpenAi).then_some(&existing_provider),
+                    None,
+                    codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,
+                    false,
+                    |url| super::management::show_oauth_url(provider_preset, url),
+                    super::management::show_device_code,
+                )
+                .await?;
+            }
             discover_models_with_output(&existing_provider.id, false).await?;
         } else {
             println!("Updating provider configuration: {preset}");
@@ -229,6 +241,7 @@ pub(in crate::cli) async fn run(
         add_provider(AddProviderInput {
             preset: preset.to_owned(),
             oauth_timeout_seconds: None,
+            device_code: false,
             reauthorize: false,
             auxiliary_model_upstream: None,
             id: None,
@@ -325,21 +338,5 @@ pub(in crate::cli) async fn run(
     next_step_line("Restart the Codex app, or start a new Codex CLI session");
     next_step_line(&format!("Check status: {executable} info"));
     next_step_line(&format!("Diagnose issues: {executable} doctor"));
-    Ok(())
-}
-
-async fn authorize_existing_preset(preset: &str) -> anyhow::Result<()> {
-    if matches!(preset, "openai" | "agy") {
-        codex_mixin::application::provider::login::authorize_add(
-            ProviderPreset::parse(preset)?,
-            None,
-            None,
-            codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,
-            |url| {
-                crate::cli::progress_step(&format!("Open this URL to authorize, or cancel: {url}"))
-            },
-        )
-        .await?;
-    }
     Ok(())
 }

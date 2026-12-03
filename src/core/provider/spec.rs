@@ -36,6 +36,9 @@ pub fn aws_bedrock_runtime_base_url(region: &str) -> String {
 pub enum ProviderPreset {
     Custom,
     OpenAi,
+    ChatGptApi,
+    GeminiCli,
+    Copilot,
     Agy,
     Kiro,
     BaiduOneApi,
@@ -49,10 +52,13 @@ pub enum ProviderPreset {
 impl ProviderPreset {
     /// Display order everywhere presets are listed: accounts signed in on
     /// this machine, then API-key services, then the free-form Custom last.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::OpenAi,
+        Self::ChatGptApi,
         Self::ClaudeCode,
         Self::Agy,
+        Self::GeminiCli,
+        Self::Copilot,
         Self::Kiro,
         Self::OpenCodeGo,
         Self::BaiduOneApi,
@@ -66,6 +72,9 @@ impl ProviderPreset {
         match value {
             "custom" => Ok(Self::Custom),
             "openai" | "official" => Ok(Self::OpenAi),
+            "chatgpt-api" => Ok(Self::ChatGptApi),
+            "gemini-cli" | "gemini" => Ok(Self::GeminiCli),
+            "copilot" | "github-copilot" => Ok(Self::Copilot),
             "agy" | "antigravity" => Ok(Self::Agy),
             "kiro" => Ok(Self::Kiro),
             "baidu-oneapi" => Ok(Self::BaiduOneApi),
@@ -110,6 +119,18 @@ impl ProviderPreset {
 
     pub fn is_virtual(self) -> bool {
         self == Self::OpenAi
+    }
+
+    pub fn supports_oauth_login(self) -> bool {
+        matches!(
+            self,
+            Self::OpenAi
+                | Self::ChatGptApi
+                | Self::Agy
+                | Self::GeminiCli
+                | Self::Copilot
+                | Self::ClaudeCode
+        )
     }
 
     pub fn spec(self) -> &'static ProviderSpec {
@@ -263,7 +284,7 @@ impl ProviderSpec {
     }
 }
 
-static SPECS: [ProviderSpec; 10] = [
+static SPECS: [ProviderSpec; 13] = [
     ProviderSpec {
         preset: ProviderPreset::Custom,
         auth_mode: AuthMode::ApiKey,
@@ -306,6 +327,78 @@ static SPECS: [ProviderSpec; 10] = [
         anthropic_version: None,
         model_source: ModelSourceSpec::Static,
         models_dev_provider: None,
+        quota_url: None,
+        quota_currency: None,
+        quota_parser: ProviderQuotaParser::Generic,
+        declares_model_capabilities: true,
+        default_managed_auth_bridge: None,
+        seed_models: Vec::new,
+        request_policy: ProviderRequestPolicy::default,
+    },
+    ProviderSpec {
+        preset: ProviderPreset::ChatGptApi,
+        auth_mode: AuthMode::LocalOauth,
+        credential_url: None,
+        quota_login: QuotaLogin::None,
+        id: "chatgpt-api",
+        display_name: "ChatGPT API",
+        description: "OpenAI Responses API with OAuth",
+        icon: "openai",
+        website_url: Some("https://platform.openai.com"),
+        protocol: ProviderProtocol::OpenAiResponses,
+        base_url: "https://api.openai.com/v1",
+        api_path: "/responses",
+        anthropic_version: None,
+        model_source: ModelSourceSpec::OpenAiCompatible("/models"),
+        models_dev_provider: Some("openai"),
+        quota_url: None,
+        quota_currency: None,
+        quota_parser: ProviderQuotaParser::Generic,
+        declares_model_capabilities: false,
+        default_managed_auth_bridge: None,
+        seed_models: Vec::new,
+        request_policy: ProviderRequestPolicy::default,
+    },
+    ProviderSpec {
+        preset: ProviderPreset::GeminiCli,
+        auth_mode: AuthMode::LocalOauth,
+        credential_url: None,
+        quota_login: QuotaLogin::None,
+        id: "gemini-cli",
+        display_name: "Gemini CLI",
+        description: "Gemini Code Assist with Google OAuth",
+        icon: "gemini",
+        website_url: Some("https://geminicli.com"),
+        protocol: ProviderProtocol::GoogleGemini,
+        base_url: "https://cloudcode-pa.googleapis.com",
+        api_path: "/v1internal:streamGenerateContent",
+        anthropic_version: None,
+        model_source: ModelSourceSpec::Static,
+        models_dev_provider: Some("google"),
+        quota_url: None,
+        quota_currency: None,
+        quota_parser: ProviderQuotaParser::Generic,
+        declares_model_capabilities: true,
+        default_managed_auth_bridge: None,
+        seed_models: Vec::new,
+        request_policy: ProviderRequestPolicy::default,
+    },
+    ProviderSpec {
+        preset: ProviderPreset::Copilot,
+        auth_mode: AuthMode::LocalOauth,
+        credential_url: None,
+        quota_login: QuotaLogin::None,
+        id: "copilot",
+        display_name: "GitHub Copilot",
+        description: "GitHub Copilot with device-code OAuth",
+        icon: "github",
+        website_url: Some("https://github.com/features/copilot"),
+        protocol: ProviderProtocol::OpenAiChat,
+        base_url: "https://api.githubcopilot.com",
+        api_path: "/chat/completions",
+        anthropic_version: None,
+        model_source: ModelSourceSpec::OpenAiCompatible("/models"),
+        models_dev_provider: Some("github-copilot"),
         quota_url: None,
         quota_currency: None,
         quota_parser: ProviderQuotaParser::Generic,

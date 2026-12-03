@@ -1,5 +1,6 @@
 //! Explicit OAuth login owns credentials without rewriting other applications' auth.
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -9,23 +10,58 @@ use crate::provider::{
     ProviderOAuthBinding, ProviderPreset, allocate_default_provider_id, default_openai_instance,
 };
 
-/// Sign in with a browser and bind the resulting account to its instance.
+/// Sign in with the preset's OAuth flow and bind the resulting account.
 ///
-/// The login runs entirely outside the configuration lock; only the validated
-/// publication of the credentials and the provider binding is atomic, so a
-/// rejected login never overwrites the credentials that are in use.
+/// Login runs outside the configuration lock. File-backed accounts publish
+/// the validated credential and provider binding in a single transaction.
 pub async fn authorize_add(
     preset: ProviderPreset,
     provider: Option<&ProviderDefinition>,
     draft: Option<(ProviderDefinition, Option<String>)>,
     timeout_seconds: u64,
+    device_code: bool,
     show_url: impl Fn(&str),
+    show_device: impl Fn(&str, &str),
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=600).contains(&timeout_seconds),
+        "OAuth timeout must be between 1 and 600 seconds"
+    );
     match preset {
         ProviderPreset::OpenAi => {
-            authorize_openai(provider, draft, timeout_seconds, show_url).await
+            authorize_openai(
+                provider,
+                draft,
+                timeout_seconds,
+                device_code,
+                show_url,
+                show_device,
+            )
+            .await
         }
-        ProviderPreset::Agy => authorize_agy(provider, timeout_seconds, show_url).await,
+        ProviderPreset::ClaudeCode => {
+            authorize_claude_code(
+                provider,
+                draft,
+                Duration::from_secs(timeout_seconds),
+                show_url,
+            )
+            .await
+        }
+        ProviderPreset::Agy
+        | ProviderPreset::ChatGptApi
+        | ProviderPreset::GeminiCli
+        | ProviderPreset::Copilot => {
+            authorize_owned_account(
+                preset,
+                provider,
+                draft,
+                timeout_seconds,
+                show_url,
+                show_device,
+            )
+            .await
+        }
         _ => anyhow::bail!("this provider preset does not use browser OAuth"),
     }
 }
@@ -38,7 +74,9 @@ async fn authorize_openai(
     provider: Option<&ProviderDefinition>,
     draft: Option<(ProviderDefinition, Option<String>)>,
     timeout_seconds: u64,
+    device_code: bool,
     show_url: impl Fn(&str),
+    show_device: impl Fn(&str, &str),
 ) -> anyhow::Result<()> {
     let provider = draft.as_ref().map(|(provider, _)| provider).or(provider);
     let path = match provider {
@@ -51,9 +89,15 @@ async fn authorize_openai(
         path != crate::platform::oauth::codex_auth_path(),
         "the Codex CLI owns that login; sign in with the Codex CLI instead of authorizing it here"
     );
-    let candidate =
-        crate::provider::auth::oauth::login_candidate("official", timeout_seconds, show_url)
-            .await?;
+    let candidate = if device_code {
+        crate::provider::auth::oauth::login_openai_device(
+            Duration::from_secs(timeout_seconds),
+            show_device,
+        )
+        .await?
+    } else {
+        crate::provider::auth::oauth::login_candidate("official", timeout_seconds, show_url).await?
+    };
     let account_id = candidate.account_id().map(str::to_owned);
     let bytes = candidate.bytes()?;
     let provider_id = provider.map(|provider| provider.id.clone());
@@ -230,44 +274,118 @@ fn holds_account(provider: &ProviderDefinition, account_id: &str) -> anyhow::Res
     Ok(crate::provider::official_account_id_at(&path)?.as_deref() == Some(account_id))
 }
 
-/// Sign in an AGY instance and drop the directory of the previous account.
-async fn authorize_agy(
-    provider: Option<&ProviderDefinition>,
+/// Publish a provider and its OAuth credential atomically.
+async fn authorize_owned_account(
+    preset: ProviderPreset,
+    existing: Option<&ProviderDefinition>,
+    draft: Option<(ProviderDefinition, Option<String>)>,
     timeout_seconds: u64,
     show_url: impl Fn(&str),
+    show_device: impl Fn(&str, &str),
 ) -> anyhow::Result<()> {
-    let path = match provider {
-        Some(provider) => provider
-            .owned_oauth_path()
-            .context("provider has no owned OAuth path")?,
-        None => crate::platform::oauth::oauth_path("agy"),
-    };
-    crate::provider::auth::oauth::login("agy", &path, timeout_seconds, show_url).await?;
-    let provider_id = provider.map_or("agy", |provider| provider.id.as_str());
-    if !crate::config::load_stored_config()?.is_some_and(|config| {
-        config
-            .providers
-            .iter()
-            .any(|provider| provider.id == provider_id)
-    }) {
-        return Ok(());
-    }
-    crate::config::mutate_stored_config(|config| {
-        for provider in config.providers.iter_mut().filter(|provider| {
-            provider.preset_id.as_deref() == Some("agy")
-                && provider.auth.api_key.trim().is_empty()
-                && provider.id == provider_id
-        }) {
-            provider.cached_models.clear();
-            provider.models_refreshed_at_ms = None;
-            provider.models_refresh_error =
-                Some("AGY OAuth account changed; refresh the model directory".to_owned());
+    use crate::provider::auth::{chatgpt_api, copilot, gemini_cli, oauth};
+
+    let provider = draft
+        .as_ref()
+        .map(|(provider, _)| provider)
+        .or(existing)
+        .context("an OAuth provider instance is required")?;
+    let path = provider
+        .owned_oauth_path()
+        .context("provider has no owned OAuth path")?;
+    let timeout = Duration::from_secs(timeout_seconds);
+    let bytes = match preset {
+        ProviderPreset::Agy => oauth::login_candidate("agy", timeout_seconds, show_url)
+            .await?
+            .bytes()?,
+        ProviderPreset::ChatGptApi => {
+            let existing_client_id = chatgpt_api::existing_client_id(&path);
+            let document = tokio::time::timeout(
+                timeout,
+                chatgpt_api::login_chatgpt_api(existing_client_id.as_deref(), timeout, show_url),
+            )
+            .await
+            .context("ChatGPT API sign-in timed out")??;
+            serde_json::to_vec(&document)?
         }
-        Ok(())
+        ProviderPreset::GeminiCli => {
+            let document =
+                tokio::time::timeout(timeout, gemini_cli::login_gemini_cli(timeout, show_url))
+                    .await
+                    .context("Gemini CLI sign-in timed out")??;
+            serde_json::to_vec(&document)?
+        }
+        ProviderPreset::Copilot => {
+            serde_json::to_vec(&copilot::login_copilot_device(timeout, show_device).await?)?
+        }
+        _ => anyhow::bail!("this provider does not use a standalone OAuth credential"),
+    };
+    let existing = existing.cloned();
+    let credential_path = path.clone();
+    tokio::task::spawn_blocking(move || {
+        mutate_stored_config_with_credential(
+            PendingOAuthWrite {
+                path: credential_path,
+                bytes,
+            },
+            |config| finish_named_login(config, existing.as_ref(), draft),
+        )
     })
-    .map_err(|source| super::super::error::OperationError::AfterCommit {
-        stage: "OAuth provider configuration",
-        source,
+    .await
+    .context("join OAuth credential commit")?
+    .map_err(|source| super::super::error::OperationError::BeforeCommit { source })?;
+    if preset == ProviderPreset::Agy {
+        crate::provider::auth::agy::invalidate_agy_cache(&path).await;
+    }
+    super::after_provider_commit("discovered login ignore list", || {
+        crate::provider::local_oauth::set_preset_ignored(preset.as_str(), false)
     })?;
+    super::invalidate_provider_caches()?;
+    Ok(())
+}
+
+async fn authorize_claude_code(
+    existing: Option<&ProviderDefinition>,
+    draft: Option<(ProviderDefinition, Option<String>)>,
+    timeout: Duration,
+    show_url: impl Fn(&str),
+) -> anyhow::Result<()> {
+    let provider = draft
+        .as_ref()
+        .map(|(provider, _)| provider)
+        .or(existing)
+        .context("a Claude Code provider instance is required")?;
+    crate::provider::auth::claude_code::login_claude_code(&provider.id, timeout, show_url).await?;
+    crate::config::mutate_stored_config(|config| finish_named_login(config, existing, draft))
+        .map_err(|source| super::super::error::OperationError::AfterCommit {
+            stage: "OAuth provider configuration",
+            source,
+        })?;
+    super::after_provider_commit("discovered login ignore list", || {
+        crate::provider::local_oauth::set_preset_ignored(ProviderPreset::ClaudeCode.as_str(), false)
+    })?;
+    super::invalidate_provider_caches()?;
+    Ok(())
+}
+
+fn finish_named_login(
+    config: &mut StoredGatewayConfig,
+    existing: Option<&ProviderDefinition>,
+    draft: Option<(ProviderDefinition, Option<String>)>,
+) -> anyhow::Result<()> {
+    if let Some((provider, gateway_api_key)) = draft {
+        return super::add_provider_config(config, provider, gateway_api_key);
+    }
+    let snapshot = existing.context("missing existing provider")?;
+    let provider = super::provider_mut(config, &snapshot.id)?;
+    super::ensure_refresh_snapshot(provider, snapshot, &snapshot.id)?;
+    anyhow::ensure!(
+        provider.preset_id == snapshot.preset_id,
+        "provider {} changed while authorizing; retry",
+        snapshot.id
+    );
+    provider.auth.api_key.clear();
+    provider.discovered_credential = None;
+    provider.invalidate_account_catalog();
     Ok(())
 }

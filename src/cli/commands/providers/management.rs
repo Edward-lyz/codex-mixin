@@ -1,8 +1,10 @@
+use std::io::IsTerminal;
+
 use codex_mixin::application::provider::after_provider_commit;
 use codex_mixin::application::provider::discovery::{
     apply_inferred_custom_endpoint, detect_custom_provider_protocol,
 };
-use codex_mixin::provider::ProviderModelSource;
+use codex_mixin::provider::{ProviderModelSource, ProviderPreset};
 
 use codex_mixin::application::error::OperationError;
 
@@ -23,6 +25,11 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     let timeout = options
         .oauth_timeout_seconds
         .unwrap_or(codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS);
+    let device_code = options.device_code;
+    anyhow::ensure!(
+        !device_code || matches!(preset, ProviderPreset::OpenAi | ProviderPreset::Copilot),
+        "--device-code is supported by the openai and copilot presets"
+    );
     if preset == codex_mixin::provider::ProviderPreset::OpenAi {
         anyhow::ensure!(
             options
@@ -64,11 +71,9 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                 None,
                 None,
                 timeout,
-                |url| {
-                    crate::cli::progress_step(&format!(
-                        "Open this URL to authorize, or cancel: {url}"
-                    ));
-                },
+                device_code,
+                |url| show_oauth_url(preset, url),
+                show_device_code,
             )
             .await?;
             discover_models_with_output("official", false)
@@ -81,24 +86,11 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    // A usable local AGY login is reused; the browser only opens when none
-    // exists or the user asked to sign in again.
-    let browser_oauth = matches!(
-        preset,
-        codex_mixin::provider::ProviderPreset::OpenAi | codex_mixin::provider::ProviderPreset::Agy
-    ) && options
-        .key
-        .as_deref()
-        .is_none_or(|key| key.trim().is_empty())
-        && (preset == codex_mixin::provider::ProviderPreset::OpenAi
-            || options
-                .id
-                .as_deref()
-                .is_some_and(|id| id != preset.as_str())
-            || options.reauthorize
-            || !codex_mixin::application::provider::local_agy_login_available(preset));
     let reauthorize = options.reauthorize;
     let mut prepared = codex_mixin::application::provider::build::create_provider(options)?;
+    let browser_oauth = preset.supports_oauth_login()
+        && prepared.provider.auth.api_key.trim().is_empty()
+        && (device_code || reauthorize || !has_reusable_local_login(preset, &prepared.provider));
     if browser_oauth {
         let existing = codex_mixin::config::load_stored_config()?
             .unwrap_or_default()
@@ -116,11 +108,9 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                 Some(existing),
                 None,
                 timeout,
-                |url| {
-                    crate::cli::progress_step(&format!(
-                        "Open this URL to authorize, or cancel: {url}"
-                    ));
-                },
+                device_code,
+                |url| show_oauth_url(preset, url),
+                show_device_code,
             )
             .await?;
             discover_models_with_output(&prepared.id, false)
@@ -142,20 +132,6 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
             "provider {} already exists; choose a different provider ID",
             prepared.id
         );
-        if preset == codex_mixin::provider::ProviderPreset::Agy {
-            codex_mixin::application::provider::login::authorize_add(
-                preset,
-                Some(&prepared.provider),
-                None,
-                timeout,
-                |url| {
-                    crate::cli::progress_step(&format!(
-                        "Open this URL to authorize, or cancel: {url}"
-                    ));
-                },
-            )
-            .await?;
-        }
     }
     let mut detected_protocol = None;
     let mut protocol_probe_error = None;
@@ -173,49 +149,22 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     }
     let configured_protocol =
         crate::cli::commands::providers::protocol_name(prepared.provider.protocol);
-    let chatgpt_account = preset == codex_mixin::provider::ProviderPreset::OpenAi;
-    let fresh_credential = (browser_oauth && !chatgpt_account)
-        .then(|| {
-            (!prepared.provider.is_legacy_oauth_instance())
-                .then(|| prepared.provider.owned_oauth_path())
-                .flatten()
-        })
-        .flatten();
-    let commit = if chatgpt_account {
+    if browser_oauth {
         codex_mixin::application::provider::login::authorize_add(
             preset,
             None,
             Some((prepared.provider, prepared.gateway_api_key)),
             timeout,
-            |url| {
-                crate::cli::progress_step(&format!("Open this URL to authorize, or cancel: {url}"));
-            },
+            device_code,
+            |url| show_oauth_url(preset, url),
+            show_device_code,
         )
-        .await
+        .await?;
     } else {
         codex_mixin::application::provider::add_provider(
             prepared.provider,
             prepared.gateway_api_key,
-        )
-        .map_err(anyhow::Error::from)
-    };
-    if let Err(error) = commit {
-        // The browser login wrote a credential for an instance that was never saved.
-        if let (Some(path), Some(OperationError::BeforeCommit { .. })) =
-            (fresh_credential, error.downcast_ref::<OperationError>())
-        {
-            for file in [path.clone(), path.with_extension("lock")] {
-                if let Err(cleanup) = std::fs::remove_file(&file)
-                    && cleanup.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!(
-                        "failed to remove unsaved OAuth credential {}: {cleanup}",
-                        file.display()
-                    );
-                }
-            }
-        }
-        return Err(error);
+        )?;
     }
     after_provider_commit("imagegen skill sync", sync_imagegen_skill)?;
     println!("provider added: {}", prepared.id);
@@ -251,6 +200,39 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn has_reusable_local_login(
+    preset: ProviderPreset,
+    provider: &codex_mixin::provider::ProviderDefinition,
+) -> bool {
+    provider.is_legacy_oauth_instance()
+        && match preset {
+            ProviderPreset::Agy => {
+                codex_mixin::application::provider::local_agy_login_available(preset)
+            }
+            ProviderPreset::GeminiCli | ProviderPreset::Copilot => {
+                provider.has_configured_credentials()
+            }
+            _ => false,
+        }
+}
+
+pub(super) fn show_oauth_url(preset: ProviderPreset, url: &str) {
+    crate::cli::progress_step(&format!("Open this URL to authorize: {url}"));
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let paste = if preset == ProviderPreset::ClaudeCode {
+        "If Claude sends you an authorization code, paste it into this terminal as shown, including any #state suffix."
+    } else {
+        "If the browser callback cannot connect, paste its complete URL into this terminal."
+    };
+    crate::cli::progress_step(paste);
+}
+
+pub(super) fn show_device_code(url: &str, code: &str) {
+    crate::cli::progress_step(&format!("Open {url} and enter this code: {code}"));
 }
 
 pub(crate) async fn update_provider(options: UpdateProviderInput) -> anyhow::Result<()> {

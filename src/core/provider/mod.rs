@@ -20,8 +20,10 @@ pub use kiro::fetch_kiro_quota;
 mod adapter;
 pub mod baidu;
 pub mod capabilities;
+mod copilot;
 mod discovery;
 mod endpoint;
+mod gemini_cli;
 pub(crate) mod local_oauth;
 mod oauth_binding;
 pub use oauth_binding::{
