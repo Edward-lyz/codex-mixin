@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -71,7 +71,7 @@ pub(crate) async fn discover_models(
         provider,
         headers,
         "fetchAvailableModels",
-        serde_json::json!({"project":project}),
+        Some(serde_json::json!({"project": project})),
     )
     .await?;
     parse_models(&value)
@@ -105,14 +105,17 @@ pub(crate) async fn project_id(
         }
     }
     let mut project = None;
+    let mut rejection_reason = None;
     // Some accounts expose their project only through the account list.
-    // Query it only after a successful load response without a usable project.
+    // loadCodeAssist is a POST RPC while listCloudAICompanionProjects is GET.
     for (operation, body) in [
         (
             "loadCodeAssist",
-            serde_json::json!({"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}),
+            Some(
+                serde_json::json!({"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}),
+            ),
         ),
-        ("listCloudAICompanionProjects", serde_json::json!({})),
+        ("listCloudAICompanionProjects", None),
     ] {
         let value = fetch_json(client, provider, Some(headers.clone()), operation, body).await?;
         ensure!(
@@ -151,8 +154,23 @@ pub(crate) async fn project_id(
         if project.is_some() {
             break;
         }
+        if rejection_reason.is_none() {
+            rejection_reason = project_rejection_reason(&value);
+        }
     }
-    let project = project.context("AGY account has no Cloud Code project in loadCodeAssist or listCloudAICompanionProjects; complete account onboarding before using the provider")?;
+    let project = match project {
+        Some(project) => project,
+        None => {
+            if let Some(reason) = rejection_reason {
+                bail!(
+                    "AGY account has no Cloud Code project ({reason}); complete account onboarding before using the provider"
+                );
+            }
+            bail!(
+                "AGY account has no Cloud Code project in loadCodeAssist or listCloudAICompanionProjects; complete account onboarding before using the provider"
+            );
+        }
+    };
     let mut cache = PROJECTS
         .lock()
         .map_err(|_| anyhow::anyhow!("AGY project cache lock failed"))?;
@@ -167,6 +185,24 @@ pub(crate) async fn project_id(
     }
     cache.insert(key, (Instant::now() + PROJECT_CACHE_TTL, project.clone()));
     Ok(project)
+}
+
+fn project_rejection_reason(value: &Value) -> Option<String> {
+    value
+        .pointer("/projectValidationError/message")
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(
+            value
+                .get("ineligibleTiers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|tier| tier.get("reasonMessage").and_then(Value::as_str)),
+        )
+        .map(str::trim)
+        .find(|message| !message.is_empty())
+        .map(str::to_owned)
 }
 
 async fn auth_headers(
@@ -184,14 +220,15 @@ async fn fetch_json(
     provider: &ProviderRuntime,
     headers: Option<reqwest::header::HeaderMap>,
     operation: &str,
-    body: Value,
+    body: Option<Value>,
 ) -> anyhow::Result<Value> {
     let url = reqwest::Url::parse(&provider.definition().base_url)?
         .join(&format!("/v1internal:{operation}"))?;
-    let request = client
-        .post(url)
-        .timeout(std::time::Duration::from_secs(20))
-        .json(&body);
+    let request = match body {
+        Some(body) => client.post(url).json(&body),
+        None => client.get(url),
+    }
+    .timeout(std::time::Duration::from_secs(20));
     let request = match headers {
         Some(headers) => request.headers(headers),
         None => provider.apply_auth(request),
@@ -344,7 +381,7 @@ pub async fn fetch_agy_quota(provider: &ProviderDefinition) -> anyhow::Result<Ve
         &runtime,
         headers,
         "retrieveUserQuotaSummary",
-        serde_json::json!({}),
+        Some(serde_json::json!({})),
     )
     .await?;
     parse_quota(&report)

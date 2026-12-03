@@ -43,8 +43,9 @@ fn quoted(value: &str) -> String {
 fn windows_script(command: &TerminalCommand<'_>) -> anyhow::Result<String> {
     use super::shell::powershell_quote;
     // Windows PowerShell 5 reads UTF-8 scripts correctly only with a BOM.
+    // Keep ErrorActionPreference at Continue so native CLI stderr output never aborts login.
     let mut script = String::from(
-        "\u{feff}$ErrorActionPreference = 'Stop'\r\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n",
+        "\u{feff}try { chcp 65001 > $null; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}\r\n",
     );
     for (key, value) in environment(command) {
         anyhow::ensure!(
@@ -67,7 +68,9 @@ fn windows_script(command: &TerminalCommand<'_>) -> anyhow::Result<String> {
         script.push(' ');
         script.push_str(&powershell_quote(argument));
     }
-    script.push_str("\r\nexit $LASTEXITCODE\r\n");
+    script.push_str(
+        "\r\n$code = $LASTEXITCODE\r\nif ($code -ne 0) {\r\n  Write-Host \"\"\r\n  Write-Host \"Finished (exit $code). Press Enter to close this window.\"\r\n  try { Read-Host | Out-Null } catch {}\r\n}\r\nexit $code\r\n",
+    );
     Ok(script)
 }
 
@@ -84,16 +87,15 @@ mod implementation {
         // running host that does not inherit the wt.exe environment.
         let launcher = command.script_directory.join("codex-mixin-terminal.ps1");
         std::fs::write(&launcher, windows_script(command)?).context("write terminal launcher")?;
-        if let Some(terminal) = windows_terminal() {
+        let powershell =
+            crate::system_powershell().unwrap_or_else(|_| PathBuf::from("powershell.exe"));
+        let launched_wt = if let Some(terminal) = windows_terminal() {
             // `-w new` opens a new foreground window instead of a tab in a
             // possibly minimized host, so the user notices it.
-            std::process::Command::new(terminal)
+            match std::process::Command::new(terminal)
+                .args(["-w", "new", "--title", command.title, "--"])
+                .arg(&powershell)
                 .args([
-                    "-w",
-                    "new",
-                    "--title",
-                    command.title,
-                    "powershell.exe",
                     "-NoLogo",
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -102,11 +104,31 @@ mod implementation {
                 ])
                 .arg(&launcher)
                 .spawn()
-                .context("open Windows Terminal")?;
+            {
+                Ok(mut child) => {
+                    // wt.exe hands off to WindowsTerminal.exe and exits quickly;
+                    // fall back to powershell.exe if it exits non-zero.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break status.success(),
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            Ok(None) => break true,
+                            Err(_) => break false,
+                        }
+                    }
+                }
+                Err(_) => false,
+            }
         } else {
+            false
+        };
+        if !launched_wt {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            std::process::Command::new("powershell.exe")
+            std::process::Command::new(&powershell)
                 .args([
                     "-NoLogo",
                     "-NoProfile",

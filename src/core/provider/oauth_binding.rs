@@ -58,8 +58,9 @@ impl OAuthCredentialSource {
 pub struct ProviderOAuthBinding {
     pub source: OAuthCredentialSource,
     /// Account ID observed when the binding was made. A bound instance is only
-    /// ready while the source still holds exactly this account; `None` means the
-    /// identity was never confirmed, so the instance must be re-authorized.
+    /// ready while the source still holds exactly this account; `None` means
+    /// the login named no ChatGPT account and stays ready while the source
+    /// continues to name none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }
