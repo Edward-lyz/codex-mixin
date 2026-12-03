@@ -136,7 +136,10 @@ async fn forward_official_responses(
     let real_request = if body.get("stream").and_then(Value::as_bool) == Some(false) {
         None
     } else {
-        state.gateway.warmup.note_official(&body, headers)
+        state
+            .gateway
+            .warmup
+            .note_official(&body, upstream_model_id, &model, headers)
     };
     let sent = state
         .gateway

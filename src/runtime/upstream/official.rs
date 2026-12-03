@@ -160,8 +160,9 @@ impl UpstreamAccess {
                 )
                 .await
             }
-            None => crate::provider::auth::official::headers_unbound(&endpoint.auth_path, &cache)
-                .await,
+            None => {
+                crate::provider::auth::official::headers_unbound(&endpoint.auth_path, &cache).await
+            }
         }
     }
 

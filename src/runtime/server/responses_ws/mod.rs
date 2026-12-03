@@ -158,7 +158,7 @@ async fn handle_official_ws_request(
     body: Value,
     models: (&str, &str),
 ) -> anyhow::Result<()> {
-    let (model, _) = models;
+    let (upstream_model_id, downstream_model) = models;
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let body = crate::upstream::normalize_official_responses_body(body)?;
     let (mut body, _) = crate::images::normalize_provider_images_blocking(body).await?;
@@ -175,7 +175,7 @@ async fn handle_official_ws_request(
         *context.official_socket = None;
     }
     tracing::debug!(
-        model,
+        model = downstream_model,
         route = "official_ws",
         "routing responses websocket request"
     );
@@ -205,11 +205,12 @@ async fn handle_official_ws_request(
             let previous_response_id = body
                 .as_object_mut()
                 .and_then(|request| request.remove("previous_response_id"));
-            real_request = context
-                .state
-                .gateway
-                .warmup
-                .note_official(&body, context.headers);
+            real_request = context.state.gateway.warmup.note_official(
+                &body,
+                upstream_model_id,
+                downstream_model,
+                context.headers,
+            );
             let observation = context
                 .state
                 .gateway
@@ -224,11 +225,12 @@ async fn handle_official_ws_request(
             }
             observation?
         } else {
-            real_request = context
-                .state
-                .gateway
-                .warmup
-                .note_official(&body, context.headers);
+            real_request = context.state.gateway.warmup.note_official(
+                &body,
+                upstream_model_id,
+                downstream_model,
+                context.headers,
+            );
             context
                 .state
                 .gateway
@@ -253,7 +255,11 @@ async fn handle_official_ws_request(
     }
     if let Some((error, response_id)) = request_error {
         *context.official_state = None;
-        tracing::warn!(model, error = %error, "official responses websocket request failed");
+        tracing::warn!(
+            model = downstream_model,
+            error = %error,
+            "official responses websocket request failed"
+        );
         send_responses_ws_failure(context.client_sender, response_id, error, "server_error")
             .await?;
     }
