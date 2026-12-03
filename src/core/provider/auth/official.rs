@@ -296,13 +296,7 @@ async fn refresh_owned(mut document: Value, path: &Path) -> anyhow::Result<Value
 /// requested for; the stored `/tokens/account_id` must agree with the claims of
 /// the refreshed tokens, and the check happens before the file is written.
 fn ensure_refreshed_account(document: &Value) -> anyhow::Result<()> {
-    let expected = document
-        .pointer("/tokens/account_id")
-        .and_then(Value::as_str)
-        .filter(|account| !account.is_empty());
-    let Some(expected) = expected else {
-        return Ok(());
-    };
+    let expected = document_account(document);
     for key in ["id_token", "access_token"] {
         let Some(claims) = document["tokens"][key]
             .as_str()
@@ -310,15 +304,16 @@ fn ensure_refreshed_account(document: &Value) -> anyhow::Result<()> {
         else {
             continue;
         };
-        let found = claims
-            .pointer("/https://api.openai.com/auth/chatgpt_account_id")
-            .and_then(Value::as_str)
-            .filter(|account| !account.is_empty());
-        if let Some(found) = found {
-            ensure!(
-                found == expected,
-                "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
-            );
+        if let Some(found) = super::oauth::account_id_from_claims(&claims) {
+            match expected {
+                Some(expected) => ensure!(
+                    found == expected,
+                    "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
+                ),
+                None => anyhow::bail!(
+                    "the refreshed ChatGPT login now names a ChatGPT account; re-authorize the provider"
+                ),
+            }
         }
     }
     Ok(())

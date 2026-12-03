@@ -354,9 +354,10 @@ fn account_id_from_tokens(tokens: &Value) -> Option<String> {
     None
 }
 
-fn account_id_from_claims(claims: &Value) -> Option<&str> {
+pub(super) fn account_id_from_claims(claims: &Value) -> Option<&str> {
     claims
-        .pointer("/https://api.openai.com/auth/chatgpt_account_id")
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_account_id"))
         .and_then(Value::as_str)
         .filter(|account| !account.is_empty())
 }
