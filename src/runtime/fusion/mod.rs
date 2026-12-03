@@ -24,7 +24,6 @@ mod render;
 mod routing;
 mod tools;
 mod types;
-mod visualization;
 
 pub use engine::FusionEngine;
 pub use routing::should_fuse_turn;
