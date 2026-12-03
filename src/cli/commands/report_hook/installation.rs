@@ -22,8 +22,12 @@ pub fn reporting_enabled() -> anyhow::Result<bool> {
 }
 
 pub fn sync_installation() -> anyhow::Result<()> {
+    let config_path = crate::cli::commands::connect::codex::resolve_codex_config_path(None)?;
+    if !codex_mixin::clients::codex::is_managed(&config_path)? {
+        return Ok(());
+    }
     let enabled = reporting_enabled()?;
-    let hooks_path = codex_mixin::platform::home_dir_required()?.join(".codex/hooks.json");
+    let hooks_path = config_path.with_file_name("hooks.json");
     sync_installation_at(&hooks_path, enabled)
 }
 

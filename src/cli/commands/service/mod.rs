@@ -19,7 +19,7 @@ use codex_mixin::platform::{
 };
 use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{ProviderDefinition, ProviderModelSource};
-use codex_mixin::server::{AppState, ServeExit, serve_on_listener};
+use codex_mixin::server::{ServeExit, serve_on_listener};
 use codex_mixin::web_search::WebSearchCapabilities;
 
 use crate::cli::commands::connect::codex::{
@@ -57,16 +57,21 @@ struct ServiceCommandLine {
     executable: PathBuf,
     log_file: PathBuf,
     config_path: PathBuf,
-    codex_home: PathBuf,
+    codex_home: Option<PathBuf>,
 }
 
 impl ServiceCommandLine {
     fn current() -> anyhow::Result<Self> {
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(std::path::absolute)
+            .transpose()?;
         Ok(Self {
             executable: std::env::current_exe().context("resolve gateway executable")?,
             log_file: crate::cli::runtime::default_log_file_path(),
             config_path: std::path::absolute(codex_mixin::config::stored_config_path())?,
-            codex_home: std::path::absolute(codex_home_path())?,
+            codex_home,
         })
     }
 
@@ -85,7 +90,7 @@ impl ServiceCommandLine {
             executable: &self.executable,
             log_file: &self.log_file,
             config_path: &self.config_path,
-            codex_home: &self.codex_home,
+            codex_home: self.codex_home.as_deref(),
         }
     }
 }
@@ -569,7 +574,10 @@ async fn refresh_client_models_after_change(changed: bool) {
     if !changed {
         return;
     }
-    if let Err(error) = crate::cli::refresh_default_managed_codex_catalog().await {
+    let codex_managed = resolve_codex_config_path(None)
+        .ok()
+        .is_some_and(|path| codex_config_is_managed(&path));
+    if codex_managed && let Err(error) = crate::cli::refresh_default_managed_codex_catalog().await {
         tracing::warn!(error = %format!("{error:#}"), "automatic Codex catalog refresh failed");
     }
     if let Err(error) = crate::cli::sync_installed_client_models() {
@@ -830,11 +838,14 @@ pub(in crate::cli) async fn start(
     log_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut config = GatewayConfig::from_stored_config()?;
+    let config_path = resolve_codex_config_path(None)?;
     let auxiliary_provider_enabled = config
         .providers
         .iter()
         .any(|provider| provider.enabled && provider.auxiliary_model_upstream);
-    if let Err(error) = reconcile_managed_skills(&codex_home_path(), auxiliary_provider_enabled) {
+    if codex_config_is_managed(&config_path)
+        && let Err(error) = reconcile_managed_skills(&codex_home_path(), auxiliary_provider_enabled)
+    {
         eprintln!(
             "warning: Codex Mixin skill guardian could not reconcile managed skills: {error:#}"
         );
@@ -874,12 +885,13 @@ pub(in crate::cli) async fn start(
     config.bind = actual_bind;
     // Persist explicit binds too, so a wider `--bind` survives service restarts.
     persist_gateway_bind(actual_bind)?;
-    let config_path = resolve_codex_config_path(None)?;
-    if let Err(error) = sync_managed_codex_gateway_base_url(&config_path, actual_bind) {
+    if codex_config_is_managed(&config_path)
+        && let Err(error) = sync_managed_codex_gateway_base_url(&config_path, actual_bind)
+    {
         tracing::error!(
-            path = %config_path.display(),
+            config_path = %config_path.display(),
             error = %format!("{error:#}"),
-            "failed to sync managed Codex gateway base_url; fix config.toml or run codex-mixin doctor to repair"
+            "failed to sync managed Codex gateway base_url; run codex-mixin doctor to repair"
         );
     }
     // Service start is an explicit client-integration point: push the current
@@ -897,7 +909,6 @@ pub(in crate::cli) async fn start(
     config = codex_mixin::application::lifecycle::reload_for_listener(actual_bind)?;
     let supported_models = WebSearchCapabilities::from_default_path(&config)?.supported_model_ids();
     let auto_review_slug = codex_mixin::provider::auxiliary_auto_review_slug(&config.providers);
-    let official_catalog_state = AppState::new(config.clone())?;
     let stop_provider_model_refresh = Arc::new(AtomicBool::new(false));
     let refresh_stop = Arc::clone(&stop_provider_model_refresh);
     let (reload_sender, mut reload_receiver) = tokio::sync::watch::channel(0_u64);
@@ -957,6 +968,9 @@ pub(in crate::cli) async fn start(
         interval.tick().await;
         loop {
             interval.tick().await;
+            if !codex_config_is_managed(&capabilities_config_path) {
+                continue;
+            }
             log_codex_catalog_refresh_started(
                 &capabilities_config_path,
                 "periodic",
@@ -1005,7 +1019,6 @@ pub(in crate::cli) async fn start(
         refresh_official_codex_catalog(
             &official_refresh_config_path,
             &official_refresh_config,
-            &official_catalog_state,
             "gateway_start",
         )
         .await;
@@ -1016,7 +1029,6 @@ pub(in crate::cli) async fn start(
             refresh_official_codex_catalog(
                 &official_refresh_config_path,
                 &official_refresh_config,
-                &official_catalog_state,
                 "periodic",
             )
             .await;
@@ -1035,28 +1047,30 @@ pub(in crate::cli) async fn start(
     // Catalog sync reads configuration repeatedly. On Windows each protected
     // read can launch an ACL process; keep this off the readiness path.
     let startup_catalog_task = tokio::task::spawn_blocking(move || {
-        log_codex_catalog_refresh_started(
-            &startup_config_path,
-            "gateway_start",
-            "capability_cache",
-        );
-        match refresh_managed_codex_catalog_with_capabilities(
-            &startup_config_path,
-            Some(&supported_models),
-            auto_review_slug.as_deref(),
-        ) {
-            Ok(changed) => log_codex_catalog_refresh(
+        if codex_config_is_managed(&startup_config_path) {
+            log_codex_catalog_refresh_started(
                 &startup_config_path,
                 "gateway_start",
                 "capability_cache",
-                changed,
-            ),
-            Err(err) => tracing::warn!(
-                trigger = "gateway_start",
-                source = "capability_cache",
-                error = %format!("{err:#}"),
-                "failed to refresh Codex model catalog"
-            ),
+            );
+            match refresh_managed_codex_catalog_with_capabilities(
+                &startup_config_path,
+                Some(&supported_models),
+                auto_review_slug.as_deref(),
+            ) {
+                Ok(changed) => log_codex_catalog_refresh(
+                    &startup_config_path,
+                    "gateway_start",
+                    "capability_cache",
+                    changed,
+                ),
+                Err(err) => tracing::warn!(
+                    trigger = "gateway_start",
+                    source = "capability_cache",
+                    error = %format!("{err:#}"),
+                    "failed to refresh Codex model catalog"
+                ),
+            }
         }
         match crate::cli::sync_installed_client_models() {
             Ok(refreshed) if !refreshed.is_empty() => tracing::info!(
@@ -1140,12 +1154,28 @@ pub(in crate::cli) async fn start(
     result
 }
 
+fn codex_config_is_managed(config_path: &Path) -> bool {
+    match codex_mixin::clients::codex::is_managed(config_path) {
+        Ok(managed) => managed,
+        Err(error) => {
+            tracing::error!(
+                config_path = %config_path.display(),
+                error = %format!("{error:#}"),
+                "failed to inspect Codex configuration; skipping Codex sync"
+            );
+            false
+        }
+    }
+}
+
 async fn refresh_official_codex_catalog(
     config_path: &Path,
     config: &GatewayConfig,
-    state: &AppState,
     trigger: &'static str,
 ) {
+    if !codex_config_is_managed(config_path) {
+        return;
+    }
     log_codex_catalog_refresh_started(config_path, trigger, "official_remote");
     let supported_models = match WebSearchCapabilities::from_default_path(config) {
         Ok(capabilities) => Some(capabilities.supported_model_ids()),
@@ -1157,9 +1187,7 @@ async fn refresh_official_codex_catalog(
             None
         }
     };
-    match refresh_managed_official_codex_catalog(config_path, state, supported_models.as_ref())
-        .await
-    {
+    match refresh_managed_official_codex_catalog(config_path, supported_models.as_ref()).await {
         Ok(changed) => log_codex_catalog_refresh(config_path, trigger, "official_remote", changed),
         Err(err) => tracing::warn!(
             trigger,
