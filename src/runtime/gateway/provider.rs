@@ -926,6 +926,14 @@ fn build_gemini_payload(
     mut request: Value,
     resume: bool,
 ) -> Value {
+    if provider.uses_code_assist_oauth() {
+        return json!({
+            "project": "",
+            "model": upstream_model_id,
+            "user_prompt_id": uuid::Uuid::new_v4().to_string(),
+            "request": request,
+        });
+    }
     let api_url = provider.api_url_for_model(upstream_model_id);
     let internal = api_url.path().contains("/v1internal:");
     // AGY's private endpoint rejects mixed tools even with the public API flag.

@@ -168,17 +168,16 @@ impl UpstreamAccess {
         hash_key: Option<&str>,
         mut payload: Value,
     ) -> Result<reqwest::Response, GatewayError> {
-        let agy_native = self.agy_native_headers(provider).await?;
-        if let Some(headers) = agy_native.as_ref() {
-            payload["project"] = json!(self.agy_native_project(provider, headers).await?);
-        }
+        let native = self
+            .gemini_http_headers(provider, upstream_model_id, &mut payload, None)
+            .await?;
         let (mut upstream, mut payload) = self
             .send_provider_json_retaining(
                 provider,
                 ProviderProtocol::GoogleGemini,
                 upstream_model_id,
                 hash_key,
-                agy_native.as_ref(),
+                native.as_ref(),
                 payload,
             )
             .await
@@ -191,19 +190,17 @@ impl UpstreamAccess {
                     "provider gemini generate content request failed before receiving a response"
                 );
             })?;
-        if upstream.status() == reqwest::StatusCode::UNAUTHORIZED && agy_native.is_some() {
+        if upstream.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(native) = native.as_ref()
+        {
             tracing::warn!(
                 provider_id = provider.id(),
-                "refreshing agy OAuth token after upstream rejected credentials"
+                "refreshing Gemini OAuth token after upstream rejected credentials"
             );
-            if let Some(path) = if provider.definition().is_legacy_oauth_instance() {
-                crate::provider::auth::agy::resolve_agy_token_path()
-            } else {
-                provider.definition().owned_oauth_path()
-            } {
-                crate::provider::auth::agy::invalidate_agy_cache(&path).await;
-            }
-            let refreshed_headers = self.agy_native_headers(provider).await?;
+            drop(upstream);
+            let refreshed_headers = self
+                .gemini_http_headers(provider, upstream_model_id, &mut payload, Some(native))
+                .await?;
             let (response, retained_payload) = self
                 .send_provider_json_retaining(
                     provider,
@@ -232,6 +229,40 @@ impl UpstreamAccess {
         Ok(upstream)
     }
 
+    async fn gemini_http_headers(
+        &self,
+        provider: &ProviderRuntime,
+        model: &str,
+        payload: &mut Value,
+        rejected: Option<&reqwest::header::HeaderMap>,
+    ) -> anyhow::Result<Option<reqwest::header::HeaderMap>> {
+        if provider.uses_code_assist_oauth() {
+            let rejected = rejected
+                .and_then(|headers| headers.get(reqwest::header::AUTHORIZATION))
+                .and_then(|header| header.to_str().ok())
+                .and_then(|bearer| bearer.strip_prefix("Bearer "));
+            let (project, headers) = provider
+                .code_assist_oauth(&self.client, model, rejected)
+                .await?;
+            payload["project"] = json!(project);
+            return Ok(Some(headers));
+        }
+        if rejected.is_some()
+            && let Some(path) = if provider.definition().is_legacy_oauth_instance() {
+                crate::provider::auth::agy::resolve_agy_token_path()
+            } else {
+                provider.definition().owned_oauth_path()
+            }
+        {
+            crate::provider::auth::agy::invalidate_agy_cache(&path).await;
+        }
+        let headers = self.agy_native_headers(provider).await?;
+        if let Some(headers) = headers.as_ref() {
+            payload["project"] = json!(self.agy_native_project(provider, headers).await?);
+        }
+        Ok(headers)
+    }
+
     async fn handle_gemini_bad_request(
         &self,
         provider: &ProviderRuntime,
@@ -255,7 +286,9 @@ impl UpstreamAccess {
             crate::protocol::gemini::sanitize_thought_signatures_in_gemini_payload(
                 &mut retry_payload,
             );
-            let retry_headers = self.agy_native_headers(provider).await?;
+            let retry_headers = self
+                .gemini_http_headers(provider, upstream_model_id, &mut retry_payload, None)
+                .await?;
             self.send_provider_json(
                 provider,
                 ProviderProtocol::GoogleGemini,

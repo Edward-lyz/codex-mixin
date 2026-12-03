@@ -99,6 +99,10 @@ pub(crate) fn adapter_for(def: &ProviderDefinition) -> &'static dyn ProviderAdap
         &super::baidu::adapter::BAIDU_ONEAPI_ADAPTER
     } else if def.preset_id.as_deref() == Some(super::agy::PRESET_ID) {
         &super::agy::ADAPTER
+    } else if def.preset_id.as_deref() == Some(super::gemini_cli::PRESET_ID) {
+        &super::gemini_cli::ADAPTER
+    } else if def.preset_id.as_deref() == Some(super::copilot::PRESET_ID) {
+        &super::copilot::ADAPTER
     } else if def.preset_id.as_deref() == Some(super::kiro::PRESET_ID) {
         &super::kiro::ADAPTER
     } else if def.preset_id.as_deref() == Some(super::CLAUDE_CODE_PRESET_ID) {

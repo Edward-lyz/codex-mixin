@@ -159,6 +159,25 @@ pub async fn discover_provider_models(
         return official_models_from_catalog(&catalog);
     }
     let provider = ProviderRuntime::new(definition.clone(), &|name| std::env::var(name).ok())?;
+    match definition.preset_id.as_deref() {
+        Some(super::gemini_cli::PRESET_ID) => {
+            return super::gemini_cli::discover_models(
+                definition,
+                client,
+                &provider.auth_stores.gemini_cli,
+            )
+            .await;
+        }
+        Some(super::copilot::PRESET_ID) => {
+            return super::copilot::discover_models(
+                definition,
+                client,
+                &provider.auth_stores.copilot,
+            )
+            .await;
+        }
+        _ => {}
+    }
     let native_headers = provider.native_auth_headers().await?;
     if definition.preset_id.as_deref() == Some("agy") {
         return super::agy::discover_models(client, definition, &provider).await;
@@ -394,7 +413,11 @@ async fn discover_openai_models(
     definition: &ProviderDefinition,
     provider: &ProviderRuntime,
 ) -> anyhow::Result<Vec<ProviderModel>> {
-    let models = fetch_openai_catalog(client, provider).await?;
+    let models = if definition.preset_id.as_deref() == Some("chatgpt-api") {
+        fetch_chatgpt_api_catalog(client, provider).await?
+    } else {
+        fetch_openai_catalog(client, provider).await?
+    };
     let mut models = models
         .data
         .into_iter()
@@ -415,6 +438,29 @@ async fn discover_openai_models(
     .await;
     normalize_models(&mut models);
     Ok(models)
+}
+
+async fn fetch_chatgpt_api_catalog(
+    client: &Client,
+    provider: &ProviderRuntime,
+) -> anyhow::Result<ModelsResponse> {
+    let url = provider
+        .models_url()
+        .context("provider models URL is not configured")?
+        .clone();
+    let headers = provider.chatgpt_api_headers(client, &url, false).await?;
+    let response = client.get(url.clone()).headers(headers).send().await?;
+    let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let headers = provider.chatgpt_api_headers(client, &url, true).await?;
+        client.get(url).headers(headers).send().await?
+    } else {
+        response
+    };
+    response
+        .error_for_status()?
+        .json()
+        .await
+        .context("ChatGPT API returned an invalid models catalog")
 }
 
 async fn fetch_openai_catalog(

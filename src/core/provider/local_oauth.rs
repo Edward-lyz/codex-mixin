@@ -20,10 +20,12 @@ pub(crate) const PENDING_REFRESH: &str = "model directory pending refresh";
 const TOKEN_MARGIN_SECONDS: i64 = 180;
 
 /// Presets whose local login Mixin adopts automatically.
-const AUTO_PRESETS: [ProviderPreset; 3] = [
+const AUTO_PRESETS: [ProviderPreset; 5] = [
     ProviderPreset::Agy,
     ProviderPreset::Kiro,
     ProviderPreset::ClaudeCode,
+    ProviderPreset::GeminiCli,
+    ProviderPreset::Copilot,
 ];
 
 /// Where the supported logins and the ignore list live; injectable for tests.
@@ -36,6 +38,8 @@ pub(crate) struct Locations {
     claude_login: [PathBuf; 2],
     /// Read on first use: the probe may start the user's login shell.
     claude_token: std::cell::OnceCell<Option<String>>,
+    gemini_cli: PathBuf,
+    copilot: std::cell::OnceCell<Option<(PathBuf, String)>>,
     ignore: PathBuf,
 }
 
@@ -48,6 +52,8 @@ impl Locations {
             claude_cli: crate::platform::agent_cli::find_command("claude"),
             claude_login: crate::platform::oauth::claude_code_login_paths(),
             claude_token: std::cell::OnceCell::new(),
+            gemini_cli: crate::platform::oauth::gemini_cli_oauth_path(),
+            copilot: std::cell::OnceCell::new(),
             ignore: crate::platform::oauth::oauth_path(IGNORE_FILE),
         }
     }
@@ -79,8 +85,33 @@ pub(crate) fn inspect(preset: ProviderPreset, at: &Locations) -> Option<LocalCre
             })
             .or_else(|| inspect_kiro(&at.kiro)),
         ProviderPreset::ClaudeCode => inspect_claude_code(at),
+        ProviderPreset::GeminiCli => inspect_gemini_cli(&at.gemini_cli),
+        ProviderPreset::Copilot => {
+            let (_, token) = at
+                .copilot
+                .get_or_init(super::auth::copilot::discover_local_copilot_token)
+                .as_ref()?;
+            Some(LocalCredential {
+                fingerprint: fingerprint(&["copilot", token]),
+            })
+        }
         _ => None,
     }
+}
+
+fn inspect_gemini_cli(path: &Path) -> Option<LocalCredential> {
+    if !super::auth::gemini_cli::local_oauth_ready(path) {
+        return None;
+    }
+    let document = read_json(path)?;
+    let identity = text(&document, "id_token")
+        .and_then(super::auth::oauth::decode_jwt_payload)
+        .and_then(|claims| text(&claims, "sub").map(str::to_owned))
+        .or_else(|| text(&document, "refresh_token").map(str::to_owned))
+        .or_else(|| text(&document, "access_token").map(str::to_owned))?;
+    Some(LocalCredential {
+        fingerprint: fingerprint(&["gemini-cli", &identity]),
+    })
 }
 
 fn read_json(path: &Path) -> Option<Value> {

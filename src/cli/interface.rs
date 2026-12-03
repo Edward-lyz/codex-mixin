@@ -91,7 +91,7 @@ fn provider_catalog() -> Value {
                 "id": spec.id,
                 "default_id": preset.default_id(),
                 "allow_multiple": true,
-                "browser_oauth": matches!(preset, ProviderPreset::OpenAi | ProviderPreset::Agy),
+                "browser_oauth": preset.supports_oauth_login(),
                 "display_name": spec.display_name,
                 "description": spec.description,
                 "icon": spec.icon,

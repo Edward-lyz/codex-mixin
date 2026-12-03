@@ -731,8 +731,11 @@ pub(super) struct AddProviderArgs {
     #[arg(long, value_enum)]
     pub(super) preset: CliProviderPreset,
     /// Maximum time to wait for browser OAuth, including token exchange.
-    #[arg(long, default_value_t = codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..=300))]
+    #[arg(long, default_value_t = codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..=600))]
     pub(super) oauth_timeout_seconds: u64,
+    /// Use device-code sign-in for the OpenAI account.
+    #[arg(long)]
+    pub device_code: bool,
     /// Sign in again in the browser even when a usable local login exists.
     #[arg(long)]
     pub(super) reauthorize: bool,
@@ -910,6 +913,7 @@ impl From<AddProviderArgs> for AddProviderInput {
         Self {
             preset: args.preset.as_str().to_owned(),
             oauth_timeout_seconds: Some(args.oauth_timeout_seconds),
+            device_code: args.device_code,
             reauthorize: args.reauthorize,
             auxiliary_model_upstream: args.auxiliary_model_upstream,
             id: args.id,
@@ -1010,6 +1014,12 @@ pub(super) enum CliProviderPreset {
     Custom,
     #[value(name = "openai", alias = "official")]
     Official,
+    #[value(name = "chatgpt-api")]
+    ChatGptApi,
+    #[value(name = "gemini-cli", alias = "gemini")]
+    GeminiCli,
+    #[value(name = "copilot", alias = "github-copilot")]
+    Copilot,
     #[value(name = "agy", alias = "antigravity")]
     Agy,
     #[value(name = "kiro")]
@@ -1033,6 +1043,9 @@ impl CliProviderPreset {
         match self {
             Self::Custom => ProviderPreset::Custom,
             Self::Official => ProviderPreset::OpenAi,
+            Self::ChatGptApi => ProviderPreset::ChatGptApi,
+            Self::GeminiCli => ProviderPreset::GeminiCli,
+            Self::Copilot => ProviderPreset::Copilot,
             Self::Agy => ProviderPreset::Agy,
             Self::Kiro => ProviderPreset::Kiro,
             Self::BaiduOneApi => ProviderPreset::BaiduOneApi,
@@ -1054,6 +1067,9 @@ impl From<ProviderPreset> for CliProviderPreset {
         match value {
             ProviderPreset::Custom => Self::Custom,
             ProviderPreset::OpenAi => Self::Official,
+            ProviderPreset::ChatGptApi => Self::ChatGptApi,
+            ProviderPreset::GeminiCli => Self::GeminiCli,
+            ProviderPreset::Copilot => Self::Copilot,
             ProviderPreset::Agy => Self::Agy,
             ProviderPreset::Kiro => Self::Kiro,
             ProviderPreset::BaiduOneApi => Self::BaiduOneApi,

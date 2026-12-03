@@ -15,6 +15,7 @@ use super::{normalize_base_url, provider_for_refresh, required, update_provider}
 pub struct AddProviderInput {
     pub preset: String,
     pub oauth_timeout_seconds: Option<u64>,
+    pub device_code: bool,
     /// Force a new browser sign-in even when a usable local login exists.
     pub reauthorize: bool,
     pub id: Option<String>,
@@ -152,18 +153,31 @@ pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvid
                 && input.aws_region.is_none(),
             "AWS credential options require the aws-bedrock preset without --key"
         );
-        let key = if matches!(
-            preset,
-            ProviderPreset::OpenAi | ProviderPreset::Agy | ProviderPreset::Kiro
-        ) {
-            input.key.unwrap_or_default()
-        } else {
-            required(
+        let key = match preset {
+            ProviderPreset::ClaudeCode => input
+                .key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .map(crate::provider::auth::claude_code::validate_setup_token)
+                .transpose()?
+                .unwrap_or_default(),
+            ProviderPreset::OpenAi | ProviderPreset::Agy | ProviderPreset::Kiro => {
+                input.key.unwrap_or_default()
+            }
+            ProviderPreset::ChatGptApi | ProviderPreset::GeminiCli | ProviderPreset::Copilot => {
+                anyhow::ensure!(
+                    input.key.as_deref().is_none_or(|key| key.trim().is_empty()),
+                    "the {} preset uses OAuth credentials",
+                    preset.as_str()
+                );
+                String::new()
+            }
+            _ => required(
                 "key",
                 input
                     .key
                     .ok_or_else(|| anyhow::anyhow!("provider requires --key"))?,
-            )?
+            )?,
         };
         preset.create(id.clone(), key)
     };
@@ -305,7 +319,21 @@ pub fn update_provider_from_input(
     if input.clear_key {
         provider.auth.api_key.clear();
     } else if let Some(key) = &input.key {
-        provider.auth.api_key = required("key", key.clone()).map_err(before_commit)?;
+        if matches!(
+            provider.preset_id.as_deref(),
+            Some("chatgpt-api" | "gemini-cli" | "copilot")
+        ) {
+            return Err(before_commit(anyhow::anyhow!(
+                "this preset uses OAuth credentials"
+            )));
+        }
+        provider.auth.api_key =
+            if provider.preset_id.as_deref() == Some(crate::provider::CLAUDE_CODE_PRESET_ID) {
+                crate::provider::auth::claude_code::validate_setup_token(key)
+            } else {
+                required("key", key.clone())
+            }
+            .map_err(before_commit)?;
         provider.auth.aws_sigv4 = None;
     }
     apply_aws_auth_options(&mut provider, &input).map_err(before_commit)?;

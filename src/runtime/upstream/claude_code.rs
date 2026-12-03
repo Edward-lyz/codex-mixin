@@ -181,9 +181,10 @@ impl UpstreamAccess {
     ) -> Result<AnthropicByteStream, GatewayError> {
         if crate::provider::claude_code::uses_isolated_profile(provider.id())
             && provider.definition().auth.api_key.trim().is_empty()
+            && !crate::platform::oauth::claude_code_isolated_login_exists(provider.id())
         {
             return Err(GatewayError::Upstream(format!(
-                "Claude Code provider `{}` is not signed in; save its setup token before sending requests",
+                "Claude Code provider `{}` is not signed in; authorize it before sending requests",
                 provider.id()
             )));
         }
@@ -542,7 +543,7 @@ async fn spawn_session(
         if (text.starts_with("CLAUDE_") || text.starts_with("ANTHROPIC_"))
             && text != "CLAUDE_CONFIG_DIR"
             && text != "CLAUDE_CODE_GIT_BASH_PATH"
-            && (text != TOKEN_ENV || has_account_token)
+            && (text != TOKEN_ENV || account_config_dir.is_some() || has_account_token)
         {
             command.env_remove(name);
         }

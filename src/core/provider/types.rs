@@ -350,13 +350,15 @@ impl ProviderDefinition {
                 // per-instance account file; that file stays Mixin's to remove.
                 None => Some(crate::platform::oauth::account_oauth_path(&self.id)),
             },
-            super::ProviderPreset::Agy | super::ProviderPreset::Kiro => {
-                Some(if self.id == preset.as_str() {
-                    crate::platform::oauth::oauth_path(preset.as_str())
-                } else {
-                    crate::platform::oauth::account_oauth_path(&self.id)
-                })
-            }
+            super::ProviderPreset::Agy
+            | super::ProviderPreset::Kiro
+            | super::ProviderPreset::ChatGptApi
+            | super::ProviderPreset::GeminiCli
+            | super::ProviderPreset::Copilot => Some(if self.id == preset.as_str() {
+                crate::platform::oauth::oauth_path(preset.as_str())
+            } else {
+                crate::platform::oauth::account_oauth_path(&self.id)
+            }),
             _ => None,
         }
     }
@@ -365,10 +367,22 @@ impl ProviderDefinition {
     /// quota. A stored binding decides the source; otherwise the preset's
     /// legacy path applies.
     pub fn oauth_credential_path(&self) -> Option<std::path::PathBuf> {
-        self.oauth
-            .as_ref()
-            .map(|binding| binding.path(&self.id))
-            .or_else(|| self.owned_oauth_path())
+        if let Some(binding) = &self.oauth {
+            return Some(binding.path(&self.id));
+        }
+        let owned = self.owned_oauth_path()?;
+        match (self.id.as_str(), self.preset_id.as_deref()) {
+            ("gemini-cli", Some("gemini-cli")) if !owned.exists() => {
+                return Some(crate::platform::oauth::gemini_cli_oauth_path());
+            }
+            ("copilot", Some("copilot")) if !owned.exists() => {
+                if let Some((path, _)) = super::auth::copilot::discover_local_copilot_token() {
+                    return Some(path);
+                }
+            }
+            _ => {}
+        }
+        Some(owned)
     }
 
     /// Whether this instance backs the migrated default account.
@@ -426,7 +440,11 @@ impl ProviderDefinition {
             .is_some_and(|preset| {
                 matches!(
                     preset,
-                    super::ProviderPreset::Agy | super::ProviderPreset::Kiro
+                    super::ProviderPreset::Agy
+                        | super::ProviderPreset::Kiro
+                        | super::ProviderPreset::ChatGptApi
+                        | super::ProviderPreset::GeminiCli
+                        | super::ProviderPreset::Copilot
                 ) && self.id == preset.as_str()
             })
     }
@@ -640,7 +658,15 @@ impl ProviderDefinition {
                 self.id
             );
         }
-        if self.enabled {
+        // OAuth credentials have a separate lifecycle from the provider
+        // definition. A login can be missing while a draft awaits sign-in or
+        // a configured provider awaits reauthorization.
+        let oauth_login = self
+            .preset_id
+            .as_deref()
+            .and_then(|id| super::ProviderPreset::parse(id).ok())
+            .is_some_and(super::ProviderPreset::supports_oauth_login);
+        if self.enabled && !oauth_login {
             ensure!(
                 self.has_configured_credentials(),
                 "enabled provider {} must configure credentials",
@@ -727,12 +753,31 @@ impl ProviderDefinition {
     }
 
     pub fn has_configured_credentials(&self) -> bool {
-        is_managed_pi_provider(self)
-            || self.auth.is_configured()
-            || matches!(
-                self.preset_id.as_deref(),
-                Some("openai" | "agy" | "kiro" | "claude-code")
-            )
+        if is_managed_pi_provider(self) || self.auth.is_configured() {
+            return true;
+        }
+        match self.preset_id.as_deref() {
+            Some("openai" | "agy" | "kiro") => true,
+            Some("claude-code") => {
+                crate::platform::oauth::claude_code_isolated_login_exists(&self.id)
+                    || (self.id == "claude-code"
+                        && super::local_oauth::inspect(
+                            super::ProviderPreset::ClaudeCode,
+                            &super::local_oauth::Locations::current(),
+                        )
+                        .is_some())
+            }
+            Some("chatgpt-api") => self
+                .oauth_credential_path()
+                .is_some_and(|path| super::auth::chatgpt_api::local_oauth_ready(&path)),
+            Some("gemini-cli") => self
+                .oauth_credential_path()
+                .is_some_and(|path| super::auth::gemini_cli::local_oauth_ready(&path)),
+            Some("copilot") => self
+                .oauth_credential_path()
+                .is_some_and(|path| super::auth::copilot::local_oauth_ready(&path)),
+            _ => false,
+        }
     }
 
     /// Drop an auto review model the provider no longer offers, so an upstream

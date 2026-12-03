@@ -36,3 +36,8 @@ pub(crate) use infra::{ech, pi_plugins};
 pub(crate) use runtime::{gateway, upstream};
 
 pub const CODEX_MIXIN_PROVIDER: &str = "codex-mixin";
+
+/// Handle a browser callback when launched by the Claude Code CLI.
+pub fn handle_claude_code_browser_intercept() -> Option<i32> {
+    provider::auth::claude_code::handle_browser_intercept_if_set()
+}
