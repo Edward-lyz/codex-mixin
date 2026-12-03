@@ -156,8 +156,7 @@ pub(crate) async fn provider_http_client(
     } else if !transport.fell_back() {
         return Ok(default.clone());
     }
-    Ok(Client::builder()
-        .no_proxy()
+    Ok(crate::platform::proxy::auto_proxy(Client::builder())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()?)

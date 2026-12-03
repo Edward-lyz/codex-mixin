@@ -287,6 +287,8 @@ impl WarmupManager {
     pub(crate) fn note_official(
         self: &Arc<Self>,
         body: &Value,
+        upstream_model_id: &str,
+        catalog_slug: &str,
         headers: &HeaderMap,
     ) -> Option<RealRequestGuard> {
         let definition = self.config.default_openai_provider()?;
@@ -297,11 +299,10 @@ impl WarmupManager {
         {
             return None;
         }
-        let model = body.get("model")?.as_str()?;
         let routing = super::stable_session_routing(headers, body).ok().flatten();
         self.store_responses(
             body,
-            (&definition.id, model, model),
+            (&definition.id, upstream_model_id, catalog_slug),
             routing.as_ref(),
             headers,
             None,
@@ -713,10 +714,13 @@ impl WarmupManager {
                 .default_openai_provider()
                 .is_some_and(|provider| provider.id == job.key.provider_id)
             {
-                executor
-                    .stream_official(&request.headers, body)
-                    .await
-                    .map(|(stream, _)| stream)
+                match executor.default_responses_endpoint() {
+                    Ok(endpoint) => executor
+                        .stream_official(&endpoint, &job.key.model, &request.headers, body)
+                        .await
+                        .map(|(stream, _)| stream),
+                    Err(error) => Err(error),
+                }
             } else {
                 stream_provider_response(
                     executor,

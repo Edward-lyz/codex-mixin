@@ -569,7 +569,17 @@ impl GatewayExecutor {
         let target = &plan.target;
         match &target.native_responses {
             Some(endpoint) => {
-                let real_request = self.warmup.note_official(&body, headers);
+                let catalog_slug = plan
+                    .downstream_model
+                    .as_deref()
+                    .or_else(|| body.get("model").and_then(serde_json::Value::as_str))
+                    .unwrap_or(&target.upstream_model_id);
+                let real_request = self.warmup.note_official(
+                    &body,
+                    &target.upstream_model_id,
+                    catalog_slug,
+                    headers,
+                );
                 let (stream, body) = self
                     .stream_official(endpoint, &target.upstream_model_id, headers, body)
                     .await?;

@@ -336,10 +336,6 @@ impl UpstreamAccess {
             .unwrap_or(&self.official_ech)
     }
 
-    pub(crate) fn official_is_direct(&self, provider_id: &str) -> bool {
-        self.ech_transport(Some(provider_id)).fell_back()
-    }
-
     async fn official_fallback_client(&self) -> Result<&Client, GatewayError> {
         self.official_direct_client
             .get_or_try_init(|| async {

@@ -116,12 +116,12 @@ impl GatewayExecutor {
         let now = Local::now();
         let time = now.format("%H:%M").to_string();
         let slot = now.format("%Y-%m-%dT%H:%M").to_string();
-        for definition in self.config.default_openai_provider.iter().chain(
-            self.providers
-                .providers()
-                .iter()
-                .map(ProviderRuntime::definition),
-        ) {
+        for definition in self
+            .providers
+            .providers()
+            .iter()
+            .map(ProviderRuntime::definition)
+        {
             let Some(policy) = definition
                 .quota_warmup_policy()
                 .filter(|policy| definition.enabled && policy.enabled)
@@ -215,7 +215,10 @@ impl GatewayExecutor {
                 .as_ref()
                 .is_some_and(|provider| provider.id == definition.id)
             {
-                self.stream_official(&headers, body.clone()).await?.0
+                let endpoint = self.default_responses_endpoint()?;
+                self.stream_official(&endpoint, model, &headers, body.clone())
+                    .await?
+                    .0
             } else {
                 stream_provider_response(
                     self,
