@@ -3,7 +3,6 @@ use super::prompts::*;
 use super::render::*;
 use super::routing::{FusionModelProvider, resolve_fusion_model};
 use super::types::*;
-use super::visualization::create_fusion_visualization;
 use super::*;
 
 #[derive(Clone)]
@@ -255,27 +254,8 @@ impl FusionEngine {
 
             let mut details = Vec::new();
             if self.profile.show_intermediate_results {
-                let visualization = match create_fusion_visualization(
-                    &body,
-                    &self.headers,
-                    &self.executor.config.codex_auth_path,
-                    &panel_details,
-                    &judge_detail,
-                )
-                .await
-                {
-                    Ok(visualization) => visualization,
-                    Err(error) => {
-                        tracing::warn!(error, "fusion visualization failed; using markdown fallback");
-                        None
-                    }
-                };
-                if let Some(visualization) = visualization {
-                    details.push(visualization);
-                } else {
-                    details.push(panel_results_detail(&panel_details));
-                    details.push(judge_result_detail(&judge_detail));
-                }
+                details.push(panel_results_detail(&panel_details));
+                details.push(judge_result_detail(&judge_detail));
             }
 
             let mut final_body = body;
