@@ -260,6 +260,10 @@ fn refresh_managed_codex_catalog_with_source(
     if !config_path.exists() {
         return Ok(false);
     }
+    let raw_preview = fs::read_to_string(&config_path)?;
+    if !codex_mixin::clients::codex::document_is_managed(&raw_preview) {
+        return Ok(false);
+    }
     let _config_lock = ManagedConfigLock::acquire(&config_path)?;
     if !config_path.exists() {
         return Ok(false);
@@ -354,7 +358,6 @@ pub(in crate::cli) async fn load_codex_install_template_online(
 
 pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
     config_path: &Path,
-    state: &AppState,
     supported_web_search_models: Option<&HashSet<String>>,
 ) -> anyhow::Result<bool> {
     let Some((oauth_proxy, _)) = managed_catalog_settings(config_path)? else {
@@ -363,9 +366,8 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
     if !oauth_proxy {
         return Ok(false);
     }
-    let mut official_catalog = state
-        .fetch_official_models_catalog(OFFICIAL_CATALOG_URL)
-        .await?;
+    let mut official_catalog =
+        codex_mixin::catalog::official::fetch_cached_catalog(OFFICIAL_CATALOG_URL).await?;
     let official_cache = official_template_cache_path();
     write_official_models_cache(&official_catalog, &official_cache)?;
     if let Some(account_catalog) =

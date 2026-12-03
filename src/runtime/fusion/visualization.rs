@@ -26,16 +26,23 @@ pub(super) async fn create_fusion_visualization(
     panels: &[FusionPanelDetail],
     judge: &FusionJudgeDetail,
 ) -> Result<Option<FusionDetail>, String> {
-    let Some(codex_home) = codex_auth_path.parent() else {
+    let Some(codex_home) = resolve_managed_codex_home(codex_auth_path) else {
         return Ok(None);
     };
     let root = codex_home.join("visualizations");
     let Some(directory) = find_thread_visualization_dir(body, headers, &root) else {
         return Ok(None);
     };
-    write_visualization(&root, &directory, panels, judge)
+    write_visualization(&codex_home, &root, &directory, panels, judge)
         .await
         .map(Some)
+}
+
+fn resolve_managed_codex_home(codex_auth_path: &Path) -> Option<PathBuf> {
+    let parent = codex_auth_path.parent()?;
+    crate::clients::codex::is_managed(&parent.join("config.toml"))
+        .unwrap_or(false)
+        .then(|| parent.to_path_buf())
 }
 
 fn find_thread_visualization_dir(
@@ -137,24 +144,53 @@ fn is_thread_visualization_dir(directory: &Path, root: &Path) -> bool {
 }
 
 async fn write_visualization(
+    codex_home: &Path,
     root: &Path,
     directory: &Path,
     panels: &[FusionPanelDetail],
     judge: &FusionJudgeDetail,
 ) -> Result<FusionDetail, String> {
-    tokio::fs::create_dir_all(root)
+    let canonical_home = tokio::fs::canonicalize(codex_home)
         .await
-        .map_err(|error| format!("create visualization root: {error}"))?;
-    let root = tokio::fs::canonicalize(root)
+        .map_err(|error| format!("canonicalize Codex home: {error}"))?;
+    let expected_root = canonical_home.join("visualizations");
+    let relative_dir = directory
+        .strip_prefix(root)
+        .map_err(|_| "thread visualization directory escapes CODEX_HOME".to_owned())?;
+    if tokio::fs::symlink_metadata(&expected_root).await.is_err() {
+        match tokio::fs::create_dir(&expected_root).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("create visualization root: {error}")),
+        }
+    }
+    let canonical_root = tokio::fs::canonicalize(&expected_root)
         .await
         .map_err(|error| format!("canonicalize visualization root: {error}"))?;
-    tokio::fs::create_dir_all(directory)
+    if !canonical_root.starts_with(&canonical_home) {
+        return Err("thread visualization directory escapes CODEX_HOME".to_owned());
+    }
+    let target_dir = canonical_root.join(relative_dir);
+    let mut existing = target_dir.as_path();
+    while tokio::fs::symlink_metadata(existing).await.is_err() {
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let canonical_existing = tokio::fs::canonicalize(existing)
+        .await
+        .map_err(|error| format!("canonicalize visualization ancestor: {error}"))?;
+    if !canonical_existing.starts_with(&canonical_root) {
+        return Err("thread visualization directory escapes CODEX_HOME".to_owned());
+    }
+    tokio::fs::create_dir_all(&target_dir)
         .await
         .map_err(|error| format!("create thread visualization directory: {error}"))?;
-    let directory = tokio::fs::canonicalize(directory)
+    let directory = tokio::fs::canonicalize(&target_dir)
         .await
         .map_err(|error| format!("canonicalize thread visualization directory: {error}"))?;
-    if !directory.starts_with(&root) {
+    if !directory.starts_with(&canonical_root) {
         return Err("thread visualization directory escapes CODEX_HOME".to_owned());
     }
 

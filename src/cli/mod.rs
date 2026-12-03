@@ -115,13 +115,26 @@ pub(super) fn next_step_line(message: &str) {
 /// repair -- not from the global command dispatch, so unrelated queries
 /// never fail because a client config is corrupted.
 pub(in crate::cli) fn sync_installed_client_keys() -> anyhow::Result<()> {
-    sync_installed_codex_client_key(None)?;
-    sync_installed_claude_client_key()?;
-    claude_desktop::sync_installed()?;
-    sync_installed_dsh_client_key()?;
-    sync_installed_opencode_client_key()?;
-    sync_installed_pi_client_key()?;
-    Ok(())
+    let steps: [(&str, anyhow::Result<()>); 6] = [
+        ("Codex", sync_installed_codex_client_key(None)),
+        ("Claude Code", sync_installed_claude_client_key()),
+        (
+            "Claude Desktop",
+            claude_desktop::sync_installed().map(|_| ()),
+        ),
+        ("DSH", sync_installed_dsh_client_key()),
+        ("OpenCode", sync_installed_opencode_client_key()),
+        ("Pi", sync_installed_pi_client_key()),
+    ];
+    let errors = steps
+        .into_iter()
+        .filter_map(|(client, result)| result.err().map(|error| format!("{client}: {error:#}")))
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("; "))
+    }
 }
 
 /// Re-render the managed model catalogs of every connected coding client

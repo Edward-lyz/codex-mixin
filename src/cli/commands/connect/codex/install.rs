@@ -246,6 +246,10 @@ fn reset_codex(
         catalog_path,
         clear_switch,
     )?;
+    crate::cli::commands::report_hook::sync_installation_at(
+        &config_path.with_file_name("hooks.json"),
+        false,
+    )?;
     println!(
         "Codex config reset to the official OpenAI provider: {}",
         config_path.display()

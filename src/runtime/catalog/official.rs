@@ -12,6 +12,16 @@ const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 pub const OFFICIAL_CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 static CATALOG_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+pub async fn fetch_cached_catalog(source_url: &str) -> anyhow::Result<Value> {
+    let cache_path = crate::config::stored_config_path().with_file_name("official-models.json");
+    let cached = match tokio::fs::read(&cache_path).await {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    fetch_catalog(source_url, OFFICIAL_CATALOG_TIMEOUT, cached.as_ref()).await
+}
+
 pub async fn fetch_catalog(
     source_url: &str,
     timeout: Duration,

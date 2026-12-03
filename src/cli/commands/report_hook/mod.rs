@@ -64,10 +64,15 @@ const REPORTING_HOOK_TARGETS: &[ReportingHookTarget] = &[
 ];
 
 pub(in crate::cli) fn sync_installation() -> anyhow::Result<()> {
-    for target in REPORTING_HOOK_TARGETS {
-        (target.sync)()?;
+    let errors = REPORTING_HOOK_TARGETS
+        .iter()
+        .filter_map(|target| (target.sync)().err().map(|error| format!("{error:#}")))
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("; "))
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

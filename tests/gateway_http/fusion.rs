@@ -236,6 +236,16 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
 async fn fusion_uses_codex_inline_visualization_when_thread_root_is_available() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let codex_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            "{}\nmodel_provider = \"{}\"\n\n[model_providers.{}]\nbase_url = \"http://127.0.0.1:4141/v1\"\n",
+            codex_mixin::clients::codex::MANAGED_HEADER,
+            codex_mixin::clients::codex::CUSTOM_ONLY_PROVIDER,
+            codex_mixin::clients::codex::CUSTOM_ONLY_PROVIDER,
+        ),
+    )
+    .unwrap();
     let thread_id = uuid::Uuid::new_v4().to_string();
     let visualization_dir = codex_home
         .path()

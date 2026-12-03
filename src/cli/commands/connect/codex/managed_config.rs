@@ -169,7 +169,14 @@ pub(in crate::cli) fn sync_managed_codex_gateway_base_url(
     if !config_path.exists() {
         return Ok(false);
     }
+    let raw_preview = fs::read_to_string(&config_path)?;
+    if !codex_mixin::clients::codex::document_is_managed(&raw_preview) {
+        return Ok(false);
+    }
     let _config_lock = ManagedConfigLock::acquire(&config_path)?;
+    if !config_path.exists() {
+        return Ok(false);
+    }
     let raw_config = fs::read_to_string(&config_path)?;
     if !codex_mixin::clients::codex::document_is_managed(&raw_config) {
         return Ok(false);

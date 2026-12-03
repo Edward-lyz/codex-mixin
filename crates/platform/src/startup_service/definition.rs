@@ -81,19 +81,20 @@ pub struct StartupServiceSpec<'a> {
     pub executable: &'a Path,
     pub log_file: &'a Path,
     pub config_path: &'a Path,
-    pub codex_home: &'a Path,
+    pub codex_home: Option<&'a Path>,
 }
 
 fn gateway_environment<'a>(
     spec: &StartupServiceSpec<'a>,
-) -> anyhow::Result<[(&'static str, &'a str); 2]> {
-    Ok([
-        (
-            "CODEX_GATEWAY_CONFIG",
-            utf8_path("gateway config", spec.config_path)?,
-        ),
-        ("CODEX_HOME", utf8_path("Codex home", spec.codex_home)?),
-    ])
+) -> anyhow::Result<Vec<(&'static str, &'a str)>> {
+    let mut env = vec![(
+        "CODEX_GATEWAY_CONFIG",
+        utf8_path("gateway config", spec.config_path)?,
+    )];
+    if let Some(codex_home) = spec.codex_home {
+        env.push(("CODEX_HOME", utf8_path("Codex home", codex_home)?));
+    }
+    Ok(env)
 }
 
 fn utf8_path<'a>(label: &str, path: &'a Path) -> anyhow::Result<&'a str> {
@@ -187,7 +188,8 @@ pub(super) fn launchd_program(
             .all(|(actual, expected)| actual.as_str() == Some(expected));
     let environment_matches = gateway_environment(spec)?
         .iter()
-        .all(|(name, value)| plist["EnvironmentVariables"][name].as_str() == Some(*value));
+        .all(|(name, value)| plist["EnvironmentVariables"][name].as_str() == Some(*value))
+        && (spec.codex_home.is_some() || plist["EnvironmentVariables"].get("CODEX_HOME").is_none());
     let matches = arguments_match
         && environment_matches
         && plist["EnvironmentVariables"]["MallocSpaceEfficient"].as_str() == Some("1")
