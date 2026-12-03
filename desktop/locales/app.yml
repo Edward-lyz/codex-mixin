@@ -471,8 +471,11 @@ models.failed:
   en: "Failed"
   zh-CN: "失败"
 models.column.join:
-  en: "In Codex"
-  zh-CN: "加入 Codex"
+  en: "Enabled"
+  zh-CN: "已加入"
+models.column.join_help:
+  en: "Checked models are exposed by the local gateway to all connected clients."
+  zh-CN: "勾选后的模型会通过本地网关提供给所有已接入的客户端。"
 models.column.order:
   en: "Order"
   zh-CN: "顺序"
@@ -482,12 +485,21 @@ models.column.model:
 models.column.ttft:
   en: "TTFT"
   zh-CN: "TTFT"
+models.column.ttft_help:
+  en: "Time to First Token: latency from sending a request to receiving the first streamed token."
+  zh-CN: "首字延迟（Time to First Token）：从发起请求到收到首个流式 Token 的耗时。"
 models.column.speed:
   en: "Throughput"
   zh-CN: "吞吐"
+models.column.speed_help:
+  en: "Sustained output generation speed in tokens per second (tok/s)."
+  zh-CN: "持续输出生成速率，单位为每秒 Token 数（tok/s）。"
 models.column.context:
   en: "Context"
   zh-CN: "上下文"
+models.column.context_help:
+  en: "Maximum input + output token window supported by this model."
+  zh-CN: "该模型单次对话支持的最大上下文窗口（输入与输出 Token 总量）。"
 models.context.edit:
   en: "Edit context window"
   zh-CN: "编辑上下文窗口"
@@ -630,8 +642,26 @@ connection.oauth_timeout:
   en: "Authorization timeout (s)"
   zh-CN: "授权超时（秒）"
 connection.oauth_hint:
-  en: "Authorization opens in your browser. Closing the page does not cancel; cancel here to stop waiting."
-  zh-CN: "将在浏览器中授权。关闭网页不会取消，可在此取消等待。"
+  en: "Authorization opens in your browser. Wait here until sign-in completes or times out."
+  zh-CN: "将在浏览器中打开授权页，请在此等待登录完成或超时返回。"
+connection.device_code:
+  en: "Use Device Code login"
+  zh-CN: "使用 Device Code 登录"
+connection.device_code_detail:
+  en: "Signs in using a one-time verification code instead of a local callback server—ideal for headless or SSH environments."
+  zh-CN: "使用一次性验证码完成授权，无需本地回调端口，适合无头服务器或 SSH 远端环境。"
+connection.device_code_hint:
+  en: "The verification URL and one-time code will appear in this dialog once you continue. Complete authorization in any browser."
+  zh-CN: "点击添加后，验证链接与一次性授权码会直接显示在当前对话框中，在任意浏览器完成确认即可。"
+connection.claude_oauth_hint:
+  en: "Leave Setup Token empty to run `claude auth login --claudeai` in your browser, or paste an `sk-ant-oat...` setup token directly."
+  zh-CN: "留空设置令牌将自动通过浏览器运行 `claude auth login --claudeai` 登录，也可直接粘贴 `sk-ant-oat...` 令牌。"
+connection.protocol_help:
+  en: "Wire API format used when talking to this upstream provider (OpenAI Responses, Chat Completions, or Anthropic Messages)."
+  zh-CN: "与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。"
+connection.bridge_help:
+  en: "Optional local loopback auth bridge for internal enterprise endpoints."
+  zh-CN: "面向内网企业级端点的可选本地回环认证桥接。"
 connection.quota_username:
   en: "Quota username"
   zh-CN: "额度用户名"
@@ -693,14 +723,14 @@ connection.cookie:
   en: "OpenCode Go cookie"
   zh-CN: "OpenCode Go Cookie"
 connection.review_model:
-  en: "Codex review model"
-  zh-CN: "Codex 审查模型"
+  en: "Auto review model"
+  zh-CN: "自动审查模型"
 connection.title_model:
   en: "Thread title model"
   zh-CN: "会话命名模型"
 connection.override_hint:
-  en: "Overrides the model Codex uses for automatic review."
-  zh-CN: "覆盖 Codex 自动审查使用的模型。"
+  en: "Overrides the model used for automatic review requests."
+  zh-CN: "覆盖自动审查请求使用的模型。"
 connection.follow_default:
   en: "Follow default"
   zh-CN: "跟随默认"
@@ -735,14 +765,14 @@ connection.remove:
   en: "Remove Provider"
   zh-CN: "删除服务商"
 connection.remove_detail:
-  en: "Removes the provider and its model selection from Codex."
-  zh-CN: "从 Codex 移除此服务商及其模型。"
+  en: "Removes the provider and its model selection from the gateway."
+  zh-CN: "从网关移除此服务商及其模型。"
 connection.remove_title:
   en: "Remove %{name}?"
   zh-CN: "删除 %{name}？"
 connection.remove_confirm:
-  en: "Its models disappear from Codex after the change is applied."
-  zh-CN: "应用后其模型将从 Codex 中消失。"
+  en: "Its models disappear from connected clients after the change is applied."
+  zh-CN: "应用后其模型将从已接入的客户端中移除。"
 connection.remove_label:
   en: "Remove provider"
   zh-CN: "删除服务商"
@@ -753,11 +783,11 @@ connection.official:
   en: "Official OpenAI"
   zh-CN: "官方 OpenAI"
 connection.official_auth:
-  en: "Signed in with Codex"
-  zh-CN: "由 Codex 登录管理"
+  en: "Signed in with OpenAI OAuth"
+  zh-CN: "由 OpenAI 官方登录管理"
 connection.official_auth_detail:
-  en: "Codex OAuth manages this connection; its settings are read-only."
-  zh-CN: "官方服务商由 Codex OAuth 管理，连接参数只读。"
+  en: "Managed by official OpenAI OAuth; connection settings are read-only."
+  zh-CN: "官方服务商由 OpenAI OAuth 管理，连接参数只读。"
 connection.ech:
   en: "ECH proxy for GPT"
   zh-CN: "ECH 代理访问 GPT"
@@ -1278,8 +1308,8 @@ settings.framework:
   en: "Framework settings"
   zh-CN: "框架设置"
 settings.model_override_off:
-  en: "Off · Codex default"
-  zh-CN: "关闭 · 使用 Codex 默认模型"
+  en: "Off · Client default"
+  zh-CN: "关闭 · 使用客户端默认模型"
 settings.backup_detail:
   en: "Backups are Base64 text, not encryption. Keep them private."
   zh-CN: "备份是 Base64 文本，并非加密，请妥善保管。"
@@ -1431,7 +1461,7 @@ cli.worker_stopped:
   en: "The CLI worker stopped unexpectedly."
   zh-CN: "CLI 工作线程意外停止。"
 models.keep_one:
-  en: "Keep at least one model in Codex"
+  en: "Keep at least one selected model"
   zh-CN: "至少保留一个已加入的模型"
 update.not_packaged:
   en: "Development builds do not update themselves. Install the release app to get updates."

@@ -28,63 +28,33 @@ pub(super) fn check_codex_integration(
     gateway_model_ids: Option<&[String]>,
     gateway_api_key: Option<&str>,
 ) -> (Vec<DoctorCheck>, Option<ManagedIntegration>) {
-    let mut checks = Vec::new();
-    let path = match resolve_codex_config_path(None) {
-        Ok(path) => path,
-        Err(error) => {
-            checks.push(
-                DoctorCheck::new(
-                    "codex_config",
-                    "Codex integration",
-                    DoctorStatus::Error,
-                    "could not resolve the Codex config path",
-                )
-                .detail(format!("{error:#}")),
-            );
-            return (checks, None);
-        }
+    let Ok(path) = resolve_codex_config_path(None) else {
+        return (Vec::new(), None);
     };
-    if !path.exists() {
-        checks.push(
-            DoctorCheck::new(
-                "codex_config",
-                "Codex integration",
-                DoctorStatus::Warning,
-                "Codex config file is missing; codex-mixin is not installed into Codex yet",
-            )
-            .detail(path.display().to_string())
-            .hint("codex-mixin connect codex --custom-only"),
-        );
-        return (checks, None);
-    }
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), None);
+        }
         Err(error) => {
-            checks.push(
-                DoctorCheck::new(
-                    "codex_config",
-                    "Codex integration",
-                    DoctorStatus::Error,
-                    "Codex config file could not be read",
-                )
-                .detail(format!("{}: {error}", path.display())),
+            return (
+                vec![
+                    DoctorCheck::new(
+                        "codex_config",
+                        "Codex integration",
+                        DoctorStatus::Error,
+                        "existing Codex config could not be read",
+                    )
+                    .detail(format!("{}: {error}", path.display())),
+                ],
+                None,
             );
-            return (checks, None);
         }
     };
     if !codex_mixin::clients::codex::document_is_managed(&raw) {
-        checks.push(
-            DoctorCheck::new(
-                "codex_config",
-                "Codex integration",
-                DoctorStatus::Warning,
-                "Codex is not using a codex-mixin managed config",
-            )
-            .detail(path.display().to_string())
-            .hint("codex-mixin connect codex --custom-only"),
-        );
-        return (checks, None);
+        return (Vec::new(), None);
     }
+    let mut checks = Vec::new();
     checks.push(
         DoctorCheck::new(
             "codex_config",

@@ -1028,6 +1028,16 @@ impl ModelsView {
     fn render_header_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let cell = |kind: Column, label: SharedString| column(kind).child(label);
+        let explained_cell =
+            |kind: Column, id: &'static str, label: SharedString, help: SharedString| {
+                column(kind).child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(label)
+                        .child(crate::widgets::help_tip(id, help, cx)),
+                )
+            };
         h_flex()
             .mx_6()
             .h_8()
@@ -1036,16 +1046,36 @@ impl ModelsView {
             .text_color(colors.table_head_foreground)
             .border_b_1()
             .border_color(colors.border)
-            .child(cell(Column::Join, t!("models.column.join").into()))
+            .child(explained_cell(
+                Column::Join,
+                "models-col-join",
+                t!("models.column.join").into(),
+                t!("models.column.join_help").into(),
+            ))
             .child(cell(Column::Order, t!("models.column.order").into()))
             .child(cell(Column::Model, t!("models.column.model").into()))
-            .child(cell(Column::Context, t!("models.column.context").into()))
+            .child(explained_cell(
+                Column::Context,
+                "models-col-context",
+                t!("models.column.context").into(),
+                t!("models.column.context_help").into(),
+            ))
             .child(cell(
                 Column::Capabilities,
                 t!("models.column.capabilities").into(),
             ))
-            .child(cell(Column::Latency, t!("models.column.ttft").into()))
-            .child(cell(Column::Speed, t!("models.column.speed").into()))
+            .child(explained_cell(
+                Column::Latency,
+                "models-col-ttft",
+                t!("models.column.ttft").into(),
+                t!("models.column.ttft_help").into(),
+            ))
+            .child(explained_cell(
+                Column::Speed,
+                "models-col-speed",
+                t!("models.column.speed").into(),
+                t!("models.column.speed_help").into(),
+            ))
     }
 
     fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {

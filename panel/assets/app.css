@@ -1955,6 +1955,62 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
 .menu-heading { padding: 5px 12px 2px; color: var(--ink-64); font-size: var(--fs-xs); font-weight: 600; }
 .menu-sep { height: 0.5px; margin: 5px 10px; background: var(--ink-16); }
 
+/* Inline `?` term help trigger and popover */
+.help-tip { display: inline-flex; align-items: center; vertical-align: middle; margin-left: 4px; }
+.help-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 1px solid var(--ink-24);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-54);
+  font: 600 10px/1 var(--font-sans);
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.help-tip-btn:hover,
+.help-tip-btn:focus-visible,
+.help-tip-btn[aria-expanded="true"] {
+  color: var(--c-ink);
+  border-color: var(--ink-54);
+  background: var(--ink-08);
+}
+.help-tip-pop {
+  max-width: 280px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--ink-16);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--material-solid) 94%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  backdrop-filter: saturate(180%) blur(24px);
+  color: var(--c-ink);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  line-height: 1.5;
+  text-align: left;
+  white-space: normal;
+}
+.help-tip-pop:popover-open {
+  display: block;
+  animation: menu-in var(--dur-spring) var(--spring) both;
+}
+@supports (position-area: block-end span-inline-end) {
+  .help-tip-pop {
+    inset: auto;
+    margin: 6px 0;
+    position-area: block-end span-inline-end;
+    justify-self: start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+.frow-title { display: inline-flex; align-items: center; gap: 2px; }
+.th-wrap { display: inline-flex; align-items: center; gap: 2px; }
+
 /* Grouped forms, as in macOS settings */
 .svc-form { display: grid; gap: 20px; max-width: 680px; width: 100%; margin: 0 auto; }
 .fgroup { display: grid; gap: 6px; }

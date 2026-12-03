@@ -83,8 +83,8 @@ impl DoctorFix {
             Self::CleanStaleGatewayMetadata => "Remove stale gateway runtime metadata",
             Self::StartGateway => "Start the gateway daemon",
             Self::FixConfigPermissions => "Tighten config file permissions to 600",
-            Self::SyncGatewayBaseUrl => "Sync the managed Codex gateway base_url",
-            Self::RefreshCodexCatalog => "Regenerate the managed model catalog",
+            Self::SyncGatewayBaseUrl => "Sync the managed client gateway base_url",
+            Self::RefreshCodexCatalog => "Regenerate the managed client model catalog",
             Self::RestartChatGptApp => "Restart the ChatGPT app to load the new config",
             Self::RestartCodexApp => "Restart the Codex app to load the new config",
         }
@@ -360,6 +360,8 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
         gateway_model_ids = ids;
     }
 
+    checks.push(check_connected_clients());
+
     let (integration_checks, managed) = check_codex_integration(
         live.as_ref(),
         gateway_model_ids.as_deref(),
@@ -417,6 +419,49 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
         },
         repairs: Vec::new(),
     })
+}
+
+fn check_connected_clients() -> DoctorCheck {
+    let (connected, errors) = crate::cli::commands::connect::agents::connected_agent_summary();
+    if !errors.is_empty() {
+        let summary = if connected.is_empty() {
+            format!("{} agent config check(s) failed to read", errors.len())
+        } else {
+            format!(
+                "{} connected agent(s) ({}); {} check(s) failed to read",
+                connected.len(),
+                connected.join(", "),
+                errors.len()
+            )
+        };
+        return DoctorCheck::new(
+            "connected_agents",
+            "Connected agents",
+            DoctorStatus::Warning,
+            summary,
+        )
+        .detail(errors.join("; "));
+    }
+    if connected.is_empty() {
+        DoctorCheck::new(
+            "connected_agents",
+            "Connected agents",
+            DoctorStatus::Ok,
+            "no agents are connected yet; the gateway works standalone via HTTP/API",
+        )
+        .hint("codex-mixin agent connect <id>")
+    } else {
+        DoctorCheck::new(
+            "connected_agents",
+            "Connected agents",
+            DoctorStatus::Ok,
+            format!(
+                "{} connected agent(s): {}",
+                connected.len(),
+                connected.join(", ")
+            ),
+        )
+    }
 }
 
 fn planned_fixes(checks: &[DoctorCheck]) -> Vec<DoctorFix> {

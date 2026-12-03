@@ -16,6 +16,9 @@ brand fill color added.
 Antigravity providers reuse `../agents/agy.svg` (and its Windows PNG
 derivative); see `../agents/ATTRIBUTION.md` for the source and license.
 
+Gemini CLI and GitHub Copilot providers reuse `../agents/gemini.svg` and
+`../agents/copilot.svg`; see `../agents/ATTRIBUTION.md` for the source and license.
+
 `custom.svg` is an original Codex Mixin asset.
 
 `aws.svg` is an original Codex Mixin asset inspired by cloud infrastructure

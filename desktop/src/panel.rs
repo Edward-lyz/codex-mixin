@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "macos")]
 use gpui_kit::WeakEntity;
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -11,11 +13,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, img, point, prelude::FluentBuilder as _, px,
-    size, svg,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds,
+    Context, ElementId, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
@@ -90,6 +92,7 @@ pub fn toggle(anchor: Option<Point<Pixels>>, cx: &mut App) {
                 .update(cx, |_, _, cx| {
                     let _ = view.update(cx, |panel, cx| {
                         panel.action_error = None;
+                        panel.open_seq = panel.open_seq.wrapping_add(1);
                         cx.notify();
                     });
                     if anchor.is_some()
@@ -202,6 +205,7 @@ pub struct StatusPanel {
     action_error: Option<SharedString>,
     authorizing_startup: bool,
     held_focus: bool,
+    open_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -246,6 +250,7 @@ impl StatusPanel {
             action_error: None,
             authorizing_startup: false,
             held_focus: window.is_window_active(),
+            open_seq: 0,
             _subscriptions: vec![observe, activation],
         }
     }
@@ -525,7 +530,7 @@ impl StatusPanel {
                             colors.muted_foreground
                         })
                         .child(summary)
-                        .when(is_error, |summary| {
+                        .when(!detail.is_empty(), |summary| {
                             summary.tooltip(move |window, cx| {
                                 Tooltip::new(detail.clone()).build(window, cx)
                             })
@@ -795,6 +800,33 @@ impl StatusPanel {
 impl Render for StatusPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let reduce_motion = cx.reduce_motion();
+        let open_seq = self.open_seq;
+        let fly_in = |section: &'static str,
+                      delay_fraction: f32,
+                      offset_px: f32,
+                      grow: bool,
+                      child: AnyElement| {
+            if reduce_motion {
+                return child;
+            }
+            v_flex()
+                .w_full()
+                .when(grow, |el| el.flex_1().min_h_0())
+                .relative()
+                .child(child)
+                .with_animation(
+                    ElementId::Name(format!("panel-fly-in-{open_seq}-{section}").into()),
+                    Animation::new(Duration::from_millis(320))
+                        .with_easing(theme::curve(theme::ENTER_CURVE)),
+                    move |el, progress| {
+                        let t =
+                            ((progress - delay_fraction) / (1.0 - delay_fraction)).clamp(0.0, 1.0);
+                        el.opacity(t).top(px(-offset_px * (1.0 - t)))
+                    },
+                )
+                .into_any_element()
+        };
         let quotas = div().id("panel-quotas").overflow_y_scroll();
         #[cfg(target_os = "macos")]
         let quotas = quotas.flex_none().max_h(MAX_QUOTA_HEIGHT);
@@ -815,9 +847,30 @@ impl Render for StatusPanel {
             .when(!cfg!(target_os = "macos"), |panel| {
                 panel.rounded_lg().border_1().border_color(colors.border)
             })
-            .child(self.render_header(cx))
-            .child(quotas.py_2().child(self.render_quotas(cx)))
-            .child(self.render_actions(cx));
+            .child(fly_in(
+                "header",
+                0.0,
+                8.0,
+                false,
+                self.render_header(cx).into_any_element(),
+            ))
+            .child(fly_in(
+                "quotas",
+                0.14,
+                12.0,
+                !cfg!(target_os = "macos"),
+                quotas
+                    .py_2()
+                    .child(self.render_quotas(cx))
+                    .into_any_element(),
+            ))
+            .child(fly_in(
+                "actions",
+                0.28,
+                14.0,
+                false,
+                self.render_actions(cx).into_any_element(),
+            ));
         let panel = div().size_full();
         #[cfg(target_os = "macos")]
         let panel = panel

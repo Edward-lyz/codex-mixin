@@ -834,7 +834,7 @@ function submitButton(label) {
 RENDERERS.home = () => {
   const status = state.snapshot.status || {};
   if (!configured()) {
-    return card(null, null, emptyState(t("还没有可用的 Provider"), t("添加第一个 Provider 后，网关即可为 Codex 等 Agent 提供模型。"), h("button", { class: "btn btn-primary", type: "button", text: t("添加 Provider"), onclick: () => { navigate("providers"); openAddProvider(); } })));
+    return card(null, null, emptyState(t("还没有可用的 Provider"), t("添加第一个 Provider 后，网关即可为已接入的客户端提供模型。"), h("button", { class: "btn btn-primary", type: "button", text: t("添加 Provider"), onclick: () => { navigate("providers"); openAddProvider(); } })));
   }
   const running = gatewayRunning();
   const counts = status.provider_counts || {};
@@ -871,7 +871,7 @@ RENDERERS.home = () => {
         { class: "grid grid-3" },
         metricCard("Providers", counts.total, t("{0} 健康 · {1} 降级 · {2} 停用", str(counts.healthy, 0), str(counts.degraded, 0), str(counts.disabled, 0))),
         metricCard(t("可用模型"), (state.snapshot.models || []).length),
-        metricCard(t("Codex 接入"), codexModeLabel(state.snapshot.codex_install_mode)),
+        metricCard(t("网关访问"), state.snapshot.gateway_auth_configured ? t("已启用密钥") : t("本机开放"), status.bind || state.snapshot.gateway_bind || ""),
       ),
     ),
     usageCard(),
@@ -897,12 +897,6 @@ function exposureNotice() {
 
 function metricCard(label, value, sub) {
   return h("div", { class: "card card-tight metric" }, h("span", { class: "metric-label", text: label }), h("span", { class: "metric-value", text: typeof value === "number" ? compact(value) : str(value) }), sub ? h("span", { class: "metric-sub", text: sub }) : null);
-}
-
-function codexModeLabel(mode) {
-  if (mode === "codex_oauth_proxy" || mode === "oauth_proxy") return t("官方账号 + 自定义");
-  if (mode === "custom_only") return t("仅自定义");
-  return mode ? String(mode) : t("未接入");
 }
 
 async function copyText(text) {
@@ -1594,7 +1588,7 @@ function providerProtocols() {
 function providerDefinition(id) {
   const definition = providerCatalog().presets.find((preset) => preset.id === id);
   if (!definition) throw new Error(`CLI provider catalog does not describe ${id}`);
-  if (!["api_key", "local_oauth", "aws_sigv4"].includes(definition.auth_mode)
+  if (!["api_key", "local_oauth", "aws_sigv4", "local_session"].includes(definition.auth_mode)
       || ["api_key_required", "custom_endpoint", "quota_username_required", "quota_credentials_required"]
         .some((flag) => typeof definition[flag] !== "boolean")) {
     throw new Error(`CLI provider catalog contains an invalid definition for ${id}`);
@@ -1746,6 +1740,25 @@ function popoverMenu(label, items, buttonClass = "btn btn-ghost btn-icon") {
     if (open && menu.isConnected) menu.querySelector(".menu-item:not(:disabled)")?.focus();
   });
   return h("div", { class: "menu-anchor" }, button, menu);
+}
+
+// Clickable `?` icon that opens an explanatory native popover for technical terms.
+function helpTip(text) {
+  const button = h("button", {
+    class: "help-tip-btn",
+    type: "button",
+    "aria-label": t("查看说明"),
+    "aria-expanded": "false",
+    title: text,
+    text: "?",
+  });
+  const pop = h("div", { class: "help-tip-pop", role: "note", popover: "auto", text });
+  button.popoverTargetElement = pop;
+  button.addEventListener("click", (event) => event.stopPropagation());
+  pop.addEventListener("toggle", (event) => {
+    button.setAttribute("aria-expanded", String(event.newState === "open"));
+  });
+  return h("span", { class: "help-tip" }, button, pop);
 }
 
 function serviceList(providers, selected) {
@@ -2033,7 +2046,7 @@ function modelsTab(provider) {
   const filterLabels = { all: t("全部"), selected: t("已加入"), new: t("新增"), attention: t("需处理") };
   const filter = popoverMenu(t("筛选"), [
     ["all", t("全部模型")],
-    ["selected", t("已加入 Codex")],
+    ["selected", t("已加入")],
     ["new", t("新增")],
     ["attention", t("需要处理")],
   ].map(([value, label]) => ({ label, checked: svc.filter === value, run: () => { svc.filter = value; render({ animate: false }); } })), "btn btn-ghost btn-sm");
@@ -2083,17 +2096,27 @@ function modelsTab(provider) {
       })()
     : null;
 
-  const columns = [["selected", t("是否加入")], ["order", t("顺序")], ["model", t("模型")], ["ttft", t("首 Token")], ["tps", t("生成速度")], ["context", t("上下文")], ...(showRatio ? [["ratio", t("倍率")]] : []), ["caps", t("能力")]];
-  const head = h("tr", null, ...columns.map(([key, label]) => {
+  const columns = [
+    ["selected", t("是否加入"), t("勾选后的模型会通过本地网关提供给所有已接入的客户端。")],
+    ["order", t("顺序")],
+    ["model", t("模型")],
+    ["ttft", t("首 Token"), t("首字延迟（TTFT）：从发起请求到收到首个流式 Token 的耗时。")],
+    ["tps", t("生成速度"), t("持续输出生成速率，单位为每秒 Token 数（tok/s）。")],
+    ["context", t("上下文"), t("该模型单次对话支持的最大上下文窗口（输入与输出 Token 总量）。")],
+    ...(showRatio ? [["ratio", t("倍率")]] : []),
+    ["caps", t("能力")],
+  ];
+  const head = h("tr", null, ...columns.map(([key, label, help]) => {
     if (key === "caps" || key === "order") return h("th", { scope: "col", text: label });
     const active = svc.sort.key === key;
+    const sortButton = h("button", { class: `th-sort ${active ? "is-active" : ""}`.trim(), type: "button", text: `${label}${active ? (svc.sort.reversed ? " \u2191" : " \u2193") : ""}`, onclick: () => { svc.sort = { key, reversed: active ? !svc.sort.reversed : false }; render({ animate: false }); } });
     return h("th", { scope: "col", class: key === "model" ? null : "r", "aria-sort": active ? (svc.sort.reversed ? "descending" : "ascending") : "none" },
-      h("button", { class: `th-sort ${active ? "is-active" : ""}`.trim(), type: "button", text: `${label}${active ? (svc.sort.reversed ? " \u2191" : " \u2193") : ""}`, onclick: () => { svc.sort = { key, reversed: active ? !svc.sort.reversed : false }; render({ animate: false }); } }));
+      help ? h("span", { class: "th-wrap" }, sortButton, helpTip(help)) : sortButton);
   }));
   const ordered = selectedModelIds(provider);
   let dragged = null;
   const body = h("tbody", null, ...rows.map((row) => {
-    const check = h("input", { class: "check", type: "checkbox", checked: row.selected, "aria-label": t("将 {0} 加入 Codex", row.model.id) });
+    const check = h("input", { class: "check", type: "checkbox", checked: row.selected, "aria-label": t("将 {0} 加入网关目录", row.model.id) });
     check.addEventListener("change", () => {
       if (check.checked) draft.models.add(row.model.id);
       else draft.models.delete(row.model.id);
@@ -2176,14 +2199,14 @@ async function saveModels(provider, button) {
     toast("bad", t("至少选择一个模型"), t("客户端需要至少一个可路由模型。"));
     return;
   }
-  const result = await runAction(button, "provider_select", params, { ok: t("模型选择已保存，Codex 模型目录已更新") });
+  const result = await runAction(button, "provider_select", params, { ok: t("模型选择已保存，模型目录已更新") });
   if (!result) return;
   delete svc.drafts[provider.id];
   render({ animate: false });
 }
 // macOS-style grouped form row: label on the left, control on the right.
-function formRow(label, control, hint) {
-  return h("div", { class: "frow" }, h("div", { class: "frow-label" }, h("span", { text: label }), hint ? h("span", { class: "frow-hint", text: hint }) : null), h("div", { class: "frow-control" }, control));
+function formRow(label, control, hint, help) {
+  return h("div", { class: "frow" }, h("div", { class: "frow-label" }, h("span", { class: "frow-title" }, h("span", { text: label }), help ? helpTip(help) : null), hint ? h("span", { class: "frow-hint", text: hint }) : null), h("div", { class: "frow-control" }, control));
 }
 
 function formGroup(title, ...rows) {
@@ -2204,7 +2227,7 @@ function clearButton(label, provider, options, okText) {
 
 function connectionTab(provider) {
   if (provider.kind === "official") {
-    return h("div", { class: "notice notice-quiet" }, h("span", { class: "dot notice-mark", "aria-hidden": "true" }), h("div", { text: t("此服务商由 Codex 官方 OAuth 登录管理，不能在这里修改连接参数。") }));
+    return h("div", { class: "notice notice-quiet" }, h("span", { class: "dot notice-mark", "aria-hidden": "true" }), h("div", { text: t("此服务商由 OpenAI 官方 OAuth 登录管理，不能在这里修改连接参数。") }));
   }
   const preset = provider.preset_id || "custom";
   const definition = providerDefinition(preset);
@@ -2218,7 +2241,7 @@ function connectionTab(provider) {
     connection.push(
       formRow(t("站点名称"), inlineInput("display_name", provider.display_name)),
       formRow(t("API 地址"), inlineInput("base_url", provider.base_url, { placeholder: "https://api.example.com/v1", inputmode: "url" }), t("填写到版本前缀，例如 /v1")),
-      formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), provider.protocol || providerCatalog().default_protocol)),
+      formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), provider.protocol || providerCatalog().default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
       formRow(t("官网地址"), inlineInput("website_url", provider.website_url, { inputmode: "url" })),
     );
   }
@@ -2230,8 +2253,9 @@ function connectionTab(provider) {
       formRow("Session Token", h("div", { class: "card-actions" }, inlineSecret("aws_session_token", provider.aws_session_token_configured), provider.aws_session_token_configured ? clearButton(t("清除 Session Token"), provider, { clear_aws_session_token: true }, t("Session Token 已清除")) : null)),
     );
     if (provider.aws_sigv4_configured) connection.push(formRow(t("已保存的 AWS 凭据"), clearButton(t("清除 AWS 凭据"), provider, { clear_aws_credentials: true }, t("AWS 凭据已清除"))));
-  } else {
-    connection.push(formRow(t("API 密钥"), h("div", { class: "card-actions" }, inlineSecret("key", provider.api_key_configured), provider.api_key_configured ? clearButton(t("清除密钥"), provider, { clear_key: true }, t("密钥已清除")) : null)));
+  } else if (definition.auth_mode !== "local_oauth" || preset === "agy") {
+    const keyLabel = preset === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
+    connection.push(formRow(keyLabel, h("div", { class: "card-actions" }, inlineSecret("key", provider.api_key_configured), provider.api_key_configured ? clearButton(t("清除密钥"), provider, { clear_key: true }, t("密钥已清除")) : null)));
   }
   const groups = [formGroup(t("连接配置"), ...connection)];
   if (definition.quota_username_required) groups.push(formGroup(t("百度额度"), formRow(t("额度用户名"), inlineInput("quota_username", provider.quota_username, { placeholder: t("Baidu OneAPI 额度接口必填") }))));
@@ -2244,7 +2268,7 @@ function connectionTab(provider) {
   const advanced = [];
   if (definition.quota_username_required) {
     advanced.push(
-      formRow(t("认证桥接"), selectControl("baidu_auth_bridge", [["disabled", t("关闭（默认）")], ["ducx_loopback", t("DUCX 核心（loopback）")]], provider.baidu_auth_bridge || "disabled")),
+      formRow(t("认证桥接"), selectControl("baidu_auth_bridge", [["disabled", t("关闭（默认）")], ["ducx_loopback", t("DUCX 核心（loopback）")]], provider.baidu_auth_bridge || "disabled"), null, t("面向内网企业级端点的可选本地回环认证桥接。")),
       formRow(t("上报 AI 代码使用数据"), h("input", { class: "switch", type: "checkbox", role: "switch", name: "baidu_code_report", checked: Boolean(provider.baidu_code_report), "aria-label": t("上报 AI 代码使用数据") })),
     );
   }
@@ -2304,12 +2328,13 @@ function connectionChanges(provider, values) {
 function openAddProvider() {
   const catalog = providerCatalog();
   const preset = selectControl("preset", catalog.presets.map((entry) => [entry.id, entry.display_name]), catalog.default_preset);
+  const deviceCodeSwitch = h("input", { class: "switch", type: "checkbox", role: "switch", name: "device_code", "aria-label": t("使用 Device Code 登录") });
   const rows = {
     id: formRow(t("服务商 ID"), inlineInput("id", "", { placeholder: t("可选，默认按预设生成") })),
     key: formRow(t("API 密钥"), inlineSecret("key", false)),
     display: formRow(t("站点名称"), inlineInput("display_name", "")),
     base: formRow(t("API 地址"), inlineInput("base_url", "", { placeholder: "https://api.example.com/v1", inputmode: "url" })),
-    protocol: formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), catalog.default_protocol)),
+    protocol: formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), catalog.default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
     website: formRow(t("官网地址"), inlineInput("website_url", "", { inputmode: "url" })),
     quota: formRow(t("额度用户名"), inlineInput("quota_username", "", { placeholder: t("Baidu OneAPI 额度接口必填") })),
     workspace: formRow(t("工作区 ID"), inlineInput("quota_workspace_id", "", { placeholder: t("例如：wrk_abc123") })),
@@ -2318,6 +2343,7 @@ function openAddProvider() {
     awsId: formRow("Access Key ID", inlineSecret("aws_access_key_id", false)),
     awsSecret: formRow("Secret Access Key", inlineSecret("aws_secret_access_key", false)),
     awsToken: formRow("Session Token", inlineSecret("aws_session_token", false)),
+    deviceCode: formRow(t("使用 Device Code 登录"), deviceCodeSwitch, null, t("使用一次性验证码完成授权，无需本地回调端口，适合无头服务器或 SSH 远端环境。")),
     timeout: formRow(t("OAuth 授权超时（秒）"), inlineInput("oauth_timeout_seconds", catalog.oauth_timeout_seconds ?? "", { inputmode: "numeric" })),
   };
   let pending = false;
@@ -2329,9 +2355,13 @@ function openAddProvider() {
       for (const name of ["region", "awsId", "awsSecret", "awsToken"]) show.add(name);
     } else if (definition.auth_mode === "local_oauth") show.add("timeout");
     else show.add("key");
+    if (definition.browser_oauth) show.add("timeout");
+    if (definition.id === "openai") show.add("deviceCode");
     if (definition.custom_endpoint) for (const name of ["display", "base", "protocol", "website"]) show.add(name);
     if (definition.quota_username_required) show.add("quota");
     if (definition.quota_credentials_required) for (const name of ["workspace", "cookie"]) show.add(name);
+    const keyTitle = rows.key.querySelector(".frow-title > span");
+    if (keyTitle) keyTitle.textContent = definition.id === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
     const required = new Set();
     if (definition.api_key_required) required.add("key");
     if (definition.custom_endpoint) for (const name of ["display", "base"]) required.add(name);
@@ -2342,9 +2372,18 @@ function openAddProvider() {
       row.hidden = !show.has(name);
       row.querySelector("input, select").required = required.has(name);
     }
-    hint.hidden = definition.auth_mode !== "local_oauth";
+    const interactiveOauth = definition.auth_mode === "local_oauth" || definition.browser_oauth;
+    hint.hidden = !interactiveOauth;
+    if (definition.id === "copilot" || (definition.id === "openai" && deviceCodeSwitch.checked)) {
+      hint.textContent = t("验证链接与一次性授权码会显示在执行输出中，在任意浏览器完成确认即可。");
+    } else if (definition.id === "claude-code") {
+      hint.textContent = t("留空设置令牌将自动通过浏览器运行 claude auth login --claudeai 登录，也可直接粘贴 sk-ant-oat... 令牌。");
+    } else {
+      hint.textContent = t("点击新增后将在浏览器授权。关闭网页不会回传取消，可在此取消等待；超过时限会自动结束。");
+    }
   };
   preset.querySelector("select").addEventListener("change", sync);
+  deviceCodeSwitch.addEventListener("change", sync);
   sync();
   const form = h("form", { class: "svc-form", autocomplete: "off" }, formGroup(null, formRow(t("预设"), preset), hint, ...Object.values(rows)), h("div", { class: "form-actions" }, h("button", { class: "btn btn-ghost", type: "button", text: t("取消"), onclick: closeSheet }), submitButton(t("新增服务商"))));
   form.addEventListener("submit", async (event) => {
@@ -2355,6 +2394,7 @@ function openAddProvider() {
       if (name === "preset" || !value || form.elements[name].closest(".frow")?.hidden) continue;
       options[name] = value;
     }
+    if (values.preset === "claude-code" && options.key) delete options.oauth_timeout_seconds;
     if (options.protocol) options.api_path = providerProtocols().find(([id]) => id === options.protocol)?.[2];
     pending = true;
     const result = await runAction(event.submitter, "provider_add", { preset: values.preset, options }, { ok: t("服务商已添加，模型列表已刷新") });
@@ -2784,7 +2824,7 @@ function routeNameField(route, optional) {
   const entry = h("span", { class: "field-hint" });
   const show = () => {
     const name = (route.id || "").trim();
-    entry.textContent = t("Codex 中选择的模型：{0}", !name && optional ? route.source : ROUTE_PREFIX + name);
+    entry.textContent = t("客户端中选择的模型：{0}", !name && optional ? route.source : ROUTE_PREFIX + name);
   };
   show();
   const input = textInput("route_name", route.id || "", { placeholder: optional ? t("可选；留空则直接接管原模型") : "" });
@@ -2800,8 +2840,8 @@ function fusionAdvanced(route) {
     h("div", { class: "form-row" },
       number("min_successful", t("最少成功 Panel"), route.min_successful ?? 1, { min: "1", max: String(MAX_PANELS), step: "1" }, (value) => { route.min_successful = Number(value); }),
       number("timeout", t("单模型超时（秒）"), (route.timeout_ms ?? 300000) / 1000, { min: "1", step: "1" }, (value) => { route.timeout_ms = Math.round(Number(value) * 1000); })),
-    check(t("在回答中显示 Panel / Judge 中间结果"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }),
-    check(t("允许 Panel 使用进程内只读工具"), route.panel_tools?.enabled !== false, (value) => { route.panel_tools = { max_rounds: 16, max_calls_per_model: 64, ...route.panel_tools, enabled: value }; }));
+    h("div", { class: "frow-title" }, check(t("在回答中显示 Panel / Judge 中间结果"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }), helpTip(t("Fusion 路由会先由多个 Panel 模型并行给出观点，再由 Judge 模型综合最终结论。"))),
+    h("div", { class: "frow-title" }, check(t("允许 Panel 使用进程内只读工具"), route.panel_tools?.enabled !== false, (value) => { route.panel_tools = { max_rounds: 16, max_calls_per_model: 64, ...route.panel_tools, enabled: value }; }), helpTip(t("允许参与 Fusion 讨论的 Panel 模型在安全只读模式下查阅工作区上下文。"))));
 }
 
 // Same checks as the native shells; the CLI validates again on save.
@@ -3502,9 +3542,9 @@ RENDERERS.plugins = () => {
 function frameworkSettingsCard() {
   const providers = configuredProviders();
   const rows = [
-    [t("Codex 审查模型覆盖"), "auto_review_model", "clear_auto_review_model"],
-    [t("Codex 会话命名模型覆盖"), "codex_thread_title_model", "clear_codex_thread_title_model"],
-  ].map(([label, flag, clearFlag]) => {
+    [t("自动审查模型覆盖"), "auto_review_model", "clear_auto_review_model", t("拦截自动审查请求并改用此处指定的模型处理。")],
+    [t("会话命名模型覆盖"), "codex_thread_title_model", "clear_codex_thread_title_model", t("拦截自动生成会话标题的请求并改用此处指定的轻量模型。")],
+  ].map(([label, flag, clearFlag, help]) => {
     const owner = providers.find((provider) => provider[flag]);
     const choices = [];
     for (const provider of providers) {
@@ -3513,9 +3553,9 @@ function frameworkSettingsCard() {
       for (const model of models) choices.push({ provider, model });
     }
     const current = choices.findIndex(({ provider, model }) => provider === owner && model === owner[flag]);
-    const options = [["", t("关闭 · 使用 Codex 默认模型")], ...choices.map(({ provider, model }, index) => [String(index), `${provider.display_name} / ${model}`])];
+    const options = [["", t("关闭 · 使用客户端默认模型")], ...choices.map(({ provider, model }, index) => [String(index), `${provider.display_name} / ${model}`])];
     const control = selectControl(flag, options, current < 0 ? "" : String(current));
-    const form = h("form", { class: "svc-form" }, formRow(label, control), h("div", { class: "form-actions" }, submitButton(t("应用更改"))));
+    const form = h("form", { class: "svc-form" }, formRow(label, control, null, help), h("div", { class: "form-actions" }, submitButton(t("应用更改"))));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const value = formValues(form)[flag];
@@ -3537,7 +3577,7 @@ RENDERERS.system = () => {
   const maintenance = [
     [t("检查更新"), t("下载并安装最新版本的 Codex Mixin"), actionButton(t("更新"), "update", null, { ok: t("更新完成") })],
     [t("快速修复"), t("运行诊断并自动修复可修复的问题"), actionButton(t("修复"), "doctor_fix", null, { ok: t("修复完成") })],
-    [t("刷新 Codex 模型目录"), t("重新生成 Codex 可见的模型列表"), actionButton(t("刷新"), "refresh_codex_catalog", null, { ok: t("模型目录已刷新") })],
+    [t("刷新模型目录"), t("重新生成已接入客户端可见的模型列表"), actionButton(t("刷新"), "refresh_codex_catalog", null, { ok: t("模型目录已刷新") })],
     [t("停止并恢复客户端"), t("停止网关，并把已接入的客户端恢复为原始配置"), actionButton(t("停止并恢复"), "service_stop_restore_clients", null, { ok: t("已停止并恢复"), confirm: [t("停止网关并恢复客户端？"), t("所有客户端将不再经过 Codex Mixin，需要时可重新接入。"), t("停止并恢复")] }, "btn-danger")],
     [t("语言"), t("界面显示语言"), h("div", { class: "select-wrap" }, h("select", { class: "select select-sm", "aria-label": t("语言"), onchange: (event) => setLang(event.target.value) },
       ...[["auto", t("跟随浏览器")], ["zh", "中文"], ["en", "English"]].map(([value, text]) => h("option", { value, text, selected: value === savedLang() }))))],

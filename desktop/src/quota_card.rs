@@ -57,7 +57,7 @@ pub struct ProviderMiniSeries {
     pub daily_7d: Vec<MiniActivityBar>,
 }
 
-const TEMPLATE_PROVIDER_ICONS: &[&str] = &["openai", "baidu", "custom"];
+const TEMPLATE_PROVIDER_ICONS: &[&str] = &["openai", "baidu", "custom", "copilot"];
 
 fn provider_glyph(icon: &str, size_px: f32, cx: &App) -> AnyElement {
     let path = provider_icon_path(icon);
