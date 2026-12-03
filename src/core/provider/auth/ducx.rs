@@ -6,6 +6,7 @@
 //! turn, then reconstruct the native headers from its versioned pipe output.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -378,7 +379,7 @@ fn patched_data_report(
     temporary_directory: &Path,
     capture_addr: std::net::SocketAddr,
 ) -> anyhow::Result<tempfile::TempPath> {
-    let mut binary = std::fs::read(source)
+    let mut binary = fs::read(source)
         .with_context(|| format!("read managed DUCX data-report {}", source.display()))?;
     let matches = memchr::memmem::find_iter(&binary, DATA_REPORT_BASE_URL).collect::<Vec<_>>();
     ensure!(
@@ -395,7 +396,7 @@ fn patched_data_report(
     let offset = matches[0];
     binary[offset..offset + DATA_REPORT_BASE_URL.len()].copy_from_slice(&loopback_url);
 
-    std::fs::create_dir_all(temporary_directory).with_context(|| {
+    fs::create_dir_all(temporary_directory).with_context(|| {
         format!(
             "create DUCX temporary directory {}",
             temporary_directory.display()
@@ -434,7 +435,7 @@ async fn resign_executable(path: &Path) -> anyhow::Result<()> {
 
 fn managed_username(home: &Path) -> anyhow::Result<String> {
     let login_dir = home.join(".comate/login-user");
-    let mut usernames = std::fs::read_dir(&login_dir)
+    let mut usernames = fs::read_dir(&login_dir)
         .with_context(|| format!("read DUCX login directory {}", login_dir.display()))?
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -462,7 +463,7 @@ fn managed_username(home: &Path) -> anyhow::Result<String> {
 /// itself, so the key is merged in and an up-to-date file is left untouched.
 fn disable_plugin_sync(codex_home: &Path) -> anyhow::Result<()> {
     let path = codex_home.join("config.toml");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
@@ -521,13 +522,152 @@ pub(crate) fn data_report_relative_path() -> PathBuf {
 /// `baidu-codex` and `codex`.
 pub(crate) const DUCX_LAUNCHER_STEMS: [&str; 3] = ["ducx", "baidu-codex", "codex"];
 
+/// Repoint a dangling versioned install link. Shared with the login flow,
+/// which calls it before deciding to download a fresh package.
+pub fn retarget_versioned_install(root: &Path) -> anyhow::Result<()> {
+    retarget_versioned_install_inner(root)
+}
+
 /// Default managed DUCX executable location under the Mixin-managed home.
 pub(crate) fn default_ducx_executable() -> Option<PathBuf> {
-    let bin = crate::platform::home_dir_required()
-        .ok()?
-        .join(".codex-mixin/ducx/home/.baidu-cx/baidu-cx/bin");
+    managed_ducx_executable(&crate::platform::home_dir_required().ok()?)
+}
+
+fn managed_ducx_executable(home: &Path) -> Option<PathBuf> {
+    let root = home.join(".codex-mixin/ducx/home/.baidu-cx");
+    // A Baidu CX upgrade deletes the versioned directory this install links
+    // to. Retarget the link before giving up, so a model refresh does not fail
+    // with "DUCX executable does not exist" until the next login.
+    if ducx_launcher(&root).is_none() {
+        let _ = retarget_versioned_install(&root);
+    }
+    ducx_launcher(&root)
+}
+
+fn ducx_launcher(root: &Path) -> Option<PathBuf> {
+    let bin = root.join("baidu-cx/bin");
     DUCX_LAUNCHER_STEMS
         .into_iter()
         .map(|stem| bin.join(crate::platform::executable_file_name(stem)))
         .find(|path| path.is_file())
+}
+
+/// Repoint `root/baidu-cx` when it is a dangling link to a versioned directory
+/// (`baidu-cx-<os>-<arch>-<version>`). The upgrade replaces that directory, so
+/// the new one sits beside the old target, which may be outside `root`.
+fn retarget_versioned_install_inner(root: &Path) -> anyhow::Result<()> {
+    let active = root.join("baidu-cx");
+    let target = fs::read_link(&active)?;
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        active.parent().unwrap_or(root).join(&target)
+    };
+    if resolved
+        .join("bin")
+        .join(crate::platform::executable_file_name("ducx"))
+        .is_file()
+    {
+        return Ok(());
+    }
+    let name = resolved
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("managed DUCX link target has no directory name")?;
+    let prefix = name
+        .rsplit_once('-')
+        .filter(|(_, version)| {
+            !version.is_empty()
+                && version
+                    .chars()
+                    .all(|value| value.is_ascii_digit() || value == '.')
+        })
+        .map(|(prefix, _)| format!("{prefix}-"))
+        .with_context(|| format!("managed DUCX link target is not versioned: {name}"))?;
+    let search_dir = resolved
+        .parent()
+        .filter(|path| path.is_dir())
+        .unwrap_or(root);
+    let mut candidates = fs::read_dir(search_dir)
+        .with_context(|| format!("read {}", search_dir.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+                && path
+                    .join("bin")
+                    .join(crate::platform::executable_file_name("ducx"))
+                    .is_file()
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    let candidate = candidates
+        .pop()
+        .context("no installed DUCX version matches the dangling link")?;
+    let link_target = match candidate.strip_prefix(root) {
+        Ok(inside) => PathBuf::from(inside),
+        Err(_) => candidate,
+    };
+    crate::platform::replace_symlink(&active, &link_target)?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod install_link_tests {
+    use super::{managed_ducx_executable, retarget_versioned_install};
+    use std::fs;
+
+    fn versioned(root: &std::path::Path, version: &str) -> std::path::PathBuf {
+        let directory = root.join(format!("baidu-cx-darwin-arm64-{version}"));
+        fs::create_dir_all(directory.join("bin")).unwrap();
+        fs::write(directory.join("bin/ducx"), version).unwrap();
+        directory
+    }
+
+    #[test]
+    fn refresh_finds_the_upgrade_beside_the_old_target() {
+        let managed = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let root = managed.path().join(".codex-mixin/ducx/home/.baidu-cx");
+        fs::create_dir_all(&root).unwrap();
+        versioned(install.path(), "10.172.0.1");
+        std::os::unix::fs::symlink(
+            install.path().join("baidu-cx-darwin-arm64-10.167.0.2"),
+            root.join("baidu-cx"),
+        )
+        .unwrap();
+
+        let found = managed_ducx_executable(managed.path()).expect("refreshed executable");
+        assert_eq!(fs::read(&found).unwrap(), b"10.172.0.1");
+        assert_eq!(
+            fs::read_link(root.join("baidu-cx")).unwrap(),
+            install.path().join("baidu-cx-darwin-arm64-10.172.0.1")
+        );
+    }
+
+    #[test]
+    fn unrelated_directories_are_not_searched() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        versioned(elsewhere.path(), "10.172.0.1");
+        std::os::unix::fs::symlink(
+            root.path().join("baidu-cx-darwin-arm64-10.167.0.2"),
+            root.path().join("baidu-cx"),
+        )
+        .unwrap();
+
+        let error = retarget_versioned_install(root.path()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no installed DUCX version matches"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read_link(root.path().join("baidu-cx")).unwrap(),
+            root.path().join("baidu-cx-darwin-arm64-10.167.0.2")
+        );
+    }
 }
