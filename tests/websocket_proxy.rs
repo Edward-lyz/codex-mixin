@@ -51,6 +51,29 @@ async fn official_websocket_uses_http_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn official_websocket_uses_http_proxy_after_ech_fallback() {
+    let (official_url, official_connections) = spawn_official_mock().await;
+    let (proxy_url, proxy_connects) = spawn_connect_proxy().await;
+    let proxy_url_for_env = proxy_url.clone();
+    let (gateway_url, _codex_home) =
+        spawn_gateway_after_ech_fallback(official_url, move |name| match name {
+            "HTTP_PROXY" | "HTTPS_PROXY" => Some(proxy_url_for_env.clone()),
+            _ => None,
+        })
+        .await;
+
+    let frames = complete_official_ws_turn(&gateway_url).await;
+
+    assert!(
+        frames
+            .join("\n")
+            .contains("\"type\":\"response.completed\"")
+    );
+    assert_eq!(official_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_connects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn official_websocket_honors_no_proxy() {
     let (official_url, official_connections) = spawn_official_mock().await;
     let (proxy_url, proxy_connects) = spawn_connect_proxy().await;
@@ -186,6 +209,26 @@ async fn spawn_gateway_with_env(
     official_url: String,
     env_lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
 ) -> (String, tempfile::TempDir) {
+    spawn_gateway(official_url, None, env_lookup).await
+}
+
+async fn spawn_gateway_after_ech_fallback(
+    official_url: String,
+    env_lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> (String, tempfile::TempDir) {
+    spawn_gateway(
+        official_url,
+        Some("official endpoint returned HTTP 403"),
+        env_lookup,
+    )
+    .await
+}
+
+async fn spawn_gateway(
+    official_url: String,
+    official_ech_fallback_reason: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> (String, tempfile::TempDir) {
     let codex_home = tempfile::tempdir().unwrap();
     let auth_path = codex_home.path().join("auth.json");
     std::fs::write(
@@ -193,7 +236,8 @@ async fn spawn_gateway_with_env(
         r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
     )
     .unwrap();
-    let config = test_config(format!("{official_url}/v1/responses"), auth_path);
+    let mut config = test_config(format!("{official_url}/v1/responses"), auth_path);
+    config.official_ech_fallback_reason = official_ech_fallback_reason.map(str::to_owned);
     let state = AppState::with_env_lookup(config, env_lookup).unwrap();
     (spawn_router(router(state)).await, codex_home)
 }

@@ -43,9 +43,11 @@ where
         tokio_tungstenite_proxy::client_async(request, MaybeTlsStream::Rustls(tls))
             .await?
             .0
-    } else if upstream.official_is_direct() {
-        connect_upstream_websocket(request, &ProxySelection::default()).await?
     } else {
+        // After an ECH failure the official path returns to the ordinary
+        // network policy (environment, then system static proxy, then direct),
+        // matching `official_default_client`. Passing an empty selection here
+        // forced a direct WebSocket even when HTTPS_PROXY was set.
         connect_upstream_websocket(request, proxy_env).await?
     };
     log_official_websocket(
