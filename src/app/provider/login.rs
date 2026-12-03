@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::config::{PendingOAuthWrite, StoredGatewayConfig, mutate_stored_config_with_credential};
+use crate::config::{
+    CommitStepError, PendingOAuthWrite, StoredGatewayConfig, mutate_stored_config_and_then,
+    mutate_stored_config_with_credential, mutate_stored_config_with_credential_and_then,
+};
 use crate::provider::{
     DefaultOpenAiAccount, LegacyDefaultAccount, OAuthCredentialSource, ProviderDefinition,
     ProviderOAuthBinding, ProviderPreset, allocate_default_provider_id, default_openai_instance,
@@ -323,23 +326,29 @@ async fn authorize_owned_account(
     let existing = existing.cloned();
     let credential_path = path.clone();
     tokio::task::spawn_blocking(move || {
-        mutate_stored_config_with_credential(
+        mutate_stored_config_with_credential_and_then(
             PendingOAuthWrite {
                 path: credential_path,
                 bytes,
             },
             |config| finish_named_login(config, existing.as_ref(), draft),
+            |()| crate::provider::local_oauth::set_preset_ignored(preset.as_str(), false),
         )
     })
     .await
     .context("join OAuth credential commit")?
-    .map_err(|source| super::super::error::OperationError::BeforeCommit { source })?;
+    .map_err(|error| match error {
+        CommitStepError::BeforeCommit(source) => {
+            super::super::error::OperationError::BeforeCommit { source }
+        }
+        CommitStepError::AfterCommit(source) => super::super::error::OperationError::AfterCommit {
+            stage: "discovered login ignore list",
+            source,
+        },
+    })?;
     if preset == ProviderPreset::Agy {
         crate::provider::auth::agy::invalidate_agy_cache(&path).await;
     }
-    super::after_provider_commit("discovered login ignore list", || {
-        crate::provider::local_oauth::set_preset_ignored(preset.as_str(), false)
-    })?;
     super::invalidate_provider_caches()?;
     Ok(())
 }
@@ -356,13 +365,24 @@ async fn authorize_claude_code(
         .or(existing)
         .context("a Claude Code provider instance is required")?;
     crate::provider::auth::claude_code::login_claude_code(&provider.id, timeout, show_url).await?;
-    crate::config::mutate_stored_config(|config| finish_named_login(config, existing, draft))
-        .map_err(|source| super::super::error::OperationError::AfterCommit {
+    mutate_stored_config_and_then(
+        |config| finish_named_login(config, existing, draft),
+        |()| {
+            crate::provider::local_oauth::set_preset_ignored(
+                ProviderPreset::ClaudeCode.as_str(),
+                false,
+            )
+        },
+    )
+    .map_err(|error| match error {
+        CommitStepError::BeforeCommit(source) => super::super::error::OperationError::AfterCommit {
             stage: "OAuth provider configuration",
             source,
-        })?;
-    super::after_provider_commit("discovered login ignore list", || {
-        crate::provider::local_oauth::set_preset_ignored(ProviderPreset::ClaudeCode.as_str(), false)
+        },
+        CommitStepError::AfterCommit(source) => super::super::error::OperationError::AfterCommit {
+            stage: "discovered login ignore list",
+            source,
+        },
     })?;
     super::invalidate_provider_caches()?;
     Ok(())

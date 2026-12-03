@@ -28,6 +28,11 @@ const AUTO_PRESETS: [ProviderPreset; 5] = [
     ProviderPreset::Copilot,
 ];
 
+/// Whether `preset` participates in automatic local OAuth discovery.
+pub fn is_auto_preset(preset: ProviderPreset) -> bool {
+    AUTO_PRESETS.contains(&preset)
+}
+
 /// Where the supported logins and the ignore list live; injectable for tests.
 #[derive(Clone, Debug)]
 pub(crate) struct Locations {
@@ -102,6 +107,41 @@ pub(crate) fn inspect(preset: ProviderPreset, at: &Locations) -> Option<LocalCre
 fn inspect_gemini_cli(path: &Path) -> Option<LocalCredential> {
     if !super::auth::gemini_cli::local_oauth_ready(path) {
         return None;
+    }
+    if let Some(dir) = path.parent() {
+        let accounts_path = dir.join("google_accounts.json");
+        if let Some(accounts) = read_json(&accounts_path)
+            && let Some(active) = accounts.get("active")
+        {
+            let logged_out =
+                active.is_null() || active.as_str().is_some_and(|value| value.trim().is_empty());
+            let has_prior_accounts = accounts
+                .get("old")
+                .and_then(Value::as_array)
+                .is_some_and(|old| !old.is_empty());
+            let accounts_newer_than_creds = std::fs::metadata(&accounts_path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .zip(
+                    std::fs::metadata(path)
+                        .and_then(|meta| meta.modified())
+                        .ok(),
+                )
+                .is_some_and(|(accounts_mtime, creds_mtime)| accounts_mtime > creds_mtime);
+            if logged_out && has_prior_accounts && accounts_newer_than_creds {
+                return None;
+            }
+        }
+        if let Some(settings) = read_json(&dir.join("settings.json"))
+            && let Some(selected) = settings
+                .pointer("/security/auth/selectedType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            && selected != "oauth-personal"
+        {
+            return None;
+        }
     }
     let document = read_json(path)?;
     let identity = text(&document, "id_token")
@@ -232,6 +272,13 @@ fn ignored_at(at: &Locations) -> Vec<String> {
 /// Remember (or forget) that the user removed an auto-discovered account.
 pub fn set_preset_ignored(preset_id: &str, ignored: bool) -> anyhow::Result<()> {
     set_ignored_at(&Locations::current(), preset_id, ignored)
+}
+
+/// Whether automatic local OAuth discovery for `preset_id` is currently ignored.
+pub fn is_preset_ignored(preset_id: &str) -> bool {
+    ignored_at(&Locations::current())
+        .iter()
+        .any(|entry| entry == preset_id)
 }
 
 fn set_ignored_at(at: &Locations, preset_id: &str, ignored: bool) -> anyhow::Result<()> {

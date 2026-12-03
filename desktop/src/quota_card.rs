@@ -8,15 +8,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, img,
-    prelude::FluentBuilder as _, px, relative, svg,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    px, relative,
 };
 use rust_i18n::t;
 
 use crate::model::{Provider, QuotaEntry};
 use crate::pages::usage::compact_number;
 use crate::store::Snapshot;
-use crate::widgets::provider_icon_path;
+use crate::widgets::provider_glyph_for;
 
 /// Display density of [`render_quota_card`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,22 +55,6 @@ impl ProviderSpendSummary {
 pub struct ProviderMiniSeries {
     pub hourly_5h: Vec<MiniActivityBar>,
     pub daily_7d: Vec<MiniActivityBar>,
-}
-
-const TEMPLATE_PROVIDER_ICONS: &[&str] = &["openai", "baidu", "custom", "copilot"];
-
-fn provider_glyph(icon: &str, size_px: f32, cx: &App) -> AnyElement {
-    let path = provider_icon_path(icon);
-    if TEMPLATE_PROVIDER_ICONS.contains(&icon) {
-        svg()
-            .path(path)
-            .size(px(size_px))
-            .flex_none()
-            .text_color(cx.theme().colors.foreground)
-            .into_any_element()
-    } else {
-        img(path).size(px(size_px)).flex_none().into_any_element()
-    }
 }
 
 /// Picks semantic status colour for a remaining fraction relative to remaining
@@ -523,9 +507,10 @@ pub fn render_quota_card(
     let header = h_flex()
         .gap_2()
         .items_center()
-        .child(provider_glyph(
-            &provider.icon,
+        .child(provider_glyph_for(
+            provider,
             if compact { 15.0 } else { 17.0 },
+            cx.theme().colors.foreground,
             cx,
         ))
         .child(

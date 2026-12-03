@@ -540,6 +540,7 @@ function readHash() {
 function showGate(message) {
   sessionStorage.removeItem(TOKEN_KEY);
   state.token = "";
+  clearFaviconCache();
   clearTimeout(state.timer);
   $("#shell").hidden = true;
   $("#gate").hidden = false;
@@ -1630,9 +1631,87 @@ function providerName(provider) {
     ? `${name} (${provider.id})` : name;
 }
 
+const faviconBlobCache = new Map();
+const FAVICON_READY_TTL_MS = 10 * 60 * 1000;
+const FAVICON_MISSING_TTL_MS = 60 * 1000;
+
+function revokeFaviconEntry(entry) {
+  if (entry && entry.url) URL.revokeObjectURL(entry.url);
+}
+
+function clearFaviconCache() {
+  for (const entry of faviconBlobCache.values()) revokeFaviconEntry(entry);
+  faviconBlobCache.clear();
+}
+
+function pruneProviderFavicons(providerId, keepKey) {
+  const prefix = `${providerId}|`;
+  for (const [key, entry] of faviconBlobCache.entries()) {
+    if (key.startsWith(prefix) && key !== keepKey) {
+      revokeFaviconEntry(entry);
+      faviconBlobCache.delete(key);
+    }
+  }
+}
+
+function ensureProviderFavicon(providerId, websiteUrl, key) {
+  if (!state.token) return;
+  const existing = faviconBlobCache.get(key);
+  const now = Date.now();
+  if (existing && (existing.status === "pending" || existing.expiresAt > now)) return;
+  if (existing) {
+    revokeFaviconEntry(existing);
+    faviconBlobCache.delete(key);
+  }
+  pruneProviderFavicons(providerId, key);
+  const pending = { status: "pending", url: null, expiresAt: now + FAVICON_MISSING_TTL_MS };
+  faviconBlobCache.set(key, pending);
+  const requestUrl = `/api/provider-favicons/${encodeURIComponent(providerId)}?v=${encodeURIComponent(websiteUrl)}`;
+  fetch(requestUrl, {
+    headers: { Authorization: `Bearer ${state.token}` },
+    cache: "no-store",
+  })
+    .then((response) => (faviconBlobCache.get(key) === pending && response.ok ? response.blob() : null))
+    .then((blob) => {
+      if (faviconBlobCache.get(key) !== pending) return;
+      if (!blob || blob.size === 0) {
+        faviconBlobCache.set(key, { status: "missing", url: null, expiresAt: Date.now() + FAVICON_MISSING_TTL_MS });
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      faviconBlobCache.set(key, { status: "ready", url, expiresAt: Date.now() + FAVICON_READY_TTL_MS });
+      for (const img of document.querySelectorAll("img[data-favicon-key]")) {
+        if (img.dataset.faviconKey === key) img.src = url;
+      }
+    })
+    .catch(() => {
+      if (faviconBlobCache.get(key) !== pending) return;
+      faviconBlobCache.set(key, { status: "missing", url: null, expiresAt: Date.now() + FAVICON_MISSING_TTL_MS });
+    });
+}
+
 function providerIcon(provider, size = 28) {
-  const icon = h("img", { class: "svc-icon", src: `/provider-icons/${encodeURIComponent(provider.icon || "custom")}`, alt: "", width: String(size), height: String(size) });
-  icon.addEventListener("error", () => icon.replaceWith(h("span", { class: "svc-icon svc-icon-fallback", "aria-hidden": "true", text: providerName(provider).slice(0, 1) })), { once: true });
+  const iconName = provider.icon || "custom";
+  const fallbackSrc = `/provider-icons/${encodeURIComponent(iconName)}`;
+  const useFavicon = iconName === "custom" && Boolean(provider.website_url && provider.id && state.token);
+  const faviconKey = useFavicon ? `${provider.id}|${provider.website_url}` : "";
+  const cached = useFavicon ? faviconBlobCache.get(faviconKey) : null;
+  const fresh = cached && cached.expiresAt > Date.now();
+  const initialSrc = fresh && cached.status === "ready" && cached.url ? cached.url : fallbackSrc;
+  const attrs = { class: "svc-icon", src: initialSrc, alt: "", width: String(size), height: String(size) };
+  if (useFavicon) attrs["data-favicon-key"] = faviconKey;
+  const icon = h("img", attrs);
+  icon.addEventListener("error", () => {
+    if (icon.dataset.fallbackTried !== "1" && icon.getAttribute("src") !== fallbackSrc) {
+      icon.dataset.fallbackTried = "1";
+      icon.src = fallbackSrc;
+      return;
+    }
+    icon.replaceWith(h("span", { class: "svc-icon svc-icon-fallback", "aria-hidden": "true", text: providerName(provider).slice(0, 1) }));
+  });
+  if (useFavicon && (!cached || (cached.status !== "pending" && !fresh))) {
+    ensureProviderFavicon(provider.id, provider.website_url, faviconKey);
+  }
   if (!provider.plugin_managed) return icon;
   const puzzle = svgNode("svg", { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
   puzzle.append(svgNode("path", { d: "M13.5 9V5.5a1.5 1.5 0 0 0-1.5-1.5H9.8a1.5 1.5 0 1 1-3 0H4.5A1.5 1.5 0 0 0 3 5.5v2.2a1.5 1.5 0 1 1 0 3v1.8A1.5 1.5 0 0 0 4.5 14h2.3a1.5 1.5 0 1 1 3 0H12a1.5 1.5 0 0 0 1.5-1.5V10.7a1.5 1.5 0 1 1 0-1.7z" }));
@@ -3077,9 +3156,10 @@ function agentRow(agent, templates) {
   });
   const detailParts = [status.text];
   if (cli.error && agent.detected) detailParts.push(t("版本检查失败：{0}", cli.error));
-  return h(
+  const codexOverrides = agent.id === "codex" ? codexOverridesSubpanel(status.on) : null;
+  const mainLine = h(
     "div",
-    { class: "agent-row", role: "listitem", "data-search": `${agent.id} ${agent.name}`.toLowerCase() },
+    { class: "agent-row-main" },
     icon,
     h(
       "div",
@@ -3097,6 +3177,57 @@ function agentRow(agent, templates) {
       : null,
     toggle,
   );
+  return h(
+    "div",
+    { class: "agent-row", role: "listitem", "data-search": `${agent.id} ${agent.name}`.toLowerCase() },
+    mainLine,
+    codexOverrides,
+  );
+}
+
+function codexOverridesSubpanel(connected) {
+  const providers = configuredProviders();
+  const activeCount = Number(providers.some((p) => Boolean(p.auto_review_model)))
+    + Number(providers.some((p) => Boolean(p.codex_thread_title_model)));
+  if (!connected && activeCount === 0) return null;
+  const rows = [
+    [t("自动审查模型覆盖"), "auto_review_model", "clear_auto_review_model", t("拦截自动审查请求并改用此处指定的模型处理。")],
+    [t("会话命名模型覆盖"), "codex_thread_title_model", "clear_codex_thread_title_model", t("拦截自动生成会话标题的请求并改用此处指定的轻量模型。")],
+  ].map(([label, flag, clearFlag, help]) => {
+    const owner = providers.find((provider) => provider[flag]);
+    const choices = [];
+    for (const provider of providers) {
+      const models = new Set(provider.enabled ? provider.selected_models || [] : []);
+      if (provider[flag]) models.add(provider[flag]);
+      for (const model of models) choices.push({ provider, model });
+    }
+    const current = choices.findIndex(({ provider, model }) => provider === owner && model === owner[flag]);
+    const options = [["", t("关闭 · 使用 Codex 默认模型")], ...choices.map(({ provider, model }, index) => [String(index), `${provider.display_name} / ${model}`])];
+    const control = selectControl(flag, options, current < 0 ? "" : String(current));
+    const form = h("form", { class: "svc-form" }, formRow(label, control, null, help), h("div", { class: "form-actions" }, submitButton(t("应用更改"))));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = formValues(form)[flag];
+      const chosen = value === "" ? null : choices[Number(value)];
+      if (chosen) {
+        runAction(event.submitter, "provider_update", { id: chosen.provider.id, options: { [flag]: chosen.model } }, { ok: t("设置已应用") });
+      } else if (owner) {
+        runAction(event.submitter, "provider_update", { id: owner.id, options: { [clearFlag]: true } }, { ok: t("设置已应用") });
+      }
+    });
+    return form;
+  });
+  const summaryLabel = activeCount > 0 ? t("模型映射 · {0}", activeCount) : t("模型映射");
+  const details = h(
+    "details",
+    { class: "agent-sub-panel", open: agentView.codexOverridesOpen ? true : null },
+    h("summary", { class: "agent-sub-summary", text: summaryLabel }),
+    h("div", { class: "agent-sub-body" }, ...rows),
+  );
+  details.addEventListener("toggle", () => {
+    agentView.codexOverridesOpen = details.open;
+  });
+  return details;
 }
 
 RENDERERS.apps = () => {
@@ -3539,38 +3670,6 @@ RENDERERS.plugins = () => {
 
 // ---------- System ----------
 
-function frameworkSettingsCard() {
-  const providers = configuredProviders();
-  const rows = [
-    [t("自动审查模型覆盖"), "auto_review_model", "clear_auto_review_model", t("拦截自动审查请求并改用此处指定的模型处理。")],
-    [t("会话命名模型覆盖"), "codex_thread_title_model", "clear_codex_thread_title_model", t("拦截自动生成会话标题的请求并改用此处指定的轻量模型。")],
-  ].map(([label, flag, clearFlag, help]) => {
-    const owner = providers.find((provider) => provider[flag]);
-    const choices = [];
-    for (const provider of providers) {
-      const models = new Set(provider.enabled ? provider.selected_models || [] : []);
-      if (provider[flag]) models.add(provider[flag]);
-      for (const model of models) choices.push({ provider, model });
-    }
-    const current = choices.findIndex(({ provider, model }) => provider === owner && model === owner[flag]);
-    const options = [["", t("关闭 · 使用客户端默认模型")], ...choices.map(({ provider, model }, index) => [String(index), `${provider.display_name} / ${model}`])];
-    const control = selectControl(flag, options, current < 0 ? "" : String(current));
-    const form = h("form", { class: "svc-form" }, formRow(label, control, null, help), h("div", { class: "form-actions" }, submitButton(t("应用更改"))));
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const value = formValues(form)[flag];
-      const chosen = value === "" ? null : choices[Number(value)];
-      if (chosen) {
-        runAction(event.submitter, "provider_update", { id: chosen.provider.id, options: { [flag]: chosen.model } }, { ok: t("设置已应用") });
-      } else if (owner) {
-        runAction(event.submitter, "provider_update", { id: owner.id, options: { [clearFlag]: true } }, { ok: t("设置已应用") });
-      }
-    });
-    return form;
-  });
-  return card(t("框架设置"), null, h("div", { class: "rows" }, ...rows));
-}
-
 RENDERERS.system = () => {
   const panel = state.snapshot.panel || {};
   const status = state.snapshot.status || {};
@@ -3584,7 +3683,6 @@ RENDERERS.system = () => {
   ];
   return [
     exposureNotice(),
-    frameworkSettingsCard(),
     card(t("维护"), null, h("div", { class: "rows", style: { margin: "0 -18px -16px" } }, ...maintenance.map(([title, text, button]) => h("div", { class: "row" }, h("div", { class: "row-main" }, h("div", { class: "row-title", text: title }), h("div", { class: "row-sub", text })), button)))),
     card(
       t("环境"),

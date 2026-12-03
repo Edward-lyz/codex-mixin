@@ -891,7 +891,7 @@ pub(in crate::cli) async fn start(
         tracing::error!(
             config_path = %config_path.display(),
             error = %format!("{error:#}"),
-            "failed to sync managed Codex gateway base_url; run codex-mixin doctor to repair"
+            "failed to sync managed Codex gateway base_url; reconnect Codex with codex-mixin connect codex"
         );
     }
     // Service start is an explicit client-integration point: push the current
@@ -900,7 +900,7 @@ pub(in crate::cli) async fn start(
     if let Err(error) = crate::cli::sync_installed_client_keys() {
         tracing::error!(
             error = %format!("{error:#}"),
-            "failed to sync installed client gateway keys; run codex-mixin doctor to repair"
+            "failed to sync installed client gateway keys; reconnect affected clients with codex-mixin connect"
         );
     }
     // Client sync can create and persist a missing dedicated key. Build every

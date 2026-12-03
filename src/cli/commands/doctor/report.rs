@@ -67,23 +67,11 @@ pub(super) fn print_doctor_report(report: &DoctorReport, fix_mode: bool) {
     );
     let available = planned_fixes(&report.checks);
     if !fix_mode && !available.is_empty() {
-        let restart_count = available
-            .iter()
-            .filter(|fix| fix.requires_restart_opt_in())
-            .count();
-        let plain_count = available.len() - restart_count;
-        if plain_count > 0 {
-            println!(
-                "{} run `codex-mixin doctor --fix` to repair {plain_count} item(s)",
-                style("→").cyan()
-            );
-        }
-        if restart_count > 0 {
-            println!(
-                "{} app restarts need explicit confirmation; run `codex-mixin doctor --fix --restart-apps` (this interrupts live sessions)",
-                style("→").cyan()
-            );
-        }
+        println!(
+            "{} run `codex-mixin doctor --fix` to repair {} item(s)",
+            style("→").cyan(),
+            available.len()
+        );
     }
     if report.ok {
         println!("{} doctor: ok", style("✓").green().bold());

@@ -5,6 +5,7 @@
 mod assets;
 mod cli;
 mod console;
+mod favicon;
 mod model;
 #[cfg(target_os = "macos")]
 mod notification;

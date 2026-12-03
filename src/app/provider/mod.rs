@@ -1,7 +1,9 @@
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 
-use crate::config::{StoredGatewayConfig, mutate_stored_config};
+use crate::config::{
+    CommitStepError, StoredGatewayConfig, mutate_stored_config, mutate_stored_config_and_then,
+};
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
     DefaultOpenAiAccount, ModelDiscoveryChanges, ProviderDefinition, ProviderModel, ProviderPreset,
@@ -220,13 +222,24 @@ pub fn add_provider(
     gateway_api_key: Option<String>,
 ) -> Result<(), OperationError> {
     let preset_id = provider.preset_id.clone();
-    commit_provider_change(|config| add_provider_config(config, provider, gateway_api_key))?;
-    if let Some(preset_id) = preset_id {
-        // An explicit add overrides an earlier removal of the discovered login.
-        after_provider_commit("discovered login ignore list", || {
-            crate::provider::local_oauth::set_preset_ignored(&preset_id, false)
-        })?;
-    }
+    mutate_stored_config_and_then(
+        |config| add_provider_config(config, provider, gateway_api_key),
+        |()| {
+            if let Some(preset_id) = preset_id.as_deref() {
+                // An explicit add overrides an earlier removal of the discovered login
+                // while still serialized under the configuration write lock.
+                crate::provider::local_oauth::set_preset_ignored(preset_id, false)?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| match error {
+        CommitStepError::BeforeCommit(source) => OperationError::BeforeCommit { source },
+        CommitStepError::AfterCommit(source) => OperationError::AfterCommit {
+            stage: "discovered login ignore list",
+            source,
+        },
+    })?;
     invalidate_provider_caches()
 }
 
@@ -352,42 +365,80 @@ pub fn reorder_providers(ids: &[String]) -> Result<(), OperationError> {
 }
 
 pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
-    let mut discovered_preset = None;
     let mut owned_oauth_path = None;
     let mut owned_claude_profile_path = None;
-    let renames = commit_provider_change(|config| {
-        require_providers(config)?;
-        let id = resolved_provider_id(config, id)?;
-        owned_oauth_path = config
-            .providers
-            .iter()
-            .find(|provider| provider.id == id)
-            .and_then(|provider| {
-                if provider.preset_id.as_deref() == Some(crate::provider::CLAUDE_CODE_PRESET_ID) {
-                    // A named provider owns its profile for as long as it
-                    // exists. Clearing its token first must not orphan that
-                    // profile; the default provider keeps the user's profile.
-                    if crate::provider::claude_code::uses_isolated_profile(&provider.id) {
-                        owned_claude_profile_path = Some(
-                            crate::platform::oauth::claude_code_account_config_dir(&provider.id),
-                        );
-                    }
-                    (provider.id != crate::provider::CLAUDE_CODE_PRESET_ID)
-                        .then(|| crate::provider::claude_code::limits_path(&provider.id))
-                } else if provider.is_legacy_oauth_instance()
-                    && matches!(provider.preset_id.as_deref(), Some("agy" | "kiro"))
-                {
-                    None
-                } else {
-                    provider.owned_oauth_path()
+    let (renames, _) = mutate_stored_config_and_then(
+        |config| {
+            let resolved = resolved_provider_id(config, id).ok();
+            let Some(id) = resolved else {
+                if let Some(preset_id) = unsaved_discovered_preset(id) {
+                    return Ok((Vec::new(), Some(preset_id)));
                 }
-            });
-        discovered_preset = config
-            .providers
-            .iter()
-            .find(|provider| provider.id == id && provider.discovered_credential.is_some())
-            .and_then(|provider| provider.preset_id.clone());
-        remove_provider_config(config, &id)
+                require_providers(config)?;
+                return Err(anyhow::anyhow!("unknown provider: {id}"));
+            };
+            require_providers(config)?;
+            owned_oauth_path = config
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+                .and_then(|provider| {
+                    if provider.preset_id.as_deref() == Some(crate::provider::CLAUDE_CODE_PRESET_ID)
+                    {
+                        // A named provider owns its profile for as long as it
+                        // exists. Clearing its token first must not orphan that
+                        // profile; the default provider keeps the user's profile.
+                        if crate::provider::claude_code::uses_isolated_profile(&provider.id) {
+                            owned_claude_profile_path =
+                                Some(crate::platform::oauth::claude_code_account_config_dir(
+                                    &provider.id,
+                                ));
+                        }
+                        (provider.id != crate::provider::CLAUDE_CODE_PRESET_ID)
+                            .then(|| crate::provider::claude_code::limits_path(&provider.id))
+                    } else if provider.is_legacy_oauth_instance()
+                        && matches!(provider.preset_id.as_deref(), Some("agy" | "kiro"))
+                    {
+                        None
+                    } else {
+                        provider.owned_oauth_path()
+                    }
+                });
+            let discovered_preset = config
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.id == id
+                        && (provider.discovered_credential.is_some()
+                            || provider
+                                .preset_id
+                                .as_deref()
+                                .and_then(|preset_id| ProviderPreset::parse(preset_id).ok())
+                                .is_some_and(|preset| {
+                                    crate::provider::local_oauth::is_auto_preset(preset)
+                                        && provider.id == preset.default_id()
+                                }))
+                })
+                .and_then(|provider| provider.preset_id.clone());
+            let renames = remove_provider_config(config, &id)?;
+            Ok((renames, discovered_preset))
+        },
+        |(_, discovered_preset)| {
+            if let Some(preset_id) = discovered_preset.as_deref() {
+                // Persist the ignore marker only after validation and save
+                // succeed, while still holding the configuration write lock so
+                // concurrent adoption or adds cannot race with removal.
+                crate::provider::local_oauth::set_preset_ignored(preset_id, true)?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| match error {
+        CommitStepError::BeforeCommit(source) => OperationError::BeforeCommit { source },
+        CommitStepError::AfterCommit(source) => OperationError::AfterCommit {
+            stage: "discovered login ignore list",
+            source,
+        },
     })?;
     if let Some(path) = owned_oauth_path {
         after_provider_commit("OAuth credential removal", || {
@@ -411,14 +462,23 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
             },
         )?;
     }
-    if let Some(preset_id) = discovered_preset {
-        // Without this marker the next discovery would bring the login back.
-        after_provider_commit("discovered login ignore list", || {
-            crate::provider::local_oauth::set_preset_ignored(&preset_id, true)
-        })?;
-    }
     invalidate_provider_caches()?;
     Ok(RemovedProvider { renames })
+}
+
+fn unsaved_discovered_preset(id: &str) -> Option<String> {
+    let preset = ProviderPreset::parse(id).ok()?;
+    if !crate::provider::local_oauth::is_auto_preset(preset)
+        || id != preset.default_id()
+        || crate::provider::local_oauth::is_preset_ignored(preset.as_str())
+    {
+        return None;
+    }
+    crate::provider::local_oauth::inspect(
+        preset,
+        &crate::provider::local_oauth::Locations::current(),
+    )
+    .map(|_| preset.as_str().to_owned())
 }
 
 pub fn set_auxiliary_upstream(

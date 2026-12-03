@@ -171,8 +171,10 @@ fn snapshot(id: &str) -> anyhow::Result<Value> {
     )
 }
 
-pub(in crate::cli) fn connected_agent_summary() -> (Vec<&'static str>, Vec<String>) {
+pub(in crate::cli) fn connected_agent_summary()
+-> (Vec<&'static str>, Vec<&'static str>, Vec<String>) {
     let mut connected = Vec::new();
+    let mut drifted = Vec::new();
     let mut errors = Vec::new();
     for id in AGENT_VERSION_IDS {
         let name = agent_name(id).unwrap_or(id);
@@ -186,6 +188,7 @@ pub(in crate::cli) fn connected_agent_summary() -> (Vec<&'static str>, Vec<Strin
         };
         match status {
             Ok(item) if item.state == "managed" => connected.push(name),
+            Ok(item) if item.state == "drift" => drifted.push(name),
             Ok(item) if item.state == "error" => {
                 let reason = item.error.as_deref().unwrap_or(item.detail);
                 errors.push(format!("{name}: {reason}"));
@@ -194,7 +197,7 @@ pub(in crate::cli) fn connected_agent_summary() -> (Vec<&'static str>, Vec<Strin
             Err(error) => errors.push(format!("{name}: {error:#}")),
         }
     }
-    (connected, errors)
+    (connected, drifted, errors)
 }
 
 async fn upgrade_all(json_output: bool) -> anyhow::Result<()> {

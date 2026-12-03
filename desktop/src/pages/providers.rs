@@ -30,7 +30,7 @@ use crate::model::{PluginAuthStatus, PluginCommand, PluginData, Provider};
 use crate::store::{Change, Snapshot, Store, plugin_data};
 use crate::tr;
 use crate::widgets::{
-    Segmented, pill, provider_logo_with_badge, row_divider, section, setting_row, status_dot,
+    Segmented, pill, provider_logo_for, row_divider, section, setting_row, status_dot,
 };
 
 const MODELS_TAB: usize = 0;
@@ -251,9 +251,11 @@ impl ProvidersPage {
                 .on_click(
                     cx.listener(move |page, _, window, cx| page.select(id.clone(), window, cx)),
                 )
-                .child(div().when(!enabled, |logo| logo.opacity(0.5)).child(
-                    provider_logo_with_badge(&provider.icon, provider.plugin_managed, false, cx),
-                ))
+                .child(
+                    div()
+                        .when(!enabled, |logo| logo.opacity(0.5))
+                        .child(provider_logo_for(provider, false, cx)),
+                )
                 .child(
                     v_flex()
                         .min_w_0()
@@ -363,12 +365,7 @@ impl ProvidersPage {
             .pt_2()
             .pb_4()
             .gap_3()
-            .child(provider_logo_with_badge(
-                &provider.icon,
-                provider.plugin_managed,
-                true,
-                cx,
-            ))
+            .child(provider_logo_for(provider, true, cx))
             .child(
                 v_flex()
                     .min_w_0()

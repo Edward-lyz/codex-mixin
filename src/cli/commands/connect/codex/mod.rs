@@ -1,5 +1,3 @@
-mod app_server;
-mod bin;
 mod catalog;
 pub(in crate::cli) mod history;
 mod install;
@@ -8,8 +6,6 @@ mod managed_config;
 mod restore;
 mod switch;
 
-pub(in crate::cli) use app_server::*;
-pub(in crate::cli) use bin::*;
 pub(in crate::cli) use catalog::*;
 pub(in crate::cli) use codex_mixin::application::provider::skill::reconcile_managed_skills;
 pub(in crate::cli) use install::*;

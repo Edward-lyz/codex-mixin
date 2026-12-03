@@ -332,9 +332,11 @@ impl Store {
             let result =
                 cli_thread(move || cli.query::<ProviderList>(&["provider", "list", "--json"]))
                     .await;
+            let mut favicon_targets = Vec::new();
             this.update(cx, |store, cx| {
                 let changed = match &result {
                     Ok(providers) => {
+                        favicon_targets = crate::favicon::collect_missing(&providers.providers);
                         store.providers.value.as_ref() != Some(providers)
                             || store.providers.error.is_some()
                     }
@@ -348,6 +350,17 @@ impl Store {
                 }
             })
             .ok();
+            if !favicon_targets.is_empty() {
+                let updated = cli_thread(move || Ok(crate::favicon::fetch_batch(favicon_targets)))
+                    .await
+                    .unwrap_or(false);
+                if updated {
+                    this.update(cx, |_, cx| {
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
         })
         .detach();
     }

@@ -20,7 +20,6 @@ use gpui_kit::{
 use rust_i18n::t;
 use serde::Deserialize;
 
-use super::connection::choice_button;
 use super::{is_busy, run_change};
 use crate::model::Autostart;
 use crate::store::{Change, Store, query};
@@ -556,113 +555,6 @@ impl SettingsPage {
     }
 }
 
-impl SettingsPage {
-    fn render_framework(&self, cx: &App) -> impl IntoElement {
-        let store = Store::global(cx);
-        let providers = store
-            .read(cx)
-            .providers
-            .value
-            .as_ref()
-            .map_or(&[][..], |list| list.providers.as_slice());
-        let mut rows = v_flex();
-        for (id, label, flag, clear_flag, model_of) in [
-            (
-                "framework-review-model",
-                t!("connection.review_model"),
-                "--auto-review-model",
-                "--clear-auto-review-model",
-                (|provider: &crate::model::Provider| provider.auto_review_model.as_ref())
-                    as fn(&crate::model::Provider) -> Option<&String>,
-            ),
-            (
-                "framework-title-model",
-                t!("connection.title_model"),
-                "--codex-thread-title-model",
-                "--clear-codex-thread-title-model",
-                |provider| provider.codex_thread_title_model.as_ref(),
-            ),
-        ] {
-            let mut choices = Vec::new();
-            let mut options = Vec::new();
-            let mut current = None;
-            let mut owner = None;
-            for provider in providers {
-                if let Some(model) = model_of(provider) {
-                    owner = Some(provider.id.clone());
-                    current = Some(choices.len().to_string());
-                    options.push((
-                        choices.len().to_string(),
-                        SharedString::from(format!("{} / {model}", provider.display_name)),
-                    ));
-                    choices.push((provider.id.clone(), model.clone()));
-                }
-                if !provider.enabled || provider.is_official() {
-                    continue;
-                }
-                for model in &provider.selected_models {
-                    if model_of(provider) == Some(model) {
-                        continue;
-                    }
-                    options.push((
-                        choices.len().to_string(),
-                        SharedString::from(format!("{} / {model}", provider.display_name)),
-                    ));
-                    choices.push((provider.id.clone(), model.clone()));
-                }
-            }
-            let label = SharedString::from(label);
-            let change_label = label.clone();
-            let picker = choice_button(
-                id,
-                current,
-                Some(t!("settings.model_override_off").into()),
-                options,
-                move |selection, cx| {
-                    if is_busy(cx) {
-                        return;
-                    }
-                    let args = match selection {
-                        Some(index) => {
-                            let Some((provider, model)) = index
-                                .parse::<usize>()
-                                .ok()
-                                .and_then(|index| choices.get(index))
-                            else {
-                                return;
-                            };
-                            vec![
-                                "providers".to_owned(),
-                                "update".into(),
-                                provider.clone(),
-                                flag.into(),
-                                model.clone(),
-                            ]
-                        }
-                        None => {
-                            let Some(provider) = &owner else {
-                                return;
-                            };
-                            vec![
-                                "providers".to_owned(),
-                                "update".into(),
-                                provider.clone(),
-                                clear_flag.into(),
-                            ]
-                        }
-                    };
-                    run_change(Change::new(change_label.clone(), args).applied(), cx);
-                },
-            );
-            if id == "framework-title-model" {
-                rows = rows.child(row_divider(cx));
-            }
-            rows = rows.child(setting_row(label, None, picker, cx));
-        }
-        section(t!("settings.framework"), None, rows, cx)
-    }
-}
-
 impl Render for SettingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -687,7 +579,6 @@ impl Render for SettingsPage {
                     ))
                     .child(self.render_about(cx))
                     .child(self.render_gateway(cx))
-                    .child(self.render_framework(cx))
                     .child(self.render_backup(cx))
                     .child(self.render_diagnostics(cx)),
             )

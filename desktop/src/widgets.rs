@@ -174,6 +174,80 @@ pub fn provider_logo_with_badge(
         large,
         cx,
     );
+    attach_plugin_badge(tile, plugin_managed, large, cx)
+}
+
+/// Provider tile that prefers a cached website favicon for custom providers.
+pub fn provider_logo_for(provider: &crate::model::Provider, large: bool, cx: &App) -> AnyElement {
+    if let Some(path) = crate::favicon::cached_path(
+        &provider.id,
+        &provider.icon,
+        provider.website_url.as_deref(),
+    ) {
+        let colors = cx.theme().colors;
+        let logo = img(path)
+            .when(large, gpui_kit::Styled::size_5)
+            .when(!large, gpui_kit::Styled::size_4)
+            .rounded_sm();
+        let tile = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .when(large, |tile| tile.size_9().rounded_xl())
+            .when(!large, |tile| tile.size_8().rounded_lg())
+            .bg(colors.background)
+            .border_1()
+            .border_color(colors.border)
+            .shadow_xs()
+            .child(logo)
+            .into_any_element();
+        return attach_plugin_badge(tile, provider.plugin_managed, large, cx);
+    }
+    provider_logo_with_badge(&provider.icon, provider.plugin_managed, large, cx)
+}
+
+/// Compact inline glyph for tabs and quota cards, preferring a cached favicon.
+pub fn provider_glyph_for(
+    provider: &crate::model::Provider,
+    size_px: f32,
+    tint: gpui_kit::Hsla,
+    cx: &App,
+) -> AnyElement {
+    if let Some(path) = crate::favicon::cached_path(
+        &provider.id,
+        &provider.icon,
+        provider.website_url.as_deref(),
+    ) {
+        return img(path)
+            .size(gpui_kit::px(size_px))
+            .flex_none()
+            .rounded_xs()
+            .into_any_element();
+    }
+    let _ = cx;
+    let path = provider_icon_path(&provider.icon);
+    if TEMPLATE_PROVIDER_ICONS.contains(&provider.icon.as_str()) {
+        svg()
+            .path(path)
+            .size(gpui_kit::px(size_px))
+            .flex_none()
+            .text_color(tint)
+            .into_any_element()
+    } else {
+        img(path)
+            .size(gpui_kit::px(size_px))
+            .flex_none()
+            .into_any_element()
+    }
+}
+
+fn attach_plugin_badge(
+    tile: AnyElement,
+    plugin_managed: bool,
+    large: bool,
+    cx: &App,
+) -> AnyElement {
     if !plugin_managed {
         return tile;
     }

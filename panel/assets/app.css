@@ -765,8 +765,7 @@ details[open] > summary.agent-group-head::before { transform: rotate(45deg); }
 details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) both; }
 .agent-row {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-direction: column;
   min-height: 56px;
   padding: 10px 16px;
   border-bottom: var(--hairline);
@@ -774,6 +773,48 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 }
 .agent-row:last-child { border-bottom: 0; }
 .agent-row:hover { background: var(--ink-03); }
+.agent-row-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  width: 100%;
+}
+.agent-sub-panel {
+  margin: 8px 0 2px 44px;
+  border: var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--ink-03);
+}
+.agent-sub-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--ink-64);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  user-select: none;
+}
+.agent-sub-summary::-webkit-details-marker { display: none; }
+.agent-sub-summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-spring) var(--spring);
+}
+.agent-sub-panel[open] > .agent-sub-summary { border-bottom: var(--hairline); }
+.agent-sub-panel[open] > .agent-sub-summary::before { transform: rotate(45deg); }
+.agent-sub-body {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+}
 .agent-icon {
   flex: none;
   width: 32px;

@@ -49,6 +49,7 @@ use subtle::ConstantTimeEq;
 use super::actions::PanelAction;
 use super::agent_icons::{AGENT_ICONS, PROVIDER_ICONS, TEMPLATE_AGENT_ICONS};
 use super::cli::{CliFailure, run_cli, run_cli_stream, run_json};
+use super::favicon::load_provider_favicon;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Backups carry every provider's cached model catalog.
@@ -57,7 +58,7 @@ const BACKUP_FILE_NAME: &str = "codex-mixin-config.backup";
 const MAX_LOG_LINES: u32 = 2_000;
 const DEFAULT_LOG_LINES: u32 = 200;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
-     img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; \
+     img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -134,6 +135,7 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/actions", post(action))
         .route("/api/actions/stream", post(action_stream))
         .route("/api/actions/cancel", post(cancel_action))
+        .route("/api/provider-favicons/{id}", get(provider_favicon))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
         .route(
@@ -194,11 +196,36 @@ async fn provider_icon(Path(id): Path<String>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct FaviconQuery {
+    v: Option<String>,
+}
+
+async fn provider_favicon(Path(id): Path<String>, Query(query): Query<FaviconQuery>) -> Response {
+    match load_provider_favicon(&id, query.v.as_deref()).await {
+        Some(body) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, no-store"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox",
+                ),
+            ],
+            body,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CONTENT_SECURITY_POLICY));
     for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),

@@ -151,19 +151,12 @@ pub(super) enum Command {
         json: bool,
         #[arg(
             long,
-            help = "Automatically repair safe issues (permissions, stale state, gateway start, base_url, model catalog)"
+            help = "Automatically repair safe gateway issues (permissions, stale runtime state, gateway start)"
         )]
         fix: bool,
-        #[arg(
-            long = "restart-apps",
-            requires = "fix",
-            help = "Allow --fix to restart the ChatGPT/Codex apps (interrupts live sessions)"
-        )]
+        #[arg(long = "restart-apps", requires = "fix", hide = true)]
         restart_apps: bool,
-        #[arg(
-            long,
-            help = "Use cache-only checks and skip the Codex engine probe; plain doctor stays deep"
-        )]
+        #[arg(long, help = "Use cache-only provider checks instead of live probes")]
         quick: bool,
     },
     #[command(hide = true)]

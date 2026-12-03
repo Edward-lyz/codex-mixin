@@ -929,6 +929,21 @@ agents.codex_mode_official:
 agents.codex_mode_custom:
   en: "Custom Models Only"
   zh-CN: "仅自定义模型"
+agents.codex_overrides:
+  en: "Model Overrides"
+  zh-CN: "模型映射"
+agents.codex_overrides_active:
+  en: "Model Overrides (%{count})"
+  zh-CN: "模型映射 (%{count})"
+agents.codex_override_off:
+  en: "Off · Codex default"
+  zh-CN: "关闭 · 使用 Codex 默认模型"
+agents.codex_review_help:
+  en: "Intercepts Codex automatic review requests and routes them to the selected model."
+  zh-CN: "拦截 Codex 自动审查请求并改用此处指定的模型处理。"
+agents.codex_title_help:
+  en: "Intercepts Codex thread-title generation requests and routes them to the selected lightweight model."
+  zh-CN: "拦截 Codex 自动生成会话标题的请求并改用此处指定的轻量模型。"
 agents.connect_label:
   en: "Connect agent"
   zh-CN: "接入 Agent"
@@ -1304,12 +1319,6 @@ settings.autostart_detail:
 settings.backup:
   en: "Backup"
   zh-CN: "配置备份"
-settings.framework:
-  en: "Framework settings"
-  zh-CN: "框架设置"
-settings.model_override_off:
-  en: "Off · Client default"
-  zh-CN: "关闭 · 使用客户端默认模型"
 settings.backup_detail:
   en: "Backups are Base64 text, not encryption. Keep them private."
   zh-CN: "备份是 Base64 文本，并非加密，请妥善保管。"

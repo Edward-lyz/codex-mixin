@@ -18,10 +18,11 @@ use gpui_kit::{
 use rust_i18n::t;
 use serde::Deserialize;
 
+use super::connection::choice_button;
 use super::{is_busy, placeholder, run_change};
 use crate::store::{Change, Store, query};
 use crate::tr;
-use crate::widgets::{logo_tile, page_header, status_dot};
+use crate::widgets::{logo_tile, page_header, row_divider, setting_row, status_dot};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct AgentList {
@@ -148,6 +149,7 @@ pub struct AgentsPage {
     loading: bool,
     reload_pending: bool,
     show_undetected: bool,
+    codex_overrides_open: bool,
     revision: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -161,6 +163,8 @@ impl AgentsPage {
             if revision != page.revision {
                 page.revision = revision;
                 page.reload(cx);
+            } else {
+                cx.notify();
             }
         });
         let mut page = Self {
@@ -169,6 +173,7 @@ impl AgentsPage {
             loading: false,
             reload_pending: false,
             show_undetected: false,
+            codex_overrides_open: false,
             revision: Store::global(cx).read(cx).revision,
             _subscriptions: vec![subscription],
         };
@@ -356,6 +361,136 @@ impl AgentsPage {
         });
     }
 
+    fn codex_override_count(cx: &App) -> usize {
+        let store = Store::global(cx);
+        let providers = store
+            .read(cx)
+            .providers
+            .value
+            .as_ref()
+            .map_or(&[][..], |list| list.providers.as_slice());
+        let has_review = providers.iter().any(|p| p.auto_review_model.is_some());
+        let has_title = providers
+            .iter()
+            .any(|p| p.codex_thread_title_model.is_some());
+        usize::from(has_review) + usize::from(has_title)
+    }
+
+    fn render_codex_overrides(&self, cx: &App) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let store = Store::global(cx);
+        let providers = store
+            .read(cx)
+            .providers
+            .value
+            .as_ref()
+            .map_or(&[][..], |list| list.providers.as_slice());
+        let mut rows = v_flex();
+        for (id, label, detail, flag, clear_flag, model_of) in [
+            (
+                "codex-review-model",
+                t!("connection.review_model"),
+                tr!("agents.codex_review_help"),
+                "--auto-review-model",
+                "--clear-auto-review-model",
+                (|provider: &crate::model::Provider| provider.auto_review_model.as_ref())
+                    as fn(&crate::model::Provider) -> Option<&String>,
+            ),
+            (
+                "codex-title-model",
+                t!("connection.title_model"),
+                tr!("agents.codex_title_help"),
+                "--codex-thread-title-model",
+                "--clear-codex-thread-title-model",
+                |provider| provider.codex_thread_title_model.as_ref(),
+            ),
+        ] {
+            let mut choices = Vec::new();
+            let mut options = Vec::new();
+            let mut current = None;
+            let mut owner = None;
+            for provider in providers {
+                if let Some(model) = model_of(provider) {
+                    owner = Some(provider.id.clone());
+                    current = Some(choices.len().to_string());
+                    options.push((
+                        choices.len().to_string(),
+                        SharedString::from(format!("{} / {model}", provider.display_name)),
+                    ));
+                    choices.push((provider.id.clone(), model.clone()));
+                }
+                if !provider.enabled || provider.is_official() {
+                    continue;
+                }
+                for model in &provider.selected_models {
+                    if model_of(provider) == Some(model) {
+                        continue;
+                    }
+                    options.push((
+                        choices.len().to_string(),
+                        SharedString::from(format!("{} / {model}", provider.display_name)),
+                    ));
+                    choices.push((provider.id.clone(), model.clone()));
+                }
+            }
+            let label = SharedString::from(label);
+            let change_label = label.clone();
+            let picker = choice_button(
+                id,
+                current,
+                Some(t!("agents.codex_override_off").into()),
+                options,
+                move |selection, cx| {
+                    if is_busy(cx) {
+                        return;
+                    }
+                    let args = match selection {
+                        Some(index) => {
+                            let Some((provider, model)) = index
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|index| choices.get(index))
+                            else {
+                                return;
+                            };
+                            vec![
+                                "providers".to_owned(),
+                                "update".into(),
+                                provider.clone(),
+                                flag.into(),
+                                model.clone(),
+                            ]
+                        }
+                        None => {
+                            let Some(provider) = &owner else {
+                                return;
+                            };
+                            vec![
+                                "providers".to_owned(),
+                                "update".into(),
+                                provider.clone(),
+                                clear_flag.into(),
+                            ]
+                        }
+                    };
+                    run_change(Change::new(change_label.clone(), args).applied(), cx);
+                },
+            );
+            if id == "codex-title-model" {
+                rows = rows.child(row_divider(cx));
+            }
+            rows = rows.child(setting_row(label, Some(detail), picker, cx));
+        }
+        div()
+            .mx_4()
+            .mb_3()
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.muted.opacity(0.35))
+            .child(rows)
+    }
+
     fn render_agent(&self, agent: &Agent, first: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let connected = agent.integration.connected();
@@ -406,12 +541,26 @@ impl AgentsPage {
         let id = agent.id.clone();
         let name = agent.name.clone();
         let upgrade_id = agent.id.clone();
-        h_flex()
+        let codex_override_count = if agent.id == "codex" {
+            Self::codex_override_count(cx)
+        } else {
+            0
+        };
+        let show_codex_overrides = agent.id == "codex" && (connected || codex_override_count > 0);
+        let override_label = if codex_override_count > 0 {
+            t!(
+                "agents.codex_overrides_active",
+                count = codex_override_count
+            )
+            .into_owned()
+        } else {
+            t!("agents.codex_overrides").into_owned()
+        };
+        let row_line = h_flex()
             .id(SharedString::from(format!("agent-row-{}", agent.id)))
             .gap_3()
             .px_4()
             .py_2p5()
-            .when(!first, |row| row.border_t_1().border_color(colors.border))
             .hover(|style| style.bg(colors.list_hover))
             .child(agent_logo(&agent.id, cx))
             .child(
@@ -473,6 +622,23 @@ impl AgentsPage {
                         .on_click(cx.listener(move |_, _, _, cx| Self::upgrade(&upgrade_id, cx))),
                 )
             })
+            .when(show_codex_overrides, |row| {
+                row.child(
+                    Button::new("codex-overrides-toggle")
+                        .ghost()
+                        .small()
+                        .icon(if self.codex_overrides_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .label(override_label)
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.codex_overrides_open = !page.codex_overrides_open;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Switch::new(SharedString::from(format!("connect-{}", agent.id)))
                     .checked(connected)
@@ -480,7 +646,13 @@ impl AgentsPage {
                     .on_change(move |connect, window, cx| {
                         Self::toggle(id.clone(), name.clone(), *connect, window, cx)
                     }),
-            )
+            );
+        v_flex()
+            .when(!first, |row| row.border_t_1().border_color(colors.border))
+            .child(row_line)
+            .when(show_codex_overrides && self.codex_overrides_open, |row| {
+                row.child(self.render_codex_overrides(cx))
+            })
     }
 }
 

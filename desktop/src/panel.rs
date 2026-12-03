@@ -17,7 +17,7 @@ use gpui_kit::{
     Context, ElementId, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::FluentBuilder as _, px, size, svg,
+    prelude::FluentBuilder as _, px, size,
 };
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
@@ -33,7 +33,7 @@ use crate::quota_card::{QuotaCardDensity, render_quota_card};
 use crate::store::{Change, Store};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{provider_icon_path, status_dot};
+use crate::widgets::{provider_glyph_for, status_dot};
 
 pub const PANEL_WIDTH: f32 = 360.0;
 #[cfg(not(target_os = "macos"))]
@@ -628,16 +628,16 @@ impl StatusPanel {
                 .when(!active, |tab| {
                     tab.hover(|style| style.bg(colors.accent.opacity(0.6)))
                 })
-                .child(
-                    svg()
-                        .path(provider_icon_path(&provider.icon))
-                        .size(px(16.0))
-                        .text_color(if active {
-                            colors.foreground
-                        } else {
-                            colors.muted_foreground
-                        }),
-                )
+                .child(provider_glyph_for(
+                    provider,
+                    16.0,
+                    if active {
+                        colors.foreground
+                    } else {
+                        colors.muted_foreground
+                    },
+                    cx,
+                ))
                 .when(warning, |tab| {
                     tab.child(
                         div()

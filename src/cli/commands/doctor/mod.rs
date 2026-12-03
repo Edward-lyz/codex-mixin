@@ -8,17 +8,13 @@ use codex_mixin::config::{
 use console::style;
 use serde::Serialize;
 
-mod codex;
-mod desktop;
 mod gateway;
 mod log;
 mod providers;
 mod repair;
 mod report;
 
-use codex::{check_codex_engine, check_codex_integration};
-use desktop::check_desktop_apps;
-use gateway::{LiveGateway, check_gateway_models, check_gateway_runtime};
+use gateway::{check_gateway_models, check_gateway_runtime};
 use log::check_gateway_log;
 use providers::check_doctor_providers;
 use repair::apply_doctor_fixes;
@@ -43,50 +39,22 @@ impl DoctorStatus {
 }
 
 /// Automatic repairs that `doctor --fix` can apply. Variant order equals
-/// application order: gateway state first, then managed config, apps last.
+/// application order: stale state first, then starting the gateway and
+/// tightening file permissions.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DoctorFix {
     CleanStaleGatewayMetadata,
     StartGateway,
     FixConfigPermissions,
-    SyncGatewayBaseUrl,
-    RefreshCodexCatalog,
-    RestartChatGptApp,
-    RestartCodexApp,
 }
 
 impl DoctorFix {
-    /// Restarting a desktop app can kill in-flight user sessions, so it is
-    /// only applied when the user explicitly passes `--restart-apps`.
-    fn requires_restart_opt_in(self) -> bool {
-        self.desktop_app().is_some()
-    }
-
-    /// Fix that restarts a Codex desktop app named by the platform adapter.
-    fn restart_desktop_app(app: &str) -> Option<Self> {
-        [Self::RestartChatGptApp, Self::RestartCodexApp]
-            .into_iter()
-            .find(|fix| fix.desktop_app() == Some(app))
-    }
-
-    fn desktop_app(self) -> Option<&'static str> {
-        match self {
-            Self::RestartChatGptApp => Some("ChatGPT"),
-            Self::RestartCodexApp => Some("Codex"),
-            _ => None,
-        }
-    }
-
     fn description(self) -> &'static str {
         match self {
             Self::CleanStaleGatewayMetadata => "Remove stale gateway runtime metadata",
             Self::StartGateway => "Start the gateway daemon",
             Self::FixConfigPermissions => "Tighten config file permissions to 600",
-            Self::SyncGatewayBaseUrl => "Sync the managed client gateway base_url",
-            Self::RefreshCodexCatalog => "Regenerate the managed client model catalog",
-            Self::RestartChatGptApp => "Restart the ChatGPT app to load the new config",
-            Self::RestartCodexApp => "Restart the Codex app to load the new config",
         }
     }
 }
@@ -184,10 +152,8 @@ struct DoctorReport {
 #[derive(Clone, Copy, Debug)]
 struct DoctorCheckOptions {
     provider_timeout: Duration,
-    codex_engine_timeout: Duration,
     check_providers: bool,
     probe_providers_live: bool,
-    check_codex_engine: bool,
 }
 
 impl DoctorCheckOptions {
@@ -195,18 +161,14 @@ impl DoctorCheckOptions {
         if quick {
             Self {
                 provider_timeout: Duration::from_secs(2),
-                codex_engine_timeout: Duration::from_secs(3),
                 check_providers: true,
                 probe_providers_live: false,
-                check_codex_engine: false,
             }
         } else {
             Self {
                 provider_timeout: Duration::from_secs(8),
-                codex_engine_timeout: Duration::from_secs(15),
                 check_providers: true,
                 probe_providers_live: true,
-                check_codex_engine: true,
             }
         }
     }
@@ -215,7 +177,6 @@ impl DoctorCheckOptions {
         Self {
             check_providers: false,
             probe_providers_live: false,
-            check_codex_engine: false,
             ..self
         }
     }
@@ -224,25 +185,16 @@ impl DoctorCheckOptions {
 pub(in crate::cli) async fn doctor(
     json_output: bool,
     fix: bool,
-    restart_apps: bool,
+    _restart_apps: bool,
     quick: bool,
 ) -> anyhow::Result<()> {
     let options = DoctorCheckOptions::for_run(quick);
     let mut repairs = Vec::new();
     if fix {
-        // Provider discovery and app-server probing never produce repair actions.
-        // Skip them while planning, then run them once after repairs for the final report.
+        // Provider probes never produce repair actions. Skip them while
+        // planning, then run them once after repairs for the final report.
         let planning_report = run_doctor_checks(options.for_repair_planning()).await?;
-        let planned = planned_fixes(&planning_report.checks);
-        let (skipped, applicable): (Vec<DoctorFix>, Vec<DoctorFix>) = planned
-            .into_iter()
-            .partition(|fix| fix.requires_restart_opt_in() && !restart_apps);
-        if !skipped.is_empty() && !json_output {
-            println!(
-                "auto-fix: skipped {} app restart(s); they interrupt live sessions (pass --fix --restart-apps to apply)",
-                skipped.len()
-            );
-        }
+        let applicable = planned_fixes(&planning_report.checks);
         if applicable.is_empty() {
             if !json_output {
                 println!("auto-fix: nothing safe to repair");
@@ -353,29 +305,11 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
     let gateway_api_key = stored
         .as_ref()
         .and_then(|config| config.gateway_api_key.clone());
-    let mut gateway_model_ids = None;
     if let Some(live) = &live {
-        let (check, ids) = check_gateway_models(live.bind, gateway_api_key.as_deref()).await;
-        checks.push(check);
-        gateway_model_ids = ids;
+        checks.push(check_gateway_models(live.bind, gateway_api_key.as_deref()).await);
     }
 
     checks.push(check_connected_clients());
-
-    let (integration_checks, managed) = check_codex_integration(
-        live.as_ref(),
-        gateway_model_ids.as_deref(),
-        gateway_api_key.as_deref(),
-    );
-    checks.extend(integration_checks);
-
-    if let Some(managed) = &managed {
-        if options.check_codex_engine {
-            checks.push(check_codex_engine(managed, options.codex_engine_timeout).await);
-        }
-        checks.extend(check_desktop_apps(&managed.config_path));
-    }
-
     checks.push(check_gateway_log());
     let providers = match provider_task {
         Some(task) => task.await??,
@@ -422,25 +356,40 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
 }
 
 fn check_connected_clients() -> DoctorCheck {
-    let (connected, errors) = crate::cli::commands::connect::agents::connected_agent_summary();
-    if !errors.is_empty() {
-        let summary = if connected.is_empty() {
-            format!("{} agent config check(s) failed to read", errors.len())
-        } else {
-            format!(
-                "{} connected agent(s) ({}); {} check(s) failed to read",
+    let (connected, drifted, errors) =
+        crate::cli::commands::connect::agents::connected_agent_summary();
+    if !errors.is_empty() || !drifted.is_empty() {
+        let mut parts = Vec::new();
+        if !connected.is_empty() {
+            parts.push(format!(
+                "{} connected ({})",
                 connected.len(),
-                connected.join(", "),
-                errors.len()
-            )
-        };
-        return DoctorCheck::new(
+                connected.join(", ")
+            ));
+        }
+        if !drifted.is_empty() {
+            parts.push(format!(
+                "{} drifted ({})",
+                drifted.len(),
+                drifted.join(", ")
+            ));
+        }
+        if !errors.is_empty() {
+            parts.push(format!("{} failed to read", errors.len()));
+        }
+        let mut check = DoctorCheck::new(
             "connected_agents",
             "Connected agents",
             DoctorStatus::Warning,
-            summary,
-        )
-        .detail(errors.join("; "));
+            parts.join("; "),
+        );
+        if !errors.is_empty() {
+            check = check.detail(errors.join("; "));
+        }
+        if !drifted.is_empty() {
+            check = check.hint("codex-mixin agent connect <id>");
+        }
+        return check;
     }
     if connected.is_empty() {
         DoctorCheck::new(

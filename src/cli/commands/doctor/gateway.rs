@@ -148,7 +148,7 @@ pub(super) async fn check_gateway_runtime() -> (DoctorCheck, Option<LiveGateway>
 pub(super) async fn check_gateway_models(
     bind: SocketAddr,
     gateway_api_key: Option<&str>,
-) -> (DoctorCheck, Option<Vec<String>>) {
+) -> DoctorCheck {
     let url = format!(
         "http://{}/v1/models",
         codex_mixin::config::client_address(bind)
@@ -159,16 +159,13 @@ pub(super) async fn check_gateway_models(
     {
         Ok(client) => client,
         Err(error) => {
-            return (
-                DoctorCheck::new(
-                    "gateway_models",
-                    "Gateway models",
-                    DoctorStatus::Error,
-                    "could not build the models list request",
-                )
-                .detail(format!("{error:#}")),
-                None,
-            );
+            return DoctorCheck::new(
+                "gateway_models",
+                "Gateway models",
+                DoctorStatus::Error,
+                "could not build the models list request",
+            )
+            .detail(format!("{error:#}"));
         }
     };
     let mut request = client.get(&url);
@@ -180,16 +177,13 @@ pub(super) async fn check_gateway_models(
             let body = match response.json::<serde_json::Value>().await {
                 Ok(body) => body,
                 Err(error) => {
-                    return (
-                        DoctorCheck::new(
-                            "gateway_models",
-                            "Gateway models",
-                            DoctorStatus::Error,
-                            "models list response is not valid JSON",
-                        )
-                        .detail(format!("{error:#}")),
-                        None,
-                    );
+                    return DoctorCheck::new(
+                        "gateway_models",
+                        "Gateway models",
+                        DoctorStatus::Error,
+                        "models list response is not valid JSON",
+                    )
+                    .detail(format!("{error:#}"));
                 }
             };
             let ids: Vec<String> = body
@@ -204,66 +198,51 @@ pub(super) async fn check_gateway_models(
                 })
                 .unwrap_or_default();
             if ids.is_empty() {
-                (
-                    DoctorCheck::new(
-                        "gateway_models",
-                        "Gateway models",
-                        DoctorStatus::Error,
-                        "gateway /v1/models returned an empty list; connected clients will have no models",
-                    )
-                    .detail(url),
-                    Some(ids),
+                DoctorCheck::new(
+                    "gateway_models",
+                    "Gateway models",
+                    DoctorStatus::Error,
+                    "gateway /v1/models returned an empty list; connected clients will have no models",
                 )
+                .detail(url)
             } else {
-                (
-                    DoctorCheck::new(
-                        "gateway_models",
-                        "Gateway models",
-                        DoctorStatus::Ok,
-                        format!("gateway /v1/models returned {} model(s)", ids.len()),
-                    )
-                    .detail(url),
-                    Some(ids),
+                DoctorCheck::new(
+                    "gateway_models",
+                    "Gateway models",
+                    DoctorStatus::Ok,
+                    format!("gateway /v1/models returned {} model(s)", ids.len()),
                 )
+                .detail(url)
             }
         }
         Ok(response)
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
                 || response.status() == reqwest::StatusCode::FORBIDDEN =>
         {
-            (
-                DoctorCheck::new(
-                    "gateway_models",
-                    "Gateway models",
-                    DoctorStatus::Error,
-                    format!(
-                        "gateway rejected the models list request ({}); API key validation failed",
-                        response.status()
-                    ),
-                )
-                .detail(url),
-                None,
+            DoctorCheck::new(
+                "gateway_models",
+                "Gateway models",
+                DoctorStatus::Error,
+                format!(
+                    "gateway rejected the models list request ({}); API key validation failed",
+                    response.status()
+                ),
             )
+            .detail(url)
         }
-        Ok(response) => (
-            DoctorCheck::new(
-                "gateway_models",
-                "Gateway models",
-                DoctorStatus::Error,
-                format!("gateway /v1/models returned {}", response.status()),
-            )
-            .detail(url),
-            None,
-        ),
-        Err(error) => (
-            DoctorCheck::new(
-                "gateway_models",
-                "Gateway models",
-                DoctorStatus::Error,
-                "could not request the gateway models list",
-            )
-            .detail(format!("{url}: {error:#}")),
-            None,
-        ),
+        Ok(response) => DoctorCheck::new(
+            "gateway_models",
+            "Gateway models",
+            DoctorStatus::Error,
+            format!("gateway /v1/models returned {}", response.status()),
+        )
+        .detail(url),
+        Err(error) => DoctorCheck::new(
+            "gateway_models",
+            "Gateway models",
+            DoctorStatus::Error,
+            "could not request the gateway models list",
+        )
+        .detail(format!("{url}: {error:#}")),
     }
 }

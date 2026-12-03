@@ -180,6 +180,34 @@ pub fn mutate_stored_config_at_path<T>(
     Ok(result)
 }
 
+pub(crate) enum CommitStepError {
+    BeforeCommit(anyhow::Error),
+    AfterCommit(anyhow::Error),
+}
+
+/// Mutates and saves the stored configuration, then runs `after_save` while
+/// still holding the configuration write lock. A validation or save error
+/// returns `BeforeCommit` without running `after_save`.
+pub(crate) fn mutate_stored_config_and_then<T>(
+    mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
+    after_save: impl FnOnce(&T) -> anyhow::Result<()>,
+) -> Result<T, CommitStepError> {
+    let path = stored_config_path();
+    let _lock =
+        lock_stored_config(&path, LockPurpose::Write).map_err(CommitStepError::BeforeCommit)?;
+    let mut config = match load_stored_config_from_path_unlocked(&path)
+        .map_err(CommitStepError::BeforeCommit)?
+    {
+        Some(config) => config,
+        None => super::initial_stored_config_at(&path).map_err(CommitStepError::BeforeCommit)?,
+    };
+    let result = mutation(&mut config).map_err(CommitStepError::BeforeCommit)?;
+    backup_legacy_config_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
+    save_stored_config_to_path_unlocked(&path, &config).map_err(CommitStepError::BeforeCommit)?;
+    after_save(&result).map_err(CommitStepError::AfterCommit)?;
+    Ok(result)
+}
+
 /// Credential bytes to publish together with a provider change.
 #[allow(dead_code)] // Consumed by the provider control plane.
 pub(crate) struct PendingOAuthWrite {
@@ -199,43 +227,69 @@ pub(crate) fn mutate_stored_config_with_credential<T>(
     credential: PendingOAuthWrite,
     mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    anyhow::ensure!(
-        credential.path != crate::platform::oauth::codex_auth_path(),
-        "refusing to overwrite the external Codex login; it belongs to the Codex CLI"
-    );
+    mutate_stored_config_with_credential_and_then(credential, mutation, |_| Ok(())).map_err(
+        |error| match error {
+            CommitStepError::BeforeCommit(source) | CommitStepError::AfterCommit(source) => source,
+        },
+    )
+}
+
+/// Same as `mutate_stored_config_with_credential`, plus a post-save hook that
+/// runs after both files commit while still holding the configuration write
+/// lock.
+#[allow(dead_code)] // Consumed by the provider control plane.
+pub(crate) fn mutate_stored_config_with_credential_and_then<T>(
+    credential: PendingOAuthWrite,
+    mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
+    after_save: impl FnOnce(&T) -> anyhow::Result<()>,
+) -> Result<T, CommitStepError> {
+    if credential.path == crate::platform::oauth::codex_auth_path() {
+        return Err(CommitStepError::BeforeCommit(anyhow!(
+            "refusing to overwrite the external Codex login; it belongs to the Codex CLI"
+        )));
+    }
     let path = stored_config_path();
-    let _lock = lock_stored_config(&path, LockPurpose::Write)?;
-    let _login_lock = crate::platform::oauth::lock_oauth(&credential.path)?;
-    let mut config = match load_stored_config_from_path_unlocked(&path)? {
+    let _lock =
+        lock_stored_config(&path, LockPurpose::Write).map_err(CommitStepError::BeforeCommit)?;
+    let _login_lock = crate::platform::oauth::lock_oauth(&credential.path)
+        .map_err(CommitStepError::BeforeCommit)?;
+    let mut config = match load_stored_config_from_path_unlocked(&path)
+        .map_err(CommitStepError::BeforeCommit)?
+    {
         Some(config) => config,
-        None => super::initial_stored_config_at(&path)?,
+        None => super::initial_stored_config_at(&path).map_err(CommitStepError::BeforeCommit)?,
     };
-    let result = mutation(&mut config)?;
+    let result = mutation(&mut config).map_err(CommitStepError::BeforeCommit)?;
     // Rollback data for the configuration must exist before the login is
     // published: a legacy version 1 file keeps its backup, and a version 2 file
     // is snapshotted, both under this same writer lock. If either cannot be
     // written the commit stops before the login changes.
-    backup_legacy_config_if_needed(&path)?;
-    write_migration_snapshot_if_needed(&path)?;
+    backup_legacy_config_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
+    write_migration_snapshot_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
     // Read the login only after the mutation validated: the caller cannot hand
     // in a stale copy of what is on disk.
-    let previous = read_login_snapshot(&credential.path)?;
+    let previous = read_login_snapshot(&credential.path).map_err(CommitStepError::BeforeCommit)?;
     if let Err(error) = crate::platform::oauth::save_oauth(&credential.path, &credential.bytes) {
-        return Err(match restore_login(&credential.path, previous.as_deref()) {
-            Ok(()) => error,
-            Err(rollback) => {
-                anyhow!("{error:#}; the previous login could not be restored: {rollback:#}")
-            }
-        });
+        return Err(CommitStepError::BeforeCommit(
+            match restore_login(&credential.path, previous.as_deref()) {
+                Ok(()) => error,
+                Err(rollback) => {
+                    anyhow!("{error:#}; the previous login could not be restored: {rollback:#}")
+                }
+            },
+        ));
     }
     if let Err(error) = save_stored_config_to_path_unlocked(&path, &config) {
-        return Err(match restore_login(&credential.path, previous.as_deref()) {
-            Ok(()) => error,
-            Err(rollback) => anyhow!(
-                "{error:#}; the provider change failed and the previous login could not be restored: {rollback:#}"
-            ),
-        });
+        return Err(CommitStepError::BeforeCommit(
+            match restore_login(&credential.path, previous.as_deref()) {
+                Ok(()) => error,
+                Err(rollback) => anyhow!(
+                    "{error:#}; the provider change failed and the previous login could not be restored: {rollback:#}"
+                ),
+            },
+        ));
     }
+    after_save(&result).map_err(CommitStepError::AfterCommit)?;
     Ok(result)
 }
 
