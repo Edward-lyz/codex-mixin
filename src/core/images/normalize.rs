@@ -318,6 +318,13 @@ fn replace_tool_output_images(item: &mut Value, stats: &mut ImageNormalizationSt
     // Always leave a marker. Dropping the image silently would let the model
     // read the surrounding text as the complete tool result.
     parts.push(json!({"type":"input_text","text":TOOL_IMAGE_PLACEHOLDER}));
+    // The rewritten parts no longer align with the original native content.
+    if let Some(native_block) = item
+        .get_mut("__mixin_native_block")
+        .and_then(Value::as_object_mut)
+    {
+        native_block.remove("content");
+    }
 }
 
 fn normalize_image_part(

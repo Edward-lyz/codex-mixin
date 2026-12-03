@@ -132,6 +132,9 @@ pub(crate) fn native_messages_body(
 fn restore_native_block_fields(converted: &mut Value, original: &Value) {
     match (converted, original) {
         (Value::Object(converted), Value::Object(original)) => {
+            if converted.get("type") != original.get("type") {
+                return;
+            }
             for (key, value) in original {
                 if key == "name" {
                     converted.insert(key.clone(), value.clone());

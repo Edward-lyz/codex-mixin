@@ -776,6 +776,93 @@ async fn anthropic_messages_raise_tool_result_media_into_the_user_turn() {
 }
 
 #[tokio::test]
+async fn native_messages_replay_omits_tool_images_without_restoring_stale_fields() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let url = format!("{gateway}/v1/messages");
+    let image_url = png_data_url(16, 16);
+    let (_, data) = image_url.split_once(";base64,").unwrap();
+    let image = json!({
+        "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}
+    });
+    let cache_control = json!({"type": "ephemeral"});
+    let caption = json!({
+        "type": "text", "text": "screenshot attached", "cache_control": cache_control
+    });
+    let replay_caption = json!({"type": "text", "text": "screenshot attached"});
+    let marker = json!({"type": "text", "text": TOOL_IMAGE_PLACEHOLDER});
+
+    for (index, (original, replay)) in [
+        (json!([image]), json!([marker])),
+        (json!([image, caption]), json!([replay_caption, marker])),
+        (json!([caption, image]), json!([replay_caption, marker])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("native-tool-image-{index}");
+        let mut request = screenshot_tool_result_body();
+        let result = &mut request["messages"][2]["content"][0];
+        result["content"] = original;
+        result["cache_control"] = cache_control.clone();
+        result["is_error"] = json!(false);
+
+        let response = client
+            .post(&url)
+            .bearer_auth("gateway-key")
+            .header("x-session-id", &session)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.text().await.unwrap().contains("message_stop"));
+
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role": "assistant", "content": "hello codex"}),
+            json!({"role": "user", "content": "describe it further"}),
+        ]);
+        let response = client
+            .post(&url)
+            .bearer_auth("gateway-key")
+            .header("x-session-id", &session)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.text().await.unwrap().contains("message_stop"));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), (index + 1) * 2);
+        let fresh = &requests[index * 2]["messages"][2]["content"];
+        assert_eq!(fresh[0]["type"], "tool_result");
+        assert!(
+            fresh[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["type"] == "text")
+        );
+        assert_eq!(fresh[1]["type"], "image");
+        assert_eq!(fresh[1]["source"]["type"], "base64");
+
+        let replayed = &requests[index * 2 + 1]["messages"][2]["content"];
+        assert_eq!(
+            replayed,
+            &json!([{
+                "type": "tool_result", "tool_use_id": "toolu_1", "content": replay,
+                "cache_control": cache_control, "is_error": false
+            }]),
+            "tool result variation {index}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn anthropic_messages_leave_text_only_tool_results_alone() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let config = test_config(upstream_url);
