@@ -103,3 +103,9 @@ pub fn launcher_command(path: &Path) -> Command {
     super::prepare_background_command(&mut command);
     command
 }
+
+/// Async counterpart of [`launcher_command`], preserving script-launcher
+/// dispatch and hidden-console creation flags on Windows.
+pub fn tokio_launcher_command(path: &Path) -> tokio::process::Command {
+    tokio::process::Command::from(launcher_command(path))
+}

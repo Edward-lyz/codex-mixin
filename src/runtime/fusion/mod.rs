@@ -18,6 +18,7 @@ use crate::protocol::sse::{SseDecoder, encode_event, encode_raw_event};
 use self::tools::PanelToolExecutor;
 
 mod analysis;
+mod cli_runner;
 mod engine;
 mod prompts;
 mod render;

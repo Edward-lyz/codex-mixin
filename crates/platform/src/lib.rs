@@ -19,7 +19,9 @@ mod signing;
 mod startup_service;
 mod terminal;
 
-pub use codex_cli::{codex_cli_candidates, launcher_command, path_executable_candidates};
+pub use codex_cli::{
+    codex_cli_candidates, launcher_command, path_executable_candidates, tokio_launcher_command,
+};
 pub use desktop::{
     DesktopNotification, NotificationDelivery, RunningDesktopApp, codex_desktop_apps,
     desktop_app_restart_hint, desktop_environment_hint, restart_desktop_app, running_desktop_app,

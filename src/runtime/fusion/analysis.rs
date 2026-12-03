@@ -67,8 +67,9 @@ pub(super) fn format_panel_bundle(results: &[PanelResult]) -> String {
 }
 
 pub(super) fn normalize_judge_analysis(text: &str) -> String {
-    let Ok(synthesis) = parse_json_output::<JudgeSynthesis>(text) else {
-        return text.to_owned();
+    let trimmed = text.trim();
+    let Ok(synthesis) = parse_json_output::<JudgeSynthesis>(trimmed) else {
+        return trimmed.to_owned();
     };
     if synthesis.points.len() != 3
         || synthesis
@@ -76,9 +77,9 @@ pub(super) fn normalize_judge_analysis(text: &str) -> String {
             .iter()
             .any(|point| point.title.trim().is_empty() || point.body.trim().is_empty())
     {
-        return text.to_owned();
+        return trimmed.to_owned();
     }
-    serde_json::to_string_pretty(&synthesis).unwrap_or_else(|_| text.to_owned())
+    serde_json::to_string_pretty(&synthesis).unwrap_or_else(|_| trimmed.to_owned())
 }
 
 pub(super) fn inject_fusion_analysis(body: &mut Value, analysis: &str, panels: &[PanelResult]) {
@@ -219,9 +220,70 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     &text[start..]
 }
 
-pub(super) fn extract_environment_cwd(task: &str) -> Option<PathBuf> {
-    let start = task.find("<cwd>")? + "<cwd>".len();
-    let end = task[start..].find("</cwd>")? + start;
-    let cwd = task[start..end].trim();
+pub(super) fn extract_environment_cwd(body: &Value, task: &str) -> Option<PathBuf> {
+    if let Some(cwd) = extract_cwd_tag(task) {
+        return Some(cwd);
+    }
+    let mut sources = Vec::new();
+    for item in input_items(body).rev() {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let text = message_text(item);
+        if !text.is_empty() {
+            sources.push(text);
+        }
+    }
+    if let Some(input) = body.get("input").and_then(Value::as_str) {
+        sources.push(input.to_owned());
+    }
+    if let Some(instructions) = body.get("instructions").and_then(Value::as_str) {
+        sources.push(instructions.to_owned());
+    }
+    for source in &sources {
+        if let Some(cwd) = extract_cwd_tag(source) {
+            return Some(cwd);
+        }
+    }
+    for source in &sources {
+        if let Some(cwd) = extract_cwd_label(source) {
+            return Some(cwd);
+        }
+    }
+    None
+}
+
+fn extract_cwd_tag(text: &str) -> Option<PathBuf> {
+    let start = text.rfind("<cwd>")? + "<cwd>".len();
+    let end = text[start..].find("</cwd>")? + start;
+    let cwd = text[start..end].trim();
     (!cwd.is_empty()).then(|| PathBuf::from(cwd))
+}
+
+fn extract_cwd_label(text: &str) -> Option<PathBuf> {
+    const LABELS: [&str; 4] = [
+        "primary working directory:",
+        "current working directory:",
+        "working directory:",
+        "workspace directory:",
+    ];
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', ' ']);
+        let lower = trimmed.to_ascii_lowercase();
+        for label in LABELS {
+            if let Some(rest) = lower.strip_prefix(label) {
+                let offset = trimmed.len() - rest.len();
+                let candidate = trimmed[offset..]
+                    .trim()
+                    .trim_matches(|ch| matches!(ch, '`' | '"' | '\'' | ',' | ';'));
+                if !candidate.is_empty() {
+                    let path = PathBuf::from(candidate);
+                    if path.is_absolute() && path.is_dir() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
 }

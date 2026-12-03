@@ -1,10 +1,26 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use futures_util::future::join_all;
+use tokio::sync::Semaphore;
+
 use super::analysis::*;
+use super::cli_runner::{
+    HeadlessCli, HeadlessCliKind, LoopbackTarget, MAX_CONCURRENT_HEADLESS_PANELS,
+    cli_model_for_panel, detect_available_clis, resolve_loopback_target, run_headless_panel,
+    should_try_secondary_cli,
+};
 use super::prompts::*;
 use super::render::*;
 use super::routing::{FusionModelProvider, resolve_fusion_model};
 use super::types::*;
 use super::visualization::create_fusion_visualization;
 use super::*;
+
+struct PanelOutcome {
+    text: String,
+    runner: &'static str,
+}
 
 #[derive(Clone)]
 pub struct FusionEngine {
@@ -92,7 +108,8 @@ impl FusionEngine {
                 return;
             }
             let task = extract_user_task(&body);
-            let cwd = extract_environment_cwd(&task);
+            let cwd = extract_environment_cwd(&body, &task);
+            let panel_cwd = cwd.as_deref().filter(|dir| dir.is_dir()).map(Path::to_path_buf);
             let executor = if self.profile.panel_tools.enabled {
                 cwd.as_deref()
                     .and_then(|cwd| match PanelToolExecutor::new(cwd) {
@@ -105,6 +122,21 @@ impl FusionEngine {
             } else {
                 None
             };
+            let loopback_target = if self.profile.panel_tools.enabled && panel_cwd.is_some() {
+                resolve_loopback_target(&self.executor.config)
+            } else {
+                None
+            };
+            let available_clis = if loopback_target.is_some() {
+                let headers = self.headers.clone();
+                tokio::task::spawn_blocking(move || detect_available_clis(&headers))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let headless_prompt = (!available_clis.is_empty()).then(|| headless_panel_prompt(&task));
+            let headless_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HEADLESS_PANELS));
 
             let mut pending = FuturesUnordered::new();
             for (index, model) in self.profile.panel_models.iter().enumerate() {
@@ -115,11 +147,16 @@ impl FusionEngine {
                 let profile = &self.profile;
                 let headers = &self.headers;
                 let task = &task;
+                let available_clis = available_clis.as_slice();
+                let loopback_target = loopback_target.as_ref();
+                let panel_cwd = panel_cwd.as_deref();
+                let headless_prompt = headless_prompt.as_deref();
+                let headless_semaphore = Arc::clone(&headless_semaphore);
                 pending.push(async move {
                     let timeout = Duration::from_millis(profile.timeout_ms);
                     let result = tokio::time::timeout(
                         timeout,
-                        run_panel_model(
+                        run_panel_with_fallback(
                             gateway,
                             profile,
                             model,
@@ -127,6 +164,11 @@ impl FusionEngine {
                             executor,
                             headers,
                             routing,
+                            available_clis,
+                            loopback_target,
+                            panel_cwd,
+                            headless_prompt,
+                            headless_semaphore,
                         ),
                     )
                     .map_err(|_| {
@@ -145,17 +187,27 @@ impl FusionEngine {
             while let Some((index, model, result)) = pending.next().await {
                 finished += 1;
                 match result {
-                    Ok(text) => {
+                    Ok(outcome) => {
                         panel_details.push(FusionPanelDetail {
                             index,
                             model: model.to_owned(),
+                            runner: Some(outcome.runner),
                             status: FusionPanelStatus::Completed,
-                            text: text.clone(),
+                            text: outcome.text.clone(),
                         });
-                        successful.push(PanelResult { index, model: model.to_owned(), text });
+                        successful.push(PanelResult {
+                            index,
+                            model: model.to_owned(),
+                            text: outcome.text,
+                        });
+                        let progress_label = if outcome.runner == "builtin" {
+                            format!("panel {model} 完成 ({finished}/{total})…")
+                        } else {
+                            format!("panel {model} ({}) 完成 ({finished}/{total})…", outcome.runner)
+                        };
                         yield Ok::<Bytes, Infallible>(progress_event(
                             &fusion_model,
-                            &format!("panel {model} 完成 ({finished}/{total})…"),
+                            &progress_label,
                         ));
                     }
                     Err(error) => {
@@ -163,6 +215,7 @@ impl FusionEngine {
                         panel_details.push(FusionPanelDetail {
                             index,
                             model: model.to_owned(),
+                            runner: None,
                             status: FusionPanelStatus::Failed,
                             text: error,
                         });
@@ -348,6 +401,94 @@ impl FusionEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_panel_with_fallback(
+    executor: &GatewayExecutor,
+    profile: &FusionProfile,
+    model: &str,
+    task: &str,
+    panel_tool_executor: Option<&PanelToolExecutor>,
+    headers: &HeaderMap,
+    routing: Option<&UpstreamRouting>,
+    available_clis: &[HeadlessCli],
+    loopback_target: Option<&LoopbackTarget>,
+    panel_cwd: Option<&Path>,
+    headless_prompt: Option<&str>,
+    headless_semaphore: Arc<Semaphore>,
+) -> Result<PanelOutcome, String> {
+    if let (Some(primary), Some(target), Some(cwd), Some(prompt), Some(cli_model)) = (
+        available_clis.first(),
+        loopback_target,
+        panel_cwd,
+        headless_prompt,
+        cli_model_for_panel(executor, model),
+    ) {
+        let permit = headless_semaphore
+            .acquire_owned()
+            .await
+            .map_err(|_| "headless panel semaphore closed".to_owned())?;
+        match run_headless_panel(primary, target, cwd, &cli_model, prompt).await {
+            Ok(text) => {
+                return Ok(PanelOutcome {
+                    text,
+                    runner: primary.kind.label(),
+                });
+            }
+            Err(primary_error) => {
+                tracing::warn!(
+                    model,
+                    cli = primary.kind.label(),
+                    error = %primary_error,
+                    "headless fusion panel failed; checking fallback"
+                );
+                if should_try_secondary_cli(&primary_error)
+                    && let Some(secondary) = select_secondary_cli(&available_clis[1..])
+                {
+                    match run_headless_panel(secondary, target, cwd, &cli_model, prompt).await {
+                        Ok(text) => {
+                            return Ok(PanelOutcome {
+                                text,
+                                runner: secondary.kind.label(),
+                            });
+                        }
+                        Err(secondary_error) => {
+                            tracing::warn!(
+                                model,
+                                cli = secondary.kind.label(),
+                                error = %secondary_error,
+                                "secondary headless fusion panel failed; falling back to builtin tools"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        drop(permit);
+    }
+
+    let text = run_panel_model(
+        executor,
+        profile,
+        model,
+        task,
+        panel_tool_executor,
+        headers,
+        routing,
+    )
+    .await?;
+    Ok(PanelOutcome {
+        text,
+        runner: "builtin",
+    })
+}
+
+fn select_secondary_cli(candidates: &[HeadlessCli]) -> Option<&HeadlessCli> {
+    candidates
+        .iter()
+        .find(|cli| cli.kind == HeadlessCliKind::Pi)
+        .or_else(|| candidates.first())
+}
+
 pub(super) async fn run_panel_model(
     executor: &GatewayExecutor,
     profile: &FusionProfile,
@@ -417,18 +558,30 @@ pub(super) async fn run_panel_model(
             .map(std::mem::take)
             .unwrap_or_default();
         input.extend(output_items);
+        let mut tasks = Vec::with_capacity(tool_calls.len());
         for (call_id, name, arguments) in tool_calls {
-            let evidence_prefix = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
-            let output = if calls < profile.panel_tools.max_calls_per_model {
+            let allowed = calls < profile.panel_tools.max_calls_per_model;
+            if allowed {
                 calls += 1;
-                let panel_tool_executor = panel_tool_executor.clone();
-                tokio::task::spawn_blocking(move || panel_tool_executor.execute(&name, &arguments))
+            }
+            let panel_tool_executor = panel_tool_executor.clone();
+            tasks.push(async move {
+                let evidence_prefix = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
+                let output = if allowed {
+                    tokio::task::spawn_blocking(move || {
+                        panel_tool_executor.execute(&name, &arguments)
+                    })
                     .await
                     .map_err(|error| format!("panel tool task failed: {error}"))?
                     .unwrap_or_else(|error| format!("tool error: {error}"))
-            } else {
-                "tool error: per-model call limit reached".to_owned()
-            };
+                } else {
+                    "tool error: per-model call limit reached".to_owned()
+                };
+                Ok::<_, String>((call_id, evidence_prefix, output))
+            });
+        }
+        for result in join_all(tasks).await {
+            let (call_id, evidence_prefix, output) = result?;
             tool_evidence.push(format!("{evidence_prefix}{output}"));
             input.push(json!({
                 "type":"function_call_output",

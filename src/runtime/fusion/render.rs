@@ -118,8 +118,14 @@ pub(super) fn panel_results_detail(panels: &[FusionPanelDetail]) -> FusionDetail
         .iter()
         .map(|panel| {
             let (status, summary) = match panel.status {
-                FusionPanelStatus::Completed => ("Completed", "Show output"),
-                FusionPanelStatus::Failed => ("Failed", "Show error"),
+                FusionPanelStatus::Completed => {
+                    let label = match panel.runner {
+                        Some(runner) if runner != "builtin" => format!("Completed ({runner})"),
+                        _ => "Completed".to_owned(),
+                    };
+                    (label, "Show output")
+                }
+                FusionPanelStatus::Failed => ("Failed".to_owned(), "Show error"),
             };
             format!(
                 "| {} | <code>{}</code> | {status} | <details><summary>{summary}</summary><br>{}</details> |",
