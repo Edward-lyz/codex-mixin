@@ -45,7 +45,19 @@ fn windows_script(command: &TerminalCommand<'_>) -> anyhow::Result<String> {
     // Windows PowerShell 5 reads UTF-8 scripts correctly only with a BOM.
     // Keep ErrorActionPreference at Continue so native CLI stderr output never aborts login.
     let mut script = String::from(
-        "\u{feff}try { chcp 65001 > $null; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}\r\n",
+        "\u{feff}try { chcp 65001 > $null; [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}\r\n\
+try {\r\n\
+  $raw = $Host.UI.RawUI\r\n\
+  $max = $raw.MaxWindowSize\r\n\
+  if ($max.Width -gt 0 -and $max.Height -gt 0) {\r\n\
+    $ws = $raw.WindowSize\r\n\
+    $w = [Math]::Min([Math]::Max($ws.Width, 80), $max.Width)\r\n\
+    $h = [Math]::Min([Math]::Max($ws.Height, 42), $max.Height)\r\n\
+    $bs = $raw.BufferSize\r\n\
+    if ($bs.Width -lt $w -or $bs.Height -lt $h) { $raw.BufferSize = New-Object System.Management.Automation.Host.Size([Math]::Max($bs.Width, $w), [Math]::Max($bs.Height, $h)) }\r\n\
+    if ($ws.Width -lt $w -or $ws.Height -lt $h) { $raw.WindowSize = New-Object System.Management.Automation.Host.Size($w, $h) }\r\n\
+  }\r\n\
+} catch {}\r\n",
     );
     for (key, value) in environment(command) {
         anyhow::ensure!(
@@ -173,8 +185,19 @@ mod implementation {
     use super::*;
 
     fn posix_script(command: &TerminalCommand<'_>) -> String {
+        // Expand default 80x24 terminal windows (such as macOS Terminal.app) so
+        // half-block QR codes are not clipped vertically.
         let mut script = format!(
-            "#!/bin/sh\nprintf '\\033]0;%s\\007' {}\n",
+            "#!/bin/sh\n\
+printf '\\033]0;%s\\007' {}\n\
+set -- $(stty size 2>/dev/null)\n\
+r=${{1:-24}}; c=${{2:-80}}\n\
+case \"$r\" in ''|*[!0-9]*) r=24;; esac\n\
+case \"$c\" in ''|*[!0-9]*) c=80;; esac\n\
+if [ \"$r\" -lt 42 ] || [ \"$c\" -lt 80 ]; then\n\
+  [ \"$r\" -lt 42 ] && r=42; [ \"$c\" -lt 80 ] && c=80\n\
+  printf '\\033[8;%s;%st' \"$r\" \"$c\"\n\
+fi\n",
             quoted(command.title)
         );
         for (key, value) in environment(command) {
