@@ -13,7 +13,7 @@ const RECORD_KIND: &str = "crommacode";
 const MODE: &str = "orchestrator";
 const DETAIL: &str = "CrommaCode is an agent orchestration client. Codex Mixin is registered as a model provider for Claude Code, Codex, DSH, Pi, and Oh My Pi. Disconnect removes only that provider and preserves other accounts, bindings, and edits.";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     kind: String,
     store: PathBuf,
@@ -21,6 +21,8 @@ struct Record {
     original: String,
     applied: String,
     account: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_fingerprint: Option<String>,
 }
 
 struct Store {
@@ -67,6 +69,29 @@ fn read_store(path: &Path) -> anyhow::Result<Option<Store>> {
         .transpose()
 }
 
+fn read_key(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    engine::validate_path(path)?;
+    match std::fs::read(path) {
+        Ok(contents) => {
+            anyhow::ensure!(
+                contents.len() <= 16_384,
+                "CrommaCode account credential is too large to manage safely"
+            );
+            Ok(Some(contents))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn key_fingerprint(contents: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, contents)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn record(manifest: &Path) -> anyhow::Result<Option<Record>> {
     engine::read_record(manifest)?
         .map(|value| serde_json::from_value(value).context("invalid CrommaCode integration record"))
@@ -75,6 +100,13 @@ fn record(manifest: &Path) -> anyhow::Result<Option<Record>> {
 
 fn write_record(manifest: &Path, record: &Record) -> anyhow::Result<()> {
     engine::write_record(manifest, &serde_json::to_value(record)?)
+}
+
+fn restore_record(manifest: &Path, previous: Option<&Record>) -> anyhow::Result<()> {
+    match previous {
+        Some(previous) => write_record(manifest, previous),
+        None => engine::remove_record(manifest),
+    }
 }
 
 fn write_store(path: &Path, before: &str, contents: &str) -> anyhow::Result<()> {
@@ -195,7 +227,7 @@ fn account(base: &str, models: &[FrameworkModel]) -> anyhow::Result<Value> {
         "id": ACCOUNT_ID,
         "name": "Codex Mixin",
         "spec_id": null,
-        "auth": "none",
+        "auth": if cfg!(feature = "client-auth") { "api_key" } else { "none" },
         "runtimes": {
             "claude-code": runtime(&base, &base, "anthropic-messages", "/messages", &entries),
             "codex": runtime(&base, &v1, "openai-responses", "/responses", &entries),
@@ -209,16 +241,41 @@ fn account(base: &str, models: &[FrameworkModel]) -> anyhow::Result<Value> {
     }))
 }
 
+fn canonical_protocol(protocol: &str) -> &str {
+    match protocol {
+        "anthropic-messages" => "anthropic",
+        "openai-responses" => "openai_responses",
+        "openai-chat" => "openai_chat",
+        _ => protocol,
+    }
+}
+
+fn normalized_account(value: &Value) -> Value {
+    let mut value = value.clone();
+    let Some(account) = value.as_object_mut() else {
+        return value;
+    };
+    account.remove("updated_at");
+    let Some(runtimes) = account.get_mut("runtimes").and_then(Value::as_object_mut) else {
+        return value;
+    };
+    for runtime in runtimes.values_mut() {
+        let Some(runtime) = runtime.as_object_mut() else {
+            continue;
+        };
+        let Some(protocol) = runtime.get("protocol").and_then(Value::as_str) else {
+            continue;
+        };
+        let normalized = canonical_protocol(protocol);
+        if normalized != protocol {
+            runtime.insert("protocol".to_owned(), Value::String(normalized.to_owned()));
+        }
+    }
+    value
+}
+
 fn same_managed_settings(left: &Value, right: &Value) -> bool {
-    let mut left = left.clone();
-    let mut right = right.clone();
-    if let Some(left) = left.as_object_mut() {
-        left.remove("updated_at");
-    }
-    if let Some(right) = right.as_object_mut() {
-        right.remove("updated_at");
-    }
-    left == right
+    normalized_account(left) == normalized_account(right)
 }
 
 fn current_account(store: &Store) -> anyhow::Result<Option<&Value>> {
@@ -233,14 +290,55 @@ fn current_account(store: &Store) -> anyhow::Result<Option<&Value>> {
         .and_then(|accounts| accounts.get(*index)))
 }
 
-fn managed_status(store: &Store, expected: &Value) -> IntegrationStatus {
+enum KeyState {
+    NotManaged,
+    Missing,
+    Matches,
+    Different,
+}
+
+fn managed_key_state(record: &Record) -> anyhow::Result<KeyState> {
+    let Some(expected) = record.key_fingerprint.as_deref() else {
+        return Ok(KeyState::NotManaged);
+    };
+    let path = crate::platform::crommacode_account_key_path(&record.store, ACCOUNT_ID)?;
+    Ok(match read_key(&path)? {
+        None => KeyState::Missing,
+        Some(contents) if key_fingerprint(&contents) == expected => KeyState::Matches,
+        Some(_) => KeyState::Different,
+    })
+}
+
+fn managed_status(store: &Store, record: &Record) -> IntegrationStatus {
+    let key_state = managed_key_state(record);
     match current_account(store) {
-        Ok(Some(account)) if account == expected => IntegrationStatus {
-            state: "managed",
-            mode: Some(MODE),
-            detail: DETAIL,
-            error: None,
-        },
+        Ok(Some(account)) if same_managed_settings(account, &record.account) => {
+            let mismatch = if cfg!(feature = "client-auth") && record.key_fingerprint.is_none() {
+                Some(
+                    "The integration predates authenticated gateway support; disconnect and reconnect it."
+                        .to_owned(),
+                )
+            } else {
+                match key_state {
+                    Ok(KeyState::NotManaged | KeyState::Matches) => None,
+                    Ok(KeyState::Missing) => Some(
+                        "The managed Codex Mixin credential is missing from CrommaCode; restore it or disconnect to clear the stale record."
+                            .to_owned(),
+                    ),
+                    Ok(KeyState::Different) => Some(
+                        "The managed Codex Mixin credential was edited outside Codex Mixin; restore it or remove it before disconnecting."
+                            .to_owned(),
+                    ),
+                    Err(error) => Some(format!("{error:#}")),
+                }
+            };
+            IntegrationStatus {
+                state: if mismatch.is_some() { "drift" } else { "managed" },
+                mode: Some(MODE),
+                detail: DETAIL,
+                error: mismatch,
+            }
+        }
         Ok(Some(_)) => IntegrationStatus {
             state: "drift",
             mode: Some(MODE),
@@ -282,20 +380,32 @@ pub(super) fn status(manifest: &Path) -> anyhow::Result<IntegrationStatus> {
         "invalid CrommaCode integration record"
     );
     let store = read_store(&record.store)?.context("CrommaCode provider store no longer exists")?;
-    Ok(managed_status(&store, &record.account))
+    Ok(managed_status(&store, &record))
 }
 
 pub(super) fn install(
     manifest: &Path,
     base: &str,
-    _key: &str,
+    key: &str,
     models: &[FrameworkModel],
 ) -> anyhow::Result<()> {
     let path = crate::platform::crommacode_provider_path()?;
+    let key_path = crate::platform::crommacode_account_key_path(&path, ACCOUNT_ID)?;
+    let key_contents = if cfg!(feature = "client-auth") {
+        anyhow::ensure!(
+            !key.trim().is_empty() && key == key.trim() && !key.chars().any(char::is_control),
+            "client-auth requires the managed Codex Mixin gateway key"
+        );
+        Some(key.as_bytes())
+    } else {
+        None
+    };
     let mut expected = account(base, models)?;
     let mut store =
         read_store(&path)?.context("open CrommaCode once before connecting its provider")?;
     let existing_record = record(manifest)?;
+    let mut key_to_write = key_contents;
+    let mut next_key_fingerprint = key_contents.map(key_fingerprint);
     if let Some(existing) = &existing_record {
         anyhow::ensure!(
             existing.kind == RECORD_KIND
@@ -303,12 +413,38 @@ pub(super) fn install(
                 && existing.store == path,
             "CrommaCode binding changed; disconnect the previous integration first"
         );
-        anyhow::ensure!(
-            same_managed_settings(&existing.account, &expected),
-            "CrommaCode settings changed; disconnect before reconnecting"
-        );
         expected["updated_at"] = existing.account["updated_at"].clone();
-        if current_account(&store)?.is_some_and(|account| account == &existing.account) {
+        let Some(current) = current_account(&store)? else {
+            anyhow::bail!(
+                "the Codex Mixin provider is missing from CrommaCode; disconnect before reconnecting"
+            );
+        };
+        anyhow::ensure!(
+            same_managed_settings(current, &existing.account),
+            "the Codex Mixin provider was edited in CrommaCode; restore or remove it before reconnecting"
+        );
+        let key_state = managed_key_state(existing)?;
+        match key_state {
+            KeyState::NotManaged => {
+                anyhow::ensure!(
+                    key_to_write.is_none() || read_key(&key_path)?.is_none(),
+                    "a CrommaCode credential already exists outside this integration; remove it before reconnecting"
+                );
+            }
+            KeyState::Matches => {
+                next_key_fingerprint = existing.key_fingerprint.clone();
+                key_to_write = None;
+            }
+            KeyState::Missing => anyhow::bail!(
+                "the managed Codex Mixin credential is missing from CrommaCode; restore it or disconnect before reconnecting"
+            ),
+            KeyState::Different => anyhow::bail!(
+                "the managed Codex Mixin credential was edited outside Codex Mixin; restore it or remove it before reconnecting"
+            ),
+        }
+        if same_managed_settings(current, &expected)
+            && existing.key_fingerprint == next_key_fingerprint
+        {
             return Ok(());
         }
     }
@@ -317,6 +453,10 @@ pub(super) fn install(
         anyhow::ensure!(
             indexes.is_empty(),
             "a Codex Mixin provider already exists without a recovery record; remove it before connecting"
+        );
+        anyhow::ensure!(
+            read_key(&key_path)?.is_none(),
+            "a CrommaCode credential already exists without a recovery record; remove it before connecting"
         );
     }
     let accounts = store
@@ -337,12 +477,51 @@ pub(super) fn install(
         original: store.original.clone(),
         applied: applied.clone(),
         account: expected,
+        key_fingerprint: next_key_fingerprint,
     };
-    if let Some(existing) = existing_record {
-        record.original = existing.original;
+    if let Some(existing) = &existing_record {
+        record.original = existing.original.clone();
     }
     write_record(manifest, &record)?;
-    write_store(&path, &store.original, &record.applied)
+    if let Some(contents) = key_to_write {
+        crate::platform::ensure_owner_only_dir(
+            key_path
+                .parent()
+                .context("CrommaCode key path has no parent")?,
+        )?;
+        if let Err(error) = crate::platform::write_owner_only(&key_path, contents) {
+            let cleanup = restore_record(manifest, existing_record.as_ref());
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => anyhow::anyhow!(
+                    "{error:#}; failed to remove the incomplete integration record: {cleanup:#}"
+                ),
+            });
+        }
+    }
+    if let Err(error) = write_store(&path, &store.original, &record.applied) {
+        let key_cleanup = key_to_write.map_or(Ok(()), |_| match std::fs::remove_file(&key_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", key_path.display())),
+        });
+        let record_cleanup = restore_record(manifest, existing_record.as_ref());
+        return Err(match (key_cleanup, record_cleanup) {
+            (Ok(()), Ok(())) => error,
+            (key_cleanup, record_cleanup) => anyhow::anyhow!(
+                "{error:#}; cleanup failed: key: {}; record: {}",
+                key_cleanup
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_else(|| "ok".to_owned()),
+                record_cleanup
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_else(|| "ok".to_owned())
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
@@ -353,11 +532,19 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         record.kind == RECORD_KIND && record.account_id == ACCOUNT_ID,
         "invalid CrommaCode integration record"
     );
+    let key_path = crate::platform::crommacode_account_key_path(&record.store, ACCOUNT_ID)?;
+    let key_state = managed_key_state(&record)?;
+    anyhow::ensure!(
+        !matches!(key_state, KeyState::Different),
+        "the managed Codex Mixin credential was edited outside Codex Mixin; refusing to remove it"
+    );
     let Some(mut store) = read_store(&record.store)? else {
+        remove_managed_key(&key_path, record.key_fingerprint.as_deref())?;
         return engine::remove_record(manifest);
     };
     let indexes = account_indexes(&store)?;
     let Some(index) = indexes.first().copied() else {
+        remove_managed_key(&key_path, record.key_fingerprint.as_deref())?;
         return engine::remove_record(manifest);
     };
     let account = store.value["accounts"]
@@ -365,7 +552,7 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         .and_then(|accounts| accounts.get(index))
         .context("invalid CrommaCode provider accounts")?;
     anyhow::ensure!(
-        account == &record.account,
+        same_managed_settings(account, &record.account),
         "the Codex Mixin provider was edited in CrommaCode; refusing to remove it"
     );
     store
@@ -381,5 +568,24 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         encode(&store.value)?
     };
     write_store(&record.store, &store.original, &restored)?;
+    remove_managed_key(&key_path, record.key_fingerprint.as_deref())?;
     engine::remove_record(manifest)
+}
+
+fn remove_managed_key(path: &Path, expected: Option<&str>) -> anyhow::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let Some(contents) = read_key(path)? else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        key_fingerprint(&contents) == expected,
+        "the managed Codex Mixin credential changed during disconnect; refusing to remove it"
+    );
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
 }

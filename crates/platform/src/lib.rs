@@ -63,8 +63,8 @@ pub mod agent_startup;
 pub mod installation;
 
 pub use paths::{
-    copilot_config_root, crommacode_provider_path, crush_config_paths, framework_app_root,
-    reasonix_home, vscodium_extensions_root,
+    copilot_config_root, crommacode_account_key_path, crommacode_provider_path, crush_config_paths,
+    framework_app_root, reasonix_home, vscodium_extensions_root,
 };
 #[cfg(windows)]
 pub use process::system_powershell;
