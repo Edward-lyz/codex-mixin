@@ -20,6 +20,9 @@ while IFS='|' read -r scope source test_name extra; do
     cors | gateway_http | gateway_startup)
       args+=(--test "$scope" "$test_name")
       ;;
+    crommacode)
+      args+=(--test crommacode_agent "$test_name")
+      ;;
     *)
       echo "unknown client-auth test scope: $scope" >&2
       exit 2

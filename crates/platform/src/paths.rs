@@ -107,6 +107,27 @@ pub fn crommacode_provider_path() -> anyhow::Result<PathBuf> {
     Ok(root.join("model-providers.json"))
 }
 
+pub fn crommacode_account_key_path(
+    provider_store: &std::path::Path,
+    account_id: &str,
+) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        provider_store.file_name().and_then(|name| name.to_str()) == Some("model-providers.json"),
+        "invalid CrommaCode provider store path"
+    );
+    anyhow::ensure!(
+        !account_id.is_empty()
+            && account_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "invalid CrommaCode account identifier"
+    );
+    let root = provider_store
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("CrommaCode provider store has no parent"))?;
+    Ok(root.join("keys").join(format!("account.{account_id}.key")))
+}
+
 pub fn reasonix_home() -> anyhow::Result<PathBuf> {
     if std::env::var_os("REASONIX_HOME").is_some() {
         return framework_home_path("REASONIX_HOME", ".reasonix");
