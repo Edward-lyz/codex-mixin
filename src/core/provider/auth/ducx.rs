@@ -69,6 +69,7 @@ pub(crate) struct DucxRuntime {
 
 impl DucxRuntime {
     pub(crate) fn shared(executable: PathBuf) -> anyhow::Result<Arc<Self>> {
+        let executable = resolve_ducx_executable(&executable);
         ensure!(
             executable.is_file(),
             "DUCX executable does not exist: {}",
@@ -602,7 +603,7 @@ fn retarget_versioned_install_inner(root: &Path) -> anyhow::Result<()> {
                     .is_file()
         })
         .collect::<Vec<_>>();
-    candidates.sort();
+    candidates.sort_by(|left, right| cmp_versioned_install(left, right));
     let candidate = candidates
         .pop()
         .context("no installed DUCX version matches the dangling link")?;
@@ -614,9 +615,67 @@ fn retarget_versioned_install_inner(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The executable a caller asked for, after repairing a dangling managed link.
+///
+/// A regular install stores `ducx_executable`, and model refresh and auth
+/// warmup use that stored path before the default location, so the repair has
+/// to happen here. A custom path is returned unchanged.
+fn resolve_ducx_executable(executable: &Path) -> PathBuf {
+    let Some(root) = managed_install_root(executable) else {
+        return executable.to_owned();
+    };
+    if !executable.is_file() {
+        let _ = retarget_versioned_install(&root);
+    }
+    ducx_launcher(&root).unwrap_or_else(|| executable.to_owned())
+}
+
+/// `.baidu-cx` directory of a managed install, when `executable` follows the
+/// managed `…/.baidu-cx/baidu-cx/bin/<launcher>` layout.
+fn managed_install_root(executable: &Path) -> Option<PathBuf> {
+    let bin = executable.parent()?;
+    let install = bin.parent()?;
+    let root = install.parent()?;
+    let launcher = executable.file_stem()?.to_str()?;
+    (bin.file_name()?.to_str()? == "bin"
+        && install.file_name()?.to_str()? == "baidu-cx"
+        && root.file_name()?.to_str()? == ".baidu-cx"
+        && DUCX_LAUNCHER_STEMS.contains(&launcher))
+    .then(|| root.to_owned())
+}
+
+/// Order versioned install directories by their numeric version, so `10.100`
+/// sorts after `10.99`. Names that are not `<prefix>-<version>` compare equal.
+fn cmp_versioned_install(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let left = left.file_name().and_then(|name| name.to_str());
+    let right = right.file_name().and_then(|name| name.to_str());
+    match (left, right) {
+        (Some(left), Some(right)) => version_segments(left).cmp(&version_segments(right)),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn version_segments(name: &str) -> Vec<u64> {
+    name.rsplit_once('-')
+        .map(|(_, version)| version)
+        .filter(|version| {
+            !version.is_empty()
+                && version
+                    .chars()
+                    .all(|value| value.is_ascii_digit() || value == '.')
+        })
+        .map(|version| {
+            version
+                .split('.')
+                .map(|segment| segment.parse::<u64>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(all(test, unix))]
 mod install_link_tests {
-    use super::{managed_ducx_executable, retarget_versioned_install};
+    use super::{managed_ducx_executable, resolve_ducx_executable, retarget_versioned_install};
     use std::fs;
 
     fn versioned(root: &std::path::Path, version: &str) -> std::path::PathBuf {
@@ -668,6 +727,69 @@ mod install_link_tests {
         assert_eq!(
             fs::read_link(root.path().join("baidu-cx")).unwrap(),
             root.path().join("baidu-cx-darwin-arm64-10.167.0.2")
+        );
+    }
+
+    /// `10.100` is newer than `10.99`, which a plain string sort gets backwards.
+    #[test]
+    fn numeric_version_beats_lexicographic_order() {
+        let root = tempfile::tempdir().unwrap();
+        versioned(root.path(), "10.99.0.1");
+        versioned(root.path(), "10.100.0.1");
+        std::os::unix::fs::symlink(
+            root.path().join("baidu-cx-darwin-arm64-10.167.0.2"),
+            root.path().join("baidu-cx"),
+        )
+        .unwrap();
+
+        retarget_versioned_install(root.path()).unwrap();
+        assert_eq!(
+            fs::read(root.path().join("baidu-cx/bin/ducx")).unwrap(),
+            b"10.100.0.1"
+        );
+    }
+
+    /// Model refresh and auth warmup both enter through `DucxRuntime::shared`,
+    /// which resolves the stored `ducx_executable` before checking it exists.
+    #[test]
+    fn stored_managed_path_is_repaired_before_use() {
+        let install = tempfile::tempdir().unwrap();
+        let root = install.path().join(".baidu-cx");
+        fs::create_dir_all(&root).unwrap();
+        versioned(&root, "10.100.0.1");
+        std::os::unix::fs::symlink(
+            root.join("baidu-cx-darwin-arm64-10.99.0.1"),
+            root.join("baidu-cx"),
+        )
+        .unwrap();
+        let stored = root.join("baidu-cx/bin/ducx");
+
+        let resolved = resolve_ducx_executable(&stored);
+        assert_eq!(fs::read(&resolved).unwrap(), b"10.100.0.1");
+        assert!(
+            super::DucxRuntime::shared(stored).is_ok(),
+            "model refresh and auth warmup share this entry point"
+        );
+    }
+
+    #[test]
+    fn custom_executable_path_is_left_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let custom = root.path().join("opt/baidu-cx/bin/ducx");
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing-10.1.0.1"), &custom).unwrap();
+
+        assert_eq!(resolve_ducx_executable(&custom), custom);
+        let error = match super::DucxRuntime::shared(custom.clone()) {
+            Ok(_) => panic!("a missing custom executable must still fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains(&format!(
+                "DUCX executable does not exist: {}",
+                custom.display()
+            )),
+            "{error:#}"
         );
     }
 }
