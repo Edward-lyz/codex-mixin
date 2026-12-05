@@ -389,32 +389,43 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
         drift_bytes,
         "a refused reconnect must preserve the user's edit"
     );
-    let refused = run_cli(
+    let disconnected = run_cli(
         root,
         &crommacode_home,
         &["agent", "disconnect", "crommacode"],
     )
     .await;
+    assert_success(&disconnected, "disconnect with an edited managed account");
+    assert_state(&manifest, "unmanaged");
     assert!(
-        !refused.status.success(),
-        "disconnect must refuse an edited managed account"
+        !key_path.exists(),
+        "disconnect must remove an unchanged managed native credential"
+    );
+    let preserved = read_json(&store_path);
+    assert!(
+        preserved["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|account| account["id"] != ACCOUNT_ID)
     );
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("refusing to remove"),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
+        preserved["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|account| account["id"] == "user-account-2")
     );
-    assert_eq!(
-        fs::read(&store_path).unwrap(),
-        drift_bytes,
-        "a refused disconnect must not modify the store"
-    );
+    assert_eq!(preserved["bindings"]["claude-code"], "user-account-2");
 
-    fs::write(&store_path, serde_json::to_vec_pretty(&concurrent).unwrap()).unwrap();
+    let connected = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
+    assert_success(
+        &connected,
+        "reconnect after disconnecting an edited account",
+    );
     assert_state(&manifest, "managed");
     #[cfg(feature = "client-auth")]
     {
-        let original_key = fs::read(&key_path).unwrap();
         fs::write(&key_path, b"edited-outside-codex-mixin").unwrap();
         assert_state(&manifest, "drift");
         let key_drift = fs::read(&key_path).unwrap();
@@ -434,37 +445,35 @@ async fn cli_manages_crommacode_without_touching_unrelated_provider_state() {
             key_drift,
             "a refused reconnect must preserve the edited credential"
         );
-        fs::write(&key_path, original_key).unwrap();
-        assert_state(&manifest, "managed");
+        let disconnected = run_cli(
+            root,
+            &crommacode_home,
+            &["agent", "disconnect", "crommacode"],
+        )
+        .await;
+        assert_success(&disconnected, "disconnect with an edited credential");
+        assert_state(&manifest, "unmanaged");
+        assert_eq!(
+            fs::read(&key_path).unwrap(),
+            key_drift,
+            "disconnect must preserve an edited native credential"
+        );
+        fs::remove_file(&key_path).unwrap();
     }
-    let disconnected = run_cli(
-        root,
-        &crommacode_home,
-        &["agent", "disconnect", "crommacode"],
-    )
-    .await;
-    assert_success(&disconnected, "CrommaCode disconnect with concurrent edits");
-    assert_state(&manifest, "unmanaged");
-    assert!(
-        !key_path.exists(),
-        "disconnect must remove the managed native credential"
-    );
-    let preserved = read_json(&store_path);
-    assert!(
-        preserved["accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|account| account["id"] != ACCOUNT_ID)
-    );
-    assert!(
-        preserved["accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|account| account["id"] == "user-account-2")
-    );
-    assert_eq!(preserved["bindings"]["claude-code"], "user-account-2");
+    #[cfg(not(feature = "client-auth"))]
+    {
+        let disconnected = run_cli(
+            root,
+            &crommacode_home,
+            &["agent", "disconnect", "crommacode"],
+        )
+        .await;
+        assert_success(
+            &disconnected,
+            "disconnect before restoring the fixture store",
+        );
+        assert_state(&manifest, "unmanaged");
+    }
 
     fs::write(&store_path, &original).unwrap();
     let connected = run_cli(root, &crommacode_home, &["agent", "connect", "crommacode"]).await;
