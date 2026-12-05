@@ -326,7 +326,7 @@ fn managed_status(store: &Store, record: &Record) -> IntegrationStatus {
                             .to_owned(),
                     ),
                     Ok(KeyState::Different) => Some(
-                        "The managed Codex Mixin credential was edited outside Codex Mixin; restore it or remove it before disconnecting."
+                        "The managed Codex Mixin credential was edited in CrommaCode. Reconnect will not overwrite it; disconnect leaves the edited key in place and clears the integration record."
                             .to_owned(),
                     ),
                     Err(error) => Some(format!("{error:#}")),
@@ -344,7 +344,7 @@ fn managed_status(store: &Store, record: &Record) -> IntegrationStatus {
             mode: Some(MODE),
             detail: DETAIL,
             error: Some(
-                "The Codex Mixin provider was edited in CrommaCode; restore or remove it there, then disconnect to clear the stale record."
+                "The Codex Mixin provider was edited in CrommaCode. Reconnect will not overwrite it; disconnect removes only the managed provider and preserves other edits."
                     .to_owned(),
             ),
         },
@@ -533,11 +533,6 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         "invalid CrommaCode integration record"
     );
     let key_path = crate::platform::crommacode_account_key_path(&record.store, ACCOUNT_ID)?;
-    let key_state = managed_key_state(&record)?;
-    anyhow::ensure!(
-        !matches!(key_state, KeyState::Different),
-        "the managed Codex Mixin credential was edited outside Codex Mixin; refusing to remove it"
-    );
     let Some(mut store) = read_store(&record.store)? else {
         remove_managed_key(&key_path, record.key_fingerprint.as_deref())?;
         return engine::remove_record(manifest);
@@ -547,14 +542,6 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         remove_managed_key(&key_path, record.key_fingerprint.as_deref())?;
         return engine::remove_record(manifest);
     };
-    let account = store.value["accounts"]
-        .as_array()
-        .and_then(|accounts| accounts.get(index))
-        .context("invalid CrommaCode provider accounts")?;
-    anyhow::ensure!(
-        same_managed_settings(account, &record.account),
-        "the Codex Mixin provider was edited in CrommaCode; refusing to remove it"
-    );
     store
         .value
         .get_mut("accounts")
@@ -579,10 +566,9 @@ fn remove_managed_key(path: &Path, expected: Option<&str>) -> anyhow::Result<()>
     let Some(contents) = read_key(path)? else {
         return Ok(());
     };
-    anyhow::ensure!(
-        key_fingerprint(&contents) == expected,
-        "the managed Codex Mixin credential changed during disconnect; refusing to remove it"
-    );
+    if key_fingerprint(&contents) != expected {
+        return Ok(());
+    }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
