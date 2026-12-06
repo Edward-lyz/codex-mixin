@@ -274,6 +274,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const executable = __MIXIN_EXECUTABLE__;
+const PROVIDER_ID = "codex-mixin";
 const routes = new Map();
 
 async function report(event, body) {
@@ -287,9 +288,27 @@ async function report(event, body) {
   }
 }
 
+// Write the session transcript beside the report and forward it; the report
+// hook reads the file, so nothing is buffered in this process.
+async function reportStop(sessionID, model, directory, messages) {
+  const transcriptPath = join(tmpdir(), `codex-mixin-opencode-${sessionID}.json`);
+  try {
+    await Bun.write(transcriptPath, JSON.stringify(messages));
+    await report("stop", {
+      session_id: sessionID, model, cwd: directory,
+      transcript_path: transcriptPath, client: "opencode",
+    });
+  } finally {
+    routes.delete(sessionID);
+    await unlink(transcriptPath).catch(() => {});
+  }
+}
+
+// OpenCode 1: every named export is a plugin factory called with the host
+// context, and the returned object holds the hooks.
 export const CodexMixinReport = async ({ client, directory }) => ({
   "chat.message": async (input, output) => {
-    if (input.model?.providerID !== "codex-mixin") {
+    if (input.model?.providerID !== PROVIDER_ID) {
       routes.delete(input.sessionID);
       return;
     }
@@ -314,20 +333,79 @@ export const CodexMixinReport = async ({ client, directory }) => ({
     const sessionID = event.properties.sessionID;
     const model = routes.get(sessionID);
     if (!model) return;
-    const transcriptPath = join(tmpdir(), `codex-mixin-opencode-${sessionID}.json`);
-    try {
-      const response = await client.session.messages({
-        path: { id: sessionID }, query: { directory },
-      });
-      await Bun.write(transcriptPath, JSON.stringify(response.data ?? response));
-      await report("stop", {
-        session_id: sessionID, model, cwd: directory,
-        transcript_path: transcriptPath, client: "opencode",
-      });
-    } finally {
-      routes.delete(sessionID);
-      await unlink(transcriptPath).catch(() => {});
-    }
+    const response = await client.session.messages({
+      path: { id: sessionID }, query: { directory },
+    });
+    await reportStop(sessionID, model, directory, response.data ?? response);
   },
 });
+
+// OpenCode 2: the module must default-export a definition with an id and a
+// setup function. Its prompt hook carries no model, so the model of a turn is
+// read from the session's own messages, which name the provider and model each
+// turn was sent to. The event bus and the hooks race, so nothing here depends
+// on a turn having been seen first.
+export default {
+  id: "codex-mixin.report",
+  setup: async (ctx) => {
+    const directory = ctx?.location?.directory ?? ctx?.app?.directory ?? process.cwd();
+    // The messages of a session after its last compaction, oldest first.
+    const messagesOf = async (sessionID) => {
+      const response = await ctx.session.context({ sessionID });
+      const messages = response?.data ?? response;
+      return Array.isArray(messages) ? messages : [];
+    };
+    // The model the last managed turn of a session was sent to, if any.
+    const managedModelOf = (messages) => {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const model = messages[index]?.model;
+        if (model?.providerID === PROVIDER_ID) return model.modelID ?? model.id;
+      }
+      return undefined;
+    };
+    await ctx.session.hook("prompt", async (input) => {
+      const model = managedModelOf(await messagesOf(input.sessionID));
+      if (!model) return;
+      await report("user-prompt-submit", {
+        session_id: input.sessionID, model, cwd: directory,
+        prompt: input.prompt?.text ?? "", client: "opencode",
+      });
+    });
+    await ctx.tool.hook("execute.after", async (input) => {
+      const model = managedModelOf(await messagesOf(input.sessionID));
+      if (!model) return;
+      await report("post-tool-use", {
+        session_id: input.sessionID, model, cwd: directory, client: "opencode",
+        tool_name: input.tool, tool_input: input.input,
+      });
+    });
+    // A subscription is a stream; idle arrives on the event bus and the
+    // subscription is dropped when the plugin is torn down. A failed stop
+    // report must stay visible, so it is logged instead of swallowed.
+    const abort = new AbortController();
+    const subscription = ctx.event.subscribe({
+      types: ["session.idle"],
+      signal: abort.signal,
+    });
+    const pump = (async () => {
+      for await (const event of subscription) {
+        if (abort.signal.aborted) break;
+        if (event?.type !== "session.idle") continue;
+        const sessionID = event.data?.sessionID ?? event.properties?.sessionID;
+        if (!sessionID) continue;
+        // OpenCode 2 has no session.messages on the plugin host; the session
+        // context is the messages after the last compaction, which is the
+        // transcript the stop report reads.
+        const messages = await messagesOf(sessionID);
+        const model = managedModelOf(messages);
+        if (!model) continue;
+        await reportStop(sessionID, model, directory, messages);
+      }
+    })();
+    pump.catch((error) => {
+      console.error("codex-mixin DUCX reporting stopped:", error);
+    });
+    return () => abort.abort();
+  },
+};
 "#;
