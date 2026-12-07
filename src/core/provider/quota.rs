@@ -3,7 +3,14 @@
 //! Each preset declares a ProviderQuotaParser; this module turns the raw
 //! JSON that a quota endpoint returned into a uniform usage summary.
 
-use super::ProviderQuotaParser;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use super::{ProviderAuthHeader, ProviderQuotaParser, ProviderRuntime};
+
+const AUX_QUOTA_METADATA_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_QUOTA_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_QUOTA_REDIRECTS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaUsageSummary {
@@ -11,6 +18,430 @@ pub struct QuotaUsageSummary {
     pub limit: Option<f64>,
     pub remaining: Option<f64>,
     pub currency: Option<String>,
+    /// True when amounts are unconverted server quota/token units and must NOT
+    /// be labeled with a stored currency code (e.g. when `/api/status` is absent
+    /// or reports `TOKENS`).
+    pub raw_unit: bool,
+    /// Conversion divisor applied to raw server counters (e.g. `quota_per_unit`
+    /// or `100.0` for cents), so benchmark delta checks reject samples if the
+    /// server changed conversion scale mid-run.
+    pub(crate) scale: Option<f64>,
+}
+
+enum StatusProbeOutcome {
+    Found(NewApiStatusMetadata),
+    /// Server responded normally but is not a New-API `/api/status` JSON endpoint
+    /// (e.g. 404 or HTML), so standard OpenAI billing semantics apply.
+    NotNewApi,
+    /// Network/timeout error: cannot confirm whether the server uses TOKENS display.
+    Unavailable,
+}
+
+/// Server-reported display metadata from a New-API / One-API `/api/status`
+/// endpoint (`quota_per_unit`, `display_in_currency`, `quota_display_type`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct NewApiStatusMetadata {
+    quota_per_unit: Option<f64>,
+    display_in_currency: bool,
+    display_type: Option<String>,
+}
+
+impl NewApiStatusMetadata {
+    fn currency(&self) -> Option<String> {
+        if !self.display_in_currency {
+            return None;
+        }
+        match self.display_type.as_deref() {
+            Some("USD") => Some("USD".to_owned()),
+            Some("CNY") => Some("CNY".to_owned()),
+            Some("TOKENS") => None,
+            // Older One-API/New-API builds set `display_in_currency: true`
+            // without `quota_display_type`, which defaults to USD.
+            None => Some("USD".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn is_tokens_display(&self) -> bool {
+        self.display_type.as_deref() == Some("TOKENS") || !self.display_in_currency
+    }
+}
+
+fn parse_new_api_status(value: &serde_json::Value) -> Option<NewApiStatusMetadata> {
+    let data = value.get("data").filter(|data| data.is_object())?;
+    let quota_per_unit = data
+        .get("quota_per_unit")
+        .and_then(json_f64)
+        .filter(|rate| rate.is_finite() && *rate > 0.0);
+    let display_in_currency = data
+        .get("display_in_currency")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let display_type = data
+        .get("quota_display_type")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    if quota_per_unit.is_none() && display_type.is_none() && !display_in_currency {
+        return None;
+    }
+    Some(NewApiStatusMetadata {
+        quota_per_unit,
+        display_in_currency,
+        display_type,
+    })
+}
+
+/// Derives the `/api/status` URL for New-API / One-API style endpoints while
+/// preserving any mount path prefix (e.g. `/tenant/api/usage/token/` -> `/tenant/api/status`).
+fn new_api_status_url(quota_url: &reqwest::Url) -> Option<reqwest::Url> {
+    let path = quota_url.path().trim_end_matches('/');
+    let prefix = path
+        .strip_suffix("/api/usage/token")
+        .or_else(|| path.strip_suffix("/v1/dashboard/billing/usage"))
+        .or_else(|| path.strip_suffix("/dashboard/billing/usage"))?;
+    let mut status = quota_url.clone();
+    status.set_path(&format!("{prefix}/api/status"));
+    status.set_query(None);
+    status.set_fragment(None);
+    Some(status)
+}
+
+/// Returns the paired OpenAI-compatible subscription endpoint when `usage_url`
+/// points to a `.../dashboard/billing/usage` resource.
+fn quota_subscription_url(usage_url: &reqwest::Url) -> Option<reqwest::Url> {
+    let trimmed = usage_url.path().trim_end_matches('/');
+    let prefix = trimmed.strip_suffix("/dashboard/billing/usage")?;
+    let mut sub = usage_url.clone();
+    sub.set_path(&format!("{prefix}/dashboard/billing/subscription"));
+    sub.set_query(None);
+    sub.set_fragment(None);
+    Some(sub)
+}
+
+/// Builds a shared HTTP client that restricts redirects to the initial
+/// `(scheme, host, port)` so provider secret headers (`x-api-key`,
+/// `x-goog-api-key`, custom headers) cannot leak across origins and
+/// unauthenticated status probes cannot be redirected to local hosts.
+fn same_origin_quota_client() -> anyhow::Result<reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // `previous()` includes the initial URL, so `> MAX_QUOTA_REDIRECTS`
+            // permits up to `MAX_QUOTA_REDIRECTS` hops.
+            if attempt.previous().len() > MAX_QUOTA_REDIRECTS {
+                return attempt.stop();
+            }
+            let same_origin = attempt.previous().first().is_some_and(|origin| {
+                let next = attempt.url();
+                origin.scheme() == next.scheme()
+                    && origin.host_str() == next.host_str()
+                    && origin.port_or_known_default() == next.port_or_known_default()
+            });
+            if same_origin {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(built)
+}
+
+/// Sends an authenticated GET request to a provider quota endpoint. When a
+/// provider uses `x-api-key` for inference (e.g. Anthropic Messages) but its
+/// billing/quota route expects `Authorization: Bearer`, retries once with
+/// Bearer auth on 401/403.
+async fn send_quota_get(
+    client: &reqwest::Client,
+    provider: &ProviderRuntime,
+    url: &reqwest::Url,
+    timeout: Option<Duration>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut req = provider.apply_auth(
+        client
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/json"),
+    );
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
+    }
+    let response = req.send().await?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) && provider.definition().auth.header == ProviderAuthHeader::XApiKey
+        && !provider.definition().auth.api_key.is_empty()
+    {
+        let mut retry = provider.apply_protocol_headers(
+            client
+                .get(url.clone())
+                .bearer_auth(&provider.definition().auth.api_key)
+                .header(reqwest::header::ACCEPT, "application/json"),
+            provider.protocol(),
+        );
+        if let Some(timeout) = timeout {
+            retry = retry.timeout(timeout);
+        }
+        return Ok(retry.send().await?);
+    }
+    Ok(response)
+}
+
+enum BoundedRead {
+    Ok(Vec<u8>),
+    TooLarge,
+    IoError(reqwest::Error),
+}
+
+async fn read_bounded_bytes(mut response: reqwest::Response, limit: usize) -> BoundedRead {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return BoundedRead::TooLarge;
+    }
+    let mut buf = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return BoundedRead::TooLarge;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return BoundedRead::Ok(buf),
+            Err(error) => return BoundedRead::IoError(error),
+        }
+    }
+}
+
+async fn fetch_optional_json(
+    client: &reqwest::Client,
+    provider: Option<&ProviderRuntime>,
+    url: &reqwest::Url,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
+    let resp = match provider {
+        Some(provider) => send_quota_get(client, provider, url, Some(timeout))
+            .await
+            .ok()?,
+        None => client
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let BoundedRead::Ok(bytes) =
+        tokio::time::timeout(timeout, read_bounded_bytes(resp, MAX_QUOTA_RESPONSE_BYTES))
+            .await
+            .ok()?
+    else {
+        return None;
+    };
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn fetch_new_api_status_outcome(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    timeout: Duration,
+) -> StatusProbeOutcome {
+    let Ok(resp) = client
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(timeout)
+        .send()
+        .await
+    else {
+        return StatusProbeOutcome::Unavailable;
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return StatusProbeOutcome::Unavailable;
+    }
+    if !status.is_success() {
+        return StatusProbeOutcome::NotNewApi;
+    }
+    let Ok(read_result) =
+        tokio::time::timeout(timeout, read_bounded_bytes(resp, MAX_QUOTA_RESPONSE_BYTES)).await
+    else {
+        return StatusProbeOutcome::Unavailable;
+    };
+    let bytes = match read_result {
+        BoundedRead::Ok(bytes) => bytes,
+        BoundedRead::TooLarge => return StatusProbeOutcome::NotNewApi,
+        BoundedRead::IoError(_) => return StatusProbeOutcome::Unavailable,
+    };
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return StatusProbeOutcome::NotNewApi;
+    };
+    match parse_new_api_status(&raw) {
+        Some(meta) => StatusProbeOutcome::Found(meta),
+        None => StatusProbeOutcome::NotNewApi,
+    }
+}
+
+/// Fetches and parses a provider's quota endpoint together with any paired
+/// `/dashboard/billing/subscription` and `/api/status` metadata.
+/// The main usage response body is read inside its own future so slow optional
+/// metadata calls never expire or stall the primary response.
+pub async fn fetch_provider_quota_usage(
+    provider: &ProviderRuntime,
+    url: &reqwest::Url,
+    timeout: Option<Duration>,
+) -> anyhow::Result<(QuotaUsageSummary, serde_json::Value)> {
+    fetch_provider_quota_usage_with_parser(provider, url, provider.quota_parser(), timeout).await
+}
+
+pub(crate) async fn fetch_provider_quota_usage_with_parser(
+    provider: &ProviderRuntime,
+    url: &reqwest::Url,
+    parser: ProviderQuotaParser,
+    timeout: Option<Duration>,
+) -> anyhow::Result<(QuotaUsageSummary, serde_json::Value)> {
+    if parser == ProviderQuotaParser::OpenCodeGo {
+        anyhow::bail!("OpenCode Go quota is fetched from the dashboard HTML");
+    }
+    let client = same_origin_quota_client()?;
+    let sub_url = (parser == ProviderQuotaParser::Generic)
+        .then(|| quota_subscription_url(url))
+        .flatten();
+    let status_url = (parser == ProviderQuotaParser::Generic)
+        .then(|| new_api_status_url(url))
+        .flatten();
+
+    let usage_fut = async {
+        let response = send_quota_get(&client, provider, url, timeout).await?;
+        let status = response.status();
+        let bytes = match read_bounded_bytes(response, MAX_QUOTA_RESPONSE_BYTES).await {
+            BoundedRead::Ok(bytes) => bytes,
+            BoundedRead::TooLarge => {
+                anyhow::bail!("quota endpoint response exceeded size limit")
+            }
+            BoundedRead::IoError(error) => return Err(error.into()),
+        };
+        let body = String::from_utf8_lossy(&bytes);
+        if !status.is_success() {
+            anyhow::bail!("quota endpoint returned {status}: {body}");
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok::<_, anyhow::Error>(value)
+    };
+    let sub_fut = async {
+        let sub_url = sub_url?;
+        fetch_optional_json(
+            &client,
+            Some(provider),
+            &sub_url,
+            AUX_QUOTA_METADATA_TIMEOUT,
+        )
+        .await
+    };
+    let status_fut = async {
+        match status_url {
+            Some(status_url) => {
+                fetch_new_api_status_outcome(&client, &status_url, AUX_QUOTA_METADATA_TIMEOUT).await
+            }
+            None => StatusProbeOutcome::NotNewApi,
+        }
+    };
+
+    let (usage_res, sub_value, status_outcome) = tokio::join!(usage_fut, sub_fut, status_fut);
+    let value = usage_res?;
+    let status_meta = match &status_outcome {
+        StatusProbeOutcome::Found(meta) => Some(meta),
+        StatusProbeOutcome::NotNewApi | StatusProbeOutcome::Unavailable => None,
+    };
+    let summary = if parser == ProviderQuotaParser::Generic && quota_subscription_url(url).is_some()
+    {
+        openai_billing_quota_usage(&value, sub_value.as_ref(), &status_outcome)
+            .or_else(|_| quota_usage_with_status(parser, &value, status_meta))?
+    } else {
+        quota_usage_with_status(parser, &value, status_meta)?
+    };
+    Ok((summary, value))
+}
+
+/// Parses an OpenAI-compatible `/dashboard/billing/usage` response combined
+/// with an optional paired `/dashboard/billing/subscription` response and
+/// `/api/status` probe outcome.
+fn openai_billing_quota_usage(
+    usage_value: &serde_json::Value,
+    subscription_value: Option<&serde_json::Value>,
+    status_outcome: &StatusProbeOutcome,
+) -> anyhow::Result<QuotaUsageSummary> {
+    let raw_used = first_quota_value(usage_value, &["total_usage"])
+        .ok_or_else(|| anyhow::anyhow!("billing usage response does not contain total_usage"))?;
+    let has_usd_limit = subscription_value.is_some_and(|sub| {
+        first_quota_value(
+            sub,
+            &["hard_limit_usd", "system_hard_limit_usd", "soft_limit_usd"],
+        )
+        .is_some()
+    });
+    // If `/api/status` timed out, we cannot confirm whether this backend uses
+    // `TOKENS` display mode, so `total_usage` stays unlabeled; the `/100`
+    // divisor below still applies because every backend reports it scaled.
+    let (converted, currency, allow_usd_limit) = match status_outcome {
+        StatusProbeOutcome::Found(meta) => {
+            if meta.is_tokens_display() {
+                (false, None, false)
+            } else {
+                let curr = meta.currency();
+                let conv = curr.is_some();
+                (conv, curr, conv)
+            }
+        }
+        StatusProbeOutcome::NotNewApi => {
+            if has_usd_limit {
+                (true, Some("USD".to_owned()), true)
+            } else {
+                (false, None, false)
+            }
+        }
+        StatusProbeOutcome::Unavailable => (false, None, false),
+    };
+    // OpenAI's billing API and the One-API/New-API reimplementations always
+    // report `total_usage` as `amount * 100`, including when the amount is a
+    // raw quota counter (`TOKENS` display mode). Only the currency label
+    // depends on the display mode, so the divisor is unconditional.
+    let scale = 100.0;
+    let used = raw_used / scale;
+    let limit = if allow_usd_limit {
+        subscription_value.and_then(|sub| {
+            first_quota_value(
+                sub,
+                &[
+                    "hard_limit_usd",
+                    "system_hard_limit_usd",
+                    "soft_limit_usd",
+                    "limit",
+                ],
+            )
+        })
+    } else {
+        subscription_value.and_then(|sub| first_quota_value(sub, &["limit"]))
+    };
+    let remaining = limit.map(|limit| (limit - used).max(0.0));
+    Ok(QuotaUsageSummary {
+        used: Some(used),
+        limit,
+        remaining,
+        currency,
+        raw_unit: !converted,
+        scale: Some(scale),
+    })
 }
 
 /// JSON pointers, in priority order, that hold the used amount of a quota
@@ -46,8 +477,24 @@ pub fn quota_usage(
     parser: ProviderQuotaParser,
     value: &serde_json::Value,
 ) -> anyhow::Result<QuotaUsageSummary> {
+    quota_usage_with_status(parser, value, None)
+}
+
+fn quota_usage_with_status(
+    parser: ProviderQuotaParser,
+    value: &serde_json::Value,
+    status_meta: Option<&NewApiStatusMetadata>,
+) -> anyhow::Result<QuotaUsageSummary> {
     if parser == ProviderQuotaParser::DeepSeek {
         return deepseek_quota_usage(value);
+    }
+    if parser == ProviderQuotaParser::OpenCodeGo {
+        anyhow::bail!("OpenCode Go quota is fetched from the dashboard HTML");
+    }
+    if parser == ProviderQuotaParser::Generic
+        && let Some(summary) = new_api_token_usage(value, status_meta)
+    {
+        return Ok(summary);
     }
     let (used_fields, limit_fields, remaining_fields): (&[&str], &[&str], &[&str]) = match parser {
         ProviderQuotaParser::BaiduOneApi => super::baidu::quota::quota_fields(),
@@ -86,9 +533,8 @@ pub fn quota_usage(
                 "balance",
             ],
         ),
-        ProviderQuotaParser::DeepSeek => unreachable!("DeepSeek quota handled above"),
-        ProviderQuotaParser::OpenCodeGo => {
-            unreachable!("OpenCode Go quota is fetched from the dashboard HTML")
+        ProviderQuotaParser::DeepSeek | ProviderQuotaParser::OpenCodeGo => {
+            anyhow::bail!("unsupported quota parser for JSON response");
         }
     };
     let used = first_quota_value(value, used_fields)
@@ -102,6 +548,83 @@ pub fn quota_usage(
         limit,
         remaining,
         currency: None,
+        raw_unit: false,
+        scale: None,
+    })
+}
+
+fn new_api_token_usage(
+    value: &serde_json::Value,
+    status_meta: Option<&NewApiStatusMetadata>,
+) -> Option<QuotaUsageSummary> {
+    let data = value.get("data").filter(|data| data.is_object())?;
+    if data.get("object").and_then(serde_json::Value::as_str) != Some("token_usage") {
+        return None;
+    }
+    let unlimited = data
+        .get("unlimited_quota")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let top_used = data.get("total_used").and_then(json_f64);
+    let top_granted = data.get("total_granted").and_then(json_f64);
+    let top_available = data.get("total_available").and_then(json_f64);
+
+    // Only substitute the backing account balance when the token explicitly
+    // declares `unlimited_quota: true`. A capped token with 0 quota keeps 0.
+    let use_user_quota = unlimited
+        && data
+            .get("user_quota")
+            .is_some_and(serde_json::Value::is_object);
+
+    let (raw_used, raw_limit, raw_remaining) = if use_user_quota {
+        let user_quota = data.get("user_quota")?;
+        let used = user_quota
+            .get("total_used")
+            .and_then(json_f64)
+            .or(top_used)
+            .filter(|v| v.is_finite() && *v >= 0.0)?;
+        let available = user_quota
+            .get("total_available")
+            .and_then(json_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let granted = user_quota
+            .get("total_granted")
+            .and_then(json_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| available.map(|avail| used + avail));
+        (used, granted, available)
+    } else {
+        let used = top_used.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let available = top_available.filter(|v| v.is_finite() && *v >= 0.0);
+        let granted = top_granted
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| available.map(|avail| used + avail));
+        (used, granted, available)
+    };
+
+    // Convert from server quota units to currency only when `/api/status`
+    // confirms both `display_in_currency` and the live `quota_per_unit` rate.
+    let (scale, currency) = match status_meta {
+        Some(meta) => match (meta.quota_per_unit, meta.currency()) {
+            (Some(rate), Some(code)) if rate > 0.0 => (rate, Some(code)),
+            _ => (1.0, None),
+        },
+        None => (1.0, None),
+    };
+
+    let raw_unit = currency.is_none();
+    let used = raw_used / scale;
+    let limit = raw_limit.map(|v| v / scale);
+    let remaining = raw_remaining
+        .map(|v| v / scale)
+        .or_else(|| limit.map(|l| (l - used).max(0.0)));
+    Some(QuotaUsageSummary {
+        used: Some(used),
+        limit,
+        remaining,
+        currency,
+        raw_unit,
+        scale: Some(scale),
     })
 }
 
@@ -139,6 +662,8 @@ fn deepseek_quota_usage(value: &serde_json::Value) -> anyhow::Result<QuotaUsageS
         limit: None,
         remaining: Some(balance.0),
         currency: balance.1,
+        raw_unit: false,
+        scale: None,
     })
 }
 

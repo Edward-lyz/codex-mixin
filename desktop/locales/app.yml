@@ -851,6 +851,9 @@ panel.reset_in_days:
 panel.quota_remaining:
   en: "%{remaining} %{currency} left"
   zh-CN: "剩余 %{remaining} %{currency}"
+panel.quota_used:
+  en: "Used %{amount}"
+  zh-CN: "已用 %{amount}"
 settings.copy_endpoint:
   en: "Copy Local Endpoint"
   zh-CN: "复制本地接口地址"

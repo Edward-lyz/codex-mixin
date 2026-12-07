@@ -410,10 +410,17 @@ fn render_quota_row(
             .into_any_element();
     }
 
-    let balance_text = entry.remaining.map_or_else(
-        || "\u{2014}".to_owned(),
-        |remaining| format_currency_amount(remaining, entry.currency.as_deref()),
-    );
+    let balance_text = if let Some(remaining) = entry.remaining {
+        format_currency_amount(remaining, entry.currency.as_deref())
+    } else if let Some(used) = entry.used {
+        t!(
+            "panel.quota_used",
+            amount = format_currency_amount(used, entry.currency.as_deref())
+        )
+        .to_string()
+    } else {
+        "\u{2014}".to_owned()
+    };
     h_flex()
         .gap_2()
         .items_center()

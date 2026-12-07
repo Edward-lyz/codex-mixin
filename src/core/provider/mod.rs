@@ -51,7 +51,8 @@ pub use discovery::{
 pub(crate) use endpoint::SystemPromptPolicy;
 pub use endpoint::{EndpointSpec, WirePolicy};
 pub use models_dev::{MODELS_DEV_API_URL, default_metadata_cache_path, metadata_catalog_path};
-pub use quota::{QuotaUsageSummary, quota_usage, quota_usage_pointers};
+pub(crate) use quota::fetch_provider_quota_usage_with_parser;
+pub use quota::{QuotaUsageSummary, fetch_provider_quota_usage, quota_usage, quota_usage_pointers};
 pub use registry::{
     ProviderRegistry, ProviderRuntime, ResolvedProviderModel, auxiliary_auto_review_slug,
     catalog_model_slug,

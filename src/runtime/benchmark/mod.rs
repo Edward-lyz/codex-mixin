@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -16,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::stored_config_path;
 use crate::protocol::sse::SseDecoder;
-use crate::provider::{ProviderQuotaParser, ProviderRuntime};
+use crate::provider::ProviderRuntime;
 
 mod manager;
 mod runner;

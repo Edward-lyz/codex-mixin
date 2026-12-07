@@ -58,7 +58,16 @@ impl Resolver for PublicOnlyResolver {
             return Err(ureq::Error::HostNotFound);
         }
         let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
-        if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        let allow_fake_ip = if addrs.iter().any(|addr| is_fake_ip_addr(addr.ip())) {
+            local_fake_ip_dns_active()
+        } else {
+            false
+        };
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|addr| !is_allowed_ip(addr.ip(), allow_fake_ip))
+        {
             return Err(ureq::Error::HostNotFound);
         }
         Ok(addrs)
@@ -290,7 +299,11 @@ fn fetch_with_redirects(
                 .headers()
                 .get("location")
                 .and_then(|value| value.to_str().ok())?;
-            current = resolve_url(&current, location)?;
+            let next = resolve_url(&current, location)?;
+            if next == current {
+                return None;
+            }
+            current = next;
             continue;
         }
         if !response.status().is_success() {
@@ -670,6 +683,52 @@ fn is_public_host(host: &str) -> bool {
         && !host.ends_with(".internal")
         && !host.ends_with(".lan")
         && host.parse::<IpAddr>().is_err()
+}
+
+fn is_fake_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }),
+    }
+}
+
+const FAKE_IP_PROBE_TTL: Duration = Duration::from_secs(15);
+
+fn local_fake_ip_dns_active() -> bool {
+    use std::net::ToSocketAddrs;
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((checked_at, active)) = *guard
+        && checked_at.elapsed() < FAKE_IP_PROBE_TTL
+    {
+        return active;
+    }
+    let active = [("t2.gstatic.com", 443), ("one.one.one.one", 443)]
+        .into_iter()
+        .all(|host| {
+            host.to_socket_addrs().ok().is_some_and(|addrs| {
+                let list: Vec<_> = addrs.collect();
+                !list.is_empty() && list.iter().all(|addr| is_fake_ip_addr(addr.ip()))
+            })
+        });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), active));
+    }
+    active
+}
+
+fn is_allowed_ip(ip: IpAddr, allow_fake_ip: bool) -> bool {
+    if allow_fake_ip && is_fake_ip_addr(ip) {
+        return true;
+    }
+    is_public_ip(ip)
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {

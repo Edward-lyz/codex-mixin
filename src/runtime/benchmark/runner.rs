@@ -46,28 +46,21 @@ pub(super) async fn benchmark_model(
     }
 }
 
+pub(super) struct BenchmarkQuotaSample {
+    pub(super) used: f64,
+    pub(super) currency: Option<String>,
+    pub(super) raw_unit: bool,
+    pub(super) scale_bits: Option<u64>,
+}
+
 pub(super) async fn fetch_used_quota(
-    client: &Client,
     provider: &ProviderRuntime,
-) -> anyhow::Result<f64> {
+) -> anyhow::Result<BenchmarkQuotaSample> {
     let quota_url = provider
         .quota_url()
         .context("quota endpoint is not configured")?;
-    let response = provider.apply_auth(client.get(quota_url)).send().await?;
-    let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
-        anyhow::bail!("quota endpoint returned {status}: {body}");
-    }
-    let payload: Value =
-        serde_json::from_str(&body).context("quota endpoint returned invalid JSON")?;
-    used_quota_from_json(provider.quota_parser(), &payload)
-}
-
-pub(super) fn used_quota_from_json(
-    parser: ProviderQuotaParser,
-    payload: &Value,
-) -> anyhow::Result<f64> {
+    let (summary, payload) =
+        crate::provider::fetch_provider_quota_usage(provider, &quota_url, None).await?;
     if payload.get("success").and_then(Value::as_bool) == Some(false) {
         let message = payload
             .get("message")
@@ -75,16 +68,20 @@ pub(super) fn used_quota_from_json(
             .unwrap_or("quota endpoint reported failure");
         anyhow::bail!("quota endpoint failed: {message}");
     }
-    let pointers = crate::provider::quota_usage_pointers(parser);
-    let used = pointers.iter().find_map(|pointer| {
-        payload.pointer(pointer).and_then(|value| match value {
-            Value::Number(number) => number.as_f64(),
-            Value::String(number) => number.parse::<f64>().ok(),
-            _ => None,
-        })
-    });
-    match used {
-        Some(used) if used.is_finite() && used >= 0.0 => Ok(used),
+    let currency = if summary.raw_unit {
+        None
+    } else {
+        summary
+            .currency
+            .or_else(|| provider.quota_currency().map(str::to_owned))
+    };
+    match summary.used {
+        Some(used) if used.is_finite() && used >= 0.0 => Ok(BenchmarkQuotaSample {
+            used,
+            currency,
+            raw_unit: summary.raw_unit,
+            scale_bits: summary.scale.map(f64::to_bits),
+        }),
         Some(_) => anyhow::bail!("quota endpoint returned an invalid used amount"),
         None => anyhow::bail!("quota endpoint response does not contain a used amount"),
     }

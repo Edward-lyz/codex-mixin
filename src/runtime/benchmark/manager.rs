@@ -1,4 +1,4 @@
-use super::runner::{benchmark_model, fetch_used_quota};
+use super::runner::{BenchmarkQuotaSample, benchmark_model, fetch_used_quota};
 use super::types::*;
 use super::*;
 
@@ -7,7 +7,7 @@ const MAX_CONCURRENT_PROVIDER_GROUPS: usize = 4;
 struct BenchmarkProviderGroup {
     provider: Option<ProviderRuntime>,
     targets: std::collections::VecDeque<BenchmarkTarget>,
-    quota_before: Option<f64>,
+    quota_before: Option<BenchmarkQuotaSample>,
     cost: ProviderBenchmarkCost,
 }
 
@@ -155,7 +155,6 @@ impl ModelBenchmarkManager {
         target_output_tokens: u64,
         gateway: Arc<crate::gateway::GatewayExecutor>,
     ) -> anyhow::Result<()> {
-        let client = crate::platform::proxy::auto_proxy(Client::builder()).build()?;
         let target_order = targets
             .iter()
             .enumerate()
@@ -192,22 +191,20 @@ impl ModelBenchmarkManager {
             .enumerate()
             .map(|(index, group)| (index, group.provider.clone()))
             .collect::<Vec<_>>();
-        let quota_before =
-            futures_util::stream::iter(quota_providers.into_iter().map(|(index, provider)| {
-                let client = &client;
-                async move {
-                    (
-                        index,
-                        fetch_benchmark_quota(client, &provider, "before benchmark").await,
-                    )
-                }
-            }))
-            .buffer_unordered(MAX_CONCURRENT_PROVIDER_GROUPS)
-            .collect::<Vec<_>>()
-            .await;
+        let quota_before = futures_util::stream::iter(quota_providers.into_iter().map(
+            |(index, provider)| async move {
+                (
+                    index,
+                    fetch_benchmark_quota(&provider, "before benchmark").await,
+                )
+            },
+        ))
+        .buffer_unordered(MAX_CONCURRENT_PROVIDER_GROUPS)
+        .collect::<Vec<_>>()
+        .await;
         for (index, quota) in quota_before {
             match quota {
-                Ok(value) => groups[index].quota_before = Some(value),
+                Ok(sample) => groups[index].quota_before = Some(sample),
                 Err(error) => groups[index].cost.error = Some(error),
             }
         }
@@ -249,24 +246,22 @@ impl ModelBenchmarkManager {
         }
 
         let quota_providers = groups
-            .iter()
+            .iter_mut()
             .enumerate()
             .filter_map(|(index, group)| {
                 group
                     .quota_before
+                    .take()
                     .map(|quota_before| (index, quota_before, group.provider.clone()))
             })
             .collect::<Vec<_>>();
         let quota_after = futures_util::stream::iter(quota_providers.into_iter().map(
-            |(index, quota_before, provider)| {
-                let client = &client;
-                async move {
-                    (
-                        index,
-                        quota_before,
-                        fetch_benchmark_quota(client, &provider, "after benchmark").await,
-                    )
-                }
+            |(index, quota_before, provider)| async move {
+                (
+                    index,
+                    quota_before,
+                    fetch_benchmark_quota(&provider, "after benchmark").await,
+                )
             },
         ))
         .buffer_unordered(MAX_CONCURRENT_PROVIDER_GROUPS)
@@ -274,8 +269,18 @@ impl ModelBenchmarkManager {
         .await;
         for (index, quota_before, quota_after) in quota_after {
             match quota_after {
-                Ok(quota_after) if quota_after >= quota_before => {
-                    groups[index].cost.estimated_cost = Some(quota_after - quota_before);
+                Ok(quota_after)
+                    if quota_after.raw_unit != quota_before.raw_unit
+                        || quota_after.currency != quota_before.currency
+                        || quota_after.scale_bits != quota_before.scale_bits =>
+                {
+                    groups[index].cost.currency = None;
+                    groups[index].cost.error =
+                        Some("quota unit changed while benchmark was running".to_owned());
+                }
+                Ok(quota_after) if quota_after.used >= quota_before.used => {
+                    groups[index].cost.currency = quota_after.currency;
+                    groups[index].cost.estimated_cost = Some(quota_after.used - quota_before.used);
                     groups[index].cost.error = None;
                 }
                 Ok(_) => {
@@ -295,6 +300,7 @@ impl ModelBenchmarkManager {
 
         if snapshot.provider_costs.len() == 1 {
             snapshot.estimated_cost = snapshot.provider_costs[0].estimated_cost;
+            snapshot.cost_currency = snapshot.provider_costs[0].currency.clone();
             snapshot.cost_error = snapshot.provider_costs[0].error.clone();
         } else {
             snapshot.estimated_cost = None;
@@ -339,18 +345,17 @@ impl ModelBenchmarkManager {
 }
 
 async fn fetch_benchmark_quota(
-    client: &Client,
     provider: &Option<ProviderRuntime>,
     phase: &str,
-) -> Result<f64, String> {
+) -> Result<BenchmarkQuotaSample, String> {
     let Some(provider) = provider else {
         return Err("official subscription cost is not available from a quota endpoint".to_owned());
     };
     if provider.quota_url().is_none() {
         return Err("quota endpoint is not configured".to_owned());
     }
-    match tokio::time::timeout(Duration::from_secs(10), fetch_used_quota(client, provider)).await {
-        Ok(Ok(used)) => Ok(used),
+    match tokio::time::timeout(Duration::from_secs(10), fetch_used_quota(provider)).await {
+        Ok(Ok(sample)) => Ok(sample),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("quota endpoint timed out {phase}")),
     }

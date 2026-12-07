@@ -51,7 +51,7 @@ clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 fs2 = "0.4"
 flate2 = "1.1"
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 memchr = "2.8"
 percent-encoding = "2.3"
 ring = "0.17"

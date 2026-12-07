@@ -6,7 +6,8 @@ use crate::config::GatewayConfig;
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
     ModelDiscoveryChanges, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
-    ProviderRegistry, discover_provider_models, is_managed_pi_provider, redact_provider_error,
+    ProviderRegistry, discover_provider_models, fetch_provider_quota_usage_with_parser,
+    is_managed_pi_provider, redact_provider_error,
 };
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
@@ -16,7 +17,7 @@ use super::{
     DiscoveredQuota, commit_discovered_models, normalize_base_url, provider_for_refresh,
     record_refresh_failure,
 };
-use crate::provider::{QuotaUsageSummary, quota_usage};
+use crate::provider::QuotaUsageSummary;
 
 const CUSTOM_PROTOCOL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -28,53 +29,87 @@ pub struct DiscoveredQuotaEndpoint {
     pub usage: QuotaUsageSummary,
 }
 
+fn quota_candidate_rank(usage: &QuotaUsageSummary) -> u8 {
+    // Prefer endpoints that expose a limit or remaining balance, without
+    // demoting an exhausted key-level quota (limit/remaining == 0) below an
+    // account-wide fallback later in the candidate list.
+    if usage.limit.is_some() || usage.remaining.is_some() {
+        1
+    } else {
+        0
+    }
+}
+
 pub async fn discover_custom_quota(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     provider: &crate::provider::ProviderDefinition,
 ) -> anyhow::Result<Option<DiscoveredQuotaEndpoint>> {
     let registry = ProviderRegistry::new(vec![provider.clone()])?;
     let runtime = registry
         .provider(&provider.id)
         .ok_or_else(|| anyhow::anyhow!("provider registry omitted provider {}", provider.id))?;
-    let probes = stream::iter(
-        custom_quota_candidate_urls(&provider.base_url)?
-            .into_iter()
-            .map(|url| {
-                let runtime = &runtime;
-                async move {
-                    let response = runtime
-                        .apply_auth(
-                            client
-                                .get(url.clone())
-                                .header(reqwest::header::ACCEPT, "application/json")
-                                .timeout(Duration::from_secs(5)),
-                        )
-                        .send()
-                        .await
-                        .ok()?;
-                    if !response.status().is_success() {
-                        return None;
-                    }
-                    let body = response.bytes().await.ok()?;
-                    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
-                    let parser = ProviderQuotaParser::Generic;
-                    let usage = quota_usage(parser, &value).ok()?;
-                    Some(DiscoveredQuotaEndpoint {
-                        url,
-                        parser,
-                        currency: quota_currency(&value),
-                        usage,
-                    })
-                }
-            }),
-    )
-    .buffer_unordered(4)
+    let candidates = custom_quota_candidate_urls(&provider.base_url)?;
+    let probes = stream::iter(candidates.into_iter().map(|(scope_rank, path_index, url)| {
+        let runtime = &runtime;
+        async move {
+            let (usage, value) = fetch_provider_quota_usage_with_parser(
+                runtime,
+                &url,
+                ProviderQuotaParser::Generic,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .ok()?;
+            let currency = if usage.raw_unit {
+                None
+            } else {
+                usage.currency.clone().or_else(|| quota_currency(&value))
+            };
+            let rank = quota_candidate_rank(&usage);
+            Some((
+                rank,
+                scope_rank,
+                path_index,
+                DiscoveredQuotaEndpoint {
+                    url,
+                    parser: ProviderQuotaParser::Generic,
+                    currency,
+                    usage,
+                },
+            ))
+        }
+    }))
+    .buffer_unordered(6)
     .filter_map(|result| async move { result });
     tokio::pin!(probes);
-    let discovered = tokio::time::timeout(Duration::from_secs(8), probes.next())
-        .await
-        .unwrap_or(None);
-    Ok(discovered)
+    let mut best: Option<(u8, u8, usize, DiscoveredQuotaEndpoint)> = None;
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(candidate) = probes.next().await {
+            let better = best.as_ref().is_none_or(|current| {
+                (
+                    candidate.0,
+                    std::cmp::Reverse(candidate.1),
+                    std::cmp::Reverse(candidate.2),
+                ) > (
+                    current.0,
+                    std::cmp::Reverse(current.1),
+                    std::cmp::Reverse(current.2),
+                )
+            });
+            if better {
+                let is_top_rank = candidate.0 == 1 && candidate.1 == 0 && candidate.2 == 0;
+                best = Some(candidate);
+                // (rank 1, scoped, first path) is the best possible tuple, so a
+                // hanging lower-ranked candidate cannot improve it; stop instead
+                // of stalling refresh until the 8s discovery budget expires.
+                if is_top_rank {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    Ok(best.map(|(_, _, _, endpoint)| endpoint))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,7 +217,7 @@ pub async fn refresh_provider_models(id: &str) -> anyhow::Result<ProviderRefresh
     })
 }
 
-fn custom_quota_candidate_urls(base_url: &str) -> anyhow::Result<Vec<reqwest::Url>> {
+fn custom_quota_candidate_urls(base_url: &str) -> anyhow::Result<Vec<(u8, usize, reqwest::Url)>> {
     let base = reqwest::Url::parse(base_url)?;
     let mut origin = base.clone();
     origin.set_path("/");
@@ -205,22 +240,26 @@ fn custom_quota_candidate_urls(base_url: &str) -> anyhow::Result<Vec<reqwest::Ur
         "dashboard/billing/usage",
         "api/user/self",
     ];
-    let mut bases = vec![origin];
+    let mut bases: Vec<(u8, reqwest::Url)> = Vec::new();
     if base.path() != "/" {
-        let mut base = base;
-        let path = format!("{}/", base.path().trim_end_matches('/'));
-        base.set_path(&path);
-        base.set_query(None);
-        base.set_fragment(None);
-        bases.push(base);
+        let mut scoped = base;
+        let path = format!("{}/", scoped.path().trim_end_matches('/'));
+        scoped.set_path(&path);
+        scoped.set_query(None);
+        scoped.set_fragment(None);
+        bases.push((0, scoped));
     }
+    bases.push((1, origin));
+    // Interleave scoped and origin candidates per path so slow scoped probes
+    // cannot starve root-level probes within the discovery timeout, while
+    // `scope_rank` still ranks scoped endpoints ahead of origin fallbacks.
     let mut seen = HashSet::new();
     let mut urls = Vec::new();
-    for base in bases {
-        for path in paths {
+    for (path_index, path) in paths.iter().enumerate() {
+        for (scope_rank, base) in &bases {
             let url = base.join(path)?;
             if seen.insert(url.as_str().to_owned()) {
-                urls.push(url);
+                urls.push((*scope_rank, path_index, url));
             }
         }
     }

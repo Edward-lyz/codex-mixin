@@ -246,7 +246,11 @@ async fn fetch_with_redirects(
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())?;
-            current = resolve_url(parsed.as_str(), location)?;
+            let next = resolve_url(parsed.as_str(), location)?;
+            if next == current {
+                return None;
+            }
+            current = next;
             continue;
         }
         if !status.is_success() {
@@ -259,10 +263,68 @@ async fn fetch_with_redirects(
 
 async fn resolve_public_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
-    if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+    let allow_fake_ip = if addrs.iter().any(|addr| is_fake_ip_addr(addr.ip())) {
+        local_fake_ip_dns_active().await
+    } else {
+        false
+    };
+    if addrs.is_empty()
+        || addrs
+            .iter()
+            .any(|addr| !is_allowed_ip(addr.ip(), allow_fake_ip))
+    {
         return None;
     }
     Some(addrs)
+}
+
+fn is_fake_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0xfe) == 18
+        }),
+    }
+}
+
+const FAKE_IP_PROBE_TTL: Duration = Duration::from_secs(15);
+
+/// Checks with a short TTL whether the host is currently running a local TUN
+/// Fake-IP resolver (Clash/Mihomo/Surge) by requiring two distinct well-known
+/// public hosts (`t2.gstatic.com` and `one.one.one.one`) to resolve exclusively
+/// into 198.18.0.0/15. Re-checks after network changes so 198.18.0.0/15 is
+/// never left open for the process lifetime once a TUN disconnects.
+async fn local_fake_ip_dns_active() -> bool {
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((checked_at, active)) = *guard
+        && checked_at.elapsed() < FAKE_IP_PROBE_TTL
+    {
+        return active;
+    }
+    let probes = [("t2.gstatic.com", 443), ("one.one.one.one", 443)];
+    let mut active = true;
+    for host in probes {
+        let resolved = tokio::net::lookup_host(host)
+            .await
+            .ok()
+            .map(Iterator::collect::<Vec<_>>);
+        if !resolved.is_some_and(|addrs| {
+            !addrs.is_empty() && addrs.iter().all(|addr| is_fake_ip_addr(addr.ip()))
+        }) {
+            active = false;
+            break;
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), active));
+    }
+    active
 }
 
 async fn read_limited(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
@@ -609,6 +671,13 @@ fn is_public_host(host: &str) -> bool {
         && !host.ends_with(".internal")
         && !host.ends_with(".lan")
         && host.parse::<IpAddr>().is_err()
+}
+
+fn is_allowed_ip(ip: IpAddr, allow_fake_ip: bool) -> bool {
+    if allow_fake_ip && is_fake_ip_addr(ip) {
+        return true;
+    }
+    is_public_ip(ip)
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
