@@ -9,5 +9,6 @@ pub mod catalog;
 pub mod context;
 pub mod fusion;
 pub(crate) mod gateway;
+pub mod plugin_pipeline;
 pub mod server;
 pub(crate) mod upstream;

@@ -404,6 +404,8 @@ pub struct StoredGatewayConfig {
     pub route_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_npm_registry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_market_url: Option<String>,
     #[serde(default, skip_serializing_if = "ContextSettings::is_default")]
     pub context: ContextSettings,
     /// Which instance holds the legacy default ChatGPT account, and whether
@@ -448,6 +450,7 @@ impl Default for StoredGatewayConfig {
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
             pi_npm_registry: None,
+            plugin_market_url: None,
             context: ContextSettings::default(),
             default_openai_account: None,
             providers: Vec::new(),

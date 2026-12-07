@@ -401,3 +401,51 @@ async fn browser_disconnect_terminates_nested_login_and_releases_lock() {
     .await
     .expect("disconnect must reap the nested login and unlock actions");
 }
+
+#[tokio::test]
+async fn native_plugin_panel_routes_enforce_auth_and_trust_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let panel = Panel::start(root.path()).await;
+
+    let unauth = panel
+        .client
+        .get(format!("{}/api/native-plugins", panel.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let authed = panel
+        .client
+        .get(format!("{}/api/native-plugins", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+    let body: Value = authed.json().await.unwrap();
+    assert!(body["plugins"].is_array());
+    assert!(body["market_url"].as_str().is_some());
+
+    // Local filesystem paths must be rejected from the web panel trust boundary.
+    let bad_install = panel
+        .post("/api/actions")
+        .json(&json!({
+            "action": "native_plugin_install",
+            "params": { "source": "/tmp/local-plugin" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_install.status(), 400);
+
+    // Invalid plugin id must be rejected.
+    let bad_view = panel
+        .client
+        .get(format!("{}/api/native-plugins/INVALID_ID!/view", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_view.status(), 400);
+}

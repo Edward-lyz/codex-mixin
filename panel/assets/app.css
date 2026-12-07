@@ -2141,3 +2141,24 @@ body[data-page="providers"] .view { max-width: 1536px; }
 .ctx-source pre { margin-top: 8px; }
 @media (max-width: 1100px) { .ctx-workspace { grid-template-columns: minmax(0, 1fr); } .ctx-sessions { max-height: 360px; } }
 @media (prefers-reduced-motion: reduce) { .model-order-controls > :last-child { transition: none; } }
+
+/* Native Mixin Plugins & declarative UI blocks */
+.np-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.np-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; padding: 12px 16px; }
+.np-stat-card { padding: 10px 12px; border-radius: 8px; background: var(--ink-03); border: var(--hairline); }
+.np-stat-label { font-size: var(--fs-xs); color: var(--ink-64); }
+.np-stat-value { font-size: 18px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.np-stat-sub { font-size: var(--fs-xs); color: var(--ink-54); margin-top: 2px; }
+.np-progress-list { display: grid; gap: 10px; padding: 12px 16px; }
+.np-progress-head { display: flex; justify-content: space-between; gap: 8px; font-size: var(--fs-sm); margin-bottom: 4px; }
+.np-progress { width: 100%; height: 8px; accent-color: var(--c-accent); }
+.np-table-wrap { overflow-x: auto; padding: 8px 16px 14px; }
+.np-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.np-table th, .np-table td { text-align: left; padding: 7px 10px; border-bottom: var(--hairline); }
+.np-table th { font-size: var(--fs-xs); color: var(--ink-64); font-weight: 600; }
+.np-badges { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px; }
+.np-badge-danger { background: var(--alert-12); color: var(--c-alert); }
+.np-badge-primary { background: var(--accent-12); color: var(--accent-text); }
+.np-text-block { padding: 12px 16px; white-space: pre-wrap; font-size: var(--fs-sm); line-height: 1.5; }
+.np-actions-bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: var(--hairline); }
+.np-probe-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; border-top: var(--hairline); }

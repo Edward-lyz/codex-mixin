@@ -491,6 +491,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         disabled_routes: Vec::new(),
         route_order: Vec::new(),
         pi_npm_registry: None,
+        plugin_market_url: None,
         default_openai_account: None,
         providers: vec![provider],
     })

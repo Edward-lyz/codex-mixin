@@ -3277,7 +3277,19 @@ RENDERERS.apps = () => {
 
 // ---------- Pi plugins ----------
 
-const pluginView = { profile: {}, market: {}, query: "", selectedPackage: null };
+const pluginView = {
+  tab: "native",
+  profile: {},
+  market: {},
+  query: "",
+  selectedPackage: null,
+  nativeStatus: {},
+  nativeMarket: {},
+  nativeQuery: "",
+  selectedNative: null,
+  nativeDetailView: {},
+  nativeDetailConfig: {},
+};
 
 function normalizePackageSpec(spec) {
   const trimmed = String(spec || "").trim();
@@ -3331,8 +3343,339 @@ async function ensurePluginProfile() {
 }
 
 function reloadPlugins() {
+  void reloadNativePlugins();
   void loadPlugins(pluginView.profile, "#plugin-profile", "/api/plugins", pluginProfile, { signal: AbortSignal.timeout(90000) });
   void searchPlugins();
+}
+
+function reloadNativePlugins() {
+  void loadPlugins(pluginView.nativeStatus, "#native-plugin-status", "/api/native-plugins", renderNativePluginStatus);
+  void searchNativePlugins();
+  if (pluginView.selectedNative) {
+    void loadNativePluginDetail(pluginView.selectedNative);
+  }
+}
+
+function searchNativePlugins() {
+  const query = new URLSearchParams({ q: pluginView.nativeQuery });
+  return loadPlugins(pluginView.nativeMarket, "#native-plugin-market-results", "/api/native-plugins/market?" + query, renderNativeMarketResults);
+}
+
+async function loadNativePluginDetail(id) {
+  pluginView.selectedNative = id;
+  pluginView.nativeDetailView = { loading: true, data: null, error: null };
+  pluginView.nativeDetailConfig = { loading: true, data: null, error: null };
+  const update = () => {
+    const root = $("#native-plugin-status");
+    if (root) root.replaceChildren(...renderNativePluginStatus());
+  };
+  update();
+  try {
+    const [viewData, cfgData] = await Promise.all([
+      api(`/api/native-plugins/${encodeURIComponent(id)}/view`),
+      api(`/api/native-plugins/${encodeURIComponent(id)}/config`),
+    ]);
+    if (pluginView.selectedNative === id) {
+      pluginView.nativeDetailView = { loading: false, data: viewData, error: null };
+      pluginView.nativeDetailConfig = { loading: false, data: cfgData, error: null };
+    }
+  } catch (error) {
+    if (pluginView.selectedNative === id && error.status !== 401) {
+      pluginView.nativeDetailView = { loading: false, data: null, error };
+    }
+  } finally {
+    update();
+  }
+}
+
+function nativeBadgeClass(tone) {
+  if (tone === "danger" || tone === "warning") return "badge np-badge-danger";
+  if (tone === "primary" || tone === "success") return "badge np-badge-primary";
+  return "badge";
+}
+
+function renderUiBlocks(view) {
+  if (!view || !Array.isArray(view.blocks)) return [];
+  const nodes = [];
+  if (Array.isArray(view.badges) && view.badges.length) {
+    nodes.push(h("div", { class: "np-badges" },
+      view.badges.map((b) => h("span", { class: nativeBadgeClass(b.tone), text: b.label }))));
+  }
+  for (const block of view.blocks) {
+    if (block.type === "notice") {
+      nodes.push(h("div", { class: "notice", role: "status" },
+        h("div", null, h("strong", { text: block.title }), h("p", { class: "card-note", text: block.message }))));
+    } else if (block.type === "summary_cards") {
+      nodes.push(h("div", { class: "np-stat-grid" },
+        (block.cards || []).map((c) => h("div", { class: "np-stat-card" },
+          h("div", { class: "np-stat-label", text: c.label }),
+          h("div", { class: "np-stat-value", text: c.value }),
+          c.sublabel ? h("div", { class: "np-stat-sub", text: c.sublabel }) : null))));
+    } else if (block.type === "progress_list") {
+      nodes.push(card(block.title, null, h("div", { class: "np-progress-list" },
+        (block.items || []).map((it) => h("div", null,
+          h("div", { class: "np-progress-head" }, h("span", { text: it.label }), h("span", { class: "mono", text: it.value_text })),
+          h("progress", { class: "np-progress", value: String(Math.max(0, Math.min(1, Number(it.ratio || 0)))), max: "1" }),
+          it.detail ? h("div", { class: "np-stat-sub", text: it.detail }) : null))), null, "card-flush"));
+    } else if (block.type === "table") {
+      nodes.push(card(block.title, null, h("div", { class: "np-table-wrap" },
+        h("table", { class: "np-table" },
+          h("thead", null, h("tr", null, (block.columns || []).map((col) => h("th", { text: col })))),
+          h("tbody", null, (block.rows || []).map((row) => h("tr", null, row.map((cell) => h("td", { text: String(cell) }))))))), null, "card-flush"));
+    } else if (block.type === "key_values") {
+      nodes.push(card(block.title, null, h("dl", { class: "kv np-table-wrap" },
+        (block.items || []).flatMap((kv) => [h("dt", { text: kv.key }), h("dd", { class: "mono", text: kv.value })])), null, "card-flush"));
+    } else if (block.type === "badges") {
+      nodes.push(card(block.title, null, h("div", { class: "np-badges" },
+        (block.items || []).map((b) => h("span", { class: nativeBadgeClass(b.tone), text: b.label }))), null, "card-flush"));
+    } else if (block.type === "text") {
+      nodes.push(card(block.title || "", null, h("div", { class: "np-text-block", text: block.body || "" }), null, "card-flush"));
+    }
+  }
+  return nodes;
+}
+
+function openNativePluginConfigSheet(plugin, cfgData) {
+  const schema = plugin.manifest?.settings_schema || [];
+  const currentValues = cfgData?.values || {};
+  const configuredSecrets = new Set(cfgData?.configured_secrets || []);
+  const form = h("form", { class: "form" });
+  const inputs = [];
+  for (const fieldSpec of schema) {
+    const cur = currentValues[fieldSpec.key];
+    let el;
+    if (fieldSpec.kind === "boolean") {
+      el = h("input", { type: "checkbox", checked: Boolean(cur ?? fieldSpec.default) });
+    } else if (fieldSpec.kind === "select") {
+      el = h("select", { class: "select" },
+        (fieldSpec.options || []).map((opt) => h("option", { value: opt.value, text: opt.label, selected: String(cur ?? fieldSpec.default ?? "") === opt.value })));
+    } else if (fieldSpec.kind === "secret") {
+      el = textInput(fieldSpec.key, "", {
+        type: "password",
+        placeholder: configuredSecrets.has(fieldSpec.key) ? t("已配置密钥（留空保持不变）") : (fieldSpec.placeholder || ""),
+      });
+    } else if (fieldSpec.kind === "string_list") {
+      const listVal = Array.isArray(cur) ? cur.join(", ") : "";
+      el = textInput(fieldSpec.key, listVal, { placeholder: fieldSpec.placeholder || "a, b, c" });
+    } else {
+      el = textInput(fieldSpec.key, cur !== undefined && cur !== null ? String(cur) : "", {
+        type: fieldSpec.kind === "number" ? "number" : "text",
+        placeholder: fieldSpec.placeholder || "",
+      });
+    }
+    inputs.push({ spec: fieldSpec, el });
+    form.append(field(fieldSpec.label, el, fieldSpec.description));
+  }
+  const saveBtn = h("button", { class: "btn btn-primary", type: "submit", text: t("保存配置") });
+  form.append(h("div", { class: "form-actions" }, saveBtn));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const values = {};
+    const secrets = {};
+    for (const { spec, el } of inputs) {
+      if (spec.kind === "secret") {
+        const val = el.value.trim();
+        if (val) secrets[spec.key] = val;
+      } else if (spec.kind === "boolean") {
+        values[spec.key] = Boolean(el.checked);
+      } else if (spec.kind === "number") {
+        const num = Number(el.value);
+        if (!Number.isNaN(num) && el.value.trim() !== "") values[spec.key] = num;
+      } else if (spec.kind === "string_list") {
+        values[spec.key] = el.value.split(",").map((s) => s.trim()).filter(Boolean);
+      } else {
+        values[spec.key] = el.value.trim();
+      }
+    }
+    const ok = await runAction(saveBtn, "native_plugin_config_set", { id: plugin.id, values, secrets }, { ok: t("配置已保存") });
+    if (ok) {
+      closeSheet();
+      void reloadNativePlugins();
+    }
+  });
+  openSheet(`${plugin.name} · ${t("配置")}`, form);
+}
+
+function renderNativePluginDetail(plugin) {
+  const back = h("button", {
+    class: "btn btn-sm btn-ghost",
+    type: "button",
+    text: `← ${t("返回已安装插件")}`,
+    onclick: () => {
+      pluginView.selectedNative = null;
+      const root = $("#native-plugin-status");
+      if (root) root.replaceChildren(...renderNativePluginStatus());
+    },
+  });
+  const topActions = [];
+  if ((plugin.manifest?.settings_schema || []).length) {
+    topActions.push(h("button", {
+      class: "btn btn-sm btn-tinted",
+      type: "button",
+      text: t("配置"),
+      onclick: () => openNativePluginConfigSheet(plugin, pluginView.nativeDetailConfig.data),
+    }));
+  }
+  topActions.push(actionButton(
+    plugin.enabled ? t("停用") : t("启用"),
+    plugin.enabled ? "native_plugin_disable" : "native_plugin_enable",
+    { id: plugin.id },
+    { ok: plugin.enabled ? t("原生插件已停用") : t("原生插件已启用") },
+    "btn-sm",
+  ));
+  if (plugin.mixin_provider_id) {
+    topActions.push(actionButton(t("同步模型"), "native_plugin_sync", { id: plugin.id }, { ok: t("插件模型已同步") }, "btn-sm"));
+  }
+  topActions.push(actionButton(t("卸载"), "native_plugin_remove", { id: plugin.id }, {
+    ok: t("原生插件已卸载"),
+    confirm: [t("卸载 {0}？", plugin.name), t("这会移除插件并同步模型目录。"), t("卸载")],
+  }, "btn-sm btn-ghost"));
+
+  const out = [
+    card(`${plugin.name} (${plugin.version})`, plugin.description_zh && lang() === "zh" ? plugin.description_zh : plugin.description,
+      h("div", { class: "card-body plugin-detail-bar" }, back,
+        h("span", { class: "badge", text: plugin.runtime === "declarative" ? t("纯 Rust") : "Node.js" })),
+      topActions, "card-flush"),
+  ];
+
+  const viewRes = pluginView.nativeDetailView;
+  if (viewRes.error) {
+    out.push(pluginError(t("无法读取原生插件状态"), viewRes.error));
+  } else if (viewRes.loading || !viewRes.data) {
+    out.push(h("div", { class: "skeleton", "aria-hidden": "true" }));
+  } else {
+    out.push(...renderUiBlocks(viewRes.data));
+  }
+
+  const actions = plugin.manifest?.ui?.actions || [];
+  if (actions.length) {
+    const simpleActions = actions.filter((a) => !a.requires_target_model);
+    if (simpleActions.length) {
+      out.push(card(t("插件命令"), null, h("div", { class: "np-actions-bar" },
+        simpleActions.map((act) => actionButton(
+          act.label,
+          "native_plugin_action",
+          { id: plugin.id, action_id: act.id, params: {} },
+          { ok: t("操作完成"), showOutput: true },
+          act.primary ? "btn-sm btn-primary" : "btn-sm",
+        ))), null, "card-flush"));
+    }
+  }
+
+  if (plugin.manifest?.capabilities?.probe?.enabled) {
+    const providers = (state.snapshot?.providers || []).filter((p) => p.enabled && Array.isArray(p.selected_models) && p.selected_models.length);
+    const options = [];
+    for (const p of providers) {
+      for (const m of p.selected_models) {
+        options.push({ provider: p.id, model: m, label: `${p.display_name || p.id} / ${m}` });
+      }
+    }
+    const sel = h("select", { class: "select", "aria-label": t("选择探测目标") },
+      options.map((opt) => h("option", { value: JSON.stringify({ provider: opt.provider, model: opt.model }), text: opt.label })));
+    const runBtn = h("button", { class: "btn btn-sm btn-primary", type: "button", text: t("运行探测"), disabled: !options.length || state.busy });
+    runBtn.addEventListener("click", async () => {
+      if (!sel.value) return;
+      const target = JSON.parse(sel.value);
+      const res = await runAction(runBtn, "native_plugin_probe", { id: plugin.id, provider: target.provider, model: target.model }, { ok: t("探测完成"), showOutput: true });
+      if (res) void loadNativePluginDetail(plugin.id);
+    });
+    out.push(card(t("运行探测"), null, h("div", { class: "np-probe-form" }, sel, runBtn), null, "card-flush"));
+  }
+  return out;
+}
+
+function renderNativePluginStatus() {
+  const { data, error, loading } = pluginView.nativeStatus;
+  if (error) return [pluginError(t("无法读取原生插件状态"), error)];
+  if (!data) return [h("div", { class: "skeleton", "aria-hidden": "true" })];
+  const installed = data.plugins || [];
+  const health = data.health || [];
+
+  if (pluginView.selectedNative) {
+    const chosen = installed.find((p) => p.id === pluginView.selectedNative);
+    if (chosen) return renderNativePluginDetail(chosen);
+    pluginView.selectedNative = null;
+  }
+
+  const rows = installed.map((plugin) => {
+    const open = h("button", {
+      class: "btn btn-sm btn-tinted",
+      type: "button",
+      text: t("详情"),
+      onclick: () => void loadNativePluginDetail(plugin.id),
+    });
+    const desc = plugin.description_zh && lang() === "zh" ? plugin.description_zh : plugin.description;
+    const runtimeLabel = plugin.runtime === "declarative" ? t("纯 Rust") : "Node.js";
+    return pluginRow(
+      `${plugin.name} (${plugin.id})`,
+      h("p", { class: "card-note", text: `${desc} · ${runtimeLabel}` }),
+      [
+        open,
+        actionButton(
+          plugin.enabled ? t("停用") : t("启用"),
+          plugin.enabled ? "native_plugin_disable" : "native_plugin_enable",
+          { id: plugin.id },
+          { ok: plugin.enabled ? t("原生插件已停用") : t("原生插件已启用") },
+          "btn-sm",
+        ),
+        actionButton(t("卸载"), "native_plugin_remove", { id: plugin.id }, {
+          ok: t("原生插件已卸载"),
+          confirm: [t("卸载 {0}？", plugin.name), t("这会移除插件并同步模型目录。"), t("卸载")],
+        }, "btn-sm btn-ghost"),
+      ],
+      h("span", { class: nativeBadgeClass(plugin.enabled ? "success" : "neutral"), text: plugin.version }),
+    );
+  });
+
+  const healthBlock = health.length
+    ? card(t("模型健康与降智监控"), null, h("div", { class: "np-table-wrap" },
+      h("table", { class: "np-table" },
+        h("thead", null, h("tr", null, ["Target", "Status", "Plugin", "Summary"].map((c) => h("th", { text: c })))),
+        h("tbody", null, health.map((item) => h("tr", null,
+          h("td", { class: "mono", text: `${item.provider_id}/${item.model_id}` }),
+          h("td", null, h("span", { class: nativeBadgeClass(item.status === "healthy" ? "success" : "danger"), text: item.status })),
+          h("td", { text: item.plugin_id }),
+          h("td", { text: item.summary })))))), null, "card-flush")
+    : null;
+
+  return [
+    card(t("原生运行环境"), null, h("dl", { class: "plugin-status-grid" },
+      [
+        ["Node.js", data.node_available ? data.node_version || t("可用") : t("未检测到 Node.js")],
+        [t("已安装插件"), String(installed.length)],
+        [t("插件市场地址"), data.market_url || ""],
+      ].map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", { class: "mono", text: value })))),
+      null, "card-flush plugin-runtime"),
+    card(t("已安装插件"), null, rows.length
+      ? h("ul", { class: "plugin-list" }, rows)
+      : emptyState(loading ? t("正在读取插件…") : t("尚未安装插件")), null, "card-flush"),
+    healthBlock,
+  ].filter(Boolean);
+}
+
+function renderNativeMarketResults() {
+  const { data, error, loading } = pluginView.nativeMarket;
+  if (error) return [pluginError(t("无法搜索 Mixin 插件市场"), error)];
+  if (loading || !data) return [h("div", { class: "plugin-market-loading", role: "status", text: t("正在查询插件市场…") })];
+  const entries = data.plugins || [];
+  if (!entries.length) return [emptyState(t("没有找到匹配的插件"))];
+  return [h("ul", { class: "plugin-list" }, entries.map((entry) => {
+    const desc = entry.description_zh && lang() === "zh" ? entry.description_zh : entry.description;
+    const install = actionButton(
+      entry.installed ? t("已安装") : t("安装"),
+      "native_plugin_install",
+      { source: entry.id },
+      { ok: t("原生插件已安装") },
+      entry.installed ? "btn-sm" : "btn-sm btn-tinted",
+    );
+    install.disabled ||= entry.installed;
+    return pluginRow(
+      `${entry.name} (${entry.id})`,
+      h("p", { class: "card-note", text: `${desc} · ${(entry.kinds || []).join(", ")}` }),
+      install,
+      h("span", { class: "badge", text: entry.version }),
+    );
+  }))];
 }
 
 function searchPlugins() {
@@ -3622,6 +3965,43 @@ function pluginMarketResults() {
 }
 
 RENDERERS.plugins = () => {
+  const tabs = h("div", { class: "np-tabs" },
+    h("button", {
+      class: pluginView.tab === "native" ? "btn btn-sm btn-primary" : "btn btn-sm",
+      type: "button",
+      text: t("Mixin 原生插件"),
+      onclick: () => { pluginView.tab = "native"; render({ animate: false }); },
+    }),
+    h("button", {
+      class: pluginView.tab === "pi" ? "btn btn-sm btn-primary" : "btn btn-sm",
+      type: "button",
+      text: t("Pi 兼容插件"),
+      onclick: () => { pluginView.tab = "pi"; render({ animate: false }); },
+    }),
+  );
+
+  if (pluginView.tab === "native") {
+    const nativeSearch = textInput("native-query", pluginView.nativeQuery, {
+      type: "search", maxlength: 260, placeholder: t("搜索 Mixin 插件或输入插件 ID / 包 URL 安装"), "aria-label": t("Mixin 官方插件市场"),
+    });
+    nativeSearch.addEventListener("input", () => { pluginView.nativeQuery = nativeSearch.value; });
+    const nativeForm = h("form", { class: "plugin-form" }, nativeSearch,
+      h("button", { class: "btn", type: "submit", text: t("搜索") }));
+    nativeForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      pluginView.nativeQuery = nativeSearch.value.trim();
+      void searchNativePlugins();
+    });
+    return [
+      tabs,
+      h("div", { id: "native-plugin-status", class: "plugin-profile", "aria-busy": String(Boolean(pluginView.nativeStatus.loading)) }, renderNativePluginStatus()),
+      card(t("Mixin 官方插件市场"), null,
+        h("div", null, h("div", { class: "plugin-market-toolbar" }, nativeForm),
+          h("div", { id: "native-plugin-market-results", "aria-live": "polite", "aria-busy": String(Boolean(pluginView.nativeMarket.loading)) }, renderNativeMarketResults())),
+        null, "card-flush"),
+    ];
+  }
+
   const search = textInput("query", pluginView.query, {
     type: "search", maxlength: 260, placeholder: t("搜索 Pi 插件，或输入 npm 包名直接安装"), "aria-label": t("搜索 Pi 插件"),
   });
@@ -3660,6 +4040,7 @@ RENDERERS.plugins = () => {
     void searchPlugins();
   });
   return [
+    tabs,
     h("div", { id: "plugin-profile", class: "plugin-profile", "aria-busy": String(Boolean(pluginView.profile.loading)) }, pluginProfile()),
     card(t("Pi 插件市场"), t("插件安装到 Mixin 管理的 Pi，并以当前系统用户权限运行。"),
       h("div", null, h("div", { class: "plugin-market-toolbar" }, searchForm),

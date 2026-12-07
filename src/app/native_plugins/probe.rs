@@ -1,0 +1,582 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::load_stored_config;
+use crate::plugin::{ActionExecutionResult, HealthRecord};
+use crate::plugin_host::{
+    LoadedPlugin, SHARED_SIDECAR_POOL, consume_probe_budget, load_health_records, now_ms, root,
+    upsert_health_records,
+};
+use crate::provider::{
+    ProviderProtocol, ProviderRegistry, ProviderRuntime, is_native_plugin_provider,
+};
+
+const MAX_CHALLENGES_PER_PROBE: usize = 5;
+const MAX_CHALLENGE_TOKENS: u64 = 512;
+const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Deserialize)]
+struct ProbePlanResponse {
+    challenges: Vec<ProbeChallenge>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ProbeChallenge {
+    id: String,
+    #[serde(default)]
+    system: Option<String>,
+    prompt: String,
+    #[serde(default = "default_challenge_tokens")]
+    max_tokens: u64,
+    #[serde(default)]
+    temperature: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ProbeObservation {
+    challenge_id: String,
+    ok: bool,
+    http_status: Option<u16>,
+    ttft_ms: u64,
+    total_ms: u64,
+    reported_model: Option<String>,
+    output_text: String,
+    reasoning_text: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+    finish_reason: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn run_probe(
+    plugin: &LoadedPlugin,
+    provider_id: &str,
+    model_id: &str,
+) -> anyhow::Result<ActionExecutionResult> {
+    ensure!(
+        plugin.record.enabled,
+        "native plugin `{}` is disabled",
+        plugin.manifest.id
+    );
+    let probe_cap = plugin
+        .manifest
+        .capabilities
+        .probe
+        .as_ref()
+        .filter(|cap| cap.enabled)
+        .with_context(|| {
+            format!(
+                "plugin `{}` does not support active probes",
+                plugin.manifest.id
+            )
+        })?;
+    let plugin_root = root()?;
+    let (used_today, max_daily) = consume_probe_budget(
+        &plugin_root,
+        &plugin.manifest.id,
+        probe_cap.max_daily_probes,
+    )?;
+
+    let stored = load_stored_config()?.unwrap_or_default();
+    let registry = ProviderRegistry::new(crate::application::provider::runtime_providers(
+        stored.providers,
+    )?)?;
+    let provider = registry
+        .provider(provider_id)
+        .with_context(|| format!("unknown provider `{provider_id}`"))?;
+
+    let plan_raw = SHARED_SIDECAR_POOL
+        .call_plugin(
+            &plugin_root,
+            plugin,
+            "probe.plan",
+            json!({
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "budget_used": used_today,
+                "budget_limit": max_daily,
+            }),
+        )
+        .await?;
+    let plan: ProbePlanResponse =
+        serde_json::from_value(plan_raw).context("parse probe.plan response")?;
+    ensure!(
+        !plan.challenges.is_empty() && plan.challenges.len() <= MAX_CHALLENGES_PER_PROBE,
+        "probe.plan must return 1..={MAX_CHALLENGES_PER_PROBE} challenges"
+    );
+
+    let client = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+        .timeout(PROBE_HTTP_TIMEOUT)
+        .build()?;
+    let mut observations = Vec::with_capacity(plan.challenges.len());
+    for challenge in plan.challenges {
+        let obs = execute_challenge(&plugin_root, &client, provider, model_id, &challenge).await;
+        observations.push(obs);
+    }
+
+    let existing_health = load_health_records(&plugin_root).unwrap_or_default();
+    let analyze_raw = SHARED_SIDECAR_POOL
+        .call_plugin(
+            &plugin_root,
+            plugin,
+            "probe.analyze",
+            json!({
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "timestamp_ms": now_ms(),
+                "budget_used": used_today,
+                "budget_limit": max_daily,
+                "observations": observations,
+                "existing_health": existing_health,
+            }),
+        )
+        .await?;
+    let mut result: ActionExecutionResult =
+        serde_json::from_value(analyze_raw).context("parse probe.analyze response")?;
+    result.plugin_id = plugin.manifest.id.clone();
+    for record in &mut result.health_updates {
+        record.plugin_id = plugin.manifest.id.clone();
+    }
+    if !result.health_updates.is_empty() {
+        let _ = upsert_health_records(&plugin_root, &result.health_updates)?;
+    }
+    Ok(result)
+}
+
+async fn execute_challenge(
+    plugin_root: &std::path::Path,
+    client: &reqwest::Client,
+    provider: &ProviderRuntime,
+    model_id: &str,
+    challenge: &ProbeChallenge,
+) -> ProbeObservation {
+    let started = Instant::now();
+    let max_tokens = challenge.max_tokens.clamp(16, MAX_CHALLENGE_TOKENS);
+    let endpoint = provider.endpoint_for_model(model_id);
+    let mut url = endpoint.url.into_owned();
+    if endpoint.protocol == ProviderProtocol::GoogleGemini
+        && let Some(stripped) = url.path().strip_suffix(":streamGenerateContent")
+    {
+        let next_path = format!("{stripped}:generateContent");
+        url.set_path(&next_path);
+    }
+    let (url, custom_headers, body_patch) =
+        match prepare_probe_auth(plugin_root, provider, model_id, url).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return failed_observation(&challenge.id, started, None, error.to_string());
+            }
+        };
+
+    let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
+    if let Some(patch) = body_patch.as_ref().and_then(Value::as_object)
+        && let Some(target) = body.as_object_mut()
+    {
+        for (k, v) in patch {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+
+    let mut request = client.post(url).json(&body);
+    request = match custom_headers {
+        Some(headers) => request.headers(headers),
+        None => provider.apply_auth_for_protocol(request, endpoint.protocol),
+    };
+    let response = match request.send().await {
+        Ok(resp) => resp,
+        Err(error) => return failed_observation(&challenge.id, started, None, error.to_string()),
+    };
+    let status = response.status().as_u16();
+    let ttft_ms = started.elapsed().as_millis() as u64;
+    let raw_bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return failed_observation(&challenge.id, started, Some(status), error.to_string());
+        }
+    };
+    let total_ms = started.elapsed().as_millis() as u64;
+    if !(200..300).contains(&status) {
+        let preview = String::from_utf8_lossy(&raw_bytes);
+        let snippet: String = preview.chars().take(240).collect();
+        return failed_observation(
+            &challenge.id,
+            started,
+            Some(status),
+            format!("HTTP {status}: {snippet}"),
+        );
+    }
+    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(val) => val,
+        Err(error) => {
+            return failed_observation(&challenge.id, started, Some(status), error.to_string());
+        }
+    };
+    parse_probe_response(
+        &challenge.id,
+        endpoint.protocol,
+        status,
+        ttft_ms,
+        total_ms,
+        &parsed,
+    )
+}
+
+async fn prepare_probe_auth(
+    plugin_root: &std::path::Path,
+    provider: &ProviderRuntime,
+    model_id: &str,
+    default_url: reqwest::Url,
+) -> anyhow::Result<(
+    reqwest::Url,
+    Option<reqwest::header::HeaderMap>,
+    Option<Value>,
+)> {
+    if !is_native_plugin_provider(provider.definition()) {
+        return Ok((default_url, None, None));
+    }
+    let plugin_id = provider
+        .definition()
+        .native_plugin_id
+        .as_deref()
+        .context("missing native_plugin_id")?;
+    let plugin = crate::plugin_host::load_plugin(plugin_root, plugin_id)?;
+    let raw = SHARED_SIDECAR_POOL
+        .call_plugin(
+            plugin_root,
+            &plugin,
+            "provider.prepare_request",
+            json!({
+                "provider_id": provider.id(),
+                "model_id": model_id,
+                "default_url": default_url.as_str(),
+                "force_refresh": false,
+            }),
+        )
+        .await?;
+    let prepared: crate::plugin::PreparedUpstreamRequest =
+        serde_json::from_value(raw).context("parse provider.prepare_request")?;
+    let target_url = match prepared.url.as_deref() {
+        Some(url_str) if !url_str.trim().is_empty() => reqwest::Url::parse(url_str.trim())?,
+        _ => default_url,
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (k, v) in prepared.headers {
+        let name = reqwest::header::HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| anyhow!("invalid plugin header name: {k}"))?;
+        let val = reqwest::header::HeaderValue::from_str(&v)
+            .map_err(|_| anyhow!("invalid plugin header value for {k}"))?;
+        headers.insert(name, val);
+    }
+    Ok((target_url, Some(headers), prepared.body_patch))
+}
+
+fn build_probe_body(
+    protocol: ProviderProtocol,
+    model_id: &str,
+    challenge: &ProbeChallenge,
+    max_tokens: u64,
+) -> Value {
+    match protocol {
+        ProviderProtocol::AnthropicMessages => {
+            let mut body = json!({
+                "model": model_id,
+                "max_tokens": max_tokens,
+                "stream": false,
+                "messages": [{"role": "user", "content": challenge.prompt}],
+            });
+            if let Some(system) = &challenge.system {
+                body["system"] = json!(system);
+            }
+            if let Some(temp) = challenge.temperature {
+                body["temperature"] = json!(temp);
+            }
+            body
+        }
+        ProviderProtocol::OpenAiResponses => {
+            let mut body = json!({
+                "model": model_id,
+                "stream": false,
+                "max_output_tokens": max_tokens,
+                "input": [{"type": "message", "role": "user", "content": challenge.prompt}],
+            });
+            if let Some(system) = &challenge.system {
+                body["instructions"] = json!(system);
+            }
+            body
+        }
+        ProviderProtocol::GoogleGemini => {
+            let mut generation_config = json!({ "maxOutputTokens": max_tokens });
+            if let Some(temp) = challenge.temperature {
+                generation_config["temperature"] = json!(temp);
+            }
+            let mut body = json!({
+                "contents": [{"role": "user", "parts": [{"text": challenge.prompt}]}],
+                "generationConfig": generation_config,
+            });
+            if let Some(system) = &challenge.system {
+                body["systemInstruction"] = json!({"parts": [{"text": system}]});
+            }
+            body
+        }
+        ProviderProtocol::OpenAiChat => {
+            let mut messages = Vec::new();
+            if let Some(system) = &challenge.system {
+                messages.push(json!({"role": "system", "content": system}));
+            }
+            messages.push(json!({"role": "user", "content": challenge.prompt}));
+            let mut body = json!({
+                "model": model_id,
+                "stream": false,
+                "max_tokens": max_tokens,
+                "messages": messages,
+            });
+            if let Some(temp) = challenge.temperature {
+                body["temperature"] = json!(temp);
+            }
+            body
+        }
+    }
+}
+
+fn parse_probe_response(
+    challenge_id: &str,
+    protocol: ProviderProtocol,
+    status: u16,
+    ttft_ms: u64,
+    total_ms: u64,
+    value: &Value,
+) -> ProbeObservation {
+    let reported_model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match protocol {
+        ProviderProtocol::AnthropicMessages => {
+            let mut output_text = String::new();
+            let mut reasoning_text = String::new();
+            if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                output_text.push_str(t);
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                                reasoning_text.push_str(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ProbeObservation {
+                challenge_id: challenge_id.to_owned(),
+                ok: true,
+                http_status: Some(status),
+                ttft_ms,
+                total_ms,
+                reported_model,
+                output_text,
+                reasoning_text,
+                input_tokens: value
+                    .pointer("/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                reasoning_tokens: 0,
+                finish_reason: value
+                    .get("stop_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: None,
+            }
+        }
+        ProviderProtocol::OpenAiResponses => {
+            let mut output_text = String::new();
+            if let Some(items) = value.get("output").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                output_text.push_str(t);
+                            }
+                        }
+                    }
+                }
+            }
+            ProbeObservation {
+                challenge_id: challenge_id.to_owned(),
+                ok: true,
+                http_status: Some(status),
+                ttft_ms,
+                total_ms,
+                reported_model,
+                output_text,
+                reasoning_text: String::new(),
+                input_tokens: value
+                    .pointer("/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                reasoning_tokens: value
+                    .pointer("/usage/output_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                finish_reason: value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: None,
+            }
+        }
+        ProviderProtocol::GoogleGemini => parse_gemini_probe_response(
+            challenge_id,
+            status,
+            ttft_ms,
+            total_ms,
+            reported_model,
+            value,
+        ),
+        ProviderProtocol::OpenAiChat => {
+            let msg = value.pointer("/choices/0/message");
+            let output_text = msg
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let reasoning_text = msg
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            ProbeObservation {
+                challenge_id: challenge_id.to_owned(),
+                ok: true,
+                http_status: Some(status),
+                ttft_ms,
+                total_ms,
+                reported_model,
+                output_text,
+                reasoning_text,
+                input_tokens: value
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: value
+                    .pointer("/usage/completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                reasoning_tokens: value
+                    .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                finish_reason: value
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: None,
+            }
+        }
+    }
+}
+
+fn parse_gemini_probe_response(
+    challenge_id: &str,
+    status: u16,
+    ttft_ms: u64,
+    total_ms: u64,
+    reported_model: Option<String>,
+    value: &Value,
+) -> ProbeObservation {
+    let mut output_text = String::new();
+    let mut reasoning_text = String::new();
+    if let Some(parts) = value
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                reasoning_text.push_str(text);
+            } else {
+                output_text.push_str(text);
+            }
+        }
+    }
+    ProbeObservation {
+        challenge_id: challenge_id.to_owned(),
+        ok: true,
+        http_status: Some(status),
+        ttft_ms,
+        total_ms,
+        reported_model: value
+            .get("modelVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or(reported_model),
+        output_text,
+        reasoning_text,
+        input_tokens: value
+            .pointer("/usageMetadata/promptTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: value
+            .pointer("/usageMetadata/candidatesTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_tokens: value
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        finish_reason: value
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        error: None,
+    }
+}
+
+fn failed_observation(
+    challenge_id: &str,
+    started: Instant,
+    http_status: Option<u16>,
+    error: String,
+) -> ProbeObservation {
+    let elapsed = started.elapsed().as_millis() as u64;
+    ProbeObservation {
+        challenge_id: challenge_id.to_owned(),
+        ok: false,
+        http_status,
+        ttft_ms: elapsed,
+        total_ms: elapsed,
+        reported_model: None,
+        output_text: String::new(),
+        reasoning_text: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        finish_reason: None,
+        error: Some(error),
+    }
+}
+
+fn default_challenge_tokens() -> u64 {
+    256
+}
+
+#[allow(dead_code)]
+fn _assert_health_record_type(_: &HealthRecord) {}

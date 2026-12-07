@@ -50,6 +50,7 @@ pub(crate) struct GatewayExecutor {
     image_routes: ImageRouteRegistry,
     context: Option<Arc<ContextEngine>>,
     pub(crate) catalog: Arc<crate::catalog::CatalogService>,
+    pub(crate) plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
 }
 
 /// A completed official upstream send with its prefix observation, ready for
@@ -61,6 +62,7 @@ pub(crate) struct OfficialSendResult {
 }
 
 impl GatewayExecutor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: Arc<GatewayConfig>,
         providers: Arc<ProviderRegistry>,
@@ -69,6 +71,7 @@ impl GatewayExecutor {
         web_search_capabilities: WebSearchCapabilities,
         image_routes: ImageRouteRegistry,
         context: Option<Arc<ContextEngine>>,
+        plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
     ) -> Self {
         let warmup = Arc::new(super::warmup::WarmupManager::new(
             Arc::clone(&config),
@@ -92,6 +95,7 @@ impl GatewayExecutor {
             image_routes,
             context,
             catalog,
+            plugins,
         }
     }
 
@@ -475,11 +479,24 @@ impl GatewayExecutor {
             });
             body["model"] = serde_json::Value::String(model.to_owned());
         }
+        let last = route.fallbacks.is_empty();
+        if !last
+            && self
+                .plugins
+                .is_target_deprioritized(&plan.target.provider_id, &plan.target.upstream_model_id)
+        {
+            let health_error = GatewayError::Upstream(format!(
+                "model {}/{} deprioritized by native plugin health signal",
+                plan.target.provider_id, plan.target.upstream_model_id
+            ));
+            return self
+                .try_fallbacks(route, &original, plan, headers, health_error)
+                .await;
+        }
         let primary = match prepare_body(body, &plan.target).await {
             Ok(body) => self.dispatch_round(plan, body, headers).await,
             Err(error) => Err(error),
         };
-        let last = route.fallbacks.is_empty();
         let error = match super::failover::settle(primary, last).await {
             Ok(served) => {
                 super::failover::record(route.entry_model(), Some(route.source.clone()), None)

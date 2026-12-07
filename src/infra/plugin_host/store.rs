@@ -1,0 +1,656 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, anyhow, ensure};
+use base64::Engine;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::platform::{ensure_owner_only_dir, write_owner_only};
+use crate::plugin::{
+    HealthRecord, HealthStatus, MANIFEST_FILE_NAME, PluginManifest, TurnTelemetry,
+    validate_plugin_id,
+};
+
+const STATE_FILE: &str = "state.json";
+const PIPELINE_GENERATION_FILE: &str = "generation";
+const HEALTH_FILE: &str = "health.json";
+const HEALTH_GENERATION_FILE: &str = "health.generation";
+const TELEMETRY_FILE: &str = "telemetry.json";
+const PROBE_BUDGET_FILE: &str = "probe_budget.json";
+const PROBE_BUDGET_LOCK_FILE: &str = "probe_budget.lock";
+const SECRETS_KEY_FILE: &str = "secrets.key";
+const REDACTION_KEY_FILE: &str = "redaction.key";
+const SECRETS_ENCRYPTION: &str = "aes-256-gcm";
+const KEY_BYTES: usize = 32;
+const NONCE_BYTES: usize = 12;
+const MAX_HEALTH_RECORDS: usize = 256;
+const MAX_RECENT_TTFT: usize = 32;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PluginRegistryState {
+    #[serde(default)]
+    pub plugins: BTreeMap<String, InstalledPluginRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InstalledPluginRecord {
+    pub enabled: bool,
+    pub source: String,
+    pub installed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixin_provider_id: Option<String>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TelemetryStore {
+    #[serde(default)]
+    pub targets: BTreeMap<String, TargetTelemetryStats>,
+    #[serde(default)]
+    pub total_masked: u64,
+    #[serde(default)]
+    pub total_restored: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TargetTelemetryStats {
+    pub provider_id: String,
+    pub model_id: String,
+    pub requests: u64,
+    pub errors: u64,
+    pub empty_replies: u64,
+    pub consecutive_failures: u32,
+    pub ttft_sum_ms: u64,
+    pub ttft_samples: u64,
+    pub total_ms_sum: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub last_updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reported_model: Option<String>,
+    #[serde(default)]
+    pub recent_ttft_ms: VecDeque<u64>,
+}
+
+impl TargetTelemetryStats {
+    pub fn avg_ttft_ms(&self) -> Option<u64> {
+        self.ttft_sum_ms.checked_div(self.ttft_samples)
+    }
+
+    pub fn p95_ttft_ms(&self) -> Option<u64> {
+        if self.recent_ttft_ms.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = self.recent_ttft_ms.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() * 95) / 100).min(sorted.len() - 1);
+        Some(sorted[idx])
+    }
+
+    pub fn avg_tpot_tok_per_sec(&self) -> Option<f64> {
+        if self.output_tokens == 0 || self.total_ms_sum == 0 {
+            return None;
+        }
+        Some((self.output_tokens as f64 * 1000.0) / (self.total_ms_sum as f64))
+    }
+
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        let denom = self.input_tokens + self.cached_tokens;
+        if denom == 0 {
+            return None;
+        }
+        Some(self.cached_tokens as f64 / denom as f64)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct ProbeBudgetState {
+    day: String,
+    #[serde(default)]
+    counts: BTreeMap<String, u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct EncryptedSecretBox {
+    encryption: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedPlugin {
+    pub manifest: PluginManifest,
+    pub record: InstalledPluginRecord,
+    pub dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn root() -> anyhow::Result<PathBuf> {
+    let config = std::path::absolute(crate::config::stored_config_path())?;
+    Ok(config
+        .parent()
+        .context("Mixin config path has no parent")?
+        .join("native-plugins"))
+}
+
+pub fn installed_dir(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    validate_plugin_id(id)?;
+    Ok(root.join("installed").join(id))
+}
+
+pub fn data_dir(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    validate_plugin_id(id)?;
+    Ok(root.join("data").join(id))
+}
+
+pub fn load_state(root: &Path) -> anyhow::Result<PluginRegistryState> {
+    let path = root.join(STATE_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PluginRegistryState::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn save_state(root: &Path, state: &PluginRegistryState) -> anyhow::Result<()> {
+    ensure_owner_only_dir(root)?;
+    let bytes = serde_json::to_vec_pretty(state)?;
+    write_owner_only(&root.join(STATE_FILE), &bytes)?;
+    touch_pipeline_generation(root)
+}
+
+pub fn touch_pipeline_generation(root: &Path) -> anyhow::Result<()> {
+    ensure_owner_only_dir(root)?;
+    let token = crate::gateway_access::generate_gateway_api_key()?;
+    write_owner_only(&root.join(PIPELINE_GENERATION_FILE), token.as_bytes())
+}
+
+pub fn read_pipeline_generation(root: &Path) -> Option<String> {
+    fs::read_to_string(root.join(PIPELINE_GENERATION_FILE))
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+pub fn touch_health_generation(root: &Path) -> anyhow::Result<()> {
+    ensure_owner_only_dir(root)?;
+    let token = crate::gateway_access::generate_gateway_api_key()?;
+    write_owner_only(&root.join(HEALTH_GENERATION_FILE), token.as_bytes())
+}
+
+pub fn read_health_generation(root: &Path) -> Option<String> {
+    fs::read_to_string(root.join(HEALTH_GENERATION_FILE))
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+pub fn load_manifest(plugin_dir: &Path) -> anyhow::Result<PluginManifest> {
+    let path = plugin_dir.join(MANIFEST_FILE_NAME);
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("read plugin manifest {}", path.display()))?;
+    let manifest: PluginManifest = serde_json::from_str(&raw)
+        .with_context(|| format!("parse plugin manifest {}", path.display()))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> {
+    let state = load_state(root)?;
+    let mut loaded = Vec::with_capacity(state.plugins.len());
+    for (id, record) in state.plugins {
+        let dir = installed_dir(root, &id)?;
+        if !dir.join(MANIFEST_FILE_NAME).is_file() {
+            continue;
+        }
+        match load_manifest(&dir) {
+            Ok(manifest) if manifest.id == id => {
+                let data_dir = data_dir(root, &id)?;
+                loaded.push(LoadedPlugin {
+                    manifest,
+                    record,
+                    dir,
+                    data_dir,
+                });
+            }
+            Ok(manifest) => {
+                tracing::warn!(
+                    expected = %id,
+                    actual = %manifest.id,
+                    "skipping native plugin with mismatched manifest id"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    error = %format!("{error:#}"),
+                    "skipping native plugin with invalid manifest"
+                );
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+pub fn load_plugin(root: &Path, id: &str) -> anyhow::Result<LoadedPlugin> {
+    validate_plugin_id(id)?;
+    let state = load_state(root)?;
+    let record = state
+        .plugins
+        .get(id)
+        .cloned()
+        .with_context(|| format!("native plugin `{id}` is not installed"))?;
+    let dir = installed_dir(root, id)?;
+    let manifest = load_manifest(&dir)?;
+    ensure!(
+        manifest.id == id,
+        "plugin manifest id `{}` does not match `{id}`",
+        manifest.id
+    );
+    Ok(LoadedPlugin {
+        manifest,
+        record,
+        dir,
+        data_dir: data_dir(root, id)?,
+    })
+}
+
+pub fn effective_settings(
+    manifest: &PluginManifest,
+    stored: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut merged = BTreeMap::new();
+    for field in &manifest.settings_schema {
+        if field.kind == crate::plugin::SettingFieldKind::Secret {
+            continue;
+        }
+        if let Some(value) = stored.get(&field.key) {
+            merged.insert(field.key.clone(), value.clone());
+        } else if let Some(default) = &field.default {
+            merged.insert(field.key.clone(), default.clone());
+        }
+    }
+    for (key, value) in stored {
+        merged.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    merged
+}
+
+pub fn load_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    validate_plugin_id(id)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let boxed: EncryptedSecretBox =
+        serde_json::from_str(&raw).context("parse encrypted plugin secrets")?;
+    ensure!(
+        boxed.encryption == SECRETS_ENCRYPTION,
+        "unsupported plugin secret encryption: {}",
+        boxed.encryption
+    );
+    let key_bytes = ensure_key_file(&root.join(SECRETS_KEY_FILE))?;
+    let nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(boxed.nonce.as_bytes())
+        .context("decode plugin secret nonce")?;
+    ensure!(
+        nonce_bytes.len() == NONCE_BYTES,
+        "invalid secret nonce size"
+    );
+    let mut ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(boxed.ciphertext.as_bytes())
+        .context("decode plugin secret ciphertext")?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| anyhow!("construct plugin secret key"))?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
+        .map_err(|_| anyhow!("construct secret nonce"))?;
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(id.as_bytes()), &mut ciphertext)
+        .map_err(|_| anyhow!("decrypt plugin secrets for `{id}`"))?;
+    serde_json::from_slice(plaintext).context("parse decrypted plugin secrets")
+}
+
+pub fn save_plugin_secrets(
+    root: &Path,
+    id: &str,
+    secrets: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    validate_plugin_id(id)?;
+    let secrets_dir = root.join("secrets");
+    ensure_owner_only_dir(root)?;
+    ensure_owner_only_dir(&secrets_dir)?;
+    let path = secrets_dir.join(format!("{id}.json"));
+    if secrets.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    let key_bytes = ensure_key_file(&root.join(SECRETS_KEY_FILE))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| anyhow!("construct plugin secret key"))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0u8; NONCE_BYTES];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow!("generate plugin secret nonce"))?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut buf = serde_json::to_vec(secrets)?;
+    key.seal_in_place_append_tag(nonce, Aad::from(id.as_bytes()), &mut buf)
+        .map_err(|_| anyhow!("encrypt plugin secrets"))?;
+    let boxed = EncryptedSecretBox {
+        encryption: SECRETS_ENCRYPTION.to_owned(),
+        nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        ciphertext: base64::engine::general_purpose::STANDARD.encode(&buf),
+    };
+    write_owner_only(&path, &serde_json::to_vec_pretty(&boxed)?)?;
+    touch_pipeline_generation(root)
+}
+
+pub fn remove_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<()> {
+    validate_plugin_id(id)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    if path.exists() {
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        let _ = touch_pipeline_generation(root);
+    }
+    Ok(())
+}
+
+pub fn ensure_redaction_key(root: &Path) -> anyhow::Result<[u8; KEY_BYTES]> {
+    ensure_owner_only_dir(root)?;
+    ensure_key_file(&root.join(REDACTION_KEY_FILE))
+}
+
+fn ensure_key_file(path: &Path) -> anyhow::Result<[u8; KEY_BYTES]> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim().as_bytes())
+            .with_context(|| format!("decode key file {}", path.display()))?;
+        if decoded.len() == KEY_BYTES {
+            let mut key = [0u8; KEY_BYTES];
+            key.copy_from_slice(&decoded);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; KEY_BYTES];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| anyhow!("generate random plugin key"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+    write_owner_only(path, encoded.as_bytes())?;
+    Ok(key)
+}
+
+pub fn load_health_records(root: &Path) -> anyhow::Result<Vec<HealthRecord>> {
+    let path = root.join(HEALTH_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let mut records: Vec<HealthRecord> =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let now = now_ms();
+    records.retain(|record| record.expires_at_ms == 0 || record.expires_at_ms > now);
+    Ok(records)
+}
+
+pub fn upsert_health_records(
+    root: &Path,
+    incoming: &[HealthRecord],
+) -> anyhow::Result<Vec<HealthRecord>> {
+    if incoming.is_empty() {
+        return load_health_records(root);
+    }
+    let mut records = load_health_records(root).unwrap_or_default();
+    for item in incoming {
+        if let Some(existing) = records.iter_mut().find(|entry| {
+            entry.plugin_id == item.plugin_id
+                && entry.provider_id == item.provider_id
+                && entry.model_id == item.model_id
+        }) {
+            *existing = item.clone();
+        } else {
+            records.push(item.clone());
+        }
+    }
+    records.sort_by_key(|record| std::cmp::Reverse(record.updated_at_ms));
+    records.truncate(MAX_HEALTH_RECORDS);
+    ensure_owner_only_dir(root)?;
+    write_owner_only(
+        &root.join(HEALTH_FILE),
+        &serde_json::to_vec_pretty(&records)?,
+    )?;
+    touch_health_generation(root)?;
+    Ok(records)
+}
+
+pub fn clear_plugin_health(root: &Path, plugin_id: &str) -> anyhow::Result<()> {
+    let mut records = load_health_records(root).unwrap_or_default();
+    let before = records.len();
+    records.retain(|record| record.plugin_id != plugin_id);
+    if records.len() != before {
+        ensure_owner_only_dir(root)?;
+        write_owner_only(
+            &root.join(HEALTH_FILE),
+            &serde_json::to_vec_pretty(&records)?,
+        )?;
+        touch_health_generation(root)?;
+    }
+    Ok(())
+}
+
+pub fn load_telemetry(root: &Path) -> anyhow::Result<TelemetryStore> {
+    let path = root.join(TELEMETRY_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TelemetryStore::default());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn record_telemetry(
+    root: &Path,
+    turn: &TurnTelemetry,
+    masked_delta: u64,
+    restored_delta: u64,
+) -> anyhow::Result<TargetTelemetryStats> {
+    let mut store = load_telemetry(root).unwrap_or_default();
+    store.total_masked = store.total_masked.saturating_add(masked_delta);
+    store.total_restored = store.total_restored.saturating_add(restored_delta);
+    let key = format!("{}/{}", turn.provider_id, turn.upstream_model_id);
+    let entry = store
+        .targets
+        .entry(key)
+        .or_insert_with(|| TargetTelemetryStats {
+            provider_id: turn.provider_id.clone(),
+            model_id: turn.upstream_model_id.clone(),
+            ..Default::default()
+        });
+    entry.requests = entry.requests.saturating_add(1);
+    if turn.error.is_some() || turn.http_status.is_some_and(|code| code >= 400) {
+        entry.errors = entry.errors.saturating_add(1);
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    } else {
+        entry.consecutive_failures = 0;
+    }
+    if turn.empty_reply {
+        entry.empty_replies = entry.empty_replies.saturating_add(1);
+    }
+    if let Some(ttft) = turn.ttft_ms {
+        entry.ttft_sum_ms = entry.ttft_sum_ms.saturating_add(ttft);
+        entry.ttft_samples = entry.ttft_samples.saturating_add(1);
+        entry.recent_ttft_ms.push_back(ttft);
+        while entry.recent_ttft_ms.len() > MAX_RECENT_TTFT {
+            entry.recent_ttft_ms.pop_front();
+        }
+    }
+    entry.total_ms_sum = entry.total_ms_sum.saturating_add(turn.total_ms);
+    entry.input_tokens = entry.input_tokens.saturating_add(turn.input_tokens);
+    entry.output_tokens = entry.output_tokens.saturating_add(turn.output_tokens);
+    entry.cached_tokens = entry.cached_tokens.saturating_add(turn.cached_tokens);
+    entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(turn.reasoning_tokens);
+    entry.last_updated_ms = turn.timestamp_ms;
+    if let Some(reported) = &turn.reported_model {
+        entry.last_reported_model = Some(reported.clone());
+    }
+    let snapshot = entry.clone();
+    ensure_owner_only_dir(root)?;
+    write_owner_only(
+        &root.join(TELEMETRY_FILE),
+        &serde_json::to_vec_pretty(&store)?,
+    )?;
+    Ok(snapshot)
+}
+
+pub fn record_redaction_counters(root: &Path, masked: u64, restored: u64) -> anyhow::Result<()> {
+    if masked == 0 && restored == 0 {
+        return Ok(());
+    }
+    let mut store = load_telemetry(root).unwrap_or_default();
+    store.total_masked = store.total_masked.saturating_add(masked);
+    store.total_restored = store.total_restored.saturating_add(restored);
+    ensure_owner_only_dir(root)?;
+    write_owner_only(
+        &root.join(TELEMETRY_FILE),
+        &serde_json::to_vec_pretty(&store)?,
+    )
+}
+
+pub fn consume_probe_budget(
+    root: &Path,
+    plugin_id: &str,
+    max_daily: u32,
+) -> anyhow::Result<(u32, u32)> {
+    ensure_owner_only_dir(root)?;
+    let lock_path = root.join(PROBE_BUDGET_LOCK_FILE);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open probe budget lock {}", lock_path.display()))?;
+    let _ = crate::platform::set_owner_only_mode(&lock_path);
+    crate::platform::lock_exclusive(&lock_file).context("acquire probe budget lock")?;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let path = root.join(PROBE_BUDGET_FILE);
+    let mut budget = match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<ProbeBudgetState>(&raw)
+            .with_context(|| format!("parse probe budget file {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProbeBudgetState::default(),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read probe budget file {}", path.display()));
+        }
+    };
+    if budget.day != today {
+        budget.day = today;
+        budget.counts.clear();
+    }
+    let used = budget.counts.get(plugin_id).copied().unwrap_or(0);
+    ensure!(
+        used < max_daily,
+        "daily probe budget exhausted for plugin `{plugin_id}` ({used}/{max_daily})"
+    );
+    let next = used + 1;
+    budget.counts.insert(plugin_id.to_owned(), next);
+    write_owner_only(&path, &serde_json::to_vec_pretty(&budget)?)?;
+    Ok((next, max_daily))
+}
+
+pub fn probe_budget_usage(root: &Path, plugin_id: &str) -> u32 {
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let path = root.join(PROBE_BUDGET_FILE);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProbeBudgetState>(&raw).ok())
+        .filter(|state| state.day == today)
+        .and_then(|state| state.counts.get(plugin_id).copied())
+        .unwrap_or(0)
+}
+
+pub fn build_declarative_health_update(
+    plugin_id: &str,
+    stats: &TargetTelemetryStats,
+    consecutive_failures_threshold: u32,
+    slow_ttft_ms: u64,
+    ttl_secs: u64,
+) -> Option<HealthRecord> {
+    let now = now_ms();
+    let expires = now.saturating_add(ttl_secs.saturating_mul(1000));
+    if stats.consecutive_failures >= consecutive_failures_threshold {
+        return Some(HealthRecord {
+            plugin_id: plugin_id.to_owned(),
+            provider_id: stats.provider_id.clone(),
+            model_id: stats.model_id.clone(),
+            status: HealthStatus::Degraded,
+            confidence: 0.9,
+            summary: format!(
+                "{} consecutive upstream failures",
+                stats.consecutive_failures
+            ),
+            fingerprint_score: None,
+            signals: vec![format!(
+                "consecutive_failures={}",
+                stats.consecutive_failures
+            )],
+            updated_at_ms: now,
+            expires_at_ms: expires,
+        });
+    }
+    if let Some(p95) = stats.p95_ttft_ms()
+        && p95 >= slow_ttft_ms
+    {
+        return Some(HealthRecord {
+            plugin_id: plugin_id.to_owned(),
+            provider_id: stats.provider_id.clone(),
+            model_id: stats.model_id.clone(),
+            status: HealthStatus::Degraded,
+            confidence: 0.75,
+            summary: format!("High TTFT P95 ({p95}ms >= {slow_ttft_ms}ms)"),
+            fingerprint_score: None,
+            signals: vec![format!("ttft_p95_ms={p95}")],
+            updated_at_ms: now,
+            expires_at_ms: expires,
+        });
+    }
+    if stats.consecutive_failures == 0 && stats.requests >= 2 {
+        return Some(HealthRecord {
+            plugin_id: plugin_id.to_owned(),
+            provider_id: stats.provider_id.clone(),
+            model_id: stats.model_id.clone(),
+            status: HealthStatus::Healthy,
+            confidence: 0.85,
+            summary: "Requests completing normally".to_owned(),
+            fingerprint_score: None,
+            signals: Vec::new(),
+            updated_at_ms: now,
+            expires_at_ms: expires,
+        });
+    }
+    None
+}

@@ -41,7 +41,7 @@ check_no_match() {
 CORE_LAYER=(
     src/core src/infra src/app crates/platform/src
     src/runtime/benchmark src/runtime/catalog src/runtime/context
-    src/runtime/fusion src/runtime/gateway src/runtime/upstream
+    src/runtime/fusion src/runtime/gateway src/runtime/plugin_pipeline src/runtime/upstream
 )
 PROTO_CONVERT=(
     src/core/protocol/convert src/core/protocol/sse.rs src/core/protocol/openai_chat
@@ -110,11 +110,20 @@ root = sys.argv[1]
 src = os.path.join(root, "src")
 
 LAYERS = [
-    ("core", ["access", "error", "images", "protocol", "provider", "usage"]),
-    ("infra", ["clients", "config", "ech", "pi_plugins", "web_search"]),
+    ("core", ["access", "error", "images", "plugin", "protocol", "provider", "usage"]),
+    ("infra", ["clients", "config", "ech", "pi_plugins", "plugin_host", "web_search"]),
     (
         "runtime",
-        ["benchmark", "catalog", "context", "fusion", "gateway", "server", "upstream"],
+        [
+            "benchmark",
+            "catalog",
+            "context",
+            "fusion",
+            "gateway",
+            "plugin_pipeline",
+            "server",
+            "upstream",
+        ],
     ),
     ("app", ["application"]),
 ]
@@ -126,18 +135,21 @@ LEAF_OF_PREFIX = {
     "core/error.rs": "error",
     "core/usage.rs": "usage",
     "core/images": "images",
+    "core/plugin": "plugin",
     "core/protocol": "protocol",
     "core/provider": "provider",
     "infra/clients": "clients",
     "infra/config": "config",
     "infra/ech": "ech",
     "infra/pi_plugins": "pi_plugins",
+    "infra/plugin_host": "plugin_host",
     "infra/web_search": "web_search",
     "runtime/benchmark": "benchmark",
     "runtime/catalog": "catalog",
     "runtime/context": "context",
     "runtime/fusion": "fusion",
     "runtime/gateway": "gateway",
+    "runtime/plugin_pipeline": "plugin_pipeline",
     "runtime/server": "server",
     "runtime/upstream": "upstream",
     "app": "application",
@@ -164,6 +176,9 @@ ROOT_ALIAS = {
     "usage": "usage",
     "ech": "ech",
     "pi_plugins": "pi_plugins",
+    "plugin": "plugin",
+    "plugin_host": "plugin_host",
+    "plugin_pipeline": "plugin_pipeline",
     "benchmark": "benchmark",
     "catalog": "catalog",
     "context": "context",

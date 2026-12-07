@@ -9,6 +9,11 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Subcommand)]
 pub(in crate::cli) enum PluginCommand {
+    /// Manage Mixin native plugins, official market, health signals, and probes.
+    Native {
+        #[command(subcommand)]
+        command: crate::cli::commands::native_plugin::NativePluginCommand,
+    },
     /// Inspect the isolated runtime, installed packages, and loaded models.
     Status {
         #[arg(long)]
@@ -135,6 +140,9 @@ pub(in crate::cli) struct ProviderAccount {
 
 pub(in crate::cli) async fn run(command: PluginCommand) -> anyhow::Result<()> {
     match command {
+        PluginCommand::Native { command } => {
+            crate::cli::commands::native_plugin::run(command).await
+        }
         PluginCommand::Status { json } => {
             let status = pi_plugins::status().await?;
             if json {

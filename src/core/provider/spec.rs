@@ -280,6 +280,7 @@ impl ProviderSpec {
             quota_warmup: None,
             pi_plugin_package: None,
             pi_provider_id: None,
+            native_plugin_id: None,
         }
     }
 }

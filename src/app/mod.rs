@@ -12,6 +12,7 @@ pub mod ech;
 pub mod error;
 pub mod fusion;
 pub mod lifecycle;
+pub mod native_plugins;
 pub mod pi_plugins;
 pub mod provider;
 pub mod reporting;

@@ -197,6 +197,66 @@ plugins.operation_cancelled:
 plugins.stop_operation:
   en: "Stop Operation"
   zh-CN: "停止操作"
+plugins.native_tab:
+  en: "Mixin Plugins"
+  zh-CN: "Mixin 原生插件"
+plugins.pi_compat_tab:
+  en: "Pi Compatibility"
+  zh-CN: "Pi 兼容"
+plugins.native_health_tab:
+  en: "Model Health"
+  zh-CN: "模型健康"
+plugins.native_runtime_section:
+  en: "Mixin Plugin Runtime"
+  zh-CN: "Mixin 原生插件环境"
+plugins.native_market_url:
+  en: "Plugin Market"
+  zh-CN: "插件市场"
+plugins.native_market_section:
+  en: "Mixin Plugin Market"
+  zh-CN: "Mixin 官方插件市场"
+plugins.native_search_hint:
+  en: "Search Mixin plugins, or enter a plugin ID / bundle URL"
+  zh-CN: "搜索 Mixin 插件，或输入插件 ID / 压缩包链接"
+plugins.native_enable:
+  en: "Enable"
+  zh-CN: "启用"
+plugins.native_disable:
+  en: "Disable"
+  zh-CN: "停用"
+plugins.native_configure:
+  en: "Settings"
+  zh-CN: "配置"
+plugins.native_save_settings:
+  en: "Save Settings"
+  zh-CN: "保存配置"
+plugins.native_details:
+  en: "Details"
+  zh-CN: "详情"
+plugins.native_back:
+  en: "Back"
+  zh-CN: "返回"
+plugins.native_pure_rust:
+  en: "Pure Rust"
+  zh-CN: "纯 Rust"
+plugins.native_no_health:
+  en: "No degradation or probe signals recorded yet."
+  zh-CN: "暂无模型健康或降智探测记录。"
+plugins.native_health_section:
+  en: "Model Health & Degradation"
+  zh-CN: "模型健康与降智监控"
+plugins.native_run_probe:
+  en: "Run Probe"
+  zh-CN: "运行探测"
+plugins.native_secret_configured:
+  en: "Configured (leave blank to keep)"
+  zh-CN: "已配置（留空保持不变）"
+plugins.native_actions_section:
+  en: "Plugin Actions"
+  zh-CN: "插件操作"
+plugins.installed:
+  en: "Installed"
+  zh-CN: "已安装"
 plugins.missing_result:
   en: "The CLI did not return the expected result."
   zh-CN: "CLI 未返回预期的结果。"

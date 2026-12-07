@@ -55,6 +55,58 @@ struct ProviderRequestContext<'a> {
     track_warmup: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_provider_stream_failure(
+    executor: &GatewayExecutor,
+    provider: &ProviderRuntime,
+    catalog_slug: &str,
+    upstream_model_id: &str,
+    routing: Option<&UpstreamRouting>,
+    headers: &axum::http::HeaderMap,
+    protocol: ProviderProtocol,
+    error: &GatewayError,
+) {
+    let sanitized = upstream_failure_reason(error)
+        .unwrap_or_else(|| sanitized_gateway_error_category(error).to_owned());
+    let http_status = match error {
+        GatewayError::UpstreamStatus { status, .. } => Some(status.as_u16()),
+        _ => None,
+    };
+    executor.plugins.record_request_failure(
+        provider.id(),
+        catalog_slug,
+        upstream_model_id,
+        http_status,
+        sanitized,
+    );
+    if let Some(reason) = upstream_failure_reason(error) {
+        executor.cache_shapes.record_failed_turn(super::FailedTurn {
+            provider_id: provider.id(),
+            catalog_slug,
+            upstream_model_id,
+            routing,
+            client: &executor.client_identity(headers),
+            protocol,
+            error: reason,
+        });
+    }
+}
+
+fn sanitized_gateway_error_category(error: &GatewayError) -> &'static str {
+    match error {
+        GatewayError::BadRequest(_) => "bad_request",
+        GatewayError::Unauthorized => "unauthorized",
+        GatewayError::Forbidden(_) => "forbidden",
+        GatewayError::PayloadTooLarge => "payload_too_large",
+        GatewayError::UpstreamStatus { .. } => "upstream_status",
+        GatewayError::Upstream(_) => "upstream_error",
+        GatewayError::Http(_) => "http_error",
+        GatewayError::Io(_) => "io_error",
+        GatewayError::Json(_) => "json_error",
+        GatewayError::Other(_) => "internal_error",
+    }
+}
+
 async fn authorize_provider_request(
     executor: &GatewayExecutor,
     provider: &ProviderRuntime,
@@ -275,6 +327,13 @@ pub(crate) async fn stream_provider_response(
     // internal instruction above has been marked, and before the protocol
     // conversion so all wire protocols share the decision.
     super::system_prompt::apply(body, wire_policy.system_prompt);
+    let session_id = routing
+        .map(|routing| routing.session_id.as_str())
+        .unwrap_or("default");
+    let redaction =
+        executor
+            .plugins
+            .before_request(provider.id(), upstream_model_id, session_id, body)?;
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -296,18 +355,17 @@ pub(crate) async fn stream_provider_response(
         ProviderProtocol::OpenAiResponses => stream_openai_responses(ctx).await,
         ProviderProtocol::GoogleGemini => stream_gemini(ctx).await,
     };
-    if let Err(error) = &result
-        && let Some(reason) = upstream_failure_reason(error)
-    {
-        executor.cache_shapes.record_failed_turn(super::FailedTurn {
-            provider_id: provider.id(),
+    if let Err(error) = &result {
+        record_provider_stream_failure(
+            executor,
+            provider,
             catalog_slug,
             upstream_model_id,
             routing,
-            client: &executor.client_identity(headers),
+            headers,
             protocol,
-            error: reason,
-        });
+            error,
+        );
     }
     for (field, setting, previous, parent) in restored.into_iter().rev() {
         if let Some(parent) = parent {
@@ -316,7 +374,16 @@ pub(crate) async fn stream_provider_response(
             restore_optional_field_in_map(target, setting, previous);
         }
     }
-    result.map(|stream| executor.warmup.track_real_stream(stream, real_request))
+    result.map(|stream| {
+        let stream = executor.warmup.track_real_stream(stream, real_request);
+        executor.plugins.wrap_response_stream(
+            stream,
+            provider.id(),
+            catalog_slug,
+            upstream_model_id,
+            redaction,
+        )
+    })
 }
 
 async fn stream_anthropic_messages(

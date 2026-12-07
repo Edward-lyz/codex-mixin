@@ -40,7 +40,7 @@ pub use paths::{
 };
 pub use permissions::{restrict_owner_only_dir, restrict_owner_only_file};
 pub use process::{
-    ShutdownSignal, current_executable_image_name, force_kill_process_tree,
+    ShutdownSignal, apply_safe_plugin_env, current_executable_image_name, force_kill_process_tree,
     force_kill_process_tree_async, interactive_output_to_stderr, isolate_process_group,
     isolate_tokio_process_group, kill_process_tree, kill_process_tree_async, pid_is_running,
     prepare_background_command, prepare_background_tokio_command, prepare_daemon_command,
