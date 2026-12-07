@@ -1,935 +1,1236 @@
-//! Native Mixin plugin management tab inside the GPUI desktop shell.
+//! Plugin details, manifest settings, and CLI-rendered views.
 
 use std::collections::BTreeMap;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use rust_i18n::t;
+use serde_json::{Number, Value};
 
-use super::super::is_busy;
+use super::{
+    CardAction, PluginsPage, config_query, feedback, health_badge, is_busy, kind_label,
+    localized_desc, plugin_change, runtime_label,
+};
 use crate::cli::Secret;
+use crate::console::Console;
 use crate::model::{
-    NativeHealthRecord, NativeMarketEntry, NativePluginConfigView, NativePluginStatus,
-    NativePluginSummary, NativeUiView,
+    NativeActionResult, NativePluginConfigView, NativePluginSummary, NativeSettingField,
+    NativeSettingOption, NativeUiView,
 };
 use crate::sdui::render_ui_view;
-use crate::store::{Change, Snapshot, Store, query};
+use crate::store::{Change, Snapshot, query};
 use crate::tr;
-use crate::widgets::{Segmented, pill, row_divider, section, setting_row};
+use crate::widgets::{letter_logo_tile, pill, row_divider, section, setting_row};
 
 const NATIVE_SECRETS_ENV: &str = "CODEX_MIXIN_DESKTOP_PLUGIN_SECRETS";
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum NativeSubTab {
-    Market,
-    Installed,
-    Health,
-}
-
-pub(super) struct NativePluginsState {
-    pub(super) status: Snapshot<NativePluginStatus>,
-    pub(super) market: Snapshot<Vec<NativeMarketEntry>>,
-    pub(super) search: Entity<InputState>,
-    pub(super) query: String,
-    sub_tab: NativeSubTab,
-    selected_id: Option<String>,
-    detail_view: Snapshot<NativeUiView>,
-    detail_config: Snapshot<NativePluginConfigView>,
-}
-
-impl NativePluginsState {
-    pub(super) fn new(
-        window: &mut Window,
-        cx: &mut Context<super::PluginsPage>,
-    ) -> (Self, Subscription) {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.native_search_hint")));
-        let sub = cx.subscribe(&search, |page, _, event, cx| match event {
-            InputEvent::PressEnter { .. } => {
-                page.native.query = page.native.search.read(cx).value().trim().to_owned();
-                page.load_native_market(cx);
-            }
-            InputEvent::Change => cx.notify(),
-            _ => {}
+impl PluginsPage {
+    pub fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let market = self.market_entry(id, cx).cloned();
+        let name = self
+            .installed()
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .map(|plugin| plugin.name.clone())
+            .or_else(|| market.as_ref().map(|entry| entry.name.clone()))
+            .unwrap_or_else(|| id.to_owned());
+        let page = cx.entity();
+        let detail = cx.new(|cx| PluginDetail::new(page, id.to_owned(), market, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(name.clone())
+                .w(px(680.0))
+                .child(detail.clone())
         });
-        let state = Self {
-            status: Snapshot::default(),
-            market: Snapshot::default(),
-            search,
-            query: String::new(),
-            sub_tab: NativeSubTab::Market,
-            selected_id: None,
-            detail_view: Snapshot::default(),
-            detail_config: Snapshot::default(),
-        };
-        (state, sub)
     }
 }
 
-impl super::PluginsPage {
-    pub(super) fn reload_native_status(&mut self, cx: &mut Context<Self>) {
-        if !self.native.status.begin() {
-            return;
-        }
-        let task = query::<NativePluginStatus>(
-            vec![
-                "plugin".to_owned(),
-                "native".to_owned(),
-                "status".to_owned(),
-                "--json".to_owned(),
-            ],
-            cx,
-        );
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |page, cx| {
-                if page.native.status.finish(result) {
-                    page.reload_native_status(cx);
-                }
-                if let Some(id) = page.native.selected_id.clone() {
-                    let still_installed = page
-                        .native
-                        .status
-                        .value
-                        .as_ref()
-                        .is_some_and(|s| s.plugins.iter().any(|p| p.id == id));
-                    if still_installed {
-                        page.load_native_detail(&id, cx);
-                    } else {
-                        page.native.selected_id = None;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+impl SelectItem for NativeSettingOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone().into()
     }
 
-    pub(super) fn load_native_market(&mut self, cx: &mut Context<Self>) {
-        if !self.native.market.begin() {
-            return;
-        }
-        let task = query::<Vec<NativeMarketEntry>>(
-            vec![
-                "plugin".to_owned(),
-                "native".to_owned(),
-                "market".to_owned(),
-                format!("--query={}", self.native.query),
-                "--json".to_owned(),
-            ],
-            cx,
-        );
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |page, cx| {
-                if page.native.market.finish(result) {
-                    page.load_native_market(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+    fn value(&self) -> &Self::Value {
+        &self.value
     }
+}
 
-    fn load_native_detail(&mut self, id: &str, cx: &mut Context<Self>) {
-        let plugin_id = id.to_owned();
-        if self.native.detail_view.begin() {
-            let task = query::<NativeUiView>(
-                vec![
-                    "plugin".to_owned(),
-                    "native".to_owned(),
-                    "view".to_owned(),
-                    format!("--id={plugin_id}"),
-                    "--json".to_owned(),
-                ],
-                cx,
-            );
-            let expected = plugin_id.clone();
-            cx.spawn(async move |view, cx| {
-                let result = task.await;
-                let _ = view.update(cx, |page, cx| {
-                    if page.native.selected_id.as_deref() == Some(expected.as_str())
-                        && page.native.detail_view.finish(result)
-                    {
-                        page.load_native_detail(&expected, cx);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        if self.native.detail_config.begin() {
-            let task = query::<NativePluginConfigView>(
-                vec![
-                    "plugin".to_owned(),
-                    "native".to_owned(),
-                    "config".to_owned(),
-                    "get".to_owned(),
-                    format!("--id={plugin_id}"),
-                    "--json".to_owned(),
-                ],
-                cx,
-            );
-            let expected = plugin_id;
-            cx.spawn(async move |view, cx| {
-                let result = task.await;
-                let _ = view.update(cx, |page, cx| {
-                    if page.native.selected_id.as_deref() == Some(expected.as_str()) {
-                        let _ = page.native.detail_config.finish(result);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        cx.notify();
-    }
+enum Editor {
+    Text(Entity<InputState>),
+    Boolean(bool),
+    Select(Entity<SelectState<SearchableVec<NativeSettingOption>>>),
+    StringList(Vec<Entity<InputState>>),
+}
 
-    fn apply_native(&mut self, change: Change, cx: &mut Context<Self>) {
-        if is_busy(cx) {
-            return;
-        }
-        let task = Store::global(cx).update(cx, |store, cx| store.run(change, cx));
-        cx.spawn(async move |view, cx| {
-            let _ = task.await;
-            let _ = view.update(cx, |page, cx| {
-                page.reload_native_status(cx);
-                page.load_native_market(cx);
-            });
-        })
-        .detach();
-    }
+struct SettingDraft {
+    field: NativeSettingField,
+    editor: Editor,
+    original: Option<Value>,
+}
 
-    pub(super) fn render_native_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let Some(status) = self.native.status.value.clone() else {
-            return div()
-                .px_4()
-                .py_6()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child(
-                    self.native
-                        .status
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| tr!("plugins.loading")),
-                )
-                .into_any_element();
-        };
+struct PluginDetail {
+    page: Entity<PluginsPage>,
+    id: String,
+    market: Option<crate::model::NativeMarketEntry>,
+    installed_signature: Option<(String, bool, bool)>,
+    config_loading: bool,
+    config_error: Option<SharedString>,
+    settings: Vec<SettingDraft>,
+    view: Snapshot<NativeUiView>,
+    quota: Snapshot<NativeUiView>,
+    action_result: Option<NativeActionResult>,
+    form_error: Option<SharedString>,
+    probe_provider: Entity<InputState>,
+    probe_model: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
 
-        if let Some(selected_id) = self.native.selected_id.clone()
-            && let Some(plugin) = status.plugins.iter().find(|p| p.id == selected_id)
-        {
-            return self.render_native_detail(plugin, cx);
-        }
-
-        let sub_tabs = Segmented::new("native-plugin-subtabs")
-            .items([
-                t!("plugins.market_tab"),
-                t!("plugins.installed_tab"),
-                t!("plugins.native_health_tab"),
-            ])
-            .selected(match self.native.sub_tab {
-                NativeSubTab::Market => 0,
-                NativeSubTab::Installed => 1,
-                NativeSubTab::Health => 2,
-            })
-            .on_change(cx.listener(|page, selected, _, cx| {
-                page.native.sub_tab = match *selected {
-                    0 => NativeSubTab::Market,
-                    1 => NativeSubTab::Installed,
-                    _ => NativeSubTab::Health,
-                };
-                cx.notify();
-            }));
-
-        let body = match self.native.sub_tab {
-            NativeSubTab::Market => self.render_native_market(cx),
-            NativeSubTab::Installed => self.render_native_installed(&status.plugins, cx),
-            NativeSubTab::Health => render_native_health(&status.health, cx),
-        };
-
-        v_flex()
-            .gap_4()
-            .child(render_native_runtime(&status, cx))
-            .child(h_flex().child(sub_tabs))
-            .child(body)
-            .into_any_element()
-    }
-
-    fn render_native_market(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let busy = is_busy(cx);
-        let typed = self.native.search.read(cx).value().trim().to_owned();
-        let toolbar = h_flex()
-            .gap_2()
-            .px_4()
-            .py_3()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&self.native.search).small().cleanable(true)),
-            )
-            .child(
-                Button::new("native-market-search")
-                    .secondary()
-                    .small()
-                    .label(t!("plugins.search"))
-                    .disabled(self.native.market.loading)
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.native.query = page.native.search.read(cx).value().trim().to_owned();
-                        page.load_native_market(cx);
-                    })),
-            )
-            .when(!typed.is_empty(), |row| {
-                let source = typed.clone();
-                row.child(
-                    Button::new("native-direct-install")
-                        .primary()
-                        .small()
-                        .label(t!("plugins.install"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.apply_native(
-                                Change::new(
-                                    t!("plugins.install"),
-                                    [
-                                        "plugin",
-                                        "native",
-                                        "install",
-                                        &format!("--source={source}"),
-                                        "--json",
-                                    ],
-                                ),
-                                cx,
-                            );
-                        })),
-                )
-            });
-
-        let entries = self.native.market.value.as_deref().unwrap_or(&[]);
-        let mut content = v_flex().child(toolbar);
-        if let Some(error) = &self.native.market.error {
-            content = content.child(
-                div()
-                    .px_4()
-                    .pb_3()
-                    .text_sm()
-                    .text_color(colors.danger)
-                    .child(error.clone()),
-            );
-        } else if entries.is_empty() && !self.native.market.loading {
-            content = content.child(
-                div()
-                    .px_4()
-                    .pb_3()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("plugins.no_results")),
-            );
-        } else {
-            for entry in entries {
-                let id = entry.id.clone();
-                let desc = localized_desc(&entry.description, entry.description_zh.as_deref());
-                let runtime_tag = runtime_badge_label(&entry.runtime);
-                let action = Button::new(SharedString::from(format!("np-install-{}", entry.id)))
-                    .small()
-                    .when(!entry.installed, ButtonVariants::primary)
-                    .when(entry.installed, ButtonVariants::secondary)
-                    .label(if entry.installed {
-                        t!("plugins.installed")
-                    } else {
-                        t!("plugins.install")
-                    })
-                    .disabled(busy || entry.installed)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.apply_native(
-                            Change::new(
-                                t!("plugins.install"),
-                                [
-                                    "plugin",
-                                    "native",
-                                    "install",
-                                    &format!("--source={id}"),
-                                    "--json",
-                                ],
-                            ),
-                            cx,
-                        );
-                    }));
-                let kinds = entry.kinds.join(", ");
-                content = content.child(row_divider(cx)).child(setting_row(
-                    format!("{} ({})", entry.name, entry.version),
-                    Some(format!("{desc} \u{b7} {runtime_tag} \u{b7} {kinds}").into()),
-                    action,
-                    cx,
-                ));
-            }
-        }
-        section(t!("plugins.native_market_section"), None, content, cx).into_any_element()
-    }
-
-    fn render_native_installed(
-        &self,
-        plugins: &[NativePluginSummary],
+impl PluginDetail {
+    fn new(
+        page: Entity<PluginsPage>,
+        id: String,
+        market: Option<crate::model::NativeMarketEntry>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors;
-        let busy = is_busy(cx);
-        if plugins.is_empty() {
-            return section(
-                t!("plugins.installed_section"),
-                None,
-                div()
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("plugins.none_installed")),
-                cx,
-            )
-            .into_any_element();
-        }
-        let mut list = v_flex();
-        for (idx, plugin) in plugins.iter().enumerate() {
-            if idx > 0 {
-                list = list.child(row_divider(cx));
-            }
-            let id_detail = plugin.id.clone();
-            let id_toggle = plugin.id.clone();
-            let id_remove = plugin.id.clone();
-            let enabled = plugin.enabled;
-            let desc = localized_desc(&plugin.description, plugin.description_zh.as_deref());
-            let controls = h_flex()
-                .gap_2()
-                .child(pill(
-                    runtime_badge_label(&plugin.runtime),
-                    if plugin.runtime == "declarative" {
-                        colors.primary
-                    } else {
-                        colors.muted_foreground
-                    },
-                ))
-                .child(
-                    Button::new(SharedString::from(format!("np-open-{}", plugin.id)))
-                        .secondary()
-                        .small()
-                        .label(t!("plugins.native_details"))
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.native.selected_id = Some(id_detail.clone());
-                            page.load_native_detail(&id_detail, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("np-toggle-{}", plugin.id)))
-                        .ghost()
-                        .small()
-                        .label(if enabled {
-                            t!("plugins.native_disable")
-                        } else {
-                            t!("plugins.native_enable")
-                        })
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            let cmd = if enabled { "disable" } else { "enable" };
-                            page.apply_native(
-                                Change::new(
-                                    if enabled {
-                                        t!("plugins.native_disable")
-                                    } else {
-                                        t!("plugins.native_enable")
-                                    },
-                                    [
-                                        "plugin",
-                                        "native",
-                                        cmd,
-                                        &format!("--id={id_toggle}"),
-                                        "--json",
-                                    ],
-                                ),
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("np-remove-{}", plugin.id)))
-                        .ghost()
-                        .small()
-                        .label(t!("plugins.remove"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.apply_native(
-                                Change::new(
-                                    t!("plugins.remove"),
-                                    [
-                                        "plugin",
-                                        "native",
-                                        "remove",
-                                        &format!("--id={id_remove}"),
-                                        "--json",
-                                    ],
-                                ),
-                                cx,
-                            );
-                        })),
-                );
-            list = list.child(setting_row(
-                format!("{} ({})", plugin.name, plugin.version),
-                Some(desc.into()),
-                controls,
-                cx,
-            ));
-        }
-        section(t!("plugins.installed_section"), None, list, cx).into_any_element()
+    ) -> Self {
+        let probe_provider =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.probe_provider")));
+        let probe_model =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.probe_model")));
+        let page_subscription = cx.observe_in(&page, window, |detail, _, window, cx| {
+            detail.sync(window, cx);
+            cx.notify();
+        });
+        let provider_subscription = cx.subscribe(
+            &probe_provider,
+            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+        );
+        let model_subscription = cx.subscribe(
+            &probe_model,
+            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+        );
+        let mut detail = Self {
+            page,
+            id,
+            market,
+            installed_signature: None,
+            config_loading: false,
+            config_error: None,
+            settings: Vec::new(),
+            view: Snapshot::default(),
+            quota: Snapshot::default(),
+            action_result: None,
+            form_error: None,
+            probe_provider,
+            probe_model,
+            _subscriptions: vec![page_subscription, provider_subscription, model_subscription],
+        };
+        detail.sync(window, cx);
+        detail
     }
 
-    fn render_native_detail(
+    fn installed<'a>(&self, cx: &'a App) -> Option<&'a NativePluginSummary> {
+        self.page
+            .read(cx)
+            .installed()
+            .iter()
+            .find(|plugin| plugin.id == self.id)
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let installed = self.installed(cx).cloned();
+        let node_available = self
+            .page
+            .read(cx)
+            .status
+            .value
+            .as_ref()
+            .is_some_and(|status| status.node_available);
+        let signature = installed
+            .as_ref()
+            .map(|plugin| (plugin.version.clone(), plugin.enabled, node_available));
+        if self.installed_signature == signature {
+            return;
+        }
+        let version_changed = self.installed_signature.as_ref().map(|state| &state.0)
+            != signature.as_ref().map(|state| &state.0);
+        self.installed_signature = signature;
+        if let Some(plugin) = installed {
+            if version_changed {
+                self.settings.clear();
+                self.load_config(&plugin, window, cx);
+            }
+            self.load_views(&plugin, cx);
+            if let Some(provider) = plugin.mixin_provider_id {
+                self.probe_provider.update(cx, |state, cx| {
+                    if state.value().is_empty() {
+                        state.set_value(provider, window, cx);
+                    }
+                });
+            }
+        } else {
+            self.settings.clear();
+            self.view = Snapshot::default();
+            self.quota = Snapshot::default();
+        }
+    }
+
+    fn load_config(
+        &mut self,
+        plugin: &NativePluginSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config_loading || plugin.manifest.settings_schema.is_empty() {
+            return;
+        }
+        self.config_loading = true;
+        self.config_error = None;
+        let fields = plugin.manifest.settings_schema.clone();
+        let version = plugin.version.clone();
+        let work = config_query(&self.id, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |detail, cx| {
+                    detail.config_loading = false;
+                    let installed = detail.installed(cx).cloned();
+                    if let Some(current) = installed.as_ref()
+                        && current.version != version
+                    {
+                        detail.load_config(current, window, cx);
+                    } else if installed.is_some() {
+                        match result {
+                            Ok(config) => detail.set_config(fields, &config, window, cx),
+                            Err(error) => detail.config_error = Some(error.message.into()),
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_config(
+        &mut self,
+        fields: Vec<NativeSettingField>,
+        config: &NativePluginConfigView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = fields
+            .into_iter()
+            .map(|field| {
+                let secret = field.kind == "secret";
+                let mut original = if secret {
+                    None
+                } else {
+                    config
+                        .values
+                        .get(&field.key)
+                        .or(field.default.as_ref())
+                        .cloned()
+                };
+                if original.is_none() {
+                    original = match field.kind.as_str() {
+                        "boolean" => Some(Value::Bool(false)),
+                        "string_list" => Some(Value::Array(Vec::new())),
+                        _ => None,
+                    };
+                }
+                let editor = match field.kind.as_str() {
+                    "boolean" => Editor::Boolean(
+                        original
+                            .as_ref()
+                            .and_then(Value::as_bool)
+                            .unwrap_or_default(),
+                    ),
+                    "select" => {
+                        let options = field.options.clone();
+                        let selected = original
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .and_then(|value| {
+                                options.iter().position(|option| option.value == value)
+                            })
+                            .map(|index| IndexPath::default().row(index));
+                        Editor::Select(cx.new(|cx| {
+                            SelectState::new(SearchableVec::new(options), selected, window, cx)
+                        }))
+                    }
+                    "string_list" => Editor::StringList(
+                        original
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(|value| {
+                                cx.new(|cx| {
+                                    let mut input = InputState::new(window, cx);
+                                    input.set_value(value.to_owned(), window, cx);
+                                    input
+                                })
+                            })
+                            .collect(),
+                    ),
+                    _ => {
+                        let placeholder =
+                            if secret && config.configured_secrets.contains(&field.key) {
+                                tr!("plugins.secret_configured")
+                            } else {
+                                field.placeholder.clone().unwrap_or_default().into()
+                            };
+                        let text = original.as_ref().map(value_to_text).unwrap_or_default();
+                        Editor::Text(cx.new(|cx| {
+                            let mut input = InputState::new(window, cx)
+                                .masked(secret)
+                                .placeholder(placeholder);
+                            if !text.is_empty() {
+                                input.set_value(text, window, cx);
+                            }
+                            input
+                        }))
+                    }
+                };
+                SettingDraft {
+                    field,
+                    editor,
+                    original,
+                }
+            })
+            .collect();
+    }
+
+    fn load_views(&mut self, plugin: &NativePluginSummary, cx: &mut Context<Self>) {
+        self.load_view("plugin_detail", plugin, cx);
+        self.load_view("quota_wall", plugin, cx);
+    }
+
+    fn load_view(
+        &mut self,
+        slot: &'static str,
+        plugin: &NativePluginSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let available = plugin.runtime != "node_stdio"
+            || self
+                .page
+                .read(cx)
+                .status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.node_available);
+        if !available || !plugin.enabled {
+            return;
+        }
+        let state = if slot == "quota_wall" {
+            // Declarative plugins return the same view for every slot.
+            if plugin.runtime == "declarative"
+                || !plugin.manifest.ui.slots.iter().any(|value| value == slot)
+            {
+                return;
+            }
+            &mut self.quota
+        } else {
+            &mut self.view
+        };
+        if !state.begin() {
+            return;
+        }
+        let version = plugin.version.clone();
+        let work = query(
+            vec![
+                "plugin".into(),
+                "view".into(),
+                format!("--id={}", self.id),
+                format!("--slot={slot}"),
+                "--json".into(),
+            ],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |detail, cx| {
+                let plugin = detail.installed(cx).cloned();
+                let state = if slot == "quota_wall" {
+                    &mut detail.quota
+                } else {
+                    &mut detail.view
+                };
+                let retry = state.finish(result);
+                if let Some(plugin) = plugin
+                    && (retry || plugin.version != version)
+                {
+                    detail.load_view(slot, &plugin, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run(&self, change: Change, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        self.page
+            .update(cx, |page, cx| page.run_change(Some(id), change, cx));
+    }
+
+    fn run_action(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.action_result = None;
+        let id = self.id.clone();
+        let work = self
+            .page
+            .update(cx, |page, cx| page.apply_change(Some(id), change, cx));
+        if let Some(work) = work {
+            cx.spawn(async move |view, cx| {
+                let result = work.await;
+                let _ = view.update(cx, |detail, cx| {
+                    if let Ok(output) = result {
+                        detail.action_result = serde_json::from_str(&output).ok();
+                        if let Some(plugin) = detail.installed(cx).cloned() {
+                            detail.load_views(&plugin, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut values = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
+        self.form_error = None;
+        for draft in &self.settings {
+            if draft.field.kind == "secret" {
+                if let Editor::Text(input) = &draft.editor {
+                    let value = input.read(cx).value();
+                    if !value.trim().is_empty() {
+                        secrets.insert(draft.field.key.clone(), value.to_string());
+                    }
+                }
+                continue;
+            }
+            let parsed = match &draft.editor {
+                Editor::Boolean(value) => Some(Value::Bool(*value)),
+                Editor::Select(state) => {
+                    state.read(cx).selected_value().cloned().map(Value::String)
+                }
+                Editor::StringList(items) => Some(Value::Array(
+                    items
+                        .iter()
+                        .map(|item| Value::String(item.read(cx).value().to_string()))
+                        .collect(),
+                )),
+                Editor::Text(input) => {
+                    let raw = input.read(cx).value();
+                    match draft.field.kind.as_str() {
+                        "number" if raw.trim().is_empty() => None,
+                        "number" => {
+                            let Ok(number) = serde_json::from_str::<Number>(raw.trim()) else {
+                                self.form_error =
+                                    Some(tr!("plugins.invalid_number", field = draft.field.label));
+                                cx.notify();
+                                return;
+                            };
+                            Some(Value::Number(number))
+                        }
+                        _ => Some(Value::String(raw.to_string())),
+                    }
+                }
+            };
+            if parsed != draft.original
+                && !(parsed.as_ref() == Some(&Value::String(String::new()))
+                    && draft.original.is_none())
+            {
+                values.insert(draft.field.key.clone(), parsed.unwrap_or(Value::Null));
+            }
+        }
+        if values.is_empty() && secrets.is_empty() {
+            return;
+        }
+        let mut change = Change::new(
+            t!("plugins.save_settings"),
+            [
+                "plugin".into(),
+                "config".into(),
+                "set".into(),
+                format!("--id={}", self.id),
+                "--json".into(),
+            ],
+        );
+        if !values.is_empty() {
+            let Ok(json) = serde_json::to_string(&values) else {
+                self.form_error = Some(tr!("plugins.settings_encode_error"));
+                cx.notify();
+                return;
+            };
+            change.args.push(format!("--values-json={json}"));
+        }
+        if !secrets.is_empty() {
+            let Ok(json) = serde_json::to_string(&secrets) else {
+                self.form_error = Some(tr!("plugins.settings_encode_error"));
+                cx.notify();
+                return;
+            };
+            change
+                .args
+                .push(format!("--secrets-json=@env:{NATIVE_SECRETS_ENV}"));
+            change.secrets.push(Secret {
+                variable: NATIVE_SECRETS_ENV,
+                value: json,
+            });
+        }
+        let id = self.id.clone();
+        let work = self
+            .page
+            .update(cx, |page, cx| page.apply_change(Some(id), change, cx));
+        if let Some(work) = work {
+            cx.spawn_in(window, async move |view, cx| {
+                if work.await.is_ok() {
+                    let _ = cx.update(|window, cx| {
+                        let _ = view.update(cx, |detail, cx| {
+                            if let Some(plugin) = detail.installed(cx).cloned() {
+                                // Drop submitted secret drafts as soon as the CLI confirms the save.
+                                detail.settings.clear();
+                                detail.load_config(&plugin, window, cx);
+                                detail.load_views(&plugin, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn settings_form(
         &self,
         plugin: &NativePluginSummary,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors;
+    ) -> Option<AnyElement> {
+        if plugin.manifest.settings_schema.is_empty() {
+            return None;
+        }
         let busy = is_busy(cx);
-        let plugin_id = plugin.id.clone();
-        let plugin_for_cfg = plugin.clone();
-        let cfg_snapshot = self.native.detail_config.value.clone();
-
-        let header_actions = h_flex()
-            .gap_2()
-            .child(
-                Button::new("np-detail-back")
-                    .ghost()
-                    .small()
-                    .label(t!("plugins.native_back"))
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.native.selected_id = None;
-                        cx.notify();
-                    })),
-            )
-            .when(!plugin.manifest.settings_schema.is_empty(), |row| {
-                let p = plugin_for_cfg.clone();
-                let c = cfg_snapshot.clone();
-                row.child(
-                    Button::new("np-detail-config")
-                        .secondary()
-                        .small()
-                        .label(t!("plugins.native_configure"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.open_native_config_dialog(&p, c.as_ref(), window, cx);
-                        })),
-                )
+        let colors = cx.theme().colors;
+        let plugin = plugin.clone();
+        let body = v_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .when(self.config_loading && self.settings.is_empty(), |body| {
+                body.child(Skeleton::new().h_8())
             })
-            .when(plugin.mixin_provider_id.is_some(), |row| {
-                let id = plugin_id.clone();
-                row.child(
-                    Button::new("np-detail-sync")
-                        .secondary()
+            .when_some(self.config_error.clone(), |body, error| {
+                body.child(feedback(
+                    error,
+                    colors.danger,
+                    Some(
+                        Button::new("plugin-config-retry")
+                            .small()
+                            .ghost()
+                            .label(t!("plugins.retry"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |detail, _, window, cx| {
+                                detail.load_config(&plugin, window, cx)
+                            })),
+                    ),
+                ))
+            })
+            .children(self.settings.iter().enumerate().map(|(index, draft)| {
+                let label = draft.field.label.clone();
+                let control = match &draft.editor {
+                    Editor::Text(input) => {
+                        Input::new(input).small().disabled(busy).into_any_element()
+                    }
+                    Editor::Select(state) => Select::new(state)
                         .small()
-                        .label(t!("plugins.sync"))
                         .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.apply_native(
-                                Change::new(
-                                    t!("plugins.sync"),
-                                    ["plugin", "native", "sync", &format!("--id={id}"), "--json"],
-                                ),
-                                cx,
-                            );
-                        })),
+                        .accessibility_label(label.clone())
+                        .placeholder(t!("plugins.select_value"))
+                        .into_any_element(),
+                    Editor::Boolean(value) => Switch::new(("plugin-setting", index))
+                        .small()
+                        .checked(*value)
+                        .disabled(busy)
+                        .on_change(cx.listener(move |detail, checked: &bool, _, cx| {
+                            if let Some(draft) = detail.settings.get_mut(index) {
+                                draft.editor = Editor::Boolean(*checked);
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                    Editor::StringList(items) => self
+                        .string_list_editor(index, items, busy, cx)
+                        .into_any_element(),
+                };
+                let label = if draft.field.required {
+                    tr!("plugins.required_field", field = label)
+                } else {
+                    label.into()
+                };
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child(label))
+                    .when_some(draft.field.description.clone(), |body, description| {
+                        body.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(description),
+                        )
+                    })
+                    .child(control)
+            }))
+            .when_some(self.form_error.clone(), |body, error| {
+                body.child(feedback(error, colors.danger, None))
+            })
+            .when(!self.settings.is_empty(), |body| {
+                body.child(
+                    h_flex().justify_end().child(
+                        Button::new("plugin-settings-save")
+                            .small()
+                            .primary()
+                            .label(t!("plugins.save_settings"))
+                            .disabled(busy || self.config_loading)
+                            .on_click(cx.listener(|detail, _, window, cx| {
+                                detail.save_settings(window, cx)
+                            })),
+                    ),
                 )
             });
+        Some(section(t!("plugins.settings"), None, body, cx).into_any_element())
+    }
 
-        let mut column = v_flex().gap_4().child(section(
-            format!("{} ({})", plugin.name, plugin.version),
-            None,
-            setting_row(
-                localized_desc(&plugin.description, plugin.description_zh.as_deref()),
-                Some(plugin.source.clone().into()),
-                header_actions,
-                cx,
-            ),
-            cx,
-        ));
+    fn string_list_editor(
+        &self,
+        field_index: usize,
+        items: &[Entity<InputState>],
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .children(items.iter().enumerate().map(|(item_index, input)| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(input).small().disabled(busy)),
+                    )
+                    .child(
+                        Button::new(("plugin-list-remove", input.entity_id()))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Minus)
+                            .tooltip(t!("plugins.remove_item"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |detail, _, _, cx| {
+                                if let Some(SettingDraft {
+                                    editor: Editor::StringList(items),
+                                    ..
+                                }) = detail.settings.get_mut(field_index)
+                                    && item_index < items.len()
+                                {
+                                    items.remove(item_index);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+            .child(
+                h_flex().child(
+                    Button::new(("plugin-list-add", field_index))
+                        .small()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label(t!("plugins.add_item"))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |detail, _, window, cx| {
+                            if let Some(SettingDraft {
+                                editor: Editor::StringList(items),
+                                ..
+                            }) = detail.settings.get_mut(field_index)
+                            {
+                                items.push(cx.new(|cx| InputState::new(window, cx)));
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
+    }
 
-        if let Some(view) = &self.native.detail_view.value {
-            column = column.child(render_ui_view(view, cx));
-        } else if let Some(error) = &self.native.detail_view.error {
-            column = column.child(
-                div()
-                    .text_sm()
-                    .text_color(colors.danger)
-                    .child(error.clone()),
-            );
+    fn render_actions(
+        &self,
+        plugin: &NativePluginSummary,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let busy = is_busy(cx);
+        let id = self.id.clone();
+        let name = plugin.name.clone();
+        let state_command = if plugin.enabled { "disable" } else { "enable" };
+        let state_label = if plugin.enabled {
+            tr!("plugins.disable")
         } else {
-            column = column.child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("plugins.loading")),
-            );
-        }
+            tr!("plugins.enable")
+        };
+        let colors = cx.theme().colors;
+        let pending = self
+            .page
+            .read(cx)
+            .running
+            .as_ref()
+            .and_then(Option::as_deref)
+            == Some(self.id.as_str());
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .when_some(plugin.mixin_provider_id.clone(), |actions, provider_id| {
+                actions.child(
+                    Button::new("plugin-open-provider")
+                        .small()
+                        .ghost()
+                        .label(t!("plugins.open_provider"))
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            Console::open_provider(provider_id.clone(), cx);
+                        }),
+                )
+            })
+            .child(
+                Button::new("plugin-enable-state")
+                    .outline()
+                    .small()
+                    .label(state_label.clone())
+                    .disabled(busy)
+                    .on_click(cx.listener(move |detail, _, _, cx| {
+                        detail.run(
+                            plugin_change(state_label.clone(), state_command, &detail.id),
+                            cx,
+                        )
+                    })),
+            )
+            .when(
+                plugin.mixin_provider_id.is_some() && plugin.enabled,
+                |actions| {
+                    actions.child(
+                        Button::new("plugin-sync")
+                            .outline()
+                            .small()
+                            .label(t!("plugins.sync"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|detail, _, _, cx| {
+                                detail
+                                    .run(plugin_change(t!("plugins.sync"), "sync", &detail.id), cx)
+                            })),
+                    )
+                },
+            )
+            .child(
+                Button::new("plugin-remove")
+                    .danger()
+                    .small()
+                    .label(t!("plugins.remove"))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |detail, _, window, cx| {
+                        let weak = detail.page.downgrade();
+                        let id = id.clone();
+                        let title = tr!("plugins.remove_title", name = name);
+                        window.open_alert_dialog(cx, move |dialog, _, _| {
+                            let weak = weak.clone();
+                            let id = id.clone();
+                            dialog
+                                .title(title.clone())
+                                .description(tr!("plugins.remove_confirm"))
+                                .confirm()
+                                .ok_text(t!("plugins.remove"))
+                                .ok_variant(ButtonVariant::Danger)
+                                .cancel_text(t!("common.cancel"))
+                                .on_ok(move |_, _, cx| {
+                                    let _ = weak.update(cx, |page, cx| {
+                                        page.run_change(
+                                            Some(id.clone()),
+                                            plugin_change(t!("plugins.remove"), "remove", &id),
+                                            cx,
+                                        );
+                                    });
+                                    true
+                                })
+                        });
+                    })),
+            )
+            .when(pending, |actions| {
+                actions.child(pill(t!("plugins.working"), colors.primary))
+            })
+    }
 
-        let simple_actions: Vec<_> = plugin
+    fn plugin_actions(
+        &self,
+        plugin: &NativePluginSummary,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let busy = is_busy(cx) || !plugin.enabled;
+        let action_buttons = plugin
             .manifest
             .ui
             .actions
             .iter()
-            .filter(|a| !a.requires_target_model)
-            .cloned()
-            .collect();
-        if !simple_actions.is_empty() {
-            let row = h_flex().flex_wrap().gap_2().px_4().py_3().children(
-                simple_actions.into_iter().map(|act| {
-                    let id = plugin.id.clone();
-                    let act_id = act.id.clone();
-                    let label = act.label.clone();
-                    Button::new(SharedString::from(format!("np-act-{}", act.id)))
-                        .small()
-                        .when(act.primary, ButtonVariants::primary)
-                        .when(!act.primary, ButtonVariants::secondary)
-                        .label(act.label)
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.apply_native(
-                                Change::new(
-                                    label.clone(),
-                                    [
-                                        "plugin",
-                                        "native",
-                                        "action",
-                                        &format!("--id={id}"),
-                                        &format!("--action={act_id}"),
-                                        "--json",
-                                    ],
-                                ),
-                                cx,
-                            );
-                        }))
-                }),
-            );
-            column = column.child(section(t!("plugins.native_actions_section"), None, row, cx));
+            .filter(|action| !action.requires_target_model);
+        if action_buttons.clone().next().is_none() {
+            return None;
         }
-
-        if plugin
-            .manifest
-            .capabilities
-            .probe
-            .as_ref()
-            .is_some_and(|p| p.enabled)
-        {
-            column = column.child(self.render_probe_targets(&plugin.id, cx));
-        }
-        column.into_any_element()
-    }
-
-    fn render_probe_targets(&self, plugin_id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let busy = is_busy(cx);
-        let providers = Store::global(cx)
-            .read(cx)
-            .providers
-            .value
-            .as_ref()
-            .map(|list| list.providers.clone())
-            .unwrap_or_default();
-        let mut targets = Vec::new();
-        for provider in providers {
-            if !provider.enabled {
-                continue;
-            }
-            for model in provider.selected_models.iter().take(4) {
-                targets.push((
-                    provider.id.clone(),
-                    provider.display_name.clone(),
-                    model.clone(),
-                ));
-            }
-        }
-        let body =
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .px_4()
-                .py_3()
-                .children(targets.into_iter().take(12).map(|(pid, display, model)| {
-                    let plug = plugin_id.to_owned();
-                    let p_arg = pid.clone();
-                    let m_arg = model.clone();
-                    Button::new(SharedString::from(format!("np-probe-{pid}-{model}")))
-                        .small()
-                        .secondary()
-                        .label(format!("{display} / {model}"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, _, cx| {
-                            page.apply_native(
-                                Change::new(
-                                    t!("plugins.native_run_probe"),
-                                    [
-                                        "plugin",
-                                        "native",
-                                        "probe",
-                                        &format!("--id={plug}"),
-                                        &format!("--provider={p_arg}"),
-                                        &format!("--model={m_arg}"),
-                                        "--json",
-                                    ],
-                                ),
-                                cx,
-                            );
-                        }))
-                }));
-        section(t!("plugins.native_run_probe"), None, body, cx).into_any_element()
-    }
-
-    fn open_native_config_dialog(
-        &self,
-        plugin: &NativePluginSummary,
-        cfg: Option<&NativePluginConfigView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut field_inputs = Vec::new();
-        for field in &plugin.manifest.settings_schema {
-            let is_secret = field.kind == "secret";
-            let configured = cfg.is_some_and(|c| c.configured_secrets.contains(&field.key));
-            let initial = if is_secret {
-                String::new()
-            } else {
-                cfg.and_then(|c| c.values.get(&field.key))
-                    .or(field.default.as_ref())
-                    .map(value_to_input_text)
-                    .unwrap_or_default()
-            };
-            let placeholder = if is_secret && configured {
-                t!("plugins.native_secret_configured").to_string()
-            } else {
-                field.placeholder.clone().unwrap_or_default()
-            };
-            let state = cx.new(|cx| {
-                let mut st = InputState::new(window, cx).placeholder(placeholder);
-                if !initial.is_empty() {
-                    st.set_value(initial, window, cx);
-                }
-                st
-            });
-            field_inputs.push((field.clone(), state));
-        }
-
-        let view = cx.weak_entity();
-        let plugin_id = plugin.id.clone();
-        let title = format!("{} \u{b7} {}", plugin.name, t!("plugins.native_configure"));
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let colors = cx.theme().colors;
-            let form = v_flex()
-                .gap_3()
-                .children(field_inputs.iter().map(|(f, st)| {
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_sm().font_medium().child(f.label.clone()))
-                        .when_some(f.description.clone(), |el, desc| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(desc),
-                            )
-                        })
-                        .child(Input::new(st).small())
-                }));
-            let save_inputs = field_inputs.clone();
-            let save_view = view.clone();
-            let save_id = plugin_id.clone();
-            let save_btn = Button::new("np-cfg-save")
-                .primary()
+        let body = v_flex().children(action_buttons.enumerate().map(|(index, action)| {
+            let args = vec![
+                "plugin".into(),
+                "action".into(),
+                format!("--id={}", self.id),
+                format!("--action={}", action.id),
+                "--json".into(),
+            ];
+            let label = action.label.clone();
+            let dangerous = action.dangerous;
+            let button = Button::new(("plugin-custom-action", index))
                 .small()
-                .label(t!("plugins.native_save_settings"))
-                .on_click(move |_, window, cx| {
-                    let mut values = BTreeMap::new();
-                    let mut secrets: BTreeMap<String, String> = BTreeMap::new();
-                    for (field, st) in &save_inputs {
-                        let raw = st.read(cx).value().trim().to_owned();
-                        if field.kind == "secret" {
-                            if !raw.is_empty() {
-                                secrets.insert(field.key.clone(), raw);
-                            }
-                            continue;
-                        }
-                        if let Some(parsed) = parse_input_value(&field.kind, &raw) {
-                            values.insert(field.key.clone(), parsed);
-                        }
-                    }
-                    let mut args = vec![
-                        "plugin".to_owned(),
-                        "native".to_owned(),
-                        "config".to_owned(),
-                        "set".to_owned(),
-                        format!("--id={save_id}"),
-                        "--json".to_owned(),
-                    ];
-                    if !values.is_empty()
-                        && let Ok(vjson) = serde_json::to_string(&values)
-                    {
-                        args.push(format!("--values-json={vjson}"));
-                    }
-                    let mut change = Change::new(t!("plugins.native_save_settings"), args);
-                    if !secrets.is_empty()
-                        && let Ok(sjson) = serde_json::to_string(&secrets)
-                    {
-                        change
-                            .args
-                            .push(format!("--secrets-json=@env:{NATIVE_SECRETS_ENV}"));
-                        change.secrets.push(Secret {
-                            variable: NATIVE_SECRETS_ENV,
-                            value: sjson,
+                .when(dangerous, |button| button.danger())
+                .when(!dangerous && action.primary, |button| button.primary())
+                .label(label.clone())
+                .disabled(busy)
+                .on_click(cx.listener(move |detail, _, window, cx| {
+                    if dangerous {
+                        let weak = cx.weak_entity();
+                        let action_label = label.clone();
+                        let args = args.clone();
+                        window.open_alert_dialog(cx, move |dialog, _, _| {
+                            let weak = weak.clone();
+                            let args = args.clone();
+                            let action_label = action_label.clone();
+                            dialog
+                                .title(action_label.clone())
+                                .description(tr!("plugins.action_confirm"))
+                                .confirm()
+                                .ok_text(action_label.clone())
+                                .ok_variant(ButtonVariant::Danger)
+                                .cancel_text(t!("common.cancel"))
+                                .on_ok(move |_, _, cx| {
+                                    let _ = weak.update(cx, |detail, cx| {
+                                        detail.run_action(
+                                            Change::new(action_label.clone(), args.clone()),
+                                            cx,
+                                        )
+                                    });
+                                    true
+                                })
                         });
+                    } else {
+                        detail.run_action(Change::new(label.clone(), args.clone()), cx);
                     }
-                    window.close_dialog(cx);
-                    let _ = save_view.update(cx, |page, cx| page.apply_native(change, cx));
-                });
-            dialog.title(title.clone()).w(px(520.0)).child(
-                v_flex()
-                    .gap_4()
-                    .child(form)
-                    .child(h_flex().justify_end().child(save_btn)),
-            )
-        });
+                }));
+            v_flex()
+                .when(index > 0, |row| row.child(row_divider(cx)))
+                .child(setting_row(
+                    action.label.clone(),
+                    action.description.clone().map(Into::into),
+                    button,
+                    cx,
+                ))
+        }));
+        Some(section(t!("plugins.actions"), None, body, cx).into_any_element())
     }
-}
 
-fn render_native_runtime(status: &NativePluginStatus, cx: &App) -> AnyElement {
-    let body = v_flex()
-        .child(setting_row(
-            t!("plugins.native_market_url"),
-            Some(status.market_url.clone().into()),
-            div(),
-            cx,
-        ))
-        .child(row_divider(cx))
-        .child(setting_row(
-            t!("plugins.node_version"),
-            Some(
-                status
-                    .node_version
-                    .clone()
-                    .unwrap_or_else(|| t!("plugins.node_missing").to_string())
-                    .into(),
-            ),
-            pill(
-                format!("{}", status.plugins.len()),
-                cx.theme().colors.primary,
-            ),
-            cx,
-        ));
-    section(t!("plugins.native_runtime_section"), None, body, cx).into_any_element()
-}
+    fn render_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = !self.probe_provider.read(cx).value().trim().is_empty()
+            && !self.probe_model.read(cx).value().trim().is_empty();
+        let body = h_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.probe_provider)
+                        .small()
+                        .disabled(is_busy(cx)),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.probe_model).small().disabled(is_busy(cx))),
+            )
+            .child(
+                Button::new("plugin-run-probe")
+                    .outline()
+                    .small()
+                    .label(t!("plugins.run_probe"))
+                    .disabled(!ready || is_busy(cx))
+                    .on_click(cx.listener(|detail, _, _, cx| {
+                        let provider = detail.probe_provider.read(cx).value();
+                        let model = detail.probe_model.read(cx).value();
+                        detail.run_action(
+                            Change::new(
+                                t!("plugins.run_probe"),
+                                [
+                                    "plugin".into(),
+                                    "probe".into(),
+                                    format!("--id={}", detail.id),
+                                    format!("--provider={}", provider.trim()),
+                                    format!("--model={}", model.trim()),
+                                    "--json".into(),
+                                ],
+                            ),
+                            cx,
+                        );
+                    })),
+            );
+        section(t!("plugins.probe"), None, body, cx)
+    }
 
-fn render_native_health(health: &[NativeHealthRecord], cx: &App) -> AnyElement {
-    let colors = cx.theme().colors;
-    if health.is_empty() {
-        return section(
-            t!("plugins.native_health_section"),
-            None,
+    fn render_health(&self, cx: &App) -> impl IntoElement {
+        let page = self.page.read(cx);
+        let colors = cx.theme().colors;
+        let mut records: Vec<_> = page.health(&self.id).collect();
+        records.sort_by_key(|record| std::cmp::Reverse(record.updated_at_ms));
+        let body = if records.is_empty() {
             div()
                 .px_4()
                 .py_3()
                 .text_sm()
                 .text_color(colors.muted_foreground)
-                .child(t!("plugins.native_no_health")),
-            cx,
-        )
-        .into_any_element();
+                .child(t!("plugins.no_health"))
+                .into_any_element()
+        } else {
+            v_flex()
+                .children(records.into_iter().enumerate().map(|(index, record)| {
+                    let summary = record.fingerprint_score.map_or_else(
+                        || record.summary.clone(),
+                        |score| {
+                            t!(
+                                "plugins.health_score",
+                                summary = record.summary,
+                                score = format!("{score:.0}")
+                            )
+                            .into_owned()
+                        },
+                    );
+                    v_flex()
+                        .when(index > 0, |row| row.child(row_divider(cx)))
+                        .child(
+                            v_flex()
+                                .px_4()
+                                .py_2()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(format!(
+                                                    "{}/{}",
+                                                    record.provider_id, record.model_id
+                                                )),
+                                        )
+                                        .child(health_badge(&record.status, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(summary),
+                                ),
+                        )
+                }))
+                .into_any_element()
+        };
+        section(t!("plugins.health"), None, body, cx)
     }
-    let mut list = v_flex();
-    for (idx, item) in health.iter().enumerate() {
-        if idx > 0 {
-            list = list.child(row_divider(cx));
+}
+
+impl Render for PluginDetail {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let installed = self.installed(cx).cloned();
+        let page = self.page.read(cx);
+        let market = page
+            .market_entry(&self.id, cx)
+            .cloned()
+            .or_else(|| self.market.clone());
+        let colors = cx.theme().colors;
+        let mut body = v_flex().w_full().gap_4();
+        if let Some((name, en, zh, version, kinds, runtime, author, homepage)) = installed
+            .as_ref()
+            .map(|plugin| {
+                (
+                    plugin.name.as_str(),
+                    plugin.description.as_str(),
+                    plugin.description_zh.as_deref(),
+                    plugin.version.as_str(),
+                    plugin.kinds.as_slice(),
+                    plugin.runtime.as_str(),
+                    plugin.manifest.author.as_deref(),
+                    plugin.manifest.homepage.as_deref(),
+                )
+            })
+            .or_else(|| {
+                market.as_ref().map(|entry| {
+                    (
+                        entry.name.as_str(),
+                        entry.description.as_str(),
+                        entry.description_zh.as_deref(),
+                        entry.version.as_str(),
+                        entry.kinds.as_slice(),
+                        entry.runtime.as_str(),
+                        entry.author.as_deref(),
+                        entry.homepage.as_deref(),
+                    )
+                })
+            })
+        {
+            let version = if installed.is_some() {
+                tr!("plugins.version_installed", version = version)
+            } else {
+                tr!("plugins.version_available", version = version)
+            };
+            let meta = author.map_or_else(
+                || self.id.clone(),
+                |author| format!("{author} \u{b7} {}", self.id),
+            );
+            body = body.child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(letter_logo_tile(name, cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .truncate()
+                                            .child(meta),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(pill(version, colors.muted_foreground))
+                                            .when_some(
+                                                market.as_ref().filter(|entry| {
+                                                    installed.as_ref().is_some_and(|plugin| {
+                                                        entry.version != plugin.version
+                                                    })
+                                                }),
+                                                |row, entry| {
+                                                    row.child(pill(
+                                                        t!(
+                                                            "plugins.version_available",
+                                                            version = entry.version
+                                                        ),
+                                                        colors.primary,
+                                                    ))
+                                                },
+                                            ),
+                                    ),
+                            )
+                            .when_some(
+                                homepage.filter(|url| {
+                                    url.starts_with("https://") || url.starts_with("http://")
+                                }),
+                                |header, url| {
+                                    let url = url.to_owned();
+                                    header.child(
+                                        Button::new("plugin-homepage")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ExternalLink)
+                                            .label(t!("plugins.homepage"))
+                                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(div().text_sm().child(localized_desc(en, zh)))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(pill(runtime_label(runtime), colors.muted_foreground))
+                            .children(
+                                kinds
+                                    .iter()
+                                    .map(|kind| pill(kind_label(kind), colors.primary)),
+                            ),
+                    ),
+            );
+        } else if page.status.loading || page.market.loading {
+            body = body.child(Skeleton::new().h_10());
+        } else {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(t!("plugins.unavailable")),
+            );
         }
-        let color = match item.status.as_str() {
-            "healthy" => colors.success,
-            "degraded" | "rate_limited" => colors.warning,
-            _ => colors.danger,
-        };
-        let detail = match item.fingerprint_score {
-            Some(score) => format!(
-                "{} \u{b7} score {score:.0} \u{b7} {}",
-                item.plugin_id, item.summary
-            ),
-            None => format!("{} \u{b7} {}", item.plugin_id, item.summary),
-        };
-        list = list.child(setting_row(
-            format!("{}/{}", item.provider_id, item.model_id),
-            Some(detail.into()),
-            pill(item.status.clone(), color),
-            cx,
-        ));
+        let error = page.change_error(Some(self.id.clone()), self.page.downgrade(), cx);
+        let market_action = market.as_ref().and_then(|entry| match installed.as_ref() {
+            Some(plugin) if crate::updater::is_newer(&entry.version, &plugin.version) => {
+                Some(CardAction::Update)
+            }
+            None if matches!(page.card_action(entry), CardAction::Install) => {
+                Some(CardAction::Install)
+            }
+            _ => None,
+        });
+        if let Some(error) = error {
+            body = body.child(error);
+        }
+        if let Some(action) = market_action {
+            let pending = self
+                .page
+                .read(cx)
+                .running
+                .as_ref()
+                .and_then(Option::as_deref)
+                == Some(self.id.as_str());
+            body = body.child(
+                h_flex().justify_end().child(
+                    Button::new("plugin-detail-install")
+                        .primary()
+                        .small()
+                        .label(if pending {
+                            tr!("plugins.working")
+                        } else {
+                            action.label()
+                        })
+                        .loading(pending)
+                        .disabled(is_busy(cx))
+                        .on_click(cx.listener(move |detail, _, _, cx| {
+                            detail.run(
+                                Change::new(
+                                    action.label(),
+                                    [
+                                        "plugin".into(),
+                                        "install".into(),
+                                        format!("--source={}", detail.id),
+                                        "--json".into(),
+                                    ],
+                                ),
+                                cx,
+                            );
+                        })),
+                ),
+            );
+        }
+        if let Some(plugin) = installed {
+            body = body
+                .child(self.render_actions(&plugin, cx))
+                .children(self.settings_form(&plugin, cx))
+                .children(self.plugin_actions(&plugin, cx))
+                .when(
+                    plugin.enabled
+                        && plugin
+                            .manifest
+                            .capabilities
+                            .probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.enabled),
+                    |body| body.child(self.render_probe(cx)),
+                )
+                .when_some(self.action_result.as_ref(), |body, action| {
+                    body.child(feedback(
+                        action.message.clone().into(),
+                        colors.success,
+                        None,
+                    ))
+                    .children(action.view.as_ref().map(|view| render_ui_view(view, cx)))
+                });
+            if plugin.enabled {
+                let view_error = self.view.error.clone().or_else(|| self.quota.error.clone());
+                body = body
+                    .when(self.view.loading && self.view.value.is_none(), |body| {
+                        body.child(Skeleton::new().h_10())
+                    })
+                    .when_some(view_error, |body, error| {
+                        let plugin = plugin.clone();
+                        body.child(feedback(
+                            error,
+                            colors.danger,
+                            Some(
+                                Button::new("plugin-view-retry")
+                                    .small()
+                                    .ghost()
+                                    .label(t!("plugins.retry"))
+                                    .disabled(self.view.loading || self.quota.loading)
+                                    .on_click(cx.listener(move |detail, _, _, cx| {
+                                        detail.load_views(&plugin, cx)
+                                    })),
+                            ),
+                        ))
+                    })
+                    .children(
+                        self.view
+                            .value
+                            .as_ref()
+                            .map(|view| render_ui_view(view, cx)),
+                    )
+                    .children(self.quota.value.as_ref().map(|view| {
+                        section(
+                            t!("plugins.quota"),
+                            None,
+                            div().px_4().py_3().child(render_ui_view(view, cx)),
+                            cx,
+                        )
+                    }));
+            }
+            body = body.child(self.render_health(cx));
+        }
+        div()
+            .id("plugin-details-scroll")
+            .w_full()
+            .max_h(window.viewport_size().height - px(170.0))
+            .overflow_y_scroll()
+            .pr_1()
+            .child(body)
     }
-    section(t!("plugins.native_health_section"), None, list, cx).into_any_element()
 }
 
-fn localized_desc(en: &str, zh: Option<&str>) -> String {
-    if rust_i18n::locale().starts_with("zh")
-        && let Some(zh) = zh
-        && !zh.is_empty()
-    {
-        return zh.to_owned();
-    }
-    en.to_owned()
-}
-
-fn runtime_badge_label(runtime: &str) -> String {
-    if runtime == "declarative" {
-        t!("plugins.native_pure_rust").to_string()
-    } else {
-        "Node.js".to_owned()
-    }
-}
-
-fn value_to_input_text(value: &serde_json::Value) -> String {
+fn value_to_text(value: &Value) -> String {
     match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
+        Value::String(value) => value.clone(),
+        Value::Number(value) => value.to_string(),
         _ => String::new(),
-    }
-}
-
-fn parse_input_value(kind: &str, raw: &str) -> Option<serde_json::Value> {
-    match kind {
-        "boolean" => Some(serde_json::Value::Bool(matches!(
-            raw.to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        ))),
-        "number" => raw
-            .parse::<f64>()
-            .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(serde_json::Value::Number),
-        "string_list" => {
-            let list: Vec<serde_json::Value> = raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| serde_json::Value::String(s.to_owned()))
-                .collect();
-            Some(serde_json::Value::Array(list))
-        }
-        _ => Some(serde_json::Value::String(raw.to_owned())),
     }
 }

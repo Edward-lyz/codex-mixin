@@ -23,8 +23,6 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "structured_errors": true,
             "login_stdio": true,
             "agent_management": true,
-            "pi_plugins": true,
-            "pi_plugin_events": true,
             "native_plugins": true,
             "provider_oauth_login": true,
             // The default ChatGPT account is an ordinary provider instance; the

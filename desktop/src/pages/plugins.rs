@@ -1,294 +1,183 @@
-//! Manages the Pi packages and provider accounts exposed by the CLI.
+//! Discovery and management for plugins exposed by the CLI.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, BoxShadow, Context, ElementId, Entity, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    point, prelude::FluentBuilder as _, px, uniform_list,
 };
 use rust_i18n::t;
 
 use super::{is_busy, placeholder};
-use crate::console::Console;
+use crate::cli::{CliError, CliResult};
+use crate::console::{SHEET_INSET, SIDEBAR_WIDTH};
 use crate::model::{
-    MarketPackage, PluginAuthStatus, PluginCommand, PluginData, PluginInfo, PluginProvider,
-    PluginStatus,
+    NativeActionResult, NativeHealthRecord, NativeMarketEntry, NativePluginConfigView,
+    NativePluginStatus, NativePluginSummary,
 };
-use crate::store::{Change, Snapshot, Store, plugin_data, query};
+use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
-use crate::widgets::{Segmented, page_header, pill, row_divider, section, setting_row};
+use crate::widgets::{Segmented, letter_logo_tile, page_header, pill};
 
-mod interaction;
 mod native;
 
-use interaction::is_web_url;
-pub(super) use interaction::{
-    PluginCommandRun, open_plugin_command_dialog, open_plugin_login_dialog, render_command_output,
-};
-use native::NativePluginsState;
+const CARD_MIN_WIDTH: f32 = 262.0;
+const CARD_GAP: f32 = 10.0;
+const SEARCH_DELAY: Duration = Duration::from_millis(350);
+const KINDS: [&str; 6] = [
+    "provider",
+    "middleware",
+    "observer",
+    "probe",
+    "agent",
+    "tools",
+];
 
-const COMMAND_HISTORY_LIMIT: usize = 5;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Discover,
+    Installed,
+}
 
-pub(super) fn plugin_auth_badge(status: PluginAuthStatus, cx: &App) -> impl IntoElement {
-    let colors = cx.theme().colors;
-    let (label, color) = match status {
-        PluginAuthStatus::Configured => (t!("plugins.signed_in"), colors.success),
-        PluginAuthStatus::NotConfigured => (t!("plugins.not_signed_in"), colors.muted_foreground),
-        PluginAuthStatus::PluginManaged => (t!("plugins.auth_managed"), colors.primary),
-        PluginAuthStatus::Unknown => (t!("plugins.auth_unknown"), colors.muted_foreground),
-    };
-    pill(label, color)
+impl Global for Tab {}
+
+struct FailedChange {
+    error: SharedString,
+    retry: Option<Change>,
+}
+
+enum CardAction {
+    Install,
+    Enable,
+    Configure,
+    Update,
+    Installed,
+}
+
+impl CardAction {
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Install => tr!("plugins.install"),
+            Self::Enable => tr!("plugins.enable"),
+            Self::Configure => tr!("plugins.configure"),
+            Self::Update => tr!("plugins.update"),
+            Self::Installed => tr!("plugins.installed"),
+        }
+    }
 }
 
 pub struct PluginsPage {
-    native: NativePluginsState,
-    show_pi_compat: bool,
-    status: Snapshot<PluginData>,
-    market: Snapshot<Vec<MarketPackage>>,
+    tab: Tab,
+    status: Snapshot<NativePluginStatus>,
+    market: Snapshot<Vec<NativeMarketEntry>>,
+    market_search: Snapshot<(String, Vec<NativeMarketEntry>)>,
+    market_search_request: Option<String>,
+    market_search_error: Option<String>,
     search: Entity<InputState>,
-    registry_input: Entity<InputState>,
-    auto_upgrade_in_progress: bool,
-    auto_upgrade_failures: u8,
-    auto_upgrade_target: Option<(String, String)>,
-    market_query: String,
-    show_installed: bool,
-    selected_package: Option<String>,
-    overview: Snapshot<PluginInfo>,
-    overview_task: Option<gpui_kit::Task<()>>,
-    command_history: VecDeque<Entity<PluginCommandRun>>,
+    search_delay: Option<Task<()>>,
+    kind: Entity<SelectState<SearchableVec<SharedString>>>,
+    kind_index: usize,
+    source: Entity<InputState>,
+    direct_install_open: bool,
+    credential_checks: BTreeMap<String, bool>,
+    credential_task: Option<Task<()>>,
+    running: Option<Option<String>>,
+    changes: BTreeMap<Option<String>, FailedChange>,
     _subscriptions: Vec<Subscription>,
-}
-
-pub fn normalize_pkg_source(spec: &str) -> String {
-    let trimmed = spec.trim();
-    if trimmed.starts_with("npm:") {
-        trimmed.to_owned()
-    } else {
-        format!("npm:{trimmed}")
-    }
-}
-
-fn strip_npm_prefix(spec: &str) -> &str {
-    spec.strip_prefix("npm:").unwrap_or(spec)
-}
-
-fn looks_like_npm_spec(input: &str) -> bool {
-    let raw = strip_npm_prefix(input.trim());
-    if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let name = raw
-        .get(1..)
-        .and_then(|rest| rest.find('@'))
-        .map_or(raw, |idx| &raw[..idx + 1]);
-    if let Some(stripped) = name.strip_prefix('@') {
-        let Some((scope, pkg)) = stripped.split_once('/') else {
-            return false;
-        };
-        valid_npm_segment(scope) && valid_npm_segment(pkg)
-    } else {
-        valid_npm_segment(name) && (name.contains('-') || input.trim().starts_with("npm:"))
-    }
-}
-
-fn valid_npm_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && !seg.starts_with('.')
-        && !seg.starts_with('_')
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b))
 }
 
 impl PluginsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.search_hint")));
-        let registry_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.registry_hint")));
+        let source =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.source_hint")));
+        let kind = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(
+                    std::iter::once(tr!("plugins.all_kinds"))
+                        .chain(KINDS.into_iter().map(kind_label))
+                        .collect::<Vec<_>>(),
+                ),
+                Some(gpui_kit::component::IndexPath::default()),
+                window,
+                cx,
+            )
+        });
         let search_subscription = cx.subscribe(&search, |page, _, event, cx| match event {
-            InputEvent::PressEnter { .. } => page.search(cx),
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => page.search_changed(cx),
+            InputEvent::PressEnter { .. } => {
+                page.search_delay = None;
+                page.search_market(cx);
+            }
             _ => {}
         });
+        let kind_subscription = cx.subscribe(&kind, |page, state, _: &SelectEvent<_>, cx| {
+            page.kind_index = state
+                .read(cx)
+                .selected_index(cx)
+                .map_or(0, |index| index.row);
+            cx.notify();
+        });
+        let source_subscription = cx.subscribe(&source, |_, _, _: &InputEvent, cx| cx.notify());
         let store_subscription = cx.observe(&Store::global(cx), |_, _, cx| cx.notify());
-        let (native, native_search_subscription) = NativePluginsState::new(window, cx);
         let mut page = Self {
-            native,
-            show_pi_compat: false,
+            tab: cx.try_global::<Tab>().copied().unwrap_or_default(),
             status: Snapshot::default(),
             market: Snapshot::default(),
+            market_search: Snapshot::default(),
+            market_search_request: None,
+            market_search_error: None,
             search,
-            registry_input,
-            auto_upgrade_in_progress: false,
-            auto_upgrade_failures: 0,
-            auto_upgrade_target: None,
-            market_query: String::new(),
-            show_installed: false,
-            selected_package: None,
-            overview: Snapshot::default(),
-            overview_task: None,
-            command_history: VecDeque::new(),
+            search_delay: None,
+            kind,
+            kind_index: 0,
+            source,
+            direct_install_open: false,
+            credential_checks: BTreeMap::new(),
+            credential_task: None,
+            running: None,
+            changes: BTreeMap::new(),
             _subscriptions: vec![
                 search_subscription,
+                kind_subscription,
+                source_subscription,
                 store_subscription,
-                native_search_subscription,
             ],
         };
-        page.reload_native_status(cx);
-        page.load_native_market(cx);
         page.reload_status(cx);
         page.load_market(cx);
-        cx.spawn(async move |page, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(15 * 60))
-                    .await;
-                if page.update(cx, |page, cx| page.reload_status(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         page
-    }
-
-    pub fn open_package_detail(
-        &mut self,
-        package: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let package = normalize_pkg_source(package);
-        if self.selected_package.as_ref() == Some(&package) {
-            return;
-        }
-        self.show_installed = true;
-        self.selected_package = Some(package.clone());
-        self.load_overview(cx);
-        let view = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let body = view
-                .update(cx, |page, cx| {
-                    match (&page.status.value, page.selected_package.as_deref()) {
-                        (Some(data), Some(selected)) if selected == package => {
-                            page.package_detail(&package, data, cx).into_any_element()
-                        }
-                        _ => div()
-                            .text_sm()
-                            .text_color(cx.theme().colors.muted_foreground)
-                            .child(page.status.error.clone().unwrap_or_else(|| {
-                                if page.status.loading {
-                                    tr!("plugins.loading")
-                                } else {
-                                    tr!("plugins.none_installed")
-                                }
-                            }))
-                            .into_any_element(),
-                    }
-                })
-                .ok();
-            let view = view.clone();
-            let selection = package.clone();
-            dialog
-                .title(strip_npm_prefix(&package).to_owned())
-                .w(px(720.0))
-                .children(body)
-                .on_close(move |_, _, cx| {
-                    let _ = view.update(cx, |page, cx| {
-                        if page.selected_package.as_ref() == Some(&selection) {
-                            page.selected_package = None;
-                            page.overview_task = None;
-                            cx.notify();
-                        }
-                    });
-                })
-        });
-        cx.notify();
-    }
-
-    fn load_overview(&mut self, cx: &mut Context<Self>) {
-        self.overview = Snapshot::default();
-        self.overview_task = None;
-        let Some(package) = self.selected_package.as_ref() else {
-            return;
-        };
-        self.overview.begin();
-        let task = query::<PluginInfo>(
-            vec![
-                "plugin".into(),
-                "info".into(),
-                format!("--spec={package}"),
-                "--json".into(),
-            ],
-            cx,
-        );
-        self.overview_task = Some(cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |page, cx| {
-                page.overview.finish(result);
-                cx.notify();
-            });
-        }));
     }
 
     pub fn reload_status(&mut self, cx: &mut Context<Self>) {
         if !self.status.begin() {
             return;
         }
-        let task = plugin_data(cx);
+        let work = query(
+            ["plugin", "status", "--json"].map(str::to_owned).to_vec(),
+            cx,
+        );
         cx.spawn(async move |view, cx| {
-            let result = task.await;
+            let result = work.await;
+            let success = result.is_ok();
             let _ = view.update(cx, |page, cx| {
                 if page.status.finish(result) {
                     page.reload_status(cx);
-                }
-                let target = page.status.value.as_ref().and_then(|data| {
-                    data.status
-                        .latest_pi_version
-                        .as_ref()
-                        .map(|version| (data.status.npm_registry.clone(), version.clone()))
-                });
-                if target.is_some() && target != page.auto_upgrade_target {
-                    page.auto_upgrade_target = target;
-                    page.auto_upgrade_failures = 0;
-                }
-                if !page.auto_upgrade_in_progress
-                    && page.auto_upgrade_failures < 3
-                    && !is_busy(cx)
-                    && page.status.value.as_ref().is_some_and(|data| {
-                        data.status.node_available && data.status.pi_update_available
-                    })
-                {
-                    page.auto_upgrade_in_progress = true;
-                    page.apply(
-                        Change::new(
-                            t!("plugins.upgrade_runtime"),
-                            ["plugin", "upgrade-runtime", "--if-outdated", "--json"],
-                        ),
-                        cx,
-                    );
-                }
-                if let Some(selected) = page.selected_package.as_deref()
-                    && let Some(data) = &page.status.value
-                    && !data
-                        .status
-                        .installed_packages
-                        .iter()
-                        .any(|pkg| pkg == selected)
-                {
-                    page.selected_package = None;
-                    page.overview_task = None;
+                } else if success {
+                    page.check_credentials(cx);
                 }
                 cx.notify();
             });
@@ -297,21 +186,57 @@ impl PluginsPage {
         cx.notify();
     }
 
+    fn check_credentials(&mut self, cx: &mut Context<Self>) {
+        let checks: Vec<_> = self
+            .installed()
+            .iter()
+            .filter_map(|plugin| {
+                let keys: Vec<_> = plugin
+                    .manifest
+                    .settings_schema
+                    .iter()
+                    .filter(|field| field.kind == "secret" && field.required)
+                    .map(|field| field.key.clone())
+                    .collect();
+                (!keys.is_empty()).then(|| (plugin.id.clone(), keys))
+            })
+            .collect();
+        let ids: BTreeSet<_> = checks.iter().map(|(id, _)| id.as_str()).collect();
+        self.credential_checks
+            .retain(|id, _| ids.contains(id.as_str()));
+        self.credential_task = Some(cx.spawn(async move |view, cx| {
+            for (id, keys) in checks {
+                let work = cx.update(|cx| config_query(&id, cx));
+                let result = work.await;
+                let updated = view.update(cx, |page, cx| {
+                    if let Ok(config) = result {
+                        page.credential_checks.insert(
+                            id,
+                            keys.iter()
+                                .any(|key| !config.configured_secrets.contains(key)),
+                        );
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn load_market(&mut self, cx: &mut Context<Self>) {
         if !self.market.begin() {
             return;
         }
-        let task = query::<Vec<MarketPackage>>(
-            vec![
-                "plugin".to_owned(),
-                "search".to_owned(),
-                format!("--query={}", self.market_query),
-                "--json".to_owned(),
-            ],
+        let work = query(
+            ["plugin", "market", "--limit=100", "--json"]
+                .map(str::to_owned)
+                .to_vec(),
             cx,
         );
         cx.spawn(async move |view, cx| {
-            let result = task.await;
+            let result = work.await;
             let _ = view.update(cx, |page, cx| {
                 if page.market.finish(result) {
                     page.load_market(cx);
@@ -323,1030 +248,1027 @@ impl PluginsPage {
         cx.notify();
     }
 
-    fn search(&mut self, cx: &mut Context<Self>) {
-        self.market_query = self.search.read(cx).value().trim().to_owned();
-        self.load_market(cx);
-    }
-
-    fn apply(&mut self, change: Change, cx: &mut Context<Self>) {
-        if is_busy(cx) {
-            return;
-        }
-        let automatic = change.args.iter().any(|arg| arg == "--if-outdated");
-        let runtime_update = change
-            .args
-            .get(1)
-            .is_some_and(|arg| arg == "upgrade-runtime");
-        let task = Store::global(cx).update(cx, |store, cx| store.run(change, cx));
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let retry = view
-                .update(cx, |page, cx| {
-                    if automatic && result.is_err() {
-                        page.auto_upgrade_failures = page.auto_upgrade_failures.saturating_add(1);
-                    } else if runtime_update && result.is_ok() {
-                        page.auto_upgrade_failures = 0;
-                    }
-                    cx.notify();
-                    automatic && result.is_err() && page.auto_upgrade_failures < 3
-                })
-                .unwrap_or(false);
-            if retry {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-            }
-            let _ = view.update(cx, |page, cx| {
-                if automatic {
-                    page.auto_upgrade_in_progress = false;
-                }
-                page.load_market(cx);
-                page.reload_status(cx);
-                page.load_overview(cx);
-            });
-        })
-        .detach();
-    }
-
-    fn install_disabled(&self, cx: &App) -> bool {
-        is_busy(cx)
-            || !self
-                .status
-                .value
-                .as_ref()
-                .is_some_and(|data| data.status.node_available)
-    }
-
-    fn install(&mut self, spec: &str, cx: &mut Context<Self>) {
-        if !spec.is_empty() && !self.install_disabled(cx) {
-            self.apply(
-                Change::new(
-                    t!("plugins.install"),
-                    ["plugin", "install", &format!("--spec={spec}"), "--json"],
-                ),
-                cx,
-            );
-        }
-    }
-
-    fn open_command(&self, command: &PluginCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.weak_entity();
-        open_plugin_command_dialog(
-            command,
-            None,
-            move |output, finished, cx| {
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        self.market_search_request = None;
+        self.market_search_error = None;
+        self.search_delay = if self.search.read(cx).value().trim().chars().count() >= 2 {
+            Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(SEARCH_DELAY).await;
                 let _ = view.update(cx, |page, cx| {
-                    if let Some(output) = output
-                        && page
-                            .command_history
-                            .front()
-                            .is_none_or(|current| current.entity_id() != output.entity_id())
-                    {
-                        page.command_history.push_front(output);
-                        page.command_history.truncate(COMMAND_HISTORY_LIMIT);
-                    }
-                    if finished {
-                        page.reload_status(cx);
+                    page.search_delay = None;
+                    if page.tab == Tab::Discover {
+                        page.search_market(cx);
                     }
                     cx.notify();
                 });
-            },
-            window,
-            cx,
-        );
+            }))
+        } else {
+            None
+        };
+        cx.notify();
     }
 
-    fn runtime(&self, status: &PluginStatus, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let can_update =
-            status.node_available && !status.installed_packages.is_empty() && !is_busy(cx);
-        let pi_status = status.pi_version.as_deref().map_or_else(
-            || {
-                if status.runtime_initialized {
-                    tr!("plugins.runtime_unknown")
+    fn search_market(&mut self, cx: &mut Context<Self>) {
+        let term = self.search.read(cx).value().trim().to_owned();
+        if self.tab != Tab::Discover || term.chars().count() < 2 || term.len() > 256 {
+            return;
+        }
+        self.market_search_request = Some(term.clone());
+        self.market_search_error = None;
+        self.start_market_search(term, cx);
+    }
+
+    fn start_market_search(&mut self, term: String, cx: &mut Context<Self>) {
+        if self.market_search.loading {
+            return;
+        }
+        self.market_search.begin();
+        let work = query(
+            [
+                "plugin".into(),
+                "market".into(),
+                format!("--query={term}"),
+                "--limit=100".into(),
+                "--json".into(),
+            ]
+            .to_vec(),
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |page, cx| {
+                let requested = page.market_search_request.clone();
+                if requested.as_deref() == Some(term.as_str()) {
+                    page.market_search_error = result.as_ref().err().map(|_| term.clone());
+                    let _ = page
+                        .market_search
+                        .finish(result.map(|entries| (term, entries)));
                 } else {
-                    tr!("plugins.runtime_pending")
+                    page.market_search.loading = false;
+                    if let Some(next) = requested {
+                        page.start_market_search(next, cx);
+                    }
                 }
-            },
-            |version| tr!("plugins.pi_version", version = version),
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_market(&mut self, cx: &mut Context<Self>) {
+        self.load_market(cx);
+        self.search_market(cx);
+    }
+
+    fn installed(&self) -> &[NativePluginSummary] {
+        self.status
+            .value
+            .as_ref()
+            .map_or(&[], |status| status.plugins.as_slice())
+    }
+
+    fn market_entries(&self, cx: &App) -> impl Iterator<Item = &NativeMarketEntry> {
+        let input = self.search.read(cx).value();
+        let term = input.trim();
+        let remote = self
+            .market_search
+            .value
+            .as_ref()
+            .filter(|(key, _)| key == term)
+            .map_or(&[][..], |(_, entries)| entries.as_slice());
+        remote
+            .iter()
+            .chain(self.market.value.as_deref().unwrap_or_default())
+    }
+
+    fn market_entry(&self, id: &str, cx: &App) -> Option<&NativeMarketEntry> {
+        self.market_entries(cx)
+            .find(|entry| entry.id == id)
+            .or_else(|| {
+                self.market_search
+                    .value
+                    .as_ref()
+                    .and_then(|(_, entries)| entries.iter().find(|entry| entry.id == id))
+            })
+    }
+
+    fn card_action(&self, entry: &NativeMarketEntry) -> CardAction {
+        let installed = self.installed().iter().find(|plugin| plugin.id == entry.id);
+        if installed.is_none() && (self.status.value.is_some() || !entry.installed) {
+            return CardAction::Install;
+        }
+        if !installed.map_or(entry.enabled, |plugin| plugin.enabled) {
+            return CardAction::Enable;
+        }
+        if self.credential_checks.get(&entry.id) == Some(&true) {
+            return CardAction::Configure;
+        }
+        if installed
+            .map(|plugin| plugin.version.as_str())
+            .or(entry.installed_version.as_deref())
+            .is_some_and(|version| crate::updater::is_newer(&entry.version, version))
+        {
+            return CardAction::Update;
+        }
+        CardAction::Installed
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.set_global(tab);
+        if tab == Tab::Discover && self.search_delay.is_none() {
+            self.search_market(cx);
+        }
+        cx.notify();
+    }
+
+    fn run_change(&mut self, target: Option<String>, change: Change, cx: &mut Context<Self>) {
+        if let Some(task) = self.apply_change(target, change, cx) {
+            task.detach();
+        }
+    }
+
+    fn apply_change(
+        &mut self,
+        target: Option<String>,
+        change: Change,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<CliResult<String>>> {
+        if self.running.is_some() || is_busy(cx) {
+            return None;
+        }
+        let is_action = matches!(
+            change.args.get(1).map(String::as_str),
+            Some("action" | "probe")
         );
-        let node_status = status.node_version.as_deref().map_or_else(
-            || tr!("plugins.node_missing"),
-            |version| tr!("plugins.node_version", version = version),
+        let is_config = change
+            .args
+            .get(1)
+            .is_some_and(|command| command == "config");
+        let retry = (!is_config && change.secrets.is_empty())
+            .then(|| Change::new(change.label.clone(), change.args.clone()));
+        self.changes.remove(&target);
+        self.running = Some(target.clone());
+        let work = Store::global(cx).update(cx, |store, cx| store.run(change, cx));
+        Some(cx.spawn(async move |view, cx| {
+            let result = if is_action {
+                work.await.and_then(|output| {
+                    let action: NativeActionResult =
+                        serde_json::from_str(&output).map_err(|error| {
+                            CliError::new(t!(
+                                "cli.invalid_json",
+                                command = "plugin",
+                                error = error.to_string()
+                            ))
+                        })?;
+                    if action.ok {
+                        Ok(output)
+                    } else {
+                        Err(CliError::new(action.message))
+                    }
+                })
+            } else {
+                work.await
+            };
+            let _ = view.update(cx, |page, cx| {
+                page.running = None;
+                if target.is_none() && result.is_ok() {
+                    page.direct_install_open = false;
+                }
+                if let Err(error) = &result {
+                    page.changes.insert(
+                        target,
+                        FailedChange {
+                            error: error.message.clone().into(),
+                            retry: retry.filter(|_| error.committed != Some(true)),
+                        },
+                    );
+                }
+                page.reload_status(cx);
+                if !is_action {
+                    page.refresh_market(cx);
+                }
+                cx.notify();
+            });
+            result
+        }))
+    }
+
+    fn change_error(
+        &self,
+        target: Option<String>,
+        weak: WeakEntity<Self>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let failure = self.changes.get(&target)?;
+        let retry = failure
+            .retry
+            .as_ref()
+            .map(|retry| (retry.label.clone(), retry.args.clone()));
+        let button = retry.map(|(label, args)| {
+            Button::new(ElementId::Name(
+                format!("plugin-retry-{}", target.as_deref().unwrap_or("source")).into(),
+            ))
+            .small()
+            .ghost()
+            .label(t!("plugins.retry"))
+            .disabled(is_busy(cx))
+            .on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |page, cx| {
+                    page.run_change(target.clone(), Change::new(label.clone(), args.clone()), cx)
+                });
+            })
+        });
+        Some(feedback(failure.error.clone(), cx.theme().colors.danger, button).into_any_element())
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let installed_label = self.status.value.as_ref().map_or_else(
+            || tr!("plugins.installed"),
+            |status| tr!("plugins.installed_count", count = status.plugins.len()),
         );
-        let models = if status.bridge_error.is_some() {
-            tr!("plugins.models_unavailable")
+        let busy = is_busy(cx);
+        let direct_busy = self.running.as_ref() == Some(&None);
+        let source = self.source.read(cx).value();
+        let label = if direct_busy {
+            tr!("plugins.working")
         } else {
-            tr!(
-                "plugins.model_summary",
-                providers = status.discovered_providers.len(),
-                models = status.discovered_models.len()
-            )
+            tr!("plugins.install")
         };
-        let body = v_flex()
-            .child(setting_row(
-                t!("plugins.runtime"),
+        v_flex()
+            .px_6()
+            .gap_3()
+            .child(page_header(
+                IconName::Puzzle,
+                t!("console.page.plugins"),
                 None,
                 h_flex()
                     .gap_2()
+                    .child(
+                        Button::new("plugins-install-source")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t!("plugins.install_from_source"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.direct_install_open = !page.direct_install_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("plugins-refresh")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label(t!("plugins.refresh"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.reload_status(cx);
+                                page.refresh_market(cx);
+                            })),
+                    ),
+                cx,
+            ))
+            .when(self.direct_install_open, |toolbar| {
+                toolbar.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.source).small().disabled(busy)),
+                                )
+                                .child(
+                                    Button::new("plugins-direct-install")
+                                        .small()
+                                        .primary()
+                                        .label(label)
+                                        .loading(direct_busy)
+                                        .disabled(busy || source.trim().is_empty())
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            let source =
+                                                page.source.read(cx).value().trim().to_owned();
+                                            page.run_change(
+                                                None,
+                                                Change::new(
+                                                    t!("plugins.install"),
+                                                    [
+                                                        "plugin".into(),
+                                                        "install".into(),
+                                                        format!("--source={source}"),
+                                                        "--json".into(),
+                                                    ],
+                                                ),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .children(self.change_error(None, cx.weak_entity(), cx)),
+                )
+            })
+            .when(
+                self.status
+                    .value
+                    .as_ref()
+                    .is_some_and(|status| !status.node_available),
+                |toolbar| {
+                    toolbar.child(feedback(tr!("plugins.node_missing"), colors.warning, None))
+                },
+            )
+            .when_some(self.status.error.clone(), |toolbar, error| {
+                toolbar.child(feedback(
+                    error,
+                    colors.danger,
+                    Some(
+                        Button::new("plugins-retry-status")
+                            .small()
+                            .ghost()
+                            .label(t!("plugins.retry"))
+                            .disabled(self.status.loading)
+                            .on_click(cx.listener(|page, _, _, cx| page.reload_status(cx))),
+                    ),
+                ))
+            })
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        Segmented::new("plugins-tabs")
+                            .items([tr!("plugins.discover"), installed_label])
+                            .selected(usize::from(self.tab == Tab::Installed))
+                            .on_change(cx.listener(|page, selected, _, cx| {
+                                page.set_tab(
+                                    if *selected == 0 {
+                                        Tab::Discover
+                                    } else {
+                                        Tab::Installed
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        div().flex_1().max_w(px(340.0)).child(
+                            Input::new(&self.search)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).small()),
+                        ),
+                    )
+                    .child(Select::new(&self.kind).small().w(px(145.0))),
+            )
+    }
+
+    fn visible_entries(&self, cx: &App) -> Vec<String> {
+        let input = self.search.read(cx).value();
+        let terms: Vec<_> = input.split_whitespace().map(str::to_lowercase).collect();
+        let kind = self
+            .kind_index
+            .checked_sub(1)
+            .and_then(|index| KINDS.get(index));
+        let mut seen = BTreeSet::new();
+        if self.tab == Tab::Installed {
+            return self
+                .installed()
+                .iter()
+                .filter(|plugin| {
+                    matches_filter(
+                        &terms,
+                        kind,
+                        &plugin.kinds,
+                        [
+                            &plugin.id,
+                            &plugin.name,
+                            &plugin.description,
+                            plugin.description_zh.as_deref().unwrap_or(""),
+                        ],
+                    )
+                })
+                .map(|plugin| plugin.id.clone())
+                .collect();
+        }
+        self.market_entries(cx)
+            .filter(|entry| {
+                seen.insert(&entry.id)
+                    && matches_filter(
+                        &terms,
+                        kind,
+                        &entry.kinds,
+                        [
+                            &entry.id,
+                            &entry.name,
+                            &entry.description,
+                            entry.description_zh.as_deref().unwrap_or(""),
+                            entry.author.as_deref().unwrap_or(""),
+                        ],
+                    )
+            })
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    fn market_feedback(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.tab != Tab::Discover {
+            return None;
+        }
+        let colors = cx.theme().colors;
+        let term = self.search.read(cx).value().trim().to_owned();
+        if term.len() > 256 {
+            return Some(
+                feedback(tr!("plugins.query_too_long"), colors.warning, None).into_any_element(),
+            );
+        }
+        let search_error = self.market_search_error.as_deref() == Some(term.as_str());
+        let error = if search_error {
+            self.market_search.error.clone()
+        } else {
+            self.market.error.clone()
+        }?;
+        Some(
+            feedback(
+                self.status.value.as_ref().map_or_else(
+                    || tr!("plugins.market_error", error = error),
+                    |status| {
+                        tr!(
+                            "plugins.market_error_source",
+                            error = error,
+                            url = status.market_url
+                        )
+                    },
+                ),
+                colors.danger,
+                Some(
+                    Button::new("plugin-retry-market")
+                        .small()
+                        .ghost()
+                        .label(t!("plugins.retry"))
+                        .disabled(self.market.loading || self.market_search.loading)
+                        .on_click(cx.listener(|page, _, _, cx| page.refresh_market(cx))),
+                ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn loading_placeholder(
+        &self,
+        width: f32,
+        columns: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        v_flex()
+            .px_6()
+            .gap_2()
+            .children((0..2).map(|row| {
+                h_flex()
+                    .gap(px(CARD_GAP))
+                    .children((0..columns).map(move |column| {
+                        v_flex()
+                            .id(("plugin-skeleton", row * columns + column))
+                            .w(px(width))
+                            .h(px(154.0))
+                            .px_3()
+                            .py_3()
+                            .gap_2()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.secondary)
+                            .child(Skeleton::new().size_9().rounded_lg())
+                            .child(Skeleton::new().w_32().h_3())
+                            .child(Skeleton::new().w_48().h_3())
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    fn render_card(
+        &self,
+        entry: &NativeMarketEntry,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let id = entry.id.clone();
+        let detail_id = id.clone();
+        let action_id = id.clone();
+        let action = self.card_action(entry);
+        let pending = self.running.as_ref().and_then(|id| id.as_ref()) == Some(&id);
+        let focus_id = ElementId::Name(format!("plugin-card-focus-{id}").into());
+        let focus = window
+            .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let shadow = BoxShadow {
+            color: colors.foreground.opacity(0.07),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(14.0),
+            spread_radius: px(0.0),
+            inset: false,
+        };
+        let card_id = id.clone();
+        let failure = self.changes.get(&Some(id.clone()));
+        let keyboard_id = id.clone();
+        v_flex()
+            .id(ElementId::Name(format!("plugin-card-{id}").into()))
+            .track_focus(&focus)
+            .tab_stop(true)
+            .w(px(width))
+            .h(px(155.0))
+            .px(px(13.0))
+            .py(px(11.0))
+            .gap_2()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.secondary)
+            .hover(move |style| {
+                style
+                    .border_color(colors.muted_foreground.opacity(0.42))
+                    .shadow(vec![shadow.clone()])
+            })
+            .focus_visible(move |card| {
+                card.border_color(colors.primary).shadow(vec![BoxShadow {
+                    color: colors.primary.opacity(0.26),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(3.0),
+                    inset: false,
+                }])
+            })
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |page, _, window, cx| page.open_detail(&card_id, window, cx)),
+            )
+            .on_key_down(
+                cx.listener(move |page, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if focus.is_focused(window)
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        page.open_detail(&keyboard_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(letter_logo_tile(&entry.name, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(entry.author.as_ref().map_or_else(
+                                        || entry.id.clone(),
+                                        |author| format!("{author} \u{b7} {}", entry.id),
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(35.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.4))
+                    .text_color(if failure.is_some() {
+                        colors.danger
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .line_clamp(2)
+                    .child(failure.map_or_else(
+                        || localized_desc(&entry.description, entry.description_zh.as_deref()),
+                        |failure| failure.error.clone(),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .overflow_hidden()
+                            .children(entry.kinds.iter().take(1).map(|kind| {
+                                pill(kind_label(kind), colors.primary)
+                                    .h(px(17.0))
+                                    .py_0()
+                                    .line_height(px(17.0))
+                            }))
+                            .when(width >= 285.0, |badges| {
+                                badges.child(
+                                    pill(runtime_label(&entry.runtime), colors.muted_foreground)
+                                        .h(px(17.0))
+                                        .py_0()
+                                        .line_height(px(17.0)),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("plugin-action-{detail_id}").into()))
+                            .small()
+                            .primary()
+                            .label(if pending {
+                                tr!("plugins.working")
+                            } else {
+                                action.label()
+                            })
+                            .loading(pending)
+                            .disabled(matches!(action, CardAction::Installed) || is_busy(cx))
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                cx.stop_propagation();
+                                match action {
+                                    CardAction::Configure => {
+                                        page.open_detail(&action_id, window, cx)
+                                    }
+                                    CardAction::Install | CardAction::Update => page.run_change(
+                                        Some(action_id.clone()),
+                                        Change::new(
+                                            action.label(),
+                                            [
+                                                "plugin".into(),
+                                                "install".into(),
+                                                format!("--source={action_id}"),
+                                                "--json".into(),
+                                            ],
+                                        ),
+                                        cx,
+                                    ),
+                                    CardAction::Enable => page.run_change(
+                                        Some(action_id.clone()),
+                                        plugin_change(action.label(), "enable", &action_id),
+                                        cx,
+                                    ),
+                                    CardAction::Installed => {}
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_installed_row(
+        &self,
+        plugin: &NativePluginSummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let id = plugin.id.clone();
+        let health = self
+            .health(&id)
+            .max_by_key(|record| (health_severity(&record.status), record.updated_at_ms));
+        let missing = self.credential_checks.get(&id) == Some(&true);
+        let error = self.changes.contains_key(&Some(id.clone()));
+        let running = self.running.as_ref().and_then(|id| id.as_ref()) == Some(&id);
+        h_flex()
+            .h(px(70.0))
+            .px_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(letter_logo_tile(&plugin.name, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_semibold()
+                            .truncate()
+                            .child(plugin.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .truncate()
+                            .child(
+                                health
+                                    .filter(|record| health_severity(&record.status) > 0)
+                                    .map_or_else(
+                                        || format!("{} \u{b7} {}", plugin.id, plugin.version),
+                                        |record| record.summary.clone(),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_none()
                     .child(pill(
-                        pi_status,
-                        if status.runtime_initialized {
+                        if plugin.enabled {
+                            tr!("plugins.enabled")
+                        } else {
+                            tr!("plugins.disabled")
+                        },
+                        if plugin.enabled {
                             colors.success
                         } else {
                             colors.muted_foreground
                         },
                     ))
-                    .child(pill(
-                        node_status,
-                        if status.node_available {
-                            colors.muted_foreground
-                        } else {
-                            colors.warning
-                        },
-                    ))
-                    .child(
-                        Button::new("plugin-upgrade-runtime")
-                            .secondary()
-                            .small()
-                            .label(t!("plugins.upgrade_runtime"))
-                            .disabled(!status.node_available || is_busy(cx))
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.apply(
-                                    Change::new(
-                                        t!("plugins.upgrade_runtime"),
-                                        ["plugin", "upgrade-runtime", "--json"],
-                                    ),
-                                    cx,
-                                );
-                            })),
-                    ),
-                cx,
-            ))
-            .when_some(status.latest_pi_version.as_ref(), |body, version| {
-                body.child(
-                    div()
-                        .px_4()
-                        .pb_2()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.latest_pi_version", version = version)),
-                )
-            })
-            .child(row_divider(cx))
-            .child(setting_row(
-                t!("plugins.npm_registry"),
-                None,
-                pill(
-                    status
-                        .npm_registry
-                        .trim_start_matches("https://")
-                        .to_owned(),
-                    colors.muted_foreground,
-                ),
-                cx,
-            ))
-            .child(
-                div().px_4().pb_3().child(
-                    v_flex()
-                        .gap_2()
-                        .child(h_flex().gap_2().children(
-                            status.npm_registry_choices.iter().enumerate().map(
-                                |(index, registry)| {
-                                    let registry = registry.clone();
-                                    let selected = registry == status.npm_registry;
-                                    Button::new(("npm-registry", index))
-                                        .secondary()
-                                        .small()
-                                        .label(registry.trim_start_matches("https://").to_owned())
-                                        .disabled(selected || is_busy(cx))
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.apply(
-                                                Change::new(
-                                                    t!("plugins.npm_registry"),
-                                                    [
-                                                        "plugin".to_owned(),
-                                                        "registry".to_owned(),
-                                                        registry.clone(),
-                                                        "--json".to_owned(),
-                                                    ],
-                                                ),
-                                                cx,
-                                            );
-                                        }))
-                                },
-                            ),
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div().w_72().child(
-                                        Input::new(&self.registry_input)
-                                            .small()
-                                            .disabled(is_busy(cx)),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("save-npm-registry")
-                                        .secondary()
-                                        .small()
-                                        .label(t!("plugins.registry_save"))
-                                        .disabled(is_busy(cx))
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            let value = page
-                                                .registry_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_owned();
-                                            if !value.is_empty() {
-                                                page.apply(
-                                                    Change::new(
-                                                        t!("plugins.npm_registry"),
-                                                        [
-                                                            "plugin".to_owned(),
-                                                            "registry".to_owned(),
-                                                            value,
-                                                            "--json".to_owned(),
-                                                        ],
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                ),
-                        ),
-                ),
-            )
-            .child(row_divider(cx))
-            .child(setting_row(
-                models,
-                None,
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("plugin-update-all")
-                            .ghost()
-                            .small()
-                            .label(t!("plugins.update_all"))
-                            .disabled(!can_update)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.apply(
-                                    Change::new(
-                                        t!("plugins.update_all"),
-                                        ["plugin", "update", "--json"],
-                                    ),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("plugin-sync")
-                            .secondary()
-                            .small()
-                            .label(t!("plugins.sync"))
-                            .disabled(!can_update)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.apply(
-                                    Change::new(t!("plugins.sync"), ["plugin", "sync", "--json"]),
-                                    cx,
-                                );
-                            })),
-                    ),
-                cx,
-            ));
-        v_flex()
-            .gap_2()
-            .child(section(t!("plugins.runtime_section"), None, body, cx))
-            .when(self.auto_upgrade_failures >= 3, |body| {
-                body.child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.warning)
-                        .child(t!("plugins.auto_upgrade_stopped")),
-                )
-            })
-            .when_some(status.pi_update_error.clone(), |body, error| {
-                body.child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.warning)
-                        .child(t!("plugins.update_check_failed", error = error)),
-                )
-            })
-            .when_some(status.bridge_error.clone(), |body, error| {
-                body.child(div().text_sm().text_color(colors.danger).child(error))
-            })
-            .when(status.extension_errors != 0, |body| {
-                body.child(div().text_sm().text_color(colors.warning).child(t!(
-                    "plugins.extension_errors",
-                    count = status.extension_errors
-                )))
-            })
-    }
-
-    fn installed(&self, data: &PluginData, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = &data.status;
-        let busy = is_busy(cx) || !status.node_available;
-        let colors = cx.theme().colors;
-        let rows = status
-            .installed_packages
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| {
-                let update = format!("--spec={spec}");
-                let remove = update.clone();
-                let open_spec = spec.clone();
-                let provider_count = status
-                    .provider_details
-                    .iter()
-                    .filter(|p| p.package.as_deref() == Some(spec.as_str()))
-                    .count();
-                let model_count: usize = status
-                    .provider_details
-                    .iter()
-                    .filter(|p| p.package.as_deref() == Some(spec.as_str()))
-                    .map(|p| p.model_count)
-                    .sum();
-                let command_count = data
-                    .commands
-                    .iter()
-                    .filter(|c| c.package.as_deref() == Some(spec.as_str()))
-                    .count();
-                let summary = tr!(
-                    "plugins.package_summary",
-                    providers = provider_count,
-                    models = model_count,
-                    commands = command_count
-                );
-                v_flex()
-                    .when(index != 0, |row| row.child(row_divider(cx)))
-                    .child(setting_row(
-                        strip_npm_prefix(spec).to_owned(),
-                        Some(summary),
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(("plugin-manage", index))
-                                    .secondary()
-                                    .small()
-                                    .label(t!("plugins.manage"))
-                                    .on_click(cx.listener(move |page, _, window, cx| {
-                                        page.open_package_detail(&open_spec, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("plugin-update", index))
-                                    .ghost()
-                                    .small()
-                                    .label(t!("plugins.update"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.apply(
-                                            Change::new(
-                                                t!("plugins.update"),
-                                                ["plugin", "update", &update, "--json"],
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(("plugin-remove", index))
-                                    .ghost()
-                                    .small()
-                                    .label(t!("plugins.remove"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.apply(
-                                            Change::new(
-                                                t!("plugins.remove"),
-                                                ["plugin", "remove", &remove, "--json"],
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                        cx,
-                    ))
-            });
-        let body = v_flex()
-            .children(rows)
-            .when(status.installed_packages.is_empty(), |body| {
-                body.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.none_installed")),
-                )
-            });
-        section(t!("plugins.installed_section"), None, body, cx)
-    }
-
-    fn render_provider_rows(
-        &self,
-        title: SharedString,
-        providers: &[PluginProvider],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let busy = is_busy(cx);
-        let colors = cx.theme().colors;
-        let rows = providers.iter().enumerate().map(|(index, provider)| {
-            let argument = format!("--provider={}", provider.id);
-            let provider_id = provider.id.clone();
-            let mixin_id = provider.mixin_provider_id.clone();
-            let auth_status = provider.auth_status;
-            let detail: SharedString = format!(
-                "{} · {}",
-                provider.id,
-                t!("plugins.model_count", count = provider.model_count)
-            )
-            .into();
-            v_flex()
-                .when(index != 0, |row| row.child(row_divider(cx)))
-                .child(setting_row(
-                    provider.display_name.clone(),
-                    Some(detail),
-                    h_flex()
-                        .gap_2()
-                        .child(plugin_auth_badge(auth_status, cx))
-                        .when(!mixin_id.is_empty(), |actions| {
-                            actions.child(
-                                Button::new(("plugin-open-provider", index))
-                                    .secondary()
-                                    .small()
-                                    .label(t!("plugins.open_provider"))
-                                    .on_click(cx.listener(move |page, _, window, cx| {
-                                        if page.selected_package.take().is_some() {
-                                            page.overview_task = None;
-                                            window.close_dialog(cx);
-                                            cx.notify();
-                                        }
-                                        let provider = mixin_id.clone();
-                                        cx.defer(move |cx| Console::open_provider(provider, cx));
-                                    })),
-                            )
-                        })
-                        .when(auth_status != PluginAuthStatus::Configured, |actions| {
-                            actions.child(
-                                Button::new(("plugin-login", index))
-                                    .secondary()
-                                    .small()
-                                    .label(t!("plugins.login"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        let view = cx.weak_entity();
-                                        open_plugin_login_dialog(
-                                            provider_id.clone(),
-                                            move |cx| {
-                                                let _ = view
-                                                    .update(cx, |page, cx| page.reload_status(cx));
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(auth_status == PluginAuthStatus::Configured, |actions| {
-                            actions.child(
-                                Button::new(("plugin-logout", index))
-                                    .ghost()
-                                    .small()
-                                    .label(t!("plugins.logout"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.apply(
-                                            Change::new(
-                                                t!("plugins.logout"),
-                                                ["plugin", "auth", "logout", &argument, "--json"],
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        }),
-                    cx,
-                ))
-        });
-        let body = v_flex().children(rows).when(providers.is_empty(), |body| {
-            body.child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("plugins.no_providers")),
-            )
-        });
-        section(title, None, body, cx)
-    }
-
-    fn render_command_rows(
-        &self,
-        title: SharedString,
-        commands: &[PluginCommand],
-        commands_error: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let busy = is_busy(cx);
-        let rows = commands.iter().enumerate().map(|(index, command)| {
-            let command_for_click = command.clone();
-            let arg_summary = if command.arguments.is_empty() {
-                None
-            } else {
-                let list = command
-                    .arguments
-                    .iter()
-                    .take(8)
-                    .map(|a| a.value.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                Some(list)
-            };
-            let desc_text = match (command.description.is_empty(), arg_summary) {
-                (false, Some(args)) => Some(format!("{} — {}", command.description, args).into()),
-                (false, None) => Some(command.description.clone().into()),
-                (true, Some(args)) => Some(args.into()),
-                (true, None) => None,
-            };
-            v_flex()
-                .when(index != 0, |row| row.child(row_divider(cx)))
-                .child(setting_row(
-                    format!("/{}", command.name),
-                    desc_text,
-                    Button::new(("plugin-command", index))
-                        .secondary()
-                        .small()
-                        .label(t!("plugins.run"))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.open_command(&command_for_click, window, cx);
-                        })),
-                    cx,
-                ))
-        });
-        let body = v_flex()
-            .children(rows)
-            .when(commands.is_empty() && commands_error.is_none(), |body| {
-                body.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.no_commands")),
-                )
-            })
-            .when_some(commands_error, |body, error| {
-                body.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(colors.danger)
-                        .child(error.to_owned()),
-                )
-            })
-            .children(
-                self.command_history
-                    .iter()
-                    .map(|run| run.read(cx))
-                    .filter(|run| commands.iter().any(|command| command.name == run.name))
-                    .map(|run| {
-                        v_flex()
-                            .child(row_divider(cx))
-                            .child(render_command_output(run, cx))
+                    .when(missing, |badges| {
+                        badges.child(pill(t!("plugins.credentials_missing"), colors.warning))
+                    })
+                    .when(error, |badges| {
+                        badges.child(pill(t!("plugins.operation_failed"), colors.danger))
+                    })
+                    .when_some(health, |badges, health| {
+                        badges.child(health_badge(&health.status, cx))
                     }),
-            );
-        section(title, None, body, cx)
-    }
-
-    fn render_overview(&self, package: &str, cx: &App) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let body = v_flex()
-            .gap_2()
-            .when(self.overview.loading, |body| {
-                body.child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.loading")),
-                )
-            })
-            .when_some(self.overview.error.clone(), |body, error| {
-                body.child(div().text_sm().text_color(colors.danger).child(error))
-            })
-            .when_some(self.overview.value.as_ref(), |body, info| {
-                body.when_some(info.description.clone(), |body, description| {
-                    body.child(div().text_sm().child(description))
-                })
-                .when_some(info.version.as_deref(), |body, version| {
-                    body.child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(t!("plugins.overview_version", version = version)),
-                    )
-                })
-                .when_some(info.homepage.clone(), |body, url| {
-                    body.child(
-                        Button::new("plugin-homepage")
-                            .link()
-                            .small()
-                            .label(url.clone())
-                            .disabled(!is_web_url(&url))
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    )
-                })
-                .when_some(info.readme.clone(), |body, readme| {
-                    body.child(
-                        TextView::markdown(format!("plugin-readme-{package}"), readme)
-                            .on_link_click(|url, _, _, cx| {
-                                if is_web_url(url) {
-                                    cx.open_url(url);
-                                }
-                            }),
-                    )
-                })
-            });
-        section(
-            t!("plugins.overview"),
-            None,
-            div().px_4().py_3().child(body),
-            cx,
-        )
-    }
-
-    fn package_detail(
-        &self,
-        package: &str,
-        data: &PluginData,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let busy = is_busy(cx) || !data.status.node_available;
-        let update_arg = format!("--spec={package}");
-        let remove_arg = update_arg.clone();
-        let pkg_providers: Vec<PluginProvider> = data
-            .status
-            .provider_details
-            .iter()
-            .filter(|p| p.package.as_deref() == Some(package))
-            .cloned()
-            .collect();
-        let pkg_commands: Vec<PluginCommand> = data
-            .commands
-            .iter()
-            .filter(|c| c.package.as_deref() == Some(package))
-            .cloned()
-            .collect();
-        let actions = h_flex()
-            .justify_end()
-            .gap_2()
-            .child(
-                Button::new("plugin-detail-sync")
-                    .secondary()
-                    .small()
-                    .label(t!("plugins.sync"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.apply(
-                            Change::new(t!("plugins.sync"), ["plugin", "sync", "--json"]),
-                            cx,
-                        );
-                    })),
             )
             .child(
-                Button::new("plugin-detail-update")
+                Button::new(ElementId::Name(format!("plugin-details-{id}").into()))
+                    .small()
                     .ghost()
-                    .small()
-                    .label(t!("plugins.update"))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.apply(
-                            Change::new(
-                                t!("plugins.update"),
-                                ["plugin", "update", &update_arg, "--json"],
-                            ),
-                            cx,
-                        );
-                    })),
+                    .label(if running {
+                        tr!("plugins.working")
+                    } else {
+                        tr!("plugins.details")
+                    })
+                    .icon(IconName::ChevronRight)
+                    .on_click(
+                        cx.listener(move |page, _, window, cx| page.open_detail(&id, window, cx)),
+                    ),
             )
-            .child(
-                Button::new("plugin-detail-remove")
-                    .ghost()
-                    .small()
-                    .label(t!("plugins.remove"))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |page, _, window, cx| {
-                        if is_busy(cx) {
-                            return;
-                        }
-                        page.selected_package = None;
-                        page.overview_task = None;
-                        window.close_dialog(cx);
-                        page.apply(
-                            Change::new(
-                                t!("plugins.remove"),
-                                ["plugin", "remove", &remove_arg, "--json"],
-                            ),
-                            cx,
-                        );
-                    })),
-            );
-        v_flex()
-            .flex_none()
-            .gap_4()
-            .child(actions)
-            .child(self.render_overview(package, cx))
-            .child(self.render_provider_rows(
-                t!("plugins.provider_section").into(),
-                &pkg_providers,
-                cx,
-            ))
-            .child(self.render_command_rows(
-                t!("plugins.command_section").into(),
-                &pkg_commands,
-                data.commands_error.as_deref(),
-                cx,
-            ))
+            .into_any_element()
     }
 
-    fn marketplace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let install_disabled = self.install_disabled(cx);
-        let typed = self.search.read(cx).value().trim().to_owned();
-        let already_installed = self.status.value.as_ref().is_some_and(|data| {
-            let normalized = normalize_pkg_source(&typed);
-            data.status
-                .installed_packages
-                .iter()
-                .any(|pkg| pkg == &normalized || strip_npm_prefix(pkg) == strip_npm_prefix(&typed))
-        });
-        let direct_spec = (looks_like_npm_spec(&typed) && !already_installed).then_some(typed);
-        let toolbar = v_flex()
-            .gap_2()
-            .px_4()
-            .py_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div().min_w_0().flex_1().child(
-                            Input::new(&self.search)
-                                .small()
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).small()),
-                        ),
-                    )
-                    .child(
-                        Button::new("plugin-search")
-                            .secondary()
-                            .small()
-                            .label(t!("plugins.search"))
-                            .disabled(self.market.loading)
-                            .loading(self.market.loading)
-                            .on_click(cx.listener(|page, _, _, cx| page.search(cx))),
-                    ),
-            )
-            .when_some(direct_spec, |bar, spec| {
-                let label = tr!("plugins.direct_install", spec = strip_npm_prefix(&spec));
-                bar.child(
-                    h_flex().justify_end().child(
-                        Button::new("plugin-direct-install")
-                            .primary()
-                            .small()
-                            .label(label)
-                            .disabled(install_disabled)
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.install(&spec, cx);
-                            })),
-                    ),
-                )
-            });
-        let packages = self.market.value.as_deref().unwrap_or_default();
-        let rows = packages.iter().enumerate().map(|(index, package)| {
-            let name = package.name.clone();
-            v_flex().child(row_divider(cx)).child(
-                h_flex()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_medium()
-                                            .text_sm()
-                                            .child(name.clone()),
-                                    )
-                                    .when_some(package.version.as_ref(), |row, version| {
-                                        row.child(pill(version.clone(), colors.muted_foreground))
-                                    }),
-                            )
-                            .when(!package.description.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .line_clamp(2)
-                                        .text_color(colors.muted_foreground)
-                                        .child(package.description.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new(("plugin-market-install", index))
-                            .ghost()
-                            .small()
-                            .label(if package.installed {
-                                t!("plugins.already_installed")
-                            } else {
-                                t!("plugins.install")
-                            })
-                            .disabled(install_disabled || self.market.loading || package.installed)
-                            .on_click(cx.listener(move |page, _, _, cx| page.install(&name, cx))),
-                    ),
-            )
-        });
-        let body = v_flex()
-            .child(toolbar)
-            .when_some(self.market.error.clone(), |body, error| {
-                body.child(
-                    div()
-                        .px_4()
-                        .pb_3()
-                        .text_sm()
-                        .text_color(colors.danger)
-                        .child(error),
-                )
-            })
-            .when(
-                !self.market.loading && self.market.error.is_none() && packages.is_empty(),
-                |body| {
-                    body.child(
-                        div()
-                            .px_4()
-                            .pb_3()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(t!("plugins.no_results")),
-                    )
-                },
-            )
-            .children(rows);
-        section(t!("plugins.market_section"), None, body, cx)
+    fn health<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a NativeHealthRecord> {
+        self.status
+            .value
+            .iter()
+            .flat_map(|status| status.health.iter())
+            .filter(move |record| record.plugin_id == id)
     }
 }
 
 impl Render for PluginsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let refresh = Button::new("plugin-refresh")
-            .ghost()
-            .small()
-            .icon(IconName::RefreshCw)
-            .label(t!("plugins.refresh"))
-            .disabled(self.status.loading || self.native.status.loading)
-            .loading(self.status.loading || self.native.status.loading)
-            .on_click(cx.listener(|page, _, _, cx| {
-                page.auto_upgrade_failures = 0;
-                page.reload_native_status(cx);
-                page.load_native_market(cx);
-                page.reload_status(cx);
-                page.load_market(cx);
-                page.load_overview(cx);
-            }));
-        let colors = cx.theme().colors;
-        let busy = Store::global(cx).read(cx).busy();
-        let mode_tabs = Segmented::new("plugin-mode-tabs")
-            .items([t!("plugins.native_tab"), t!("plugins.pi_compat_tab")])
-            .selected(usize::from(self.show_pi_compat))
-            .on_change(cx.listener(|page, selected, _, cx| {
-                page.show_pi_compat = *selected == 1;
-                cx.notify();
-            }));
-        let body =
-            v_flex()
-                .mx_auto()
-                .w_full()
-                .max_w(gpui_kit::rems(56.0))
-                .px_6()
-                .pt_3()
-                .pb_6()
-                .gap_4()
-                .child(page_header(
-                    IconName::Puzzle,
-                    t!("console.page.plugins"),
-                    None,
-                    refresh,
-                    cx,
-                ))
-                .child(h_flex().child(mode_tabs))
-                .when_some(busy, |body, (label, detail)| {
-                    body.child(div().text_sm().text_color(colors.muted_foreground).child(
-                        detail.unwrap_or_else(|| tr!("plugins.in_progress", action = label)),
-                    ))
-                });
-        if !self.show_pi_compat {
-            let native_content = self.render_native_tab(cx);
-            return div()
-                .id("plugins-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(body.child(native_content))
-                .into_any_element();
-        }
-        let Some(data) = &self.status.value else {
-            let retry = Button::new("plugin-status-retry")
-                .label(t!("plugins.refresh"))
-                .on_click(cx.listener(|page, _, _, cx| page.reload_status(cx)));
-            return v_flex()
-                .size_full()
-                .child(body)
-                .child(div().flex_1().child(placeholder(
-                    IconName::Puzzle,
-                    if self.status.error.is_some() {
-                        tr!("plugins.load_failed")
-                    } else {
-                        tr!("plugins.loading")
-                    },
-                    self.status.error.clone(),
-                    self.status.error.as_ref().map(|_| retry),
-                    cx,
-                )))
-                .into_any_element();
-        };
-        let tabs = Segmented::new("plugin-sections")
-            .items([t!("plugins.market_tab"), t!("plugins.installed_tab")])
-            .selected(usize::from(self.show_installed))
-            .on_change(cx.listener(|page, selected, _, cx| {
-                page.show_installed = *selected == 1;
-                cx.notify();
-            }));
-        let content = if self.show_installed {
-            let orphan_providers: Vec<PluginProvider> = data
-                .status
-                .provider_details
-                .iter()
-                .filter(|p| p.package.is_none())
-                .cloned()
-                .collect();
-            let orphan_commands: Vec<PluginCommand> = data
-                .commands
-                .iter()
-                .filter(|c| c.package.is_none())
-                .cloned()
-                .collect();
-            v_flex()
-                .gap_4()
-                .child(self.installed(data, cx))
-                .when(!orphan_providers.is_empty(), |body| {
-                    body.child(self.render_provider_rows(
-                        t!("plugins.unattributed_providers").into(),
-                        &orphan_providers,
-                        cx,
-                    ))
-                })
-                .when(!orphan_commands.is_empty(), |body| {
-                    body.child(self.render_command_rows(
-                        t!("plugins.unattributed_commands").into(),
-                        &orphan_commands,
-                        data.commands_error.as_deref(),
-                        cx,
-                    ))
-                })
-                .into_any_element()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - SHEET_INSET - 50.0;
+        let columns = (((width + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor() as usize).max(1);
+        let card_width =
+            ((width - CARD_GAP * (columns - 1) as f32) / columns as f32).max(CARD_MIN_WIDTH);
+        let ids = self.visible_entries(cx);
+        let count = ids.len();
+        let has_filter = !self.search.read(cx).value().trim().is_empty() || self.kind_index != 0;
+        let discover = self.tab == Tab::Discover;
+        let is_loading = if discover {
+            self.market.value.is_none() && self.market.loading
+                || self.market_search.loading
+                || self.search_delay.is_some()
         } else {
-            self.marketplace(cx).into_any_element()
+            self.status.value.is_none() && self.status.loading
         };
-        div()
-            .id("plugins-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                body.when_some(self.status.error.clone(), |body, error| {
-                    body.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().colors.danger)
-                            .child(error),
-                    )
-                })
-                .child(self.runtime(&data.status, cx))
-                .child(h_flex().child(tabs))
-                .child(content),
+        let body = if count == 0 && is_loading {
+            self.loading_placeholder(card_width, if discover { columns } else { 1 }, cx)
+        } else if count == 0 {
+            let title = match (discover, has_filter, self.status.value.is_some()) {
+                (_, true, _) => tr!("plugins.no_results"),
+                (true, _, _) if self.market.error.is_some() => tr!("plugins.market_unavailable"),
+                (true, _, _) => tr!("plugins.empty_market"),
+                (false, _, true) => tr!("plugins.none_installed"),
+                (false, _, false) => tr!("plugins.status_unavailable"),
+            };
+            let button = if has_filter {
+                Some(
+                    Button::new("plugins-clear-filter")
+                        .outline()
+                        .small()
+                        .label(t!("plugins.show_all"))
+                        .on_click(cx.listener(|page, _, window, cx| {
+                            page.search
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                            page.kind.update(cx, |state, cx| {
+                                state.set_selected_index(
+                                    Some(gpui_kit::component::IndexPath::default()),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            page.kind_index = 0;
+                            page.search_changed(cx);
+                        })),
+                )
+            } else if !discover && self.status.value.is_some() {
+                Some(
+                    Button::new("plugins-discover-empty")
+                        .outline()
+                        .small()
+                        .label(t!("plugins.discover"))
+                        .on_click(cx.listener(|page, _, _, cx| page.set_tab(Tab::Discover, cx))),
+                )
+            } else {
+                None
+            };
+            placeholder(
+                if has_filter {
+                    IconName::Search
+                } else {
+                    IconName::Puzzle
+                },
+                title,
+                None,
+                button,
+                cx,
             )
             .into_any_element()
+        } else if discover {
+            uniform_list(
+                "plugin-discover-grid",
+                count.div_ceil(columns),
+                cx.processor(move |page, range: std::ops::Range<usize>, window, cx| {
+                    range
+                        .map(|row| {
+                            h_flex()
+                                .w_full()
+                                .px_6()
+                                .pt(px(4.0))
+                                .pb(px(6.0))
+                                .gap(px(CARD_GAP))
+                                .children(ids.iter().skip(row * columns).take(columns).filter_map(
+                                    |id| {
+                                        page.market_entry(id, cx).map(|entry| {
+                                            page.render_card(entry, card_width, window, cx)
+                                        })
+                                    },
+                                ))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .into_any_element()
+        } else {
+            uniform_list(
+                "plugin-installed-list",
+                count,
+                cx.processor(move |page, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| {
+                            ids.get(index)
+                                .and_then(|id| {
+                                    page.installed().iter().find(|plugin| &plugin.id == id)
+                                })
+                                .map(|plugin| page.render_installed_row(plugin, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .px_6()
+            .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .pt_2()
+            .pb_3()
+            .gap_3()
+            .child(self.render_toolbar(cx))
+            .when_some(self.market_feedback(cx), |page, error| {
+                page.child(div().px_6().child(error))
+            })
+            .child(div().w_full().flex_1().min_h_0().child(body))
     }
+}
+
+fn matches_filter<const N: usize>(
+    terms: &[String],
+    kind: Option<&&str>,
+    kinds: &[String],
+    fields: [&str; N],
+) -> bool {
+    kind.is_none_or(|wanted| kinds.iter().any(|kind| kind == *wanted))
+        && terms.iter().all(|term| {
+            fields
+                .iter()
+                .any(|field| field.to_lowercase().contains(term))
+        })
+}
+
+fn config_query(id: &str, cx: &App) -> Task<CliResult<NativePluginConfigView>> {
+    query(
+        vec![
+            "plugin".into(),
+            "config".into(),
+            "get".into(),
+            format!("--id={id}"),
+            "--json".into(),
+        ],
+        cx,
+    )
+}
+
+fn plugin_change(label: impl Into<SharedString>, command: &str, id: &str) -> Change {
+    Change::new(
+        label,
+        [
+            "plugin".into(),
+            command.into(),
+            format!("--id={id}"),
+            "--json".into(),
+        ],
+    )
+}
+
+fn localized_desc(en: &str, zh: Option<&str>) -> SharedString {
+    if rust_i18n::locale().starts_with("zh")
+        && let Some(zh) = zh.filter(|text| !text.is_empty())
+    {
+        return zh.to_owned().into();
+    }
+    en.to_owned().into()
+}
+
+fn kind_label(kind: &str) -> SharedString {
+    match kind {
+        "provider" => tr!("plugins.kind_provider"),
+        "middleware" => tr!("plugins.kind_middleware"),
+        "observer" => tr!("plugins.kind_observer"),
+        "probe" => tr!("plugins.kind_probe"),
+        "agent" => tr!("plugins.kind_agent"),
+        "tools" => tr!("plugins.kind_tools"),
+        _ => kind.to_owned().into(),
+    }
+}
+
+fn runtime_label(runtime: &str) -> SharedString {
+    match runtime {
+        "declarative" => tr!("plugins.runtime_declarative"),
+        "node_stdio" => tr!("plugins.runtime_node"),
+        _ => runtime.to_owned().into(),
+    }
+}
+
+fn health_severity(status: &str) -> u8 {
+    match status {
+        "healthy" => 0,
+        "degraded" => 1,
+        "suspected_substitution" => 2,
+        "rate_limited" => 3,
+        _ => 4,
+    }
+}
+
+fn health_badge(status: &str, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let (label, color) = match status {
+        "healthy" => (tr!("plugins.health_healthy"), colors.success),
+        "degraded" => (tr!("plugins.health_degraded"), colors.warning),
+        "suspected_substitution" => (tr!("plugins.health_substitution"), colors.warning),
+        "rate_limited" => (tr!("plugins.health_rate_limited"), colors.warning),
+        "error" => (tr!("plugins.health_error"), colors.danger),
+        _ => (status.to_owned().into(), colors.muted_foreground),
+    };
+    pill(label, color)
+}
+
+fn feedback(message: SharedString, color: Hsla, action: Option<Button>) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .rounded_lg()
+        .bg(color.opacity(0.08))
+        .border_1()
+        .border_color(color.opacity(0.24))
+        .child(
+            div()
+                .flex_none()
+                .child(Icon::new(IconName::Info).small().text_color(color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(color)
+                .child(message),
+        )
+        .children(action)
 }

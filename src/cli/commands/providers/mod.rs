@@ -186,16 +186,8 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                     );
                     obj.insert(
                         "plugin_managed".to_owned(),
-                        json!(
-                            codex_mixin::provider::is_managed_pi_provider(provider)
-                                || codex_mixin::provider::is_native_plugin_provider(provider)
-                        ),
+                        json!(codex_mixin::provider::is_native_plugin_provider(provider)),
                     );
-                    obj.insert(
-                        "pi_plugin_package".to_owned(),
-                        json!(provider.pi_plugin_package),
-                    );
-                    obj.insert("pi_provider_id".to_owned(), json!(provider.pi_provider_id));
                     obj.insert(
                         "native_plugin_id".to_owned(),
                         json!(provider.native_plugin_id),

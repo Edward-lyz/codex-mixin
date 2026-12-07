@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::oauth_binding::{OAuthBindingState, OAuthCredentialSource, ProviderOAuthBinding};
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 pub const MANUAL_MODEL_CONTEXT_WINDOW: u64 = 128_000;
 pub(crate) const AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
 
@@ -17,16 +17,6 @@ pub(crate) fn is_official_model_slug(model: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
         || model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_ID)
 }
-pub(crate) const PI_BRIDGE_PROVIDER_ID: &str = "pi-bridge";
-pub(crate) const PI_BRIDGE_PLACEHOLDER_URL: &str = "http://127.0.0.1:0";
-
-pub fn is_managed_pi_provider(provider: &ProviderDefinition) -> bool {
-    provider.base_url == PI_BRIDGE_PLACEHOLDER_URL
-        && (provider.id == PI_BRIDGE_PROVIDER_ID
-            || provider.pi_provider_id.is_some()
-            || provider.pi_plugin_package.is_some())
-}
-
 pub fn is_native_plugin_provider(provider: &ProviderDefinition) -> bool {
     provider
         .native_plugin_id
@@ -290,12 +280,6 @@ pub struct ProviderDefinition {
     pub cache_warmup: Option<CacheWarmupPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_warmup: Option<QuotaWarmupPolicy>,
-    /// Installed Pi package source (e.g. `npm:pi-workbuddy-hub`) that owns this provider.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pi_plugin_package: Option<String>,
-    /// Provider identifier registered inside the isolated Pi runtime (e.g. `workbuddy`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pi_provider_id: Option<String>,
     /// Installed Mixin native plugin ID (e.g. `workbuddy-proxy`) that owns this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_plugin_id: Option<String>,
@@ -469,8 +453,7 @@ impl ProviderDefinition {
     /// capabilities. Capability and web-search probes are paid completions,
     /// so such providers are never probed.
     pub fn declares_model_capabilities(&self) -> bool {
-        is_managed_pi_provider(self)
-            || is_native_plugin_provider(self)
+        is_native_plugin_provider(self)
             || self.model_source == ProviderModelSource::BaiduOneApi
             || crate::provider::spec_for(self.preset_id.as_deref()).declares_model_capabilities
     }
@@ -764,10 +747,7 @@ impl ProviderDefinition {
     }
 
     pub fn has_configured_credentials(&self) -> bool {
-        if is_managed_pi_provider(self)
-            || is_native_plugin_provider(self)
-            || self.auth.is_configured()
-        {
+        if is_native_plugin_provider(self) || self.auth.is_configured() {
             return true;
         }
         match self.preset_id.as_deref() {

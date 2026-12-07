@@ -13,12 +13,12 @@
 //!   or neither) narrow `turns` to one chart bucket.
 //! - `GET /api/routes` -> `{routes, models}` from `route list --json` and
 //!   `route models --json`.
-//! - `GET /api/quota` -> `quota --json`; `GET /api/doctor` ->
+//! - `GET /api/quota?provider=<id>` -> `quota --json` with an optional provider filter; `GET /api/doctor` ->
 //!   `doctor --quick --json`; `GET /api/logs?lines=N` -> `{text}`.
 //! - `GET /api/agents` -> `agent list --json` plus `template_icons`;
 //!   `GET /api/agents/versions` -> `agent versions --json` (network).
-//! - `GET /api/plugins` -> Pi profile status and registered commands;
-//!   `GET /api/plugins/market?q=<query>&limit=<limit>` -> Pi package search.
+//! - `GET /api/native-plugins` -> installed plugins and local health;
+//!   `/api/native-plugins/market` -> marketplace metadata and update status.
 //! - `GET /api/context` -> `{settings, database_path, totals, sessions}` from
 //!   `context stats --json` and `context config get --json`; with `?session=key`,
 //!   returns `context export --compact --session=key` metadata on demand.
@@ -123,8 +123,6 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/logs", get(logs))
         .route("/api/agents", get(agents))
         .route("/api/agents/versions", get(agent_versions))
-        .route("/api/plugins", get(plugins))
-        .route("/api/plugins/market", get(plugin_market))
         .route("/api/native-plugins", get(native_plugins_status))
         .route("/api/native-plugins/market", get(native_plugins_market))
         .route("/api/native-plugins/{id}/view", get(native_plugin_view))
@@ -489,8 +487,26 @@ async fn keys() -> Result<Json<Value>, ApiError> {
     Ok(Json(run_json(&["config", "keys", "list", "--json"]).await?))
 }
 
-async fn quota() -> Result<Json<Value>, ApiError> {
-    Ok(Json(run_json(&["quota", "--json"]).await?))
+#[derive(Deserialize)]
+struct QuotaQuery {
+    provider: Option<String>,
+}
+
+async fn quota(Query(query): Query<QuotaQuery>) -> Result<Json<Value>, ApiError> {
+    let Some(provider) = query.provider else {
+        return Ok(Json(run_json(&["quota", "--json"]).await?));
+    };
+    if provider.is_empty()
+        || provider.len() > 256
+        || !provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err(ApiError::invalid("invalid quota provider id".to_owned()));
+    }
+    Ok(Json(
+        run_json(&["quota", "--json", &format!("--provider={provider}")]).await?,
+    ))
 }
 
 async fn doctor() -> Result<Json<Value>, ApiError> {
@@ -509,50 +525,14 @@ async fn agent_versions() -> Result<Json<Value>, ApiError> {
     Ok(Json(run_json(&["agent", "versions", "--json"]).await?))
 }
 
-async fn plugins() -> Result<Json<Value>, ApiError> {
-    let status = run_json(&["plugin", "status", "--json"]).await?;
-    let commands = status
-        .get("commands")
-        .filter(|value| value.is_array())
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    Ok(Json(json!({ "status": status, "commands": commands })))
-}
-
 #[derive(Debug, Deserialize)]
 struct PluginMarketQuery {
     q: Option<String>,
     limit: Option<usize>,
 }
 
-async fn plugin_market(Query(query): Query<PluginMarketQuery>) -> Result<Json<Value>, ApiError> {
-    let q = query.q.as_deref().unwrap_or_default();
-    if q.len() > 256 || q.chars().any(char::is_control) || q.trim_start().starts_with("@env:") {
-        return Err(ApiError::invalid(
-            "invalid Pi package search query".to_owned(),
-        ));
-    }
-    let limit = query.limit.unwrap_or(30);
-    if !(1..=100).contains(&limit) {
-        return Err(ApiError::invalid(
-            "Pi package search limit must be 1 to 100".to_owned(),
-        ));
-    }
-    let packages = run_json(&[
-        "plugin",
-        "search",
-        &format!("--query={}", q.trim()),
-        &format!("--limit={limit}"),
-        "--json",
-    ])
-    .await?;
-    Ok(Json(json!({ "packages": packages })))
-}
-
 async fn native_plugins_status() -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        run_json(&["plugin", "native", "status", "--json"]).await?,
-    ))
+    Ok(Json(run_json(&["plugin", "status", "--json"]).await?))
 }
 
 async fn native_plugins_market(
@@ -570,15 +550,30 @@ async fn native_plugins_market(
             "native plugin search limit must be 1 to 100".to_owned(),
         ));
     }
-    let plugins = run_json(&[
+    let mut plugins = run_json(&[
         "plugin",
-        "native",
         "market",
         &format!("--query={}", q.trim()),
         &format!("--limit={limit}"),
         "--json",
     ])
     .await?;
+    if let Some(entries) = plugins.as_array_mut() {
+        for entry in entries {
+            let available = entry["version"]
+                .as_str()
+                .and_then(|version| semver::Version::parse(version).ok());
+            let installed = entry["installed_version"]
+                .as_str()
+                .and_then(|version| semver::Version::parse(version).ok());
+            if available
+                .zip(installed)
+                .is_some_and(|(market, local)| market.cmp_precedence(&local).is_gt())
+            {
+                entry["update_available"] = json!(true);
+            }
+        }
+    }
     Ok(Json(json!({ "plugins": plugins })))
 }
 
@@ -606,7 +601,6 @@ async fn native_plugin_view(
     validate_native_plugin_id(&id)?;
     let mut args = vec![
         "plugin".to_owned(),
-        "native".to_owned(),
         "view".to_owned(),
         format!("--id={id}"),
         "--json".to_owned(),
@@ -635,15 +629,7 @@ async fn native_plugin_view(
 async fn native_plugin_config(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     validate_native_plugin_id(&id)?;
     Ok(Json(
-        run_json(&[
-            "plugin",
-            "native",
-            "config",
-            "get",
-            &format!("--id={id}"),
-            "--json",
-        ])
-        .await?,
+        run_json(&["plugin", "config", "get", &format!("--id={id}"), "--json"]).await?,
     ))
 }
 

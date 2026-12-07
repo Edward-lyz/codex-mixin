@@ -7,14 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
-use serde_json::Value;
-use smol::channel::{Receiver, Sender};
 
 use crate::cli::{Cli, CliError, CliResult, Progress, Secret};
-use crate::model::{
-    Autostart, Interface, PluginData, PluginEvent, PluginEventResult, ProviderList, QuotaEntry,
-    ServiceStatus,
-};
+use crate::model::{Autostart, Interface, ProviderList, QuotaEntry, ServiceStatus};
 use crate::startup;
 use crate::updater::{APP_VERSION, is_newer};
 
@@ -485,45 +480,6 @@ impl Store {
         })
     }
 
-    pub(crate) fn run_plugin_events(
-        &mut self,
-        label: SharedString,
-        args: Vec<String>,
-        cx: &mut Context<Self>,
-    ) -> (
-        Sender<Value>,
-        Receiver<PluginEvent>,
-        Task<CliResult<PluginEventResult>>,
-    ) {
-        let change_id = self.next_change;
-        self.next_change += 1;
-        self.running.push((change_id, label, None));
-        cx.notify();
-
-        let cli = self.cli.clone();
-        let (reply_sender, replies) = smol::channel::bounded(8);
-        let (event_sender, events) = smol::channel::bounded(256);
-        let task = cx.spawn(async move |this, cx| {
-            let result = cli_thread(move || {
-                let stream = event_sender.clone();
-                let result = cli.plugin_events(&args, replies, move |event| {
-                    stream
-                        .send_blocking(event)
-                        .map_err(|_| CliError::new(rust_i18n::t!("plugins.operation_cancelled")))
-                });
-                event_sender.close();
-                result
-            })
-            .await;
-            let _ = this.update(cx, |store, cx| {
-                store.finish_change(change_id, cx);
-                cx.notify();
-            });
-            result
-        });
-        (reply_sender, events, task)
-    }
-
     fn finish_change(&mut self, change_id: u64, cx: &mut Context<Self>) {
         self.running.retain(|(id, _, _)| *id != change_id);
         self.revision += 1;
@@ -543,11 +499,6 @@ pub fn query<T: serde::de::DeserializeOwned + Send + 'static>(
         cli.query::<T>(&args)
     });
     cx.background_spawn(work)
-}
-
-pub fn plugin_data(cx: &App) -> Task<CliResult<PluginData>> {
-    let cli = Store::global(cx).read(cx).cli();
-    cx.background_spawn(cli_thread(move || cli.plugin_data()))
 }
 
 /// Runs CLI work on a plain OS thread. Executor threads carry a background

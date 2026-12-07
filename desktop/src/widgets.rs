@@ -342,7 +342,7 @@ pub fn page_header(
 }
 
 /// A compact capsule label, tinted by its meaning.
-pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement + Styled {
     div()
         .flex_none()
         .px_2()
@@ -468,4 +468,27 @@ pub fn setting_row(
 /// A thin divider between [`setting_row`]s.
 pub fn row_divider(cx: &App) -> impl IntoElement {
     div().mx_4().h_px().bg(cx.theme().colors.border)
+}
+
+/// Plugin market entries supply a name for their tile.
+pub fn letter_logo_tile(name: &str, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let letter = name
+        .chars()
+        .find(|letter| letter.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |letter| letter.to_uppercase().collect());
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size_9()
+        .rounded(px(10.0))
+        .bg(colors.primary.opacity(0.11))
+        .border_1()
+        .border_color(colors.primary.opacity(0.16))
+        .text_color(colors.primary)
+        .text_size(px(16.0))
+        .font_semibold()
+        .child(letter)
 }

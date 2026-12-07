@@ -68,297 +68,219 @@ console.page.routing:
 console.page.settings:
   en: "Settings"
   zh-CN: "设置"
-plugins.runtime_section:
-  en: "Runtime"
-  zh-CN: "运行环境"
-plugins.runtime:
-  en: "Isolated Pi profile"
-  zh-CN: "独立 Pi 环境"
-plugins.runtime_pending:
-  en: "Set up on first install"
-  zh-CN: "首次安装插件时初始化"
-plugins.runtime_unknown:
-  en: "Version unavailable"
-  zh-CN: "无法读取版本"
-plugins.upgrade_runtime:
-  en: "Update Pi"
-  zh-CN: "更新 Pi"
-plugins.latest_pi_version:
-  en: "Latest available: %{version}"
-  zh-CN: "最新可用版本：%{version}"
-plugins.update_check_failed:
-  en: "Could not check for Pi updates: %{error}"
-  zh-CN: "无法检查 Pi 更新：%{error}"
-plugins.auto_upgrade_stopped:
-  en: "Automatic Pi update failed after three attempts. Refresh to retry or update manually."
-  zh-CN: "Pi 自动更新连续失败三次。刷新后重试，或手动更新。"
-plugins.pi_version:
-  en: "Pi %{version}"
-  zh-CN: "Pi %{version}"
-plugins.node_version:
-  en: "Node.js %{version}"
-  zh-CN: "Node.js %{version}"
-plugins.node_missing:
-  en: "Install Node.js to continue"
-  zh-CN: "请先安装 Node.js"
-plugins.npm_registry:
-  en: "npm download source"
-  zh-CN: "npm 下载源"
-plugins.registry_hint:
-  en: "Custom registry URL"
-  zh-CN: "自定义源地址"
-plugins.registry_save:
-  en: "Save"
-  zh-CN: "保存"
-plugins.model_summary:
-  en: "%{providers} providers · %{models} models"
-  zh-CN: "%{providers} 个服务商 · %{models} 个模型"
-plugins.models_unavailable:
-  en: "Model catalog unavailable"
-  zh-CN: "暂时无法读取模型目录"
-plugins.extension_errors:
-  en: "Pi reported %{count} extension errors."
-  zh-CN: "Pi 报告了 %{count} 个插件错误。"
-plugins.update_all:
-  en: "Update All"
-  zh-CN: "更新全部"
-plugins.sync:
-  en: "Sync Models"
-  zh-CN: "同步模型"
-plugins.refresh:
-  en: "Refresh"
-  zh-CN: "刷新"
-plugins.in_progress:
-  en: "%{action} in progress…"
-  zh-CN: "正在%{action}…"
-plugins.installed_section:
-  en: "Installed Packages"
-  zh-CN: "已安装插件"
-plugins.market_tab:
-  en: "Marketplace"
-  zh-CN: "市场"
-plugins.installed_tab:
-  en: "Installed"
-  zh-CN: "已安装"
-plugins.none_installed:
-  en: "No packages installed."
-  zh-CN: "还没有安装插件。"
-plugins.update:
-  en: "Update"
-  zh-CN: "更新"
-plugins.remove:
-  en: "Remove"
-  zh-CN: "卸载"
-plugins.provider_section:
-  en: "Provider Accounts"
-  zh-CN: "服务商账号"
-plugins.login:
-  en: "Sign In"
-  zh-CN: "登录"
-plugins.login_title:
-  en: "Sign in to %{provider}"
-  zh-CN: "登录 %{provider}"
-plugins.login_done:
-  en: "Signed in to %{provider}. Synced models: %{count}."
-  zh-CN: "已登录 %{provider}，同步了 %{count} 个模型。"
-plugins.copy_code:
-  en: "Copy Code"
-  zh-CN: "复制验证码"
-plugins.logout:
-  en: "Log Out"
-  zh-CN: "退出登录"
-plugins.command_section:
-  en: "Plugin Commands"
-  zh-CN: "插件命令"
-plugins.run:
-  en: "Run"
-  zh-CN: "运行"
-plugins.run_command_title:
-  en: "Run %{name}"
-  zh-CN: "运行 %{name}"
-plugins.arguments:
-  en: "Arguments (optional)"
-  zh-CN: "参数（可选）"
-plugins.command_output:
-  en: "Output from %{name}"
-  zh-CN: "%{name} 的输出"
-plugins.command_no_output:
-  en: "The command completed without output."
-  zh-CN: "命令已完成，没有输出。"
-plugins.command_completed:
-  en: "Command completed."
-  zh-CN: "命令已完成。"
-plugins.operation_running:
-  en: "Waiting for the plugin…"
-  zh-CN: "正在等待插件响应…"
-plugins.operation_cancelled:
-  en: "Operation cancelled."
-  zh-CN: "操作已取消。"
-plugins.stop_operation:
-  en: "Stop Operation"
-  zh-CN: "停止操作"
-plugins.native_tab:
-  en: "Mixin Plugins"
-  zh-CN: "Mixin 原生插件"
-plugins.pi_compat_tab:
-  en: "Pi Compatibility"
-  zh-CN: "Pi 兼容"
-plugins.native_health_tab:
-  en: "Model Health"
-  zh-CN: "模型健康"
-plugins.native_runtime_section:
-  en: "Mixin Plugin Runtime"
-  zh-CN: "Mixin 原生插件环境"
-plugins.native_market_url:
-  en: "Plugin Market"
-  zh-CN: "插件市场"
-plugins.native_market_section:
-  en: "Mixin Plugin Market"
-  zh-CN: "Mixin 官方插件市场"
-plugins.native_search_hint:
-  en: "Search Mixin plugins, or enter a plugin ID / bundle URL"
-  zh-CN: "搜索 Mixin 插件，或输入插件 ID / 压缩包链接"
-plugins.native_enable:
-  en: "Enable"
-  zh-CN: "启用"
-plugins.native_disable:
-  en: "Disable"
-  zh-CN: "停用"
-plugins.native_configure:
-  en: "Settings"
-  zh-CN: "配置"
-plugins.native_save_settings:
-  en: "Save Settings"
-  zh-CN: "保存配置"
-plugins.native_details:
-  en: "Details"
-  zh-CN: "详情"
-plugins.native_back:
-  en: "Back"
-  zh-CN: "返回"
-plugins.native_pure_rust:
-  en: "Pure Rust"
-  zh-CN: "纯 Rust"
-plugins.native_no_health:
-  en: "No degradation or probe signals recorded yet."
-  zh-CN: "暂无模型健康或降智探测记录。"
-plugins.native_health_section:
-  en: "Model Health & Degradation"
-  zh-CN: "模型健康与降智监控"
-plugins.native_run_probe:
-  en: "Run Probe"
-  zh-CN: "运行探测"
-plugins.native_secret_configured:
-  en: "Configured (leave blank to keep)"
-  zh-CN: "已配置（留空保持不变）"
-plugins.native_actions_section:
-  en: "Plugin Actions"
-  zh-CN: "插件操作"
+plugins.discover:
+  en: "Discover"
+  zh-CN: "发现"
 plugins.installed:
   en: "Installed"
   zh-CN: "已安装"
-plugins.missing_result:
-  en: "The CLI did not return the expected result."
-  zh-CN: "CLI 未返回预期的结果。"
-plugins.reply_failed:
-  en: "Could not send the answer to the plugin."
-  zh-CN: "无法将回答发送给插件。"
-plugins.confirm:
-  en: "Confirm"
-  zh-CN: "确认"
-plugins.submit:
-  en: "Submit"
-  zh-CN: "提交"
-plugins.close:
-  en: "Close"
-  zh-CN: "关闭"
-plugins.market_section:
-  en: "Pi Package Marketplace"
-  zh-CN: "Pi 插件市场"
-plugins.search:
-  en: "Search"
-  zh-CN: "搜索"
-plugins.search_hint:
-  en: "Search packages or enter an npm package name to install"
-  zh-CN: "搜索插件，或直接输入 npm 包名安装"
-plugins.direct_install:
-  en: "Install \"%{spec}\""
-  zh-CN: "直接安装 \"%{spec}\""
-plugins.manage:
-  en: "Manage"
-  zh-CN: "管理"
-plugins.overview:
-  en: "Overview"
-  zh-CN: "概览"
-plugins.overview_version:
-  en: "Version %{version}"
-  zh-CN: "版本 %{version}"
-plugins.package_summary:
-  en: "%{providers} providers · %{models} models · %{commands} commands"
-  zh-CN: "%{providers} 个服务商 · %{models} 个模型 · %{commands} 个命令"
-plugins.open_provider:
-  en: "Open in Providers"
-  zh-CN: "在服务商中查看"
-plugins.not_signed_in:
-  en: "Not signed in"
-  zh-CN: "未登录"
-plugins.signed_in:
-  en: "Signed in"
-  zh-CN: "已登录"
-plugins.auth_managed:
-  en: "Managed by plugin"
-  zh-CN: "由插件管理"
-plugins.auth_unknown:
-  en: "Unknown"
-  zh-CN: "登录状态未知"
-plugins.model_count:
-  en: "%{count} models"
-  zh-CN: "%{count} 个模型"
-plugins.open_plugin:
-  en: "Open Plugin Page"
-  zh-CN: "打开插件详情"
-plugins.arguments_hint:
-  en: "Available arguments (click to fill)"
-  zh-CN: "可用参数（点击填入）"
-plugins.no_providers:
-  en: "This plugin has not registered any providers."
-  zh-CN: "此插件暂未注册服务商。"
-plugins.no_commands:
-  en: "This plugin has not registered any commands."
-  zh-CN: "此插件暂未注册命令。"
-plugins.unattributed_providers:
-  en: "Other Provider Accounts"
-  zh-CN: "其他服务商账号"
-plugins.unattributed_commands:
-  en: "Other Plugin Commands"
-  zh-CN: "其他插件命令"
-plugins.managed_badge:
-  en: "Plugin"
-  zh-CN: "插件"
-plugins.provider_tab:
-  en: "Plugin & Quota"
-  zh-CN: "插件与额度"
-plugins.provider_managed_by:
-  en: "Managed by plugin %{package}"
-  zh-CN: "由插件 %{package} 控制"
-plugins.provider_section_detail:
-  en: "Check quota, sign in, or run commands exposed by this plugin."
-  zh-CN: "可在此查看额度、管理账号或运行该插件提供的命令。"
+plugins.installed_count:
+  en: "Installed (%{count})"
+  zh-CN: "已安装（%{count}）"
 plugins.install:
   en: "Install"
   zh-CN: "安装"
-plugins.already_installed:
-  en: "Installed"
-  zh-CN: "已安装"
+plugins.install_from_source:
+  en: "Install from URL or ID"
+  zh-CN: "通过链接或 ID 安装"
+plugins.source_hint:
+  en: "Plugin bundle URL or market ID"
+  zh-CN: "插件包链接或市场 ID"
+plugins.update:
+  en: "Update"
+  zh-CN: "更新"
+plugins.enable:
+  en: "Enable"
+  zh-CN: "启用"
+plugins.disable:
+  en: "Disable"
+  zh-CN: "停用"
+plugins.enabled:
+  en: "Enabled"
+  zh-CN: "已启用"
+plugins.disabled:
+  en: "Disabled"
+  zh-CN: "已停用"
+plugins.configure:
+  en: "Configure"
+  zh-CN: "配置"
+plugins.credentials_missing:
+  en: "Credentials required"
+  zh-CN: "缺少凭据"
+plugins.refresh:
+  en: "Refresh"
+  zh-CN: "刷新"
+plugins.retry:
+  en: "Retry"
+  zh-CN: "重试"
+plugins.search_hint:
+  en: "Search plugins"
+  zh-CN: "搜索插件"
+plugins.all_kinds:
+  en: "All kinds"
+  zh-CN: "全部类型"
+plugins.kind_provider:
+  en: "Provider"
+  zh-CN: "供应商"
+plugins.kind_middleware:
+  en: "Middleware"
+  zh-CN: "中间件"
+plugins.kind_observer:
+  en: "Observer"
+  zh-CN: "观察器"
+plugins.kind_probe:
+  en: "Probe"
+  zh-CN: "探针"
+plugins.kind_agent:
+  en: "Agent"
+  zh-CN: "智能体"
+plugins.kind_tools:
+  en: "Tools"
+  zh-CN: "工具"
+plugins.runtime_declarative:
+  en: "No subprocess"
+  zh-CN: "零子进程"
+plugins.runtime_node:
+  en: "Node.js"
+  zh-CN: "Node.js"
+plugins.node_missing:
+  en: "Node.js is unavailable. Plugins that require it cannot run."
+  zh-CN: "未检测到 Node.js。依赖它的插件无法运行。"
+plugins.show_all:
+  en: "Show all"
+  zh-CN: "显示全部"
 plugins.no_results:
-  en: "No matching packages."
-  zh-CN: "没有匹配的插件。"
-plugins.loading:
-  en: "Loading Pi runtime…"
-  zh-CN: "正在读取 Pi 运行环境…"
-plugins.load_failed:
-  en: "Could not load Pi runtime"
-  zh-CN: "无法读取 Pi 运行环境"
+  en: "No plugins match these filters"
+  zh-CN: "没有插件符合当前筛选条件"
+plugins.none_installed:
+  en: "No plugins installed yet"
+  zh-CN: "尚未安装插件"
+plugins.empty_market:
+  en: "The market has no plugins yet"
+  zh-CN: "插件市场暂无插件"
+plugins.market_unavailable:
+  en: "The plugin market is unavailable"
+  zh-CN: "暂时无法访问插件市场"
+plugins.market_error:
+  en: "Could not load the market. %{error}"
+  zh-CN: "无法加载插件市场。%{error}"
+plugins.market_error_source:
+  en: "Could not load %{url}. %{error}"
+  zh-CN: "无法加载 %{url}。%{error}"
+plugins.status_unavailable:
+  en: "Could not load installed plugins"
+  zh-CN: "无法加载已安装插件"
+plugins.unavailable:
+  en: "Plugin details are unavailable"
+  zh-CN: "暂时无法查看插件详情"
+plugins.query_too_long:
+  en: "Use a shorter query to search the market."
+  zh-CN: "请缩短关键词后再搜索插件市场。"
+plugins.details:
+  en: "Details"
+  zh-CN: "详情"
+plugins.working:
+  en: "Working…"
+  zh-CN: "处理中…"
+plugins.operation_failed:
+  en: "Action failed"
+  zh-CN: "操作失败"
+plugins.version_installed:
+  en: "Installed %{version}"
+  zh-CN: "已安装 %{version}"
+plugins.version_available:
+  en: "Market %{version}"
+  zh-CN: "市场版本 %{version}"
+plugins.homepage:
+  en: "Homepage"
+  zh-CN: "主页"
+plugins.settings:
+  en: "Settings"
+  zh-CN: "设置"
+plugins.save_settings:
+  en: "Save settings"
+  zh-CN: "保存设置"
+plugins.secret_configured:
+  en: "Stored. Enter a new value to replace it."
+  zh-CN: "已配置。输入新值可替换。"
+plugins.add_item:
+  en: "Add item"
+  zh-CN: "添加一项"
+plugins.remove_item:
+  en: "Remove item"
+  zh-CN: "移除此项"
+plugins.open_provider:
+  en: "Open provider"
+  zh-CN: "打开供应商"
+plugins.invalid_number:
+  en: "Enter a valid number for %{field}."
+  zh-CN: "请为「%{field}」输入有效数字。"
+plugins.settings_encode_error:
+  en: "Could not prepare settings for saving."
+  zh-CN: "无法准备待保存的设置。"
+plugins.select_value:
+  en: "Select a value"
+  zh-CN: "请选择"
+plugins.required_field:
+  en: "%{field} (required)"
+  zh-CN: "%{field}（必填）"
+plugins.sync:
+  en: "Sync models"
+  zh-CN: "同步模型"
+plugins.remove:
+  en: "Uninstall"
+  zh-CN: "卸载"
+plugins.remove_title:
+  en: "Uninstall %{name}?"
+  zh-CN: "卸载 %{name}？"
+plugins.remove_confirm:
+  en: "This removes the plugin and its stored settings, credentials, and managed provider."
+  zh-CN: "插件及其已存设置、凭据和托管供应商将一并删除。"
+plugins.actions:
+  en: "Plugin actions"
+  zh-CN: "插件操作"
+plugins.action_confirm:
+  en: "Continue with this plugin action?"
+  zh-CN: "确定执行此插件操作？"
+plugins.probe:
+  en: "Model probe"
+  zh-CN: "模型探测"
+plugins.run_probe:
+  en: "Run probe"
+  zh-CN: "开始探测"
+plugins.probe_provider:
+  en: "Provider ID"
+  zh-CN: "供应商 ID"
+plugins.probe_model:
+  en: "Model ID"
+  zh-CN: "模型 ID"
+plugins.health:
+  en: "Health"
+  zh-CN: "健康状态"
+plugins.quota:
+  en: "Quota"
+  zh-CN: "额度"
+plugins.no_health:
+  en: "No health records yet"
+  zh-CN: "暂无健康记录"
+plugins.health_score:
+  en: "%{summary} · Score %{score}"
+  zh-CN: "%{summary} · 评分 %{score}"
+plugins.health_healthy:
+  en: "Healthy"
+  zh-CN: "正常"
+plugins.health_degraded:
+  en: "Degraded"
+  zh-CN: "异常"
+plugins.health_substitution:
+  en: "Suspected substitution"
+  zh-CN: "疑似模型替换"
+plugins.health_rate_limited:
+  en: "Rate limited"
+  zh-CN: "已限流"
+plugins.health_error:
+  en: "Error"
+  zh-CN: "错误"
 providers.add:
   en: "Add Provider…"
   zh-CN: "添加服务商…"
@@ -386,27 +308,12 @@ providers.tab.models:
 providers.tab.connection:
   en: "Connection"
   zh-CN: "连接设置"
-providers.tab.plugin:
-  en: "Plugin"
-  zh-CN: "插件"
 providers.plugin_managed:
   en: "Plugin"
   zh-CN: "插件管理"
-providers.plugin_section:
-  en: "Plugin"
-  zh-CN: "插件"
-providers.plugin_source:
-  en: "Source Package"
-  zh-CN: "来源插件"
 providers.open_plugin_detail:
   en: "Open Plugin"
   zh-CN: "打开插件"
-providers.plugin_auth:
-  en: "Sign-in"
-  zh-CN: "登录授权"
-providers.plugin_commands_section:
-  en: "Plugin Commands"
-  zh-CN: "插件命令"
 providers.loading:
   en: "Reading providers…"
   zh-CN: "正在读取服务商…"

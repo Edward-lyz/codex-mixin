@@ -53,10 +53,10 @@ const PAGES: [Page; 7] = [
     Page::Settings,
 ];
 
-const SIDEBAR_WIDTH: f32 = 212.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 212.0;
 const PROVIDER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Gap between the page sheet and the window edges.
-const SHEET_INSET: f32 = 8.0;
+pub(crate) const SHEET_INSET: f32 = 8.0;
 /// Space above page content inside the sheet: the rest of the drag strip,
 /// which the title bar overlay covers.
 const SHEET_HEADROOM: f32 = 14.0;
@@ -313,7 +313,7 @@ impl Console {
     }
 
     /// Opens an installed plugin's details in the console.
-    pub fn open_plugin(package: String, cx: &mut App) {
+    pub fn open_plugin(plugin_id: String, cx: &mut App) {
         Self::open(Some(Page::Plugins), cx);
         if let Some(handle) = cx.try_global::<ConsoleWindow>().map(|window| window.handle)
             && cx.windows().contains(&handle)
@@ -326,7 +326,7 @@ impl Console {
                         console.select(Page::Plugins, window, cx);
                         if let Some(plugins) = &console.plugins {
                             plugins.update(cx, |plugins, cx| {
-                                plugins.open_package_detail(&package, window, cx);
+                                plugins.open_detail(&plugin_id, window, cx);
                             });
                         }
                     });

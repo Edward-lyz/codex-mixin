@@ -70,13 +70,11 @@ pub use types::{
     ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
     ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, QuotaWarmupPolicy,
-    is_managed_pi_provider, is_native_plugin_provider,
+    is_native_plugin_provider,
 };
 
 pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;
-pub(crate) use types::{
-    AUTO_REVIEW_MODEL_ID, PI_BRIDGE_PLACEHOLDER_URL, PI_BRIDGE_PROVIDER_ID, is_official_model_slug,
-};
+pub(crate) use types::{AUTO_REVIEW_MODEL_ID, is_official_model_slug};
 
 pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 

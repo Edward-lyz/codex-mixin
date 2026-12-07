@@ -33,7 +33,7 @@ pub use runtime::{benchmark, catalog, context, fusion, plugin_pipeline, server};
 
 // Historic crate-internal modules; their external visibility stays unchanged.
 pub(crate) use core::{images, usage};
-pub(crate) use infra::{ech, pi_plugins};
+pub(crate) use infra::ech;
 pub(crate) use runtime::{gateway, upstream};
 
 pub const CODEX_MIXIN_PROVIDER: &str = "codex-mixin";

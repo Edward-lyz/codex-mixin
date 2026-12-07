@@ -447,26 +447,24 @@ impl TokenUsageAggregator {
     ) -> Option<f64> {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
-            usage.reported_cost_usd.or_else(|| {
-                let prices = self.prices.current();
-                prices
-                    .lookup(model_id)
-                    .or_else(|| {
-                        if self.agy_providers.contains(provider_id) {
-                            ModelPrices::published_agy_price(model_id, SystemTime::now())
-                        } else {
-                            None
-                        }
-                    })
-                    .map(|price| {
-                        price.cost_usd(
-                            usage.input_tokens.unwrap_or(0),
-                            usage.cache_read_tokens.unwrap_or(0),
-                            usage.cache_creation_tokens.unwrap_or(0),
-                            usage.output_tokens.unwrap_or(0),
-                        )
-                    })
-            })
+            let prices = self.prices.current();
+            prices
+                .lookup(model_id)
+                .or_else(|| {
+                    if self.agy_providers.contains(provider_id) {
+                        ModelPrices::published_agy_price(model_id, SystemTime::now())
+                    } else {
+                        None
+                    }
+                })
+                .map(|price| {
+                    price.cost_usd(
+                        usage.input_tokens.unwrap_or(0),
+                        usage.cache_read_tokens.unwrap_or(0),
+                        usage.cache_creation_tokens.unwrap_or(0),
+                        usage.output_tokens.unwrap_or(0),
+                    )
+                })
         } else {
             Some(0.0)
         };
@@ -848,7 +846,6 @@ pub(crate) struct UpstreamCacheUsage {
     pub(crate) cache_read_tokens: Option<u64>,
     pub(crate) cache_creation_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
-    pub(crate) reported_cost_usd: Option<f64>,
     pub(crate) ttft_micros: Option<u64>,
     pub(crate) generation_micros: Option<u64>,
 }
@@ -914,18 +911,17 @@ impl UpstreamCacheUsage {
         }
     }
 
-    /// True when the provider supplied counters or an upstream-reported cost.
+    /// True when the provider supplied usable counters.
     /// All-zero placeholder usage on intermediate frames does not count by itself.
     pub(crate) fn observed(&self) -> bool {
-        self.reported_cost_usd.is_some()
-            || [
-                self.input_tokens,
-                self.cache_read_tokens,
-                self.cache_creation_tokens,
-                self.output_tokens,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|value| value > 0)
+        [
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+            self.output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value > 0)
     }
 }

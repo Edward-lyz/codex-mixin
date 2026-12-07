@@ -346,10 +346,46 @@ async function runAction(button, action, params, messages = {}) {
   const controls = [...document.querySelectorAll("[data-action]")].map((node) => [node, node.disabled]);
   controls.forEach(([node]) => (node.disabled = true));
   if (button) {
-    button.classList.add("is-busy");
+    if (!messages.inline) button.classList.add("is-busy");
     button.setAttribute("aria-busy", "true");
   }
   $("#view").setAttribute("aria-busy", "true");
+  const finish = () => {
+    state.busy = false;
+    controls.forEach(([node, disabled]) => { node.disabled = disabled; });
+    for (const node of document.querySelectorAll("[data-action-waiting]")) {
+      node.disabled = false;
+      node.removeAttribute("data-action-waiting");
+    }
+    if (button) {
+      button.classList.remove("is-busy");
+      button.removeAttribute("aria-busy");
+    }
+    $("#view").setAttribute("aria-busy", "false");
+  };
+  if (messages.inline) {
+    const label = button.textContent;
+    button.textContent = t("进行中…");
+    messages.inline.replaceChildren();
+    try {
+      const result = await streamAction(action, params, () => {});
+      if (result.json?.ok === false) throw new Error(result.json.message || t("操作失败"));
+      toast("ok", messages.ok || t("已完成"), result.json?.message);
+      return result;
+    } catch (error) {
+      if (error.status !== 401) {
+        const [title, detail] = describeError(error);
+        messages.inline.replaceChildren(pluginError(title, { message: detail }, () => button.click()));
+        messages.onFailure?.(title, detail);
+        toast("bad", title, detail);
+      }
+      return null;
+    } finally {
+      button.textContent = label;
+      finish();
+      if (pluginView.pagePending) updateNativePluginPage();
+    }
+  }
   const dialog = $("#operation");
   const output = $("#operation-output");
   const status = $("#operation-status");
@@ -496,19 +532,13 @@ async function runAction(button, action, params, messages = {}) {
     dismiss.textContent = t("关闭");
     connection.textContent = t("执行已结束 · 用时 {0} 秒", Math.round((performance.now() - started) / 1000));
     if (dialog.open) dismiss.focus({ preventScroll: true });
-    state.busy = false;
-    controls.forEach(([node, disabled]) => { if (node.isConnected) node.disabled = disabled; });
-    if (button) {
-      button.classList.remove("is-busy");
-      button.removeAttribute("aria-busy");
-    }
-    $("#view").setAttribute("aria-busy", "false");
+    finish();
     // A successful mutation must not wait for unrelated snapshot/network I/O.
     void refresh(true);
     // Agent state comes from a separate CLI query; re-read it after changes.
     if (state.page === "apps") void loadAgents();
     if (state.page === "plugins") reloadPlugins();
-    if (state.page === "providers" && svc.tab === "plugin") void ensurePluginProfile();
+    if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   }
   // Result sheets and follow-up navigation wait until this result is acknowledged.
   await closed;
@@ -521,9 +551,12 @@ function lastLine(text) {
 }
 
 function actionButton(label, action, params, messages = {}, variant = "") {
-  const button = h("button", { class: `btn ${variant}`.trim(), type: "button", "data-action": "", text: label });
-  button.disabled = state.busy;
-  button.addEventListener("click", () => runAction(button, action, typeof params === "function" ? params() : params, messages));
+  const button = h("button", { class: `btn ${variant}`.trim(), type: "button", "data-action": "", disabled: state.busy,
+    "data-action-waiting": messages.inline && state.busy ? "" : null, text: label });
+  button.addEventListener("click", async () => {
+    const result = await runAction(button, action, typeof params === "function" ? params() : params, messages);
+    if (result) messages.onSuccess?.(result.json);
+  });
   return button;
 }
 
@@ -542,6 +575,7 @@ function showGate(message) {
   state.token = "";
   clearFaviconCache();
   clearTimeout(state.timer);
+  if (pluginView.detail) $("#sheet").close();
   $("#shell").hidden = true;
   $("#gate").hidden = false;
   const error = $("#gate-error");
@@ -610,6 +644,7 @@ function navigate(pageId, options = {}) {
     contextArchive.data = null;
     contextArchive.loading = false;
   }
+  if (changed && state.page === "plugins" && pluginView.detail) closeSheet();
   // Re-read routes on entry unless an unsaved draft would be lost.
   if (changed && page.id === "routing" && !routing.draft?.dirty) {
     routing.data = null;
@@ -720,7 +755,7 @@ function render({ animate }) {
   const scroll = window.scrollY;
   let content;
   if (state.page === "plugins") {
-    content = RENDERERS.plugins();
+    content = [RENDERERS.plugins()];
   } else if (!state.snapshot && !state.loadError) {
     content = [h("div", { class: "skeleton" }), h("div", { class: "grid grid-3" }, h("div", { class: "skeleton" }), h("div", { class: "skeleton" }), h("div", { class: "skeleton" }))];
   } else if (!state.snapshot) {
@@ -1712,7 +1747,7 @@ function providerIcon(provider, size = 28) {
   if (useFavicon && (!cached || (cached.status !== "pending" && !fresh))) {
     ensureProviderFavicon(provider.id, provider.website_url, faviconKey);
   }
-  if (!provider.plugin_managed) return icon;
+  if (!provider.native_plugin_id) return icon;
   const puzzle = svgNode("svg", { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
   puzzle.append(svgNode("path", { d: "M13.5 9V5.5a1.5 1.5 0 0 0-1.5-1.5H9.8a1.5 1.5 0 1 1-3 0H4.5A1.5 1.5 0 0 0 3 5.5v2.2a1.5 1.5 0 1 1 0 3v1.8A1.5 1.5 0 0 0 4.5 14h2.3a1.5 1.5 0 1 1 3 0H12a1.5 1.5 0 0 0 1.5-1.5V10.7a1.5 1.5 0 1 1 0-1.7z" }));
   const badge = h("span", { class: "svc-plugin-badge", title: t("由插件管理"), "aria-label": t("由插件管理") }, puzzle);
@@ -1932,15 +1967,12 @@ function serviceHeader(provider) {
     : provider.enabled ? h("span", { class: `badge ${health.tone === "is-bad" ? "badge-bad" : "badge-ok"}`, text: health.tone === "is-bad" ? t("需要处理") : t("配置就绪") }) : h("span", { class: "badge", text: t("停用") });
   const refreshed = provider.models_refreshed_at_ms ? t("上次刷新 {0}", new Date(provider.models_refreshed_at_ms).toLocaleString("zh-CN", { hour12: false })) : t("尚未刷新");
   const sub = [official ? t("官方服务商 · {0}", provider.instance_id || provider.id) : provider.id, t("已加入 {0} / 可选 {1}", (provider.selected_models || []).length, (provider.cached_models || []).length), refreshed].join(" · ");
-  const tabList = provider.plugin_managed
+  const tabList = provider.native_plugin_id
     ? [["models", t("模型")], ["plugin", t("插件与额度")], ["connection", t("连接设置")]]
     : [["models", t("模型")], ["connection", t("连接设置")]];
-  const activeTab = provider.plugin_managed || svc.tab !== "plugin" ? svc.tab : "models";
+  const activeTab = provider.native_plugin_id || svc.tab !== "plugin" ? svc.tab : "models";
   const tabs = segmented(tabList, activeTab, (value) => {
     svc.tab = value;
-    if (value === "plugin" && !pluginView.profile.data && !pluginView.profile.loading) {
-      void ensurePluginProfile();
-    }
     render({ animate: false });
   }, t("详情页面"));
   const items = [];
@@ -2493,11 +2525,11 @@ RENDERERS.providers = () => {
   if (!providers.length) return card(null, null, emptyState(t("还没有服务商"), t("通过新增服务商选择 OAuth 登录或兼容 API 预设。"), h("button", { class: "btn btn-primary", type: "button", text: t("新增服务商"), onclick: openAddProvider })));
   const selected = providers.find((provider) => provider.id === svc.selected) || providers[0];
   svc.selected = selected.id;
-  if (!selected.plugin_managed && svc.tab === "plugin") svc.tab = "models";
+  if (!selected.native_plugin_id && svc.tab === "plugin") svc.tab = "models";
   const issue = (selected.readiness_issues || []).map((id) => ISSUE_LABELS[id] || id);
   const body = svc.tab === "connection"
     ? connectionTab(selected)
-    : svc.tab === "plugin" && selected.plugin_managed
+    : svc.tab === "plugin" && selected.native_plugin_id
       ? pluginProviderTab(selected)
       : modelsTab(selected);
   return h(
@@ -3275,118 +3307,324 @@ RENDERERS.apps = () => {
   ];
 };
 
-// ---------- Pi plugins ----------
+// ---------- Plugins ----------
 
+const PLUGIN_GROUPS = [
+  ["provider", "服务商", ["provider"]],
+  ["middleware", "中间件", ["middleware"]],
+  ["monitoring", "观测与探测", ["observer", "probe"]],
+  ["other", "其他", []],
+];
+const PLUGIN_KINDS = {
+  provider: "服务商", middleware: "中间件", observer: "观测", probe: "探测", agent: "Agent", tools: "工具",
+};
 const pluginView = {
-  tab: "native",
-  profile: {},
-  market: {},
-  query: "",
-  selectedPackage: null,
-  nativeStatus: {},
-  nativeMarket: {},
-  nativeQuery: "",
-  selectedNative: null,
-  nativeDetailView: {},
-  nativeDetailConfig: {},
+  tab: "discover", query: "", kind: "", uninstalled: false,
+  status: {}, market: {}, search: null, searchTimer: 0,
+  credentials: new Map(), quotas: new Map(), cardErrors: new Map(), detail: null, pagePending: false,
 };
 
-function normalizePackageSpec(spec) {
-  const trimmed = String(spec || "").trim();
-  return trimmed.startsWith("npm:") ? trimmed.slice(4) : trimmed;
+function pluginError(title, error, retry) {
+  return h("div", { class: "notice plugin-error", role: "alert" },
+    h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
+    h("div", null, h("strong", { text: title }), h("p", { class: "card-note", text: error.message }),
+      retry ? h("button", { class: "btn btn-sm btn-ghost", type: "button", text: t("重试"), onclick: retry }) : null));
 }
 
-function samePackageSpec(a, b) {
-  return Boolean(a && b) && normalizePackageSpec(a) === normalizePackageSpec(b);
+function pluginSkeleton(count = 3) {
+  return h("div", { class: "plugin-grid", role: "status", "aria-label": t("正在加载插件…") },
+    Array.from({ length: count }, () => h("div", { class: "plugin-card plugin-skeleton", "aria-hidden": "true" },
+      h("div", { class: "plugin-card-top" }, h("span", { class: "plugin-logo" }),
+        h("span", { class: "plugin-skeleton-name" }), h("span", { class: "plugin-skeleton-action" })),
+      h("span", { class: "plugin-skeleton-line" }), h("span", { class: "plugin-skeleton-line" }))));
 }
 
-function looksLikeNpmSpec(input) {
-  const trimmed = String(input || "").trim();
-  if (!trimmed || /\s/.test(trimmed)) return false;
-  if (trimmed.startsWith("npm:") || trimmed.startsWith("@")) return trimmed.length > 4;
-  return /^[a-z0-9][a-z0-9._-]{1,213}(?:@[a-z0-9._-]+)?$/i.test(trimmed) && (trimmed.includes("-") || trimmed.includes("/") || trimmed.includes("@"));
+function installedNativePlugin(id) {
+  return pluginView.status.data?.plugins?.find((plugin) => plugin.id === id);
 }
 
-function openProviderFromPlugin(mixinProviderId) {
-  if (!mixinProviderId) return;
-  svc.selected = mixinProviderId;
-  svc.tab = "models";
-  navigate("providers");
-}
-
-function openPluginDetail(pkgSpec) {
-  pluginView.selectedPackage = pkgSpec || null;
-  navigate("plugins");
-}
-
-async function ensurePluginProfile() {
-  if (pluginView.profile.loading) return;
-  const request = pluginView.profile.request = (pluginView.profile.request || 0) + 1;
-  pluginView.profile.error = null;
-  pluginView.profile.loading = true;
+async function loadNativePluginStatus() {
+  const status = { data: pluginView.status.data, loading: true };
+  pluginView.status = status;
+  updateNativePluginPage();
   try {
-    const data = await api("/api/plugins", { signal: AbortSignal.timeout(90000) });
-    if (request === pluginView.profile.request) pluginView.profile.data = data;
+    status.data = await api("/api/native-plugins");
   } catch (error) {
-    if (request === pluginView.profile.request && error.status !== 401) pluginView.profile.error = error;
+    if (error.status !== 401) status.error = error;
   } finally {
-    if (request === pluginView.profile.request) {
-      pluginView.profile.loading = false;
-      if (state.page === "providers" && svc.tab === "plugin") render({ animate: false });
-      const root = $("#plugin-profile");
-      if (root) {
-        root.setAttribute("aria-busy", "false");
-        root.replaceChildren(...pluginProfile());
+    if (pluginView.status !== status) return;
+    status.loading = false;
+    if (!status.error && status.data) {
+      const required = (status.data.plugins || []).filter((plugin) =>
+        plugin.manifest?.settings_schema?.some((spec) => spec.kind === "secret" && spec.required));
+      const ids = new Set(required.map((plugin) => plugin.id));
+      for (const id of pluginView.credentials.keys()) {
+        if (!ids.has(id)) pluginView.credentials.delete(id);
+      }
+      for (const { id } of required) void loadNativePluginCredentials(id);
+    }
+    updateNativePluginPage();
+    updateNativePluginProvider();
+    const detail = pluginView.detail;
+    if (detail) {
+      const installed = installedNativePlugin(detail.id);
+      if (detail.installed !== installed &&
+          (detail.installed?.installed_at_ms !== installed?.installed_at_ms || detail.installed?.enabled !== installed?.enabled)) {
+        renderNativePluginDetail(detail);
       }
     }
   }
 }
 
-function reloadPlugins() {
-  void reloadNativePlugins();
-  void loadPlugins(pluginView.profile, "#plugin-profile", "/api/plugins", pluginProfile, { signal: AbortSignal.timeout(90000) });
-  void searchPlugins();
-}
-
-function reloadNativePlugins() {
-  void loadPlugins(pluginView.nativeStatus, "#native-plugin-status", "/api/native-plugins", renderNativePluginStatus);
-  void searchNativePlugins();
-  if (pluginView.selectedNative) {
-    void loadNativePluginDetail(pluginView.selectedNative);
-  }
-}
-
-function searchNativePlugins() {
-  const query = new URLSearchParams({ q: pluginView.nativeQuery });
-  return loadPlugins(pluginView.nativeMarket, "#native-plugin-market-results", "/api/native-plugins/market?" + query, renderNativeMarketResults);
-}
-
-async function loadNativePluginDetail(id) {
-  pluginView.selectedNative = id;
-  pluginView.nativeDetailView = { loading: true, data: null, error: null };
-  pluginView.nativeDetailConfig = { loading: true, data: null, error: null };
-  const update = () => {
-    const root = $("#native-plugin-status");
-    if (root) root.replaceChildren(...renderNativePluginStatus());
-  };
-  update();
+async function loadNativePluginCredentials(id) {
+  const previous = pluginView.credentials.get(id);
+  if (previous?.loading) return;
+  const credentials = { data: previous?.data, loading: true };
+  pluginView.credentials.set(id, credentials);
   try {
-    const [viewData, cfgData] = await Promise.all([
-      api(`/api/native-plugins/${encodeURIComponent(id)}/view`),
-      api(`/api/native-plugins/${encodeURIComponent(id)}/config`),
-    ]);
-    if (pluginView.selectedNative === id) {
-      pluginView.nativeDetailView = { loading: false, data: viewData, error: null };
-      pluginView.nativeDetailConfig = { loading: false, data: cfgData, error: null };
-    }
+    const config = await api(`/api/native-plugins/${encodeURIComponent(id)}/config`);
+    credentials.data = config.configured_secrets || [];
   } catch (error) {
-    if (pluginView.selectedNative === id && error.status !== 401) {
-      pluginView.nativeDetailView = { loading: false, data: null, error };
-    }
+    if (error.status !== 401) credentials.error = error;
   } finally {
-    update();
+    credentials.loading = false;
+    if (pluginView.credentials.get(id) === credentials) updateNativePluginPage();
   }
 }
+
+async function loadNativePluginMarket(resource, query = "", signal) {
+  resource.error = null;
+  resource.loading = true;
+  updateNativePluginPage();
+  try {
+    const params = new URLSearchParams({ q: query, limit: "100" });
+    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : undefined;
+    resource.data = await api(`/api/native-plugins/market?${params}`, { signal: requestSignal });
+  } catch (error) {
+    if (error.name !== "AbortError" && error.status !== 401) resource.error = error;
+  } finally {
+    resource.loading = false;
+    if (resource === pluginView.market || resource === pluginView.search) updateNativePluginPage();
+  }
+}
+
+function searchNativePlugins(delay = 220) {
+  clearTimeout(pluginView.searchTimer);
+  pluginView.search?.controller.abort();
+  pluginView.search = null;
+  const query = pluginView.query.trim();
+  if ([...query].length >= 2 && new TextEncoder().encode(query).length <= 256) {
+    const search = { loading: true, controller: new AbortController() };
+    pluginView.search = search;
+    pluginView.searchTimer = setTimeout(() => void loadNativePluginMarket(search, query, search.controller.signal), delay);
+  }
+  updateNativePluginPage();
+}
+
+function reloadPlugins() {
+  void loadNativePluginStatus();
+  const market = { data: pluginView.market.data };
+  pluginView.market = market;
+  void loadNativePluginMarket(market);
+  searchNativePlugins(0);
+}
+
+function nativePluginDescription(plugin) {
+  return (LANG === "zh" ? plugin.description_zh : null) || plugin.description || t("暂无插件简介");
+}
+
+function nativePluginLogo(plugin, large = false) {
+  return h("span", { class: `plugin-logo${large ? " plugin-logo-large" : ""}`, "aria-hidden": "true", text: [...plugin.name][0] });
+}
+
+function nativePluginAction(label, action, params, messages, variant, inline) {
+  const onSuccess = (result) => {
+    messages.onSuccess?.(result);
+    void refresh(true);
+  };
+  return actionButton(label, `native_plugin_${action}`, params, { ...messages, inline, onSuccess }, variant);
+}
+
+function nativePluginPrimary(entry, installed, inline, inDetail = false) {
+  const id = installed?.id || entry.id;
+  const variant = inDetail ? "plugin-main-action btn-primary" : "plugin-main-action";
+  const onFailure = inDetail ? null : (title, message) => pluginView.cardErrors.set(id, { title, message });
+  const locallyInstalled = pluginView.status.data ? Boolean(installed) : entry?.installed;
+  if (!locallyInstalled) {
+    return nativePluginAction(t("安装"), "install", { source: id }, { ok: t("原生插件已安装"), onFailure, onSuccess: reloadPlugins }, variant, inline);
+  }
+  if (!(installed?.enabled ?? entry?.enabled)) {
+    return nativePluginAction(t("启用"), "enable", { id }, { ok: t("原生插件已启用"), onFailure, onSuccess: reloadPlugins }, variant, inline);
+  }
+  const credentials = pluginView.credentials.get(id);
+  const secrets = installed?.manifest?.settings_schema?.filter((spec) => spec.kind === "secret" && spec.required) || [];
+  if (secrets.length && credentials?.loading && !credentials.data) {
+    return h("button", { class: "btn plugin-main-action", type: "button", disabled: true, text: t("正在检查…") });
+  }
+  if (secrets.some((spec) => !credentials?.data?.includes(spec.key))) {
+    return h("button", { class: `btn ${variant}`, type: "button", text: t("去配置"), onclick: () => {
+      if (inDetail) focusNativePluginConfig(pluginView.detail);
+      else openNativePluginDetail(id, entry, true);
+    } });
+  }
+  if (entry?.update_available && entry.version !== (installed?.version || entry.installed_version)) {
+    return nativePluginAction(t("更新"), "install", { source: id }, { ok: t("原生插件已更新"), onFailure, onSuccess: reloadPlugins }, variant, inline);
+  }
+  return h("button", { class: "btn plugin-main-action plugin-done", type: "button", disabled: true, text: t("已安装") });
+}
+
+function nativePluginCard(plugin, entry) {
+  const open = () => openNativePluginDetail(plugin.id, entry);
+  const installed = installedNativePlugin(plugin.id);
+  const inline = h("div", { class: "plugin-inline", "aria-live": "polite" });
+  const action = nativePluginPrimary(entry, installed, inline);
+  action.addEventListener("click", (event) => {
+    event.stopPropagation();
+    pluginView.cardErrors.delete(plugin.id);
+  });
+  const error = pluginView.cardErrors.get(plugin.id);
+  if (error) inline.append(pluginError(error.title, error, action.disabled ? null : () => action.click()));
+  return h("article", {
+    class: "plugin-card", role: "button", tabindex: "0", "aria-label": plugin.name, "aria-haspopup": "dialog", "data-plugin-id": plugin.id,
+    onclick: (event) => { if (!event.target.closest("button")) open(); },
+    onkeydown: (event) => {
+      if (event.target !== event.currentTarget || !["Enter", " "].includes(event.key)) return;
+      event.preventDefault();
+      open();
+    },
+  },
+  h("div", { class: "plugin-card-top" }, nativePluginLogo(plugin),
+    h("div", { class: "plugin-card-who" }, h("strong", { text: plugin.name }), h("span", { text: plugin.author || plugin.manifest?.author || plugin.id })),
+    action),
+  h("p", { class: "plugin-summary", text: nativePluginDescription(plugin) }),
+  h("div", { class: "plugin-metadata" }, pluginView.tab === "installed" && installed
+    ? h("span", { class: `badge plugin-chip${installed.enabled ? " badge-ok" : ""}`, text: installed.enabled ? t("已启用") : t("已停用") }) : null,
+    (plugin.kinds || []).map((kind) => h("span", { class: "badge plugin-chip", text: t(PLUGIN_KINDS[kind] || kind) })),
+    h("span", { class: "mono", text: plugin.version })), inline);
+}
+
+function nativePluginHealth(records) {
+  if (!records.length) return null;
+  const columns = [t("探测目标"), t("状态"), t("插件"), t("摘要")];
+  const rows = records.map((item) => h("tr", null,
+    h("td", { class: "mono", text: `${item.provider_id}/${item.model_id}` }),
+    h("td", null, h("span", { class: nativeBadgeClass(item.status === "healthy" ? "success" : "danger"), text: item.status })),
+    h("td", { text: item.plugin_id }), h("td", { text: item.summary })));
+  const table = h("table", { class: "np-table" },
+    h("thead", null, h("tr", null, columns.map((label) => h("th", { scope: "col", text: label })))),
+    h("tbody", null, rows));
+  return card(t("模型健康与降智监控"), null, h("div", { class: "np-table-wrap" }, table), null, "card-flush");
+}
+
+function renderNativePluginResults() {
+  const { status, market, search, query, kind, uninstalled, tab } = pluginView;
+  const entries = new Map((market.data?.plugins || []).map((entry) => [entry.id, entry]));
+  for (const entry of search?.data?.plugins || []) entries.set(entry.id, entry);
+  const statusError = status.error ? pluginError(t("无法读取原生插件状态"), status.error, loadNativePluginStatus) : null;
+  if (tab === "installed") {
+    if (!status.data) return [statusError || pluginSkeleton()];
+    const plugins = status.data.plugins || [];
+    return [statusError, plugins.length
+      ? h("div", { class: "plugin-grid" }, plugins.map((plugin) => nativePluginCard(plugin, entries.get(plugin.id))))
+      : emptyState(t("尚未安装插件"), t("在市场中查找可安装的插件。"), h("button", {
+        class: "btn btn-tinted", type: "button", text: t("浏览市场"), onclick: () => selectPluginTab("discover"),
+      })), nativePluginHealth(status.data.health || [])];
+  }
+
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = [...entries.values()].filter((entry) => {
+    const text = [entry.id, entry.name, entry.author, entry.description, entry.description_zh].join(" ").toLowerCase();
+    const installed = status.data ? Boolean(installedNativePlugin(entry.id)) : entry.installed;
+    return (!uninstalled || !installed) && terms.every((term) => text.includes(term));
+  });
+  const shelves = [];
+  for (const [id, label, kinds] of PLUGIN_GROUPS) {
+    if (kind && kind !== id) continue;
+    const plugins = matches.filter((entry) => {
+      if (kind && kinds.length) return kinds.some((k) => entry.kinds?.includes(k));
+      const primary = PLUGIN_GROUPS.find(([, , list]) => list.some((k) => entry.kinds?.includes(k)));
+      return (primary?.[0] || "other") === id;
+    });
+    if (plugins.length) shelves.push(h("section", { class: "plugin-shelf", "aria-label": t(label) },
+      h("h2", { text: t(label) }), h("div", { class: "plugin-grid" }, plugins.map((entry) => nativePluginCard(entry, entry)))));
+  }
+  const marketError = market.error ? pluginError(t("无法搜索 Mixin 插件市场"), market.error, reloadPlugins) : null;
+  const searchError = search?.error ? pluginError(t("无法搜索 Mixin 插件市场"), search.error, () => searchNativePlugins(0)) : null;
+  const pending = search?.loading || market.loading || !market.data && !market.error;
+  if (!shelves.length && pending) shelves.push(pluginSkeleton());
+  if (!shelves.length && !marketError && !searchError) {
+    const filtered = terms.length || kind || uninstalled;
+    shelves.push(emptyState(t("没有找到匹配的插件"), filtered ? t("没有插件符合当前搜索与筛选条件。") : t("当前市场没有可显示的插件。"),
+      filtered ? h("button", { class: "btn btn-tinted", type: "button", text: t("显示全部"), onclick: () => {
+        pluginView.query = "";
+        pluginView.kind = "";
+        pluginView.uninstalled = false;
+        $("#plugin-search").value = "";
+        $("#plugin-kind").value = "";
+        $("#plugin-uninstalled").checked = false;
+        searchNativePlugins();
+        $("#plugin-search").focus();
+      } }) : null));
+  }
+  return [statusError, marketError, searchError, ...shelves].filter(Boolean);
+}
+
+function updateNativePluginPage() {
+  const results = $("#plugin-results");
+  if (!results) return;
+  pluginView.pagePending = state.busy;
+  if (state.busy) return;
+  const focused = document.activeElement?.closest("[data-plugin-id]");
+  const { tab, status, market, search } = pluginView;
+  const count = $("#plugin-installed-count");
+  count.textContent = String(status.data?.plugins?.length ?? 0);
+  count.hidden = !status.data;
+  $("#plugin-filters").hidden = tab !== "discover";
+  results.setAttribute("aria-busy", String(Boolean(tab === "installed" ? status.loading : market.loading || search?.loading)));
+  results.replaceChildren(...renderNativePluginResults().filter(Boolean));
+  if (focused && !focused.isConnected) {
+    $(`[data-plugin-id="${CSS.escape(focused.dataset.pluginId)}"]`, results)?.focus({ preventScroll: true });
+  }
+}
+
+function selectPluginTab(tab) {
+  pluginView.tab = tab;
+  const tabs = $("#plugin-tabs");
+  moveThumb(tabs, tabs.querySelectorAll("button")[tab === "discover" ? 0 : 1]);
+  updateNativePluginPage();
+}
+
+RENDERERS.plugins = () => {
+  const tabs = segmented([["discover", t("发现")], ["installed", t("已安装")]], pluginView.tab, selectPluginTab, t("插件页面"));
+  tabs.id = "plugin-tabs";
+  const count = pluginView.status.data?.plugins?.length;
+  tabs.lastElementChild.append(h("span", { class: "badge plugin-chip", id: "plugin-installed-count", hidden: count === undefined, text: count }));
+  const search = textInput("q", pluginView.query, { id: "plugin-search", type: "search", maxlength: 256, placeholder: t("搜索插件"), "aria-label": t("搜索插件") });
+  const searchChanged = () => {
+    pluginView.query = search.value;
+    if (pluginView.tab !== "discover") selectPluginTab("discover");
+    searchNativePlugins();
+  };
+  search.addEventListener("input", searchChanged);
+  search.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !search.value) return;
+    event.preventDefault();
+    search.value = "";
+    searchChanged();
+  });
+  const kinds = h("select", { class: "select", id: "plugin-kind", "aria-label": t("插件类型"), onchange: (event) => {
+    pluginView.kind = event.currentTarget.value;
+    updateNativePluginPage();
+  } }, [["", "全部类型"], ...PLUGIN_GROUPS].map(([key, label]) => h("option", { value: key, selected: key === pluginView.kind, text: t(label) })));
+  const uninstalled = h("label", { class: "plugin-filter-check" }, h("input", { id: "plugin-uninstalled", type: "checkbox", checked: pluginView.uninstalled, onchange: (event) => {
+    pluginView.uninstalled = event.currentTarget.checked;
+    updateNativePluginPage();
+  } }), t("仅未安装"));
+  return h("section", { class: "plugin-page" },
+    h("div", { class: "plugin-toolbar" }, tabs, search),
+    h("div", { id: "plugin-filters", class: "plugin-filters", hidden: pluginView.tab !== "discover" }, kinds, uninstalled),
+    h("div", { id: "plugin-results", class: "plugin-results", "aria-live": "polite" }, renderNativePluginResults()));
+};
 
 function nativeBadgeClass(tone) {
   if (tone === "danger" || tone === "warning") return "badge np-badge-danger";
@@ -3395,13 +3633,13 @@ function nativeBadgeClass(tone) {
 }
 
 function renderUiBlocks(view) {
-  if (!view || !Array.isArray(view.blocks)) return [];
+  if (!view) return [];
   const nodes = [];
   if (Array.isArray(view.badges) && view.badges.length) {
     nodes.push(h("div", { class: "np-badges" },
       view.badges.map((b) => h("span", { class: nativeBadgeClass(b.tone), text: b.label }))));
   }
-  for (const block of view.blocks) {
+  for (const block of view.blocks || []) {
     if (block.type === "notice") {
       nodes.push(h("div", { class: "notice", role: "status" },
         h("div", null, h("strong", { text: block.title }), h("p", { class: "card-note", text: block.message }))));
@@ -3435,619 +3673,267 @@ function renderUiBlocks(view) {
   return nodes;
 }
 
-function openNativePluginConfigSheet(plugin, cfgData) {
-  const schema = plugin.manifest?.settings_schema || [];
-  const currentValues = cfgData?.values || {};
-  const configuredSecrets = new Set(cfgData?.configured_secrets || []);
-  const form = h("form", { class: "form" });
+function openNativePluginDetail(id, entry, configure = false) {
+  const root = h("div", { class: "plugin-detail" });
+  const detail = { id, entry, root, configure, origin: document.activeElement };
+  pluginView.detail = detail;
+  const name = installedNativePlugin(id)?.name || entry?.name || id;
+  $("#sheet").classList.add("plugin-dialog");
+  openSheet(name, root);
+  renderNativePluginDetail(detail);
+}
+
+function refreshNativePluginDetailAction(detail) {
+  const target = $(".plugin-detail-primary", detail.root);
+  if (target) target.replaceChildren(nativePluginPrimary(detail.entry, detail.installed, $(".plugin-detail-feedback", detail.root), true));
+}
+
+function focusNativePluginConfig(detail) {
+  const settings = $(".plugin-settings", detail.root);
+  if (!settings) return;
+  settings.open = true;
+  settings.scrollIntoView({ block: "nearest" });
+  const control = $("input:invalid, select:invalid, textarea:invalid", settings) || $("input, select, textarea", settings);
+  if (!control) detail.configure = true;
+  (control || $("summary", settings))?.focus({ preventScroll: true });
+}
+
+function nativePluginConfigForm(plugin, config, detail) {
+  const configured = new Set(config.configured_secrets || []);
+  const form = h("form", { class: "form plugin-config-form" });
   const inputs = [];
-  for (const fieldSpec of schema) {
-    const cur = currentValues[fieldSpec.key];
-    let el;
-    if (fieldSpec.kind === "boolean") {
-      el = h("input", { type: "checkbox", checked: Boolean(cur ?? fieldSpec.default) });
-    } else if (fieldSpec.kind === "select") {
-      el = h("select", { class: "select" },
-        (fieldSpec.options || []).map((opt) => h("option", { value: opt.value, text: opt.label, selected: String(cur ?? fieldSpec.default ?? "") === opt.value })));
-    } else if (fieldSpec.kind === "secret") {
-      el = textInput(fieldSpec.key, "", {
-        type: "password",
-        placeholder: configuredSecrets.has(fieldSpec.key) ? t("已配置密钥（留空保持不变）") : (fieldSpec.placeholder || ""),
-      });
-    } else if (fieldSpec.kind === "string_list") {
-      const listVal = Array.isArray(cur) ? cur.join(", ") : "";
-      el = textInput(fieldSpec.key, listVal, { placeholder: fieldSpec.placeholder || "a, b, c" });
-    } else {
-      el = textInput(fieldSpec.key, cur !== undefined && cur !== null ? String(cur) : "", {
-        type: fieldSpec.kind === "number" ? "number" : "text",
-        placeholder: fieldSpec.placeholder || "",
-      });
+  for (const spec of plugin.manifest.settings_schema) {
+    const current = config.values?.[spec.key] ?? spec.default;
+    const common = { name: spec.key, required: spec.required };
+    let control;
+    switch (spec.kind) {
+      case "boolean":
+        control = h("input", { class: "switch", role: "switch", type: "checkbox", name: spec.key, checked: Boolean(current) });
+        break;
+      case "select":
+        control = h("select", { class: "select", ...common },
+          h("option", { value: "", text: t("请选择"), selected: current == null }),
+          (spec.options || []).map((option) => h("option", { value: option.value, text: option.label, selected: current === option.value })));
+        break;
+      case "secret":
+        control = textInput(spec.key, "", { type: "password", autocomplete: "new-password", required: spec.required && !configured.has(spec.key),
+          placeholder: configured.has(spec.key) ? t("已配置密钥（留空保持不变）") : spec.placeholder });
+        break;
+      case "string_list":
+        control = h("textarea", { class: "input", rows: "3", ...common, placeholder: spec.placeholder || t("每行一项"),
+          value: Array.isArray(current) ? current.join("\n") : "" });
+        break;
+      case "number":
+        control = textInput(spec.key, current ?? "", { type: "number", step: "any", min: spec.min, max: spec.max,
+          required: spec.required, placeholder: spec.placeholder });
+        break;
+      default:
+        control = textInput(spec.key, current ?? "", { required: spec.required, placeholder: spec.placeholder });
     }
-    inputs.push({ spec: fieldSpec, el });
-    form.append(field(fieldSpec.label, el, fieldSpec.description));
+    inputs.push({ spec, control, initial: spec.kind === "boolean" ? control.checked : control.value });
+    form.append(field(spec.label, control, spec.description));
   }
-  const saveBtn = h("button", { class: "btn btn-primary", type: "submit", text: t("保存配置") });
-  form.append(h("div", { class: "form-actions" }, saveBtn));
+  const save = h("button", { class: "btn btn-sm btn-primary", type: "submit", "data-action": "", disabled: state.busy,
+    "data-action-waiting": state.busy ? "" : null, text: t("保存配置") });
+  const inline = h("div", { class: "plugin-inline", "aria-live": "polite" });
+  form.append(inline, h("div", { class: "form-actions" }, save));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const values = {};
-    const secrets = {};
-    for (const { spec, el } of inputs) {
-      if (spec.kind === "secret") {
-        const val = el.value.trim();
-        if (val) secrets[spec.key] = val;
-      } else if (spec.kind === "boolean") {
-        values[spec.key] = Boolean(el.checked);
-      } else if (spec.kind === "number") {
-        const num = Number(el.value);
-        if (!Number.isNaN(num) && el.value.trim() !== "") values[spec.key] = num;
-      } else if (spec.kind === "string_list") {
-        values[spec.key] = el.value.split(",").map((s) => s.trim()).filter(Boolean);
-      } else {
-        values[spec.key] = el.value.trim();
+    const values = Object.create(null);
+    const secrets = Object.create(null);
+    for (const { spec, control, initial } of inputs) {
+      const value = spec.kind === "boolean" ? control.checked : control.value;
+      if (value === initial) continue;
+      switch (spec.kind) {
+        case "secret":
+          if (value.trim()) secrets[spec.key] = value.trim();
+          break;
+        case "number": values[spec.key] = value === "" ? null : control.valueAsNumber; break;
+        case "string_list": values[spec.key] = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean); break;
+        default: values[spec.key] = value;
       }
     }
-    const ok = await runAction(saveBtn, "native_plugin_config_set", { id: plugin.id, values, secrets }, { ok: t("配置已保存") });
-    if (ok) {
-      closeSheet();
-      void reloadNativePlugins();
-    }
+    const result = await runAction(save, "native_plugin_config_set", { id: plugin.id, values, secrets }, { ok: t("配置已保存"), inline });
+    if (!result?.json) return;
+    if (pluginView.credentials.has(plugin.id)) pluginView.credentials.set(plugin.id, { data: result.json.configured_secrets || [] });
+    updateNativePluginPage();
+    if (pluginView.detail !== detail || !form.isConnected) return;
+    form.replaceWith(nativePluginConfigForm(plugin, result.json, detail));
+    refreshNativePluginDetailAction(detail);
+    if (plugin.enabled) void loadNativePluginView(detail);
   });
-  openSheet(`${plugin.name} · ${t("配置")}`, form);
+  return form;
 }
 
-function renderNativePluginDetail(plugin) {
-  const back = h("button", {
-    class: "btn btn-sm btn-ghost",
-    type: "button",
-    text: `← ${t("返回已安装插件")}`,
-    onclick: () => {
-      pluginView.selectedNative = null;
-      const root = $("#native-plugin-status");
-      if (root) root.replaceChildren(...renderNativePluginStatus());
-    },
-  });
-  const topActions = [];
-  if ((plugin.manifest?.settings_schema || []).length) {
-    topActions.push(h("button", {
-      class: "btn btn-sm btn-tinted",
-      type: "button",
-      text: t("配置"),
-      onclick: () => openNativePluginConfigSheet(plugin, pluginView.nativeDetailConfig.data),
-    }));
-  }
-  topActions.push(actionButton(
-    plugin.enabled ? t("停用") : t("启用"),
-    plugin.enabled ? "native_plugin_disable" : "native_plugin_enable",
-    { id: plugin.id },
-    { ok: plugin.enabled ? t("原生插件已停用") : t("原生插件已启用") },
-    "btn-sm",
-  ));
-  if (plugin.mixin_provider_id) {
-    topActions.push(actionButton(t("同步模型"), "native_plugin_sync", { id: plugin.id }, { ok: t("插件模型已同步") }, "btn-sm"));
-  }
-  topActions.push(actionButton(t("卸载"), "native_plugin_remove", { id: plugin.id }, {
-    ok: t("原生插件已卸载"),
-    confirm: [t("卸载 {0}？", plugin.name), t("这会移除插件并同步模型目录。"), t("卸载")],
-  }, "btn-sm btn-ghost"));
-
-  const out = [
-    card(`${plugin.name} (${plugin.version})`, plugin.description_zh && lang() === "zh" ? plugin.description_zh : plugin.description,
-      h("div", { class: "card-body plugin-detail-bar" }, back,
-        h("span", { class: "badge", text: plugin.runtime === "declarative" ? t("纯 Rust") : "Node.js" })),
-      topActions, "card-flush"),
-  ];
-
-  const viewRes = pluginView.nativeDetailView;
-  if (viewRes.error) {
-    out.push(pluginError(t("无法读取原生插件状态"), viewRes.error));
-  } else if (viewRes.loading || !viewRes.data) {
-    out.push(h("div", { class: "skeleton", "aria-hidden": "true" }));
-  } else {
-    out.push(...renderUiBlocks(viewRes.data));
-  }
-
-  const actions = plugin.manifest?.ui?.actions || [];
-  if (actions.length) {
-    const simpleActions = actions.filter((a) => !a.requires_target_model);
-    if (simpleActions.length) {
-      out.push(card(t("插件命令"), null, h("div", { class: "np-actions-bar" },
-        simpleActions.map((act) => actionButton(
-          act.label,
-          "native_plugin_action",
-          { id: plugin.id, action_id: act.id, params: {} },
-          { ok: t("操作完成"), showOutput: true },
-          act.primary ? "btn-sm btn-primary" : "btn-sm",
-        ))), null, "card-flush"));
-    }
-  }
-
-  if (plugin.manifest?.capabilities?.probe?.enabled) {
-    const providers = (state.snapshot?.providers || []).filter((p) => p.enabled && Array.isArray(p.selected_models) && p.selected_models.length);
-    const options = [];
-    for (const p of providers) {
-      for (const m of p.selected_models) {
-        options.push({ provider: p.id, model: m, label: `${p.display_name || p.id} / ${m}` });
-      }
-    }
-    const sel = h("select", { class: "select", "aria-label": t("选择探测目标") },
-      options.map((opt) => h("option", { value: JSON.stringify({ provider: opt.provider, model: opt.model }), text: opt.label })));
-    const runBtn = h("button", { class: "btn btn-sm btn-primary", type: "button", text: t("运行探测"), disabled: !options.length || state.busy });
-    runBtn.addEventListener("click", async () => {
-      if (!sel.value) return;
-      const target = JSON.parse(sel.value);
-      const res = await runAction(runBtn, "native_plugin_probe", { id: plugin.id, provider: target.provider, model: target.model }, { ok: t("探测完成"), showOutput: true });
-      if (res) void loadNativePluginDetail(plugin.id);
-    });
-    out.push(card(t("运行探测"), null, h("div", { class: "np-probe-form" }, sel, runBtn), null, "card-flush"));
-  }
-  return out;
-}
-
-function renderNativePluginStatus() {
-  const { data, error, loading } = pluginView.nativeStatus;
-  if (error) return [pluginError(t("无法读取原生插件状态"), error)];
-  if (!data) return [h("div", { class: "skeleton", "aria-hidden": "true" })];
-  const installed = data.plugins || [];
-  const health = data.health || [];
-
-  if (pluginView.selectedNative) {
-    const chosen = installed.find((p) => p.id === pluginView.selectedNative);
-    if (chosen) return renderNativePluginDetail(chosen);
-    pluginView.selectedNative = null;
-  }
-
-  const rows = installed.map((plugin) => {
-    const open = h("button", {
-      class: "btn btn-sm btn-tinted",
-      type: "button",
-      text: t("详情"),
-      onclick: () => void loadNativePluginDetail(plugin.id),
-    });
-    const desc = plugin.description_zh && lang() === "zh" ? plugin.description_zh : plugin.description;
-    const runtimeLabel = plugin.runtime === "declarative" ? t("纯 Rust") : "Node.js";
-    return pluginRow(
-      `${plugin.name} (${plugin.id})`,
-      h("p", { class: "card-note", text: `${desc} · ${runtimeLabel}` }),
-      [
-        open,
-        actionButton(
-          plugin.enabled ? t("停用") : t("启用"),
-          plugin.enabled ? "native_plugin_disable" : "native_plugin_enable",
-          { id: plugin.id },
-          { ok: plugin.enabled ? t("原生插件已停用") : t("原生插件已启用") },
-          "btn-sm",
-        ),
-        actionButton(t("卸载"), "native_plugin_remove", { id: plugin.id }, {
-          ok: t("原生插件已卸载"),
-          confirm: [t("卸载 {0}？", plugin.name), t("这会移除插件并同步模型目录。"), t("卸载")],
-        }, "btn-sm btn-ghost"),
-      ],
-      h("span", { class: nativeBadgeClass(plugin.enabled ? "success" : "neutral"), text: plugin.version }),
-    );
-  });
-
-  const healthBlock = health.length
-    ? card(t("模型健康与降智监控"), null, h("div", { class: "np-table-wrap" },
-      h("table", { class: "np-table" },
-        h("thead", null, h("tr", null, ["Target", "Status", "Plugin", "Summary"].map((c) => h("th", { text: c })))),
-        h("tbody", null, health.map((item) => h("tr", null,
-          h("td", { class: "mono", text: `${item.provider_id}/${item.model_id}` }),
-          h("td", null, h("span", { class: nativeBadgeClass(item.status === "healthy" ? "success" : "danger"), text: item.status })),
-          h("td", { text: item.plugin_id }),
-          h("td", { text: item.summary })))))), null, "card-flush")
-    : null;
-
-  return [
-    card(t("原生运行环境"), null, h("dl", { class: "plugin-status-grid" },
-      [
-        ["Node.js", data.node_available ? data.node_version || t("可用") : t("未检测到 Node.js")],
-        [t("已安装插件"), String(installed.length)],
-        [t("插件市场地址"), data.market_url || ""],
-      ].map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", { class: "mono", text: value })))),
-      null, "card-flush plugin-runtime"),
-    card(t("已安装插件"), null, rows.length
-      ? h("ul", { class: "plugin-list" }, rows)
-      : emptyState(loading ? t("正在读取插件…") : t("尚未安装插件")), null, "card-flush"),
-    healthBlock,
-  ].filter(Boolean);
-}
-
-function renderNativeMarketResults() {
-  const { data, error, loading } = pluginView.nativeMarket;
-  if (error) return [pluginError(t("无法搜索 Mixin 插件市场"), error)];
-  if (loading || !data) return [h("div", { class: "plugin-market-loading", role: "status", text: t("正在查询插件市场…") })];
-  const entries = data.plugins || [];
-  if (!entries.length) return [emptyState(t("没有找到匹配的插件"))];
-  return [h("ul", { class: "plugin-list" }, entries.map((entry) => {
-    const desc = entry.description_zh && lang() === "zh" ? entry.description_zh : entry.description;
-    const install = actionButton(
-      entry.installed ? t("已安装") : t("安装"),
-      "native_plugin_install",
-      { source: entry.id },
-      { ok: t("原生插件已安装") },
-      entry.installed ? "btn-sm" : "btn-sm btn-tinted",
-    );
-    install.disabled ||= entry.installed;
-    return pluginRow(
-      `${entry.name} (${entry.id})`,
-      h("p", { class: "card-note", text: `${desc} · ${(entry.kinds || []).join(", ")}` }),
-      install,
-      h("span", { class: "badge", text: entry.version }),
-    );
-  }))];
-}
-
-function searchPlugins() {
-  const query = new URLSearchParams({ q: pluginView.query });
-  return loadPlugins(pluginView.market, "#plugin-market-results", "/api/plugins/market?" + query, pluginMarketResults);
-}
-
-async function loadPlugins(resource, selector, path, content, options) {
-  const request = resource.request = (resource.request || 0) + 1;
-  const update = () => {
-    const root = $(selector);
-    if (!root) return;
-    root.setAttribute("aria-busy", String(resource.loading));
-    root.replaceChildren(...content());
-  };
-  resource.error = null;
-  resource.loading = true;
-  update();
+async function loadNativePluginConfig(detail, settings) {
+  const content = $(".plugin-config-content", settings);
+  const plugin = detail.installed;
+  content.replaceChildren(pluginSkeleton(1));
   try {
-    const data = await api(path, options);
-    if (request === resource.request) resource.data = data;
+    const config = await api(`/api/native-plugins/${encodeURIComponent(detail.id)}/config`);
+    if (pluginView.detail !== detail || !settings.isConnected) return;
+    content.replaceChildren(nativePluginConfigForm(plugin, config, detail));
+    if (pluginView.credentials.has(detail.id)) pluginView.credentials.set(detail.id, { data: config.configured_secrets || [] });
+    refreshNativePluginDetailAction(detail);
+    updateNativePluginPage();
+    if (detail.configure && settings.open && settings.contains(document.activeElement)) focusNativePluginConfig(detail);
+    detail.configure = false;
   } catch (error) {
-    if (request === resource.request && error.status !== 401) resource.error = error;
-  } finally {
-    if (request === resource.request) {
-      resource.loading = false;
-      update();
+    if (error.status !== 401 && settings.isConnected) {
+      content.replaceChildren(pluginError(t("无法读取插件配置"), error, () => loadNativePluginConfig(detail, settings)));
     }
   }
 }
 
-function pluginError(title, error) {
-  return h("div", { class: "notice", role: "alert" },
-    h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
-    h("div", null, h("strong", { text: title }), h("p", { class: "card-note", text: error.message })));
+async function loadNativePluginView(detail) {
+  const target = $(".plugin-detail-view", detail.root);
+  if (!target) return;
+  const request = detail.viewRequest = (detail.viewRequest || 0) + 1;
+  target.replaceChildren(pluginSkeleton(1));
+  try {
+    const view = await api(`/api/native-plugins/${encodeURIComponent(detail.id)}/view?slot=plugin_detail`);
+    if (request === detail.viewRequest) target.replaceChildren(...renderUiBlocks(view));
+  } catch (error) {
+    if (request === detail.viewRequest && error.status !== 401) {
+      target.replaceChildren(pluginError(t("无法读取插件详情"), error, () => loadNativePluginView(detail)));
+    }
+  }
 }
 
-function pluginRow(name, description, actions, badge) {
-  return h("li", { class: "plugin-row" },
-    h("div", { class: "plugin-row-main" },
-      h("div", { class: "plugin-row-heading" },
-        h("span", { class: "mono plugin-name", text: name }), badge),
-      description),
-    actions ? h("div", { class: "card-actions" }, actions) : null);
+function nativePluginCommands(plugin, detail) {
+  const inline = h("div", { class: "plugin-inline", "aria-live": "polite" });
+  const output = h("div", { class: "plugin-command-output", "aria-live": "polite" });
+  const showResult = (result) => {
+    output.replaceChildren();
+    if (result?.message) output.append(h("p", { class: "card-note", text: result.message }));
+    if (result?.data != null) output.append(h("pre", { class: "output", text: JSON.stringify(result.data, null, 2) }));
+    if (result?.view) {
+      detail.viewRequest = (detail.viewRequest || 0) + 1;
+      $(".plugin-detail-view", detail.root)?.replaceChildren(...renderUiBlocks(result.view));
+    } else {
+      void loadNativePluginView(detail);
+    }
+    void loadNativePluginStatus();
+  };
+  const actions = (plugin.manifest.ui?.actions || []).filter((action) => !action.requires_target_model);
+  const commands = actions.map((action) => nativePluginAction(action.label, "action", { id: plugin.id, action_id: action.id, params: {} }, {
+    ok: t("操作完成"), onSuccess: showResult,
+    confirm: action.dangerous ? [t("执行 {0}？", action.label), action.description || plugin.name, action.label] : null,
+  }, action.dangerous ? "btn-sm btn-danger" : "btn-sm", inline));
+  if (plugin.manifest.capabilities?.probe?.enabled) {
+    const targets = (state.snapshot?.providers || []).filter((provider) => provider.enabled)
+      .flatMap((provider) => (provider.selected_models || []).map((model) => ({ provider: provider.id, model, name: `${providerName(provider)} / ${model}` })));
+    const select = h("select", { class: "select", "aria-label": t("选择探测目标") },
+      targets.map((target, index) => h("option", { value: String(index), text: target.name })));
+    const run = nativePluginAction(t("运行探测"), "probe", () => {
+      const { provider, model } = targets[Number(select.value)];
+      return { id: plugin.id, provider, model };
+    }, { ok: t("探测完成"), onSuccess: showResult }, "btn-sm", inline);
+    if (!targets.length) {
+      run.disabled = true;
+      run.removeAttribute("data-action-waiting");
+    }
+    commands.push(h("div", { class: "np-probe-form" }, targets.length ? select : h("p", { class: "card-note", text: t("暂无可探测的模型") }), run));
+  }
+  return commands.length ? h("section", { class: "plugin-detail-section" },
+    h("h3", { text: t("插件操作") }), h("div", { class: "card-actions" }, commands), inline, output) : null;
 }
 
-function pluginCommand(command) {
-  const form = h("form", { class: "form" });
-  const args = textInput("args", "", { maxlength: 4096 });
-  const run = h("button", { class: "btn btn-primary", type: "submit", text: t("运行") });
-  const items = [];
-  if (command.description) items.push(h("p", { class: "card-note", text: command.description }));
-  const argList = Array.isArray(command.arguments) ? command.arguments : [];
-  if (argList.length) {
-    const chips = argList.map((arg) => h("button", {
-      class: "plugin-arg-chip",
-      type: "button",
-      title: arg.description || arg.label || arg.value,
-      text: arg.label && arg.label !== arg.value ? `${arg.value} · ${arg.label}` : arg.value,
-      onclick: () => {
-        args.value = arg.value;
-        args.focus();
-      },
-    }));
-    items.push(h("div", null,
-      h("div", { class: "card-note", text: `${t("可用参数")} · ${t("点击参数自动填入输入框")}` }),
-      h("div", { class: "plugin-arg-chips" }, chips)));
+function renderNativePluginDetail(detail) {
+  const installed = detail.installed = installedNativePlugin(detail.id);
+  const listing = detail.entry;
+  const plugin = installed || listing;
+  if (!plugin) {
+    detail.root.replaceChildren(emptyState(t("插件已卸载")));
+    return;
   }
-  append(form, [
-    ...items,
-    field(t("命令参数（可选）"), args),
-    h("div", { class: "form-actions" }, run),
-  ]);
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void runAction(run, "plugin_run_command", { name: command.name, args: args.value }, { showOutput: true });
-  });
-  openSheet(`/${command.name}`, form);
+  const manifest = installed?.manifest;
+  const inline = h("div", { class: "plugin-inline plugin-detail-feedback", "aria-live": "polite" });
+  const settings = manifest?.settings_schema?.length ? h("details", { class: "plugin-settings", open: detail.configure },
+    h("summary", { text: t("配置") }), h("div", { class: "plugin-config-content" })) : null;
+  const runtime = plugin.runtime === "declarative" ? t("声明式（零子进程）") : "Node.js · stdio";
+  const metadata = [[t("版本"), listing?.version || plugin.version], [t("已安装版本"), installed?.version || listing?.installed_version], [t("运行时"), runtime],
+    [t("插件类型"), (plugin.kinds || []).map((kind) => t(PLUGIN_KINDS[kind] || kind)).join(" · ")]];
+  const homepage = manifest?.homepage || listing?.homepage;
+  if (homepage && /^https?:\/\//i.test(homepage)) {
+    metadata.push([t("主页"), h("a", { href: homepage, target: "_blank", rel: "noopener noreferrer", text: homepage })]);
+  }
+  const readme = listing?.readme || manifest?.readme;
+  const footer = installed ? h("footer", { class: "plugin-detail-footer" },
+    installed.enabled ? nativePluginAction(t("停用插件"), "disable", { id: detail.id }, { ok: t("原生插件已停用"), onSuccess: reloadPlugins }, "btn-sm", inline)
+      : nativePluginAction(t("启用"), "enable", { id: detail.id }, { ok: t("原生插件已启用"), onSuccess: reloadPlugins }, "btn-sm", inline),
+    installed.enabled && installed.mixin_provider_id ? nativePluginAction(t("同步模型"), "sync", { id: detail.id }, { ok: t("插件模型已同步") }, "btn-sm", inline) : null,
+    nativePluginAction(t("卸载"), "remove", { id: detail.id }, {
+      ok: t("原生插件已卸载"), onSuccess: () => { closeSheet(); reloadPlugins(); },
+      confirm: [t("卸载 {0}？", plugin.name), t("卸载会移除插件及其关联服务商。"), t("卸载")],
+    }, "btn-sm btn-danger", inline)) : null;
+  const content = [
+    h("div", { class: "plugin-detail-hero" }, nativePluginLogo(plugin, true),
+      h("div", { class: "plugin-card-who" }, h("strong", { text: plugin.name }), h("span", { text: [manifest?.author || listing?.author, plugin.id].filter(Boolean).join(" · ") })),
+      h("div", { class: "plugin-detail-primary" })),
+    h("p", { class: "plugin-detail-description", text: nativePluginDescription(plugin) }),
+    h("dl", { class: "plugin-facts" }, metadata.filter(([, value]) => value).map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", null, value)))),
+    readme ? h("section", { class: "plugin-detail-section" }, h("h3", { text: "README" }), h("p", { class: "plugin-readme", text: readme })) : null,
+    settings,
+    ...(installed?.enabled ? [h("div", { class: "plugin-detail-view" }), nativePluginCommands(installed, detail)] : []),
+    inline, footer];
+  detail.root.replaceChildren(...content.filter(Boolean));
+  refreshNativePluginDetailAction(detail);
+  if (settings) {
+    void loadNativePluginConfig(detail, settings);
+    if (detail.configure) focusNativePluginConfig(detail);
+  }
+  if (installed?.enabled) void loadNativePluginView(detail);
 }
 
-function pluginCommandRow(command) {
-  const run = h("button", {
-    class: "btn btn-sm", type: "button", text: t("运行"), "data-action": "",
-    disabled: state.busy, onclick: () => pluginCommand(command),
-  });
-  const argList = Array.isArray(command.arguments) ? command.arguments : [];
-  const descNodes = [];
-  if (command.description) descNodes.push(h("p", { class: "card-note", text: command.description }));
-  if (argList.length) {
-    descNodes.push(h("div", { class: "plugin-arg-chips" }, argList.slice(0, 8).map((arg) => h("button", {
-      class: "plugin-arg-chip",
-      type: "button",
-      title: arg.description || arg.label || arg.value,
-      text: arg.value,
-      "data-action": "",
-      disabled: state.busy,
-      onclick: (event) => void runAction(event.currentTarget, "plugin_run_command", { name: command.name, args: arg.value }, { showOutput: true }),
-    }))));
-  }
-  return pluginRow(`/${command.name}`, descNodes.length ? h("div", null, descNodes) : null, run);
+function updateNativePluginProvider() {
+  const target = $("#native-plugin-provider");
+  const provider = state.snapshot?.providers?.find((item) => item.id === svc.selected);
+  if (target && provider?.native_plugin_id) target.replaceWith(pluginProviderTab(provider));
 }
 
-function pluginProviderRow(detail) {
-  const id = detail.id;
-  const actions = [];
-  if (detail.mixin_provider_id) {
-    actions.push(h("button", {
-      class: "btn btn-sm btn-tinted",
-      type: "button",
-      text: t("打开服务商"),
-      onclick: () => openProviderFromPlugin(detail.mixin_provider_id),
-    }));
+async function loadNativePluginQuota(provider) {
+  const quota = { loading: true };
+  pluginView.quotas.set(provider.id, quota);
+  updateNativePluginProvider();
+  try {
+    quota.data = await api(`/api/quota?${new URLSearchParams({ provider: provider.id })}`);
+  } catch (error) {
+    if (error.status !== 401) quota.error = error;
+  } finally {
+    quota.loading = false;
+    if (pluginView.quotas.get(provider.id) === quota) updateNativePluginProvider();
   }
-  if (/^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,255}$/.test(id)) {
-    const login = "codex-mixin plugin auth login " + id;
-    actions.push(h("button", { class: "btn btn-sm", type: "button", text: t("复制登录命令"), onclick: () => copyText(login) }));
-    actions.push(actionButton(t("退出登录"), "plugin_auth_logout", { provider: id }, {
-      ok: t("已退出登录"),
-      confirm: [t("退出 {0} 的登录？", id), t("Pi 会清除该 Provider 已保存的登录凭据。"), t("退出登录")],
-    }, "btn-sm btn-ghost"));
-  }
-  const sub = [detail.id, detail.model_count ? t("{0} 个模型", detail.model_count) : null].filter(Boolean).join(" · ");
-  return pluginRow(detail.display_name || detail.id, h("p", { class: "card-note", text: sub }), actions);
 }
 
 function pluginProviderTab(provider) {
-  if (!pluginView.profile.data && !pluginView.profile.loading && !pluginView.profile.error) {
-    void ensurePluginProfile();
-  }
-  const pkg = provider.pi_plugin_package || "";
-  const piProviderId = provider.pi_provider_id || "";
-  const { data, error, loading } = pluginView.profile;
-  const commands = (data?.commands || data?.status?.commands || []).filter((cmd) => !pkg || samePackageSpec(cmd.package, pkg));
-  const actions = [
-    actionButton(t("同步模型"), "plugin_sync", null, { ok: t("插件模型已同步") }, "btn-sm"),
-  ];
-  if (pkg) {
-    actions.push(h("button", { class: "btn btn-sm", type: "button", text: t("打开插件详情"), onclick: () => openPluginDetail(pkg) }));
-  }
-  if (piProviderId && /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,255}$/.test(piProviderId)) {
-    const login = "codex-mixin plugin auth login " + piProviderId;
-    actions.push(h("button", { class: "btn btn-sm", type: "button", text: t("复制登录命令"), onclick: () => copyText(login) }));
-    actions.push(actionButton(t("退出登录"), "plugin_auth_logout", { provider: piProviderId }, {
-      ok: t("已退出登录"),
-      confirm: [t("退出 {0} 的登录？", piProviderId), t("Pi 会清除该 Provider 已保存的登录凭据。"), t("退出登录")],
-    }, "btn-sm btn-ghost"));
-  }
-  const items = [
-    card(t("插件与额度"), pkg ? t("由插件 {0} 提供，可通过下方命令管理账号、签到或查询额度。", pkg) : t("由插件管理"),
-      h("div", { class: "card-body" }, h("div", { class: "card-actions" }, actions)), null, "card-flush"),
-  ];
-  if (error) {
-    items.push(pluginError(t("无法读取 Pi 运行状态"), error));
-  } else if (loading && !data) {
-    items.push(card(t("插件命令"), null, h("div", { class: "plugin-market-loading", role: "status", text: t("正在加载插件信息…") }), null, "card-flush"));
-  } else {
-    items.push(card(t("插件命令"), null, commands.length
-      ? h("ul", { class: "plugin-list" }, commands.map(pluginCommandRow))
-      : emptyState(t("暂无可用命令")), null, "card-flush"));
-  }
-  return h("div", { class: "plugin-provider-panel" }, items);
+  const { status } = pluginView;
+  if (!status.data && !status.loading && !status.error) queueMicrotask(() => {
+    if (!pluginView.status.loading) void loadNativePluginStatus();
+  });
+  const plugin = installedNativePlugin(provider.native_plugin_id);
+  const inline = h("div", { class: "plugin-inline", "aria-live": "polite" });
+  const open = h("button", { class: "btn btn-sm btn-tinted", type: "button", text: t("打开插件详情"), disabled: !plugin, onclick: () => {
+    navigate("plugins");
+    openNativePluginDetail(plugin.id, pluginView.market.data?.plugins?.find((entry) => entry.id === plugin.id));
+  } });
+  const quota = pluginView.quotas.get(provider.id);
+  const supportsQuota = plugin?.manifest?.capabilities?.provider?.supports_quota;
+  const reload = () => loadNativePluginQuota(provider);
+  const quotaButton = h("button", { class: "btn btn-sm", type: "button", text: quota?.loading ? t("进行中…") : t("查询额度"), disabled: quota?.loading, onclick: reload });
+  const groups = quota?.data ? quotaGroups(quota.data) : [];
+  const inactive = emptyState(t("服务商未启用"));
+  const quotaContent = quota?.error ? pluginError(t("额度查询失败"), quota.error, reload)
+    : quota?.loading ? pluginSkeleton(1)
+      : groups.length ? quotaLegend(groups[0].entries, "bar")
+        : quota?.data ? emptyState(t("暂无额度数据")) : null;
+  return h("div", { class: "plugin-provider-panel", id: "native-plugin-provider" },
+    card(t("插件与额度"), t("由插件 {0} 提供", plugin?.name || provider.native_plugin_id), inline, [open,
+      plugin?.enabled ? nativePluginAction(t("同步模型"), "sync", { id: plugin.id }, { ok: t("插件模型已同步") }, "btn-sm", inline) : null]),
+    status.error ? pluginError(t("无法读取原生插件状态"), status.error, loadNativePluginStatus) : null,
+    !plugin && !status.error ? (status.data ? emptyState(t("该服务商关联的插件未安装")) : pluginSkeleton(1)) : null,
+    supportsQuota ? card(t("额度"), null, provider.enabled ? quotaContent : inactive, provider.enabled ? quotaButton : null) : null);
 }
-
-function pluginProfile() {
-  const { data, error, loading } = pluginView.profile;
-  if (error) return [pluginError(t("无法读取 Pi 运行状态"), error)];
-  if (!data) return [h("div", { class: "skeleton", "aria-hidden": "true" })];
-  const status = data.status || {};
-  const commands = data.commands || status.commands || [];
-  const installed = status.installed_packages || [];
-  const providers = status.discovered_providers || [];
-  const providerDetails = Array.isArray(status.provider_details) && status.provider_details.length
-    ? status.provider_details
-    : providers.map((id) => ({ id, display_name: id, package: null, mixin_provider_id: "", model_count: 0 }));
-  const models = status.discovered_models || [];
-
-  if (pluginView.selectedPackage && !installed.some((spec) => samePackageSpec(spec, pluginView.selectedPackage))) {
-    pluginView.selectedPackage = null;
-  }
-
-  if (pluginView.selectedPackage) {
-    const selectedSpec = installed.find((spec) => samePackageSpec(spec, pluginView.selectedPackage)) || pluginView.selectedPackage;
-    const pkgProviders = providerDetails.filter((detail) => samePackageSpec(detail.package, selectedSpec));
-    const pkgCommands = commands.filter((cmd) => samePackageSpec(cmd.package, selectedSpec));
-    const back = h("button", {
-      class: "btn btn-sm btn-ghost",
-      type: "button",
-      text: `← ${t("返回已安装插件")}`,
-      onclick: () => {
-        pluginView.selectedPackage = null;
-        const root = $("#plugin-profile");
-        if (root) root.replaceChildren(...pluginProfile());
-      },
-    });
-    const actions = [
-      actionButton(t("同步模型"), "plugin_sync", null, { ok: t("插件模型已同步") }, "btn-sm"),
-      actionButton(t("更新"), "plugin_update", { spec: selectedSpec }, { ok: t("插件已更新") }, "btn-sm"),
-      actionButton(t("卸载"), "plugin_remove", { spec: selectedSpec }, {
-        ok: t("插件已卸载"),
-        confirm: [t("卸载 {0}？", selectedSpec), t("这会移除插件并同步模型目录。"), t("卸载")],
-      }, "btn-sm btn-ghost"),
-    ];
-    return [
-      card(selectedSpec, t("查看并管理该插件提供的 Provider 与命令。"),
-        h("div", { class: "card-body plugin-detail-bar" }, back, h("span", { class: "card-note", text: t("{0} 个 Provider · {1} 个命令", pkgProviders.length, pkgCommands.length) })),
-        actions, "card-flush"),
-      pkgProviders.length
-        ? card(t("Pi Provider 账号"), t("复制登录命令，在运行 Mixin 的电脑上执行。"), h("ul", { class: "plugin-list" }, pkgProviders.map(pluginProviderRow)), null, "card-flush")
-        : null,
-      card(t("插件命令"), null, pkgCommands.length
-        ? h("ul", { class: "plugin-list" }, pkgCommands.map(pluginCommandRow))
-        : emptyState(t("暂无可用命令")), null, "card-flush"),
-    ].filter(Boolean);
-  }
-
-  const sync = actionButton(t("同步模型"), "plugin_sync", null, { ok: t("插件模型已同步") });
-  const update = actionButton(t("更新全部"), "plugin_update", {}, { ok: t("插件已更新") });
-  sync.disabled ||= !installed.length;
-  update.disabled ||= !installed.length;
-
-  const packageRows = installed.map((spec) => {
-    const pCount = providerDetails.filter((detail) => samePackageSpec(detail.package, spec)).length;
-    const cCount = commands.filter((cmd) => samePackageSpec(cmd.package, spec)).length;
-    const open = h("button", {
-      class: "btn btn-sm btn-tinted",
-      type: "button",
-      text: t("详情"),
-      onclick: () => {
-        pluginView.selectedPackage = spec;
-        const root = $("#plugin-profile");
-        if (root) root.replaceChildren(...pluginProfile());
-      },
-    });
-    return pluginRow(spec, h("p", { class: "card-note", text: t("{0} 个 Provider · {1} 个命令", pCount, cCount) }), [
-      open,
-      actionButton(t("更新"), "plugin_update", { spec }, { ok: t("插件已更新") }, "btn-sm"),
-      actionButton(t("卸载"), "plugin_remove", { spec }, {
-        ok: t("插件已卸载"),
-        confirm: [t("卸载 {0}？", spec), t("这会移除插件并同步模型目录。"), t("卸载")],
-      }, "btn-sm btn-ghost"),
-    ]);
-  });
-  const unattributedProviders = providerDetails.filter((detail) => !detail.package || !installed.some((spec) => samePackageSpec(spec, detail.package)));
-  const unattributedCommands = commands.filter((cmd) => !cmd.package || !installed.some((spec) => samePackageSpec(spec, cmd.package)));
-  const diagnostics = [];
-  if (status.bridge_error) {
-    diagnostics.push(h("div", { class: "notice", role: "alert" },
-      h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
-      h("div", null, h("strong", { text: t("Pi 桥接异常") }), h("div", { class: "card-note", text: status.bridge_error }))));
-  }
-  if (status.extension_errors > 0) {
-    diagnostics.push(h("div", { class: "notice", role: "status" },
-      h("span", { class: "dot is-warn notice-mark", "aria-hidden": "true" }),
-      h("div", null, h("strong", { text: t("部分插件加载失败") }), h("div", { class: "card-note", text: t("共有 {0} 个扩展报错，可在终端执行同步查看详情。", status.extension_errors) }))));
-  }
-  return [
-    card(t("Pi 运行环境"), null, h("div", null, h("dl", { class: "plugin-status-grid" },
-      [
-        ["Node.js", status.node_available ? status.node_version || t("可用") : t("未检测到 Node.js")],
-        ["Pi", status.runtime_initialized ? status.pi_version || t("已初始化") : t("安装首个插件时初始化")],
-        [t("已发现模型"), t("{0} 个模型 · {1} 个 Provider", models.length, providers.length)],
-        [t("包下载源"), status.npm_registry],
-      ].map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", { text: value })))), ...diagnostics),
-      [sync, update], "card-flush plugin-runtime"),
-    card(t("已安装插件"), null, packageRows.length
-      ? h("ul", { class: "plugin-list" }, packageRows)
-      : emptyState(loading ? t("正在读取插件…") : t("尚未安装插件")), null, "card-flush"),
-    unattributedProviders.length ? card(t("其他插件 Provider"), t("复制登录命令，在运行 Mixin 的电脑上执行。"),
-      h("ul", { class: "plugin-list" }, unattributedProviders.map(pluginProviderRow)), null, "card-flush") : null,
-    unattributedCommands.length ? card(t("其他插件命令"), null, h("ul", { class: "plugin-list" }, unattributedCommands.map(pluginCommandRow)), null, "card-flush") : null,
-  ].filter(Boolean);
-}
-
-function pluginMarketResults() {
-  const { data, error, loading } = pluginView.market;
-  if (error) return [pluginError(t("无法搜索 Pi 插件市场"), error)];
-  if (loading || !data) return [h("div", { class: "plugin-market-loading", role: "status", text: t("正在查询插件市场…") })];
-  if (!data.packages.length) return [emptyState(t("没有找到匹配的插件"))];
-  const rows = data.packages.map((pkg) => {
-    const install = actionButton(pkg.installed ? t("已安装") : t("安装"), "plugin_install", { spec: pkg.name },
-      { ok: t("插件已安装") }, pkg.installed ? "btn-sm" : "btn-sm btn-tinted");
-    install.disabled ||= pkg.installed;
-    return pluginRow(pkg.name, h("p", { class: "card-note", text: pkg.description }), install,
-      pkg.version ? h("span", { class: "badge", text: pkg.version }) : null);
-  });
-  return [h("ul", { class: "plugin-list" }, rows)];
-}
-
-RENDERERS.plugins = () => {
-  const tabs = h("div", { class: "np-tabs" },
-    h("button", {
-      class: pluginView.tab === "native" ? "btn btn-sm btn-primary" : "btn btn-sm",
-      type: "button",
-      text: t("Mixin 原生插件"),
-      onclick: () => { pluginView.tab = "native"; render({ animate: false }); },
-    }),
-    h("button", {
-      class: pluginView.tab === "pi" ? "btn btn-sm btn-primary" : "btn btn-sm",
-      type: "button",
-      text: t("Pi 兼容插件"),
-      onclick: () => { pluginView.tab = "pi"; render({ animate: false }); },
-    }),
-  );
-
-  if (pluginView.tab === "native") {
-    const nativeSearch = textInput("native-query", pluginView.nativeQuery, {
-      type: "search", maxlength: 260, placeholder: t("搜索 Mixin 插件或输入插件 ID / 包 URL 安装"), "aria-label": t("Mixin 官方插件市场"),
-    });
-    nativeSearch.addEventListener("input", () => { pluginView.nativeQuery = nativeSearch.value; });
-    const nativeForm = h("form", { class: "plugin-form" }, nativeSearch,
-      h("button", { class: "btn", type: "submit", text: t("搜索") }));
-    nativeForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      pluginView.nativeQuery = nativeSearch.value.trim();
-      void searchNativePlugins();
-    });
-    return [
-      tabs,
-      h("div", { id: "native-plugin-status", class: "plugin-profile", "aria-busy": String(Boolean(pluginView.nativeStatus.loading)) }, renderNativePluginStatus()),
-      card(t("Mixin 官方插件市场"), null,
-        h("div", null, h("div", { class: "plugin-market-toolbar" }, nativeForm),
-          h("div", { id: "native-plugin-market-results", "aria-live": "polite", "aria-busy": String(Boolean(pluginView.nativeMarket.loading)) }, renderNativeMarketResults())),
-        null, "card-flush"),
-    ];
-  }
-
-  const search = textInput("query", pluginView.query, {
-    type: "search", maxlength: 260, placeholder: t("搜索 Pi 插件，或输入 npm 包名直接安装"), "aria-label": t("搜索 Pi 插件"),
-  });
-  const directInstall = h("button", { class: "btn btn-tinted", type: "button", "data-action": "", hidden: true });
-  const refreshDirectInstall = () => {
-    const value = search.value.trim();
-    const installed = pluginView.profile.data?.status?.installed_packages || [];
-    const canInstall = looksLikeNpmSpec(value) && !installed.some((spec) => samePackageSpec(spec, value));
-    directInstall.hidden = !canInstall;
-    directInstall.disabled = state.busy || !canInstall;
-    directInstall.textContent = t("直接安装 {0}", value);
-  };
-  search.addEventListener("input", () => {
-    pluginView.query = search.value;
-    refreshDirectInstall();
-  });
-  directInstall.addEventListener("click", async () => {
-    const value = search.value.trim();
-    if (!value) return;
-    const result = await runAction(directInstall, "plugin_install", { spec: value }, { ok: t("插件已安装") });
-    if (result) {
-      pluginView.query = "";
-      search.value = "";
-      refreshDirectInstall();
-    }
-  });
-  refreshDirectInstall();
-
-  const searchForm = h("form", { class: "plugin-form" }, search,
-    h("button", { class: "btn", type: "submit", text: t("搜索") }),
-    directInstall);
-  searchForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    pluginView.query = search.value.trim();
-    refreshDirectInstall();
-    void searchPlugins();
-  });
-  return [
-    tabs,
-    h("div", { id: "plugin-profile", class: "plugin-profile", "aria-busy": String(Boolean(pluginView.profile.loading)) }, pluginProfile()),
-    card(t("Pi 插件市场"), t("插件安装到 Mixin 管理的 Pi，并以当前系统用户权限运行。"),
-      h("div", null, h("div", { class: "plugin-market-toolbar" }, searchForm),
-        h("div", { id: "plugin-market-results", "aria-live": "polite", "aria-busy": String(Boolean(pluginView.market.loading)) }, pluginMarketResults())),
-      null, "card-flush"),
-  ];
-};
 
 // ---------- System ----------
 
@@ -4624,12 +4510,27 @@ function boot() {
     refresh(true);
     if (state.page === "apps") loadAgents();
     if (state.page === "plugins") reloadPlugins();
-    if (state.page === "providers" && svc.tab === "plugin") void ensurePluginProfile();
+    if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   });
   $("#sheet-close").addEventListener("click", closeSheet);
   $("#sheet").addEventListener("cancel", (event) => {
     event.preventDefault();
     closeSheet();
+  });
+  $("#sheet").addEventListener("click", (event) => {
+    if (pluginView.detail && event.target === event.currentTarget) closeSheet();
+  });
+  $("#sheet").addEventListener("close", (event) => {
+    const detail = pluginView.detail;
+    if (!detail) return;
+    pluginView.detail = null;
+    detail.root.replaceChildren();
+    event.currentTarget.classList.remove("plugin-dialog");
+    if (state.page === "plugins") {
+      const focus = detail.origin?.isConnected && $("#view").contains(detail.origin) ? detail.origin
+        : $(`[data-plugin-id="${CSS.escape(detail.id)}"]`, $("#view")) || $("#plugin-tabs button[aria-pressed=true]");
+      focus?.focus({ preventScroll: true });
+    }
   });
   $("#gate-form").addEventListener("submit", (event) => {
     event.preventDefault();

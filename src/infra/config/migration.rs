@@ -7,9 +7,16 @@ use crate::provider::ProviderPreset;
 use crate::provider::ProviderProtocol;
 use crate::provider::ProviderQuotaParser;
 use crate::provider::ProviderRegistry;
-use crate::provider::is_managed_pi_provider;
 use anyhow::{Context, anyhow};
 use serde::Deserialize;
+
+/// The identity an older Mixin gave to providers owned by the removed
+/// Pi-compatibility plugin system: a fixed loopback placeholder URL, plus either
+/// the shared bridge id or the plugin markers that tied the row to a package.
+/// A provider is retired only when both halves match, so a hand-written provider
+/// that merely points at the placeholder URL survives.
+const LEGACY_PI_BRIDGE_URL: &str = "http://127.0.0.1:0";
+const LEGACY_PI_BRIDGE_PROVIDER_ID: &str = "pi-bridge";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct LegacyStoredGatewayConfig {
@@ -46,6 +53,7 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
             u32::try_from(version).context("config_version is too large")?,
         )?;
         migrate_legacy_ducc_config(&mut document);
+        let dropped_pi_providers = drop_pi_plugin_providers(&mut document);
         let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
         // The file keeps its version until the next explicit write, which
         // upgrades it to the current one under the configuration lock.
@@ -68,8 +76,7 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
             false
         });
         let retired_provider_removed = parsed.providers.len() < providers_before_retirement;
-        drop_invalid_pi_plugin_providers(&mut parsed);
-        if retired_provider_removed {
+        if retired_provider_removed || dropped_pi_providers > 0 {
             disable_routes_for_dropped_providers(&mut parsed);
         }
         parsed.apply_model_order();
@@ -110,15 +117,21 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
     Ok(migrated)
 }
 
-/// Config versions this binary can read.
+/// Oldest stored configuration version this binary still upgrades from.
 ///
-/// A version 2 file is upgraded in memory only. The first explicit write then
+/// Version 1 predates the `config_version` key entirely and reaches the legacy
+/// branch in `parse_stored_config` instead.
+const OLDEST_READABLE_CONFIG_VERSION: u32 = 2;
+
+/// Config versions this binary can read: this one and every earlier one.
+///
+/// An older file is upgraded in memory only. The first explicit write then
 /// persists the current version together with the rollback snapshot, so an old
 /// binary cannot silently write back a downgraded configuration.
 fn ensure_readable_config_version(version: u32) -> anyhow::Result<()> {
-    if !matches!(version, 2 | CONFIG_VERSION) {
+    if !(OLDEST_READABLE_CONFIG_VERSION..=CONFIG_VERSION).contains(&version) {
         anyhow::bail!(
-            "unsupported config version {version}; expected {CONFIG_VERSION}. Recreate the provider configuration"
+            "unsupported config version {version}; this Mixin reads {OLDEST_READABLE_CONFIG_VERSION} through {CONFIG_VERSION}. Upgrade Mixin to read this configuration"
         );
     }
     Ok(())
@@ -207,80 +220,52 @@ fn backfill_data_report_executable(config: &mut StoredGatewayConfig) {
             });
     }
 }
-/// A broken plugin-provided provider must not take the gateway down. Drop it
-/// while loading so every reader and the next save see only valid providers;
-/// the next Pi plugin sync recreates providers that are still installed.
-fn drop_invalid_pi_plugin_providers(config: &mut StoredGatewayConfig) {
-    let mut dropped = Vec::new();
-    let mut index = 0;
-    while index < config.providers.len() {
-        let provider = &config.providers[index];
-        if !is_managed_pi_provider(provider) {
-            index += 1;
-            continue;
-        }
-        match ProviderRegistry::new(vec![provider.clone()]) {
-            Ok(_) => index += 1,
-            Err(error) => {
-                tracing::warn!(
-                    provider = %provider.id,
-                    error = %format!("{error:#}"),
-                    "skipping invalid Pi plugin provider"
-                );
-                dropped.push(config.providers.remove(index));
-            }
-        }
-    }
-    // Plugin providers can also conflict with other providers (duplicate
-    // routes, a second thread-title model). Drop the most recently added
-    // plugin provider until the remaining providers load together.
-    while let Err(error) = ProviderRegistry::new(config.providers.clone()) {
-        let Some(index) = config.providers.iter().rposition(is_managed_pi_provider) else {
-            break;
-        };
-        let provider = config.providers.remove(index);
+/// Retire every provider the removed Pi-compatibility plugin system owned.
+///
+/// Runs on the JSON document before deserialization because the typed model no
+/// longer carries the Pi fields, so the upgrade path is the only place that can
+/// still recognize them. A configuration that held only Pi providers becomes
+/// empty and falls back to the default account projection like a fresh install;
+/// routes that referenced a retired provider are disabled by the caller.
+fn drop_pi_plugin_providers(document: &mut serde_json::Value) -> usize {
+    let Some(object) = document.as_object_mut() else {
+        return 0;
+    };
+    object.remove("pi_npm_registry");
+    let Some(providers) = object
+        .get_mut("providers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return 0;
+    };
+    let is_pi_managed = |provider: &serde_json::Value| {
+        let at_bridge_url = provider
+            .get("base_url")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|url| url == LEGACY_PI_BRIDGE_URL);
+        at_bridge_url
+            && (provider.get("id").and_then(serde_json::Value::as_str)
+                == Some(LEGACY_PI_BRIDGE_PROVIDER_ID)
+                || provider.get("pi_provider_id").is_some()
+                || provider.get("pi_plugin_package").is_some())
+    };
+    let before = providers.len();
+    providers.retain(|provider| !is_pi_managed(provider));
+    let dropped = before - providers.len();
+    if dropped > 0 {
         tracing::warn!(
-            provider = %provider.id,
-            error = %format!("{error:#}"),
-            "skipping Pi plugin provider that conflicts with configured providers"
+            count = dropped,
+            "removed providers owned by the retired Pi plugin system"
         );
-        dropped.push(provider);
     }
-    if dropped.is_empty() {
-        return;
+    for provider in providers.iter_mut() {
+        let Some(provider) = provider.as_object_mut() else {
+            continue;
+        };
+        provider.remove("pi_provider_id");
+        provider.remove("pi_plugin_package");
     }
-    // Keep one disabled entry when plugin providers were the only providers,
-    // matching how a Pi sync retires the last provider.
-    if config.providers.is_empty() {
-        keep_disabled_pi_placeholder(config, &dropped[0]);
-    }
-    // Routes that referenced the dropped models would otherwise fail every
-    // later load and save.
-    disable_routes_for_dropped_providers(config);
-}
-
-fn keep_disabled_pi_placeholder(
-    config: &mut StoredGatewayConfig,
-    source: &crate::provider::ProviderDefinition,
-) {
-    // Rebuild from scratch so no field of the invalid entry survives.
-    let mut provider = ProviderPreset::Custom.create(&source.id, "");
-    provider.display_name = source.display_name.clone();
-    provider.base_url = crate::provider::PI_BRIDGE_PLACEHOLDER_URL.to_owned();
-    provider.api_path = "/v1/chat/completions".to_owned();
-    provider.protocol = ProviderProtocol::OpenAiChat;
-    provider.model_source = ProviderModelSource::Static;
-    provider.pi_provider_id = source.pi_provider_id.clone();
-    provider.pi_plugin_package = source.pi_plugin_package.clone();
-    provider.enabled = false;
-    match ProviderRegistry::new(vec![provider.clone()]) {
-        Ok(_) => config.providers.push(provider),
-        Err(error) => tracing::warn!(
-            provider = %provider.id,
-            error = %format!("{error:#}"),
-            "failed to keep a disabled Pi plugin provider placeholder"
-        ),
-    }
+    dropped
 }
 
 fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
@@ -490,7 +475,6 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         failover_routes: Vec::new(),
         disabled_routes: Vec::new(),
         route_order: Vec::new(),
-        pi_npm_registry: None,
         plugin_market_url: None,
         default_openai_account: None,
         providers: vec![provider],

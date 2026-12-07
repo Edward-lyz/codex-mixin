@@ -5,7 +5,7 @@ use super::{
     validate_fusion_profiles,
 };
 use crate::config::ensure_config_version;
-use crate::provider::ProviderRegistry;
+use crate::provider::{CONFIG_VERSION, ProviderRegistry};
 use anyhow::{Context, anyhow};
 use base64::Engine;
 use fs2::FileExt;
@@ -314,8 +314,8 @@ fn restore_login(path: &std::path::Path, previous: Option<&[u8]>) -> anyhow::Res
         },
     }
 }
-/// Snapshot the version 2 configuration before it is replaced by the current
-/// version, in the same writer lock as the replacement.
+/// Snapshot an older configuration before the first write replaces it with the
+/// current version, in the same writer lock as the replacement.
 ///
 /// The snapshot is the original file itself when it was already encrypted (the
 /// same key decrypts both), or the plaintext wrapped by `encrypt_config`, so a
@@ -331,16 +331,20 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         .ok()
         .and_then(|document| document.get("config_version").cloned())
         .and_then(|version| version.as_u64());
-    let Some(2) = version else {
+    let Some(stored_version) = version.and_then(|version| u32::try_from(version).ok()) else {
         return Ok(());
     };
+    if stored_version >= CONFIG_VERSION {
+        return Ok(());
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid config filename: {}", path.display()))?;
-    let snapshot_path = path.with_file_name(format!("{file_name}.v3-migration.backup"));
+    let snapshot_path =
+        path.with_file_name(format!("{file_name}.v{CONFIG_VERSION}-migration.backup"));
     if snapshot_path.exists() {
-        verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)?;
         return Ok(());
     }
     let content = if encrypted {
@@ -366,7 +370,7 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
     match temporary.persist_noclobber(&snapshot_path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_migration_snapshot(&snapshot_path, path, &plaintext)
+            verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)
         }
         Err(error) => Err(error.error)
             .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
@@ -378,6 +382,7 @@ fn verify_migration_snapshot(
     snapshot_path: &std::path::Path,
     config_path: &std::path::Path,
     expected_plaintext: &[u8],
+    stored_version: u32,
 ) -> anyhow::Result<()> {
     let raw = fs::read(snapshot_path)
         .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
@@ -403,9 +408,9 @@ fn verify_migration_snapshot(
         .ok()
         .and_then(|document| document.get("config_version").cloned())
         .and_then(|version| version.as_u64());
-    if version != Some(2) {
+    if version != Some(u64::from(stored_version)) {
         anyhow::bail!(
-            "migration snapshot {} is not a version 2 configuration; restore or remove it before upgrading",
+            "migration snapshot {} is not a version {stored_version} configuration; restore or remove it before upgrading",
             snapshot_path.display()
         );
     }

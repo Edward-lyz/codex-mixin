@@ -7,7 +7,7 @@ use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
     ModelDiscoveryChanges, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
     ProviderRegistry, discover_provider_models, fetch_provider_quota_usage_with_parser,
-    is_managed_pi_provider, redact_provider_error,
+    redact_provider_error,
 };
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
@@ -124,14 +124,6 @@ pub struct ProviderRefreshResult {
 /// original discovery error is returned.
 pub async fn refresh_provider_models(id: &str) -> anyhow::Result<ProviderRefreshResult> {
     let provider = provider_for_refresh(id)?;
-    if is_managed_pi_provider(&provider) {
-        let (model_count, changes) = crate::application::pi_plugins::sync_with_changes().await?;
-        return Ok(ProviderRefreshResult {
-            changes,
-            model_count,
-            quota_url: None,
-        });
-    }
     if let Some(plugin_id) = provider.native_plugin_id.as_deref() {
         let model_count =
             crate::application::native_plugins::sync_provider_plugin(plugin_id).await?;
