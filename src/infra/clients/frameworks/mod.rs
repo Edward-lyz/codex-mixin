@@ -20,6 +20,8 @@ mod startup;
 mod zed;
 
 const PROVIDER: &str = "codex-mixin";
+const FREEHAND_HOME_ENV: &str = "FREEHAND_HOME";
+const FREEHAND_API_KEY_ENV: &str = "CODEX_MIXIN_FREEHAND_API_KEY";
 const DETAIL: &str = "Disconnect restores the saved managed fields and preserves unrelated settings. Restart the agent after changing its configuration. Edited managed fields require manual reconciliation before disconnect.";
 
 pub struct FrameworkModel {
@@ -182,6 +184,10 @@ pub fn install(
             json!({"CURSOR_LOCAL_AGENT_BASE_URL":format!("{base}/v1"),"CURSOR_LOCAL_AGENT_API_KEY":key}),
         ),
         "muse" => Some(json!({"META_API_KEY":key})),
+        "freehand" => Some(json!({
+            FREEHAND_API_KEY_ENV: key,
+            FREEHAND_HOME_ENV: schemas::freehand_home()?,
+        })),
         "commandcode" => Some(if cfg!(feature = "client-auth") {
             json!({"CMD_LOCAL_ONLY":"1","CODEX_MIXIN_COMMANDCODE_API_KEY":key})
         } else {
@@ -245,6 +251,7 @@ pub fn launch_environment(
                         "CURSOR_LOCAL_AGENT_BASE_URL",
                         "CURSOR_LOCAL_AGENT_API_KEY",
                         "META_API_KEY",
+                        FREEHAND_HOME_ENV,
                         "CMD_LOCAL_ONLY"
                     ]
                     .contains(&name.as_str()),

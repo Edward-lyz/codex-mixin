@@ -184,6 +184,11 @@
     "template": false,
     "source": "magpie/internal/gui/assets/icons/minimax-color.svg"
   },
+  "freehand": {
+    "file": "freehand.svg",
+    "template": false,
+    "source": "https://github.com/microsoft/FreeHand/blob/1ac2ba45d915e765b5ad701dcc50dddd1ba31b7d/src/freehand/web/favicon.svg"
+  },
   "droid": {
     "file": "droid.svg",
     "template": true,

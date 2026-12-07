@@ -66,6 +66,7 @@ pub(super) fn patches(
             minimax(&dir, &v1, key, models)
         }
         "cline" => cline(&v1, key, models)?,
+        "freehand" => freehand(&v1, first)?,
         "commandcode" | "fx" | "empryo" | "ante" => keyless(id, &v1, models)?,
         "hermes" => vec![patch(
             home_path("HERMES_HOME", ".hermes")?.join("config.yaml"),
@@ -136,6 +137,62 @@ pub(super) fn patches(
         "t3code" => t3code(base, key, models)?,
         _ => anyhow::bail!("no source-verified configuration adapter for {id}"),
     })
+}
+
+/// FreeHand resolves its own settings directory from `FREEHAND_HOME`. The same
+/// source has to feed both the written config path and the environment handed to
+/// the launched process, so a key is never injected into a directory FreeHand
+/// will not read; deriving it from a patch list would silently follow any patch
+/// added ahead of it.
+pub(super) fn freehand_home() -> anyhow::Result<PathBuf> {
+    home_path(FREEHAND_HOME_ENV, ".freehand")
+}
+
+fn freehand(v1: &str, model: &FrameworkModel) -> anyhow::Result<Vec<Patch>> {
+    let path = freehand_home()?.join("config.json");
+    let document = read_config(&path, Format::Json)?;
+    let original_gateway = document.get("gateway");
+    let mut gateway = match original_gateway {
+        None | Some(Value::Null) => Map::new(),
+        Some(value) => value
+            .as_object()
+            .context("FreeHand gateway must be an object")?
+            .clone(),
+    };
+    gateway.insert("api_base".to_owned(), json!(v1));
+    gateway.insert("api_key_env".to_owned(), json!(FREEHAND_API_KEY_ENV));
+    gateway.remove("anthropic_api_base");
+    let (mut fields, remove_fields) = if original_gateway == Some(&Value::Null) {
+        (vec![field(&["gateway"], json!(gateway))], Vec::new())
+    } else {
+        (
+            vec![
+                field(&["gateway", "api_base"], json!(v1)),
+                field(&["gateway", "api_key_env"], json!(FREEHAND_API_KEY_ENV)),
+            ],
+            // FreeHand gives this override precedence even with a managed gateway.
+            vec![vec!["gateway".to_owned(), "anthropic_api_base".to_owned()]],
+        )
+    };
+    let mut profile = json!({"model": model.id, "gateway": gateway});
+    fields.extend([
+        field(&["active_connection"], json!(PROVIDER)),
+        field(&["model"], json!(model.id)),
+    ]);
+    if model.context_window > 0 {
+        profile["context_window"] = json!(model.context_window);
+        fields.push(field(&["context_window"], json!(model.context_window)));
+    }
+    fields.push(field(
+        &["connections", PROVIDER],
+        json!({"name": PROVIDER, "config": profile}),
+    ));
+    Ok(vec![Patch {
+        path,
+        format: Format::Json,
+        fields,
+        remove_fields,
+    }])
 }
 
 fn antigravity_at(home: &Path, base: &str, key: &str, first: &FrameworkModel) -> Vec<Patch> {

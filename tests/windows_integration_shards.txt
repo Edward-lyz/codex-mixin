@@ -14,6 +14,7 @@ integration-c|agy_resume.rs
 integration-c|agy_model_switch.rs
 integration-c|agent_upgrade.rs
 integration-c|config_read_permissions.rs
+integration-c|freehand_agent.rs
 integration-c|context_cli.rs
 integration-c|cors.rs
 integration-c|cors_cli.rs
