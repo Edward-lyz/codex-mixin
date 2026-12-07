@@ -86,7 +86,6 @@ classDiagram
         +bool mcp_bridge_names
         +bool unsigned_thinking_replay
         +bool retry_without_opaque_history
-        +bool accept_upstream_reported_cost
         +uses_session_affinity() bool
     }
 
@@ -312,7 +311,7 @@ classDiagram
 | 宏观层级 | 目录 | 叶子模块（DP） | 核心功能需求（FR） | 允许依赖 |
 |---|---|---|---|---|
 | **L0** | `src/core/` | `access`, `error`, `usage`, `images`, `protocol`, `provider` | 纯内核与领域规则：错误边界、访问凭据、计量、图片规范化、共享协议词汇/DTO/转换/流式 FSM、Provider 规范/Adapter/发现/探测 | 仅层内下级 |
-| **L1** | `src/infra/` | `config`, `clients`, `ech`, `pi_plugins`, `web_search` | 本地存储与基础设施：配置持久化与迁移、客户端配置渲染、ECH 客户端、Pi 插件、联网搜索探测 | `core` |
+| **L1** | `src/infra/` | `config`, `clients`, `ech`, `plugin_host`, `web_search` | 本地存储与基础设施：配置持久化与迁移、客户端配置渲染、ECH 客户端、原生插件宿主与市场下载、联网搜索探测 | `core` |
 | **L2** | `src/runtime/` | `catalog`, `context`, `upstream`, `gateway`, `fusion`, `benchmark`, `server` | 在线网关数据面：目录缓存、长上下文压缩、上游传输/托管认证、路由/故障转移、多模型融合、压测、HTTP/WS 入口 | `core`, `infra` |
 | **L3** | `src/app/` | `app`（对外别名 `application`） | 离线管理用例编排：provider 管理/刷新、客户端接入、诊断、上报 | `core`, `infra`, `runtime`（不含 `server`） |
 | **壳层** | `src/cli/` | `commands/{connect,settings,providers,service,doctor,status,...}` | 二进制命令行交互与 `--json` 契约 | `app` 及公开库类型 |

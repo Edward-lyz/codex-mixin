@@ -111,7 +111,7 @@ src = os.path.join(root, "src")
 
 LAYERS = [
     ("core", ["access", "error", "images", "plugin", "protocol", "provider", "usage"]),
-    ("infra", ["clients", "config", "ech", "pi_plugins", "plugin_host", "web_search"]),
+    ("infra", ["clients", "config", "ech", "plugin_host", "web_search"]),
     (
         "runtime",
         [
@@ -141,7 +141,6 @@ LEAF_OF_PREFIX = {
     "infra/clients": "clients",
     "infra/config": "config",
     "infra/ech": "ech",
-    "infra/pi_plugins": "pi_plugins",
     "infra/plugin_host": "plugin_host",
     "infra/web_search": "web_search",
     "runtime/benchmark": "benchmark",
@@ -175,7 +174,6 @@ ROOT_ALIAS = {
     "images": "images",
     "usage": "usage",
     "ech": "ech",
-    "pi_plugins": "pi_plugins",
     "plugin": "plugin",
     "plugin_host": "plugin_host",
     "plugin_pipeline": "plugin_pipeline",

@@ -21,21 +21,14 @@ use super::connection::{ConnectionView, confirm_remove_provider, open_add_provid
 use super::is_busy;
 use super::models::ModelsView;
 use super::placeholder;
-use super::plugins::{
-    PluginCommandRun, open_plugin_command_dialog, open_plugin_login_dialog, plugin_auth_badge,
-    render_command_output,
-};
 use crate::console::Console;
-use crate::model::{PluginAuthStatus, PluginCommand, PluginData, Provider};
-use crate::store::{Change, Snapshot, Store, plugin_data};
+use crate::model::Provider;
+use crate::store::Store;
 use crate::tr;
-use crate::widgets::{
-    Segmented, pill, provider_logo_for, row_divider, section, setting_row, status_dot,
-};
+use crate::widgets::{Segmented, pill, provider_logo_for, status_dot};
 
 const MODELS_TAB: usize = 0;
-const PLUGIN_TAB: usize = 1;
-const CONNECTION_TAB: usize = 2;
+const CONNECTION_TAB: usize = 1;
 
 pub struct ProvidersPage {
     store: Entity<Store>,
@@ -43,8 +36,6 @@ pub struct ProvidersPage {
     tab: usize,
     models: HashMap<String, Entity<ModelsView>>,
     connections: HashMap<String, Entity<ConnectionView>>,
-    plugin_data: Snapshot<PluginData>,
-    plugin_command_output: Option<Entity<PluginCommandRun>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,8 +59,6 @@ impl ProvidersPage {
             tab: MODELS_TAB,
             models: HashMap::new(),
             connections: HashMap::new(),
-            plugin_data: Snapshot::default(),
-            plugin_command_output: None,
             _subscriptions: vec![subscription],
         };
         page.sync(window, cx);
@@ -78,74 +67,6 @@ impl ProvidersPage {
 
     pub fn focus_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.select(id, window, cx);
-        if self
-            .selected_provider(cx)
-            .is_some_and(|provider| provider.plugin_managed)
-        {
-            self.ensure_plugin_data(cx);
-        }
-    }
-
-    fn ensure_plugin_data(&mut self, cx: &mut Context<Self>) {
-        if self.plugin_data.value.is_some() || self.plugin_data.loading {
-            return;
-        }
-        self.reload_plugin_data(cx);
-    }
-
-    fn reload_plugin_data(&mut self, cx: &mut Context<Self>) {
-        if !self.plugin_data.begin() {
-            return;
-        }
-        let task = plugin_data(cx);
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |page, cx| {
-                if page.plugin_data.finish(result) {
-                    page.reload_plugin_data(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn run_plugin_action(&mut self, change: Change, cx: &mut Context<Self>) {
-        if is_busy(cx) {
-            return;
-        }
-        let task = Store::global(cx).update(cx, |store, cx| store.run(change, cx));
-        cx.spawn(async move |view, cx| {
-            let _ = task.await;
-            let _ = view.update(cx, |page, cx| page.reload_plugin_data(cx));
-        })
-        .detach();
-    }
-
-    fn open_plugin_command(
-        &self,
-        command: &PluginCommand,
-        quick_args: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let view = cx.weak_entity();
-        open_plugin_command_dialog(
-            command,
-            quick_args,
-            move |output, finished, cx| {
-                let _ = view.update(cx, |page, cx| {
-                    page.plugin_command_output = output;
-                    if finished {
-                        page.reload_plugin_data(cx);
-                    }
-                    cx.notify();
-                });
-            },
-            window,
-            cx,
-        );
     }
 
     fn providers<'a>(&self, cx: &'a gpui_kit::App) -> &'a [Provider] {
@@ -187,15 +108,10 @@ impl ProvidersPage {
         let Some(provider) = self.selected_provider(cx).cloned() else {
             return;
         };
-        if !provider.plugin_managed && self.tab == PLUGIN_TAB {
-            self.tab = CONNECTION_TAB;
-        }
         if self.tab == MODELS_TAB && !self.models.contains_key(&provider.id) {
             let id = provider.id.clone();
             let view = cx.new(|cx| ModelsView::new(provider, window, cx));
             self.models.insert(id, view);
-        } else if self.tab == PLUGIN_TAB && provider.plugin_managed {
-            self.ensure_plugin_data(cx);
         } else if self.tab == CONNECTION_TAB && !self.connections.contains_key(&provider.id) {
             let id = provider.id.clone();
             let view = cx.new(|cx| ConnectionView::new(Some(provider), window, cx));
@@ -212,7 +128,6 @@ impl ProvidersPage {
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        self.plugin_command_output = None;
         self.ensure_views(window, cx);
         cx.notify();
     }
@@ -395,9 +310,8 @@ impl ProvidersPage {
                             .truncate()
                             .child(if provider.plugin_managed {
                                 provider
-                                    .pi_plugin_package
+                                    .native_plugin_id
                                     .clone()
-                                    .or_else(|| provider.pi_provider_id.clone())
                                     .unwrap_or_else(|| provider.id.clone())
                             } else {
                                 provider
@@ -408,259 +322,28 @@ impl ProvidersPage {
                     ),
             )
             .child(div().flex_1())
-            .child(if provider.plugin_managed {
-                Segmented::new("provider-tabs-plugin")
-                    .items([
-                        t!("providers.tab.models"),
-                        t!("providers.tab.plugin"),
-                        t!("providers.tab.connection"),
-                    ])
+            .when_some(provider.native_plugin_id.clone(), |header, plugin_id| {
+                header.child(
+                    Button::new("provider-open-plugin")
+                        .ghost()
+                        .small()
+                        .label(t!("providers.open_plugin_detail"))
+                        .on_click(move |_, _, cx| Console::open_plugin(plugin_id.clone(), cx)),
+                )
+            })
+            .child(
+                Segmented::new("provider-tabs")
+                    .items([t!("providers.tab.models"), t!("providers.tab.connection")])
                     .selected(self.tab)
                     .on_change(cx.listener(|page, tab: &usize, window, cx| {
                         page.tab = *tab;
                         page.ensure_views(window, cx);
                         cx.notify();
-                    }))
-            } else {
-                let selected_idx = usize::from(self.tab == CONNECTION_TAB);
-                Segmented::new("provider-tabs")
-                    .items([t!("providers.tab.models"), t!("providers.tab.connection")])
-                    .selected(selected_idx)
-                    .on_change(cx.listener(|page, tab: &usize, window, cx| {
-                        page.tab = if *tab == 0 {
-                            MODELS_TAB
-                        } else {
-                            CONNECTION_TAB
-                        };
-                        page.ensure_views(window, cx);
-                        cx.notify();
-                    }))
-            })
-    }
-
-    fn render_plugin_panel(&self, provider: &Provider, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let busy = is_busy(cx);
-        let package = provider.pi_plugin_package.clone();
-        let pi_provider = provider
-            .pi_provider_id
-            .clone()
-            .unwrap_or_else(|| provider.id.clone());
-        let auth_status = self
-            .plugin_data
-            .value
-            .as_ref()
-            .and_then(|data| {
-                data.status
-                    .provider_details
-                    .iter()
-                    .find(|detail| detail.id == pi_provider)
-            })
-            .map_or(PluginAuthStatus::Unknown, |detail| detail.auth_status);
-        let login_provider = pi_provider.clone();
-        let logout_arg = format!("--provider={pi_provider}");
-
-        let overview = section(
-            t!("providers.plugin_section"),
-            None,
-            v_flex()
-                .child(setting_row(
-                    t!("providers.plugin_source"),
-                    Some(
-                        package
-                            .as_deref()
-                            .map(|pkg| pkg.strip_prefix("npm:").unwrap_or(pkg).to_owned())
-                            .unwrap_or_else(|| pi_provider.clone())
-                            .into(),
-                    ),
-                    h_flex()
-                        .gap_2()
-                        .when_some(package.clone(), |actions, pkg| {
-                            actions.child(
-                                Button::new("provider-open-plugin")
-                                    .secondary()
-                                    .small()
-                                    .label(t!("providers.open_plugin_detail"))
-                                    .on_click(move |_, _, cx| {
-                                        Console::open_plugin(pkg.clone(), cx);
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new("provider-plugin-sync")
-                                .secondary()
-                                .small()
-                                .label(t!("plugins.sync"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|page, _, _, cx| {
-                                    page.run_plugin_action(
-                                        Change::new(
-                                            t!("plugins.sync"),
-                                            ["plugin", "sync", "--json"],
-                                        ),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                    cx,
-                ))
-                .child(row_divider(cx))
-                .child(setting_row(
-                    t!("providers.plugin_auth"),
-                    Some(pi_provider.clone().into()),
-                    h_flex()
-                        .gap_2()
-                        .child(plugin_auth_badge(auth_status, cx))
-                        .when(auth_status != PluginAuthStatus::Configured, |actions| {
-                            actions.child(
-                                Button::new("provider-plugin-login")
-                                    .secondary()
-                                    .small()
-                                    .label(t!("plugins.login"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        let view = cx.weak_entity();
-                                        open_plugin_login_dialog(
-                                            login_provider.clone(),
-                                            move |cx| {
-                                                let _ = view.update(cx, |page, cx| {
-                                                    page.reload_plugin_data(cx)
-                                                });
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(auth_status == PluginAuthStatus::Configured, |actions| {
-                            actions.child(
-                                Button::new("provider-plugin-logout")
-                                    .ghost()
-                                    .small()
-                                    .label(t!("plugins.logout"))
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.run_plugin_action(
-                                            Change::new(
-                                                t!("plugins.logout"),
-                                                ["plugin", "auth", "logout", &logout_arg, "--json"],
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        }),
-                    cx,
-                )),
-            cx,
-        );
-
-        let commands: Vec<PluginCommand> = self
-            .plugin_data
-            .value
-            .as_ref()
-            .map(|data| {
-                data.commands
-                    .iter()
-                    .filter(|cmd| match (&package, &cmd.package) {
-                        (Some(pkg), Some(cmd_pkg)) => cmd_pkg == pkg,
-                        (None, _) => true,
-                        _ => false,
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let command_rows = commands.iter().enumerate().map(|(idx, command)| {
-            let cmd_for_dialog = command.clone();
-            let quick_args = command
-                .arguments
-                .iter()
-                .take(4)
-                .enumerate()
-                .map(|(aidx, arg)| {
-                    let command = command.clone();
-                    let arg_val = arg.value.clone();
-                    Button::new(("provider-cmd-quick", idx * 32 + aidx))
-                        .ghost()
-                        .xsmall()
-                        .label(arg.value.clone())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            page.open_plugin_command(&command, Some(arg_val.clone()), window, cx);
-                        }))
-                });
-            let desc = if command.description.is_empty() {
-                None
-            } else {
-                Some(command.description.clone().into())
-            };
-            v_flex()
-                .when(idx != 0, |row| row.child(row_divider(cx)))
-                .child(setting_row(
-                    format!("/{}", command.name),
-                    desc,
-                    h_flex().gap_1p5().children(quick_args).child(
-                        Button::new(("provider-cmd-run", idx))
-                            .secondary()
-                            .small()
-                            .label(t!("plugins.run"))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |page, _, window, cx| {
-                                page.open_plugin_command(&cmd_for_dialog, None, window, cx);
-                            })),
-                    ),
-                    cx,
-                ))
-        });
-
-        let commands_body = v_flex()
-            .children(command_rows)
-            .when(commands.is_empty() && !self.plugin_data.loading, |body| {
-                body.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.no_commands")),
-                )
-            })
-            .when(self.plugin_data.loading && commands.is_empty(), |body| {
-                body.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("plugins.loading")),
-                )
-            })
-            .when_some(self.plugin_command_output.as_ref(), |body, output| {
-                body.when(!commands.is_empty(), |body| body.child(row_divider(cx)))
-                    .child(render_command_output(output.read(cx), cx))
-            });
-
-        v_flex()
-            .id("provider-plugin-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .px_6()
-            .pb_6()
-            .gap_4()
-            .child(overview)
-            .child(section(
-                t!("providers.plugin_commands_section"),
-                None,
-                commands_body,
-                cx,
-            ))
+                    })),
+            )
     }
 }
 
-/// Status color and label for a provider row.
 pub fn readiness(provider: &Provider, cx: &gpui_kit::App) -> (gpui_kit::Hsla, SharedString) {
     let colors = cx.theme().colors;
     if !provider.enabled {
@@ -721,8 +404,6 @@ impl Render for ProvidersPage {
                 .get(&provider.id)
                 .cloned()
                 .map(IntoElement::into_any_element)
-        } else if self.tab == PLUGIN_TAB && provider.plugin_managed {
-            Some(self.render_plugin_panel(&provider, cx).into_any_element())
         } else {
             self.connections
                 .get(&provider.id)

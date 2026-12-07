@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use codex_mixin::application::lifecycle::{
-    GatewayLifecycleAction, GatewayObservation, gateway_lifecycle_action, managed_pi_providers,
+    GatewayLifecycleAction, GatewayObservation, gateway_lifecycle_action, managed_plugin_providers,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config, save_stored_config};
 use codex_mixin::gateway_access::GatewayClientKeys;
@@ -386,7 +386,7 @@ type ClientCredentials = (
 #[derive(PartialEq)]
 struct WatchedRuntimeConfig {
     credentials: ClientCredentials,
-    pi_providers: Vec<ProviderDefinition>,
+    plugin_providers: Vec<ProviderDefinition>,
 }
 
 fn stored_watched_runtime_config() -> anyhow::Result<WatchedRuntimeConfig> {
@@ -397,11 +397,11 @@ fn stored_watched_runtime_config() -> anyhow::Result<WatchedRuntimeConfig> {
             stored.gateway_api_keys,
             stored.gateway_client_keys,
         ),
-        pi_providers: managed_pi_providers(&stored.providers),
+        plugin_providers: managed_plugin_providers(&stored.providers),
     })
 }
 
-/// Reload after client credentials or the managed Pi provider change.
+/// Reload after client credentials or a plugin-managed provider change.
 ///
 /// A `connect` command runs in its own process, so it can only report the key it
 /// wrote; the serving gateway has to notice the change itself. Reading the
@@ -435,7 +435,7 @@ fn spawn_runtime_config_watch(
                         if next != served {
                             served = next;
                             tracing::info!(
-                                "stored client keys or Pi models changed; reloading gateway"
+                                "stored client keys or plugin models changed; reloading gateway"
                             );
                             reload.send_modify(|revision| *revision = (*revision).wrapping_add(1));
                         }
@@ -918,7 +918,7 @@ pub(in crate::cli) async fn start(
             config.gateway_api_keys.clone(),
             config.gateway_client_keys.clone(),
         ),
-        pi_providers: managed_pi_providers(&config.providers),
+        plugin_providers: managed_plugin_providers(&config.providers),
     };
     let stop_runtime_config_watch = Arc::new(AtomicBool::new(false));
     spawn_runtime_config_watch(

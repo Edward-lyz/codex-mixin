@@ -8,7 +8,7 @@
 | 层级 | 目录 / 模块 | 职责 | 允许依赖 |
 |---|---|---|---|
 | **L0 `core/`** | `access`、`error`、`usage`、`images`、`plugin`、`protocol`、`provider` | 纯内核与领域规则：错误边界、访问凭据、计量、图片规范化、原生插件契约与流式脱敏状态机、协议 DTO/转换/流式 FSM、Provider 规范/Adapter/发现/探测 | 仅层内下级，不依赖上层 |
-| **L1 `infra/`** | `config`、`clients`、`ech`、`pi_plugins`、`plugin_host`、`web_search` | 本地存储与外部基础设施：配置持久化与迁移、客户端配置文件渲染、ECH 客户端、Pi 插件、原生插件宿主与市场下载、联网搜索探测 | `core` |
+| **L1 `infra/`** | `config`、`clients`、`ech`、`plugin_host`、`web_search` | 本地存储与外部基础设施：配置持久化与迁移、客户端配置文件渲染、ECH 客户端、原生插件宿主与市场下载、联网搜索探测 | `core` |
 | **L2 `runtime/`** | `catalog`、`context`、`upstream`、`gateway`、`fusion`、`benchmark`、`plugin_pipeline`、`server` | 在线网关数据面：目录缓存、长上下文压缩、出站传输、路由/故障转移、多模型融合、压测、插件热路径管线与观测总线、HTTP/WS 入口 | `core`、`infra` |
 | **L3 `app/`** | `app`（对外别名 `application`） | 离线管理用例编排：provider 管理/刷新、客户端接入、诊断、上报；`OperationError` 错误语义 | `core`、`infra`、`runtime`（不依赖 `server`） |
 | **二进制外壳** | `cli/`（子命令位于 `cli/commands/`） | clap 参数、交互输入、输出渲染、进度、退出码 | `app` 及公开库类型 |

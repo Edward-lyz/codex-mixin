@@ -40,7 +40,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Manage packages and providers in the isolated Pi runtime.
+    /// Manage Mixin plugins: the official market, settings, health, and probes.
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,

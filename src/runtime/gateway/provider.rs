@@ -616,7 +616,6 @@ async fn stream_openai_chat(
         body,
         advertised_thinking,
         headers,
-        wire_policy,
         ..
     } = ctx;
     let managed_native = executor.upstream.native_auth_headers(provider).await?;
@@ -625,7 +624,7 @@ async fn stream_openai_chat(
     let converted = responses_to_openai_chat(body, Some(upstream_model_id), &compaction_secret);
     restore_reasoning(body, saved_reasoning);
     let converted = converted?;
-    let mut observation = record_provider_prefix(
+    let observation = record_provider_prefix(
         &executor.cache_shapes,
         provider.id(),
         catalog_slug,
@@ -634,9 +633,6 @@ async fn stream_openai_chat(
         &executor.client_identity(headers),
         CacheShape::from_openai_chat(&converted.request),
     );
-    if let Some(observation) = observation.as_mut() {
-        observation.accept_reported_cost = wire_policy.accept_upstream_reported_cost;
-    }
     let upstream = executor
         .upstream
         .send_provider_json(

@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
 
 use crate::config::GatewayConfig;
-use crate::provider::{ProviderDefinition, is_managed_pi_provider};
+use crate::provider::{ProviderDefinition, is_native_plugin_provider};
 
-/// Find the Pi-managed providers whose changes need to reach the live gateway.
-pub fn managed_pi_providers(providers: &[ProviderDefinition]) -> Vec<ProviderDefinition> {
+/// Find the plugin-managed providers whose changes need to reach the live gateway.
+pub fn managed_plugin_providers(providers: &[ProviderDefinition]) -> Vec<ProviderDefinition> {
     providers
         .iter()
-        .filter(|provider| is_managed_pi_provider(provider))
+        .filter(|provider| is_native_plugin_provider(provider))
         .cloned()
         .collect()
 }

@@ -2,7 +2,7 @@
 //! CLI state itself: every query and change goes through `--no-tui` commands
 //! whose JSON output and structured errors form the contract.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,12 +12,9 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::model::{PluginData, PluginEvent, PluginEventResult, PluginStatus};
-
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(90);
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const PLUGIN_LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Daemons such as `service start` inherit the pipes; once the CLI exits its
 /// own output is complete after this drain window.
@@ -125,92 +122,6 @@ impl Cli {
                 error = error.to_string()
             ))
         })
-    }
-
-    /// A failing extension can leave the package list available for removal.
-    pub fn plugin_data(&self) -> CliResult<PluginData> {
-        let status = self.query::<PluginStatus>(&["plugin", "status", "--json"])?;
-        let commands = status.commands.clone();
-        Ok(PluginData {
-            status,
-            commands,
-            commands_error: None,
-        })
-    }
-
-    pub(crate) fn plugin_events(
-        &self,
-        args: &[String],
-        replies: smol::channel::Receiver<Value>,
-        on_event: impl FnMut(PluginEvent) -> CliResult<()> + Send + 'static,
-    ) -> CliResult<PluginEventResult> {
-        let _gate = self
-            .change_gate
-            .lock()
-            .map_err(|_| CliError::new(rust_i18n::t!("cli.gate_poisoned")))?;
-        if replies.is_closed() {
-            return Err(CliError::new(rust_i18n::t!("plugins.operation_cancelled")));
-        }
-        let timeout = if args
-            .iter()
-            .map(String::as_str)
-            .take(3)
-            .eq(["plugin", "auth", "login"])
-        {
-            PLUGIN_LOGIN_TIMEOUT
-        } else {
-            CHANGE_TIMEOUT
-        };
-        let mut command = self.command(args)?;
-        command
-            .arg("--events")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        hide_console_window(&mut command);
-        let mut child = command.spawn().map_err(|error| {
-            CliError::new(rust_i18n::t!("cli.spawn_failed", error = error.to_string()))
-        })?;
-        let stderr = PipeReader::spawn(child.stderr.take(), None, Vec::new());
-        let stdout = child.stdout.take();
-        let stdin = child.stdin.take();
-        let writer_replies = replies.clone();
-        thread::spawn(move || {
-            let Some(mut stdin) = stdin else { return };
-            while let Ok(reply) = writer_replies.recv_blocking() {
-                if writer_replies.is_closed()
-                    || serde_json::to_writer(&mut stdin, &reply).is_err()
-                    || stdin.write_all(b"\n").is_err()
-                    || stdin.flush().is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let (send_result, result) = mpsc::sync_channel(1);
-        let reader_replies = replies.clone();
-        thread::spawn(move || {
-            let result = read_plugin_events(stdout, on_event);
-            if result.is_err() {
-                reader_replies.close();
-            }
-            let _ = send_result.send(result);
-        });
-        let status = wait_with_deadline(&mut child, timeout, false, || replies.is_closed());
-        replies.close();
-        let output = result.recv_timeout(PIPE_DRAIN);
-        if let Ok(Err(error)) = output {
-            return Err(error);
-        }
-        let status = status?;
-        if !status.success() {
-            return Err(decode_error(&stderr.collect()?, "", status.code()));
-        }
-        output
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .ok_or_else(|| CliError::new(rust_i18n::t!("plugins.missing_result")))
     }
 
     /// Runs a configuration change. With `apply`, a successful change is
@@ -370,7 +281,7 @@ fn capture(
     })?;
     let stdout = PipeReader::spawn(child.stdout.take(), None, Vec::new());
     let stderr = PipeReader::spawn(child.stderr.take(), progress, secrets.to_vec());
-    let status = wait_with_deadline(&mut child, timeout, read_only, || false)?;
+    let status = wait_with_deadline(&mut child, timeout, read_only)?;
     let output = redact(&stdout.collect()?, secrets);
     let errors = redact(&stderr.collect()?, secrets);
     if status.success() {
@@ -383,27 +294,18 @@ fn wait_with_deadline(
     child: &mut Child,
     timeout: Duration,
     read_only: bool,
-    cancelled: impl Fn() -> bool,
 ) -> CliResult<ExitStatus> {
     let deadline = Instant::now() + timeout;
-    let mut cancel_deadline = None;
     loop {
-        if cancelled() {
-            cancel_deadline.get_or_insert_with(|| Instant::now() + PIPE_DRAIN);
-        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None)
-                if Instant::now() < cancel_deadline.map_or(deadline, |end| end.min(deadline)) =>
-            {
+            Ok(None) if Instant::now() < deadline => {
                 thread::sleep(POLL_INTERVAL);
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let key = if cancel_deadline.is_some() {
-                    "plugins.operation_cancelled"
-                } else if read_only {
+                let key = if read_only {
                     "cli.query_timeout"
                 } else {
                     "cli.change_timeout"
@@ -415,42 +317,6 @@ fn wait_with_deadline(
                 let _ = child.wait();
                 return Err(CliError::new(error.to_string()));
             }
-        }
-    }
-}
-
-fn read_plugin_events(
-    stdout: Option<impl Read>,
-    mut on_event: impl FnMut(PluginEvent) -> CliResult<()>,
-) -> CliResult<Option<PluginEventResult>> {
-    let Some(stdout) = stdout else {
-        return Ok(None);
-    };
-    let mut reader = BufReader::new(stdout.take((OUTPUT_LIMIT + 1) as u64));
-    let mut line = String::new();
-    let mut bytes = 0;
-    loop {
-        line.clear();
-        let count = reader
-            .read_line(&mut line)
-            .map_err(|error| CliError::new(error.to_string()))?;
-        if count == 0 {
-            return Ok(None);
-        }
-        bytes += count;
-        if bytes > OUTPUT_LIMIT {
-            return Err(CliError::new(rust_i18n::t!("cli.output_limit")));
-        }
-        let event = serde_json::from_str::<PluginEvent>(&line).map_err(|error| {
-            CliError::new(rust_i18n::t!(
-                "cli.invalid_json",
-                command = "plugin --events",
-                error = error.to_string()
-            ))
-        })?;
-        match event {
-            PluginEvent::Result { output } => return Ok(Some(output)),
-            event => on_event(event)?,
         }
     }
 }

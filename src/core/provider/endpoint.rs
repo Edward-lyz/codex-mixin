@@ -15,7 +15,6 @@ pub struct WirePolicy {
     pub mcp_bridge_names: bool,
     pub unsigned_thinking_replay: bool,
     pub retry_without_opaque_history: bool,
-    pub accept_upstream_reported_cost: bool,
     pub(crate) resume_conversation: bool,
     pub(crate) system_prompt: SystemPromptPolicy,
     /// The upstream transport accepts a pre-serialized Messages body. `false`

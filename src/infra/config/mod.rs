@@ -403,8 +403,6 @@ pub struct StoredGatewayConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pi_npm_registry: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_market_url: Option<String>,
     #[serde(default, skip_serializing_if = "ContextSettings::is_default")]
     pub context: ContextSettings,
@@ -449,7 +447,6 @@ impl Default for StoredGatewayConfig {
             failover_routes: Vec::new(),
             disabled_routes: Vec::new(),
             route_order: Vec::new(),
-            pi_npm_registry: None,
             plugin_market_url: None,
             context: ContextSettings::default(),
             default_openai_account: None,
@@ -537,10 +534,17 @@ fn gateway_client_keys_are_empty(keys: &crate::gateway_access::GatewayClientKeys
         && keys.frameworks.values().all(Option::is_none)
 }
 
+/// Reject a configuration that is not already at the current version.
+///
+/// This guards values entering the writer and the runtime view, not files on
+/// disk: `migration::parse_stored_config` accepts older readable versions and
+/// normalizes them to `CONFIG_VERSION` in memory, so anything still carrying an
+/// older number here was built in-process at the wrong version rather than read
+/// from an older file.
 pub fn ensure_config_version(version: u32) -> anyhow::Result<()> {
     if version != CONFIG_VERSION {
         anyhow::bail!(
-            "unsupported config version {version}; expected {CONFIG_VERSION}. Recreate the provider configuration"
+            "cannot use configuration version {version} at version {CONFIG_VERSION}; reload the configuration so it upgrades"
         );
     }
     Ok(())

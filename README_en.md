@@ -43,9 +43,9 @@
   - **Failover**: Automatically switches across 1–4 fallback models when the source model errors before output (including exhausted quota) or produces nothing for 30 seconds;
   - **Fusion**: Runs 1–8 models in parallel, lets a judge model review, and produces a revised final reply;
   - **Schedule**: Routes requests by local time across 1–24 time slots. [Model routing details →](docs/model-routing.md)
-- **Extend providers with Pi plugins**: Directly reuse extension plugins from the Pi plugin marketplace (such as `pi-provider-workbuddy`) to add new model providers; synced models work alongside built-in presets in routing, usage tracking, and all connected agents (requires Node.js 22.19+).
+- **Extend providers with Mixin plugins**: Install native Mixin plugins such as `workbuddy-proxy` from the official marketplace on the console's **Plugins** page to add new model providers, each with its own quota card, model health signals, and stream redaction guard. Declarative plugins run in-process with zero child processes and need no runtime; Node plugins run in an isolated subprocess (requires Node.js 18+). Synced models work alongside built-in presets in routing, usage tracking, and all connected agents.
 - **Context engine and per-reply usage**: Optional 3-tier context compression keeps the latest 10,000 tokens verbatim while letting the model search and restore earlier archived messages on demand; tracks tokens, cache hits, TTFT, and throughput for the latest 100,000 replies with menu bar / tray quota display. [Context engine details →](docs/context-engine.md)
-- **Minimal overhead, zero telemetry**: The background gateway uses **6.6 MiB** idle and **24.8 MiB** under 40 concurrent 1M-token requests. Listens on `127.0.0.1` by default with no analytics, tracking, or crash reporting; credentials and archives stay local, and Pi plugins launch with `PI_TELEMETRY=0`.
+- **Minimal overhead, zero telemetry**: The background gateway uses **6.6 MiB** idle and **24.8 MiB** under 40 concurrent 1M-token requests. Listens on `127.0.0.1` by default with no analytics, tracking, or crash reporting; credentials and archives stay local, and plugin subprocesses start from a cleared environment with only a non-secret allowlist.
 
 <details>
 <summary>View all outbound requests made by the gateway (zero usage data sent)</summary>
@@ -55,7 +55,8 @@
 | Model providers you add | Forwarding agent requests, refreshing model lists, testing connections, probing model capabilities |
 | `models.dev` | Filling in context windows, capabilities, and prices; falls back to local cache or bundled snapshot |
 | GitHub | Checking/downloading updates; reading the official Codex model catalog; fetching Web Search probe references |
-| npm registry (`registry.npmmirror.com` by default, configurable) or Homebrew | Installing and upgrading Pi plugins; checking and upgrading agent versions |
+| npm registry or Homebrew | Checking and upgrading agent versions |
+| Plugin marketplace index (`raw.githubusercontent.com`, configurable) | Listing Mixin plugins and downloading bundles |
 | Community-run public DoH service | Only after enabling [ECH direct connection for official GPT](docs/ech-gpt.md) |
 | Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI |
 
@@ -134,7 +135,7 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 
 ## Providers and Agents
 
-### Built-in Presets & Pi Plugins
+### Built-in Presets & Mixin Plugins
 
 | Preset | Provider | Upstream protocol | Authentication |
 | --- | --- | --- | --- |
@@ -150,7 +151,7 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 | `custom` | Any compatible endpoint | OpenAI Responses (default) | Custom headers and key |
 
 - **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
-- **Pi plugins** (requires Node.js 22.19+): Install provider plugins such as `pi-provider-workbuddy` under **Plugins → Marketplace**, sign in, and click **Sync Models**—synced models work in routes and usage tracking like built-in providers.
+- **Mixin plugins**: Install a provider plugin such as `workbuddy-proxy` from **Plugins → Discover**, open its details under **Installed** to fill in credentials, and its models work in routes and usage tracking like built-in providers. The details dialog also carries each plugin's quota card and health signals; `codex-mixin plugin market`, `plugin install <id>` and `plugin config set` do the same from the CLI.
 
 ### 52 Supported Agents
 
