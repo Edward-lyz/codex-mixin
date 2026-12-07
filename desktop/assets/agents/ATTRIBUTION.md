@@ -8,7 +8,7 @@ Copyright (c) 2026 yetone. Magpie takes them from LobeHub Icons
 `dsh.svg` is the DeepSeek logo, since DeepSeek Harness has no logo of its
 own. The marks remain trademarks of their owners.
 
-The 52 fixed Agent IDs use `manifest.json` as their asset and template-color
+The 53 fixed Agent IDs use `manifest.json` as their asset and template-color
 mapping. Forks reuse their parent's brand mark (Cursor local, VS Code
 Insiders, VSCodium, Qoder CN, and Copilot for JetBrains).
 
@@ -21,6 +21,10 @@ with `scripts/render_windows_agent_logos.cjs` and sharp 0.35.5 available through
 (https://antigma.ai/img/favicon.svg). `pencil.svg` comes from the favicon
 declared by https://pen.dev (https://pen.dev/favicon.svg). These identify
 the applications; the marks remain trademarks of their respective owners.
+
+`freehand.svg` is the favicon shipped in the FreeHand repository
+(https://github.com/microsoft/FreeHand), licensed under the MIT License,
+Copyright (c) Microsoft Corporation, whose notice the file retains.
 
 `crommacode.png` is copied from the CrommaCode application for identification
 only and does not imply endorsement by its authors. The mark remains the

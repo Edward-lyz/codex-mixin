@@ -185,6 +185,11 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema_client_auth_launch("empryo", "Empryo"),
     FrameworkSpec::schema_client_auth_launch("ante", "Ante"),
     FrameworkSpec::schema("minimax-code", "MiniMax Code"),
+    FrameworkSpec {
+        // FreeHand snapshots the active connection during normal settings saves.
+        free_fields: &[&["connections", super::PROVIDER]],
+        ..FrameworkSpec::schema("freehand", "FreeHand")
+    },
     FrameworkSpec::schema("droid", "Droid"),
     FrameworkSpec::schema("cline", "Cline"),
     FrameworkSpec::schema("qoder", "Qoder"),

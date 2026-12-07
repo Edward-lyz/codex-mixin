@@ -271,6 +271,10 @@ const SPECS: [AgentSpec; AGENT_VERSION_IDS.len()] = [
     agent_spec("empryo", Some("empryo"), &[], &[]),
     agent_spec("ante", Some("ante"), &[], &[]),
     agent_spec("minimax-code", Some("mcode"), &[], &[]),
+    AgentSpec {
+        home_bin: Some(".local/bin"),
+        ..agent_spec("freehand", Some("freehand"), &[], &[])
+    },
     agent_spec("droid", Some("droid"), &[], &[]),
     agent_spec("cline", Some("cline"), &["cline"], &[]),
     AgentSpec {

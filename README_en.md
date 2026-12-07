@@ -5,7 +5,7 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>Use any model in official Codex and 51 coding agents</b><br>
+  <b>Use any model in official Codex and 52 coding agents</b><br>
   A local model gateway written in Rust · Multi-protocol translation · Smart routing · Minimal overhead · Zero telemetry
 </p>
 
@@ -152,12 +152,12 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 - **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
 - **Pi plugins** (requires Node.js 22.19+): Install provider plugins such as `pi-provider-workbuddy` under **Plugins → Marketplace**, sign in, and click **Sync Models**—synced models work in routes and usage tracking like built-in providers.
 
-### 51 Supported Agents
+### 52 Supported Agents
 
-**48 agents** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites.
+**49 agents** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites.
 
 <details>
-<summary>Show all 51 agents</summary>
+<summary>Show all 52 agents</summary>
 
 <table>
   <tr>
@@ -322,6 +322,10 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
     <td width="20%" align="center">
       <img src="desktop/assets/agents/minimax-code.svg" width="36" height="36" alt="MiniMax Code logo"><br>
       <sub>MiniMax Code</sub>
+    </td>
+    <td width="20%" align="center">
+      <img src="desktop/assets/agents/freehand.svg" width="36" height="36" alt="FreeHand logo"><br>
+      <sub>FreeHand</sub>
     </td>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cline-light.svg#gh-light-mode-only" width="36" height="36" alt="Cline logo"><img src="docs/assets/agents/cline-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Cline logo"><br>
