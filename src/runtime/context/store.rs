@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,7 +10,10 @@ use serde_json::{Value, json};
 use super::body::{self, BodyTags};
 use super::fingerprint::fingerprint;
 use super::guidance::NudgeState;
-use super::types::{CacheStats, DirectRef, SegmentKind, SessionSummary, Tier};
+use super::types::{
+    CacheStats, DirectRef, SegmentKind, SessionSummary, Tier, TierCounts, estimate_item_tokens,
+    estimate_raw_json_tokens,
+};
 
 const REASONING_FINGERPRINT_VERSION: i64 = 1;
 /// From this data version `messages.fingerprint` holds a SHA-256 of the
@@ -30,7 +34,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     next_ref INTEGER NOT NULL DEFAULT 1,
     next_block INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL,
-    last_error TEXT
+    last_error TEXT,
+    preview TEXT,
+    preview_resolved INTEGER NOT NULL DEFAULT 0,
+    view_stats_valid INTEGER NOT NULL DEFAULT 0,
+    view_stats_gen INTEGER NOT NULL DEFAULT 0,
+    cached_view_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_expired_messages INTEGER NOT NULL DEFAULT 0,
+    cached_tier_messages INTEGER NOT NULL DEFAULT 0,
+    cached_tier_t1 INTEGER NOT NULL DEFAULT 0,
+    cached_tier_t2 INTEGER NOT NULL DEFAULT 0,
+    cached_tier_t3 INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_recent ON sessions (updated_at DESC, session_key DESC);
 CREATE TABLE IF NOT EXISTS inherited_checkpoints (
@@ -53,6 +67,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body_checksum BLOB,
     body_kind TEXT,
     body_tool TEXT,
+    token_estimate INTEGER,
     PRIMARY KEY (session_key, reference)
 );
 CREATE TABLE IF NOT EXISTS history (
@@ -107,6 +122,7 @@ CREATE TABLE IF NOT EXISTS responses (
     history_tip TEXT,
     PRIMARY KEY (session_key, response_id)
 );
+CREATE INDEX IF NOT EXISTS responses_by_id ON responses (response_id);
 CREATE TABLE IF NOT EXISTS leases (
     session_key TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
@@ -406,6 +422,53 @@ impl Store {
             ("messages", "body_checksum", "body_checksum BLOB"),
             ("messages", "body_kind", "body_kind TEXT"),
             ("messages", "body_tool", "body_tool TEXT"),
+            ("messages", "token_estimate", "token_estimate INTEGER"),
+            ("sessions", "preview", "preview TEXT"),
+            (
+                "sessions",
+                "preview_resolved",
+                "preview_resolved INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "view_stats_valid",
+                "view_stats_valid INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "view_stats_gen",
+                "view_stats_gen INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_view_tokens",
+                "cached_view_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_expired_messages",
+                "cached_expired_messages INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_tier_messages",
+                "cached_tier_messages INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_tier_t1",
+                "cached_tier_t1 INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_tier_t2",
+                "cached_tier_t2 INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sessions",
+                "cached_tier_t3",
+                "cached_tier_t3 INTEGER NOT NULL DEFAULT 0",
+            ),
             (
                 "responses",
                 "body_codec",
@@ -424,21 +487,50 @@ impl Store {
                 missing.push((table, column, definition));
             }
         }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        // A concurrent CLI may have completed the same schema upgrade.
-        for (table, column, definition) in missing {
-            if self.has_column(table, column)? {
-                continue;
+        if !missing.is_empty() {
+            let transaction =
+                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+            // A concurrent CLI may have completed the same schema upgrade.
+            for (table, column, definition) in missing {
+                if self.has_column(table, column)? {
+                    continue;
+                }
+                transaction
+                    .execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])
+                    .with_context(|| format!("add context {table}.{column}"))?;
             }
-            transaction
-                .execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])
-                .with_context(|| format!("add context {table}.{column}"))?;
+            transaction.commit().context("commit context body schema")?;
         }
-        transaction.commit().context("commit context body schema")?;
+        let has_v2_triggers: bool = self.connection.query_row(
+            "SELECT COUNT(*) = 2 FROM sqlite_master
+             WHERE type = 'trigger'
+               AND name IN ('messages_invalidate_view_stats_upd', 'messages_invalidate_view_stats_del')
+               AND sql LIKE '%view_stats_gen%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_v2_triggers {
+            self.connection
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS messages_invalidate_view_stats_upd;
+                     DROP TRIGGER IF EXISTS messages_invalidate_view_stats_del;
+                     CREATE TRIGGER messages_invalidate_view_stats_upd
+                     AFTER UPDATE OF expired_at, item_json ON messages
+                     BEGIN
+                         UPDATE sessions
+                         SET view_stats_valid = 0, view_stats_gen = view_stats_gen + 1
+                         WHERE session_key = NEW.session_key;
+                     END;
+                     CREATE TRIGGER messages_invalidate_view_stats_del
+                     AFTER DELETE ON messages
+                     BEGIN
+                         UPDATE sessions
+                         SET view_stats_valid = 0, view_stats_gen = view_stats_gen + 1
+                         WHERE session_key = OLD.session_key;
+                     END;",
+                )
+                .context("create context view stats triggers")?;
+        }
         Ok(())
     }
 
@@ -995,9 +1087,9 @@ impl Store {
         transaction
             .execute(
                 "INSERT INTO messages (session_key,reference,fingerprint,item_json,created_at,expired_at,
-                                       body_codec,body_bytes,body_checksum,body_kind,body_tool)
+                                       body_codec,body_bytes,body_checksum,body_kind,body_tool,token_estimate)
                  SELECT ?1,m.reference,m.fingerprint,m.item_json,m.created_at,m.expired_at,
-                        m.body_codec,m.body_bytes,m.body_checksum,m.body_kind,m.body_tool
+                        m.body_codec,m.body_bytes,m.body_checksum,m.body_kind,m.body_tool,m.token_estimate
                  FROM history h JOIN messages m ON m.reference = h.reference AND m.session_key = ?2
                  WHERE h.session_key = ?1",
                 params![key, source],
@@ -1067,7 +1159,7 @@ impl Store {
             .context("restore checkpoint originals at the fork point")?;
         transaction
             .execute(
-                "UPDATE sessions SET revision=?2,next_ref=?3,next_block=?4,updated_at=?5 WHERE session_key=?1",
+                "UPDATE sessions SET revision=?2,next_ref=?3,next_block=?4,updated_at=?5,view_stats_valid=0,view_stats_gen=view_stats_gen+1 WHERE session_key=?1",
                 params![key, parent.revision, parent.next_ref, parent.next_block, unix_now()],
             )
             .context("initialize inherited context session")?;
@@ -1225,14 +1317,15 @@ impl Store {
             let position = prefix_len + offset;
             let encoded =
                 serde_json::to_string(item).context("encode context continuation item")?;
+            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
             let stored = body::encode(encoded, false)?;
             transaction.execute(
                 "INSERT INTO messages (session_key, reference, fingerprint, item_json, created_at,
-                    body_codec, body_bytes, body_checksum, body_kind, body_tool)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    body_codec, body_bytes, body_checksum, body_kind, body_tool, token_estimate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
                     stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
-                    item.get("name").and_then(Value::as_str)],
+                    item.get("name").and_then(Value::as_str), token_estimate],
             ).context("append context continuation message")?;
             transaction
                 .execute(
@@ -1255,7 +1348,10 @@ impl Store {
         }
         transaction
             .execute(
-                "UPDATE sessions SET next_ref = ?2, updated_at = ?3 WHERE session_key = ?1",
+                "UPDATE sessions SET next_ref = ?2, updated_at = ?3, view_stats_valid = 0,
+                     view_stats_gen = view_stats_gen + 1,
+                     preview_resolved = CASE WHEN preview IS NULL THEN 0 ELSE preview_resolved END
+                 WHERE session_key = ?1",
                 params![key, next_ref as i64, unix_now()],
             )
             .context("update context continuation reference counter")?;
@@ -1442,16 +1538,15 @@ impl Store {
     }
 
     pub(super) fn session_preview(&self, key: &str) -> Result<Option<String>> {
-        let mut statement = self.connection.prepare(
-            "SELECT reference FROM messages WHERE session_key = ?1 AND expired_at IS NULL
+        let mut statement = self.connection.prepare_cached(
+            "SELECT item_json, body_codec, body_bytes, body_checksum FROM messages
+             WHERE session_key = ?1 AND expired_at IS NULL
              AND item_json <> '' AND (body_kind = 'user' OR body_kind IS NULL) ORDER BY reference",
         )?;
         let mut rows = statement.query([key])?;
         while let Some(row) = rows.next()? {
-            let reference: String = row.get(0)?;
-            let raw = self
-                .message_json(key, &reference)?
-                .context("session preview original missing")?;
+            let stored = stored_body(row, 0)?;
+            let raw = body::decode(stored.0, stored.1, stored.2, stored.3.as_deref())?;
             let item = serde_json::from_str(&raw).context("decode session preview message")?;
             if let Some(preview) = crate::clients::session_titles::request_preview(&item) {
                 return Ok(Some(preview));
@@ -1531,11 +1626,14 @@ impl Store {
                 continue;
             }
             let item = &items[position as usize];
-            let stored = body::encode(serde_json::to_string(item)?, false)?;
+            let encoded = serde_json::to_string(item)?;
+            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
+            let stored = body::encode(encoded, false)?;
             transaction
                 .execute(
                     "UPDATE messages SET item_json = ?3, expired_at = NULL, body_codec = ?4,
-                        body_bytes = ?5, body_checksum = ?6, body_kind = ?7, body_tool = ?8
+                        body_bytes = ?5, body_checksum = ?6, body_kind = ?7, body_tool = ?8,
+                        token_estimate = ?9
                  WHERE session_key = ?1 AND reference = ?2
                    AND (expired_at IS NOT NULL OR item_json = '')",
                     params![
@@ -1548,7 +1646,8 @@ impl Store {
                         item.get("role")
                             .or_else(|| item.get("type"))
                             .and_then(Value::as_str),
-                        item.get("name").and_then(Value::as_str)
+                        item.get("name").and_then(Value::as_str),
+                        token_estimate
                     ],
                 )
                 .context("restore replayed visible original")?;
@@ -1595,15 +1694,16 @@ impl Store {
         for (index, item) in items.iter().enumerate().skip(divergence) {
             let reference = format!("m{next_ref:06}");
             let encoded = serde_json::to_string(item).context("encode history item")?;
+            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
             let stored = body::encode(encoded, false)?;
             transaction
                 .execute(
                     "INSERT INTO messages (session_key, reference, fingerprint, item_json, created_at,
-                        body_codec, body_bytes, body_checksum, body_kind, body_tool)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        body_codec, body_bytes, body_checksum, body_kind, body_tool, token_estimate)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
                         stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
-                        item.get("name").and_then(Value::as_str)],
+                        item.get("name").and_then(Value::as_str), token_estimate],
                 )
                 .context("append archived message")?;
             transaction
@@ -1627,7 +1727,10 @@ impl Store {
         }
         transaction
             .execute(
-                "UPDATE sessions SET next_ref = ?2, updated_at = ?3 WHERE session_key = ?1",
+                "UPDATE sessions SET next_ref = ?2, updated_at = ?3, view_stats_valid = 0,
+                     view_stats_gen = view_stats_gen + 1,
+                     preview_resolved = CASE WHEN preview IS NULL THEN 0 ELSE preview_resolved END
+                 WHERE session_key = ?1",
                 params![key, next_ref as i64, unix_now()],
             )
             .context("update session reference counter")?;
@@ -1835,7 +1938,8 @@ impl Store {
             .context("retire old segments")?;
         transaction
             .execute(
-                "UPDATE sessions SET revision = ?2, next_block = next_block + 1, updated_at = ?3
+                "UPDATE sessions SET revision = ?2, next_block = next_block + 1, updated_at = ?3,
+                     view_stats_valid = 0, view_stats_gen = view_stats_gen + 1
                  WHERE session_key = ?1",
                 params![key, new_revision, unix_now()],
             )
@@ -1898,7 +2002,8 @@ impl Store {
             .context("retire old segments on restore")?;
         transaction
             .execute(
-                "UPDATE sessions SET revision = ?2, updated_at = ?3 WHERE session_key = ?1",
+                "UPDATE sessions SET revision = ?2, updated_at = ?3, view_stats_valid = 0,
+                     view_stats_gen = view_stats_gen + 1 WHERE session_key = ?1",
                 params![key, new_revision, unix_now()],
             )
             .context("advance session revision on restore")?;
@@ -2028,35 +2133,115 @@ impl Store {
         limit: i64,
         before: Option<&(i64, String)>,
     ) -> Result<Vec<SessionUsage>> {
-        const COLUMNS: &str = "SELECT s.session_key, s.revision, s.updated_at,
-                        (SELECT COUNT(*) FROM history h WHERE h.session_key = s.session_key),
-                        (SELECT COUNT(*) FROM blocks b WHERE b.session_key = s.session_key),
-                        (SELECT COALESCE(SUM(b.covered_tokens - b.replacement_tokens), 0)
-                         FROM blocks b
-                         WHERE b.session_key = s.session_key AND b.superseded_by IS NULL),
-                        (SELECT COUNT(*) FROM turns t WHERE t.session_key = s.session_key),
-                        (SELECT COALESCE(SUM(t.input_tokens), 0) FROM turns t
-                         WHERE t.session_key = s.session_key),
-                        (SELECT COALESCE(SUM(t.cached_tokens), 0) FROM turns t
-                         WHERE t.session_key = s.session_key),
-                        (SELECT COALESCE(SUM(t.output_tokens), 0) FROM turns t
-                         WHERE t.session_key = s.session_key),
-                        (SELECT COALESCE(SUM(t.input_tokens), 0) FROM turns t
-                         WHERE t.session_key = s.session_key AND t.cache_metrics_available = 1),
-                        (SELECT COALESCE(SUM(t.cached_tokens), 0) FROM turns t
-                         WHERE t.session_key = s.session_key AND t.cache_metrics_available = 1),
-                        (SELECT t.codex_thread_id FROM turns t WHERE t.session_key = s.session_key
-                         AND t.codex_thread_id IS NOT NULL LIMIT 1)
-                 FROM sessions s";
-        let order = "ORDER BY s.updated_at DESC, s.session_key DESC LIMIT ?1";
-        let mut statement = if before.is_some() {
-            self.connection.prepare(&format!(
-                "{COLUMNS} WHERE (s.updated_at, s.session_key) < (?2, ?3) {order}"
-            ))
+        let query = if limit > 0 {
+            let filter = if before.is_some() {
+                "WHERE (s.updated_at, s.session_key) < (?2, ?3)"
+            } else {
+                ""
+            };
+            format!(
+                "WITH page_sessions AS (
+                     SELECT s.session_key, s.revision, s.updated_at
+                     FROM sessions s {filter}
+                     ORDER BY s.updated_at DESC, s.session_key DESC
+                     LIMIT ?1
+                 ),
+                 h_agg AS (
+                     SELECT session_key, COUNT(*) AS messages
+                     FROM history
+                     WHERE session_key IN (SELECT session_key FROM page_sessions)
+                     GROUP BY session_key
+                 ),
+                 b_agg AS (
+                     SELECT session_key,
+                            COUNT(*) AS compressions,
+                            COALESCE(SUM(CASE WHEN superseded_by IS NULL
+                                THEN covered_tokens - replacement_tokens ELSE 0 END), 0) AS saved_tokens
+                     FROM blocks
+                     WHERE session_key IN (SELECT session_key FROM page_sessions)
+                     GROUP BY session_key
+                 ),
+                 t_agg AS (
+                     SELECT session_key,
+                            COUNT(*) AS turns,
+                            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                            COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                            COALESCE(SUM(CASE WHEN cache_metrics_available = 1 THEN input_tokens ELSE 0 END), 0) AS obs_in,
+                            COALESCE(SUM(CASE WHEN cache_metrics_available = 1 THEN cached_tokens ELSE 0 END), 0) AS obs_cached,
+                            MIN(codex_thread_id) AS codex_thread_id
+                     FROM turns
+                     WHERE session_key IN (SELECT session_key FROM page_sessions)
+                     GROUP BY session_key
+                 )
+                 SELECT p.session_key, p.revision, p.updated_at,
+                        COALESCE(h.messages, 0),
+                        COALESCE(b.compressions, 0),
+                        COALESCE(b.saved_tokens, 0),
+                        COALESCE(t.turns, 0),
+                        COALESCE(t.input_tokens, 0),
+                        COALESCE(t.cached_tokens, 0),
+                        COALESCE(t.output_tokens, 0),
+                        COALESCE(t.obs_in, 0),
+                        COALESCE(t.obs_cached, 0),
+                        t.codex_thread_id
+                 FROM page_sessions p
+                 LEFT JOIN h_agg h ON h.session_key = p.session_key
+                 LEFT JOIN b_agg b ON b.session_key = p.session_key
+                 LEFT JOIN t_agg t ON t.session_key = p.session_key
+                 ORDER BY p.updated_at DESC, p.session_key DESC"
+            )
         } else {
-            self.connection.prepare(&format!("{COLUMNS} {order}"))
-        }
-        .context("prepare session usage")?;
+            let filter = if before.is_some() {
+                "WHERE (s.updated_at, s.session_key) < (?2, ?3)"
+            } else {
+                ""
+            };
+            format!(
+                "WITH h_agg AS (
+                     SELECT session_key, COUNT(*) AS messages FROM history GROUP BY session_key
+                 ),
+                 b_agg AS (
+                     SELECT session_key,
+                            COUNT(*) AS compressions,
+                            COALESCE(SUM(CASE WHEN superseded_by IS NULL
+                                THEN covered_tokens - replacement_tokens ELSE 0 END), 0) AS saved_tokens
+                     FROM blocks GROUP BY session_key
+                 ),
+                 t_agg AS (
+                     SELECT session_key,
+                            COUNT(*) AS turns,
+                            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                            COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                            COALESCE(SUM(CASE WHEN cache_metrics_available = 1 THEN input_tokens ELSE 0 END), 0) AS obs_in,
+                            COALESCE(SUM(CASE WHEN cache_metrics_available = 1 THEN cached_tokens ELSE 0 END), 0) AS obs_cached,
+                            MIN(codex_thread_id) AS codex_thread_id
+                     FROM turns GROUP BY session_key
+                 )
+                 SELECT s.session_key, s.revision, s.updated_at,
+                        COALESCE(h.messages, 0),
+                        COALESCE(b.compressions, 0),
+                        COALESCE(b.saved_tokens, 0),
+                        COALESCE(t.turns, 0),
+                        COALESCE(t.input_tokens, 0),
+                        COALESCE(t.cached_tokens, 0),
+                        COALESCE(t.output_tokens, 0),
+                        COALESCE(t.obs_in, 0),
+                        COALESCE(t.obs_cached, 0),
+                        t.codex_thread_id
+                 FROM sessions s
+                 LEFT JOIN h_agg h ON h.session_key = s.session_key
+                 LEFT JOIN b_agg b ON b.session_key = s.session_key
+                 LEFT JOIN t_agg t ON t.session_key = s.session_key
+                 {filter}
+                 ORDER BY s.updated_at DESC, s.session_key DESC LIMIT ?1"
+            )
+        };
+        let mut statement = self
+            .connection
+            .prepare(&query)
+            .context("prepare session usage")?;
         let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&limit];
         if let Some((updated_at, session)) = before {
             bindings.extend([updated_at as &dyn rusqlite::ToSql, session]);
@@ -2095,14 +2280,337 @@ impl Store {
         Ok(usage)
     }
 
+    pub(super) fn session_view_stats(
+        &self,
+        sessions: &[(&str, i64)],
+        base_view_tokens: u64,
+    ) -> Result<HashMap<String, SessionViewStats>> {
+        if sessions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (mut stats_map, uncached) = self.load_cached_view_stats(sessions, base_view_tokens)?;
+        if uncached.is_empty() {
+            return Ok(stats_map);
+        }
+        let mut missing_estimates: Vec<(String, String)> = Vec::new();
+        if uncached.len() > 200 {
+            let mut statement = self.connection.prepare(
+                "SELECT seg.session_key, seg.kind, seg.reference,
+                        CASE
+                            WHEN m.reference IS NULL OR m.expired_at IS NOT NULL THEN 1
+                            WHEN m.body_bytes > 0 THEN 0
+                            WHEN length(m.item_json) = 0 THEN 1
+                            ELSE 0
+                        END AS is_expired,
+                        m.token_estimate,
+                        b.tier, b.topic, b.summary, b.direct_refs
+                 FROM sessions s
+                 JOIN segments seg
+                   ON seg.session_key = s.session_key AND seg.revision = s.revision
+                 LEFT JOIN messages m
+                   ON seg.kind = 'message' AND m.session_key = seg.session_key AND m.reference = seg.reference
+                 LEFT JOIN blocks b
+                   ON seg.kind = 'block' AND b.session_key = seg.session_key AND b.block_id = seg.reference
+                 WHERE s.view_stats_valid = 0",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let session_key: String = row.get(0)?;
+                let Some(entry) = stats_map.get_mut(&session_key) else {
+                    continue;
+                };
+                accumulate_segment_stat(row, &session_key, entry, &mut missing_estimates)?;
+            }
+        } else {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT seg.session_key, seg.kind, seg.reference,
+                        CASE
+                            WHEN m.reference IS NULL OR m.expired_at IS NOT NULL THEN 1
+                            WHEN m.body_bytes > 0 THEN 0
+                            WHEN length(m.item_json) = 0 THEN 1
+                            ELSE 0
+                        END AS is_expired,
+                        m.token_estimate,
+                        b.tier, b.topic, b.summary, b.direct_refs
+                 FROM segments seg
+                 LEFT JOIN messages m
+                   ON seg.kind = 'message' AND m.session_key = seg.session_key AND m.reference = seg.reference
+                 LEFT JOIN blocks b
+                   ON seg.kind = 'block' AND b.session_key = seg.session_key AND b.block_id = seg.reference
+                 WHERE seg.session_key = ?1 AND seg.revision = ?2",
+            )?;
+            for &(session_key, revision, _) in &uncached {
+                let Some(entry) = stats_map.get_mut(session_key) else {
+                    continue;
+                };
+                let mut rows = statement.query(params![session_key, revision])?;
+                while let Some(row) = rows.next()? {
+                    accumulate_segment_stat(row, session_key, entry, &mut missing_estimates)?;
+                }
+            }
+        }
+        if !missing_estimates.is_empty() {
+            self.backfill_token_estimates(&missing_estimates, &mut stats_map)?;
+        }
+        self.persist_cached_view_stats(&uncached, &stats_map, base_view_tokens);
+        Ok(stats_map)
+    }
+
+    fn load_cached_view_stats<'a>(
+        &self,
+        sessions: &[(&'a str, i64)],
+        base_view_tokens: u64,
+    ) -> Result<CachedViewStats<'a>> {
+        let mut stats_map: HashMap<String, SessionViewStats> =
+            HashMap::with_capacity(sessions.len());
+        let mut uncached: Vec<(&'a str, i64, i64)> = Vec::new();
+        if sessions.len() > 200 {
+            let wanted: HashMap<&str, i64> = sessions.iter().copied().collect();
+            let mut statement = self.connection.prepare(
+                "SELECT session_key, view_stats_valid, view_stats_gen, cached_view_tokens,
+                        cached_expired_messages, cached_tier_messages,
+                        cached_tier_t1, cached_tier_t2, cached_tier_t3
+                 FROM sessions",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let Some((&session_key, &revision)) = wanted.get_key_value(key.as_str()) else {
+                    continue;
+                };
+                let valid: i64 = row.get(1)?;
+                let generation: i64 = row.get(2)?;
+                if valid != 0 {
+                    stats_map.insert(key, cached_view_stats_from_row(row, 3, base_view_tokens)?);
+                } else {
+                    stats_map.insert(key, empty_view_stats(base_view_tokens));
+                    uncached.push((session_key, revision, generation));
+                }
+            }
+        } else {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT view_stats_valid, view_stats_gen, cached_view_tokens,
+                        cached_expired_messages, cached_tier_messages,
+                        cached_tier_t1, cached_tier_t2, cached_tier_t3
+                 FROM sessions WHERE session_key = ?1",
+            )?;
+            for &(session_key, revision) in sessions {
+                let cached = statement
+                    .query_row([session_key], |row| {
+                        let valid: i64 = row.get(0)?;
+                        let generation: i64 = row.get(1)?;
+                        Ok((
+                            valid != 0,
+                            generation,
+                            cached_view_stats_from_row(row, 2, base_view_tokens)?,
+                        ))
+                    })
+                    .optional()?;
+                match cached {
+                    Some((true, _, stats)) => {
+                        stats_map.insert(session_key.to_owned(), stats);
+                    }
+                    Some((false, generation, _)) => {
+                        stats_map
+                            .insert(session_key.to_owned(), empty_view_stats(base_view_tokens));
+                        uncached.push((session_key, revision, generation));
+                    }
+                    None => {
+                        stats_map
+                            .insert(session_key.to_owned(), empty_view_stats(base_view_tokens));
+                        uncached.push((session_key, revision, 0));
+                    }
+                }
+            }
+        }
+        Ok((stats_map, uncached))
+    }
+
+    fn persist_cached_view_stats(
+        &self,
+        uncached: &[(&str, i64, i64)],
+        stats_map: &HashMap<String, SessionViewStats>,
+        base_view_tokens: u64,
+    ) {
+        if uncached.is_empty() {
+            return;
+        }
+        if let Ok(tx) = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+        {
+            let write_result = (|| -> rusqlite::Result<()> {
+                let mut update = tx.prepare_cached(
+                    "UPDATE sessions SET
+                         view_stats_valid = 1,
+                         cached_view_tokens = ?2,
+                         cached_expired_messages = ?3,
+                         cached_tier_messages = ?4,
+                         cached_tier_t1 = ?5,
+                         cached_tier_t2 = ?6,
+                         cached_tier_t3 = ?7
+                     WHERE session_key = ?1 AND revision = ?8 AND view_stats_gen = ?9",
+                )?;
+                for &(session_key, revision, generation) in uncached {
+                    let Some(stats) = stats_map.get(session_key) else {
+                        continue;
+                    };
+                    let body_tokens = stats.view_tokens.saturating_sub(base_view_tokens) as i64;
+                    update.execute(params![
+                        session_key,
+                        body_tokens,
+                        stats.expired_messages as i64,
+                        stats.tiers.messages as i64,
+                        stats.tiers.t1_blocks as i64,
+                        stats.tiers.t2_blocks as i64,
+                        stats.tiers.t3_blocks as i64,
+                        revision,
+                        generation,
+                    ])?;
+                }
+                Ok(())
+            })();
+            if write_result.is_ok() {
+                let _ = tx.commit();
+            }
+        }
+    }
+
+    fn backfill_token_estimates(
+        &self,
+        missing: &[(String, String)],
+        stats_map: &mut HashMap<String, SessionViewStats>,
+    ) -> Result<()> {
+        let mut read = self.connection.prepare_cached(
+            "SELECT item_json, body_codec, body_bytes, body_checksum FROM messages
+             WHERE session_key = ?1 AND reference = ?2",
+        )?;
+        let mut updates: Vec<(&str, &str, i64)> = Vec::with_capacity(missing.len());
+        for (session_key, reference) in missing {
+            let record: Option<StoredBody> = read
+                .query_row(params![session_key, reference], |row| stored_body(row, 0))
+                .optional()
+                .context("read message body for token estimate backfill")?;
+            let Some(stored) = record else {
+                continue;
+            };
+            let raw = body::decode(stored.0, stored.1, stored.2, stored.3.as_deref())?;
+            let tokens = estimate_raw_json_tokens(&raw);
+            if let Some(entry) = stats_map.get_mut(session_key) {
+                entry.view_tokens = entry.view_tokens.saturating_add(tokens);
+            }
+            updates.push((session_key.as_str(), reference.as_str(), tokens as i64));
+        }
+        drop(read);
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Ok(tx) = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+        {
+            let write_result = (|| -> rusqlite::Result<()> {
+                let mut update = tx.prepare_cached(
+                    "UPDATE messages SET token_estimate = ?3
+                     WHERE session_key = ?1 AND reference = ?2 AND token_estimate IS NULL",
+                )?;
+                for (session_key, reference, tokens) in &updates {
+                    update.execute(params![session_key, reference, tokens])?;
+                }
+                Ok(())
+            })();
+            if write_result.is_ok() {
+                let _ = tx.commit();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn session_previews_batch(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, Option<String>>> {
+        let mut previews: HashMap<String, Option<String>> = HashMap::with_capacity(keys.len());
+        if keys.is_empty() {
+            return Ok(previews);
+        }
+        let mut unresolved: Vec<String> = Vec::new();
+        if keys.len() > 200 {
+            let wanted: std::collections::HashSet<&str> = keys.iter().copied().collect();
+            let mut statement = self
+                .connection
+                .prepare("SELECT session_key, preview, preview_resolved FROM sessions")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if !wanted.contains(key.as_str()) {
+                    continue;
+                }
+                let preview: Option<String> = row.get(1)?;
+                let resolved: i64 = row.get(2)?;
+                if resolved != 0 {
+                    previews.insert(key, preview);
+                } else {
+                    unresolved.push(key);
+                }
+            }
+        } else {
+            let mut statement = self.connection.prepare_cached(
+                "SELECT preview, preview_resolved FROM sessions WHERE session_key = ?1",
+            )?;
+            for key in keys {
+                let row: Option<(Option<String>, i64)> = statement
+                    .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                if let Some((preview, resolved)) = row {
+                    if resolved != 0 {
+                        previews.insert((*key).to_owned(), preview);
+                    } else {
+                        unresolved.push((*key).to_owned());
+                    }
+                }
+            }
+        }
+        if unresolved.is_empty() {
+            return Ok(previews);
+        }
+        let mut updates: Vec<(String, Option<String>)> = Vec::with_capacity(unresolved.len());
+        for key in unresolved {
+            let preview = self.session_preview(&key)?;
+            previews.insert(key.clone(), preview.clone());
+            updates.push((key, preview));
+        }
+        if let Ok(tx) = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+        {
+            let write_result = (|| -> rusqlite::Result<()> {
+                let mut update = tx.prepare_cached(
+                    "UPDATE sessions SET preview = ?2, preview_resolved = 1 WHERE session_key = ?1",
+                )?;
+                for (key, preview) in &updates {
+                    update.execute(params![key, preview])?;
+                }
+                Ok(())
+            })();
+            if write_result.is_ok() {
+                let _ = tx.commit();
+            }
+        }
+        Ok(previews)
+    }
+
     pub fn session_summaries(&self) -> Result<Vec<SessionSummary>> {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT s.session_key, s.revision, s.updated_at,
-                        (SELECT COUNT(*) FROM history h WHERE h.session_key = s.session_key),
-                        (SELECT COUNT(*) FROM blocks b WHERE b.session_key = s.session_key)
-                 FROM sessions s ORDER BY s.updated_at DESC",
+                "WITH h_agg AS (
+                     SELECT session_key, COUNT(*) AS messages FROM history GROUP BY session_key
+                 ),
+                 b_agg AS (
+                     SELECT session_key, COUNT(*) AS blocks FROM blocks GROUP BY session_key
+                 )
+                 SELECT s.session_key, s.revision, s.updated_at,
+                        COALESCE(h.messages, 0),
+                        COALESCE(b.blocks, 0)
+                 FROM sessions s
+                 LEFT JOIN h_agg h ON h.session_key = s.session_key
+                 LEFT JOIN b_agg b ON b.session_key = s.session_key
+                 ORDER BY s.updated_at DESC",
             )
             .context("prepare session list")?;
         let rows = statement
@@ -2240,6 +2748,113 @@ impl Store {
         }
         Ok(document)
     }
+}
+
+type CachedViewStats<'a> = (HashMap<String, SessionViewStats>, Vec<(&'a str, i64, i64)>);
+
+pub(super) struct SessionViewStats {
+    pub view_tokens: u64,
+    pub tiers: TierCounts,
+    pub expired_messages: u64,
+}
+
+fn empty_view_stats(base_view_tokens: u64) -> SessionViewStats {
+    SessionViewStats {
+        view_tokens: base_view_tokens,
+        tiers: TierCounts::default(),
+        expired_messages: 0,
+    }
+}
+
+fn cached_view_stats_from_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+    base_view_tokens: u64,
+) -> rusqlite::Result<SessionViewStats> {
+    let body_tokens = row.get::<_, i64>(offset)?.max(0) as u64;
+    Ok(SessionViewStats {
+        view_tokens: base_view_tokens.saturating_add(body_tokens),
+        expired_messages: row.get::<_, i64>(offset + 1)?.max(0) as u64,
+        tiers: TierCounts {
+            messages: row.get::<_, i64>(offset + 2)?.max(0) as u64,
+            t1_blocks: row.get::<_, i64>(offset + 3)?.max(0) as u64,
+            t2_blocks: row.get::<_, i64>(offset + 4)?.max(0) as u64,
+            t3_blocks: row.get::<_, i64>(offset + 5)?.max(0) as u64,
+        },
+    })
+}
+
+pub(super) fn render_block_item(
+    id: &str,
+    tier: Tier,
+    topic: &str,
+    summary: &str,
+    direct_refs: &[DirectRef],
+) -> Value {
+    let refs = direct_refs
+        .iter()
+        .map(|entry| entry.reference.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let text = format!(
+        "<context_summary id=\"{id}\" tier=\"{}\" refs=\"{refs}\">\n{topic}\n{summary}\n</context_summary>",
+        tier.as_u8()
+    );
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    })
+}
+
+fn accumulate_segment_stat(
+    row: &rusqlite::Row<'_>,
+    session_key: &str,
+    entry: &mut SessionViewStats,
+    missing_estimates: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let kind_raw: String = row.get(1)?;
+    let reference: String = row.get(2)?;
+    match SegmentKind::parse(&kind_raw) {
+        Some(SegmentKind::Message) => {
+            entry.tiers.messages += 1;
+            let is_expired: i64 = row.get(3)?;
+            if is_expired != 0 {
+                entry.expired_messages += 1;
+                return Ok(());
+            }
+            let token_estimate: Option<i64> = row.get(4)?;
+            if let Some(tokens) = token_estimate {
+                entry.view_tokens = entry.view_tokens.saturating_add(tokens.max(0) as u64);
+            } else {
+                missing_estimates.push((session_key.to_owned(), reference));
+            }
+        }
+        Some(SegmentKind::Block) => {
+            let tier_raw: Option<i64> = row.get(5)?;
+            let Some(tier) =
+                tier_raw.and_then(|value| u8::try_from(value).ok().and_then(Tier::from_u8))
+            else {
+                return Ok(());
+            };
+            match tier {
+                Tier::One => entry.tiers.t1_blocks += 1,
+                Tier::Two => entry.tiers.t2_blocks += 1,
+                Tier::Three => entry.tiers.t3_blocks += 1,
+            }
+            let topic: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
+            let summary: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
+            let direct_refs_raw: String = row.get::<_, Option<String>>(8)?.unwrap_or_default();
+            let direct_refs: Vec<DirectRef> =
+                serde_json::from_str(&direct_refs_raw).unwrap_or_default();
+            let item = render_block_item(&reference, tier, &topic, &summary, &direct_refs);
+            entry.view_tokens = entry
+                .view_tokens
+                .saturating_add(estimate_item_tokens(&item));
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 fn stored_body(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<StoredBody> {

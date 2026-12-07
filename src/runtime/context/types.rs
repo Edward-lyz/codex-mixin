@@ -26,10 +26,10 @@ pub fn is_context_tool(name: &str) -> bool {
 pub fn estimate_text_tokens(text: &str) -> u64 {
     let mut ascii = 0u64;
     let mut wide = 0u64;
-    for character in text.chars() {
-        if character.is_ascii() {
+    for &byte in text.as_bytes() {
+        if byte < 0x80 {
             ascii += 1;
-        } else {
+        } else if (byte & 0xC0) != 0x80 {
             wide += 1;
         }
     }
@@ -38,8 +38,12 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     ascii_tokens.saturating_add(wide_tokens).max(1)
 }
 
+pub(crate) fn estimate_raw_json_tokens(raw: &str) -> u64 {
+    estimate_text_tokens(raw).saturating_add(4)
+}
+
 pub fn estimate_item_tokens(item: &Value) -> u64 {
-    estimate_text_tokens(&item.to_string()).saturating_add(4)
+    estimate_raw_json_tokens(&item.to_string())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

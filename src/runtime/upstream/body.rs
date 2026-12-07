@@ -1,5 +1,6 @@
 use std::io::{Seek, Write};
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::header::CONTENT_TYPE;
 use serde::Serialize;
@@ -8,9 +9,16 @@ use crate::error::GatewayError;
 
 const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
 const MIN_COMPRESS_REQUEST_BYTES: u64 = 64 * 1024;
+const INLINE_SERIALIZE_BYTES: usize = 64 * 1024 - 1;
+const MEMORY_OUTBOUND_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) enum JsonBody {
+    Memory(Bytes),
+    File(tokio::fs::File),
+}
 
 pub(super) struct JsonFile {
-    pub(super) file: tokio::fs::File,
+    pub(super) body: JsonBody,
     pub(super) length: u64,
     pub(super) sha256: Option<String>,
 }
@@ -39,11 +47,95 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
-fn finish_json_file(mut writer: DigestWriter<std::fs::File>) -> anyhow::Result<JsonFile> {
-    writer.flush()?;
-    let length = writer.inner.metadata()?.len();
-    writer.inner.rewind()?;
-    let sha256 = writer.digest.map(|digest| {
+struct BoundedMemWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedMemWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+            limit,
+            overflowed: false,
+        }
+    }
+}
+
+impl Write for BoundedMemWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "inline JSON serialization limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum SpillTarget {
+    Memory(Vec<u8>),
+    File(std::io::BufWriter<std::fs::File>),
+}
+
+struct SpillWriter {
+    target: SpillTarget,
+    limit: usize,
+}
+
+impl SpillWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            target: SpillTarget::Memory(Vec::with_capacity(64 * 1024)),
+            limit,
+        }
+    }
+
+    fn spill_to_file(&mut self) -> std::io::Result<()> {
+        let SpillTarget::Memory(buf) = &mut self.target else {
+            return Ok(());
+        };
+        let mut buffered = std::io::BufWriter::new(tempfile::tempfile()?);
+        buffered.write_all(buf)?;
+        *buf = Vec::new();
+        self.target = SpillTarget::File(buffered);
+        Ok(())
+    }
+}
+
+impl Write for SpillWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let SpillTarget::Memory(buf) = &mut self.target {
+            if buf.len().saturating_add(bytes.len()) <= self.limit {
+                buf.extend_from_slice(bytes);
+                return Ok(bytes.len());
+            }
+            self.spill_to_file()?;
+        }
+        match &mut self.target {
+            SpillTarget::File(file) => file.write(bytes),
+            SpillTarget::Memory(_) => Ok(0),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.target {
+            SpillTarget::Memory(_) => Ok(()),
+            SpillTarget::File(file) => file.flush(),
+        }
+    }
+}
+
+fn digest_hex(digest: Option<ring::digest::Context>) -> Option<String> {
+    digest.map(|digest| {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let digest = digest.finish();
         let mut hex = String::with_capacity(digest.as_ref().len() * 2);
@@ -52,12 +144,86 @@ fn finish_json_file(mut writer: DigestWriter<std::fs::File>) -> anyhow::Result<J
             hex.push(char::from(HEX[usize::from(*byte & 0x0f)]));
         }
         hex
-    });
-    Ok(JsonFile {
-        file: tokio::fs::File::from_std(writer.inner),
-        length,
-        sha256,
     })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(bytes);
+    digest_hex(Some(ctx)).unwrap_or_default()
+}
+
+fn finish_json_file(mut writer: DigestWriter<std::fs::File>) -> anyhow::Result<JsonFile> {
+    writer.flush()?;
+    let length = writer.inner.metadata()?.len();
+    writer.inner.rewind()?;
+    Ok(JsonFile {
+        body: JsonBody::File(tokio::fs::File::from_std(writer.inner)),
+        length,
+        sha256: digest_hex(writer.digest),
+    })
+}
+
+fn finish_json_memory(bytes: Vec<u8>, digest: Option<ring::digest::Context>) -> JsonFile {
+    let length = bytes.len() as u64;
+    JsonFile {
+        body: JsonBody::Memory(Bytes::from(bytes)),
+        length,
+        sha256: digest_hex(digest),
+    }
+}
+
+fn compress_memory_json(raw: &[u8], signed: bool) -> anyhow::Result<Option<JsonFile>> {
+    let compressed = DigestWriter {
+        inner: Vec::with_capacity(raw.len() / 2),
+        digest: signed.then(|| ring::digest::Context::new(&ring::digest::SHA256)),
+    };
+    let mut encoder = flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());
+    encoder.write_all(raw)?;
+    let finished = encoder.finish()?;
+    if finished.inner.len() >= raw.len() {
+        return Ok(None);
+    }
+    Ok(Some(finish_json_memory(finished.inner, finished.digest)))
+}
+
+fn compress_file_json(
+    file: &mut std::fs::File,
+    length: u64,
+    signed: bool,
+) -> anyhow::Result<Option<JsonFile>> {
+    let compressed = DigestWriter {
+        inner: tempfile::tempfile()?,
+        digest: signed.then(|| ring::digest::Context::new(&ring::digest::SHA256)),
+    };
+    // Disk-backed encoding bounds memory even for oversized contexts.
+    let mut encoder = flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());
+    std::io::copy(file, &mut encoder)?;
+    let compressed = finish_json_file(encoder.finish()?)?;
+    Ok((compressed.length < length).then_some(compressed))
+}
+
+fn try_prepare_inline<T: Serialize>(
+    value: &T,
+    signed: bool,
+) -> Result<Option<PreparedJson>, GatewayError> {
+    let mut writer = BoundedMemWriter::new(INLINE_SERIALIZE_BYTES);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => {
+            let length = writer.buf.len() as u64;
+            let sha256 = signed.then(|| sha256_hex(&writer.buf));
+            Ok(Some(PreparedJson {
+                raw: JsonFile {
+                    body: JsonBody::Memory(Bytes::from(writer.buf)),
+                    length,
+                    sha256,
+                },
+                gzip: None,
+            }))
+        }
+        Err(_) if writer.overflowed => Ok(None),
+        Err(error) => Err(GatewayError::Other(error.into())),
+    }
 }
 
 pub(super) async fn prepare_json_body<T>(
@@ -68,42 +234,53 @@ pub(super) async fn prepare_json_body<T>(
 where
     T: Serialize + Send + 'static,
 {
+    // Bodies below MIN_COMPRESS_REQUEST_BYTES never compress and never spill,
+    // so serialize them inline without blocking-pool or filesystem overhead.
+    if let Some(prepared) = try_prepare_inline(&value, signed)? {
+        return Ok((prepared, value));
+    }
+
     tokio::task::spawn_blocking(move || {
         let mut writer = DigestWriter {
-            inner: tempfile::tempfile()?,
+            inner: SpillWriter::new(MEMORY_OUTBOUND_BYTES),
             digest: signed.then(|| ring::digest::Context::new(&ring::digest::SHA256)),
         };
-        {
-            // Serde emits small fragments; coalesce them before writing to disk
-            // while keeping the digest over the exact serialized bytes.
-            let mut buffered = std::io::BufWriter::new(&mut writer);
-            serde_json::to_writer(&mut buffered, &value)?;
-            buffered.flush()?;
-        }
+        serde_json::to_writer(&mut writer, &value)?;
         writer.flush()?;
-        let length = writer.inner.stream_position()?;
-        writer.inner.rewind()?;
-        let gzip = if compress && length >= MIN_COMPRESS_REQUEST_BYTES {
-            let compressed = DigestWriter {
-                inner: tempfile::tempfile()?,
-                digest: signed.then(|| ring::digest::Context::new(&ring::digest::SHA256)),
-            };
-            // Disk-backed encoding bounds memory even for long coding contexts.
-            let mut encoder =
-                flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());
-            std::io::copy(&mut writer.inner, &mut encoder)?;
-            let compressed = finish_json_file(encoder.finish()?)?;
-            (compressed.length < length).then_some(compressed)
-        } else {
-            None
-        };
-        Ok::<_, anyhow::Error>((
-            PreparedJson {
-                raw: finish_json_file(writer)?,
-                gzip,
-            },
-            value,
-        ))
+
+        match writer.inner.target {
+            SpillTarget::Memory(bytes) => {
+                let length = bytes.len() as u64;
+                let gzip = if compress && length >= MIN_COMPRESS_REQUEST_BYTES {
+                    compress_memory_json(&bytes, signed)?
+                } else {
+                    None
+                };
+                Ok::<_, anyhow::Error>((
+                    PreparedJson {
+                        raw: finish_json_memory(bytes, writer.digest),
+                        gzip,
+                    },
+                    value,
+                ))
+            }
+            SpillTarget::File(buffered) => {
+                let mut file = buffered.into_inner()?;
+                let length = file.stream_position()?;
+                file.rewind()?;
+                let gzip = if compress && length >= MIN_COMPRESS_REQUEST_BYTES {
+                    compress_file_json(&mut file, length, signed)?
+                } else {
+                    None
+                };
+                file.rewind()?;
+                let raw = finish_json_file(DigestWriter {
+                    inner: file,
+                    digest: writer.digest,
+                })?;
+                Ok::<_, anyhow::Error>((PreparedJson { raw, gzip }, value))
+            }
+        }
     })
     .await
     .map_err(|error| GatewayError::Other(error.into()))?

@@ -1,4 +1,4 @@
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -6,16 +6,21 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::error::GatewayError;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 256 * 1024 * 1024;
-const MEMORY_REQUEST_BYTES: usize = 64 * 1024;
+const MEMORY_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+const INITIAL_BUFFER_CAP: usize = 64 * 1024;
 
 pub(super) async fn parse_json(body: Body) -> Result<Value, GatewayError> {
     parse_json_with_limit(body, MAX_REQUEST_BYTES).await
 }
 
 async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, GatewayError> {
-    // Small JSON requests should not pay filesystem and blocking-pool costs.
-    // Spill large requests rather than buffering the full request limit.
-    let mut buffered = Vec::new();
+    // Keep typical JSON requests in memory to avoid filesystem and blocking-pool
+    // overhead; spill oversized requests rather than buffering up to max_bytes.
+    let hint = usize::try_from(body.size_hint().lower())
+        .unwrap_or(0)
+        .min(INITIAL_BUFFER_CAP)
+        .min(max_bytes);
+    let mut buffered = Vec::with_capacity(hint);
     let mut file: Option<tokio::fs::File> = None;
     let mut stream = body.into_data_stream();
     let mut received = 0usize;

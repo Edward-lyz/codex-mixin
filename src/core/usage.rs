@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -23,6 +23,8 @@ pub(crate) const MAX_TRACKED_TURNS: usize = 100_000;
 pub(crate) const MAX_TURN_PAGE: usize = 5_000;
 
 pub(crate) const PERSIST_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BATCH_COMMANDS: usize = 256;
+const TURN_PRUNE_INTERVAL: u64 = 256;
 
 /// Serialises writers and keeps WAL open between replies. Opening and closing
 /// the last connection per write forces repeated checkpoints and filesystem work.
@@ -49,7 +51,85 @@ const TURNS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS token_usage_turns (
     status TEXT NOT NULL DEFAULT 'completed',
     error TEXT
 );
-CREATE INDEX IF NOT EXISTS token_usage_turns_at ON token_usage_turns (at_ms);";
+CREATE INDEX IF NOT EXISTS token_usage_turns_at ON token_usage_turns (at_ms);
+CREATE INDEX IF NOT EXISTS token_usage_turns_session_at ON token_usage_turns (session, at_ms DESC);";
+
+const AGGREGATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS token_usage (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    request_count INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    observed_cache_read_tokens INTEGER NOT NULL,
+    observed_uncached_input_tokens INTEGER NOT NULL,
+    timing_sample_count INTEGER NOT NULL DEFAULT 0,
+    total_ttft_micros INTEGER NOT NULL DEFAULT 0,
+    total_generation_micros INTEGER NOT NULL DEFAULT 0,
+    timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tps REAL NOT NULL DEFAULT 0,
+    tps_sample_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL,
+    unpriced_request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider_id, model_id)
+);
+CREATE TABLE IF NOT EXISTS token_usage_daily (
+    day INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    request_count INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    observed_cache_read_tokens INTEGER NOT NULL,
+    observed_uncached_input_tokens INTEGER NOT NULL,
+    timing_sample_count INTEGER NOT NULL DEFAULT 0,
+    total_ttft_micros INTEGER NOT NULL DEFAULT 0,
+    total_generation_micros INTEGER NOT NULL DEFAULT 0,
+    timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tps REAL NOT NULL DEFAULT 0,
+    tps_sample_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL,
+    unpriced_request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, provider_id, model_id)
+);";
+
+const TIMING_COLUMNS: [(&str, &str); 9] = [
+    ("timing_sample_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_ttft_micros", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_generation_micros", "INTEGER NOT NULL DEFAULT 0"),
+    ("timed_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_output_tps", "REAL NOT NULL DEFAULT 0"),
+    ("tps_sample_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("error_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("estimated_cost_usd", "REAL"),
+    ("unpriced_request_count", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct UsageAggregateWrite {
+    pub(crate) day: u64,
+    pub(crate) provider_id: String,
+    pub(crate) model_id: String,
+    pub(crate) input_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_creation_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) observed_cache_read_tokens: u64,
+    pub(crate) observed_uncached_input_tokens: u64,
+    pub(crate) timing_sample_count: u64,
+    pub(crate) total_ttft_micros: u64,
+    pub(crate) total_generation_micros: u64,
+    pub(crate) timed_output_tokens: u64,
+    pub(crate) output_tps: f64,
+    pub(crate) tps_sample_count: u64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) unpriced_request_count: u64,
+}
 
 /// Ledger columns added after the first release; older ledgers gain them on the
 /// next write and read them as completed replies until then.
@@ -201,6 +281,7 @@ pub(crate) fn latest_session_turn(
     state_dir: &Path,
     session_id: &str,
 ) -> anyhow::Result<Option<SessionTurn>> {
+    flush_usage_writer();
     let path = state_dir.join("usage.sqlite3");
     if !path.is_file() {
         return Ok(None);
@@ -376,6 +457,14 @@ pub(crate) struct TurnLedger {
     persist_path: Option<PathBuf>,
 }
 
+impl Drop for TurnLedger {
+    fn drop(&mut self) {
+        if self.persist_path.is_some() {
+            flush_usage_writer();
+        }
+    }
+}
+
 impl TurnLedger {
     pub(crate) fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
         Ok(Self { persist_path: path })
@@ -385,10 +474,9 @@ impl TurnLedger {
         let Some(path) = self.persist_path.clone() else {
             return;
         };
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = persist_turn(&path, &turn) {
-                tracing::warn!(error = %error, "failed to persist turn usage");
-            }
+        enqueue_usage_command(UsageWriteCommand::Turn {
+            path,
+            turn: Box::new(turn),
         });
     }
 
@@ -421,6 +509,7 @@ impl TurnLedger {
         configured_providers: &HashSet<String>,
         agy_providers: &HashSet<String>,
     ) -> anyhow::Result<()> {
+        flush_usage_writer();
         let mut write = USAGE_DB_WRITE
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -565,6 +654,7 @@ fn query_series(
     by_provider: bool,
     providers: Option<&HashSet<String>>,
 ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
+    flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA cache_size = -256;")?;
@@ -652,6 +742,7 @@ fn query_turns(
     query: &TurnQuery,
     providers: Option<&HashSet<String>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
+    flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA cache_size = -256;")?;
@@ -738,25 +829,217 @@ fn query_turns(
     Ok(turns)
 }
 
-fn persist_turn(path: &Path, turn: &TurnUsage) -> anyhow::Result<()> {
+enum UsageWriteCommand {
+    Turn {
+        path: PathBuf,
+        turn: Box<TurnUsage>,
+    },
+    Aggregate {
+        path: PathBuf,
+        delta: Box<UsageAggregateWrite>,
+    },
+    Failure {
+        path: PathBuf,
+        day: u64,
+        provider_id: String,
+        model_id: String,
+    },
+    Flush(mpsc::SyncSender<()>),
+}
+
+static USAGE_WRITER: OnceLock<Option<mpsc::Sender<UsageWriteCommand>>> = OnceLock::new();
+
+fn usage_writer_sender() -> Option<&'static mpsc::Sender<UsageWriteCommand>> {
+    USAGE_WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("usage-db-writer".to_owned())
+                .spawn(move || run_usage_writer_loop(rx))
+            {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to spawn usage batch writer thread");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn enqueue_usage_command(command: UsageWriteCommand) {
+    if let Some(sender) = usage_writer_sender()
+        && sender.send(command).is_ok()
+    {
+        return;
+    }
+    tracing::warn!("usage batch writer unavailable; dropping background write");
+}
+
+pub(crate) fn enqueue_usage_aggregate(path: PathBuf, delta: UsageAggregateWrite) {
+    enqueue_usage_command(UsageWriteCommand::Aggregate {
+        path,
+        delta: Box::new(delta),
+    });
+}
+
+pub(crate) fn enqueue_usage_failure(
+    path: PathBuf,
+    day: u64,
+    provider_id: String,
+    model_id: String,
+) {
+    enqueue_usage_command(UsageWriteCommand::Failure {
+        path,
+        day,
+        provider_id,
+        model_id,
+    });
+}
+
+pub(crate) fn flush_usage_writer() {
+    let Some(Some(sender)) = USAGE_WRITER.get() else {
+        return;
+    };
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if sender.send(UsageWriteCommand::Flush(reply_tx)).is_ok() {
+        let _ = reply_rx.recv();
+    }
+}
+
+#[derive(Default)]
+struct UsageWriterState {
+    initialized_path: Option<PathBuf>,
+    turns_since_prune: u64,
+}
+
+fn run_usage_writer_loop(rx: mpsc::Receiver<UsageWriteCommand>) {
+    let mut state = UsageWriterState::default();
+    let mut batch = Vec::with_capacity(MAX_BATCH_COMMANDS);
+    while let Ok(first) = rx.recv() {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < MAX_BATCH_COMMANDS {
+            match rx.try_recv() {
+                Ok(command) => batch.push(command),
+                Err(_) => break,
+            }
+        }
+        process_usage_batch(&mut state, &mut batch);
+    }
+}
+
+fn flush_pending_ops(
+    state: &mut UsageWriterState,
+    pending_path: &mut Option<PathBuf>,
+    pending_ops: &mut Vec<UsageWriteCommand>,
+) {
+    if let Some(path) = pending_path.take() {
+        if let Err(error) = commit_usage_ops(state, &path, pending_ops) {
+            tracing::warn!(%error, "failed to persist usage batch");
+        }
+        pending_ops.clear();
+    }
+}
+
+fn process_usage_batch(state: &mut UsageWriterState, batch: &mut Vec<UsageWriteCommand>) {
+    let mut pending_path: Option<PathBuf> = None;
+    let mut pending_ops: Vec<UsageWriteCommand> = Vec::new();
+    for command in batch.drain(..) {
+        match command {
+            UsageWriteCommand::Flush(reply) => {
+                flush_pending_ops(state, &mut pending_path, &mut pending_ops);
+                let _ = reply.send(());
+            }
+            op => {
+                let op_path = command_path(&op);
+                if pending_path.as_deref() != Some(op_path) {
+                    flush_pending_ops(state, &mut pending_path, &mut pending_ops);
+                    pending_path = Some(op_path.to_path_buf());
+                }
+                pending_ops.push(op);
+            }
+        }
+    }
+    flush_pending_ops(state, &mut pending_path, &mut pending_ops);
+}
+
+fn command_path(command: &UsageWriteCommand) -> &Path {
+    match command {
+        UsageWriteCommand::Turn { path, .. }
+        | UsageWriteCommand::Aggregate { path, .. }
+        | UsageWriteCommand::Failure { path, .. } => path.as_path(),
+        UsageWriteCommand::Flush(_) => Path::new(""),
+    }
+}
+
+fn commit_usage_ops(
+    state: &mut UsageWriterState,
+    path: &Path,
+    ops: &[UsageWriteCommand],
+) -> anyhow::Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
     let mut write = USAGE_DB_WRITE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if write.as_ref().is_none_or(|(current, _)| current != path) {
+    let reopened = write.as_ref().is_none_or(|(current, _)| current != path);
+    if reopened {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         *write = Some((path.to_path_buf(), Connection::open(path)?));
+        state.initialized_path = None;
     }
     let Some((_, connection)) = write.as_mut() else {
         anyhow::bail!("usage database connection is unavailable");
     };
-    // Turn rows and the aggregate counters are written from concurrent
-    // blocking tasks; wait for the writer lock instead of dropping the row.
-    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-    ensure_turn_table(connection)?;
-    connection.execute(
+    if state.initialized_path.as_deref() != Some(path) {
+        connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+        ensure_usage_tables(connection)?;
+        ensure_turn_table(connection)?;
+        state.initialized_path = Some(path.to_path_buf());
+        state.turns_since_prune = 0;
+    }
+    let transaction = connection.transaction()?;
+    let mut inserted_turns = 0_u64;
+    let mut last_turn_id: Option<i64> = None;
+    for op in ops {
+        match op {
+            UsageWriteCommand::Turn { turn, .. } => {
+                insert_turn_row(&transaction, turn)?;
+                last_turn_id = Some(transaction.last_insert_rowid());
+                inserted_turns += 1;
+            }
+            UsageWriteCommand::Aggregate { delta, .. } => {
+                upsert_usage_aggregate(&transaction, delta)?;
+            }
+            UsageWriteCommand::Failure {
+                day,
+                provider_id,
+                model_id,
+                ..
+            } => {
+                upsert_usage_failure(&transaction, *day, provider_id, model_id)?;
+            }
+            UsageWriteCommand::Flush(_) => {}
+        }
+    }
+    state.turns_since_prune = state.turns_since_prune.saturating_add(inserted_turns);
+    if let Some(turn_id) = last_turn_id
+        && state.turns_since_prune >= TURN_PRUNE_INTERVAL
+    {
+        let mut prune =
+            transaction.prepare_cached("DELETE FROM token_usage_turns WHERE id <= ?1 - ?2")?;
+        prune.execute(params![turn_id, MAX_TRACKED_TURNS as i64])?;
+        state.turns_since_prune = 0;
+    }
+    transaction.commit().map_err(Into::into)
+}
+
+fn insert_turn_row(connection: &Connection, turn: &TurnUsage) -> rusqlite::Result<()> {
+    let mut stmt = connection.prepare_cached(
         "INSERT INTO token_usage_turns (
             at_ms, session, provider_id, catalog_slug, upstream_model_id, returned_model,
             protocol, prefix_state, input_tokens, cache_read_tokens, cache_creation_tokens,
@@ -764,34 +1047,193 @@ fn persist_turn(path: &Path, turn: &TurnUsage) -> anyhow::Result<()> {
             estimated_cost_usd, client
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
                    ?19, ?20)",
-        params![
-            turn.at_ms,
-            turn.session,
-            turn.provider_id,
-            turn.catalog_slug,
-            turn.upstream_model_id,
-            turn.returned_model,
-            turn.protocol,
-            turn.prefix_state,
-            turn.input_tokens,
-            turn.cache_read_tokens,
-            turn.cache_creation_tokens,
-            turn.output_tokens,
-            turn.reasoning_tokens,
-            turn.reasoning_chars,
-            turn.ttft_ms,
-            turn.output_tps,
-            turn.status.as_str(),
-            turn.error,
-            turn.estimated_cost_usd,
-            turn.client,
-        ],
     )?;
-    connection.execute(
-        "DELETE FROM token_usage_turns WHERE id <= last_insert_rowid() - ?1",
-        [MAX_TRACKED_TURNS as i64],
-    )?;
+    stmt.execute(params![
+        turn.at_ms,
+        turn.session,
+        turn.provider_id,
+        turn.catalog_slug,
+        turn.upstream_model_id,
+        turn.returned_model,
+        turn.protocol,
+        turn.prefix_state,
+        turn.input_tokens,
+        turn.cache_read_tokens,
+        turn.cache_creation_tokens,
+        turn.output_tokens,
+        turn.reasoning_tokens,
+        turn.reasoning_chars,
+        turn.ttft_ms,
+        turn.output_tps,
+        turn.status.as_str(),
+        turn.error,
+        turn.estimated_cost_usd,
+        turn.client,
+    ])?;
     Ok(())
+}
+
+fn upsert_usage_aggregate(
+    connection: &Connection,
+    delta: &UsageAggregateWrite,
+) -> rusqlite::Result<()> {
+    let mut total_stmt = connection.prepare_cached(
+        "INSERT INTO token_usage (
+            provider_id, model_id, request_count, input_tokens, cache_read_tokens,
+            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
+            observed_uncached_input_tokens, timing_sample_count, total_ttft_micros,
+            total_generation_micros, timed_output_tokens, total_output_tps, tps_sample_count,
+            estimated_cost_usd, unpriced_request_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(provider_id, model_id) DO UPDATE SET
+            request_count = token_usage.request_count + excluded.request_count,
+            input_tokens = token_usage.input_tokens + excluded.input_tokens,
+            cache_read_tokens = token_usage.cache_read_tokens + excluded.cache_read_tokens,
+            cache_creation_tokens = token_usage.cache_creation_tokens + excluded.cache_creation_tokens,
+            output_tokens = token_usage.output_tokens + excluded.output_tokens,
+            observed_cache_read_tokens = token_usage.observed_cache_read_tokens + excluded.observed_cache_read_tokens,
+            observed_uncached_input_tokens = token_usage.observed_uncached_input_tokens + excluded.observed_uncached_input_tokens,
+            timing_sample_count = token_usage.timing_sample_count + excluded.timing_sample_count,
+            total_ttft_micros = token_usage.total_ttft_micros + excluded.total_ttft_micros,
+            total_generation_micros = token_usage.total_generation_micros + excluded.total_generation_micros,
+            timed_output_tokens = token_usage.timed_output_tokens + excluded.timed_output_tokens,
+            total_output_tps = token_usage.total_output_tps + excluded.total_output_tps,
+            tps_sample_count = token_usage.tps_sample_count + excluded.tps_sample_count,
+            estimated_cost_usd = CASE WHEN excluded.estimated_cost_usd IS NULL
+                THEN token_usage.estimated_cost_usd
+                ELSE COALESCE(token_usage.estimated_cost_usd, 0) + excluded.estimated_cost_usd END,
+            unpriced_request_count = token_usage.unpriced_request_count + excluded.unpriced_request_count",
+    )?;
+    total_stmt.execute(params![
+        delta.provider_id,
+        delta.model_id,
+        1_u64,
+        delta.input_tokens,
+        delta.cache_read_tokens,
+        delta.cache_creation_tokens,
+        delta.output_tokens,
+        delta.observed_cache_read_tokens,
+        delta.observed_uncached_input_tokens,
+        delta.timing_sample_count,
+        delta.total_ttft_micros,
+        delta.total_generation_micros,
+        delta.timed_output_tokens,
+        delta.output_tps,
+        delta.tps_sample_count,
+        delta.cost,
+        delta.unpriced_request_count,
+    ])?;
+    let mut daily_stmt = connection.prepare_cached(
+        "INSERT INTO token_usage_daily (
+            day, provider_id, model_id, request_count, input_tokens, cache_read_tokens,
+            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
+            observed_uncached_input_tokens, timing_sample_count, total_ttft_micros,
+            total_generation_micros, timed_output_tokens, total_output_tps, tps_sample_count,
+            estimated_cost_usd, unpriced_request_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT(day, provider_id, model_id) DO UPDATE SET
+            request_count = token_usage_daily.request_count + excluded.request_count,
+            input_tokens = token_usage_daily.input_tokens + excluded.input_tokens,
+            cache_read_tokens = token_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
+            cache_creation_tokens = token_usage_daily.cache_creation_tokens + excluded.cache_creation_tokens,
+            output_tokens = token_usage_daily.output_tokens + excluded.output_tokens,
+            observed_cache_read_tokens = token_usage_daily.observed_cache_read_tokens + excluded.observed_cache_read_tokens,
+            observed_uncached_input_tokens = token_usage_daily.observed_uncached_input_tokens + excluded.observed_uncached_input_tokens,
+            timing_sample_count = token_usage_daily.timing_sample_count + excluded.timing_sample_count,
+            total_ttft_micros = token_usage_daily.total_ttft_micros + excluded.total_ttft_micros,
+            total_generation_micros = token_usage_daily.total_generation_micros + excluded.total_generation_micros,
+            timed_output_tokens = token_usage_daily.timed_output_tokens + excluded.timed_output_tokens,
+            total_output_tps = token_usage_daily.total_output_tps + excluded.total_output_tps,
+            tps_sample_count = token_usage_daily.tps_sample_count + excluded.tps_sample_count,
+            estimated_cost_usd = CASE WHEN excluded.estimated_cost_usd IS NULL
+                THEN token_usage_daily.estimated_cost_usd
+                ELSE COALESCE(token_usage_daily.estimated_cost_usd, 0) + excluded.estimated_cost_usd END,
+            unpriced_request_count = token_usage_daily.unpriced_request_count + excluded.unpriced_request_count",
+    )?;
+    daily_stmt.execute(params![
+        delta.day,
+        delta.provider_id,
+        delta.model_id,
+        1_u64,
+        delta.input_tokens,
+        delta.cache_read_tokens,
+        delta.cache_creation_tokens,
+        delta.output_tokens,
+        delta.observed_cache_read_tokens,
+        delta.observed_uncached_input_tokens,
+        delta.timing_sample_count,
+        delta.total_ttft_micros,
+        delta.total_generation_micros,
+        delta.timed_output_tokens,
+        delta.output_tps,
+        delta.tps_sample_count,
+        delta.cost,
+        delta.unpriced_request_count,
+    ])?;
+    Ok(())
+}
+
+fn upsert_usage_failure(
+    connection: &Connection,
+    day: u64,
+    provider_id: &str,
+    model_id: &str,
+) -> rusqlite::Result<()> {
+    let mut total_stmt = connection.prepare_cached(
+        "INSERT INTO token_usage (
+            provider_id, model_id, request_count, input_tokens, cache_read_tokens,
+            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
+            observed_uncached_input_tokens, error_count
+         ) VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, 0, 1)
+         ON CONFLICT(provider_id, model_id) DO UPDATE SET
+            error_count = token_usage.error_count + 1",
+    )?;
+    total_stmt.execute(params![provider_id, model_id])?;
+    let mut daily_stmt = connection.prepare_cached(
+        "INSERT INTO token_usage_daily (
+            day, provider_id, model_id, request_count, input_tokens, cache_read_tokens,
+            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
+            observed_uncached_input_tokens, error_count
+         ) VALUES (?1, ?2, ?3, 0, 0, 0, 0, 0, 0, 0, 1)
+         ON CONFLICT(day, provider_id, model_id) DO UPDATE SET
+            error_count = token_usage_daily.error_count + 1",
+    )?;
+    daily_stmt.execute(params![day, provider_id, model_id])?;
+    Ok(())
+}
+
+pub(crate) fn ensure_usage_tables(connection: &Connection) -> anyhow::Result<()> {
+    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    connection.execute_batch(AGGREGATE_SCHEMA)?;
+    ensure_timing_columns(connection, "token_usage")?;
+    ensure_timing_columns(connection, "token_usage_daily")?;
+    Ok(())
+}
+
+fn ensure_timing_columns(connection: &Connection, table: &str) -> anyhow::Result<()> {
+    let columns = table_columns(connection, table)?;
+    for (column, definition) in TIMING_COLUMNS {
+        if !columns.iter().any(|existing| existing == column)
+            && let Err(error) = connection.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )
+            && !table_columns(connection, table)?
+                .iter()
+                .any(|existing| existing == column)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+fn table_columns(connection: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(columns)
 }
 
 fn ensure_turn_table(connection: &Connection) -> anyhow::Result<()> {

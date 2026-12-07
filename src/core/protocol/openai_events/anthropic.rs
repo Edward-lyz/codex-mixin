@@ -304,6 +304,15 @@ fn handle_anthropic_event(
                     Ok(Vec::new())
                 }
                 Some("thinking_delta") => {
+                    #[derive(serde::Serialize)]
+                    struct ReasoningSummaryDeltaEvent<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'static str,
+                        item_id: &'a str,
+                        output_index: usize,
+                        summary_index: usize,
+                        delta: &'a str,
+                    }
                     let delta = data
                         .pointer("/delta/thinking")
                         .and_then(Value::as_str)
@@ -316,7 +325,20 @@ fn handle_anthropic_event(
                         block.thinking.push_str(delta);
                         (block.item_id.clone(), block.output_index)
                     };
-                    Ok(vec![encode_event("response.reasoning_summary_text.delta", &json!({"type":"response.reasoning_summary_text.delta","item_id": item_id, "output_index": output_index, "summary_index": 0, "delta": delta})).unwrap()])
+                    let mut out = Vec::with_capacity(1);
+                    if let Ok(encoded) = encode_event(
+                        "response.reasoning_summary_text.delta",
+                        &ReasoningSummaryDeltaEvent {
+                            kind: "response.reasoning_summary_text.delta",
+                            item_id: &item_id,
+                            output_index,
+                            summary_index: 0,
+                            delta,
+                        },
+                    ) {
+                        out.push(encoded);
+                    }
+                    Ok(out)
                 }
                 Some("signature_delta") => {
                     let delta = data

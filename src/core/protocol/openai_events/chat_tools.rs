@@ -117,13 +117,25 @@ impl MapperState {
                 .ok_or_else(|| "tool stream is missing".to_owned())?;
             let delta = &block.delta_input_json[stream.sent_bytes..];
             if !delta.is_empty() {
-                events.push(chat_event(
+                #[derive(serde::Serialize)]
+                struct FunctionCallArgsDeltaEvent<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                    item_id: &'a str,
+                    output_index: usize,
+                    delta: &'a str,
+                }
+                if let Ok(encoded) = encode_event(
                     "response.function_call_arguments.delta",
-                    json!({
-                        "type":"response.function_call_arguments.delta","item_id":stream.item_id,
-                        "output_index":stream.output_index,"delta":delta
-                    }),
-                ));
+                    &FunctionCallArgsDeltaEvent {
+                        kind: "response.function_call_arguments.delta",
+                        item_id: &stream.item_id,
+                        output_index: stream.output_index,
+                        delta,
+                    },
+                ) {
+                    events.push(encoded);
+                }
                 stream.sent_bytes = block.delta_input_json.len();
             }
         }

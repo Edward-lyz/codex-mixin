@@ -4,9 +4,10 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, DynamicImage, GenericImageView, ImageEncoder, ImageReader, Rgb, RgbImage};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::Semaphore;
 
 use crate::error::GatewayError;
@@ -15,10 +16,13 @@ const MAX_VISION_DIM: u32 = 1568;
 const FALLBACK_VISION_DIM: u32 = 768;
 const MAX_DECODE_PIXELS: u64 = 50_000_000;
 const MAX_CONCURRENT_IMAGE_NORMALIZATIONS: usize = 2;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 64;
+const MAX_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const TOOL_IMAGE_PLACEHOLDER: &str = "[tool image omitted from replay to preserve prompt cache]";
 
 static IMAGE_NORMALIZATION_PERMITS: Semaphore =
     Semaphore::const_new(MAX_CONCURRENT_IMAGE_NORMALIZATIONS);
+static IMAGE_NORMALIZATION_CACHE: OnceLock<Mutex<ImageNormCache>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImageNormalizationStats {
@@ -27,15 +31,346 @@ pub(crate) struct ImageNormalizationStats {
     pub saved_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ImageCompressionProfile {
     Primary,
     PayloadFallback,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ImageCacheKey {
+    sha256: [u8; 32],
+    media_type: String,
+    profile: ImageCompressionProfile,
+}
+
+struct ImageCacheEntry {
+    normalized: Option<String>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ImageNormCache {
+    entries: HashMap<ImageCacheKey, ImageCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl ImageNormCache {
+    fn get(&mut self, key: &ImageCacheKey) -> Option<Option<String>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.normalized.clone())
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, normalized: Option<String>) {
+        let entry_bytes = normalized.as_ref().map_or(0, String::len) + key.media_type.len() + 64;
+        if entry_bytes > MAX_IMAGE_CACHE_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_IMAGE_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(entry_bytes) > MAX_IMAGE_CACHE_BYTES)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(
+            key,
+            ImageCacheEntry {
+                normalized,
+                bytes: entry_bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+fn image_cache() -> &'static Mutex<ImageNormCache> {
+    IMAGE_NORMALIZATION_CACHE.get_or_init(|| Mutex::new(ImageNormCache::default()))
+}
+
+fn image_cache_key(
+    media_type: &str,
+    data: &str,
+    profile: ImageCompressionProfile,
+) -> ImageCacheKey {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data.as_bytes());
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(digest.as_ref());
+    ImageCacheKey {
+        sha256,
+        media_type: media_type.to_owned(),
+        profile,
+    }
+}
+
+fn lookup_cached_image(
+    media_type: &str,
+    data: &str,
+    profile: ImageCompressionProfile,
+) -> Option<Option<String>> {
+    let key = image_cache_key(media_type, data, profile);
+    image_cache().lock().ok()?.get(&key)
+}
+
+fn normalize_cached_data_image(
+    media_type: &str,
+    data: &str,
+    profile: ImageCompressionProfile,
+    invalid_base64_message: &'static str,
+) -> Result<Option<String>, GatewayError> {
+    let key = image_cache_key(media_type, data, profile);
+    if let Ok(mut cache) = image_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Ok(hit);
+    }
+    let raw = match STANDARD.decode(data) {
+        Ok(raw) => raw,
+        Err(error) => {
+            tracing::warn!(%error, "{invalid_base64_message}");
+            return Ok(None);
+        }
+    };
+    let normalized = normalize_image_bytes(media_type, &raw, profile)?;
+    if let Ok(mut cache) = image_cache().lock() {
+        cache.insert(key, normalized.clone());
+    }
+    Ok(normalized)
+}
+
+fn collect_cached_part_replacements(
+    parts: &[Value],
+    profile: ImageCompressionProfile,
+    item_index: usize,
+    is_tool_output: bool,
+    replacements: &mut Vec<(usize, usize, bool, String, usize)>,
+) -> bool {
+    for (part_index, part) in parts.iter().enumerate() {
+        if part.get("type").and_then(Value::as_str) != Some("input_image") {
+            continue;
+        }
+        let Some(image_url) = part.get("image_url").and_then(image_url_str) else {
+            continue;
+        };
+        let Some((media_type, data)) = data_image_url_parts(image_url) else {
+            continue;
+        };
+        let Some(cached) = lookup_cached_image(media_type, data, profile) else {
+            return false;
+        };
+        if let Some(normalized) = cached
+            && (!is_tool_output || normalized != image_url)
+        {
+            let saved = image_url.len().saturating_sub(normalized.len());
+            replacements.push((item_index, part_index, is_tool_output, normalized, saved));
+        }
+    }
+    true
+}
+
+/// Attempts single-pass inline normalization using only cache hits and
+/// marker replacements. Returns `None` if any image misses the cache or key
+/// canonicalization is required so CPU-heavy work stays on the blocking pool.
+fn try_normalize_provider_images_inline(
+    body: &mut Value,
+    profile: ImageCompressionProfile,
+    canonicalize: bool,
+) -> Option<ImageNormalizationStats> {
+    if canonicalize && !json_object_order_is_stable() {
+        return None;
+    }
+    let input = body.get("input").and_then(Value::as_array)?;
+    let fresh_outputs = trailing_tool_output_run(input);
+    let mut replacements = Vec::new();
+    let mut stale_tool_indices = Vec::new();
+    for (index, item) in input.iter().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                if let Some(parts) = item.get("content").and_then(Value::as_array)
+                    && !collect_cached_part_replacements(
+                        parts,
+                        profile,
+                        index,
+                        false,
+                        &mut replacements,
+                    )
+                {
+                    return None;
+                }
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if !fresh_outputs.contains(&index) {
+                    stale_tool_indices.push(index);
+                } else if let Some(parts) = item.get("output").and_then(Value::as_array)
+                    && !collect_cached_part_replacements(
+                        parts,
+                        profile,
+                        index,
+                        true,
+                        &mut replacements,
+                    )
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut stats = ImageNormalizationStats::default();
+    if replacements.is_empty() && stale_tool_indices.is_empty() {
+        return Some(stats);
+    }
+    let input_mut = body.get_mut("input").and_then(Value::as_array_mut)?;
+    for index in stale_tool_indices {
+        replace_tool_output_images(&mut input_mut[index], &mut stats);
+    }
+    for (item_index, part_index, is_tool_output, normalized, saved) in replacements {
+        let field = if is_tool_output { "output" } else { "content" };
+        if let Some(parts) = input_mut[item_index]
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            && let Some(part) = parts.get_mut(part_index)
+            && let Some(image_url) = part.get_mut("image_url")
+        {
+            match image_url {
+                Value::String(url) => *url = normalized,
+                Value::Object(object) => {
+                    object.insert("url".to_owned(), Value::String(normalized));
+                }
+                _ => {}
+            }
+            stats.normalized_images += 1;
+            stats.saved_bytes += saved;
+        }
+    }
+    Some(stats)
+}
+
+fn collect_anthropic_cached_hits(
+    value: &Value,
+    profile: ImageCompressionProfile,
+    hits: &mut Vec<Option<String>>,
+) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .all(|item| collect_anthropic_cached_hits(item, profile, hits)),
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(source) = object.get("source").and_then(Value::as_object)
+                && source.get("type").and_then(Value::as_str) == Some("base64")
+            {
+                let Some(media_type) = source.get("media_type").and_then(Value::as_str) else {
+                    return true;
+                };
+                let Some(data) = source.get("data").and_then(Value::as_str) else {
+                    return true;
+                };
+                let Some(cached) = lookup_cached_image(media_type, data, profile) else {
+                    return false;
+                };
+                hits.push(cached);
+                return true;
+            }
+            object
+                .values()
+                .all(|nested| collect_anthropic_cached_hits(nested, profile, hits))
+        }
+        _ => true,
+    }
+}
+
+fn apply_anthropic_cached_hits(
+    value: &mut Value,
+    hits: &mut std::vec::IntoIter<Option<String>>,
+    stats: &mut ImageNormalizationStats,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                apply_anthropic_cached_hits(item, hits, stats);
+            }
+        }
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
+                && source.get("type").and_then(Value::as_str) == Some("base64")
+            {
+                let has_media_and_data = source.get("media_type").and_then(Value::as_str).is_some()
+                    && source.get("data").and_then(Value::as_str).is_some();
+                if has_media_and_data
+                    && let Some(Some(normalized)) = hits.next()
+                    && let Some((normalized_media_type, normalized_data)) =
+                        data_image_url_parts(&normalized)
+                {
+                    let original_len = source
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map_or(0, str::len);
+                    stats.normalized_images += 1;
+                    stats.saved_bytes += original_len.saturating_sub(normalized_data.len());
+                    source.insert(
+                        "media_type".to_owned(),
+                        Value::String(normalized_media_type.to_owned()),
+                    );
+                    source.insert("data".to_owned(), Value::String(normalized_data.to_owned()));
+                }
+                return;
+            }
+            for nested in object.values_mut() {
+                apply_anthropic_cached_hits(nested, hits, stats);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Attempts cache-only inline Anthropic image normalization without decoding
+/// on the async worker. Returns `None` if any image misses the cache.
+fn try_normalize_anthropic_images_inline(
+    value: &mut Value,
+    profile: ImageCompressionProfile,
+) -> Option<ImageNormalizationStats> {
+    let mut hits = Vec::new();
+    if !collect_anthropic_cached_hits(value, profile, &mut hits) {
+        return None;
+    }
+    let mut stats = ImageNormalizationStats::default();
+    if hits.iter().any(Option::is_some) {
+        apply_anthropic_cached_hits(value, &mut hits.into_iter(), &mut stats);
+    }
+    Some(stats)
+}
+
 pub(crate) async fn normalize_provider_images_blocking(
     mut value: Value,
 ) -> Result<(Value, ImageNormalizationStats), GatewayError> {
+    if value.get("input").and_then(Value::as_array).is_none() && json_object_order_is_stable() {
+        return Ok((value, ImageNormalizationStats::default()));
+    }
+    if let Some(stats) =
+        try_normalize_provider_images_inline(&mut value, ImageCompressionProfile::Primary, true)
+    {
+        return Ok((value, stats));
+    }
     run_image_work(move || {
         canonicalize_provider_json(&mut value);
         let stats =
@@ -48,6 +383,16 @@ pub(crate) async fn normalize_provider_images_blocking(
 pub(crate) async fn normalize_provider_images_for_fallback(
     mut value: Value,
 ) -> Result<(Value, ImageNormalizationStats), GatewayError> {
+    if value.get("input").and_then(Value::as_array).is_none() {
+        return Ok((value, ImageNormalizationStats::default()));
+    }
+    if let Some(stats) = try_normalize_provider_images_inline(
+        &mut value,
+        ImageCompressionProfile::PayloadFallback,
+        false,
+    ) {
+        return Ok((value, stats));
+    }
     run_image_work(move || {
         let stats = normalize_provider_images_with_profile(
             &mut value,
@@ -62,6 +407,9 @@ pub(crate) async fn normalize_anthropic_images_blocking(
     mut value: Value,
     profile: ImageCompressionProfile,
 ) -> Result<(Value, ImageNormalizationStats), GatewayError> {
+    if let Some(stats) = try_normalize_anthropic_images_inline(&mut value, profile) {
+        return Ok((value, stats));
+    }
     run_image_work(move || {
         let mut stats = ImageNormalizationStats::default();
         normalize_anthropic_images(&mut value, profile, &mut stats)?;
@@ -249,14 +597,13 @@ fn normalize_tool_output_images(
         let Some((media_type, data)) = data_image_url_parts(image_url) else {
             continue;
         };
-        let raw = match STANDARD.decode(data) {
-            Ok(raw) => raw,
-            Err(error) => {
-                tracing::warn!(%error, "input image is not valid base64; forwarding it unchanged");
-                continue;
-            }
-        };
-        let Some(normalized) = normalize_image_bytes(media_type, &raw, profile)? else {
+        let Some(normalized) = normalize_cached_data_image(
+            media_type,
+            data,
+            profile,
+            "input image is not valid base64; forwarding it unchanged",
+        )?
+        else {
             continue;
         };
         if normalized != image_url {
@@ -344,14 +691,13 @@ fn normalize_image_part(
     let Some((media_type, data)) = data_image_url_parts(original_url) else {
         return Ok(());
     };
-    let raw = match STANDARD.decode(data) {
-        Ok(raw) => raw,
-        Err(error) => {
-            tracing::warn!(%error, "input image is not valid base64; forwarding it unchanged");
-            return Ok(());
-        }
-    };
-    let Some(normalized) = normalize_image_bytes(media_type, &raw, profile)? else {
+    let Some(normalized) = normalize_cached_data_image(
+        media_type,
+        data,
+        profile,
+        "input image is not valid base64; forwarding it unchanged",
+    )?
+    else {
         return Ok(());
     };
     stats.normalized_images += 1;
@@ -390,29 +736,23 @@ fn normalize_anthropic_images(
                     .get("data")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if let (Some(media_type), Some(data)) = (media_type, data) {
-                    let raw = match STANDARD.decode(&data) {
-                        Ok(raw) => raw,
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "Anthropic image is not valid base64; forwarding it unchanged"
-                            );
-                            return Ok(());
-                        }
-                    };
-                    if let Some(normalized) = normalize_image_bytes(&media_type, &raw, profile)?
-                        && let Some((normalized_media_type, normalized_data)) =
-                            data_image_url_parts(&normalized)
-                    {
-                        stats.normalized_images += 1;
-                        stats.saved_bytes += data.len().saturating_sub(normalized_data.len());
-                        source.insert(
-                            "media_type".to_owned(),
-                            Value::String(normalized_media_type.to_owned()),
-                        );
-                        source.insert("data".to_owned(), Value::String(normalized_data.to_owned()));
-                    }
+                if let (Some(media_type), Some(data)) = (media_type, data)
+                    && let Some(normalized) = normalize_cached_data_image(
+                        &media_type,
+                        &data,
+                        profile,
+                        "Anthropic image is not valid base64; forwarding it unchanged",
+                    )?
+                    && let Some((normalized_media_type, normalized_data)) =
+                        data_image_url_parts(&normalized)
+                {
+                    stats.normalized_images += 1;
+                    stats.saved_bytes += data.len().saturating_sub(normalized_data.len());
+                    source.insert(
+                        "media_type".to_owned(),
+                        Value::String(normalized_media_type.to_owned()),
+                    );
+                    source.insert("data".to_owned(), Value::String(normalized_data.to_owned()));
                 }
                 return Ok(());
             }
@@ -615,6 +955,30 @@ fn image_has_transparency(image: &DynamicImage) -> bool {
 }
 
 fn flatten_onto_white(image: &DynamicImage) -> RgbImage {
+    match image {
+        DynamicImage::ImageRgb8(rgb) => rgb.clone(),
+        DynamicImage::ImageRgba8(rgba) => {
+            let (width, height) = rgba.dimensions();
+            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for pixel in rgba.as_raw().as_chunks::<4>().0 {
+                let alpha = u16::from(pixel[3]);
+                if alpha == 255 {
+                    out.extend_from_slice(&pixel[..3]);
+                } else {
+                    let inv = 255 * (255 - alpha) + 127;
+                    out.push(((u16::from(pixel[0]) * alpha + inv) / 255) as u8);
+                    out.push(((u16::from(pixel[1]) * alpha + inv) / 255) as u8);
+                    out.push(((u16::from(pixel[2]) * alpha + inv) / 255) as u8);
+                }
+            }
+            RgbImage::from_raw(width, height, out)
+                .unwrap_or_else(|| flatten_onto_white_generic(image))
+        }
+        _ => flatten_onto_white_generic(image),
+    }
+}
+
+fn flatten_onto_white_generic(image: &DynamicImage) -> RgbImage {
     RgbImage::from_fn(image.width(), image.height(), |x, y| {
         let pixel = image.get_pixel(x, y);
         let alpha = u16::from(pixel[3]);

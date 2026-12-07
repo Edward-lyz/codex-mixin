@@ -293,49 +293,46 @@ struct SnapshotQuery {
     usage: UsageRange,
 }
 
+static INTERFACE_CACHE: tokio::sync::OnceCell<Value> = tokio::sync::OnceCell::const_new();
+
+async fn cached_interface() -> Result<Value, CliFailure> {
+    INTERFACE_CACHE
+        .get_or_try_init(|| run_json(&["interface", "--json"]))
+        .await
+        .cloned()
+}
+
 async fn snapshot(
     State(state): State<Shared>,
     Query(query): Query<SnapshotQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let status = run_json(&["info", "--json"]).await?;
+    let (status, providers, benchmark, usage, models, interface) = tokio::join!(
+        run_json(&["info", "--json"]),
+        run_json(&["providers", "list", "--json"]),
+        run_json(&["benchmark", "status"]),
+        run_json(query.usage.args()),
+        run_json(&["fusion", "models", "--json"]),
+        cached_interface(),
+    );
+    let status = status?;
+    let providers = providers?;
+    let interface = interface?;
     let configured = status
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let running = status.get("gateway").and_then(Value::as_str) == Some("running");
-    let providers = run_json(&["providers", "list", "--json"]);
-    let benchmark = async {
-        if running {
-            run_json(&["benchmark", "status"])
-                .await
-                .map(|document| document.get("snapshot").cloned().unwrap_or(Value::Null))
-        } else {
-            Ok(Value::Null)
-        }
+    let benchmark = if running {
+        benchmark?.get("snapshot").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
     };
-    let usage = async {
-        if running {
-            run_json(query.usage.args()).await
-        } else {
-            Ok(json!([]))
-        }
+    let usage = if running { usage? } else { json!([]) };
+    let models = if configured {
+        models?.get("models").cloned().unwrap_or_else(|| json!([]))
+    } else {
+        json!([])
     };
-    let models = async {
-        if configured {
-            run_json(&["fusion", "models", "--json"])
-                .await
-                .map(|document| document.get("models").cloned().unwrap_or(json!([])))
-        } else {
-            Ok(json!([]))
-        }
-    };
-    let (providers, benchmark, usage, models, interface) = tokio::try_join!(
-        providers,
-        benchmark,
-        usage,
-        models,
-        run_json(&["interface", "--json"])
-    )?;
     let refreshed_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())

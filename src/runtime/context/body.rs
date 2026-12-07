@@ -1,4 +1,5 @@
 //! Lossless SQLite body encoding. This never changes model-facing JSON.
+use std::cell::RefCell;
 use std::io::Read;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,6 +8,33 @@ use serde::Deserialize;
 
 const MIN_COMPRESSION_BYTES: usize = 256;
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+thread_local! {
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+fn decompress_zstd(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let bulk = ZSTD_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Decompressor::new().ok();
+        }
+        slot.as_mut()
+            .map(|decompressor| decompressor.decompress(compressed, limit))
+    });
+    if let Some(Ok(raw)) = bulk {
+        return Ok(raw);
+    }
+    let decoder =
+        zstd::stream::read::Decoder::new(compressed).context("open compressed context body")?;
+    let mut raw = Vec::with_capacity(limit.min(64 * 1024));
+    decoder
+        .take(limit as u64 + 1)
+        .read_to_end(&mut raw)
+        .context("decode compressed context body")?;
+    Ok(raw)
+}
 
 pub(super) struct EncodedBody {
     pub payload: Value,
@@ -74,13 +102,7 @@ pub(super) fn decode(
                 limit > 0 && limit <= MAX_BODY_BYTES,
                 "invalid compressed context body length"
             );
-            let decoder = zstd::stream::read::Decoder::new(compressed.as_slice())
-                .context("open compressed context body")?;
-            let mut raw = Vec::with_capacity(limit.min(64 * 1024));
-            decoder
-                .take(limit as u64 + 1)
-                .read_to_end(&mut raw)
-                .context("decode compressed context body")?;
+            let raw = decompress_zstd(compressed.as_slice(), limit)?;
             ensure!(raw.len() == limit, "context body length mismatch");
             String::from_utf8(raw).context("context body is not UTF-8")?
         }

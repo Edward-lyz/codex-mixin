@@ -345,18 +345,32 @@ impl MapperState {
     }
 
     pub(super) fn text_delta(&mut self, delta: &str) -> Vec<Bytes> {
+        #[derive(serde::Serialize)]
+        struct OutputTextDeltaEvent<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            item_id: &'a str,
+            output_index: usize,
+            content_index: usize,
+            delta: &'a str,
+        }
         let mut events = self.start_text();
         let Some(block) = self.current_text.as_mut() else {
             return events;
         };
         block.text.push_str(delta);
-        events.push(
-            encode_event(
-                "response.output_text.delta",
-                &json!({"type":"response.output_text.delta","item_id":block.item_id,"output_index":block.output_index,"content_index":0,"delta":delta}),
-            )
-            .unwrap(),
-        );
+        if let Ok(encoded) = encode_event(
+            "response.output_text.delta",
+            &OutputTextDeltaEvent {
+                kind: "response.output_text.delta",
+                item_id: &block.item_id,
+                output_index: block.output_index,
+                content_index: 0,
+                delta,
+            },
+        ) {
+            events.push(encoded);
+        }
         events
     }
 

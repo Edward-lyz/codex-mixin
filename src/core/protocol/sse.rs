@@ -17,30 +17,24 @@ pub struct SseDecoder {
 
 impl SseDecoder {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-        let mut event_start = 0;
-        let mut cursor = self.scan_from.min(self.buffer.len());
-        while cursor < self.buffer.len() {
-            let Some(relative_break) = memchr(b'\n', &self.buffer[cursor..]) else {
-                break;
-            };
-            let first_break = cursor + relative_break;
-            let second_break_start = first_break + 1;
-            let Some(second_break_len) = line_break_len(&self.buffer, second_break_start) else {
-                cursor = second_break_start;
-                continue;
-            };
-            if let Some(event) = parse_event(&self.buffer[event_start..first_break]) {
-                events.push(event);
+        if self.buffer.is_empty() {
+            if chunk.is_empty() {
+                return events;
             }
-            let event_end = second_break_start + second_break_len;
-            event_start = event_end;
-            cursor = event_end;
+            let consumed = scan_sse_events(chunk, 0, &mut events);
+            if consumed < chunk.len() {
+                self.buffer.extend_from_slice(&chunk[consumed..]);
+            }
+            self.scan_from = self.buffer.len().saturating_sub(3);
+            return events;
         }
-        if event_start > 0 {
-            self.buffer.copy_within(event_start.., 0);
-            self.buffer.truncate(self.buffer.len() - event_start);
+        self.buffer.extend_from_slice(chunk);
+        let scan_from = self.scan_from.min(self.buffer.len());
+        let consumed = scan_sse_events(&self.buffer, scan_from, &mut events);
+        if consumed > 0 {
+            self.buffer.copy_within(consumed.., 0);
+            self.buffer.truncate(self.buffer.len() - consumed);
         }
         self.scan_from = self.buffer.len().saturating_sub(3);
         events
@@ -49,6 +43,29 @@ impl SseDecoder {
     pub fn remaining(&self) -> &[u8] {
         &self.buffer
     }
+}
+
+fn scan_sse_events(buf: &[u8], scan_from: usize, events: &mut Vec<SseEvent>) -> usize {
+    let mut event_start = 0;
+    let mut cursor = scan_from;
+    while cursor < buf.len() {
+        let Some(relative_break) = memchr(b'\n', &buf[cursor..]) else {
+            break;
+        };
+        let first_break = cursor + relative_break;
+        let second_break_start = first_break + 1;
+        let Some(second_break_len) = line_break_len(buf, second_break_start) else {
+            cursor = second_break_start;
+            continue;
+        };
+        if let Some(event) = parse_event(&buf[event_start..first_break]) {
+            events.push(event);
+        }
+        let event_end = second_break_start + second_break_len;
+        event_start = event_end;
+        cursor = event_end;
+    }
+    event_start
 }
 
 pub fn encode_event<T: Serialize>(event: &str, data: &T) -> Result<Bytes, serde_json::Error> {

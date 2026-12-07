@@ -662,12 +662,13 @@ async fn stream_openai_responses(
         CacheShape::from_openai_responses(body),
     );
     let request_body = std::mem::take(body);
-    let wire_body = if official_native.is_some() {
-        crate::upstream::normalize_official_responses_body(request_body.clone())?
+    let (mut request_body, wire_body) = if official_native.is_some() {
+        let normalized = crate::upstream::normalize_official_responses_body(request_body.clone())?;
+        (Some(request_body), normalized)
     } else {
-        request_body.clone()
+        (None, request_body)
     };
-    let (upstream, _) = executor
+    let (upstream, returned_wire_body) = executor
         .upstream
         .send_provider_json_retaining(
             provider,
@@ -675,7 +676,7 @@ async fn stream_openai_responses(
             upstream_model_id,
             routing.map(|routing| routing.hash_key.as_str()),
             official_native.as_ref().or(managed_native.as_ref()),
-            wire_body.clone(),
+            wire_body,
         )
         .await
         .inspect_err(|error| {
@@ -687,7 +688,7 @@ async fn stream_openai_responses(
                 "provider responses request failed before receiving a response"
             );
         })?;
-    let mut request_body = request_body;
+    let mut wire_body = returned_wire_body;
     let upstream = if upstream.status() == reqwest::StatusCode::BAD_REQUEST
         && (wire_policy.retry_without_opaque_history || official_native.is_some())
     {
@@ -702,7 +703,11 @@ async fn stream_openai_responses(
         // every turn.
         let mut retry_body = Value::Null;
         let dropped = if error_text.contains(INVALID_ENCRYPTED_CONTENT) {
-            retry_body = wire_body.clone();
+            retry_body = if request_body.is_some() {
+                std::mem::take(&mut wire_body)
+            } else {
+                wire_body.clone()
+            };
             drop_opaque_history(&mut retry_body)
         } else {
             0
@@ -736,6 +741,7 @@ async fn stream_openai_responses(
     } else {
         Ok(upstream)
     };
+    let mut request_body = request_body.take().unwrap_or(wire_body);
     restore_reasoning(&mut request_body, saved_reasoning);
     crate::protocol::convert::collaboration::restore_request(
         &mut request_body,

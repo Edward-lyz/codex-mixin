@@ -28,15 +28,29 @@ impl MapperState {
             });
         }
         if let Some(block) = &mut self.chat_reasoning {
+            #[derive(serde::Serialize)]
+            struct ReasoningTextDeltaEvent<'a> {
+                #[serde(rename = "type")]
+                kind: &'static str,
+                item_id: &'a str,
+                output_index: usize,
+                content_index: usize,
+                delta: &'a str,
+            }
             block.text.push_str(delta);
             // Chat reasoning_content is raw text, not a generated summary.
-            events.push(chat_event(
+            if let Ok(encoded) = encode_event(
                 "response.reasoning_text.delta",
-                json!({
-                    "type":"response.reasoning_text.delta","item_id":block.item_id,
-                    "output_index":block.output_index,"content_index":0,"delta":delta
-                }),
-            ));
+                &ReasoningTextDeltaEvent {
+                    kind: "response.reasoning_text.delta",
+                    item_id: &block.item_id,
+                    output_index: block.output_index,
+                    content_index: 0,
+                    delta,
+                },
+            ) {
+                events.push(encoded);
+            }
         }
         events
     }

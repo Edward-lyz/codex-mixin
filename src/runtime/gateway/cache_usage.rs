@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::provider::{ModelPrices, ProviderPreset};
 use crate::usage::{
-    PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, USAGE_DB_WRITE, UsageSeriesBucket,
-    UsageSeriesWindow,
+    PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, UsageAggregateWrite, UsageSeriesBucket,
+    UsageSeriesWindow, enqueue_usage_aggregate, enqueue_usage_failure, ensure_usage_tables,
+    flush_usage_writer,
 };
 
 const MAX_RECORDED_TTFT_MICROS: u64 = 50_000_000;
@@ -69,99 +70,11 @@ fn current_unix_day() -> anyhow::Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400)
 }
 
-fn ensure_timing_columns(connection: &Connection, table: &str) -> anyhow::Result<()> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    for (column, definition) in [
-        ("timing_sample_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("total_ttft_micros", "INTEGER NOT NULL DEFAULT 0"),
-        ("total_generation_micros", "INTEGER NOT NULL DEFAULT 0"),
-        ("timed_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
-        ("total_output_tps", "REAL NOT NULL DEFAULT 0"),
-        ("tps_sample_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("error_count", "INTEGER NOT NULL DEFAULT 0"),
-        // NULL marks counters recorded before pricing: see price_legacy_rows.
-        ("estimated_cost_usd", "REAL"),
-        ("unpriced_request_count", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !columns.iter().any(|existing| existing == column)
-            && let Err(error) = connection.execute(
-                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-                [],
-            )
-            && !column_exists(connection, table, column)?
-        {
-            return Err(error.into());
-        }
-    }
-    Ok(())
-}
-
-/// Another connection may add the same column between our check and ALTER;
-/// the migration succeeded if the column is there afterwards.
-fn column_exists(connection: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let found = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|existing| existing == column);
-    Ok(found)
-}
-
 fn load_persisted_usage(path: &Path) -> anyhow::Result<TokenUsageState> {
+    flush_usage_writer();
     let connection = Connection::open(path)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS token_usage (
-            provider_id TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            request_count INTEGER NOT NULL,
-            input_tokens INTEGER NOT NULL,
-            cache_read_tokens INTEGER NOT NULL,
-            cache_creation_tokens INTEGER NOT NULL,
-            output_tokens INTEGER NOT NULL,
-            observed_cache_read_tokens INTEGER NOT NULL,
-            observed_uncached_input_tokens INTEGER NOT NULL,
-            timing_sample_count INTEGER NOT NULL DEFAULT 0,
-            total_ttft_micros INTEGER NOT NULL DEFAULT 0,
-            total_generation_micros INTEGER NOT NULL DEFAULT 0,
-            timed_output_tokens INTEGER NOT NULL DEFAULT 0,
-            total_output_tps REAL NOT NULL DEFAULT 0,
-            tps_sample_count INTEGER NOT NULL DEFAULT 0,
-            error_count INTEGER NOT NULL DEFAULT 0,
-            estimated_cost_usd REAL,
-            unpriced_request_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (provider_id, model_id)
-        );
-        CREATE TABLE IF NOT EXISTS token_usage_daily (
-            day INTEGER NOT NULL,
-            provider_id TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            request_count INTEGER NOT NULL,
-            input_tokens INTEGER NOT NULL,
-            cache_read_tokens INTEGER NOT NULL,
-            cache_creation_tokens INTEGER NOT NULL,
-            output_tokens INTEGER NOT NULL,
-            observed_cache_read_tokens INTEGER NOT NULL,
-            observed_uncached_input_tokens INTEGER NOT NULL,
-            timing_sample_count INTEGER NOT NULL DEFAULT 0,
-            total_ttft_micros INTEGER NOT NULL DEFAULT 0,
-            total_generation_micros INTEGER NOT NULL DEFAULT 0,
-            timed_output_tokens INTEGER NOT NULL DEFAULT 0,
-            total_output_tps REAL NOT NULL DEFAULT 0,
-            tps_sample_count INTEGER NOT NULL DEFAULT 0,
-            error_count INTEGER NOT NULL DEFAULT 0,
-            estimated_cost_usd REAL,
-            unpriced_request_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, provider_id, model_id)
-        )",
-    )?;
-    ensure_timing_columns(&connection, "token_usage")?;
-    ensure_timing_columns(&connection, "token_usage_daily")?;
+    ensure_usage_tables(&connection)?;
     let mut statement = connection.prepare(
         "SELECT provider_id, model_id, request_count, input_tokens, cache_read_tokens,
                 cache_creation_tokens, output_tokens, observed_cache_read_tokens,
@@ -392,232 +305,6 @@ fn price_legacy_rows(
     transaction.commit().map_err(Into::into)
 }
 
-/// Creates or upgrades the aggregate tables on the shared writer connection.
-fn ensure_usage_tables(connection: &Connection) -> anyhow::Result<()> {
-    connection.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         CREATE TABLE IF NOT EXISTS token_usage (
-            provider_id TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            request_count INTEGER NOT NULL,
-            input_tokens INTEGER NOT NULL,
-            cache_read_tokens INTEGER NOT NULL,
-            cache_creation_tokens INTEGER NOT NULL,
-            output_tokens INTEGER NOT NULL,
-            observed_cache_read_tokens INTEGER NOT NULL,
-            observed_uncached_input_tokens INTEGER NOT NULL,
-            timing_sample_count INTEGER NOT NULL DEFAULT 0,
-            total_ttft_micros INTEGER NOT NULL DEFAULT 0,
-            total_generation_micros INTEGER NOT NULL DEFAULT 0,
-            timed_output_tokens INTEGER NOT NULL DEFAULT 0,
-            total_output_tps REAL NOT NULL DEFAULT 0,
-            tps_sample_count INTEGER NOT NULL DEFAULT 0,
-            error_count INTEGER NOT NULL DEFAULT 0,
-            estimated_cost_usd REAL,
-            unpriced_request_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (provider_id, model_id)
-         );
-         CREATE TABLE IF NOT EXISTS token_usage_daily (
-            day INTEGER NOT NULL,
-            provider_id TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            request_count INTEGER NOT NULL,
-            input_tokens INTEGER NOT NULL,
-            cache_read_tokens INTEGER NOT NULL,
-            cache_creation_tokens INTEGER NOT NULL,
-            output_tokens INTEGER NOT NULL,
-            observed_cache_read_tokens INTEGER NOT NULL,
-            observed_uncached_input_tokens INTEGER NOT NULL,
-            timing_sample_count INTEGER NOT NULL DEFAULT 0,
-            total_ttft_micros INTEGER NOT NULL DEFAULT 0,
-            total_generation_micros INTEGER NOT NULL DEFAULT 0,
-            timed_output_tokens INTEGER NOT NULL DEFAULT 0,
-            total_output_tps REAL NOT NULL DEFAULT 0,
-            tps_sample_count INTEGER NOT NULL DEFAULT 0,
-            error_count INTEGER NOT NULL DEFAULT 0,
-            estimated_cost_usd REAL,
-            unpriced_request_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, provider_id, model_id)
-         )",
-    )?;
-    ensure_timing_columns(connection, "token_usage")?;
-    ensure_timing_columns(connection, "token_usage_daily")?;
-    Ok(())
-}
-
-fn persist_usage_delta(
-    path: &Path,
-    provider_id: &str,
-    model_id: &str,
-    usage: &UpstreamCacheUsage,
-    cost: Option<f64>,
-) -> anyhow::Result<()> {
-    let mut write = USAGE_DB_WRITE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if write.as_ref().is_none_or(|(current, _)| current != path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        *write = Some((path.to_path_buf(), Connection::open(path)?));
-    }
-    let Some((_, connection)) = write.as_mut() else {
-        anyhow::bail!("usage database connection is unavailable");
-    };
-    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    ensure_usage_tables(connection)?;
-    let day = current_unix_day()?;
-    let transaction = connection.transaction()?;
-    let timing_recorded = is_representative_timing_sample(usage);
-    let output_tps = match (usage.output_tokens, usage.generation_micros) {
-        (Some(tokens), Some(micros)) if timing_recorded && micros > 0 => {
-            tokens as f64 * 1_000_000.0 / micros as f64
-        }
-        _ => 0.0,
-    };
-    let values = params![
-        provider_id,
-        model_id,
-        1_u64,
-        usage.input_tokens.unwrap_or(0),
-        usage.cache_read_tokens.unwrap_or(0),
-        usage.cache_creation_tokens.unwrap_or(0),
-        usage.output_tokens.unwrap_or(0),
-        usage.cache_read_tokens.unwrap_or(0),
-        usage
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_add(usage.cache_creation_tokens.unwrap_or(0)),
-        u64::from(timing_recorded),
-        usage.ttft_micros.unwrap_or(0),
-        usage.generation_micros.unwrap_or(0),
-        usage.output_tokens.filter(|_| timing_recorded).unwrap_or(0),
-        output_tps,
-        u64::from(output_tps > 0.0),
-        cost,
-        u64::from(cost.is_none()),
-    ];
-    transaction.execute(
-        "INSERT INTO token_usage (
-            provider_id, model_id, request_count, input_tokens, cache_read_tokens,
-            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
-            observed_uncached_input_tokens, timing_sample_count, total_ttft_micros,
-            total_generation_micros, timed_output_tokens, total_output_tps, tps_sample_count,
-            estimated_cost_usd, unpriced_request_count
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-         ON CONFLICT(provider_id, model_id) DO UPDATE SET
-            request_count = token_usage.request_count + excluded.request_count,
-            input_tokens = token_usage.input_tokens + excluded.input_tokens,
-            cache_read_tokens = token_usage.cache_read_tokens + excluded.cache_read_tokens,
-            cache_creation_tokens = token_usage.cache_creation_tokens + excluded.cache_creation_tokens,
-            output_tokens = token_usage.output_tokens + excluded.output_tokens,
-            observed_cache_read_tokens = token_usage.observed_cache_read_tokens + excluded.observed_cache_read_tokens,
-            observed_uncached_input_tokens = token_usage.observed_uncached_input_tokens + excluded.observed_uncached_input_tokens,
-            timing_sample_count = token_usage.timing_sample_count + excluded.timing_sample_count,
-            total_ttft_micros = token_usage.total_ttft_micros + excluded.total_ttft_micros,
-            total_generation_micros = token_usage.total_generation_micros + excluded.total_generation_micros,
-            timed_output_tokens = token_usage.timed_output_tokens + excluded.timed_output_tokens,
-            total_output_tps = token_usage.total_output_tps + excluded.total_output_tps,
-            tps_sample_count = token_usage.tps_sample_count + excluded.tps_sample_count,
-            estimated_cost_usd = CASE WHEN excluded.estimated_cost_usd IS NULL
-                THEN token_usage.estimated_cost_usd
-                ELSE COALESCE(token_usage.estimated_cost_usd, 0) + excluded.estimated_cost_usd END,
-            unpriced_request_count = token_usage.unpriced_request_count + excluded.unpriced_request_count",
-        values,
-    )?;
-    transaction.execute(
-        "INSERT INTO token_usage_daily (
-            day, provider_id, model_id, request_count, input_tokens, cache_read_tokens,
-            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
-            observed_uncached_input_tokens, timing_sample_count, total_ttft_micros,
-            total_generation_micros, timed_output_tokens, total_output_tps, tps_sample_count,
-            estimated_cost_usd, unpriced_request_count
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-         ON CONFLICT(day, provider_id, model_id) DO UPDATE SET
-            request_count = token_usage_daily.request_count + excluded.request_count,
-            input_tokens = token_usage_daily.input_tokens + excluded.input_tokens,
-            cache_read_tokens = token_usage_daily.cache_read_tokens + excluded.cache_read_tokens,
-            cache_creation_tokens = token_usage_daily.cache_creation_tokens + excluded.cache_creation_tokens,
-            output_tokens = token_usage_daily.output_tokens + excluded.output_tokens,
-            observed_cache_read_tokens = token_usage_daily.observed_cache_read_tokens + excluded.observed_cache_read_tokens,
-            observed_uncached_input_tokens = token_usage_daily.observed_uncached_input_tokens + excluded.observed_uncached_input_tokens,
-            timing_sample_count = token_usage_daily.timing_sample_count + excluded.timing_sample_count,
-            total_ttft_micros = token_usage_daily.total_ttft_micros + excluded.total_ttft_micros,
-            total_generation_micros = token_usage_daily.total_generation_micros + excluded.total_generation_micros,
-            timed_output_tokens = token_usage_daily.timed_output_tokens + excluded.timed_output_tokens,
-            total_output_tps = token_usage_daily.total_output_tps + excluded.total_output_tps,
-            tps_sample_count = token_usage_daily.tps_sample_count + excluded.tps_sample_count,
-            estimated_cost_usd = CASE WHEN excluded.estimated_cost_usd IS NULL
-                THEN token_usage_daily.estimated_cost_usd
-                ELSE COALESCE(token_usage_daily.estimated_cost_usd, 0) + excluded.estimated_cost_usd END,
-            unpriced_request_count = token_usage_daily.unpriced_request_count + excluded.unpriced_request_count",
-        params![
-            day,
-            provider_id,
-            model_id,
-            1_u64,
-            usage.input_tokens.unwrap_or(0),
-            usage.cache_read_tokens.unwrap_or(0),
-            usage.cache_creation_tokens.unwrap_or(0),
-            usage.output_tokens.unwrap_or(0),
-            usage.cache_read_tokens.unwrap_or(0),
-            usage.input_tokens
-                .unwrap_or(0)
-                .saturating_add(usage.cache_creation_tokens.unwrap_or(0)),
-            u64::from(timing_recorded),
-            usage.ttft_micros.unwrap_or(0),
-            usage.generation_micros.unwrap_or(0),
-            usage.output_tokens.filter(|_| timing_recorded).unwrap_or(0),
-            output_tps,
-            u64::from(output_tps > 0.0),
-            cost,
-            u64::from(cost.is_none()),
-        ],
-    )?;
-    transaction.commit().map_err(Into::into)
-}
-
-fn persist_failure_delta(path: &Path, provider_id: &str, model_id: &str) -> anyhow::Result<()> {
-    let mut write = USAGE_DB_WRITE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if write.as_ref().is_none_or(|(current, _)| current != path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        *write = Some((path.to_path_buf(), Connection::open(path)?));
-    }
-    let Some((_, connection)) = write.as_mut() else {
-        anyhow::bail!("usage database connection is unavailable");
-    };
-    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    ensure_usage_tables(connection)?;
-    let day = current_unix_day()?;
-    let transaction = connection.transaction()?;
-    transaction.execute(
-        "INSERT INTO token_usage (
-            provider_id, model_id, request_count, input_tokens, cache_read_tokens,
-            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
-            observed_uncached_input_tokens, error_count
-         ) VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, 0, 1)
-         ON CONFLICT(provider_id, model_id) DO UPDATE SET
-            error_count = token_usage.error_count + 1",
-        params![provider_id, model_id],
-    )?;
-    transaction.execute(
-        "INSERT INTO token_usage_daily (
-            day, provider_id, model_id, request_count, input_tokens, cache_read_tokens,
-            cache_creation_tokens, output_tokens, observed_cache_read_tokens,
-            observed_uncached_input_tokens, error_count
-         ) VALUES (?1, ?2, ?3, 0, 0, 0, 0, 0, 0, 0, 1)
-         ON CONFLICT(day, provider_id, model_id) DO UPDATE SET
-            error_count = token_usage_daily.error_count + 1",
-        params![day, provider_id, model_id],
-    )?;
-    transaction.commit().map_err(Into::into)
-}
-
 /// In-memory aggregate of the counters seen on streamed provider responses.
 #[derive(Debug, Default)]
 pub(crate) struct TokenUsageAggregator {
@@ -789,29 +476,57 @@ impl TokenUsageAggregator {
             .entry((provider_id.to_owned(), model_id.to_owned()))
             .or_default();
         add_usage(entry, provider_id, model_id, usage, cost);
-        match current_unix_day() {
+        let day = match current_unix_day() {
             Ok(day) => {
                 let daily_entry = state
                     .daily_entries
                     .entry((day, provider_id.to_owned(), model_id.to_owned()))
                     .or_default();
                 add_usage(daily_entry, provider_id, model_id, usage, cost);
+                Some(day)
             }
             Err(error) => {
                 tracing::error!(error = %error, "system clock cannot represent token usage day");
+                None
             }
-        }
-        if let Some(path) = self.persist_path.clone() {
-            let provider_id = provider_id.to_owned();
-            let model_id = model_id.to_owned();
-            let usage = *usage;
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) =
-                    persist_usage_delta(&path, &provider_id, &model_id, &usage, cost)
-                {
-                    tracing::warn!(error = %error, "failed to persist token usage");
+        };
+        drop(state);
+        if let (Some(path), Some(day)) = (self.persist_path.clone(), day) {
+            let timing_recorded = is_representative_timing_sample(usage);
+            let output_tps = match (usage.output_tokens, usage.generation_micros) {
+                (Some(tokens), Some(micros)) if timing_recorded && micros > 0 => {
+                    tokens as f64 * 1_000_000.0 / micros as f64
                 }
-            });
+                _ => 0.0,
+            };
+            enqueue_usage_aggregate(
+                path,
+                UsageAggregateWrite {
+                    day,
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    input_tokens: usage.input_tokens.unwrap_or(0),
+                    cache_read_tokens: usage.cache_read_tokens.unwrap_or(0),
+                    cache_creation_tokens: usage.cache_creation_tokens.unwrap_or(0),
+                    output_tokens: usage.output_tokens.unwrap_or(0),
+                    observed_cache_read_tokens: usage.cache_read_tokens.unwrap_or(0),
+                    observed_uncached_input_tokens: usage
+                        .input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(usage.cache_creation_tokens.unwrap_or(0)),
+                    timing_sample_count: u64::from(timing_recorded),
+                    total_ttft_micros: usage.ttft_micros.unwrap_or(0),
+                    total_generation_micros: usage.generation_micros.unwrap_or(0),
+                    timed_output_tokens: usage
+                        .output_tokens
+                        .filter(|_| timing_recorded)
+                        .unwrap_or(0),
+                    output_tps,
+                    tps_sample_count: u64::from(output_tps > 0.0),
+                    cost,
+                    unpriced_request_count: u64::from(cost.is_none()),
+                },
+            );
         }
         cost
     }
@@ -824,7 +539,7 @@ impl TokenUsageAggregator {
         entry.provider_id = provider_id.to_owned();
         entry.model_id = model_id.to_owned();
         entry.error_count = entry.error_count.saturating_add(1);
-        match current_unix_day() {
+        let day = match current_unix_day() {
             Ok(day) => {
                 let daily_entry = state
                     .daily_entries
@@ -833,20 +548,16 @@ impl TokenUsageAggregator {
                 daily_entry.provider_id = provider_id.to_owned();
                 daily_entry.model_id = model_id.to_owned();
                 daily_entry.error_count = daily_entry.error_count.saturating_add(1);
+                Some(day)
             }
             Err(error) => {
                 tracing::error!(error = %error, "system clock cannot represent token usage day");
+                None
             }
-        }
+        };
         drop(state);
-        if let Some(path) = self.persist_path.clone() {
-            let provider_id = provider_id.to_owned();
-            let model_id = model_id.to_owned();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = persist_failure_delta(&path, &provider_id, &model_id) {
-                    tracing::warn!(error = %error, "failed to persist upstream failure");
-                }
-            });
+        if let (Some(path), Some(day)) = (self.persist_path.clone(), day) {
+            enqueue_usage_failure(path, day, provider_id.to_owned(), model_id.to_owned());
         }
     }
 

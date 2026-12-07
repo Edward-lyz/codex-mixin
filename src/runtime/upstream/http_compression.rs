@@ -2,7 +2,7 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT
 use serde::Serialize;
 
 use super::UpstreamAccess;
-use super::body::{JsonFile, prepare_json_body};
+use super::body::{JsonBody, JsonFile, prepare_json_body};
 use crate::error::GatewayError;
 use crate::provider::AwsSigV4AuthConfig;
 
@@ -147,9 +147,12 @@ impl UpstreamAccess {
         gzip: bool,
         aws: Option<&AwsSigV4AuthConfig>,
     ) -> Result<reqwest::Response, GatewayError> {
-        let mut request = reqwest::RequestBuilder::from_parts(client.clone(), base)
-            .body(body.file)
-            .build()?;
+        let builder = reqwest::RequestBuilder::from_parts(client.clone(), base);
+        let builder = match body.body {
+            JsonBody::Memory(bytes) => builder.body(bytes),
+            JsonBody::File(file) => builder.body(file),
+        };
+        let mut request = builder.build()?;
         // These headers describe the bytes produced here, not a client or
         // provider's custom headers from before protocol conversion.
         request.headers_mut().remove(CONTENT_ENCODING);

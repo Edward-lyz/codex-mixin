@@ -15,38 +15,130 @@ pub(crate) const GOOGLE_GEMINI: &str = "google_gemini";
 /// short session that simply restarted.
 const MIN_TURNS_FOR_REPLACED_HISTORY: usize = 8;
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const MIX_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const MIX_PRIME: u64 = 0x517c_c1b7_2722_0a95;
 
-/// Streaming FNV-1a sink. Serializing straight into the hasher keeps the digest
-/// over the same bytes `reqwest` sends without buffering a second copy of the
-/// request.
+/// Streaming 8-byte chunk-boundary-invariant hasher. Hashing straight over
+/// JSON bytes keeps the digest identical to wire payloads without buffering a
+/// second copy of the request.
 struct ShapeHasher {
     hash: u64,
     bytes: usize,
+    tail: [u8; 8],
+    tail_len: usize,
 }
 
 impl ShapeHasher {
     fn new() -> Self {
         Self {
-            hash: FNV_OFFSET,
+            hash: MIX_SEED,
             bytes: 0,
+            tail: [0; 8],
+            tail_len: 0,
         }
+    }
+
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(MIX_PRIME);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, mut buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        self.bytes += buf.len();
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            if buf.len() < need {
+                self.tail[self.tail_len..self.tail_len + buf.len()].copy_from_slice(buf);
+                self.tail_len += buf.len();
+                return;
+            }
+            self.tail[self.tail_len..8].copy_from_slice(&buf[..need]);
+            let word = u64::from_le_bytes(self.tail);
+            self.mix_word(word);
+            self.tail_len = 0;
+            buf = &buf[need..];
+        }
+        let (chunks, remainder) = buf.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_word(u64::from_le_bytes(chunk));
+        }
+        if !remainder.is_empty() {
+            self.tail[..remainder.len()].copy_from_slice(remainder);
+            self.tail_len = remainder.len();
+        }
+    }
+
+    fn finish(mut self) -> (u64, usize) {
+        if self.tail_len > 0 {
+            let mut padded = [0u8; 8];
+            padded[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            self.mix_word(u64::from_le_bytes(padded));
+        }
+        self.mix_word(self.bytes as u64);
+        (self.hash, self.bytes)
     }
 }
 
 impl Write for ShapeHasher {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        for &byte in buf {
-            self.hash ^= u64::from(byte);
-            self.hash = self.hash.wrapping_mul(FNV_PRIME);
-        }
-        self.bytes += buf.len();
+        self.write_bytes(buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+fn hash_json_string(hasher: &mut ShapeHasher, value: &str) {
+    let raw = value.as_bytes();
+    if raw
+        .iter()
+        .any(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+    {
+        let _ = serde_json::to_writer(&mut *hasher, value);
+    } else {
+        hasher.write_bytes(b"\"");
+        hasher.write_bytes(raw);
+        hasher.write_bytes(b"\"");
+    }
+}
+
+fn hash_json_value(hasher: &mut ShapeHasher, value: &Value) {
+    match value {
+        Value::Null => hasher.write_bytes(b"null"),
+        Value::Bool(true) => hasher.write_bytes(b"true"),
+        Value::Bool(false) => hasher.write_bytes(b"false"),
+        Value::Number(number) => {
+            let _ = serde_json::to_writer(&mut *hasher, number);
+        }
+        Value::String(text) => hash_json_string(hasher, text),
+        Value::Array(items) => {
+            hasher.write_bytes(b"[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    hasher.write_bytes(b",");
+                }
+                hash_json_value(hasher, item);
+            }
+            hasher.write_bytes(b"]");
+        }
+        Value::Object(entries) => {
+            hasher.write_bytes(b"{");
+            for (index, (key, entry)) in entries.iter().enumerate() {
+                if index > 0 {
+                    hasher.write_bytes(b",");
+                }
+                hash_json_string(hasher, key);
+                hasher.write_bytes(b":");
+                hash_json_value(hasher, entry);
+            }
+            hasher.write_bytes(b"}");
+        }
     }
 }
 
@@ -67,14 +159,36 @@ impl RegionDigest {
         if serde_json::to_writer(&mut hasher, value).is_err() {
             return Self::ABSENT;
         }
-        Self {
-            hash: hasher.hash,
-            bytes: hasher.bytes,
+        let (hash, bytes) = hasher.finish();
+        Self { hash, bytes }
+    }
+
+    pub(super) fn of_value(value: &Value) -> Self {
+        let mut hasher = ShapeHasher::new();
+        hash_json_value(&mut hasher, value);
+        let (hash, bytes) = hasher.finish();
+        Self { hash, bytes }
+    }
+
+    pub(super) fn of_value_pair(first: Option<&Value>, second: Option<&Value>) -> Self {
+        let mut hasher = ShapeHasher::new();
+        hasher.write_bytes(b"[");
+        match first {
+            Some(value) => hash_json_value(&mut hasher, value),
+            None => hasher.write_bytes(b"null"),
         }
+        hasher.write_bytes(b",");
+        match second {
+            Some(value) => hash_json_value(&mut hasher, value),
+            None => hasher.write_bytes(b"null"),
+        }
+        hasher.write_bytes(b"]");
+        let (hash, bytes) = hasher.finish();
+        Self { hash, bytes }
     }
 
     pub(super) fn of_optional(value: Option<&Value>) -> Self {
-        value.map_or(Self::ABSENT, Self::of)
+        value.map_or(Self::ABSENT, Self::of_value)
     }
 }
 
@@ -127,10 +241,10 @@ impl CacheShape {
             system: messages
                 .and_then(|messages| messages.first())
                 .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
-                .map(RegionDigest::of)
+                .map(RegionDigest::of_value)
                 .into_iter()
                 .collect(),
-            tools: RegionDigest::of(&(request.get("tools"), request.get("tool_choice"))),
+            tools: RegionDigest::of_value_pair(request.get("tools"), request.get("tool_choice")),
             tools_count: value_len(request.get("tools")),
             config: RegionDigest::ABSENT,
             turns: turn_digests(messages),
@@ -143,10 +257,10 @@ impl CacheShape {
             model: request_model(request),
             system: request
                 .get("instructions")
-                .map(RegionDigest::of)
+                .map(RegionDigest::of_value)
                 .into_iter()
                 .collect(),
-            tools: RegionDigest::of(&(request.get("tools"), request.get("tool_choice"))),
+            tools: RegionDigest::of_value_pair(request.get("tools"), request.get("tool_choice")),
             tools_count: value_len(request.get("tools")),
             config: RegionDigest::of_optional(request.get("reasoning")),
             turns: turn_digests(request.get("input").and_then(Value::as_array)),
@@ -166,7 +280,7 @@ impl CacheShape {
                 .to_owned(),
             system: inner
                 .get("systemInstruction")
-                .map(RegionDigest::of)
+                .map(RegionDigest::of_value)
                 .into_iter()
                 .collect(),
             tools: RegionDigest::of_optional(inner.get("tools")),
@@ -191,7 +305,7 @@ impl CacheShape {
         for turn in &self.turns {
             let _ = write!(hasher, "|{}", turn.hash);
         }
-        hasher.hash
+        hasher.finish().0
     }
 
     pub(super) fn system_hash(&self) -> u64 {
@@ -199,7 +313,7 @@ impl CacheShape {
         for block in &self.system {
             let _ = write!(hasher, "|{}", block.hash);
         }
-        hasher.hash
+        hasher.finish().0
     }
 
     /// Total bytes of every cache-relevant region. Used with
@@ -331,7 +445,7 @@ fn request_model(request: &Value) -> String {
 
 fn turn_digests(turns: Option<&Vec<Value>>) -> Vec<RegionDigest> {
     turns
-        .map(|turns| turns.iter().map(RegionDigest::of).collect())
+        .map(|turns| turns.iter().map(RegionDigest::of_value).collect())
         .unwrap_or_default()
 }
 
