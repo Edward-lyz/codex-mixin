@@ -1,0 +1,645 @@
+//! Management use cases for Mixin native plugins: official market search,
+//! SHA-256 verified installation, per-plugin encrypted secret configuration,
+//! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
+
+mod probe;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, anyhow, ensure};
+use serde_json::{Value, json};
+
+use crate::platform::ensure_owner_only_dir;
+use crate::plugin::{
+    ActionExecutionResult, HealthRecord, InstalledPluginSummary, MarketEntry, NativePluginStatus,
+    PluginConfigView, PluginManifest, PluginModelEntry, PluginRuntimeKind, QuotaWindowRow,
+    SettingFieldKind, UiView, validate_plugin_id,
+};
+use crate::plugin_host::{
+    self, InstalledPluginRecord, LoadedPlugin, SHARED_SIDECAR_POOL, clear_plugin_health,
+    copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
+    fetch_market_index, installed_dir, load_health_records, load_installed_plugins, load_plugin,
+    load_plugin_secrets, load_state, load_telemetry, market_url, node_version, now_ms,
+    probe_budget_usage, remove_plugin_secrets, render_declarative_view, root, save_plugin_secrets,
+    save_state, upsert_health_records,
+};
+use crate::provider::{
+    ProviderDefinition, ProviderModel, ProviderModelSource, ProviderPreset, apply_discovered_models,
+};
+
+pub use crate::plugin_host::{DEFAULT_MARKET_URL, set_market_url};
+
+pub async fn status() -> anyhow::Result<NativePluginStatus> {
+    let plugin_root = root()?;
+    let installed = load_installed_plugins(&plugin_root)?;
+    let health = load_health_records(&plugin_root)?;
+    let node_ver = node_version();
+    let plugins = installed.into_iter().map(summary_of).collect();
+    Ok(NativePluginStatus {
+        market_url: market_url()?,
+        node_available: node_ver.is_some(),
+        node_version: node_ver,
+        plugins,
+        health,
+    })
+}
+
+pub async fn search_market(query: &str, limit: usize) -> anyhow::Result<Vec<MarketEntry>> {
+    ensure!(query.len() <= 256, "market search query is too long");
+    ensure!((1..=100).contains(&limit), "market limit must be 1..=100");
+    let plugin_root = root()?;
+    let state = load_state(&plugin_root)?;
+    let installed = load_installed_plugins(&plugin_root)?;
+    let versions: BTreeMap<String, String> = installed
+        .into_iter()
+        .map(|p| (p.manifest.id, p.manifest.version))
+        .collect();
+    let index = fetch_market_index(&market_url()?).await?;
+    let terms: Vec<String> = query
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let mut out = Vec::new();
+    for mut entry in index.plugins {
+        if !matches_terms(&entry, &terms) {
+            continue;
+        }
+        if let Some(rec) = state.plugins.get(&entry.id) {
+            entry.installed = true;
+            entry.enabled = rec.enabled;
+            entry.installed_version = versions.get(&entry.id).cloned();
+        }
+        out.push(entry);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
+    let source = source.trim();
+    ensure!(!source.is_empty(), "plugin source must not be empty");
+    let plugin_root = root()?;
+    ensure_owner_only_dir(&plugin_root)?;
+    let staging = tempfile::tempdir_in(&plugin_root).context("create plugin staging directory")?;
+
+    let (manifest, resolved_source) = if Path::new(source).is_dir() {
+        let src = Path::new(source).to_path_buf();
+        let dst = staging.path().to_path_buf();
+        let manifest =
+            tokio::task::spawn_blocking(move || copy_local_plugin_dir(&src, &dst)).await??;
+        (manifest, format!("local:{source}"))
+    } else if source.starts_with("http://") || source.starts_with("https://") {
+        let manifest = download_and_extract_bundle(source, None, staging.path()).await?;
+        (manifest, source.to_owned())
+    } else {
+        validate_plugin_id(source)?;
+        let index = fetch_market_index(&market_url()?).await?;
+        let entry = index
+            .plugins
+            .into_iter()
+            .find(|item| item.id == source)
+            .with_context(|| {
+                format!("plugin `{source}` was not found in the Mixin plugin market")
+            })?;
+        let manifest =
+            download_and_extract_bundle(&entry.download_url, Some(&entry.sha256), staging.path())
+                .await?;
+        ensure!(
+            manifest.id == entry.id,
+            "bundle manifest id `{}` does not match market id `{}`",
+            manifest.id,
+            entry.id
+        );
+        (manifest, format!("market:{}", entry.id))
+    };
+
+    let target_dir = installed_dir(&plugin_root, &manifest.id)?;
+    let target_parent = target_dir
+        .parent()
+        .context("installed plugin path has no parent")?;
+    ensure_owner_only_dir(target_parent)?;
+    if target_dir.exists() {
+        fs::remove_dir_all(&target_dir).with_context(|| {
+            format!("replace existing plugin directory {}", target_dir.display())
+        })?;
+    }
+    let staged_path = staging.keep();
+    fs::rename(&staged_path, &target_dir)
+        .with_context(|| format!("move staged plugin into {}", target_dir.display()))?;
+    ensure_owner_only_dir(&data_dir(&plugin_root, &manifest.id)?)?;
+
+    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
+
+    let mut state = load_state(&plugin_root)?;
+    let previous = state.plugins.get(&manifest.id).cloned();
+    let mixin_provider_id = manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .map(|cap| mixin_provider_id_for(&cap.provider_id));
+    let record = InstalledPluginRecord {
+        enabled: previous.as_ref().is_none_or(|prev| prev.enabled),
+        source: resolved_source,
+        installed_at_ms: now_ms(),
+        mixin_provider_id: mixin_provider_id.clone(),
+        settings: previous.map(|prev| prev.settings).unwrap_or_default(),
+    };
+    state.plugins.insert(manifest.id.clone(), record.clone());
+    save_state(&plugin_root, &state)?;
+
+    if manifest.capabilities.provider.is_some()
+        && let Err(error) = sync_provider_plugin(&manifest.id).await
+    {
+        tracing::warn!(
+            plugin_id = %manifest.id,
+            error = %format!("{error:#}"),
+            "installed provider plugin but initial model sync failed"
+        );
+    }
+
+    let loaded = load_plugin(&plugin_root, &manifest.id)?;
+    Ok(summary_of(loaded))
+}
+
+pub async fn remove(id: &str) -> anyhow::Result<()> {
+    validate_plugin_id(id)?;
+    let plugin_root = root()?;
+    SHARED_SIDECAR_POOL.evict(id).await;
+
+    let mut state = load_state(&plugin_root)?;
+    let removed = state
+        .plugins
+        .get(id)
+        .cloned()
+        .with_context(|| format!("native plugin `{id}` is not installed"))?;
+
+    // Commit main provider removal first so a failed config write never leaves
+    // a dangling provider pointing at a deleted plugin directory.
+    if let Some(provider_id) = removed.mixin_provider_id.as_deref() {
+        crate::config::mutate_stored_config(|config| {
+            config
+                .providers
+                .retain(|p| p.id != provider_id && p.native_plugin_id.as_deref() != Some(id));
+            Ok(())
+        })
+        .with_context(|| format!("remove managed provider `{provider_id}` from stored config"))?;
+    }
+
+    state.plugins.remove(id);
+    save_state(&plugin_root, &state)?;
+    remove_plugin_secrets(&plugin_root, id)?;
+    clear_plugin_health(&plugin_root, id)?;
+    let dir = installed_dir(&plugin_root, id)?;
+    if dir.exists() {
+        fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPluginSummary> {
+    validate_plugin_id(id)?;
+    let plugin_root = root()?;
+    let mut state = load_state(&plugin_root)?;
+    let provider_id = state
+        .plugins
+        .get(id)
+        .with_context(|| format!("native plugin `{id}` is not installed"))?
+        .mixin_provider_id
+        .clone();
+    if let Some(provider_id) = provider_id {
+        crate::config::mutate_stored_config(|config| {
+            if let Some(provider) = config.providers.iter_mut().find(|p| p.id == provider_id) {
+                provider.enabled = enabled;
+            }
+            Ok(())
+        })
+        .with_context(|| format!("update enabled state for managed provider `{provider_id}`"))?;
+    }
+    if let Some(record) = state.plugins.get_mut(id) {
+        record.enabled = enabled;
+    }
+    save_state(&plugin_root, &state)?;
+    if !enabled {
+        SHARED_SIDECAR_POOL.evict(id).await;
+    }
+    let loaded = load_plugin(&plugin_root, id)?;
+    Ok(summary_of(loaded))
+}
+
+pub fn get_config(id: &str) -> anyhow::Result<PluginConfigView> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, id)?;
+    let values = effective_settings(&loaded.manifest, &loaded.record.settings);
+    let secrets = load_plugin_secrets(&plugin_root, id)?;
+    Ok(PluginConfigView {
+        plugin_id: id.to_owned(),
+        values,
+        configured_secrets: secrets.keys().cloned().collect(),
+    })
+}
+
+pub async fn set_config(
+    id: &str,
+    values: BTreeMap<String, Value>,
+    secret_updates: BTreeMap<String, Option<String>>,
+) -> anyhow::Result<PluginConfigView> {
+    validate_plugin_id(id)?;
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, id)?;
+    validate_settings_patch(&loaded.manifest, &values, &secret_updates)?;
+
+    let mut state = load_state(&plugin_root)?;
+    let record = state
+        .plugins
+        .get_mut(id)
+        .with_context(|| format!("native plugin `{id}` is not installed"))?;
+    for (key, value) in values {
+        if value.is_null() {
+            record.settings.remove(&key);
+        } else {
+            record.settings.insert(key, value);
+        }
+    }
+    save_state(&plugin_root, &state)?;
+
+    if !secret_updates.is_empty() {
+        let mut secrets = load_plugin_secrets(&plugin_root, id)?;
+        for (key, maybe_val) in secret_updates {
+            match maybe_val {
+                Some(val) if !val.is_empty() => {
+                    secrets.insert(key, val);
+                }
+                _ => {
+                    secrets.remove(&key);
+                }
+            }
+        }
+        save_plugin_secrets(&plugin_root, id, &secrets)?;
+    }
+
+    SHARED_SIDECAR_POOL.evict(id).await;
+    if loaded.manifest.capabilities.provider.is_some() {
+        let _ = sync_provider_plugin(id).await;
+    }
+    get_config(id)
+}
+
+pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, id)?;
+    let cap = loaded
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .with_context(|| format!("plugin `{id}` is not a provider plugin"))?;
+    let models = fetch_plugin_models(&plugin_root, &loaded).await?;
+    let mixin_provider_id = mixin_provider_id_for(&cap.provider_id);
+    let model_count = models.len();
+    let provider_models: Vec<ProviderModel> = models.into_iter().map(into_provider_model).collect();
+    crate::config::mutate_stored_config(|config| {
+        if let Some(existing) = config
+            .providers
+            .iter_mut()
+            .find(|p| p.id == mixin_provider_id || p.native_plugin_id.as_deref() == Some(id))
+        {
+            existing.display_name = cap.display_name.clone();
+            existing.protocol = cap.protocol;
+            existing.base_url = cap.base_url.clone();
+            existing.api_path = cap.api_path.clone();
+            existing.website_url = cap.website_url.clone();
+            existing.native_plugin_id = Some(id.to_owned());
+            existing.enabled = loaded.record.enabled;
+            let _ = apply_discovered_models(existing, provider_models.clone());
+            existing.models_refreshed_at_ms = Some(now_ms());
+            existing.models_refresh_error = None;
+        } else {
+            let mut provider = ProviderPreset::Custom.create(&mixin_provider_id, "");
+            provider.display_name = cap.display_name.clone();
+            provider.protocol = cap.protocol;
+            provider.base_url = cap.base_url.clone();
+            provider.api_path = cap.api_path.clone();
+            provider.website_url = cap.website_url.clone();
+            provider.model_source = ProviderModelSource::Static;
+            provider.native_plugin_id = Some(id.to_owned());
+            provider.enabled = loaded.record.enabled;
+            provider.selected_models = provider_models.iter().map(|m| m.id.clone()).collect();
+            provider.cached_models = provider_models;
+            provider.models_refreshed_at_ms = Some(now_ms());
+            config.providers.push(provider);
+        }
+        Ok(())
+    })?;
+    Ok(model_count)
+}
+
+pub async fn fetch_provider_quota_rows(
+    plugin_id: &str,
+    provider: &ProviderDefinition,
+) -> anyhow::Result<Vec<Value>> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, plugin_id)?;
+    if !loaded.record.enabled {
+        return Ok(Vec::new());
+    }
+    let raw = SHARED_SIDECAR_POOL
+        .call_plugin(
+            &plugin_root,
+            &loaded,
+            "provider.fetch_quota",
+            json!({ "provider_id": provider.id }),
+        )
+        .await?;
+    let rows: Vec<QuotaWindowRow> = if let Some(inner) = raw.get("windows") {
+        serde_json::from_value(inner.clone()).context("parse provider.fetch_quota windows")?
+    } else {
+        serde_json::from_value(raw).context("parse provider.fetch_quota rows")?
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| quota_row_to_json(provider, row))
+        .collect())
+}
+
+pub async fn render_view(id: &str, slot: Option<&str>) -> anyhow::Result<UiView> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, id)?;
+    let telemetry = load_telemetry(&plugin_root).unwrap_or_default();
+    let health = load_health_records(&plugin_root).unwrap_or_default();
+    match loaded.manifest.runtime.kind {
+        PluginRuntimeKind::Declarative => Ok(render_declarative_view(&loaded, &telemetry, &health)),
+        PluginRuntimeKind::NodeStdio => {
+            let budget_used = probe_budget_usage(&plugin_root, id);
+            let raw = SHARED_SIDECAR_POOL
+                .call_plugin(
+                    &plugin_root,
+                    &loaded,
+                    "ui.render",
+                    json!({
+                        "slot": slot.unwrap_or("plugin_detail"),
+                        "telemetry": telemetry,
+                        "health": health,
+                        "probe_budget_used": budget_used,
+                    }),
+                )
+                .await?;
+            let mut view: UiView = serde_json::from_value(raw).context("parse ui.render view")?;
+            view.plugin_id = loaded.manifest.id;
+            Ok(view)
+        }
+    }
+}
+
+pub async fn run_action(
+    id: &str,
+    action_id: &str,
+    params: Value,
+) -> anyhow::Result<ActionExecutionResult> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, id)?;
+    ensure!(loaded.record.enabled, "native plugin `{id}` is disabled");
+    ensure!(
+        loaded
+            .manifest
+            .ui
+            .actions
+            .iter()
+            .any(|action| action.id == action_id),
+        "plugin `{id}` does not declare action `{action_id}`"
+    );
+    match loaded.manifest.runtime.kind {
+        PluginRuntimeKind::Declarative => run_declarative_action(&plugin_root, &loaded, action_id),
+        PluginRuntimeKind::NodeStdio => {
+            let raw = SHARED_SIDECAR_POOL
+                .call_plugin(
+                    &plugin_root,
+                    &loaded,
+                    "action.run",
+                    json!({
+                        "action_id": action_id,
+                        "params": params,
+                    }),
+                )
+                .await?;
+            let mut result: ActionExecutionResult =
+                serde_json::from_value(raw).context("parse action.run result")?;
+            result.plugin_id = id.to_owned();
+            for record in &mut result.health_updates {
+                record.plugin_id = id.to_owned();
+            }
+            if !result.health_updates.is_empty() {
+                let _ = upsert_health_records(&plugin_root, &result.health_updates)?;
+            }
+            if action_id == "refresh_models" && loaded.manifest.capabilities.provider.is_some() {
+                let _ = sync_provider_plugin(id).await;
+            }
+            Ok(result)
+        }
+    }
+}
+
+pub async fn run_probe(
+    plugin_id: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> anyhow::Result<ActionExecutionResult> {
+    let plugin_root = root()?;
+    let loaded = load_plugin(&plugin_root, plugin_id)?;
+    probe::run_probe(&loaded, provider_id, model_id).await
+}
+
+pub fn health_snapshot() -> anyhow::Result<Vec<HealthRecord>> {
+    let plugin_root = root()?;
+    load_health_records(&plugin_root)
+}
+
+pub fn mixin_provider_id_for(provider_id: &str) -> String {
+    format!("plugin-{provider_id}")
+}
+
+fn run_declarative_action(
+    plugin_root: &Path,
+    loaded: &LoadedPlugin,
+    action_id: &str,
+) -> anyhow::Result<ActionExecutionResult> {
+    match action_id {
+        "clear_health" => {
+            clear_plugin_health(plugin_root, &loaded.manifest.id)?;
+            let telemetry = load_telemetry(plugin_root).unwrap_or_default();
+            let health = load_health_records(plugin_root).unwrap_or_default();
+            Ok(ActionExecutionResult {
+                plugin_id: loaded.manifest.id.clone(),
+                action_id: action_id.to_owned(),
+                ok: true,
+                message: "Cleared plugin health records".to_owned(),
+                data: None,
+                view: Some(render_declarative_view(loaded, &telemetry, &health)),
+                health_updates: Vec::new(),
+            })
+        }
+        "reset_telemetry" => {
+            let empty = plugin_host::TelemetryStore::default();
+            let path = plugin_root.join("telemetry.json");
+            let _ = crate::platform::write_owner_only(&path, &serde_json::to_vec_pretty(&empty)?);
+            let health = load_health_records(plugin_root).unwrap_or_default();
+            Ok(ActionExecutionResult {
+                plugin_id: loaded.manifest.id.clone(),
+                action_id: action_id.to_owned(),
+                ok: true,
+                message: "Reset telemetry counters".to_owned(),
+                data: None,
+                view: Some(render_declarative_view(loaded, &empty, &health)),
+                health_updates: Vec::new(),
+            })
+        }
+        other => Err(anyhow!(
+            "unsupported declarative action `{other}` for plugin `{}`",
+            loaded.manifest.id
+        )),
+    }
+}
+
+async fn fetch_plugin_models(
+    plugin_root: &Path,
+    loaded: &LoadedPlugin,
+) -> anyhow::Result<Vec<PluginModelEntry>> {
+    if loaded.manifest.runtime.kind != PluginRuntimeKind::NodeStdio {
+        return Ok(Vec::new());
+    }
+    let raw = SHARED_SIDECAR_POOL
+        .call_plugin(plugin_root, loaded, "provider.list_models", json!({}))
+        .await?;
+    if let Some(models) = raw.get("models") {
+        serde_json::from_value(models.clone()).context("parse provider.list_models models")
+    } else {
+        serde_json::from_value(raw).context("parse provider.list_models list")
+    }
+}
+
+fn into_provider_model(entry: PluginModelEntry) -> ProviderModel {
+    ProviderModel {
+        id: entry.id,
+        display_name: entry.display_name,
+        context_window: entry.context_window,
+        max_output_tokens: entry.max_output_tokens,
+        supports_thinking: entry.supports_thinking,
+        ..Default::default()
+    }
+}
+
+fn quota_row_to_json(provider: &ProviderDefinition, row: QuotaWindowRow) -> Value {
+    let display = if row.label.trim().is_empty() {
+        provider.display_name.clone()
+    } else {
+        format!("{} {}", provider.display_name, row.label)
+    };
+    json!({
+        "provider_id": provider.id,
+        "provider_display_name": provider.display_name,
+        "display_name": display,
+        "quota_id": row.quota_id,
+        "label": row.label,
+        "currency": row.currency,
+        "unit": row.unit,
+        "source": "native_plugin",
+        "value": row.used,
+        "used": row.used,
+        "limit": row.limit,
+        "remaining": row.remaining,
+        "reset_at": row.reset_at,
+        "window_seconds": row.window_seconds,
+        "error": row.error,
+        "stale_at": Value::Null,
+    })
+}
+
+fn validate_settings_patch(
+    manifest: &PluginManifest,
+    values: &BTreeMap<String, Value>,
+    secrets: &BTreeMap<String, Option<String>>,
+) -> anyhow::Result<()> {
+    for (key, value) in values {
+        let field = manifest
+            .settings_schema
+            .iter()
+            .find(|f| f.key == *key)
+            .with_context(|| format!("unknown setting `{key}` for plugin `{}`", manifest.id))?;
+        ensure!(
+            field.kind != SettingFieldKind::Secret,
+            "setting `{key}` is a secret and must be passed via --secret"
+        );
+        if value.is_null() {
+            continue;
+        }
+        match field.kind {
+            SettingFieldKind::Text | SettingFieldKind::Select => {
+                ensure!(value.is_string(), "setting `{key}` must be a string");
+            }
+            SettingFieldKind::Boolean => {
+                ensure!(value.is_boolean(), "setting `{key}` must be a boolean");
+            }
+            SettingFieldKind::Number => {
+                ensure!(value.is_number(), "setting `{key}` must be a number");
+            }
+            SettingFieldKind::StringList => {
+                ensure!(
+                    value
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().all(Value::is_string)),
+                    "setting `{key}` must be an array of strings"
+                );
+            }
+            SettingFieldKind::Secret => {}
+        }
+    }
+    for key in secrets.keys() {
+        let field = manifest
+            .settings_schema
+            .iter()
+            .find(|f| f.key == *key)
+            .with_context(|| format!("unknown secret `{key}` for plugin `{}`", manifest.id))?;
+        ensure!(
+            field.kind == SettingFieldKind::Secret,
+            "setting `{key}` is not declared as a secret"
+        );
+    }
+    Ok(())
+}
+
+fn matches_terms(entry: &MarketEntry, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        entry.id,
+        entry.name,
+        entry.description,
+        entry.description_zh.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
+}
+
+fn summary_of(loaded: LoadedPlugin) -> InstalledPluginSummary {
+    InstalledPluginSummary {
+        id: loaded.manifest.id.clone(),
+        name: loaded.manifest.name.clone(),
+        version: loaded.manifest.version.clone(),
+        description: loaded.manifest.description.clone(),
+        description_zh: loaded.manifest.description_zh.clone(),
+        enabled: loaded.record.enabled,
+        source: loaded.record.source,
+        installed_at_ms: loaded.record.installed_at_ms,
+        kinds: loaded.manifest.kinds.clone(),
+        runtime: loaded.manifest.runtime.kind,
+        mixin_provider_id: loaded.record.mixin_provider_id,
+        manifest: loaded.manifest,
+    }
+}

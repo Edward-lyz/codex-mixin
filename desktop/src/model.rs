@@ -315,6 +315,7 @@ pub struct Provider {
     pub plugin_managed: bool,
     pub pi_plugin_package: Option<String>,
     pub pi_provider_id: Option<String>,
+    pub native_plugin_id: Option<String>,
     /// Preset the instance really uses; the published `official` row projects
     /// the default ChatGPT account, whose preset is always `openai`.
     pub preset: Option<String>,
@@ -622,6 +623,193 @@ pub struct BenchmarkResult {
     pub status: String,
     pub ttft_ms: Option<f64>,
     pub tps: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginStatus {
+    pub market_url: String,
+    pub node_version: Option<String>,
+    #[serde(default)]
+    pub plugins: Vec<NativePluginSummary>,
+    #[serde(default)]
+    pub health: Vec<NativeHealthRecord>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub description_zh: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    pub source: String,
+    pub runtime: String,
+    pub mixin_provider_id: Option<String>,
+    pub manifest: NativePluginManifest,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginManifest {
+    #[serde(default)]
+    pub settings_schema: Vec<NativeSettingField>,
+    #[serde(default)]
+    pub ui: NativeUiSpec,
+    #[serde(default)]
+    pub capabilities: NativeCapabilities,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeCapabilities {
+    pub probe: Option<NativeProbeCap>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeProbeCap {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeSettingField {
+    pub key: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub kind: String,
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiSpec {
+    #[serde(default)]
+    pub actions: Vec<NativeUiAction>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub requires_target_model: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeMarketEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub description_zh: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    pub runtime: String,
+    #[serde(default)]
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeHealthRecord {
+    pub plugin_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub status: String,
+    pub summary: String,
+    pub fingerprint_score: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginConfigView {
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub configured_secrets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiView {
+    #[serde(default)]
+    pub badges: Vec<NativeUiBadge>,
+    #[serde(default)]
+    pub blocks: Vec<NativeUiBlock>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiBadge {
+    pub label: String,
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiStatCard {
+    pub label: String,
+    pub value: String,
+    pub sublabel: Option<String>,
+    #[serde(default)]
+    pub tone: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiProgressItem {
+    pub label: String,
+    pub value_text: String,
+    #[serde(default)]
+    pub ratio: f32,
+    #[serde(default)]
+    pub tone: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeUiKeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NativeUiBlock {
+    Notice {
+        title: String,
+        message: String,
+        #[serde(default)]
+        tone: String,
+    },
+    SummaryCards {
+        #[serde(default)]
+        cards: Vec<NativeUiStatCard>,
+    },
+    ProgressList {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiProgressItem>,
+    },
+    Table {
+        title: String,
+        #[serde(default)]
+        columns: Vec<String>,
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+    },
+    KeyValues {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiKeyValue>,
+    },
+    Badges {
+        title: String,
+        #[serde(default)]
+        items: Vec<NativeUiBadge>,
+    },
+    Text {
+        title: Option<String>,
+        body: String,
+    },
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 pub mod access;
 pub mod error;
 pub(crate) mod images;
+pub mod plugin;
 pub mod protocol;
 pub mod provider;
 pub(crate) mod usage;

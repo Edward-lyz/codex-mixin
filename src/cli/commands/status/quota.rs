@@ -42,6 +42,28 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
             let client = client.clone();
             async move {
                 let mut provider_results = Vec::new();
+                if let Some(plugin_id) = provider.definition().native_plugin_id.as_deref() {
+                    match codex_mixin::application::native_plugins::fetch_provider_quota_rows(
+                        plugin_id,
+                        provider.definition(),
+                    )
+                    .await
+                    {
+                        Ok(rows) => provider_results.extend(rows),
+                        Err(error) => provider_results.push(serde_json::json!({
+                            "provider_id": provider.id(),
+                            "provider_display_name": provider.display_name(),
+                            "display_name": provider.display_name(),
+                            "quota_id": "quota",
+                            "label": "Quota",
+                            "currency": null,
+                            "value": null,
+                            "error": format!("{error:#}"),
+                            "stale_at": null,
+                        })),
+                    }
+                    return (index, provider_results);
+                }
                 if provider.definition().preset_id.as_deref() == Some("openai") {
                     let result = async {
                         let value = codex_mixin::application::ech::fetch_openai_account_resource(

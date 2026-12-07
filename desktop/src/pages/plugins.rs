@@ -29,11 +29,13 @@ use crate::tr;
 use crate::widgets::{Segmented, page_header, pill, row_divider, section, setting_row};
 
 mod interaction;
+mod native;
 
 use interaction::is_web_url;
 pub(super) use interaction::{
     PluginCommandRun, open_plugin_command_dialog, open_plugin_login_dialog, render_command_output,
 };
+use native::NativePluginsState;
 
 const COMMAND_HISTORY_LIMIT: usize = 5;
 
@@ -49,6 +51,8 @@ pub(super) fn plugin_auth_badge(status: PluginAuthStatus, cx: &App) -> impl Into
 }
 
 pub struct PluginsPage {
+    native: NativePluginsState,
+    show_pi_compat: bool,
     status: Snapshot<PluginData>,
     market: Snapshot<Vec<MarketPackage>>,
     search: Entity<InputState>,
@@ -118,7 +122,10 @@ impl PluginsPage {
             _ => {}
         });
         let store_subscription = cx.observe(&Store::global(cx), |_, _, cx| cx.notify());
+        let (native, native_search_subscription) = NativePluginsState::new(window, cx);
         let mut page = Self {
+            native,
+            show_pi_compat: false,
             status: Snapshot::default(),
             market: Snapshot::default(),
             search,
@@ -132,8 +139,14 @@ impl PluginsPage {
             overview: Snapshot::default(),
             overview_task: None,
             command_history: VecDeque::new(),
-            _subscriptions: vec![search_subscription, store_subscription],
+            _subscriptions: vec![
+                search_subscription,
+                store_subscription,
+                native_search_subscription,
+            ],
         };
+        page.reload_native_status(cx);
+        page.load_native_market(cx);
         page.reload_status(cx);
         page.load_market(cx);
         cx.spawn(async move |page, cx| {
@@ -1204,16 +1217,25 @@ impl Render for PluginsPage {
             .small()
             .icon(IconName::RefreshCw)
             .label(t!("plugins.refresh"))
-            .disabled(self.status.loading)
-            .loading(self.status.loading)
+            .disabled(self.status.loading || self.native.status.loading)
+            .loading(self.status.loading || self.native.status.loading)
             .on_click(cx.listener(|page, _, _, cx| {
                 page.auto_upgrade_failures = 0;
+                page.reload_native_status(cx);
+                page.load_native_market(cx);
                 page.reload_status(cx);
                 page.load_market(cx);
                 page.load_overview(cx);
             }));
         let colors = cx.theme().colors;
         let busy = Store::global(cx).read(cx).busy();
+        let mode_tabs = Segmented::new("plugin-mode-tabs")
+            .items([t!("plugins.native_tab"), t!("plugins.pi_compat_tab")])
+            .selected(usize::from(self.show_pi_compat))
+            .on_change(cx.listener(|page, selected, _, cx| {
+                page.show_pi_compat = *selected == 1;
+                cx.notify();
+            }));
         let body =
             v_flex()
                 .mx_auto()
@@ -1230,11 +1252,21 @@ impl Render for PluginsPage {
                     refresh,
                     cx,
                 ))
+                .child(h_flex().child(mode_tabs))
                 .when_some(busy, |body, (label, detail)| {
                     body.child(div().text_sm().text_color(colors.muted_foreground).child(
                         detail.unwrap_or_else(|| tr!("plugins.in_progress", action = label)),
                     ))
                 });
+        if !self.show_pi_compat {
+            let native_content = self.render_native_tab(cx);
+            return div()
+                .id("plugins-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(body.child(native_content))
+                .into_any_element();
+        }
         let Some(data) = &self.status.value else {
             let retry = Button::new("plugin-status-retry")
                 .label(t!("plugins.refresh"))

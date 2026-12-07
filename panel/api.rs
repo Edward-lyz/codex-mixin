@@ -125,6 +125,10 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/agents/versions", get(agent_versions))
         .route("/api/plugins", get(plugins))
         .route("/api/plugins/market", get(plugin_market))
+        .route("/api/native-plugins", get(native_plugins_status))
+        .route("/api/native-plugins/market", get(native_plugins_market))
+        .route("/api/native-plugins/{id}/view", get(native_plugin_view))
+        .route("/api/native-plugins/{id}/config", get(native_plugin_config))
         .route("/api/context", get(context_stats))
         .route("/api/ech", get(ech_status))
         .route("/api/config/export", get(export_config))
@@ -543,6 +547,104 @@ async fn plugin_market(Query(query): Query<PluginMarketQuery>) -> Result<Json<Va
     ])
     .await?;
     Ok(Json(json!({ "packages": packages })))
+}
+
+async fn native_plugins_status() -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        run_json(&["plugin", "native", "status", "--json"]).await?,
+    ))
+}
+
+async fn native_plugins_market(
+    Query(query): Query<PluginMarketQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query.q.as_deref().unwrap_or_default();
+    if q.len() > 256 || q.chars().any(char::is_control) || q.trim_start().starts_with("@env:") {
+        return Err(ApiError::invalid(
+            "invalid native plugin search query".to_owned(),
+        ));
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::invalid(
+            "native plugin search limit must be 1 to 100".to_owned(),
+        ));
+    }
+    let plugins = run_json(&[
+        "plugin",
+        "native",
+        "market",
+        &format!("--query={}", q.trim()),
+        &format!("--limit={limit}"),
+        "--json",
+    ])
+    .await?;
+    Ok(Json(json!({ "plugins": plugins })))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginViewQuery {
+    slot: Option<String>,
+}
+
+fn validate_native_plugin_id(id: &str) -> Result<(), ApiError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(ApiError::invalid("invalid native plugin id".to_owned()));
+    }
+    Ok(())
+}
+
+async fn native_plugin_view(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginViewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    let mut args = vec![
+        "plugin".to_owned(),
+        "native".to_owned(),
+        "view".to_owned(),
+        format!("--id={id}"),
+        "--json".to_owned(),
+    ];
+    if let Some(slot) = query
+        .slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if slot.len() > 32
+            || !slot
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return Err(ApiError::invalid(
+                "invalid native plugin UI slot".to_owned(),
+            ));
+        }
+        args.push(format!("--slot={slot}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(Json(run_json(&refs).await?))
+}
+
+async fn native_plugin_config(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    Ok(Json(
+        run_json(&[
+            "plugin",
+            "native",
+            "config",
+            "get",
+            &format!("--id={id}"),
+            "--json",
+        ])
+        .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]

@@ -19,16 +19,17 @@ pub use app as application;
 // Layer 0: pure kernel and domain rules.
 pub use core::access as gateway_access;
 pub use core::error;
+pub use core::plugin;
 pub use core::protocol;
 pub use core::protocol::anthropic;
 pub use core::provider;
 pub use core::provider::baidu::auth_carrier as ducx_auth_carrier;
 
 // Layer 1: local storage and external infrastructure.
-pub use infra::{clients, config, web_search};
+pub use infra::{clients, config, plugin_host, web_search};
 
 // Layer 2: online gateway data plane.
-pub use runtime::{benchmark, catalog, context, fusion, server};
+pub use runtime::{benchmark, catalog, context, fusion, plugin_pipeline, server};
 
 // Historic crate-internal modules; their external visibility stays unchanged.
 pub(crate) use core::{images, usage};

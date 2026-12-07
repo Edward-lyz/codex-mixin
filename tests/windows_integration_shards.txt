@@ -32,3 +32,4 @@ integration-c|websocket_proxy.rs
 integration-c|claude_code_provider.rs
 integration-c|ducx_carrier.rs
 integration-c|crommacode_agent.rs
+integration-c|native_plugins.rs

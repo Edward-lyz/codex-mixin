@@ -70,6 +70,13 @@ impl AppState {
         // An archived session stays readable after the feature is switched off,
         // so the engine also opens when the database already exists.
         let context_database = crate::context::database_path_with(&env_lookup)?;
+        let plugin_root = env_lookup("CODEX_GATEWAY_CONFIG")
+            .filter(|path| !path.is_empty())
+            .and_then(|path| {
+                std::path::absolute(&path)
+                    .ok()
+                    .and_then(|abs| abs.parent().map(|parent| parent.join("native-plugins")))
+            });
         let context_database =
             (config.context.enabled || context_database.exists()).then_some(context_database);
         let mut runtime_providers = config.providers.clone();
@@ -129,10 +136,15 @@ impl AppState {
             .pool_max_idle_per_host(64)
             .build()?;
         let config = Arc::new(config);
+        let plugins = Arc::new(match plugin_root {
+            Some(root) => crate::plugin_pipeline::PluginPipeline::load_from_root(root)?,
+            None => crate::plugin_pipeline::PluginPipeline::load_default()?,
+        });
         let upstream = Arc::new(UpstreamAccess::new(
             Arc::clone(&config),
             client,
             websocket_proxy_env.clone(),
+            Arc::clone(&plugins),
         )?);
         let image_routes = ImageRouteRegistry::default();
         let cache_shapes = Arc::new(CacheShapeTracker::with_usage(
@@ -153,6 +165,7 @@ impl AppState {
             web_search_capabilities.clone(),
             image_routes.clone(),
             context,
+            plugins,
         ));
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {

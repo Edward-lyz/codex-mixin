@@ -70,7 +70,7 @@ pub use types::{
     ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
     ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, QuotaWarmupPolicy,
-    is_managed_pi_provider,
+    is_managed_pi_provider, is_native_plugin_provider,
 };
 
 pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;

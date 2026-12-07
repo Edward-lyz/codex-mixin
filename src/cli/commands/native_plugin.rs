@@ -1,0 +1,452 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, ensure};
+use clap::{Args, Subcommand};
+use codex_mixin::application::native_plugins;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Subcommand)]
+pub(in crate::cli) enum NativePluginCommand {
+    /// Show installed native plugins, runtime availability, and health records.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search the official Mixin plugin market.
+    Market {
+        #[arg(value_name = "QUERY", conflicts_with = "query")]
+        query_positional: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or configure the Mixin plugin market index URL.
+    MarketUrl {
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a native plugin by market ID, local directory path, or bundle URL.
+    Install {
+        #[arg(
+            value_name = "SOURCE",
+            conflicts_with = "source",
+            required_unless_present = "source"
+        )]
+        source_positional: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an installed native plugin and clean up its managed provider and secrets.
+    Remove(PluginIdArg),
+    /// Enable an installed native plugin.
+    Enable(PluginIdArg),
+    /// Disable an installed native plugin without deleting its configuration.
+    Disable(PluginIdArg),
+    /// Synchronize models for a native provider plugin.
+    Sync(PluginIdArg),
+    /// Inspect or update a native plugin's settings and encrypted secrets.
+    Config {
+        #[command(subcommand)]
+        command: NativePluginConfigCommand,
+    },
+    /// Render a plugin's declarative UI view as structured JSON or plain text.
+    View {
+        #[arg(
+            value_name = "ID",
+            conflicts_with = "id",
+            required_unless_present = "id"
+        )]
+        id_positional: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        slot: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a declared plugin action.
+    Action {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        params_json: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a budget-capped active probe (e.g. model fingerprint detection) on a target model.
+    Probe {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show persisted model health signals produced by native observer/probe plugins.
+    Health {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(in crate::cli) struct PluginIdArg {
+    #[arg(
+        value_name = "ID",
+        conflicts_with = "id",
+        required_unless_present = "id"
+    )]
+    id_positional: Option<String>,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(in crate::cli) enum NativePluginConfigCommand {
+    /// Read a plugin's effective non-secret settings and configured secret keys.
+    Get(PluginIdArg),
+    /// Update a plugin's settings and/or encrypted secrets.
+    Set {
+        #[arg(long)]
+        id: String,
+        /// JSON object of non-secret setting values.
+        #[arg(long)]
+        values_json: Option<String>,
+        /// JSON object of secret key -> string (or null to clear). Supports `@env:VAR`.
+        #[arg(long)]
+        secrets_json: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<()> {
+    match command {
+        NativePluginCommand::Status { json } => run_status(json).await,
+        NativePluginCommand::Market {
+            query_positional,
+            query,
+            limit,
+            json,
+        } => {
+            let query = query.or(query_positional).unwrap_or_default();
+            run_market(&query, limit, json).await
+        }
+        NativePluginCommand::MarketUrl { url, json } => run_market_url(url, json),
+        NativePluginCommand::Install {
+            source_positional,
+            source,
+            json,
+        } => {
+            let source = source.or(source_positional).unwrap_or_default();
+            let installed = native_plugins::install(&source).await?;
+            if json {
+                print_json(&installed)
+            } else {
+                println!(
+                    "Installed native plugin {} {} ({})",
+                    installed.id, installed.version, installed.source
+                );
+                Ok(())
+            }
+        }
+        NativePluginCommand::Remove(arg) => {
+            let id = arg.id.or(arg.id_positional).unwrap_or_default();
+            native_plugins::remove(&id).await?;
+            if arg.json {
+                print_json(&json!({ "id": id, "removed": true }))
+            } else {
+                println!("Removed native plugin {id}");
+                Ok(())
+            }
+        }
+        NativePluginCommand::Enable(arg) => toggle_plugin(arg, true).await,
+        NativePluginCommand::Disable(arg) => toggle_plugin(arg, false).await,
+        NativePluginCommand::Sync(arg) => {
+            let id = arg.id.or(arg.id_positional).unwrap_or_default();
+            let count = native_plugins::sync_provider_plugin(&id).await?;
+            if arg.json {
+                print_json(&json!({ "id": id, "synced_models": count }))
+            } else {
+                println!("Synced {count} model(s) from native plugin {id}");
+                Ok(())
+            }
+        }
+        NativePluginCommand::Config { command } => run_config(command).await,
+        NativePluginCommand::View {
+            id_positional,
+            id,
+            slot,
+            json,
+        } => {
+            let id = id.or(id_positional).unwrap_or_default();
+            let view = native_plugins::render_view(&id, slot.as_deref()).await?;
+            if json {
+                print_json(&view)
+            } else {
+                print_view(&view);
+                Ok(())
+            }
+        }
+        NativePluginCommand::Action {
+            id,
+            action,
+            params_json,
+            json,
+        } => {
+            let params = match params_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str::<Value>(&raw).context("parse --params-json")?
+                }
+                _ => json!({}),
+            };
+            let result = native_plugins::run_action(&id, &action, params).await?;
+            if json {
+                print_json(&result)
+            } else {
+                println!("{}: {}", result.action_id, result.message);
+                Ok(())
+            }
+        }
+        NativePluginCommand::Probe {
+            id,
+            provider,
+            model,
+            json,
+        } => {
+            let result = native_plugins::run_probe(&id, &provider, &model).await?;
+            if json {
+                print_json(&result)
+            } else {
+                println!("Probe {}: {}", result.action_id, result.message);
+                Ok(())
+            }
+        }
+        NativePluginCommand::Health { json } => {
+            let health = native_plugins::health_snapshot()?;
+            if json {
+                print_json(&health)
+            } else if health.is_empty() {
+                println!("No plugin health signals recorded.");
+                Ok(())
+            } else {
+                for item in health {
+                    println!(
+                        "{}/{}\t{}\t{}\t{}",
+                        item.provider_id,
+                        item.model_id,
+                        item.status.as_str(),
+                        item.plugin_id,
+                        item.summary
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn run_status(json: bool) -> anyhow::Result<()> {
+    let status = native_plugins::status().await?;
+    if json {
+        return print_json(&status);
+    }
+    println!("Mixin native plugin market: {}", status.market_url);
+    println!(
+        "Node.js: {}",
+        status
+            .node_version
+            .as_deref()
+            .unwrap_or("not available (declarative plugins still work)")
+    );
+    if status.plugins.is_empty() {
+        println!("Installed plugins: none");
+    } else {
+        for plugin in &status.plugins {
+            let state = if plugin.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            println!(
+                "  {} {} [{}] - {}",
+                plugin.id, plugin.version, state, plugin.description
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_market(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
+    let entries = native_plugins::search_market(query, limit).await?;
+    if json {
+        return print_json(&entries);
+    }
+    for entry in entries {
+        let tag = if entry.installed { " (installed)" } else { "" };
+        println!(
+            "{} {}{tag}\n  {}",
+            entry.id, entry.version, entry.description
+        );
+    }
+    Ok(())
+}
+
+fn run_market_url(url: Option<String>, json: bool) -> anyhow::Result<()> {
+    let resolved = match url {
+        Some(url) => native_plugins::set_market_url(&url)?,
+        None => codex_mixin::plugin_host::market_url()?,
+    };
+    if json {
+        print_json(&json!({ "market_url": resolved }))
+    } else {
+        println!("Mixin plugin market URL: {resolved}");
+        Ok(())
+    }
+}
+
+async fn toggle_plugin(arg: PluginIdArg, enabled: bool) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    let updated = native_plugins::set_enabled(&id, enabled).await?;
+    if arg.json {
+        print_json(&updated)
+    } else {
+        let verb = if enabled { "Enabled" } else { "Disabled" };
+        println!("{verb} native plugin {}", updated.id);
+        Ok(())
+    }
+}
+
+async fn run_config(command: NativePluginConfigCommand) -> anyhow::Result<()> {
+    match command {
+        NativePluginConfigCommand::Get(arg) => {
+            let id = arg.id.or(arg.id_positional).unwrap_or_default();
+            let view = native_plugins::get_config(&id)?;
+            if arg.json {
+                print_json(&view)
+            } else {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+                Ok(())
+            }
+        }
+        NativePluginConfigCommand::Set {
+            id,
+            values_json,
+            secrets_json,
+            json,
+        } => {
+            let values = match values_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str::<BTreeMap<String, Value>>(&raw)
+                        .context("parse --values-json object")?
+                }
+                _ => BTreeMap::new(),
+            };
+            let secrets = match secrets_json {
+                Some(raw) if !raw.trim().is_empty() => parse_secret_updates(&raw)?,
+                _ => BTreeMap::new(),
+            };
+            let updated = native_plugins::set_config(&id, values, secrets).await?;
+            if json {
+                print_json(&updated)
+            } else {
+                println!(
+                    "Updated configuration for native plugin {}",
+                    updated.plugin_id
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+fn parse_secret_updates(raw: &str) -> anyhow::Result<BTreeMap<String, Option<String>>> {
+    let map = serde_json::from_str::<BTreeMap<String, Value>>(raw)
+        .context("parse --secrets-json object")?;
+    let mut out = BTreeMap::new();
+    for (key, value) in map {
+        match value {
+            Value::Null => {
+                out.insert(key, None);
+            }
+            Value::String(text) => {
+                out.insert(key, Some(text));
+            }
+            _ => {
+                ensure!(false, "secret value for `{key}` must be a string or null");
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn print_view(view: &codex_mixin::plugin::UiView) {
+    println!("{}", view.title);
+    if let Some(subtitle) = &view.subtitle {
+        println!("{subtitle}");
+    }
+    for block in &view.blocks {
+        match block {
+            codex_mixin::plugin::UiBlock::Notice { title, message, .. } => {
+                println!("[{title}] {message}");
+            }
+            codex_mixin::plugin::UiBlock::SummaryCards { cards } => {
+                for card in cards {
+                    println!("  {}: {}", card.label, card.value);
+                }
+            }
+            codex_mixin::plugin::UiBlock::ProgressList { title, items } => {
+                println!("{title}:");
+                for item in items {
+                    println!("  {} - {}", item.label, item.value_text);
+                }
+            }
+            codex_mixin::plugin::UiBlock::Table {
+                title,
+                columns,
+                rows,
+            } => {
+                println!("{title}:");
+                println!("  {}", columns.join(" | "));
+                for row in rows {
+                    println!("  {}", row.join(" | "));
+                }
+            }
+            codex_mixin::plugin::UiBlock::KeyValues { title, items } => {
+                println!("{title}:");
+                for kv in items {
+                    println!("  {}: {}", kv.key, kv.value);
+                }
+            }
+            codex_mixin::plugin::UiBlock::Badges { title, items } => {
+                let labels: Vec<&str> = items.iter().map(|b| b.label.as_str()).collect();
+                println!("{title}: {}", labels.join(", "));
+            }
+            codex_mixin::plugin::UiBlock::Text { title, body } => {
+                if let Some(title) = title {
+                    println!("{title}:");
+                }
+                println!("{body}");
+            }
+        }
+    }
+}
+
+fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}

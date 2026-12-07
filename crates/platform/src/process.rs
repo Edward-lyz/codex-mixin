@@ -20,6 +20,45 @@ pub fn prepare_background_tokio_command(command: &mut tokio::process::Command) {
     let _ = command;
 }
 
+/// Clear inherited environment variables before launching an external plugin
+/// process and forward only a minimal non-secret runtime allowlist.
+pub fn apply_safe_plugin_env(command: &mut tokio::process::Command) {
+    const SAFE_ENV_KEYS: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ];
+    command.env_clear();
+    for key in SAFE_ENV_KEYS {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 /// Route an interactive child's stdout to the caller's stderr while reserving
 /// the caller's stdout for structured output.
 pub fn interactive_output_to_stderr(command: &mut tokio::process::Command) -> std::io::Result<()> {

@@ -132,6 +132,15 @@ pub async fn refresh_provider_models(id: &str) -> anyhow::Result<ProviderRefresh
             quota_url: None,
         });
     }
+    if let Some(plugin_id) = provider.native_plugin_id.as_deref() {
+        let model_count =
+            crate::application::native_plugins::sync_provider_plugin(plugin_id).await?;
+        return Ok(ProviderRefreshResult {
+            changes: ModelDiscoveryChanges::default(),
+            model_count,
+            quota_url: None,
+        });
+    }
     static DISCOVERY_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = match DISCOVERY_CLIENT.get() {
         Some(client) => client.clone(),

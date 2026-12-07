@@ -25,6 +25,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "agent_management": true,
             "pi_plugins": true,
             "pi_plugin_events": true,
+            "native_plugins": true,
             "provider_oauth_login": true,
             // The default ChatGPT account is an ordinary provider instance; the
             // published `official` row projects it, and every row advertises the

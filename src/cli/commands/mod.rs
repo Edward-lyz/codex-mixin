@@ -9,6 +9,7 @@ pub(crate) mod connect;
 pub(crate) mod context;
 pub(crate) mod doctor;
 pub(crate) mod maintenance;
+pub(crate) mod native_plugin;
 pub(crate) mod plugin;
 pub(crate) mod providers;
 pub(crate) mod report_hook;

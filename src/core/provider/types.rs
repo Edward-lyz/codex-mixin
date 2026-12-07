@@ -27,6 +27,13 @@ pub fn is_managed_pi_provider(provider: &ProviderDefinition) -> bool {
             || provider.pi_plugin_package.is_some())
 }
 
+pub fn is_native_plugin_provider(provider: &ProviderDefinition) -> bool {
+    provider
+        .native_plugin_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
 pub fn is_auto_review_model_id(model_id: &str) -> bool {
     matches!(
         model_id.trim().to_ascii_lowercase().as_str(),
@@ -289,6 +296,9 @@ pub struct ProviderDefinition {
     /// Provider identifier registered inside the isolated Pi runtime (e.g. `workbuddy`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_provider_id: Option<String>,
+    /// Installed Mixin native plugin ID (e.g. `workbuddy-proxy`) that owns this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_plugin_id: Option<String>,
 }
 
 /// Whether the gateway refreshes a provider's model list in the background,
@@ -460,6 +470,7 @@ impl ProviderDefinition {
     /// so such providers are never probed.
     pub fn declares_model_capabilities(&self) -> bool {
         is_managed_pi_provider(self)
+            || is_native_plugin_provider(self)
             || self.model_source == ProviderModelSource::BaiduOneApi
             || crate::provider::spec_for(self.preset_id.as_deref()).declares_model_capabilities
     }
@@ -753,7 +764,10 @@ impl ProviderDefinition {
     }
 
     pub fn has_configured_credentials(&self) -> bool {
-        if is_managed_pi_provider(self) || self.auth.is_configured() {
+        if is_managed_pi_provider(self)
+            || is_native_plugin_provider(self)
+            || self.auth.is_configured()
+        {
             return true;
         }
         match self.preset_id.as_deref() {
