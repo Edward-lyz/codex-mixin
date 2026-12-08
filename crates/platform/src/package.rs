@@ -8,6 +8,29 @@ pub struct PackageTarget {
     pub arch: &'static str,
 }
 
+impl PackageTarget {
+    /// Checks the host loader rather than the CLI's compilation target. The
+    /// statically linked Linux CLI also runs on glibc hosts.
+    pub fn linux_host_uses_musl(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::path::Path;
+
+            let (musl_loader, gnu_loader) = match self.arch {
+                "amd64" => ("/lib/ld-musl-x86_64.so.1", "/lib64/ld-linux-x86-64.so.2"),
+                "arm64" => ("/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"),
+                _ => return false,
+            };
+            Path::new("/etc/alpine-release").is_file()
+                || (Path::new(musl_loader).is_file() && !Path::new(gnu_loader).is_file())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
 pub fn package_target() -> anyhow::Result<PackageTarget> {
     package_target_for(std::env::consts::OS, std::env::consts::ARCH)
 }

@@ -56,3 +56,4 @@ winresource = "0.1.34"
 [profile.release]
 codegen-units = 1
 lto = "thin"
+strip = true

@@ -21,10 +21,10 @@ use crate::plugin::{
 use crate::plugin_host::{
     self, InstalledPluginRecord, LoadedPlugin, SHARED_SIDECAR_POOL, clear_plugin_health,
     copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
-    fetch_market_index, installed_dir, load_health_records, load_installed_plugins, load_plugin,
-    load_plugin_secrets, load_state, load_telemetry, market_url, now_ms, plugin_node,
-    probe_budget_usage, remove_plugin_secrets, render_declarative_view, root, save_state,
-    update_plugin_secrets, upsert_health_records,
+    ensure_plugin_node, fetch_market_index, installed_dir, load_health_records,
+    load_installed_plugins, load_plugin, load_plugin_secrets, load_state, load_telemetry,
+    market_url, now_ms, plugin_node, probe_budget_usage, remove_plugin_secrets,
+    render_declarative_view, root, save_state, update_plugin_secrets, upsert_health_records,
 };
 use crate::provider::{
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderPreset, apply_discovered_models,
@@ -125,6 +125,7 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
         .parent()
         .context("installed plugin path has no parent")?;
     ensure_owner_only_dir(target_parent)?;
+    prewarm_node_runtime(&plugin_root, &manifest).await;
     if target_dir.exists() {
         fs::remove_dir_all(&target_dir).with_context(|| {
             format!("replace existing plugin directory {}", target_dir.display())
@@ -166,6 +167,20 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
 
     let loaded = load_plugin(&plugin_root, &manifest.id)?;
     Ok(summary_of(loaded))
+}
+
+async fn prewarm_node_runtime(plugin_root: &Path, manifest: &PluginManifest) {
+    // Provider plugins provision Node through their initial model sync.
+    if manifest.capabilities.provider.is_none()
+        && manifest.runtime.kind == PluginRuntimeKind::NodeStdio
+        && let Err(error) = ensure_plugin_node(plugin_root).await
+    {
+        tracing::warn!(
+            plugin_id = %manifest.id,
+            error = %format!("{error:#}"),
+            "on-demand Node.js runtime download failed; the plugin will retry on first use"
+        );
+    }
 }
 
 pub async fn remove(id: &str) -> anyhow::Result<()> {

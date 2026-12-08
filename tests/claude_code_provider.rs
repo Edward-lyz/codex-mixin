@@ -107,6 +107,14 @@ struct Gateway(tokio::process::Child);
 impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.0.start_kill();
+        // SIGKILL is synchronous, but the child must also be reaped; otherwise
+        // a test leaving the runtime immediately can leave it running.
+        for _ in 0..100 {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 

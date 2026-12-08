@@ -74,7 +74,11 @@ struct SidecarHandle {
 }
 
 impl SidecarHandle {
-    async fn spawn(plugin: &LoadedPlugin, fingerprint: String) -> anyhow::Result<Arc<Self>> {
+    async fn spawn(
+        root: &Path,
+        plugin: &LoadedPlugin,
+        fingerprint: String,
+    ) -> anyhow::Result<Arc<Self>> {
         ensure!(
             plugin.manifest.runtime.kind == PluginRuntimeKind::NodeStdio,
             "plugin `{}` does not use node_stdio runtime",
@@ -95,8 +99,9 @@ impl SidecarHandle {
         );
         let data_dir = plugin.data_dir.clone();
         tokio::task::spawn_blocking(move || ensure_owner_only_dir(&data_dir)).await??;
-        let (node, _) = super::plugin_node().await
-            .context("Node.js 18 or newer is required. Use the Desktop package or install Node.js for the standalone CLI")?;
+        let (node, _) = super::ensure_plugin_node(root).await.context(
+            "Node.js 18 or newer is required to run node_stdio native plugins and could not be downloaded automatically",
+        )?;
         let mut command = Command::new(node);
         prepare_background_tokio_command(&mut command);
         apply_safe_plugin_env(&mut command);
@@ -374,7 +379,7 @@ impl SidecarPool {
         payload: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
-        let lease = self.acquire(plugin).await?;
+        let lease = self.acquire(root, plugin).await?;
         let handle = lease.handle();
         let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
         let mut secrets =
@@ -442,7 +447,7 @@ impl SidecarPool {
         }
     }
 
-    async fn acquire(&self, plugin: &LoadedPlugin) -> anyhow::Result<SidecarLease> {
+    async fn acquire(&self, root: &Path, plugin: &LoadedPlugin) -> anyhow::Result<SidecarLease> {
         let fingerprint = format!(
             "{}:{}",
             plugin.manifest.version, plugin.record.installed_at_ms
@@ -474,7 +479,7 @@ impl SidecarPool {
             }
             drop(lease);
         }
-        let spawned = SidecarHandle::spawn(plugin, fingerprint).await?;
+        let spawned = SidecarHandle::spawn(root, plugin, fingerprint).await?;
         let lease = SidecarLease::acquire(Arc::clone(&spawned));
         let replaced = {
             let mut map = self.handles.lock().await;

@@ -91,7 +91,7 @@ struct PluginDetail {
     page: Entity<PluginsPage>,
     id: String,
     market: Option<crate::model::NativeMarketEntry>,
-    installed_signature: Option<(String, bool, bool)>,
+    installed_signature: Option<(String, bool)>,
     config_loading: bool,
     config_error: Option<SharedString>,
     settings: Vec<SettingDraft>,
@@ -185,16 +185,9 @@ impl PluginDetail {
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let installed = self.installed(cx).cloned();
-        let node_available = self
-            .page
-            .read(cx)
-            .status
-            .value
-            .as_ref()
-            .is_some_and(|status| status.node_available);
         let signature = installed
             .as_ref()
-            .map(|plugin| (plugin.version.clone(), plugin.enabled, node_available));
+            .map(|plugin| (plugin.version.clone(), plugin.enabled));
         if self.installed_signature == signature {
             return;
         }
@@ -446,15 +439,7 @@ impl PluginDetail {
         plugin: &NativePluginSummary,
         cx: &mut Context<Self>,
     ) {
-        let available = plugin.runtime != "node_stdio"
-            || self
-                .page
-                .read(cx)
-                .status
-                .value
-                .as_ref()
-                .is_some_and(|status| status.node_available);
-        if !available || !plugin.enabled {
+        if !plugin.enabled {
             return;
         }
         let state = if slot == "quota_wall" {
@@ -472,6 +457,14 @@ impl PluginDetail {
             return;
         }
         let version = plugin.version.clone();
+        let may_provision_node = plugin.runtime == "node_stdio"
+            && !self
+                .page
+                .read(cx)
+                .status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.node_available);
         let work = query(
             vec![
                 "plugin".into(),
@@ -496,6 +489,9 @@ impl PluginDetail {
                     && (retry || plugin.version != version)
                 {
                     detail.load_view(slot, &plugin, cx);
+                }
+                if may_provision_node {
+                    detail.page.update(cx, |page, cx| page.reload_status(cx));
                 }
                 cx.notify();
             });
