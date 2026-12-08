@@ -23,8 +23,9 @@ pub use store::{
     effective_settings, ensure_redaction_key, installed_dir, load_health_records,
     load_installed_plugins, load_manifest, load_plugin, load_plugin_secrets, load_state,
     load_telemetry, now_ms, probe_budget_usage, read_health_generation, read_pipeline_generation,
-    record_redaction_counters, record_telemetry, remove_plugin_secrets, root, save_plugin_secrets,
-    save_state, touch_health_generation, touch_pipeline_generation, upsert_health_records,
+    record_redaction_counters, record_telemetry, remove_plugin_secrets, root, save_state,
+    touch_health_generation, touch_pipeline_generation, update_plugin_secrets,
+    upsert_health_records,
 };
 
 pub static SHARED_SIDECAR_POOL: LazyLock<SidecarPool> = LazyLock::new(SidecarPool::default);

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
@@ -31,7 +31,7 @@ use crate::model::{
     NativeSettingOption, NativeUiView,
 };
 use crate::sdui::render_ui_view;
-use crate::store::{Change, Snapshot, query};
+use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
 use crate::widgets::{letter_logo_tile, pill, row_divider, section, setting_row};
 
@@ -100,8 +100,10 @@ struct PluginDetail {
     quota: Snapshot<NativeUiView>,
     action_result: Option<NativeActionResult>,
     form_error: Option<SharedString>,
-    probe_provider: Entity<InputState>,
-    probe_model: Entity<InputState>,
+    probe_provider: Entity<SelectState<SearchableVec<NativeSettingOption>>>,
+    probe_model: Entity<SelectState<SearchableVec<NativeSettingOption>>>,
+    probe_providers: Vec<NativeSettingOption>,
+    probe_models: Vec<NativeSettingOption>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,26 +115,38 @@ impl PluginDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let probe_provider =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.probe_provider")));
-        let probe_model =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("plugins.probe_model")));
+        let probe_provider = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let probe_model = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
         let page_subscription = cx.observe_in(&page, window, |detail, _, window, cx| {
             detail.sync(window, cx);
             cx.notify();
         });
-        let provider_subscription = cx.subscribe(
+        let store_subscription =
+            cx.observe_in(&Store::global(cx), window, |detail, _, window, cx| {
+                detail.sync_probe_choices(window, cx);
+            });
+        let provider_subscription = cx.subscribe_in(
             &probe_provider,
-            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+            window,
+            |detail, _, _: &SelectEvent<_>, window, cx| {
+                detail.probe_model.update(cx, |state, cx| {
+                    state.set_selected_index(None, window, cx);
+                });
+                detail.sync_probe_choices(window, cx);
+                cx.notify();
+            },
         );
-        let model_subscription = cx.subscribe(
-            &probe_model,
-            |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
-        );
+        let model_subscription =
+            cx.subscribe(&probe_model, |_, _, _: &SelectEvent<_>, cx| cx.notify());
         // The click handler is still updating PluginsPage while creating this
         // entity. Its snapshot is readable after that update has returned.
         cx.defer_in(window, |detail, window, cx| {
             detail.sync(window, cx);
+            detail.sync_probe_choices(window, cx);
             cx.notify();
         });
         Self {
@@ -150,7 +164,14 @@ impl PluginDetail {
             form_error: None,
             probe_provider,
             probe_model,
-            _subscriptions: vec![page_subscription, provider_subscription, model_subscription],
+            probe_providers: Vec::new(),
+            probe_models: Vec::new(),
+            _subscriptions: vec![
+                page_subscription,
+                store_subscription,
+                provider_subscription,
+                model_subscription,
+            ],
         }
     }
 
@@ -186,18 +207,96 @@ impl PluginDetail {
                 self.load_config(&plugin, window, cx);
             }
             self.load_views(&plugin, cx);
-            if let Some(provider) = plugin.mixin_provider_id {
-                self.probe_provider.update(cx, |state, cx| {
-                    if state.value().is_empty() {
-                        state.set_value(provider, window, cx);
-                    }
-                });
-            }
         } else {
             self.settings.clear();
             self.view = Snapshot::default();
             self.quota = Snapshot::default();
         }
+    }
+
+    fn sync_probe_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plugin) = self.installed(cx).filter(|plugin| {
+            plugin
+                .manifest
+                .capabilities
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.enabled)
+        }) else {
+            return;
+        };
+        let managed_provider = plugin.mixin_provider_id.clone();
+        let store = Store::global(cx);
+        let providers = store
+            .read(cx)
+            .providers
+            .value
+            .as_ref()
+            .map_or(&[][..], |list| list.providers.as_slice());
+        let mut options = providers
+            .iter()
+            .filter(|provider| {
+                provider.enabled
+                    && (!provider.cached_models.is_empty() || !provider.selected_models.is_empty())
+            })
+            .map(|provider| NativeSettingOption {
+                label: format!("{} ({})", provider.display_name, provider.id),
+                value: provider.id.clone(),
+            })
+            .collect::<Vec<_>>();
+        options.sort_by(|a, b| a.label.cmp(&b.label));
+        let options_changed = self.probe_providers != options;
+        let default_provider = managed_provider
+            .as_ref()
+            .filter(|id| options_changed && options.iter().any(|option| &option.value == *id));
+        let selected = self
+            .probe_provider
+            .read(cx)
+            .selected_value()
+            .filter(|id| options.iter().any(|option| &option.value == *id))
+            .or(default_provider);
+        let models = providers
+            .iter()
+            .find(|provider| selected == Some(&provider.id))
+            .map(|provider| {
+                let mut models: BTreeMap<_, _> = provider
+                    .selected_models
+                    .iter()
+                    .filter(|id| !provider.unavailable_selected_models.contains(id))
+                    .map(|id| (id.clone(), id.clone()))
+                    .collect();
+                for model in &provider.cached_models {
+                    let label = model
+                        .display_name
+                        .as_ref()
+                        .filter(|name| *name != &model.id)
+                        .map_or_else(|| model.id.clone(), |name| format!("{name} ({})", model.id));
+                    models.insert(model.id.clone(), label);
+                }
+                models
+                    .into_iter()
+                    .map(|(value, label)| NativeSettingOption { value, label })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if options_changed {
+            self.probe_providers = options.clone();
+            self.probe_provider.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(options), window, cx);
+                if state.selected_value().is_none()
+                    && let Some(provider) = default_provider
+                {
+                    state.set_selected_value(provider, window, cx);
+                }
+            });
+        }
+        if self.probe_models != models {
+            self.probe_models = models;
+            self.probe_model.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(self.probe_models.clone()), window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn load_config(
@@ -862,24 +961,29 @@ impl PluginDetail {
     }
 
     fn render_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = !self.probe_provider.read(cx).value().trim().is_empty()
-            && !self.probe_model.read(cx).value().trim().is_empty();
+        let provider_selected = self.probe_provider.read(cx).selected_value().is_some();
+        let ready = provider_selected && self.probe_model.read(cx).selected_value().is_some();
         let body = h_flex()
             .px_4()
             .py_3()
             .gap_2()
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.probe_provider)
+                    Select::new(&self.probe_provider)
+                        .placeholder(t!("plugins.probe_provider"))
                         .small()
-                        .disabled(is_busy(cx)),
+                        .w_full()
+                        .disabled(self.probe_providers.is_empty() || is_busy(cx)),
                 ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.probe_model).small().disabled(is_busy(cx))),
+                div().flex_1().min_w_0().child(
+                    Select::new(&self.probe_model)
+                        .placeholder(t!("plugins.probe_model"))
+                        .small()
+                        .w_full()
+                        .disabled(self.probe_models.is_empty() || is_busy(cx)),
+                ),
             )
             .child(
                 Button::new("plugin-run-probe")
@@ -888,8 +992,12 @@ impl PluginDetail {
                     .label(t!("plugins.run_probe"))
                     .disabled(!ready || is_busy(cx))
                     .on_click(cx.listener(|detail, _, _, cx| {
-                        let provider = detail.probe_provider.read(cx).value();
-                        let model = detail.probe_model.read(cx).value();
+                        let (Some(provider), Some(model)) = (
+                            detail.probe_provider.read(cx).selected_value(),
+                            detail.probe_model.read(cx).selected_value(),
+                        ) else {
+                            return;
+                        };
                         detail.run_action(
                             Change::new(
                                 t!("plugins.run_probe"),
@@ -897,8 +1005,8 @@ impl PluginDetail {
                                     "plugin".into(),
                                     "probe".into(),
                                     format!("--id={}", detail.id),
-                                    format!("--provider={}", provider.trim()),
-                                    format!("--model={}", model.trim()),
+                                    format!("--provider={provider}"),
+                                    format!("--model={model}"),
                                     "--json".into(),
                                 ],
                             ),

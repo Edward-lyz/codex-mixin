@@ -3,6 +3,7 @@
 //! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
 
 mod probe;
+mod workbuddy_login;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,8 +23,8 @@ use crate::plugin_host::{
     copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
     fetch_market_index, installed_dir, load_health_records, load_installed_plugins, load_plugin,
     load_plugin_secrets, load_state, load_telemetry, market_url, now_ms, plugin_node,
-    probe_budget_usage, remove_plugin_secrets, render_declarative_view, root, save_plugin_secrets,
-    save_state, upsert_health_records,
+    probe_budget_usage, remove_plugin_secrets, render_declarative_view, root, save_state,
+    update_plugin_secrets, upsert_health_records,
 };
 use crate::provider::{
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderPreset, apply_discovered_models,
@@ -269,18 +270,19 @@ pub async fn set_config(
     save_state(&plugin_root, &state)?;
 
     if !secret_updates.is_empty() {
-        let mut secrets = load_plugin_secrets(&plugin_root, id)?;
-        for (key, maybe_val) in secret_updates {
-            match maybe_val {
-                Some(val) if !val.is_empty() => {
-                    secrets.insert(key, val);
-                }
-                _ => {
-                    secrets.remove(&key);
+        update_plugin_secrets(&plugin_root, id, |secrets| {
+            for (key, maybe_val) in secret_updates {
+                match maybe_val {
+                    Some(val) if !val.is_empty() => {
+                        secrets.insert(key, val);
+                    }
+                    _ => {
+                        secrets.remove(&key);
+                    }
                 }
             }
-        }
-        save_plugin_secrets(&plugin_root, id, &secrets)?;
+            true
+        })?;
     }
 
     SHARED_SIDECAR_POOL.evict(id).await;
@@ -416,6 +418,9 @@ pub async fn run_action(
     match loaded.manifest.runtime.kind {
         PluginRuntimeKind::Declarative => run_declarative_action(&plugin_root, &loaded, action_id),
         PluginRuntimeKind::NodeStdio => {
+            if id == "workbuddy-proxy" && action_id == "browser_login" {
+                return workbuddy_login::run(&plugin_root, &loaded).await;
+            }
             let raw = SHARED_SIDECAR_POOL
                 .call_plugin(
                     &plugin_root,

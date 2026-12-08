@@ -331,7 +331,22 @@ pub fn load_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<BTreeMap<Str
     serde_json::from_slice(plaintext).context("parse decrypted plugin secrets")
 }
 
-pub fn save_plugin_secrets(
+pub fn update_plugin_secrets(
+    root: &Path,
+    id: &str,
+    update: impl FnOnce(&mut BTreeMap<String, String>) -> bool,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    validate_plugin_id(id)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let mut secrets = load_plugin_secrets(root, id)?;
+    if update(&mut secrets) {
+        save_plugin_secrets(root, id, &secrets)?;
+    }
+    Ok(secrets)
+}
+
+fn save_plugin_secrets(
     root: &Path,
     id: &str,
     secrets: &BTreeMap<String, String>,
@@ -369,6 +384,7 @@ pub fn save_plugin_secrets(
 pub fn remove_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         let _ = touch_pipeline_generation(root);

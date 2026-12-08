@@ -261,11 +261,11 @@ plugins.run_probe:
   en: "Run probe"
   zh-CN: "开始探测"
 plugins.probe_provider:
-  en: "Provider ID"
-  zh-CN: "供应商 ID"
+  en: "Select a provider"
+  zh-CN: "选择供应商"
 plugins.probe_model:
-  en: "Model ID"
-  zh-CN: "模型 ID"
+  en: "Select a model"
+  zh-CN: "选择模型"
 plugins.health:
   en: "Health"
   zh-CN: "健康状态"

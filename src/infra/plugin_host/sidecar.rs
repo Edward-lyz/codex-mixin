@@ -23,7 +23,9 @@ use crate::platform::{
 };
 use crate::plugin::PluginRuntimeKind;
 
-use super::store::{LoadedPlugin, effective_settings, load_plugin_secrets, now_ms};
+use super::store::{
+    LoadedPlugin, effective_settings, load_plugin_secrets, now_ms, update_plugin_secrets,
+};
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TTL_MS: u64 = 5 * 60 * 1000;
@@ -316,12 +318,35 @@ impl SidecarPool {
     ) -> anyhow::Result<Value> {
         let handle = self.acquire(plugin).await?;
         let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
-        let secrets =
+        let mut secrets =
             if plugin.manifest.permissions.secrets == crate::plugin::SecretAccess::OwnNamespace {
                 load_plugin_secrets(root, &plugin.manifest.id)?
             } else {
                 BTreeMap::new()
             };
+        if plugin.manifest.id == "workbuddy-proxy"
+            && plugin
+                .manifest
+                .ui
+                .actions
+                .iter()
+                .any(|action| action.id == "browser_login")
+            && !method.starts_with("auth.")
+        {
+            let key = if settings.get("region").and_then(Value::as_str) == Some("intl") {
+                "browser_session_intl"
+            } else {
+                "browser_session_cn"
+            };
+            if due_workbuddy_session(&secrets, key).is_some()
+                && !(matches!(method, "provider.prepare_request" | "provider.list_models")
+                    && secrets
+                        .get("api_key")
+                        .is_some_and(|key| !key.trim().is_empty()))
+            {
+                secrets = refresh_workbuddy_session(root, &handle, &settings, key).await?;
+            }
+        }
         let params = json!({
             "plugin_id": plugin.manifest.id,
             "settings": settings,
@@ -363,4 +388,76 @@ impl SidecarPool {
         self.ensure_idle_reaper();
         Ok(spawned)
     }
+}
+
+fn due_workbuddy_session<'a>(secrets: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    let raw = secrets.get(key)?;
+    let session: Value = serde_json::from_str(raw).ok()?;
+    let expiry = session.get("expiresAt").and_then(Value::as_u64)?;
+    let refresh_expiry = session
+        .get("refreshExpiresAt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let now = now_ms();
+    let refreshable = session
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    (refreshable
+        && expiry > 0
+        && expiry <= now + 60_000
+        && (refresh_expiry == 0 || refresh_expiry > now))
+        .then_some(raw.as_str())
+}
+
+async fn refresh_workbuddy_session(
+    root: &Path,
+    handle: &SidecarHandle,
+    settings: &BTreeMap<String, Value>,
+    key: &'static str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    const ID: &str = "workbuddy-proxy";
+    // Another desktop, CLI or gateway process may have rotated this credential.
+    let lock_path = root
+        .join("secrets")
+        .join(format!("workbuddy-refresh-{key}.json"));
+    let _lock = tokio::task::spawn_blocking(move || crate::platform::oauth::lock_oauth(&lock_path))
+        .await??;
+    let secrets = load_plugin_secrets(root, ID)?;
+    let Some(previous) = due_workbuddy_session(&secrets, key) else {
+        return Ok(secrets);
+    };
+    let response = handle
+        .call(
+            "auth.refresh",
+            json!({ "settings": settings, "secrets": { (key): previous } }),
+            Duration::from_secs(10),
+        )
+        .await;
+    let refreshed = match response {
+        Ok(session)
+            if session
+                .get("accessToken")
+                .and_then(Value::as_str)
+                .is_some_and(|token| !token.is_empty()) =>
+        {
+            session
+        }
+        _ => {
+            tracing::debug!("WorkBuddy browser session refresh failed; keeping the stored session");
+            return Ok(secrets);
+        }
+    };
+    let root = root.to_owned();
+    let previous = previous.to_owned();
+    tokio::task::spawn_blocking(move || {
+        update_plugin_secrets(&root, ID, |secrets| {
+            if secrets.get(key) != Some(&previous) {
+                return false;
+            }
+            secrets.insert(key.to_owned(), refreshed.to_string());
+            true
+        })
+    })
+    .await?
 }

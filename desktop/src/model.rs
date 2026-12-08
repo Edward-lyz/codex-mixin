@@ -516,7 +516,7 @@ pub struct NativeSettingField {
     pub default: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct NativeSettingOption {
     pub value: String,
     pub label: String,
