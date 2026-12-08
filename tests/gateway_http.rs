@@ -191,6 +191,7 @@ enum OfficialWebSocketBehavior {
     Silent,
     SlowHandshake,
     RateLimitedHttp,
+    RejectSystemMessages,
 }
 
 fn has_native_agent_envelope(body: &Value) -> bool {
@@ -1323,6 +1324,19 @@ async fn mock_official_responses(
                 .to_string(),
             ))
             .unwrap();
+    }
+    if matches!(
+        state.websocket_behavior,
+        OfficialWebSocketBehavior::RejectSystemMessages
+    ) && body["input"]
+        .as_array()
+        .is_some_and(|input| input.iter().any(|item| item["role"] == "system"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"System messages are not allowed"})),
+        )
+            .into_response();
     }
     if matches!(
         state.websocket_behavior,

@@ -190,6 +190,44 @@ async fn flat_model_aliases_preserve_upstream_ids_across_http_apis() {
 }
 
 #[tokio::test]
+async fn gemini_inbound_preserves_system_instructions_for_official_models() {
+    let (gateway, official_requests, _, _codex_home) = spawn_gateway_with_mock_official(
+        OfficialWebSocketBehavior::RejectSystemMessages,
+        Duration::from_secs(2),
+    )
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{gateway}/v1beta/models/gpt-5.5:streamGenerateContent?alt=sse"
+        ))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&json!({
+            "systemInstruction": {"parts": [{"text":"Answer briefly."},{"text":"Use plain text."}]},
+            "contents": [{"role":"user","parts":[{"text":"Say hi."}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let events = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(events.contains("\"finishReason\":\"STOP\""), "{events}");
+
+    let sent = official_requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["instructions"],
+        "Answer briefly.\n\nUse plain text."
+    );
+    assert_eq!(
+        sent[0]["input"],
+        json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"Say hi."}]}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn gemini_inbound_accepts_signed_function_response_replay() {
     // Antigravity CLI echoes the call's thoughtSignature onto the functionResponse part and
     // can send the response under either role.
