@@ -40,20 +40,24 @@ const NATIVE_SECRETS_ENV: &str = "CODEX_MIXIN_DESKTOP_PLUGIN_SECRETS";
 impl PluginsPage {
     pub fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let market = self.market_entry(id, cx).cloned();
-        let name = self
-            .installed()
-            .iter()
-            .find(|plugin| plugin.id == id)
-            .map(|plugin| plugin.name.clone())
-            .or_else(|| market.as_ref().map(|entry| entry.name.clone()))
-            .unwrap_or_else(|| id.to_owned());
         let page = cx.entity();
         let detail = cx.new(|cx| PluginDetail::new(page, id.to_owned(), market, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title(name.clone())
-                .w(px(680.0))
+                .centered()
+                .w(px(620.0))
+                .p_0()
+                .close_button(false)
                 .child(detail.clone())
+                .footer(
+                    h_flex().justify_end().w_full().px_4().py_2().child(
+                        Button::new("plugin-detail-close")
+                            .small()
+                            .ghost()
+                            .label(t!("common.close"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
         });
     }
 }
@@ -91,6 +95,7 @@ struct PluginDetail {
     config_loading: bool,
     config_error: Option<SharedString>,
     settings: Vec<SettingDraft>,
+    settings_open: bool,
     view: Snapshot<NativeUiView>,
     quota: Snapshot<NativeUiView>,
     action_result: Option<NativeActionResult>,
@@ -124,7 +129,13 @@ impl PluginDetail {
             &probe_model,
             |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
         );
-        let mut detail = Self {
+        // The click handler is still updating PluginsPage while creating this
+        // entity. Its snapshot is readable after that update has returned.
+        cx.defer_in(window, |detail, window, cx| {
+            detail.sync(window, cx);
+            cx.notify();
+        });
+        Self {
             page,
             id,
             market,
@@ -132,6 +143,7 @@ impl PluginDetail {
             config_loading: false,
             config_error: None,
             settings: Vec::new(),
+            settings_open: false,
             view: Snapshot::default(),
             quota: Snapshot::default(),
             action_result: None,
@@ -139,9 +151,7 @@ impl PluginDetail {
             probe_provider,
             probe_model,
             _subscriptions: vec![page_subscription, provider_subscription, model_subscription],
-        };
-        detail.sync(window, cx);
-        detail
+        }
     }
 
     fn installed<'a>(&self, cx: &'a App) -> Option<&'a NativePluginSummary> {
@@ -690,25 +700,28 @@ impl PluginDetail {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let busy = is_busy(cx);
-        let id = self.id.clone();
+        let enabled = plugin.enabled;
         let name = plugin.name.clone();
-        let state_command = if plugin.enabled { "disable" } else { "enable" };
-        let state_label = if plugin.enabled {
-            tr!("plugins.disable")
-        } else {
-            tr!("plugins.enable")
-        };
-        let colors = cx.theme().colors;
-        let pending = self
-            .page
-            .read(cx)
-            .running
-            .as_ref()
-            .and_then(Option::as_deref)
-            == Some(self.id.as_str());
         h_flex()
             .flex_wrap()
             .gap_2()
+            .when(!plugin.manifest.settings_schema.is_empty(), |actions| {
+                actions.child(
+                    Button::new("plugin-settings-disclosure")
+                        .small()
+                        .outline()
+                        .label(t!("plugins.settings"))
+                        .icon(if self.settings_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .on_click(cx.listener(|detail, _, _, cx| {
+                            detail.settings_open = !detail.settings_open;
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(plugin.mixin_provider_id.clone(), |actions, provider_id| {
                 actions.child(
                     Button::new("plugin-open-provider")
@@ -717,23 +730,11 @@ impl PluginDetail {
                         .label(t!("plugins.open_provider"))
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
-                            Console::open_provider(provider_id.clone(), cx);
+                            let provider_id = provider_id.clone();
+                            cx.defer(move |cx| Console::open_provider(provider_id, cx));
                         }),
                 )
             })
-            .child(
-                Button::new("plugin-enable-state")
-                    .outline()
-                    .small()
-                    .label(state_label.clone())
-                    .disabled(busy)
-                    .on_click(cx.listener(move |detail, _, _, cx| {
-                        detail.run(
-                            plugin_change(state_label.clone(), state_command, &detail.id),
-                            cx,
-                        )
-                    })),
-            )
             .when(
                 plugin.mixin_provider_id.is_some() && plugin.enabled,
                 |actions| {
@@ -751,41 +752,40 @@ impl PluginDetail {
                 },
             )
             .child(
+                Button::new("plugin-enable-state")
+                    .ghost()
+                    .small()
+                    .label(if enabled {
+                        t!("plugins.disable")
+                    } else {
+                        t!("plugins.enable")
+                    })
+                    .disabled(busy)
+                    .on_click(cx.listener(move |detail, _, _, cx| {
+                        let (label, command) = if enabled {
+                            (t!("plugins.disable"), "disable")
+                        } else {
+                            (t!("plugins.enable"), "enable")
+                        };
+                        detail.run(plugin_change(label, command, &detail.id), cx);
+                    })),
+            )
+            .child(
                 Button::new("plugin-remove")
-                    .danger()
+                    .ghost()
                     .small()
                     .label(t!("plugins.remove"))
                     .disabled(busy)
                     .on_click(cx.listener(move |detail, _, window, cx| {
-                        let weak = detail.page.downgrade();
-                        let id = id.clone();
-                        let title = tr!("plugins.remove_title", name = name);
-                        window.open_alert_dialog(cx, move |dialog, _, _| {
-                            let weak = weak.clone();
-                            let id = id.clone();
-                            dialog
-                                .title(title.clone())
-                                .description(tr!("plugins.remove_confirm"))
-                                .confirm()
-                                .ok_text(t!("plugins.remove"))
-                                .ok_variant(ButtonVariant::Danger)
-                                .cancel_text(t!("common.cancel"))
-                                .on_ok(move |_, _, cx| {
-                                    let _ = weak.update(cx, |page, cx| {
-                                        page.run_change(
-                                            Some(id.clone()),
-                                            plugin_change(t!("plugins.remove"), "remove", &id),
-                                            cx,
-                                        );
-                                    });
-                                    true
-                                })
-                        });
+                        PluginsPage::confirm_remove(
+                            detail.page.downgrade(),
+                            detail.id.clone(),
+                            &name,
+                            window,
+                            cx,
+                        );
                     })),
             )
-            .when(pending, |actions| {
-                actions.child(pill(t!("plugins.working"), colors.primary))
-            })
     }
 
     fn plugin_actions(
@@ -983,128 +983,20 @@ impl Render for PluginDetail {
             .cloned()
             .or_else(|| self.market.clone());
         let colors = cx.theme().colors;
-        let mut body = v_flex().w_full().gap_4();
-        if let Some((name, en, zh, version, kinds, runtime, author, homepage)) = installed
+        let name = installed
             .as_ref()
-            .map(|plugin| {
-                (
-                    plugin.name.as_str(),
-                    plugin.description.as_str(),
-                    plugin.description_zh.as_deref(),
-                    plugin.version.as_str(),
-                    plugin.kinds.as_slice(),
-                    plugin.runtime.as_str(),
-                    plugin.manifest.author.as_deref(),
-                    plugin.manifest.homepage.as_deref(),
-                )
-            })
-            .or_else(|| {
-                market.as_ref().map(|entry| {
-                    (
-                        entry.name.as_str(),
-                        entry.description.as_str(),
-                        entry.description_zh.as_deref(),
-                        entry.version.as_str(),
-                        entry.kinds.as_slice(),
-                        entry.runtime.as_str(),
-                        entry.author.as_deref(),
-                        entry.homepage.as_deref(),
-                    )
-                })
-            })
-        {
-            let version = if installed.is_some() {
-                tr!("plugins.version_installed", version = version)
-            } else {
-                tr!("plugins.version_available", version = version)
-            };
-            let meta = author.map_or_else(
+            .map(|plugin| plugin.name.as_str())
+            .or_else(|| market.as_ref().map(|entry| entry.name.as_str()))
+            .unwrap_or(&self.id)
+            .to_owned();
+        let byline = installed
+            .as_ref()
+            .and_then(|plugin| plugin.manifest.author.as_ref())
+            .or_else(|| market.as_ref().and_then(|entry| entry.author.as_ref()))
+            .map_or_else(
                 || self.id.clone(),
                 |author| format!("{author} \u{b7} {}", self.id),
             );
-            body = body.child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(letter_logo_tile(name, cx))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .truncate()
-                                            .child(meta),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .gap_1()
-                                            .child(pill(version, colors.muted_foreground))
-                                            .when_some(
-                                                market.as_ref().filter(|entry| {
-                                                    installed.as_ref().is_some_and(|plugin| {
-                                                        entry.version != plugin.version
-                                                    })
-                                                }),
-                                                |row, entry| {
-                                                    row.child(pill(
-                                                        t!(
-                                                            "plugins.version_available",
-                                                            version = entry.version
-                                                        ),
-                                                        colors.primary,
-                                                    ))
-                                                },
-                                            ),
-                                    ),
-                            )
-                            .when_some(
-                                homepage.filter(|url| {
-                                    url.starts_with("https://") || url.starts_with("http://")
-                                }),
-                                |header, url| {
-                                    let url = url.to_owned();
-                                    header.child(
-                                        Button::new("plugin-homepage")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::ExternalLink)
-                                            .label(t!("plugins.homepage"))
-                                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(div().text_sm().child(localized_desc(en, zh)))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(pill(runtime_label(runtime), colors.muted_foreground))
-                            .children(
-                                kinds
-                                    .iter()
-                                    .map(|kind| pill(kind_label(kind), colors.primary)),
-                            ),
-                    ),
-            );
-        } else if page.status.loading || page.market.loading {
-            body = body.child(Skeleton::new().h_10());
-        } else {
-            body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("plugins.unavailable")),
-            );
-        }
-        let error = page.change_error(Some(self.id.clone()), self.page.downgrade(), cx);
         let market_action = market.as_ref().and_then(|entry| match installed.as_ref() {
             Some(plugin) if crate::updater::is_newer(&entry.version, &plugin.version) => {
                 Some(CardAction::Update)
@@ -1114,19 +1006,33 @@ impl Render for PluginDetail {
             }
             _ => None,
         });
-        if let Some(error) = error {
-            body = body.child(error);
-        }
-        if let Some(action) = market_action {
-            let pending = self
-                .page
-                .read(cx)
-                .running
-                .as_ref()
-                .and_then(Option::as_deref)
-                == Some(self.id.as_str());
-            body = body.child(
-                h_flex().justify_end().child(
+        let pending = page.running.as_ref().and_then(Option::as_deref) == Some(self.id.as_str());
+        let error = page.change_error(Some(self.id.clone()), self.page.downgrade(), cx);
+        let show_installed = installed.is_some() && market_action.is_none();
+        let header = h_flex()
+            .w_full()
+            .min_h(px(76.0))
+            .px_4()
+            .gap_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(letter_logo_tile(&name, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_base().font_semibold().truncate().child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .truncate()
+                            .child(byline),
+                    ),
+            )
+            .when_some(market_action, |header, action| {
+                header.child(
                     Button::new("plugin-detail-install")
                         .primary()
                         .small()
@@ -1151,13 +1057,125 @@ impl Render for PluginDetail {
                                 cx,
                             );
                         })),
-                ),
+                )
+            })
+            .when(show_installed, |header| {
+                header.child(pill(
+                    if pending {
+                        tr!("plugins.working")
+                    } else {
+                        tr!("plugins.installed")
+                    },
+                    colors.muted_foreground,
+                ))
+            });
+        let mut body = v_flex().w_full().gap_3().p_4();
+        if let Some((en, zh, version, kinds, runtime, homepage)) = installed
+            .as_ref()
+            .map(|plugin| {
+                (
+                    plugin.description.as_str(),
+                    plugin.description_zh.as_deref(),
+                    plugin.version.as_str(),
+                    plugin.kinds.as_slice(),
+                    plugin.runtime.as_str(),
+                    plugin.manifest.homepage.as_deref(),
+                )
+            })
+            .or_else(|| {
+                market.as_ref().map(|entry| {
+                    (
+                        entry.description.as_str(),
+                        entry.description_zh.as_deref(),
+                        entry.version.as_str(),
+                        entry.kinds.as_slice(),
+                        entry.runtime.as_str(),
+                        entry.homepage.as_deref(),
+                    )
+                })
+            })
+        {
+            let kind_names = kinds
+                .iter()
+                .map(|kind| kind_label(kind).to_string())
+                .collect::<Vec<_>>();
+            body = body.child(
+                v_flex()
+                    .gap_3()
+                    .child(div().text_sm().child(localized_desc(en, zh)))
+                    .child(
+                        h_flex()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(colors.border)
+                            .overflow_hidden()
+                            .children(
+                                [
+                                    (t!("plugins.version"), format!("v{version}")),
+                                    (t!("plugins.runtime"), runtime_label(runtime).to_string()),
+                                    (t!("plugins.type"), kind_names.join(" / ")),
+                                ]
+                                .into_iter()
+                                .filter(|(_, value)| !value.is_empty())
+                                .enumerate()
+                                .map(|(index, (label, value))| {
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_1()
+                                        .when(index > 0, |fact| {
+                                            fact.border_l_1().border_color(colors.border)
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.muted_foreground)
+                                                .child(label),
+                                        )
+                                        .child(div().text_sm().child(value))
+                                }),
+                            ),
+                    )
+                    .when_some(
+                        homepage.filter(|url| {
+                            url.starts_with("https://") || url.starts_with("http://")
+                        }),
+                        |body, url| {
+                            let url = url.to_owned();
+                            body.child(
+                                h_flex().child(
+                                    Button::new("plugin-homepage")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label(t!("plugins.homepage"))
+                                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                                ),
+                            )
+                        },
+                    ),
             );
+        } else if page.status.loading || page.market.loading {
+            body = body.child(Skeleton::new().h_10());
+        } else {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(t!("plugins.unavailable")),
+            );
+        }
+        if let Some(error) = error {
+            body = body.child(error);
         }
         if let Some(plugin) = installed {
             body = body
                 .child(self.render_actions(&plugin, cx))
-                .children(self.settings_form(&plugin, cx))
+                .when(self.settings_open, |body| {
+                    body.children(self.settings_form(&plugin, cx))
+                })
                 .children(self.plugin_actions(&plugin, cx))
                 .when(
                     plugin.enabled
@@ -1217,13 +1235,14 @@ impl Render for PluginDetail {
             }
             body = body.child(self.render_health(cx));
         }
-        div()
-            .id("plugin-details-scroll")
-            .w_full()
-            .max_h(window.viewport_size().height - px(170.0))
-            .overflow_y_scroll()
-            .pr_1()
-            .child(body)
+        v_flex().w_full().child(header).child(
+            div()
+                .id("plugin-details-scroll")
+                .w_full()
+                .max_h((window.viewport_size().height - px(185.0)).min(px(560.0)))
+                .overflow_y_scroll()
+                .child(body),
+        )
     }
 }
 

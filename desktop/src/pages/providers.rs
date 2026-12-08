@@ -328,7 +328,10 @@ impl ProvidersPage {
                         .ghost()
                         .small()
                         .label(t!("providers.open_plugin_detail"))
-                        .on_click(move |_, _, cx| Console::open_plugin(plugin_id.clone(), cx)),
+                        .on_click(move |_, _, cx| {
+                            let plugin_id = plugin_id.clone();
+                            cx.defer(move |cx| Console::open_plugin(plugin_id, cx));
+                        }),
                 )
             })
             .child(

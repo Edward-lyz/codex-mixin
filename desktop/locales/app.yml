@@ -29,6 +29,9 @@ cli.exit_code:
 common.apply:
   en: "Apply Changes"
   zh-CN: "应用更改"
+common.close:
+  en: "Close"
+  zh-CN: "关闭"
 common.cancel:
   en: "Cancel"
   zh-CN: "取消"
@@ -191,6 +194,15 @@ plugins.version_installed:
 plugins.version_available:
   en: "Market %{version}"
   zh-CN: "市场版本 %{version}"
+plugins.version:
+  en: "Version"
+  zh-CN: "版本"
+plugins.runtime:
+  en: "Runtime"
+  zh-CN: "运行时"
+plugins.type:
+  en: "Type"
+  zh-CN: "类型"
 plugins.homepage:
   en: "Homepage"
   zh-CN: "主页"

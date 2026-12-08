@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, BoxShadow, Context, ElementId, Entity, Global, Hsla,
@@ -614,14 +615,15 @@ impl PluginsPage {
                                 );
                             })),
                     )
+                    .child(div().flex_1())
+                    .child(Select::new(&self.kind).small().w(px(125.0)))
                     .child(
-                        div().flex_1().max_w(px(340.0)).child(
+                        div().w(px(215.0)).child(
                             Input::new(&self.search)
                                 .small()
                                 .prefix(Icon::new(IconName::Search).small()),
                         ),
-                    )
-                    .child(Select::new(&self.kind).small().w(px(145.0))),
+                    ),
             )
     }
 
@@ -634,7 +636,7 @@ impl PluginsPage {
             .and_then(|index| KINDS.get(index));
         let mut seen = BTreeSet::new();
         if self.tab == Tab::Installed {
-            return self
+            let mut plugins: Vec<_> = self
                 .installed()
                 .iter()
                 .filter(|plugin| {
@@ -650,6 +652,10 @@ impl PluginsPage {
                         ],
                     )
                 })
+                .collect();
+            plugins.sort_by_cached_key(|plugin| plugin.name.to_lowercase());
+            return plugins
+                .into_iter()
                 .map(|plugin| plugin.id.clone())
                 .collect();
         }
@@ -932,90 +938,206 @@ impl PluginsPage {
     fn render_installed_row(
         &self,
         plugin: &NativePluginSummary,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
         let id = plugin.id.clone();
+        let row_id = id.clone();
+        let keyboard_id = id.clone();
+        let toggle_id = id.clone();
+        let plugin_name = plugin.name.clone();
+        let enabled = plugin.enabled;
+        let toggle = if enabled {
+            tr!("plugins.disable")
+        } else {
+            tr!("plugins.enable")
+        };
+        let busy = is_busy(cx) || self.running.is_some();
         let health = self
             .health(&id)
             .max_by_key(|record| (health_severity(&record.status), record.updated_at_ms));
         let missing = self.credential_checks.get(&id) == Some(&true);
-        let error = self.changes.contains_key(&Some(id.clone()));
+        let failure = self.changes.get(&Some(id.clone()));
         let running = self.running.as_ref().and_then(|id| id.as_ref()) == Some(&id);
+        let focus = window
+            .use_keyed_state(format!("installed-plugin-focus-{id}"), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
         h_flex()
-            .h(px(70.0))
+            .id(ElementId::Name(format!("installed-plugin-row-{id}").into()))
+            .track_focus(&focus)
+            .tab_stop(true)
+            .w_full()
+            .min_h(px(54.0))
             .px_3()
+            .py_2()
             .gap_3()
-            .border_b_1()
-            .border_color(colors.border)
-            .child(letter_logo_tile(&plugin.name, cx))
+            .hover(move |row| row.bg(colors.secondary))
+            .focus_visible(move |row| row.bg(colors.secondary))
+            .cursor_pointer()
+            .on_click(cx.listener(move |page, _, window, cx| page.open_detail(&row_id, window, cx)))
+            .on_key_down(
+                cx.listener(move |page, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if focus.is_focused(window)
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        page.open_detail(&keyboard_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .opacity(if enabled { 1.0 } else { 0.5 })
+                    .child(letter_logo_tile(&plugin.name, cx)),
+            )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .gap_1()
                     .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_semibold()
-                            .truncate()
-                            .child(plugin.name.clone()),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.0))
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(plugin.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("v{}", plugin.version)),
+                            )
+                            .children(
+                                plugin
+                                    .kinds
+                                    .iter()
+                                    .map(|kind| pill(kind_label(kind), colors.muted_foreground)),
+                            )
+                            .when(!enabled, |row| {
+                                row.child(pill(t!("plugins.disabled"), colors.muted_foreground))
+                            })
+                            .when(missing, |row| {
+                                row.child(pill(t!("plugins.credentials_missing"), colors.warning))
+                            })
+                            .when_some(health, |row, health| {
+                                row.child(health_badge(&health.status, cx))
+                            }),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(colors.muted_foreground)
+                            .text_color(if failure.is_some() {
+                                colors.danger
+                            } else {
+                                colors.muted_foreground
+                            })
                             .truncate()
-                            .child(
-                                health
-                                    .filter(|record| health_severity(&record.status) > 0)
-                                    .map_or_else(
-                                        || format!("{} \u{b7} {}", plugin.id, plugin.version),
-                                        |record| record.summary.clone(),
-                                    ),
-                            ),
+                            .child(failure.map_or_else(
+                                || {
+                                    health
+                                        .filter(|record| health_severity(&record.status) > 0)
+                                        .map_or_else(
+                                            || {
+                                                localized_desc(
+                                                    &plugin.description,
+                                                    plugin.description_zh.as_deref(),
+                                                )
+                                            },
+                                            |record| record.summary.clone().into(),
+                                        )
+                                },
+                                |failure| failure.error.clone(),
+                            )),
                     ),
             )
             .child(
                 h_flex()
                     .gap_1()
                     .flex_none()
-                    .child(pill(
-                        if plugin.enabled {
-                            tr!("plugins.enabled")
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("installed-plugin-toggle-{id}").into(),
+                        ))
+                        .small()
+                        .ghost()
+                        .label(if running {
+                            tr!("plugins.working")
                         } else {
-                            tr!("plugins.disabled")
-                        },
-                        if plugin.enabled {
-                            colors.success
-                        } else {
-                            colors.muted_foreground
-                        },
-                    ))
-                    .when(missing, |badges| {
-                        badges.child(pill(t!("plugins.credentials_missing"), colors.warning))
-                    })
-                    .when(error, |badges| {
-                        badges.child(pill(t!("plugins.operation_failed"), colors.danger))
-                    })
-                    .when_some(health, |badges, health| {
-                        badges.child(health_badge(&health.status, cx))
-                    }),
-            )
-            .child(
-                Button::new(ElementId::Name(format!("plugin-details-{id}").into()))
-                    .small()
-                    .ghost()
-                    .label(if running {
-                        tr!("plugins.working")
-                    } else {
-                        tr!("plugins.details")
-                    })
-                    .icon(IconName::ChevronRight)
-                    .on_click(
-                        cx.listener(move |page, _, window, cx| page.open_detail(&id, window, cx)),
+                            toggle.clone()
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            cx.stop_propagation();
+                            let command = if enabled { "disable" } else { "enable" };
+                            page.run_change(
+                                Some(toggle_id.clone()),
+                                plugin_change(toggle.clone(), command, &toggle_id),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(
+                            format!("installed-plugin-remove-{id}").into(),
+                        ))
+                        .small()
+                        .ghost()
+                        .label(t!("plugins.remove"))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            cx.stop_propagation();
+                            Self::confirm_remove(
+                                cx.weak_entity(),
+                                id.clone(),
+                                &plugin_name,
+                                window,
+                                cx,
+                            );
+                        })),
                     ),
             )
             .into_any_element()
+    }
+
+    fn confirm_remove(
+        page: WeakEntity<Self>,
+        id: String,
+        name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let title = tr!("plugins.remove_title", name = name);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let page = page.clone();
+            let id = id.clone();
+            dialog
+                .title(title.clone())
+                .description(tr!("plugins.remove_confirm"))
+                .confirm()
+                .ok_text(t!("plugins.remove"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(t!("common.cancel"))
+                .on_ok(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.run_change(
+                            Some(id.clone()),
+                            plugin_change(t!("plugins.remove"), "remove", &id),
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
     }
 
     fn health<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a NativeHealthRecord> {
@@ -1124,24 +1246,31 @@ impl Render for PluginsPage {
             .size_full()
             .into_any_element()
         } else {
-            uniform_list(
-                "plugin-installed-list",
-                count,
-                cx.processor(move |page, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .filter_map(|index| {
-                            ids.get(index)
-                                .and_then(|id| {
-                                    page.installed().iter().find(|plugin| &plugin.id == id)
-                                })
-                                .map(|plugin| page.render_installed_row(plugin, cx))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .size_full()
-            .px_6()
-            .into_any_element()
+            div()
+                .id("plugin-installed-list")
+                .size_full()
+                .px_6()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().colors.border)
+                        .overflow_hidden()
+                        .children(ids.iter().enumerate().filter_map(|(index, id)| {
+                            let plugin = self.installed().iter().find(|plugin| &plugin.id == id)?;
+                            Some(
+                                div()
+                                    .w_full()
+                                    .when(index > 0, |row| {
+                                        row.border_t_1().border_color(cx.theme().colors.border)
+                                    })
+                                    .child(self.render_installed_row(plugin, window, cx)),
+                            )
+                        })),
+                )
+                .into_any_element()
         };
         v_flex()
             .size_full()
