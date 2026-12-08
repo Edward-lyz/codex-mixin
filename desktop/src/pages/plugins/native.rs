@@ -30,7 +30,7 @@ use crate::model::{
     NativeActionResult, NativePluginConfigView, NativePluginSummary, NativeSettingField,
     NativeSettingOption, NativeUiView,
 };
-use crate::sdui::render_ui_view;
+use crate::sdui::{plugin_text, render_ui_view};
 use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
 use crate::widgets::{letter_logo_tile, pill, row_divider, section, setting_row};
@@ -372,7 +372,14 @@ impl PluginDetail {
                             .unwrap_or_default(),
                     ),
                     "select" => {
-                        let options = field.options.clone();
+                        let options: Vec<_> = field
+                            .options
+                            .iter()
+                            .map(|option| NativeSettingOption {
+                                value: option.value.clone(),
+                                label: plugin_text(&option.label).to_string(),
+                            })
+                            .collect();
                         let selected = original
                             .as_ref()
                             .and_then(Value::as_str)
@@ -405,7 +412,7 @@ impl PluginDetail {
                             if secret && config.configured_secrets.contains(&field.key) {
                                 tr!("plugins.secret_configured")
                             } else {
-                                field.placeholder.clone().unwrap_or_default().into()
+                                plugin_text(field.placeholder.as_deref().unwrap_or_default())
                             };
                         let text = original.as_ref().map(value_to_text).unwrap_or_default();
                         Editor::Text(cx.new(|cx| {
@@ -557,8 +564,10 @@ impl PluginDetail {
                         "number" if raw.trim().is_empty() => None,
                         "number" => {
                             let Ok(number) = serde_json::from_str::<Number>(raw.trim()) else {
-                                self.form_error =
-                                    Some(tr!("plugins.invalid_number", field = draft.field.label));
+                                self.form_error = Some(tr!(
+                                    "plugins.invalid_number",
+                                    field = plugin_text(&draft.field.label)
+                                ));
                                 cx.notify();
                                 return;
                             };
@@ -669,7 +678,7 @@ impl PluginDetail {
                 ))
             })
             .children(self.settings.iter().enumerate().map(|(index, draft)| {
-                let label = draft.field.label.clone();
+                let label = plugin_text(&draft.field.label);
                 let control = match &draft.editor {
                     Editor::Text(input) => {
                         Input::new(input).small().disabled(busy).into_any_element()
@@ -703,12 +712,12 @@ impl PluginDetail {
                 v_flex()
                     .gap_1()
                     .child(div().text_sm().font_medium().child(label))
-                    .when_some(draft.field.description.clone(), |body, description| {
+                    .when_some(draft.field.description.as_deref(), |body, description| {
                         body.child(
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(description),
+                                .child(plugin_text(description)),
                         )
                     })
                     .child(control)
@@ -910,7 +919,7 @@ impl PluginDetail {
                 format!("--action={}", action.id),
                 "--json".into(),
             ];
-            let label = action.label.clone();
+            let label = plugin_text(&action.label);
             let dangerous = action.dangerous;
             let button = Button::new(("plugin-custom-action", index))
                 .small()
@@ -951,8 +960,8 @@ impl PluginDetail {
             v_flex()
                 .when(index > 0, |row| row.child(row_divider(cx)))
                 .child(setting_row(
-                    action.label.clone(),
-                    action.description.clone().map(Into::into),
+                    plugin_text(&action.label),
+                    action.description.as_deref().map(plugin_text),
                     button,
                     cx,
                 ))
@@ -1297,8 +1306,12 @@ impl Render for PluginDetail {
                 )
                 .when_some(self.action_result.as_ref(), |body, action| {
                     body.child(feedback(
-                        action.message.clone().into(),
-                        colors.success,
+                        plugin_text(&action.message),
+                        if action.ok {
+                            colors.success
+                        } else {
+                            colors.danger
+                        },
                         None,
                     ))
                     .children(action.view.as_ref().map(|view| render_ui_view(view, cx)))
@@ -1312,7 +1325,7 @@ impl Render for PluginDetail {
                     .when_some(view_error, |body, error| {
                         let plugin = plugin.clone();
                         body.child(feedback(
-                            error,
+                            plugin_text(&error),
                             colors.danger,
                             Some(
                                 Button::new("plugin-view-retry")

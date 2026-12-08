@@ -4,14 +4,40 @@
 //! quota progress bars, health badges and fingerprint evidence tables match
 //! light/dark desktop themes natively with zero WebView overhead.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, div,
+    AnyElement, App, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
     prelude::FluentBuilder as _, px, relative,
 };
 
 use crate::model::{NativeUiBlock, NativeUiView};
 use crate::widgets::{pill, row_divider, section};
+
+static PLUGIN_TEXT_ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../panel/assets/plugin_text_zh.json")).unwrap_or_default()
+});
+
+pub(crate) fn plugin_text(text: &str) -> SharedString {
+    if rust_i18n::locale().starts_with("zh") {
+        if let Some(translated) = PLUGIN_TEXT_ZH.get(text) {
+            return translated.clone().into();
+        }
+        for (source, translated) in PLUGIN_TEXT_ZH.iter() {
+            if let Some((prefix, suffix)) = source.split_once("{0}")
+                && let Some(value) = text
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                && !value.is_empty()
+            {
+                return translated.replacen("{0}", value, 1).into();
+            }
+        }
+    }
+    text.to_owned().into()
+}
 
 fn tone_color(tone: &str, cx: &App) -> Hsla {
     let colors = cx.theme().colors;
@@ -31,7 +57,7 @@ pub fn render_ui_view(view: &NativeUiView, cx: &App) -> AnyElement {
             h_flex().flex_wrap().gap_2().children(
                 view.badges
                     .iter()
-                    .map(|badge| pill(badge.label.clone(), tone_color(&badge.tone, cx))),
+                    .map(|badge| pill(plugin_text(&badge.label), tone_color(&badge.tone, cx))),
             ),
         );
     }
@@ -63,13 +89,13 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                             .text_sm()
                             .font_medium()
                             .text_color(tone_color(tone, cx))
-                            .child(title.clone()),
+                            .child(plugin_text(title)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(message.clone()),
+                            .child(plugin_text(message)),
                     ),
             )
             .into_any_element(),
@@ -92,21 +118,21 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                         div()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(card.label.clone()),
+                            .child(plugin_text(&card.label)),
                     )
                     .child(
                         div()
                             .text_lg()
                             .font_semibold()
                             .text_color(accent)
-                            .child(card.value.clone()),
+                            .child(plugin_text(&card.value)),
                     )
                     .when_some(card.sublabel.clone(), |el, sub| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
-                                .child(sub),
+                                .child(plugin_text(&sub)),
                         )
                     })
             }))
@@ -125,12 +151,12 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                             h_flex()
                                 .justify_between()
                                 .gap_2()
-                                .child(div().text_sm().child(item.label.clone()))
+                                .child(div().text_sm().child(plugin_text(&item.label)))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(colors.muted_foreground)
-                                        .child(item.value_text.clone()),
+                                        .child(plugin_text(&item.value_text)),
                                 ),
                         )
                         .child(
@@ -147,11 +173,11 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                                 div()
                                     .text_xs()
                                     .text_color(colors.muted_foreground)
-                                    .child(detail),
+                                    .child(plugin_text(&detail)),
                             )
                         })
                 }));
-            section(title.clone(), None, body, cx).into_any_element()
+            section(plugin_text(title), None, body, cx).into_any_element()
         }
         NativeUiBlock::Table {
             title,
@@ -169,7 +195,7 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                         .text_xs()
                         .font_medium()
                         .text_color(colors.muted_foreground)
-                        .child(col.clone())
+                        .child(plugin_text(col))
                 }));
             let mut list = v_flex().child(header);
             for row in rows {
@@ -186,11 +212,11 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(colors.foreground)
-                                    .child(cell.clone())
+                                    .child(plugin_text(cell))
                             })),
                     );
             }
-            section(title.clone(), None, list, cx).into_any_element()
+            section(plugin_text(title), None, list, cx).into_any_element()
         }
         NativeUiBlock::KeyValues { title, items } => {
             let mut list = v_flex();
@@ -208,20 +234,20 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                             div()
                                 .text_sm()
                                 .text_color(colors.muted_foreground)
-                                .child(kv.key.clone()),
+                                .child(plugin_text(&kv.key)),
                         )
-                        .child(div().text_sm().child(kv.value.clone())),
+                        .child(div().text_sm().child(plugin_text(&kv.value))),
                 );
             }
-            section(title.clone(), None, list, cx).into_any_element()
+            section(plugin_text(title), None, list, cx).into_any_element()
         }
         NativeUiBlock::Badges { title, items } => {
             let body = h_flex().flex_wrap().gap_2().px_4().py_3().children(
                 items
                     .iter()
-                    .map(|b| pill(b.label.clone(), tone_color(&b.tone, cx))),
+                    .map(|b| pill(plugin_text(&b.label), tone_color(&b.tone, cx))),
             );
-            section(title.clone(), None, body, cx).into_any_element()
+            section(plugin_text(title), None, body, cx).into_any_element()
         }
         NativeUiBlock::Text { title, body } => {
             let content = div()
@@ -229,10 +255,10 @@ fn render_block(block: &NativeUiBlock, cx: &App) -> AnyElement {
                 .py_3()
                 .text_xs()
                 .text_color(colors.foreground)
-                .child(body.clone());
+                .child(plugin_text(body));
             match title {
                 Some(t) if !t.is_empty() => {
-                    section(t.clone(), None, content, cx).into_any_element()
+                    section(plugin_text(t), None, content, cx).into_any_element()
                 }
                 _ => content.into_any_element(),
             }

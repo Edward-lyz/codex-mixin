@@ -151,7 +151,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 | `custom` | 任意兼容端点 | OpenAI Responses（默认） | 自定义 Header 与 Key |
 
 - **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
-- **Mixin 插件扩展**：在控制台「插件 → 发现」安装插件（如 `workbuddy-proxy`），到「已安装」里打开详情填凭据，即可与内置供应商一样参与路由和用量统计；插件自带的额度卡片与健康信号显示在同一页的详情里。CLI 用 `codex-mixin plugin market`、`plugin install <id>`、`plugin config set` 完成同样的事。
+- **Mixin 插件扩展**：在控制台「插件 → 发现」安装插件（如 `workbuddy-proxy`），到「已安装」里打开详情连接账号。插件供应商可参与路由和用量统计，额度卡片与健康信号显示在插件详情中。开发者可用 `codex-mixin plugin install --source ./my-plugin` 直接安装本地目录。[本地插件开发示例](docs/extension.md#在本地开发和安装原生插件)
 
 ### 支持 52 款 Coding Agent 与 CrommaCode 编排客户端
 

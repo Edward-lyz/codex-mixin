@@ -3637,37 +3637,37 @@ function renderUiBlocks(view) {
   const nodes = [];
   if (Array.isArray(view.badges) && view.badges.length) {
     nodes.push(h("div", { class: "np-badges" },
-      view.badges.map((b) => h("span", { class: nativeBadgeClass(b.tone), text: b.label }))));
+      view.badges.map((b) => h("span", { class: nativeBadgeClass(b.tone), text: pluginText(b.label) }))));
   }
   for (const block of view.blocks || []) {
     if (block.type === "notice") {
       nodes.push(h("div", { class: "notice", role: "status" },
-        h("div", null, h("strong", { text: block.title }), h("p", { class: "card-note", text: block.message }))));
+        h("div", null, h("strong", { text: pluginText(block.title) }), h("p", { class: "card-note", text: pluginText(block.message) }))));
     } else if (block.type === "summary_cards") {
       nodes.push(h("div", { class: "np-stat-grid" },
         (block.cards || []).map((c) => h("div", { class: "np-stat-card" },
-          h("div", { class: "np-stat-label", text: c.label }),
-          h("div", { class: "np-stat-value", text: c.value }),
-          c.sublabel ? h("div", { class: "np-stat-sub", text: c.sublabel }) : null))));
+          h("div", { class: "np-stat-label", text: pluginText(c.label) }),
+          h("div", { class: "np-stat-value", text: pluginText(c.value) }),
+          c.sublabel ? h("div", { class: "np-stat-sub", text: pluginText(c.sublabel) }) : null))));
     } else if (block.type === "progress_list") {
-      nodes.push(card(block.title, null, h("div", { class: "np-progress-list" },
+      nodes.push(card(pluginText(block.title), null, h("div", { class: "np-progress-list" },
         (block.items || []).map((it) => h("div", null,
-          h("div", { class: "np-progress-head" }, h("span", { text: it.label }), h("span", { class: "mono", text: it.value_text })),
+          h("div", { class: "np-progress-head" }, h("span", { text: pluginText(it.label) }), h("span", { class: "mono", text: pluginText(it.value_text) })),
           h("progress", { class: "np-progress", value: String(Math.max(0, Math.min(1, Number(it.ratio || 0)))), max: "1" }),
-          it.detail ? h("div", { class: "np-stat-sub", text: it.detail }) : null))), null, "card-flush"));
+          it.detail ? h("div", { class: "np-stat-sub", text: pluginText(it.detail) }) : null))), null, "card-flush"));
     } else if (block.type === "table") {
-      nodes.push(card(block.title, null, h("div", { class: "np-table-wrap" },
+      nodes.push(card(pluginText(block.title), null, h("div", { class: "np-table-wrap" },
         h("table", { class: "np-table" },
-          h("thead", null, h("tr", null, (block.columns || []).map((col) => h("th", { text: col })))),
-          h("tbody", null, (block.rows || []).map((row) => h("tr", null, row.map((cell) => h("td", { text: String(cell) }))))))), null, "card-flush"));
+          h("thead", null, h("tr", null, (block.columns || []).map((col) => h("th", { text: pluginText(col) })))),
+          h("tbody", null, (block.rows || []).map((row) => h("tr", null, row.map((cell) => h("td", { text: pluginText(String(cell)) }))))))), null, "card-flush"));
     } else if (block.type === "key_values") {
-      nodes.push(card(block.title, null, h("dl", { class: "kv np-table-wrap" },
-        (block.items || []).flatMap((kv) => [h("dt", { text: kv.key }), h("dd", { class: "mono", text: kv.value })])), null, "card-flush"));
+      nodes.push(card(pluginText(block.title), null, h("dl", { class: "kv np-table-wrap" },
+        (block.items || []).flatMap((kv) => [h("dt", { text: pluginText(kv.key) }), h("dd", { class: "mono", text: pluginText(kv.value) })])), null, "card-flush"));
     } else if (block.type === "badges") {
-      nodes.push(card(block.title, null, h("div", { class: "np-badges" },
-        (block.items || []).map((b) => h("span", { class: nativeBadgeClass(b.tone), text: b.label }))), null, "card-flush"));
+      nodes.push(card(pluginText(block.title), null, h("div", { class: "np-badges" },
+        (block.items || []).map((b) => h("span", { class: nativeBadgeClass(b.tone), text: pluginText(b.label) }))), null, "card-flush"));
     } else if (block.type === "text") {
-      nodes.push(card(block.title || "", null, h("div", { class: "np-text-block", text: block.body || "" }), null, "card-flush"));
+      nodes.push(card(pluginText(block.title || ""), null, h("div", { class: "np-text-block", text: pluginText(block.body || "") }), null, "card-flush"));
     }
   }
   return nodes;
@@ -3713,25 +3713,25 @@ function nativePluginConfigForm(plugin, config, detail) {
       case "select":
         control = h("select", { class: "select", ...common },
           h("option", { value: "", text: t("请选择"), selected: current == null }),
-          (spec.options || []).map((option) => h("option", { value: option.value, text: option.label, selected: current === option.value })));
+          (spec.options || []).map((option) => h("option", { value: option.value, text: pluginText(option.label), selected: current === option.value })));
         break;
       case "secret":
         control = textInput(spec.key, "", { type: "password", autocomplete: "new-password", required: spec.required && !configured.has(spec.key),
-          placeholder: configured.has(spec.key) ? t("已配置密钥（留空保持不变）") : spec.placeholder });
+          placeholder: configured.has(spec.key) ? t("已配置密钥（留空保持不变）") : pluginText(spec.placeholder) });
         break;
       case "string_list":
-        control = h("textarea", { class: "input", rows: "3", ...common, placeholder: spec.placeholder || t("每行一项"),
+        control = h("textarea", { class: "input", rows: "3", ...common, placeholder: pluginText(spec.placeholder) || t("每行一项"),
           value: Array.isArray(current) ? current.join("\n") : "" });
         break;
       case "number":
         control = textInput(spec.key, current ?? "", { type: "number", step: "any", min: spec.min, max: spec.max,
-          required: spec.required, placeholder: spec.placeholder });
+          required: spec.required, placeholder: pluginText(spec.placeholder) });
         break;
       default:
-        control = textInput(spec.key, current ?? "", { required: spec.required, placeholder: spec.placeholder });
+        control = textInput(spec.key, current ?? "", { required: spec.required, placeholder: pluginText(spec.placeholder) });
     }
     inputs.push({ spec, control, initial: spec.kind === "boolean" ? control.checked : control.value });
-    form.append(field(spec.label, control, spec.description));
+    form.append(field(pluginText(spec.label), control, pluginText(spec.description)));
   }
   const save = h("button", { class: "btn btn-sm btn-primary", type: "submit", "data-action": "", disabled: state.busy,
     "data-action-waiting": state.busy ? "" : null, text: t("保存配置") });
@@ -3805,7 +3805,7 @@ function nativePluginCommands(plugin, detail) {
   const output = h("div", { class: "plugin-command-output", "aria-live": "polite" });
   const showResult = (result) => {
     output.replaceChildren();
-    if (result?.message) output.append(h("p", { class: "card-note", text: result.message }));
+    if (result?.message) output.append(h("p", { class: "card-note", text: pluginText(result.message) }));
     if (result?.data != null) output.append(h("pre", { class: "output", text: JSON.stringify(result.data, null, 2) }));
     if (result?.view) {
       detail.viewRequest = (detail.viewRequest || 0) + 1;
@@ -3816,9 +3816,9 @@ function nativePluginCommands(plugin, detail) {
     void loadNativePluginStatus();
   };
   const actions = (plugin.manifest.ui?.actions || []).filter((action) => !action.requires_target_model);
-  const commands = actions.map((action) => nativePluginAction(action.label, "action", { id: plugin.id, action_id: action.id, params: {} }, {
+  const commands = actions.map((action) => nativePluginAction(pluginText(action.label), "action", { id: plugin.id, action_id: action.id, params: {} }, {
     ok: t("操作完成"), onSuccess: showResult,
-    confirm: action.dangerous ? [t("执行 {0}？", action.label), action.description || plugin.name, action.label] : null,
+    confirm: action.dangerous ? [t("执行 {0}？", pluginText(action.label)), pluginText(action.description) || plugin.name, pluginText(action.label)] : null,
   }, action.dangerous ? "btn-sm btn-danger" : "btn-sm", inline));
   if (plugin.manifest.capabilities?.probe?.enabled) {
     const targets = (state.snapshot?.providers || []).filter((provider) => provider.enabled)

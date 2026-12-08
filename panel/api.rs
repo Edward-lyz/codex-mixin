@@ -64,7 +64,12 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
-const I18N_JS: &str = include_str!("assets/i18n.js");
+const I18N_JS: &str = concat!(
+    "\"use strict\";\nconst PLUGIN_TEXT_ZH = ",
+    include_str!("assets/plugin_text_zh.json"),
+    ";\n",
+    include_str!("assets/i18n.js"),
+);
 const LOGO_PNG: &[u8] = include_bytes!("assets/logo.png");
 const MONO_FONT: &[u8] = include_bytes!("assets/fonts/GitLabMono.woff2");
 /// Immutable binary assets (logo, font, agent icons) may be cached.

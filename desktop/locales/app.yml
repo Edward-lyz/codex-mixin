@@ -84,11 +84,11 @@ plugins.install:
   en: "Install"
   zh-CN: "安装"
 plugins.install_from_source:
-  en: "Install from URL or ID"
-  zh-CN: "通过链接或 ID 安装"
+  en: "Install from source"
+  zh-CN: "从来源安装"
 plugins.source_hint:
-  en: "Plugin bundle URL or market ID"
-  zh-CN: "插件包链接或市场 ID"
+  en: "Local plugin folder path, bundle URL, or market ID"
+  zh-CN: "本地插件目录路径、插件包链接或市场 ID"
 plugins.update:
   en: "Update"
   zh-CN: "更新"

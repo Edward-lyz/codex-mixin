@@ -151,7 +151,7 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 | `custom` | Any compatible endpoint | OpenAI Responses (default) | Custom headers and key |
 
 - **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
-- **Mixin plugins**: Install a provider plugin such as `workbuddy-proxy` from **Plugins → Discover**, open its details under **Installed** to fill in credentials, and its models work in routes and usage tracking like built-in providers. The details dialog also carries each plugin's quota card and health signals; `codex-mixin plugin market`, `plugin install <id>` and `plugin config set` do the same from the CLI.
+- **Mixin plugins**: Install a provider plugin such as `workbuddy-proxy` from **Plugins → Discover** and connect its account under **Installed**. Plugin models work with routing and usage tracking, and the details page shows quota and health signals. Developers can install a local folder with `codex-mixin plugin install --source ./my-plugin`. [Runnable local plugin example](docs/extension.md#在本地开发和安装原生插件)
 
 ### 52 Supported Agents
 

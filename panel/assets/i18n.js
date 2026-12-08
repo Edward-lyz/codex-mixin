@@ -1,5 +1,5 @@
-// Interface strings. Chinese source text is the lookup key; the English
-// table below is the only place translations live. `{0}` marks arguments.
+// The panel uses Chinese source strings. The shared plugin catalog takes
+// the English labels and messages from the native plugins.
 "use strict";
 
 const LANG_KEY = "codex-mixin.lang";
@@ -745,6 +745,21 @@ const LANG = preferredLang();
 function t(text, ...args) {
   const template = LANG === "en" && Object.hasOwn(EN, text) ? EN[text] : text;
   return args.length ? template.replace(/\{(\d+)\}/g, (match, index) => (index < args.length ? String(args[index]) : match)) : template;
+}
+
+const PLUGIN_TEMPLATES_ZH = Object.entries(PLUGIN_TEXT_ZH)
+  .filter(([source]) => source.includes("{0}"))
+  .map(([source, translated]) => [...source.split("{0}"), translated]);
+
+function pluginText(text) {
+  if (LANG !== "zh" || typeof text !== "string") return text;
+  if (Object.hasOwn(PLUGIN_TEXT_ZH, text)) return PLUGIN_TEXT_ZH[text];
+  for (const [prefix, suffix, translated] of PLUGIN_TEMPLATES_ZH) {
+    if (!text.startsWith(prefix) || !text.endsWith(suffix) || text.length <= prefix.length + suffix.length) continue;
+    const value = text.slice(prefix.length, text.length - suffix.length);
+    return translated.replace("{0}", () => value);
+  }
+  return text;
 }
 
 function savedLang() {
