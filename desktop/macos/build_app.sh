@@ -98,10 +98,6 @@ done
 cp "$DESKTOP_TARGET_DIR/codex-mixin-desktop" "$MACOS_DIR/codex-mixin-desktop"
 cp "$CLI_TARGET_DIR/codex-mixin" "$MACOS_DIR/codex-mixin"
 chmod +x "$MACOS_DIR/codex-mixin-desktop" "$MACOS_DIR/codex-mixin"
-NODE_TARGET="${CARGO_BUILD_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
-bash "$ROOT_DIR/scripts/bundle-node-runtime.sh" "$NODE_TARGET" "$MACOS_DIR/node-runtime"
-# Contents/MacOS is reserved for signed code; carry the license as a resource.
-mv "$MACOS_DIR/node-runtime/LICENSE" "$RESOURCES_DIR/Attribution/Node.js-LICENSE"
 # Installed menu LaunchAgents from the SwiftUI app still use this name.
 ln -s codex-mixin-desktop "$MACOS_DIR/CodexMixinMenu"
 
@@ -123,11 +119,8 @@ fi
 codesign --force --sign "$CODE_SIGN_IDENTITY" "${SIGN_ARGS[@]}" --identifier "$CLI_IDENTIFIER" \
   ${CLI_SIGN_ARGS[@]+"${CLI_SIGN_ARGS[@]}"} "$MACOS_DIR/codex-mixin"
 codesign --force --sign "$CODE_SIGN_IDENTITY" "${SIGN_ARGS[@]}" \
-  --entitlements "$DESKTOP_DIR/macos/node.entitlements" "$MACOS_DIR/node-runtime/node"
-codesign --force --sign "$CODE_SIGN_IDENTITY" "${SIGN_ARGS[@]}" \
   ${APP_SIGN_ARGS[@]+"${APP_SIGN_ARGS[@]}"} "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-codesign --verify --strict "$MACOS_DIR/node-runtime/node"
 for signed in "$APP_DIR" "$MACOS_DIR/codex-mixin"; do
   # Each update must satisfy the identity the previous version was granted.
   requirement="$(codesign -d -r- "$signed" 2>&1)"

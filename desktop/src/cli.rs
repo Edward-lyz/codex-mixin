@@ -113,8 +113,14 @@ impl Cli {
 
     /// Runs a read-only command and decodes its JSON output.
     pub fn query<T: DeserializeOwned>(&self, args: &[&str]) -> CliResult<T> {
+        // The first view of an existing Node plugin can provision a runtime.
+        let timeout = if args.starts_with(&["plugin", "view"]) {
+            CHANGE_TIMEOUT
+        } else {
+            QUERY_TIMEOUT
+        };
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        let output = self.execute(&args, &[], QUERY_TIMEOUT, true, None)?;
+        let output = self.execute(&args, &[], timeout, true, None)?;
         serde_json::from_str(&output).map_err(|error| {
             CliError::new(rust_i18n::t!(
                 "cli.invalid_json",

@@ -41,6 +41,32 @@ pub fn unpack_release(archive: &Path, destination: &Path) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Extracts a single named member from a `.zip` archive into `destination`
+/// using the OS `tar` tool (bsdtar on Windows 10+ and macOS).
+pub fn unpack_zip_member(archive: &Path, member: &str, destination: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !member.is_empty() && !member.starts_with('-') && !member.contains(".."),
+        "invalid archive member path: {member}"
+    );
+    let mut command = std::process::Command::new("tar");
+    command
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(destination)
+        .arg(member);
+    super::prepare_background_command(&mut command);
+    let output = command
+        .output()
+        .context("unpack zip member with system tar")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "unpack zip member `{member}`: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 pub fn replace_executable(target: &Path, downloaded: &Path) -> anyhow::Result<()> {
     let parent = target
         .parent()

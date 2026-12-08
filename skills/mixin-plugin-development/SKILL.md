@@ -5,7 +5,7 @@ description: Build, install, and validate a local native Codex Mixin plugin. Use
 
 # Develop a local Codex Mixin plugin
 
-Choose the runtime from the requested behavior. Use `declarative` for Mixin's built-in redaction, stream guard, and model health rules. Use `node_stdio` for JavaScript handling, upstream provider or quota discovery, and active probes. Desktop bundles Node. The standalone CLI requires Node.js 18 or newer on `PATH` for Node plugins.
+Choose the runtime from the requested behavior. Use `declarative` for Mixin's built-in redaction, stream guard, and model health rules. Use `node_stdio` for JavaScript handling, upstream provider or quota discovery, and active probes. Node.js plugins reuse `CODEX_MIXIN_NODE` or system Node.js 18+ on `PATH`, and automatically download a SHA-256 verified Node.js LTS binary into `<plugin_root>/runtime/node/` on demand when none is installed locally.
 
 ## Build and run a local plugin
 

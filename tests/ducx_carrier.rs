@@ -66,7 +66,24 @@ impl Drop for Leftovers {
     }
 }
 
-async fn start_gateway(root: &Path, provider: ProviderDefinition) -> tokio::process::Child {
+/// The foreground gateway child. Killing it in `Drop` covers assertion failures
+/// and panics too; `kill_on_drop` alone only queues the kill and can leave the
+/// process running when the test runtime shuts down immediately afterwards.
+struct Gateway(tokio::process::Child);
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+        for _ in 0..100 {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
+async fn start_gateway(root: &Path, provider: ProviderDefinition) -> Gateway {
     save_stored_config_to_path(
         &root.join("config.json"),
         &StoredGatewayConfig {
@@ -91,7 +108,7 @@ async fn start_gateway(root: &Path, provider: ProviderDefinition) -> tokio::proc
     })
     .await
     .expect("gateway did not publish runtime metadata");
-    child
+    Gateway(child)
 }
 
 #[tokio::test]
