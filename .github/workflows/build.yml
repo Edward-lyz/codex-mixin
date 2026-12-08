@@ -340,6 +340,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/$env:TARGET/release/codex-mixin.exe" $stage
           Copy-Item README.md, LICENSE, NOTICE $stage
+          Copy-Item -LiteralPath skills -Destination $stage -Recurse
           tar -czf "dist/release/$name.tar.gz" -C $env:RUNNER_TEMP $name
           if ($LASTEXITCODE -ne 0) { throw 'Windows CLI packaging failed' }
       - name: Verify release artifacts

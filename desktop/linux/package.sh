@@ -39,6 +39,7 @@ bash "$ROOT_DIR/scripts/bundle-node-runtime.sh" "$APP_TARGET" "$STAGING/node-run
 install -m 0755 "$ROOT_DIR/desktop/linux/install.sh" "$STAGING/install.sh"
 install -m 0644 "$ROOT_DIR/desktop/assets/app/app-icon.png" "$STAGING/codex-mixin.png"
 install -m 0644 "$ROOT_DIR/README.md" "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$STAGING/"
+cp -R "$ROOT_DIR/skills" "$STAGING/skills"
 
 ARCHIVE="$OUT_DIR/codex-mixin-app-$VERSION-$APP_TARGET.tar.gz"
 tar -czf "$ARCHIVE" -C "$PACKAGE_ROOT" codex-mixin

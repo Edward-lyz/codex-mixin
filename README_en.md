@@ -153,6 +153,13 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 - **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
 - **Mixin plugins**: Install a provider plugin such as `workbuddy-proxy` from **Plugins → Discover** and connect its account under **Installed**. Plugin models work with routing and usage tracking, and the details page shows quota and health signals. Developers can install a local folder with `codex-mixin plugin install --source ./my-plugin`. [Runnable local plugin example](docs/extension.md#在本地开发和安装原生插件)
 
+### Skills for coding agents
+
+- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) guides an agent through gateway, provider, credential, plugin, and Desktop failures using status, logs, and plugin views.
+- [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) shows how to build, install, and verify a local plugin and includes a runnable example.
+
+Copy the whole folder into your agent's skills directory or give the agent the bundled `SKILL.md` path. The skills are under `Contents/Resources/skills/` in the macOS app and `skills/` in Windows and Linux desktop packages and standalone CLI archives. Debian and container packages use `/usr/share/codex-mixin/skills/`. Homebrew installs them under the formula's `pkgshare/skills/`.
+
 ### 52 Supported Agents
 
 **49 agents** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites.

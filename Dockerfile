@@ -6,6 +6,7 @@ ARG TARGETARCH
 RUN apk add --no-cache ca-certificates tzdata tini \
     && adduser -D -h /data codex
 COPY dist/docker/${TARGETARCH}/codex-mixin /usr/local/bin/codex-mixin
+COPY skills/ /usr/share/codex-mixin/skills/
 USER codex
 ENV HOME=/data
 WORKDIR /data

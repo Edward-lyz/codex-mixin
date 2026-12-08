@@ -24,6 +24,7 @@ cp "$BIN_PATH" "$STAGING_DIR/codex-mixin"
 cp "$ROOT_DIR/README.md" "$STAGING_DIR/README.md"
 cp "$ROOT_DIR/LICENSE" "$STAGING_DIR/LICENSE"
 cp "$ROOT_DIR/NOTICE" "$STAGING_DIR/NOTICE"
+cp -R "$ROOT_DIR/skills" "$STAGING_DIR/skills"
 
 mkdir -p "$OUT_DIR"
 tar -C "$(dirname "$STAGING_DIR")" -czf \

@@ -28,6 +28,7 @@ class CodexMixin < Formula
 
   def install
     bin.install "codex-mixin"
+    pkgshare.install "skills" if File.directory?("skills")
   end
 
   service do

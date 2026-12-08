@@ -21,6 +21,8 @@ fi
 
 rm -rf "$PACKAGE_ROOT"
 mkdir -p "$PACKAGE_ROOT/DEBIAN" "$PACKAGE_ROOT/usr/local/bin" "$PACKAGE_ROOT/usr/share/doc/codex-mixin"
+mkdir -p "$PACKAGE_ROOT/usr/share/codex-mixin"
+cp -R "$ROOT_DIR/skills" "$PACKAGE_ROOT/usr/share/codex-mixin/skills"
 cp "$BIN_PATH" "$PACKAGE_ROOT/usr/local/bin/codex-mixin"
 chmod 0755 "$PACKAGE_ROOT/usr/local/bin/codex-mixin"
 cp "$ROOT_DIR/LICENSE" "$PACKAGE_ROOT/usr/share/doc/codex-mixin/LICENSE"

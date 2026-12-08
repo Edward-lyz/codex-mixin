@@ -153,6 +153,13 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 - **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
 - **Mixin 插件扩展**：在控制台「插件 → 发现」安装插件（如 `workbuddy-proxy`），到「已安装」里打开详情连接账号。插件供应商可参与路由和用量统计，额度卡片与健康信号显示在插件详情中。开发者可用 `codex-mixin plugin install --source ./my-plugin` 直接安装本地目录。[本地插件开发示例](docs/extension.md#在本地开发和安装原生插件)
 
+### 给 Coding Agent 使用的技能
+
+- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) 指导 Agent 从状态、日志和插件视图定位网关、供应商、凭据与桌面端故障。
+- [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) 指导 Agent 创建、安装和验证本地插件，并附带可运行的示例。
+
+可以把整个技能目录复制到 Agent 的技能目录，也可以直接把安装包里的 `SKILL.md` 路径交给 Agent。macOS App 中的位置是 `Contents/Resources/skills/`，Windows 和 Linux 桌面包及独立 CLI 压缩包中的位置是 `skills/`。Debian 包和容器使用 `/usr/share/codex-mixin/skills/`，Homebrew 使用公式 `pkgshare` 下的 `skills/`。
+
 ### 支持 52 款 Coding Agent 与 CrommaCode 编排客户端
 
 其中 **49 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 本身不是 Agent 引擎，而是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。

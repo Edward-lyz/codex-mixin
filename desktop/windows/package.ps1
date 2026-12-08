@@ -31,6 +31,7 @@ try {
     Copy-Item "desktop/assets/app/app-icon.png" (Join-Path $staging "codex-mixin.png")
     Copy-Item "desktop/windows/update-user-path.ps1" $staging
     Copy-Item README.md, LICENSE, NOTICE $staging
+    Copy-Item -LiteralPath (Join-Path $root "skills") -Destination $staging -Recurse
 
     $nodePlatform = if ($Target.StartsWith("aarch64-")) { "arm64" } else { "x64" }
     $nodePattern = '^([0-9a-f]{64})\s+(node-(v[0-9.]+)-win-' + $nodePlatform + ')\.zip$'

@@ -90,6 +90,7 @@ else
   echo "warning: Xcode 26 actool is unavailable; using the static ICNS icons" >&2
 fi
 mkdir -p "$RESOURCES_DIR/Attribution"
+cp -R "$ROOT_DIR/skills" "$RESOURCES_DIR/skills"
 for group in agents providers nasa-wallpapers; do
   cp "$DESKTOP_DIR/assets/$group/ATTRIBUTION.md" "$RESOURCES_DIR/Attribution/$group.md"
 done

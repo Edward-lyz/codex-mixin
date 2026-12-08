@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "hello-mixin",
+  "name": "Hello Mixin",
+  "version": "0.1.0",
+  "description": "A local plugin with a configurable greeting.",
+  "description_zh": "一个可配置问候语的本地插件。",
+  "kinds": ["tools"],
+  "runtime": { "kind": "node_stdio", "entry": "index.mjs" },
+  "settings_schema": [
+    { "key": "greeting", "label": "问候语", "kind": "text", "default": "你好，Mixin！" }
+  ],
+  "ui": {
+    "slots": ["plugin_detail"],
+    "actions": [{ "id": "hello", "label": "打招呼", "primary": true }]
+  }
+}
