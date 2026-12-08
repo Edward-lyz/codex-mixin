@@ -32,6 +32,21 @@ try {
     Copy-Item "desktop/windows/update-user-path.ps1" $staging
     Copy-Item README.md, LICENSE, NOTICE $staging
 
+    $nodePlatform = if ($Target.StartsWith("aarch64-")) { "arm64" } else { "x64" }
+    $nodePattern = '^([0-9a-f]{64})\s+(node-(v[0-9.]+)-win-' + $nodePlatform + ')\.zip$'
+    $nodePin = @(Get-Content "scripts/node-runtime.sha256" | Select-String -Pattern $nodePattern)
+    if ($nodePin.Count -ne 1) { throw "Missing or ambiguous Node.js runtime pin for $Target" }
+    $nodeHash, $nodeDirectory, $nodeVersion = $nodePin[0].Matches[0].Groups[1..3].Value
+    $nodeArchive = Join-Path $packageRoot "$nodeDirectory.zip"
+    Invoke-WebRequest -Uri "https://nodejs.org/dist/$nodeVersion/$nodeDirectory.zip" -OutFile $nodeArchive -TimeoutSec 120
+    if ((Get-FileHash -Algorithm SHA256 $nodeArchive).Hash -ne $nodeHash) {
+        throw "SHA-256 mismatch for $nodeDirectory.zip"
+    }
+    Expand-Archive -LiteralPath $nodeArchive -DestinationPath $packageRoot
+    $nodeRuntime = New-Item -ItemType Directory -Path (Join-Path $staging "node-runtime")
+    Copy-Item (Join-Path $packageRoot "$nodeDirectory/node.exe"), (Join-Path $packageRoot "$nodeDirectory/LICENSE") $nodeRuntime.FullName
+    Remove-Item -LiteralPath $nodeArchive, (Join-Path $packageRoot $nodeDirectory) -Recurse
+
     $archive = Join-Path $OutDirectory "codex-mixin-$version-$platform.zip"
     if (Test-Path $archive) { Remove-Item -Force $archive }
     Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $archive

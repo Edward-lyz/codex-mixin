@@ -19,7 +19,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::platform::{
-    agent_cli, apply_safe_plugin_env, ensure_owner_only_dir, prepare_background_tokio_command,
+    apply_safe_plugin_env, ensure_owner_only_dir, prepare_background_tokio_command,
 };
 use crate::plugin::PluginRuntimeKind;
 
@@ -64,8 +64,8 @@ impl SidecarHandle {
         );
         let data_dir = plugin.data_dir.clone();
         tokio::task::spawn_blocking(move || ensure_owner_only_dir(&data_dir)).await??;
-        let node = agent_cli::find_command("node")
-            .context("Node.js is required to run node_stdio native plugins")?;
+        let (node, _) = super::plugin_node().await
+            .context("Node.js 18 or newer is required. Use the Desktop package or install Node.js for the standalone CLI")?;
         let mut command = Command::new(node);
         prepare_background_tokio_command(&mut command);
         apply_safe_plugin_env(&mut command);

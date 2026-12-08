@@ -15,7 +15,7 @@ use crate::provider::{
 };
 
 const MAX_CHALLENGES_PER_PROBE: usize = 5;
-const MAX_CHALLENGE_TOKENS: u64 = 512;
+const MAX_CHALLENGE_TOKENS: u64 = 4096;
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]

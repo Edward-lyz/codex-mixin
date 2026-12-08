@@ -7,7 +7,9 @@ pub mod market;
 pub mod sidecar;
 pub mod store;
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 pub use declarative::{CompiledDeclarative, render_declarative_view};
 pub use market::{
@@ -27,15 +29,37 @@ pub use store::{
 
 pub static SHARED_SIDECAR_POOL: LazyLock<SidecarPool> = LazyLock::new(SidecarPool::default);
 
-pub fn node_version() -> Option<String> {
-    let node = crate::platform::agent_cli::find_command("node")?;
-    let output = std::process::Command::new(node)
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+pub(crate) async fn plugin_node() -> Option<(PathBuf, String)> {
+    let executable = std::env::current_exe().ok();
+    let bundled = executable
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|dir| {
+            dir.join("node-runtime")
+                .join(crate::platform::executable_file_name("node"))
+        })
+        .filter(|path| path.is_file());
+    for node in bundled
+        .into_iter()
+        .chain(crate::platform::agent_cli::find_command("node"))
+    {
+        let mut command = tokio::process::Command::new(&node);
+        crate::platform::prepare_background_tokio_command(&mut command);
+        crate::platform::apply_safe_plugin_env(&mut command);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            command.kill_on_drop(true).arg("--version").output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = result
+            && output.status.success()
+            && let Ok(version) = std::str::from_utf8(&output.stdout)
+            && let Some(version_number) = version.trim().strip_prefix('v')
+            && let Ok(parsed) = semver::Version::parse(version_number)
+            && parsed.major >= 18
+        {
+            return Some((node, version.trim().to_owned()));
+        }
     }
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!version.is_empty()).then_some(version)
+    None
 }

@@ -21,7 +21,7 @@ use crate::plugin_host::{
     self, InstalledPluginRecord, LoadedPlugin, SHARED_SIDECAR_POOL, clear_plugin_health,
     copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
     fetch_market_index, installed_dir, load_health_records, load_installed_plugins, load_plugin,
-    load_plugin_secrets, load_state, load_telemetry, market_url, node_version, now_ms,
+    load_plugin_secrets, load_state, load_telemetry, market_url, now_ms, plugin_node,
     probe_budget_usage, remove_plugin_secrets, render_declarative_view, root, save_plugin_secrets,
     save_state, upsert_health_records,
 };
@@ -35,7 +35,7 @@ pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let plugin_root = root()?;
     let installed = load_installed_plugins(&plugin_root)?;
     let health = load_health_records(&plugin_root)?;
-    let node_ver = node_version();
+    let node_ver = plugin_node().await.map(|(_, version)| version);
     let plugins = installed.into_iter().map(summary_of).collect();
     Ok(NativePluginStatus {
         market_url: market_url()?,

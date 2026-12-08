@@ -147,8 +147,8 @@ plugins.runtime_node:
   en: "Node.js"
   zh-CN: "Node.js"
 plugins.node_missing:
-  en: "Node.js is unavailable. Plugins that require it cannot run."
-  zh-CN: "未检测到 Node.js。依赖它的插件无法运行。"
+  en: "Node.js 18 or newer is required. Reinstall the Desktop package for its bundled runtime."
+  zh-CN: "插件需要 Node.js 18 或以上版本。重新安装桌面版可恢复随包附带的运行时。"
 plugins.show_all:
   en: "Show all"
   zh-CN: "显示全部"
