@@ -155,7 +155,7 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 
 ### Skills for coding agents
 
-- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) guides an agent through gateway, provider, credential, plugin, and Desktop failures using status, logs, and plugin views.
+- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) traces failures from the client through the gateway and model routing to the upstream and streamed response. It also covers usage, Desktop, the Web panel, and plugins.
 - [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) shows how to build, install, and verify a local plugin and includes a runnable example.
 
 Copy the whole folder into your agent's skills directory or give the agent the bundled `SKILL.md` path. The skills are under `Contents/Resources/skills/` in the macOS app and `skills/` in Windows and Linux desktop packages and standalone CLI archives. Debian and container packages use `/usr/share/codex-mixin/skills/`. Homebrew installs them under the formula's `pkgshare/skills/`.

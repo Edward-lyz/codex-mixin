@@ -1,28 +1,27 @@
 ---
 name: mixin-troubleshooting
-description: Diagnose Codex Mixin gateway, provider, plugin, or Desktop failures. Use for Mixin not starting, requests failing, missing models, WorkBuddy sign-in, plugin details crashing, or Node runtime errors. 排查 Mixin 网关、供应商、插件和桌面端故障。
+description: Diagnose Codex Mixin end to end, from agent or Desktop setup through the local gateway to provider authentication, model routing, streaming, context, and usage. Use when Mixin will not start, a connected client or model fails, requests behave unexpectedly, or an app or plugin is broken. 排查整个 Mixin，从客户端接入、网关和模型路由到上游响应、用量和桌面端。
 ---
 
-# Codex Mixin troubleshooting
+# Troubleshoot Codex Mixin
 
-Use the same Mixin binary as the failing surface. With Mixin Desktop, the CLI is beside the desktop executable. On macOS it is `Contents/MacOS/codex-mixin` inside the app bundle. Identify the first failing layer before editing settings or restarting a service.
+Start with one reproducible symptom. Record its time, client surface, requested model, and the error or request ID if available. Identify which executable and config the failing surface uses. The CLI bundled with Desktop is beside its desktop executable, under `Contents/MacOS/` on macOS. A shell and a running gateway can report different versions.
 
 ```sh
 codex-mixin --version
 codex-mixin --no-tui interface --json
 codex-mixin --no-tui service status --json
-codex-mixin --no-tui service logs --lines 100
+codex-mixin --no-tui doctor --quick --json
 ```
 
-Use `interface.paths` to locate the active config, state and logs. An unconfigured instance may report missing provider configuration, and `service logs` reports a missing file before the gateway has written one. When comparing terminal and Desktop behavior, confirm that the two processes are using the same binary and configuration. Keep auth headers, tokens, cookies, and request bodies out of shared excerpts.
+Use `interface.paths` for the actual config, state, and logs. `doctor --quick` checks cached provider information and the local gateway. Read its individual checks even when the command exits successfully. Use `service logs --lines 100` when the failure requires gateway log evidence. A new profile can lack both provider config and a log file.
 
-## Isolate the failure
+Follow the failing boundary and open the relevant reference:
 
-- **Gateway or route** — Look up the failing timestamp or request ID in the gateway log. Check `codex-mixin --no-tui provider list --json` for the provider ID, whether it is enabled, and its selected models. Compare the requested model with the client-facing model list. Separate local routing failures from upstream authentication, quota, and protocol errors using the recorded status and error.
-- **Plugin or Desktop** — Run `codex-mixin --no-tui plugin status --json`. Record the plugin version, enabled state, and reported Node version. Reproduce plugin details through `codex-mixin --no-tui plugin view --id PLUGIN_ID --slot plugin_detail --json` when the plugin declares that slot. A failed CLI view points to the plugin or its runtime. A working view with a desktop-only crash points to the desktop log or OS crash report. Read those logs or use a separate app instance when the user wants to keep their foreground app untouched.
-- **WorkBuddy** — Check `codex-mixin --no-tui plugin config get --id workbuddy-proxy --json` for the region, local-session setting, and configured secret names. If the detail view says the desktop session is encrypted, use the official **Browser Sign-in** action with the correct region and let the user confirm the account in their browser. Model discovery depends on the credentials accepted by WorkBuddy. Compare context size against the upstream model metadata and the synced model catalog.
-- **Runtime or packaging** — Desktop ships Node next to the CLI under `node-runtime`. The standalone CLI resolves Node.js 18 or newer from `PATH`. Compare `plugin status` for the packaged CLI and the shell CLI before changing the system runtime.
+- **Client → gateway** — When launch, connection, login, discovery, or one client's behavior fails, check the actual client profile against the live listener and authentication. See [gateway and client integration](references/gateway-and-clients.md).
+- **Gateway → route → upstream → response** — When the listener is reachable but a model fails, routes unexpectedly, streams incorrectly, or reports unexpected context or usage, compare the live catalog, selected target, and the failing request. See [requests, models and providers](references/requests-and-models.md).
+- **Desktop, Web panel or plugin** — When the management surface is failing, reproduce the same operation through its bundled CLI before inspecting the UI. See [Desktop, Web and plugins](references/desktop-and-plugins.md).
 
-When reproducing with temporary data, set a separate `CODEX_GATEWAY_CONFIG`, `CODEX_GATEWAY_RUNTIME_FILE`, `CODEX_GATEWAY_DAEMON_FILE`, and unique `CODEX_GATEWAY_SERVICE_ID`. Use an unused loopback port if starting a gateway. Isolate `HOME` (or `USERPROFILE` on Windows) and `CODEX_HOME` when an operation can read or write agent or provider credentials. Also redirect any client-specific profile overrides set in the environment.
+For a separate reproduction, use temporary `CODEX_GATEWAY_CONFIG`, `CODEX_GATEWAY_RUNTIME_FILE`, and `CODEX_GATEWAY_DAEMON_FILE`, a unique `CODEX_GATEWAY_SERVICE_ID`, and an unused loopback port. Isolate `HOME` (`USERPROFILE` on Windows), `CODEX_HOME`, and relevant client profile overrides when reproducing client or provider integration. Use logs or an isolated app copy if the user needs the foreground app left alone.
 
-Verify the fix by rerunning the smallest command or interaction that originally failed. Read-only diagnosis can run against the active setup. Sign-in, daily check-in, model sync, service restart, or active ModelTrace probes change state or use provider quota, so run them when the user's request calls for them. Report the observed failure, the change or next action, and the verification result.
+Keep credentials, browser authorization state, and request bodies out of shared excerpts. Choose account actions, configuration apply, restart, and live provider probes according to the evidence and the user's request. Verify the smallest failed operation again, then verify the original client path. Report the failing boundary, evidence, what changed, and what remains unverified.

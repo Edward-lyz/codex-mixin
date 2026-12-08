@@ -155,7 +155,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 
 ### 给 Coding Agent 使用的技能
 
-- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) 指导 Agent 从状态、日志和插件视图定位网关、供应商、凭据与桌面端故障。
+- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) 指导 Agent 沿客户端、网关、模型路由、上游请求和流式响应逐层排障，也覆盖用量、桌面端、Web 面板和插件。
 - [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) 指导 Agent 创建、安装和验证本地插件，并附带可运行的示例。
 
 可以把整个技能目录复制到 Agent 的技能目录，也可以直接把安装包里的 `SKILL.md` 路径交给 Agent。macOS App 中的位置是 `Contents/Resources/skills/`，Windows 和 Linux 桌面包及独立 CLI 压缩包中的位置是 `skills/`。Debian 包和容器使用 `/usr/share/codex-mixin/skills/`，Homebrew 使用公式 `pkgshare` 下的 `skills/`。
