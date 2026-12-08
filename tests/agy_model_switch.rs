@@ -202,16 +202,73 @@ async fn agy_model_switch_keeps_integration_managed_and_disconnectable() {
 
     // agy `/model` rewrites `model`; other agy writes touch unrelated keys.
     let mut settings = read_settings(root);
+    let initial = settings["model"].as_str().unwrap().to_owned();
     let switched = settings["customModelsConfig"]["customModels"]
         .as_object()
         .unwrap()
         .keys()
-        .nth(1)
+        .find(|alias| **alias != initial)
         .unwrap()
         .clone();
     settings["model"] = json!(switched);
     settings["theme"] = json!("dark");
     write_settings(root, &settings);
+    assert_eq!(agy_state(root).await, "managed");
+
+    // A read-only query must not change the native selection or effort.
+    let query = run_cli(root, &["--no-tui", "agent", "model", "agy", "--json"]).await;
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let queried: Value = serde_json::from_slice(&query.stdout).unwrap();
+    assert_eq!(queried["id"], "agy");
+    assert_eq!(queried["capability"], "gateway");
+    assert_eq!(queried["model"], json!(switched));
+    assert_eq!(queried["effort"], Value::Null);
+    assert_eq!(queried["managed"], true);
+    assert_eq!(read_settings(root), settings);
+
+    // Effort-only writes the active managed alias without changing selection.
+    let effort = run_cli(
+        root,
+        &[
+            "--no-tui", "agent", "model", "agy", "--effort", "xhigh", "--json",
+        ],
+    )
+    .await;
+    assert!(
+        effort.status.success(),
+        "{}",
+        String::from_utf8_lossy(&effort.stderr)
+    );
+    let applied: Value = serde_json::from_slice(&effort.stdout).unwrap();
+    assert_eq!(applied["model"], json!(switched));
+    assert_eq!(applied["effort"], "xhigh");
+    let native = read_settings(root);
+    assert_eq!(native["model"], json!(switched));
+    assert_eq!(
+        native["customModelsConfig"]["customModels"][&switched]["thinkingLevel"],
+        "xhigh"
+    );
+    assert_eq!(native["theme"], "dark");
+
+    let switched_back = run_cli(
+        root,
+        &["--no-tui", "agent", "model", "agy", "--model", &initial],
+    )
+    .await;
+    assert!(
+        switched_back.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switched_back.stderr)
+    );
+    let native = read_settings(root);
+    assert_eq!(native["model"], initial);
+    let aliases = &native["customModelsConfig"]["customModels"];
+    assert!(aliases[&initial].get("thinkingLevel").is_none());
+    assert_eq!(aliases[&switched]["thinkingLevel"], "xhigh");
     assert_eq!(agy_state(root).await, "managed");
 
     let disconnected = run_cli(root, &["--no-tui", "agent", "disconnect", "agy"]).await;

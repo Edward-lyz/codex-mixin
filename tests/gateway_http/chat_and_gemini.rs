@@ -524,9 +524,34 @@ async fn routes_gemini_models_through_responses_provider() {
     assert!(stream.contains("Hello from Gemini!"), "{stream}");
     assert!(stream.contains("response.completed"), "{stream}");
 
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["contents"][0]["parts"][0]["text"], "say hi");
+    for level in ["XHIGH", "MAX"] {
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{gateway}/v1beta/models/gemini-3.8-flash-high-gemini-test:streamGenerateContent?alt=sse"
+            ))
+            .header("x-goog-api-key", "gateway-key")
+            .json(&json!({
+                "contents":[{"role":"user","parts":[{"text":"say hi"}]}],
+                "generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":level}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let stream = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{level}: {stream}");
+        assert!(stream.contains("Hello from Gemini!"), "{stream}");
+    }
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0]["contents"][0]["parts"][0]["text"], "say hi");
+    for (request, level) in recorded[1..].iter().zip(["XHIGH", "MAX"]) {
+        assert_eq!(
+            request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            level
+        );
+    }
 }
 
 async fn mock_gemini_tool_generate_content(

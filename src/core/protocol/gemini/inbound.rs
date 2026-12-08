@@ -315,6 +315,9 @@ fn thinking_options(config: &Value, converted: &mut Value) -> Result<(), Gateway
                 Some("LOW" | "low") => "low",
                 Some("MEDIUM" | "medium") => "medium",
                 Some("HIGH" | "high") => "high",
+                // Antigravity CLI also sends these extended reasoning levels.
+                Some("XHIGH" | "xhigh") => "xhigh",
+                Some("MAX" | "max") => "max",
                 _ => return Err(bad("invalid thinkingLevel")),
             }
         } else {
