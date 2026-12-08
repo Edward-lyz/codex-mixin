@@ -149,17 +149,29 @@ impl ProvidersPage {
             let enabled = provider.enabled;
             h_flex()
                 .id(ElementId::Name(format!("provider-{}", provider.id).into()))
+                .relative()
+                .overflow_hidden()
                 .gap_2p5()
-                .px_2()
+                .px_2p5()
                 .py_1p5()
                 .rounded_lg()
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .cursor_pointer()
                 .when(selected, |row| {
-                    row.bg(colors.background)
+                    row.bg(colors.group_box)
                         .border_color(colors.border)
                         .shadow_xs()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(gpui_kit::px(6.0))
+                                .bottom(gpui_kit::px(6.0))
+                                .w(gpui_kit::px(2.5))
+                                .rounded_r(gpui_kit::px(2.0))
+                                .bg(colors.primary),
+                        )
                 })
                 .when(!selected, |row| {
                     row.hover(|style| style.bg(colors.list_hover))
@@ -226,7 +238,7 @@ impl ProvidersPage {
                             .rounded_md()
                             .border_1()
                             .border_color(colors.input)
-                            .bg(colors.background)
+                            .bg(colors.group_box)
                             .shadow_xs()
                             .overflow_hidden()
                             .child(
@@ -279,8 +291,11 @@ impl ProvidersPage {
         h_flex()
             .px_6()
             .pt_2()
-            .pb_4()
+            .pb_3p5()
+            .mb_1()
             .gap_3()
+            .border_b_1()
+            .border_color(colors.border.opacity(0.65))
             .child(provider_logo_for(provider, true, cx))
             .child(
                 v_flex()
@@ -291,6 +306,7 @@ impl ProvidersPage {
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_lg()
                                     .font_semibold()
                                     .truncate()
@@ -307,6 +323,7 @@ impl ProvidersPage {
                     .child(
                         div()
                             .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_color(colors.muted_foreground)
                             .truncate()
                             .child(if provider.plugin_managed {

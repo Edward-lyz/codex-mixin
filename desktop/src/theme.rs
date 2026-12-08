@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui_kit::base::motion::{Easing, Transition};
-use gpui_kit::component::{Theme, ThemeRegistry};
-use gpui_kit::{App, Window};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
+use gpui_kit::{App, Background, Window, linear_color_stop, linear_gradient};
 
 const THEME_SOURCE: &str = include_str!("../themes/codex-mixin.json");
 const LIGHT_THEME: &str = "Codex Mixin Light";
@@ -21,8 +21,8 @@ pub const ENTER_CURVE: (f32, f32, f32, f32) = (0.16, 1.0, 0.3, 1.0);
 /// Exit curve for content that leaves.
 pub const EXIT_CURVE: (f32, f32, f32, f32) = (0.4, 0.0, 1.0, 1.0);
 
-pub const MOVE_DURATION: Duration = Duration::from_millis(340);
-pub const ENTER_DURATION: Duration = Duration::from_millis(260);
+pub const MOVE_DURATION: Duration = Duration::from_millis(260);
+pub const ENTER_DURATION: Duration = Duration::from_millis(210);
 
 /// Whether windows sit on the system's frosted-glass material: an
 /// `NSVisualEffectView` on macOS and acrylic on Windows. On Linux GPUI asks
@@ -37,7 +37,18 @@ pub static FROSTED: LazyLock<bool> = LazyLock::new(|| {
         && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.contains("KDE"))
 });
 /// Opacity of the sidebar tint over the frosted material.
-pub const FROSTED_TINT: f32 = 0.72;
+pub const FROSTED_TINT: f32 = 0.76;
+
+/// Signature optical-prism gradient (Cyan -> Violet) derived strictly from
+/// semantic chart tokens, used as a 2px live-signal accent strip.
+pub fn prism_beam(cx: &App) -> Background {
+    let colors = cx.theme().colors;
+    linear_gradient(
+        90.0,
+        linear_color_stop(colors.chart_2, 0.0),
+        linear_color_stop(colors.chart_3, 1.0),
+    )
+}
 
 pub fn bezier(curve: (f32, f32, f32, f32)) -> Easing {
     let (x1, y1, x2, y2) = curve;

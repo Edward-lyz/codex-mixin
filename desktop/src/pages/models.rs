@@ -1105,28 +1105,39 @@ impl ModelsView {
         let context_editable = model.is_some() || (manual && selected);
         let context_id = row.id.clone();
         let result = self.benchmark_result(&row.id);
-        let muted = |text: String| div().text_color(colors.muted_foreground).child(text);
-        let context_cell = column(Column::Context);
+        let mono = cx.theme().mono_font_family.clone();
+        let metric_text = |text: String, highlight: bool| {
+            div()
+                .font_family(mono.clone())
+                .text_xs()
+                .text_color(if highlight {
+                    colors.foreground.opacity(0.88)
+                } else {
+                    colors.muted_foreground
+                })
+                .child(text)
+        };
+        let high_context = context.is_some_and(|tokens| tokens >= 500_000);
+        let context_cell = column(Column::Context).font_family(mono.clone());
         let context_cell = if context_editable || context_override.is_some() {
             context_cell.child(
-                Button::new("edit-model-context")
-                    .ghost()
-                    .xsmall()
-                    .label(context_label)
-                    .icon(IconName::Pencil)
-                    .tooltip(t!("models.context.edit"))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_context_editor(
-                            &context_id,
-                            context,
-                            context_editable,
-                            window,
-                            cx,
-                        );
-                    })),
+                Button::new(ElementId::Name(
+                    format!("edit-model-context-{}", row.id).into(),
+                ))
+                .ghost()
+                .xsmall()
+                .label(context_label)
+                .icon(IconName::Pencil)
+                .when(high_context && selected, |btn| {
+                    btn.text_color(colors.primary)
+                })
+                .tooltip(t!("models.context.edit"))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.open_context_editor(&context_id, context, context_editable, window, cx);
+                })),
             )
         } else {
-            context_cell.child(muted(context_label))
+            context_cell.child(metric_text(context_label, high_context && selected))
         };
         let latency = match result {
             Some(result) if result.status == "completed" => result.ttft_ms.map(format_latency),
@@ -1141,17 +1152,28 @@ impl ModelsView {
         let toggle_id = row.id.clone();
         let up_id = row.id.clone();
         let down_id = row.id.clone();
-        let capability = |supported: Option<bool>, icon: IconName, tooltip: SharedString| {
+        let capability = |key: &'static str,
+                          supported: Option<bool>,
+                          icon: IconName,
+                          tone: gpui_kit::Hsla,
+                          tooltip: SharedString| {
+            let cap_id = format!("cap-{}-{key}", row.id);
             supported.filter(|supported| *supported).map(|_| {
                 div()
-                    .id(ElementId::Name(tooltip.clone()))
+                    .id(ElementId::Name(cap_id.into()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .size_5()
                     .rounded_md()
-                    .bg(colors.muted)
-                    .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground))
+                    .bg(tone.opacity(0.11))
+                    .border_1()
+                    .border_color(tone.opacity(0.24))
+                    .child(Icon::new(icon).xsmall().text_color(tone))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                            .build(window, cx)
+                    })
             })
         };
         h_flex()
@@ -1181,10 +1203,13 @@ impl ModelsView {
                         .h_5()
                         .px_1()
                         .rounded_full()
-                        .bg(colors.muted)
+                        .bg(colors.primary.opacity(0.12))
+                        .border_1()
+                        .border_color(colors.primary.opacity(0.24))
+                        .font_family(mono.clone())
                         .text_xs()
                         .font_semibold()
-                        .text_color(colors.foreground)
+                        .text_color(colors.primary)
                         .child((position + 1).to_string()),
                 )
             }))
@@ -1193,6 +1218,7 @@ impl ModelsView {
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .when(selected, |name| name.font_medium())
                             .when(!selected, |name| name.text_color(colors.muted_foreground))
@@ -1241,23 +1267,34 @@ impl ModelsView {
                 column(Column::Capabilities)
                     .gap_1()
                     .children(capability(
+                        "image",
                         model.and_then(|model| model.supports_image),
                         IconName::Image,
+                        colors.chart_2,
                         t!("models.capability.image").into(),
                     ))
                     .children(capability(
+                        "tools",
                         model.and_then(|model| model.supports_function_tools),
                         IconName::Wrench,
+                        colors.chart_1,
                         t!("models.capability.tools").into(),
                     ))
                     .children(capability(
+                        "thinking",
                         model.and_then(|model| model.supports_thinking),
                         IconName::Brain,
+                        colors.chart_3,
                         t!("models.capability.thinking").into(),
                     )),
             )
-            .child(column(Column::Latency).when_some(latency, |cell, text| cell.child(muted(text))))
-            .child(column(Column::Speed).when_some(speed, |cell, text| cell.child(muted(text))))
+            .child(column(Column::Latency).when_some(latency, |cell, text| {
+                cell.child(metric_text(text, selected))
+            }))
+            .child(
+                column(Column::Speed)
+                    .when_some(speed, |cell, text| cell.child(metric_text(text, selected))),
+            )
             .into_any_element()
     }
 }

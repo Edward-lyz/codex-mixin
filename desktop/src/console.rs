@@ -12,11 +12,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     ActivationPolicy, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App,
-    AppContext as _, Bounds, Context, Entity, Global, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, OsAction, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
-    size,
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, FontFeatures, Global,
+    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, OsAction, ParentElement as _,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    SystemMenuType, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use rust_i18n::t;
 
@@ -26,6 +26,7 @@ use crate::pages::{
 };
 use crate::store::{Store, StoreEvent};
 use crate::theme;
+use crate::updater::APP_VERSION;
 use crate::widgets::status_dot;
 use crate::windmill;
 
@@ -57,9 +58,9 @@ pub(crate) const SHEET_INSET: f32 = 8.0;
 /// Space above page content inside the sheet: the rest of the drag strip,
 /// which the title bar overlay covers.
 const SHEET_HEADROOM: f32 = 14.0;
-const NAV_ITEM_HEIGHT: f32 = 30.0;
+const NAV_ITEM_HEIGHT: f32 = 29.0;
 /// Item height plus the gap between items.
-const NAV_STEP: f32 = 32.0;
+const NAV_STEP: f32 = 31.0;
 /// Height of the traffic-light strip; matches GPUI Kit's title bar.
 const TITLE_BAR_HEIGHT: Pixels = px(38.0);
 
@@ -437,7 +438,7 @@ impl Console {
         }
         self.release_inactive(page, cx);
         window.set_window_title(&format!(
-            "{} · {}",
+            "{} \u{00b7} {}",
             t!("console.window_title"),
             page.title()
         ));
@@ -531,12 +532,37 @@ impl Console {
             .h(px(NAV_ITEM_HEIGHT))
             .rounded_md()
             .bg(colors.sidebar_accent)
-            .shadow_xs();
-        let service = &Store::global(cx).read(cx).service;
+            .border_1()
+            .border_color(colors.sidebar_border)
+            .shadow_xs()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(5.0))
+                    .bottom(px(5.0))
+                    .w(px(2.5))
+                    .rounded_r(px(2.0))
+                    .bg(colors.primary),
+            );
+        let store_ref = Store::global(cx).read(cx);
+        let service = &store_ref.service;
         let running = service
             .value
             .as_ref()
             .is_some_and(|status| status.is_running());
+        let provider_counts = store_ref.providers.value.as_ref().and_then(|list| {
+            let total = list.providers.iter().filter(|p| p.enabled).count();
+            (total > 0).then(|| {
+                let healthy = list
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled && p.is_healthy())
+                    .count();
+                format!("{healthy}/{total}")
+            })
+        });
         let running_opacity = transition(
             "gateway-status",
             if running { 1.0 } else { 0.0 },
@@ -563,10 +589,10 @@ impl Console {
                 })
                 .when(active, |item| item.font_medium())
                 .when(!active, |item| {
-                    item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
+                    item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.55)))
                 })
                 .child(Icon::new(page.icon()).size_4().text_color(if active {
-                    colors.sidebar_accent_foreground
+                    colors.primary
                 } else {
                     colors.muted_foreground
                 }))
@@ -577,15 +603,13 @@ impl Console {
         });
         let service = &Store::global(cx).read(cx).service;
         let status = service.value.as_ref();
-        let endpoint = status
-            .as_ref()
-            .and_then(|status| status.endpoint.clone())
-            .map(|endpoint| {
-                endpoint
-                    .trim_start_matches("http://")
-                    .trim_end_matches("/v1")
-                    .to_owned()
-            });
+        let full_endpoint = status.and_then(|status| status.endpoint.clone());
+        let endpoint = full_endpoint.as_ref().map(|endpoint| {
+            endpoint
+                .trim_start_matches("http://")
+                .trim_end_matches("/v1")
+                .to_owned()
+        });
         let status_label = if service.error.is_some() {
             t!("panel.status_unknown")
         } else if status.is_none() {
@@ -599,6 +623,7 @@ impl Console {
         } else {
             t!("console.gateway_stopped")
         };
+        let mono = cx.theme().mono_font_family.clone();
         v_flex()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
@@ -606,10 +631,46 @@ impl Console {
             .pt(TITLE_BAR_HEIGHT)
             .px_3()
             .pb_3()
-            .child(div().px_1().pt_1().pb_5().child(windmill::mark(
-                px(32.0),
-                (!cx.reduce_motion()).then(|| ("console-windmill", self.logo_spin).into()),
-            )))
+            .child(
+                h_flex()
+                    .id("console-brand")
+                    .px_1p5()
+                    .pt_1()
+                    .pb_4()
+                    .gap_2p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|console, _, _, cx| {
+                        console.logo_spin += 1;
+                        cx.notify();
+                    }))
+                    .child(windmill::mark(
+                        px(28.0),
+                        (!cx.reduce_motion()).then(|| ("console-windmill", self.logo_spin).into()),
+                    ))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .line_height(px(16.0))
+                                    .text_color(colors.foreground)
+                                    .truncate()
+                                    .child("Codex Mixin"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.0))
+                                    .font_family(mono.clone())
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("v{APP_VERSION}")),
+                            ),
+                    ),
+            )
             .child(
                 v_flex()
                     .relative()
@@ -620,45 +681,111 @@ impl Console {
             .child(div().flex_1())
             .child(
                 v_flex()
-                    .gap_1()
-                    .px_3()
-                    .py_2p5()
-                    .rounded_lg()
-                    .bg(colors.background.opacity(0.55))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .bg(colors.group_box.opacity(0.86))
                     .border_1()
                     .border_color(colors.sidebar_border)
+                    .shadow_xs()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .font_medium()
+                        div().w_full().h(px(2.0)).bg(colors.sidebar_border).child(
+                            div()
+                                .size_full()
+                                .opacity(running_opacity)
+                                .bg(theme::prism_beam(cx)),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .px_3()
+                            .py_2()
                             .child(
-                                div()
-                                    .relative()
-                                    .size_2()
-                                    .flex_none()
-                                    .child(status_dot(colors.muted_foreground))
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_medium()
                                     .child(
                                         div()
-                                            .absolute()
-                                            .inset_0()
-                                            .opacity(running_opacity)
-                                            .child(status_dot(colors.success)),
-                                    ),
+                                            .relative()
+                                            .size_2()
+                                            .flex_none()
+                                            .child(status_dot(colors.muted_foreground))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .opacity(running_opacity)
+                                                    .child(status_dot(colors.success)),
+                                            ),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(status_label))
+                                    .when_some(provider_counts, |row, counts| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(colors.muted)
+                                                .font_family(mono.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(colors.muted_foreground)
+                                                .child(counts),
+                                        )
+                                    }),
                             )
-                            .child(div().truncate().child(status_label)),
-                    )
-                    .when_some(endpoint, |footer, endpoint| {
-                        footer.child(
-                            div()
-                                .pl_4()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(colors.muted_foreground)
-                                .truncate()
-                                .child(endpoint),
-                        )
-                    }),
+                            .when_some(
+                                endpoint.zip(full_endpoint),
+                                |footer, (short_endpoint, copy_url)| {
+                                    footer.child(
+                                        h_flex()
+                                            .id("signal-pod-endpoint")
+                                            .group("signal-endpoint")
+                                            .pl_4()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_family(mono)
+                                            .text_color(colors.muted_foreground)
+                                            .hover(|style| style.text_color(colors.foreground))
+                                            .on_click(move |_, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_url.clone(),
+                                                ));
+                                                window.push_notification(
+                                                    Notification::success(t!(
+                                                        "settings.endpoint_copied"
+                                                    )),
+                                                    cx,
+                                                );
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(short_endpoint),
+                                            )
+                                            .child(
+                                                div()
+                                                    .opacity(0.0)
+                                                    .group_hover("signal-endpoint", |el| {
+                                                        el.opacity(0.85)
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::Copy)
+                                                            .size(px(11.0))
+                                                            .text_color(colors.muted_foreground),
+                                                    ),
+                                            ),
+                                    )
+                                },
+                            ),
+                    ),
             )
     }
 }
@@ -689,6 +816,7 @@ impl Render for Console {
         div()
             .relative()
             .size_full()
+            .font_features(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
             .bg(colors.sidebar)
             .when(*theme::FROSTED, |surface| {
                 surface.bg(colors.sidebar.opacity(theme::FROSTED_TINT))

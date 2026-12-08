@@ -746,7 +746,7 @@ impl PluginsPage {
                             .rounded_xl()
                             .border_1()
                             .border_color(colors.border)
-                            .bg(colors.secondary)
+                            .bg(colors.group_box)
                             .child(Skeleton::new().size_9().rounded_lg())
                             .child(Skeleton::new().w_32().h_3())
                             .child(Skeleton::new().w_48().h_3())
@@ -795,7 +795,7 @@ impl PluginsPage {
             .rounded(px(12.0))
             .border_1()
             .border_color(colors.border)
-            .bg(colors.secondary)
+            .bg(colors.group_box)
             .hover(move |style| {
                 style
                     .border_color(colors.muted_foreground.opacity(0.42))

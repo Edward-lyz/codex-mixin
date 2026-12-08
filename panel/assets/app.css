@@ -1,8 +1,7 @@
 /*
- * Codex Mixin control panel.
- * Visual language follows macOS: four base colors per theme (window, label,
- * system blue, system red). Like AppKit's label and separator colors, every
- * other tone is one of them at reduced opacity.
+ * Codex Mixin control panel — Mixin Prism design language.
+ * Four base colors per theme (surface base, obsidian ink, prism cobalt, coral alert).
+ * Every elevation layer, hairline and prism beam is derived via oklab color-mix.
  */
 @font-face {
   font-family: "GitLab Mono";
@@ -14,45 +13,56 @@
 
 :root {
   color-scheme: light;
-  --c-base: #ffffff;   /* window background */
-  --c-ink: #1d1d1f;    /* label color; fills and separators via opacity */
-  --c-accent: #007aff; /* system blue: selection, primary action, connected */
-  --c-alert: #ff3b30;  /* system red: errors and destructive actions */
+  --c-base: #ffffff;   /* elevated surface base */
+  --c-ink: #12151c;    /* obsidian ink; fills and separators via opacity */
+  --c-accent: #4f5ee8; /* prism cobalt: selection, primary action, live signal */
+  --c-alert: #e5484d;  /* coral alert: errors and destructive actions */
   /* Data-visualisation hues, used only by quota rings so concentric windows
      stay distinguishable. Red is excluded: it is reserved for warnings. */
-  --ring-1: #007aff;
-  --ring-2: #34c759;
-  --ring-3: #ff9500;
-  --ring-4: #af52de;
+  --ring-1: #4f5ee8;
+  --ring-2: #16a34a;
+  --ring-3: #d97706;
+  --ring-4: #8b5cf6;
   --on-accent: var(--c-base);
-  /* Filled controls need a deeper blue for small white labels. */
-  --accent-fill: color-mix(in oklab, var(--c-accent) 84%, var(--c-ink));
-  --alert-text: color-mix(in oklab, var(--c-alert) 72%, var(--c-ink));
+  /* Filled controls need a deeper cobalt for small white labels. */
+  --accent-fill: color-mix(in oklab, var(--c-accent) 90%, var(--c-ink));
+  --alert-text: color-mix(in oklab, var(--c-alert) 76%, var(--c-ink));
   --knob: var(--c-base);
 
   --ink-90: color-mix(in oklab, var(--c-ink) 90%, transparent);
-  --ink-64: color-mix(in oklab, var(--c-ink) 64%, transparent);
-  --ink-54: color-mix(in oklab, var(--c-ink) 54%, transparent);
-  --ink-24: color-mix(in oklab, var(--c-ink) 24%, transparent);
-  --ink-16: color-mix(in oklab, var(--c-ink) 16%, transparent);
-  --ink-14: color-mix(in oklab, var(--c-ink) 12%, transparent);
-  --ink-08: color-mix(in oklab, var(--c-ink) 8%, transparent);
-  --ink-05: color-mix(in oklab, var(--c-ink) 6%, transparent);
-  --ink-03: color-mix(in oklab, var(--c-ink) 3.5%, transparent);
-  --accent-40: color-mix(in oklab, var(--c-accent) 40%, transparent);
-  --accent-24: color-mix(in oklab, var(--c-accent) 22%, transparent);
-  --accent-12: color-mix(in oklab, var(--c-accent) 10%, transparent);
+  --ink-64: color-mix(in oklab, var(--c-ink) 62%, transparent);
+  --ink-54: color-mix(in oklab, var(--c-ink) 50%, transparent);
+  --ink-24: color-mix(in oklab, var(--c-ink) 22%, transparent);
+  --ink-16: color-mix(in oklab, var(--c-ink) 14%, transparent);
+  --ink-14: color-mix(in oklab, var(--c-ink) 10.5%, transparent);
+  --ink-08: color-mix(in oklab, var(--c-ink) 7%, transparent);
+  --ink-05: color-mix(in oklab, var(--c-ink) 4.6%, transparent);
+  --ink-03: color-mix(in oklab, var(--c-ink) 2.8%, transparent);
+  --accent-40: color-mix(in oklab, var(--c-accent) 38%, transparent);
+  --accent-24: color-mix(in oklab, var(--c-accent) 20%, transparent);
+  --accent-12: color-mix(in oklab, var(--c-accent) 11%, transparent);
   --alert-24: color-mix(in oklab, var(--c-alert) 24%, transparent);
   --alert-12: color-mix(in oklab, var(--c-alert) 9%, transparent);
-  /* Blue shifted toward the label so small text keeps AA contrast. */
-  --accent-text: color-mix(in oklab, var(--c-accent) 82%, var(--c-ink));
-  /* Text fields sit on the window color in light mode, on a faint fill in dark. */
+  /* Cobalt shifted toward the label so small text keeps AA contrast. */
+  --accent-text: color-mix(in oklab, var(--c-accent) 84%, var(--c-ink));
+
+  /* Four-layer Mixin Prism elevation derived from the four base tokens. */
+  --sidebar-bg: color-mix(in oklab, var(--c-ink) 5.2%, var(--c-base));
+  --canvas-bg: color-mix(in oklab, var(--c-ink) 2.6%, var(--c-base));
+  --card-bg: var(--c-base);
   --field-bg: var(--c-base);
-  /* Menus, popovers and sheets: translucent material over the window. */
-  --material: color-mix(in oklab, var(--c-base) 78%, transparent);
+  --prism-beam: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--c-accent) 70%, var(--c-base)),
+    var(--c-accent) 52%,
+    color-mix(in oklab, var(--c-accent) 76%, var(--c-alert))
+  );
+  /* Menus, popovers and sheets: translucent material over the canvas. */
+  --material: color-mix(in oklab, var(--canvas-bg) 80%, transparent);
   --material-solid: var(--c-base);
+  --shadow-card: 0 0 0 0.5px var(--ink-14), 0 1px 2px var(--ink-05), 0 4px 12px color-mix(in oklab, var(--c-ink) 3%, transparent);
   --shadow-pop: 0 0 0 0.5px var(--ink-16), 0 4px 12px var(--ink-08), 0 16px 40px var(--ink-14);
-  --shadow-control: 0 0 0 0.5px var(--ink-14), 0 0.5px 1.5px var(--ink-14);
+  --shadow-control: 0 0 0 0.5px var(--ink-16), 0 0.5px 1.5px var(--ink-08);
 
   --font-sans: -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
     "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei",
@@ -62,13 +72,13 @@
   --fs-sm: 13px;
   --fs-md: 15px;
   --fs-lg: 17px;
-  --fs-xl: 24px;
+  --fs-xl: 23px;
 
   --radius-sm: 6px;
-  --radius: 9px;
-  --radius-lg: 12px;
+  --radius: 8px;
+  --radius-lg: 11px;
   /* Half-point separators render as one device pixel on Retina displays. */
-  --hairline: 0.5px solid var(--ink-16);
+  --hairline: 0.5px solid var(--ink-14);
   --focus-ring: 0 0 0 3px var(--accent-40);
 
   /* Easing: deceleration curves, plus springs (app.js swaps in linear()). */
@@ -77,9 +87,9 @@
   --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
   --spring: cubic-bezier(0.2, 1.18, 0.32, 1);
   --spring-snappy: cubic-bezier(0.25, 1.3, 0.4, 1);
-  --dur-fast: 160ms;
-  --dur: 280ms;
-  --dur-spring: 620ms;
+  --dur-fast: 150ms;
+  --dur: 240ms;
+  --dur-spring: 560ms;
 }
 
 @media (prefers-color-scheme: light) {
@@ -91,25 +101,35 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --c-base: #1e1e1e;
-    --c-ink: #f2f2f7;
-    --c-accent: #0a84ff;
-    --c-alert: #ff453a;
-    --ring-1: #0a84ff;
-    --ring-2: #30d158;
-    --ring-3: #ff9f0a;
-    --ring-4: #bf5af2;
-    /* macOS keeps white labels on blue controls in dark mode. */
+    --c-base: #0a0c10;
+    --c-ink: #eceef4;
+    --c-accent: #6e7bf2;
+    --c-alert: #ef4444;
+    --ring-1: #6e7bf2;
+    --ring-2: #22c55e;
+    --ring-3: #f59e0b;
+    --ring-4: #a78bfa;
+    /* Keep crisp light labels on cobalt controls in dark mode (>= 4.5:1 AA). */
     --on-accent: var(--c-ink);
-    --accent-fill: color-mix(in oklab, var(--c-accent) 80%, var(--c-base));
-    --alert-text: var(--c-alert);
+    --accent-fill: color-mix(in oklab, var(--c-accent) 72%, var(--c-base));
+    --alert-text: color-mix(in oklab, var(--c-alert) 84%, var(--c-ink));
     --knob: var(--c-ink);
-    --accent-text: color-mix(in oklab, var(--c-accent) 78%, var(--c-ink));
-    --field-bg: var(--ink-05);
-    --material: color-mix(in oklab, color-mix(in oklab, var(--c-base) 88%, var(--c-ink)) 80%, transparent);
-    --material-solid: color-mix(in oklab, var(--c-base) 92%, var(--c-ink));
+    --accent-text: color-mix(in oklab, var(--c-accent) 82%, var(--c-ink));
+    --sidebar-bg: var(--c-base);
+    --canvas-bg: color-mix(in oklab, var(--c-ink) 2.8%, var(--c-base));
+    --card-bg: color-mix(in oklab, var(--c-ink) 6.2%, var(--c-base));
+    --field-bg: color-mix(in oklab, var(--c-ink) 4.5%, var(--c-base));
+    --prism-beam: linear-gradient(
+      90deg,
+      color-mix(in oklab, var(--c-accent) 76%, var(--c-ink)),
+      var(--c-accent) 52%,
+      color-mix(in oklab, var(--c-accent) 74%, var(--c-alert))
+    );
+    --material: color-mix(in oklab, var(--canvas-bg) 80%, transparent);
+    --material-solid: color-mix(in oklab, var(--c-ink) 8.5%, var(--c-base));
+    --shadow-card: 0 0 0 0.5px var(--ink-14), inset 0 0.5px 0 var(--ink-08), 0 6px 18px color-mix(in oklab, var(--c-base) 55%, transparent);
     --shadow-pop: 0 0 0 0.5px var(--ink-24), 0 4px 12px color-mix(in oklab, var(--c-base) 60%, transparent), 0 16px 40px color-mix(in oklab, var(--c-base) 85%, transparent);
-    --shadow-control: 0 0 0 0.5px var(--ink-08), inset 0 0.5px 0 var(--ink-08);
+    --shadow-control: 0 0 0 0.5px var(--ink-14), inset 0 0.5px 0 var(--ink-08);
   }
 }
 
@@ -122,11 +142,12 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   margin: 0;
   min-height: 100vh;
-  background: var(--c-base);
+  background: var(--canvas-bg);
   color: var(--c-ink);
   font-family: var(--font-sans);
   font-size: var(--fs-sm);
   line-height: 1.45;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   -webkit-tap-highlight-color: transparent;
@@ -190,7 +211,7 @@ h1, h2, h3, p { margin: 0; }
   gap: 14px;
   padding: 12px 10px;
   border-right: var(--hairline);
-  background: var(--ink-05);
+  background: var(--sidebar-bg);
 }
 
 .brand {
@@ -221,19 +242,31 @@ h1, h2, h3, p { margin: 0; }
   padding: 0;
   list-style: none;
 }
-/* Source-list selection: an accent capsule that glides between rows. */
+/* Source-list selection: an elevated mixer channel pill with a prism cobalt edge. */
 .nav-indicator {
   position: absolute;
   left: 0;
   top: 0;
+  overflow: hidden;
   width: 100%;
   height: 28px;
   border-radius: 7px;
-  background: var(--accent-fill);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
   opacity: 0;
   pointer-events: none;
   will-change: transform;
   transition: opacity var(--dur) var(--ease-out);
+}
+.nav-indicator::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--c-accent);
 }
 .nav-indicator.is-ready { opacity: 1; }
 
@@ -244,29 +277,30 @@ h1, h2, h3, p { margin: 0; }
   gap: 8px;
   width: 100%;
   height: 28px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--ink-90);
+  color: var(--ink-64);
   font: inherit;
   text-align: left;
   white-space: nowrap;
   cursor: default;
   transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
-.nav-item:hover { background: var(--ink-05); }
-.nav-item[aria-current="page"] { color: var(--on-accent); background: transparent; }
+.nav-item:hover { background: var(--ink-05); color: var(--c-ink); }
+.nav-item[aria-current="page"] { color: var(--c-ink); font-weight: 500; background: transparent; }
 .nav-icon {
   flex: none;
-  width: 16px;
-  height: 16px;
-  background: var(--c-accent);
+  width: 15px;
+  height: 15px;
+  background: var(--ink-54);
   -webkit-mask: var(--icon) center / contain no-repeat;
   mask: var(--icon) center / contain no-repeat;
   transition: background-color var(--dur-fast) var(--ease-out);
 }
-.nav-item[aria-current="page"] .nav-icon { background: var(--on-accent); }
+.nav-item:hover .nav-icon { background: var(--ink-90); }
+.nav-item[aria-current="page"] .nav-icon { background: var(--c-accent); }
 /* SF Symbols-style glyphs drawn as masks so they follow the row color. */
 [data-page="home"] > .nav-icon { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linejoin='round'%3E%3Crect x='2' y='2' width='5' height='5' rx='1.4'/%3E%3Crect x='9' y='2' width='5' height='5' rx='1.4'/%3E%3Crect x='2' y='9' width='5' height='5' rx='1.4'/%3E%3Crect x='9' y='9' width='5' height='5' rx='1.4'/%3E%3C/svg%3E"); }
 [data-page="providers"] > .nav-icon { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.9 14 5 8 8.1 2 5z'/%3E%3Cpath d='m2 8 6 3.1L14 8M2 11l6 3.1 6-3.1'/%3E%3C/svg%3E"); }
@@ -282,14 +316,32 @@ h1, h2, h3, p { margin: 0; }
 [data-page="logs"] > .nav-icon { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M6 4h8M6 8h8M6 12h8'/%3E%3Cg fill='black' stroke='none'%3E%3Ccircle cx='2.8' cy='4' r='1.1'/%3E%3Ccircle cx='2.8' cy='8' r='1.1'/%3E%3Ccircle cx='2.8' cy='12' r='1.1'/%3E%3C/g%3E%3C/svg%3E"); }
 
 .sidebar-foot {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 8px;
   margin-top: auto;
-  padding: 10px 8px 0;
-  border-top: var(--hairline);
-  color: var(--ink-64);
+  padding: 10px 10px 9px;
+  border-radius: var(--radius);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
+  color: var(--ink-90);
   font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.sidebar-foot::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--ink-14);
+  transition: opacity var(--dur) var(--ease-out);
+}
+.sidebar-foot:has(.dot.is-ok)::before {
+  background: var(--prism-beam);
 }
 
 .main {
@@ -335,17 +387,18 @@ h1, h2, h3, p { margin: 0; }
 .grid { display: grid; gap: 14px; }
 .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
-/* Grouped boxes, as in System Settings: a faint fill instead of an outline. */
+/* Elevated Mixin Prism surfaces floating above the recessed cool canvas. */
 .card {
   position: relative;
   padding: 16px 18px;
-  border: 0.5px solid var(--ink-08);
+  border: 0;
   border-radius: var(--radius-lg);
-  background: var(--ink-03);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
 }
 .card-tight { padding: 12px 14px; }
-/* Content views (tables, lists, split views) keep the window color and a bezel. */
-.card-flush { padding: 0; overflow: hidden; border-color: var(--ink-16); background: var(--c-base); }
+/* Content views (tables, lists, split views) keep the elevated card surface. */
+.card-flush { padding: 0; overflow: hidden; background: var(--card-bg); box-shadow: var(--shadow-card); }
 .card-head {
   display: flex;
   align-items: center;
@@ -359,11 +412,21 @@ h1, h2, h3, p { margin: 0; }
 .card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 .hero {
+  overflow: hidden;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 20px;
   padding: 20px 22px;
+}
+.hero:has(.dot.is-ok)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--prism-beam);
 }
 .hero-state { display: flex; align-items: center; gap: 12px; }
 .hero-label { font-size: var(--fs-lg); font-weight: 600; }
@@ -574,7 +637,7 @@ h1, h2, h3, p { margin: 0; }
 .select { appearance: none; padding-right: 30px; background: var(--ink-08); box-shadow: none; font-weight: 500; cursor: default; }
 .select:hover { background: var(--ink-14); }
 .select:focus-visible { box-shadow: var(--focus-ring); }
-.select option { background: var(--c-base); color: var(--c-ink); }
+.select option { background: var(--card-bg); color: var(--c-ink); }
 .select-wrap { position: relative; }
 .select-wrap::after {
   content: "";
@@ -783,7 +846,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .agent-sub-panel {
   margin: 8px 0 2px 44px;
   border: var(--hairline);
-  border-radius: var(--r-sm);
+  border-radius: var(--radius-sm);
   background: var(--ink-03);
 }
 .agent-sub-summary {
@@ -858,15 +921,16 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   gap: 8px;
   min-width: 0;
   padding: 12px 12px 11px 13px;
-  border: 1px solid var(--ink-16);
+  border: 0;
   border-radius: var(--radius-lg);
-  background: var(--c-base);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
   cursor: pointer;
   outline: none;
-  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  transition: box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
-.plugin-card:hover { border-color: var(--ink-24); box-shadow: 0 4px 14px var(--ink-08); }
-.plugin-card:focus-visible { border-color: var(--c-accent); box-shadow: var(--focus-ring); }
+.plugin-card:hover { box-shadow: 0 0 0 0.5px var(--ink-24), 0 4px 14px var(--ink-08); }
+.plugin-card:focus-visible { box-shadow: 0 0 0 1px var(--c-accent), var(--focus-ring); }
 .plugin-card-top, .plugin-detail-hero { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .plugin-logo {
   flex: none;
@@ -960,7 +1024,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   width: 15px;
   height: 15px;
   border-radius: 999px;
-  background: var(--c-base);
+  background: var(--card-bg);
   color: var(--c-accent);
   box-shadow: 0 0 0 1px var(--ink-16), 0 1px 2px var(--ink-08);
 }
@@ -1569,8 +1633,8 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   padding: 8px 10px 8px 11px;
   border: 0;
   border-radius: 11px;
-  background: var(--c-base);
-  box-shadow: 0 0 0 0.5px var(--ink-14), 0 1px 2px var(--ink-05), 0 4px 14px var(--ink-05);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
   color: var(--c-ink);
   font: inherit;
   text-align: left;
@@ -1602,9 +1666,6 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   transition: opacity var(--dur-fast) var(--ease-out);
 }
 .route-node:hover .route-node-chevron, .route-node:focus-visible .route-node-chevron { opacity: 1; }
-@media (prefers-color-scheme: dark) {
-  .route-node { background: color-mix(in oklab, var(--c-ink) 7%, var(--c-base)); }
-}
 .route-add {
   display: inline-flex;
   align-items: center;
@@ -1715,7 +1776,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   width: 23px;
   height: 23px;
   border-radius: 50%;
-  background: var(--c-base);
+  background: var(--card-bg);
   box-shadow: 0 0 0 1px var(--ink-16);
   color: var(--ink-64);
   font-size: 11px;
@@ -1832,6 +1893,7 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
   .nav::-webkit-scrollbar { display: none; }
   .nav-list { flex-direction: row; width: max-content; }
   .nav-indicator { width: 0; height: 30px; border-radius: 999px; }
+  .nav-indicator::before { display: none; }
   .nav-item { height: 30px; padding: 0 11px; border-radius: 999px; }
   .nav-icon { display: none; }
   /* The sidebar becomes the sticky bar on narrow screens; the title scrolls. */
@@ -1870,12 +1932,25 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
   transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-spring) var(--spring);
 }
 .svc-row:hover { background: var(--ink-05); }
-.svc-row.is-selected { background: var(--accent-fill); color: var(--on-accent); }
+.svc-row.is-selected {
+  position: relative;
+  overflow: hidden;
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
+  color: var(--c-ink);
+}
+.svc-row.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--c-accent);
+}
 .svc-row.is-selected .svc-row-sub,
-.svc-row.is-selected .route-suggestion-name { color: var(--on-accent); }
-.svc-row.is-selected .svc-grip,
-.svc-row.is-selected .svc-grip::after { border-color: color-mix(in oklab, var(--on-accent) 45%, transparent); }
-.svc-row.is-selected .dot { box-shadow: 0 0 0 1.5px var(--on-accent); }
+.svc-row.is-selected .route-suggestion-name { color: var(--ink-64); }
 .svc-row:focus-visible { box-shadow: var(--focus-ring); }
 .svc-row.is-dragging { opacity: 0.4; }
 .svc-row.is-drop-target { box-shadow: inset 0 2px 0 var(--c-accent); }
@@ -1965,7 +2040,7 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
   transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 .ctx-input:hover { background: var(--ink-05); }
-.ctx-input:focus-visible { background: var(--c-base); box-shadow: inset 0 0 0 1px var(--c-accent), 0 0 0 3px var(--accent-12); }
+.ctx-input:focus-visible { background: var(--card-bg); box-shadow: inset 0 0 0 1px var(--c-accent), 0 0 0 3px var(--accent-12); }
 .ctx-unit { color: var(--ink-64); font-size: var(--fs-xs); }
 .ctx-revert { width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--accent-text); cursor: default; }
 .ctx-revert:hover { background: var(--accent-12); }
@@ -2116,7 +2191,7 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
 .input-inline { width: min(320px, 46vw); height: 28px; text-align: right; background: transparent; box-shadow: none; }
 .input-inline:hover { background: var(--ink-05); box-shadow: none; }
 .input-inline:focus-visible { text-align: left; }
-.svc-form-actions { position: sticky; bottom: 0; padding: 10px 0 0; background: linear-gradient(to top, var(--c-base) 70%, transparent); }
+.svc-form-actions { position: sticky; bottom: 0; padding: 10px 0 0; background: linear-gradient(to top, var(--card-bg) 70%, transparent); }
 .output-wrap { padding: 12px 14px; border-radius: var(--radius); background: var(--ink-03); }
 
 @media (max-width: 900px) {
@@ -2141,6 +2216,8 @@ body[data-page="providers"] .view { max-width: 1536px; }
 .ctx-session-button { border: 0; background: transparent; color: inherit; text-align: left; font: inherit; padding: 4px 0; border-radius: 0; cursor: default; width: 100%; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ctx-sessions tbody tr:has(.ctx-session-button):hover td { background: var(--ink-05); }
 .ctx-sessions tbody tr:has(.ctx-session-button[aria-pressed="true"]) td { color: var(--on-accent); background: var(--accent-fill); }
+.ctx-sessions tbody tr:has(.ctx-session-button[aria-pressed="true"]) .progress { background: color-mix(in oklab, var(--on-accent) 24%, transparent); }
+.ctx-sessions tbody tr:has(.ctx-session-button[aria-pressed="true"]) .progress-bar { background: var(--on-accent); }
 .ctx-inspector-body { display: grid; gap: 16px; padding: 0 20px 20px; }
 .ctx-inspector-body h4 { margin: 0; font-weight: 600; }
 .ctx-chart { min-width: 0; }
@@ -2172,7 +2249,7 @@ body[data-page="providers"] .view { max-width: 1536px; }
 @media (max-width: 600px) { .ctx-compression-flow { grid-template-columns: minmax(72px, 104px) 18px minmax(0, 1fr); gap: 6px; } .ctx-compression { padding: 10px; } .ctx-brace { font-size: 64px; } }
 
 .ctx-sources { display: grid; gap: 10px; padding: 12px 0 0; }
-.ctx-source { padding: 8px; background: var(--c-base); border-radius: 6px; }
+.ctx-source { padding: 8px; background: var(--card-bg); border-radius: 6px; }
 .ctx-source pre { margin-top: 8px; }
 @media (max-width: 1100px) { .ctx-workspace { grid-template-columns: minmax(0, 1fr); } .ctx-sessions { max-height: 360px; } }
 @media (prefers-reduced-motion: reduce) { .model-order-controls > :last-child { transition: none; } }

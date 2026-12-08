@@ -564,7 +564,7 @@ impl RoutingPage {
                 .border_color(gpui_kit::transparent_black())
                 .cursor_pointer()
                 .when(selected, |row| {
-                    row.bg(colors.background)
+                    row.bg(colors.group_box)
                         .border_color(colors.border)
                         .shadow_xs()
                 })
@@ -580,12 +580,16 @@ impl RoutingPage {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(colors.muted)
-                        .child(
-                            Icon::new(kind.icon())
-                                .small()
-                                .text_color(colors.muted_foreground),
-                        ),
+                        .bg(if selected {
+                            colors.primary.opacity(0.12)
+                        } else {
+                            colors.muted
+                        })
+                        .child(Icon::new(kind.icon()).small().text_color(if selected {
+                            colors.primary
+                        } else {
+                            colors.muted_foreground
+                        })),
                 )
                 .child(
                     v_flex()
@@ -641,7 +645,7 @@ impl RoutingPage {
                     .rounded_lg()
                     .border_1()
                     .border_color(colors.border)
-                    .bg(colors.background)
+                    .bg(colors.group_box)
                     .shadow_xs()
                     .child(
                         div()
@@ -704,7 +708,7 @@ impl RoutingPage {
                             .rounded_md()
                             .border_1()
                             .border_color(colors.input)
-                            .bg(colors.background)
+                            .bg(colors.group_box)
                             .shadow_xs()
                             .overflow_hidden()
                             .child(
@@ -784,10 +788,11 @@ impl RoutingPage {
                 .pr_1()
                 .gap_2()
                 .rounded_full()
-                .bg(colors.popover)
+                .bg(colors.group_box)
+                .shadow_xs()
                 .border_1()
                 .border_color(if active {
-                    colors.primary.opacity(0.8)
+                    colors.primary.opacity(0.85)
                 } else {
                     colors.border
                 })
@@ -954,6 +959,10 @@ impl RoutingPage {
         div()
             .id("failover-map")
             .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.group_box.opacity(0.55))
             .overflow_x_scroll()
             .child(stage)
             .into_any_element()
@@ -1295,7 +1304,7 @@ impl RoutingPage {
                         cx,
                         move |draft, minute| edit("start_minute", json!(minute))(draft),
                     ))
-                    .child(div().text_xs().child("–"))
+                    .child(div().text_xs().child("\u{2013}"))
                     .child(self.number_picker(
                         ElementId::Name(format!("slot-end-{index}").into()),
                         end,
@@ -1616,7 +1625,7 @@ impl Render for RoutingPage {
                         .rounded_xl()
                         .border_1()
                         .border_color(colors.border)
-                        .bg(colors.background)
+                        .bg(colors.group_box)
                         .cursor_pointer()
                         .hover(|style| {
                             style
@@ -1756,7 +1765,7 @@ impl Render for RoutingPage {
 // Failover mind map: the entry model is the root on the left; its branches
 // fan out to the success leaf, each fallback in order, and the add leaf.
 // Every node has a fixed height, so the curves share the layout's geometry.
-const MAP_PAD: f32 = 4.0;
+const MAP_PAD: f32 = 20.0;
 const ROOT_WIDTH: f32 = 232.0;
 const BRANCH_GAP: f32 = 104.0;
 const CHILD_LEFT: f32 = MAP_PAD + ROOT_WIDTH + BRANCH_GAP;
@@ -1765,6 +1774,7 @@ const NODE_HEIGHT: f32 = 40.0;
 const CHILD_GAP: f32 = 18.0;
 const MAP_TOP: f32 = 24.0;
 const MAP_MIN_WIDTH: f32 = CHILD_LEFT + CHILD_WIDTH + MAP_PAD;
+const DOT_GRID_STEP: f32 = 22.0;
 /// One request travels a branch per cycle.
 const FLOW_CYCLE: Duration = Duration::from_millis(2400);
 /// Beads drawn behind the request, fading out.
@@ -1775,7 +1785,7 @@ fn child_top(index: usize) -> f32 {
 }
 
 fn map_height(children: usize) -> f32 {
-    child_top(children) - CHILD_GAP + MAP_PAD
+    child_top(children) - CHILD_GAP + MAP_TOP
 }
 
 /// The root sits level with the middle of its children.
@@ -1801,7 +1811,7 @@ fn flow_node(cx: &App) -> gpui_kit::Div {
         .rounded_lg()
         .border_1()
         .border_color(colors.border)
-        .bg(colors.background)
+        .bg(colors.group_box)
         .shadow_xs()
         .text_sm()
 }
@@ -1887,6 +1897,7 @@ impl Curve {
 fn map_branches(children: usize, can_add: bool, simulating: bool, cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors;
     let idle = colors.muted_foreground.opacity(0.35);
+    let dot_grid = colors.muted_foreground.opacity(0.16);
     let active = colors.primary;
     let render_branches = move |layer: gpui_kit::Div, cycle: f32| {
         let ease = theme::curve(theme::MOVE_CURVE);
@@ -1895,6 +1906,26 @@ fn map_branches(children: usize, can_add: bool, simulating: bool, cx: &App) -> i
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    let height = f32::from(bounds.size.height);
+                    let mut gy = DOT_GRID_STEP * 0.65;
+                    while gy < height {
+                        let mut gx = DOT_GRID_STEP * 0.65;
+                        while gx < width {
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(gx), bounds.origin.y + px(gy)),
+                                        size(px(1.5), px(1.5)),
+                                    ),
+                                    dot_grid,
+                                )
+                                .corner_radii(px(0.75)),
+                            );
+                            gx += DOT_GRID_STEP;
+                        }
+                        gy += DOT_GRID_STEP;
+                    }
                     let at =
                         |x: f32, y: f32| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
                     let root = at(MAP_PAD + ROOT_WIDTH, root_top(children) + NODE_HEIGHT / 2.0);

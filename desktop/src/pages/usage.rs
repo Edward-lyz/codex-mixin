@@ -676,8 +676,10 @@ impl UsagePage {
                             .justify_center()
                             .size_6()
                             .rounded_md()
-                            .bg(colors.muted)
-                            .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground)),
+                            .bg(colors.primary.opacity(0.10))
+                            .border_1()
+                            .border_color(colors.primary.opacity(0.18))
+                            .child(Icon::new(icon).xsmall().text_color(colors.primary)),
                     )
                     .child(title),
             )

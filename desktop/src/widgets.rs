@@ -150,7 +150,7 @@ pub fn logo_tile(path: SharedString, template: bool, large: bool, cx: &App) -> A
         .justify_center()
         .when(large, |tile| tile.size_9().rounded_xl())
         .when(!large, |tile| tile.size_8().rounded_lg())
-        .bg(colors.background)
+        .bg(colors.group_box)
         .border_1()
         .border_color(colors.border)
         .shadow_xs()
@@ -196,7 +196,7 @@ pub fn provider_logo_for(provider: &crate::model::Provider, large: bool, cx: &Ap
             .justify_center()
             .when(large, |tile| tile.size_9().rounded_xl())
             .when(!large, |tile| tile.size_8().rounded_lg())
-            .bg(colors.background)
+            .bg(colors.group_box)
             .border_1()
             .border_color(colors.border)
             .shadow_xs()
@@ -276,7 +276,7 @@ fn attach_plugin_badge(
                 .justify_center()
                 .size(badge_size)
                 .rounded_full()
-                .bg(colors.background)
+                .bg(colors.group_box)
                 .border_1()
                 .border_color(colors.border)
                 .shadow_xs()
@@ -313,14 +313,14 @@ pub fn page_header(
                 .items_center()
                 .justify_center()
                 .size_9()
-                .rounded_xl()
-                .bg(colors.muted)
+                .rounded(px(10.0))
+                .bg(colors.primary.opacity(0.10))
                 .border_1()
-                .border_color(colors.border)
+                .border_color(colors.primary.opacity(0.18))
                 .child(
                     Icon::new(icon)
-                        .size(gpui_kit::px(18.0))
-                        .text_color(colors.muted_foreground),
+                        .size(gpui_kit::px(17.0))
+                        .text_color(colors.primary),
                 ),
         )
         .child(
@@ -348,10 +348,12 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement + S
         .px_2()
         .py_0p5()
         .rounded_full()
+        .border_1()
+        .border_color(color.opacity(0.22))
         .text_xs()
         .font_medium()
         .text_color(color)
-        .bg(color.opacity(0.12))
+        .bg(color.opacity(0.11))
         .child(label.into())
 }
 

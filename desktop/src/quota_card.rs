@@ -190,9 +190,9 @@ fn mini_activity_bars(bars: &[MiniActivityBar], cx: &App) -> impl IntoElement {
                 2.0
             };
             let fill = if bar.current {
-                colors.foreground.opacity(0.70)
+                colors.primary.opacity(0.88)
             } else if bar.value > 0.0 {
-                colors.muted_foreground.opacity(0.40)
+                colors.muted_foreground.opacity(0.38)
             } else {
                 colors.muted_foreground.opacity(0.16)
             };
@@ -220,7 +220,7 @@ fn mini_activity_bars(bars: &[MiniActivityBar], cx: &App) -> impl IntoElement {
                         .text_size(px(9.5))
                         .line_height(px(11.0))
                         .when(bar.current, |el| {
-                            el.font_semibold().text_color(colors.foreground)
+                            el.font_semibold().text_color(colors.primary)
                         })
                         .when(!bar.current, |el| el.text_color(colors.muted_foreground))
                         .child(bar.label.clone()),

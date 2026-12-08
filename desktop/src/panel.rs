@@ -29,6 +29,7 @@ use crate::quota_card::{QuotaCardDensity, render_quota_card};
 use crate::store::{Change, Store};
 use crate::theme;
 use crate::tr;
+use crate::updater::APP_VERSION;
 use crate::widgets::{provider_glyph_for, status_dot};
 
 pub const PANEL_WIDTH: f32 = 360.0;
@@ -455,10 +456,26 @@ impl StatusPanel {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_semibold()
-                                    .child("Codex Mixin"),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_semibold()
+                                            .child("Codex Mixin"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(colors.muted)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(10.0))
+                                            .text_color(colors.muted_foreground)
+                                            .child(format!("v{APP_VERSION}")),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -577,7 +594,7 @@ impl StatusPanel {
             let id = provider.id.clone();
             let name = provider.display_name.clone();
             div()
-                .id(ElementId::Name(format!("quota-tab-{id}").into()))
+                .id(ElementId::Name(format!("quota-tab-provider-{id}").into()))
                 .relative()
                 .size(px(28.0))
                 .flex_none()
@@ -798,11 +815,16 @@ impl Render for StatusPanel {
         let quotas = quotas.flex_none().max_h(MAX_QUOTA_HEIGHT);
         #[cfg(not(target_os = "macos"))]
         let quotas = quotas.flex_1().min_h_0();
+        let running = Store::global(cx)
+            .read(cx)
+            .service
+            .value
+            .as_ref()
+            .is_some_and(|status| status.is_running());
         let content = v_flex()
             .w_full()
             .when(!cfg!(target_os = "macos"), |panel| panel.h_full())
-            .p_3()
-            .gap_1()
+            .overflow_hidden()
             // Tabular figures keep percentages and reset times aligned.
             .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
                 "tnum".into(),
@@ -813,30 +835,44 @@ impl Render for StatusPanel {
             .when(!cfg!(target_os = "macos"), |panel| {
                 panel.rounded_lg().border_1().border_color(colors.border)
             })
-            .child(fly_in(
-                "header",
-                0.0,
-                8.0,
-                false,
-                self.render_header(cx).into_any_element(),
-            ))
-            .child(fly_in(
-                "quotas",
-                0.14,
-                12.0,
-                !cfg!(target_os = "macos"),
-                quotas
-                    .py_2()
-                    .child(self.render_quotas(cx))
-                    .into_any_element(),
-            ))
-            .child(fly_in(
-                "actions",
-                0.28,
-                14.0,
-                false,
-                self.render_actions(cx).into_any_element(),
-            ));
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.0))
+                    .when(running, |beam| beam.bg(theme::prism_beam(cx)))
+                    .when(!running, |beam| beam.bg(colors.border.opacity(0.6))),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .when(!cfg!(target_os = "macos"), |body| body.flex_1().min_h_0())
+                    .p_3()
+                    .gap_1()
+                    .child(fly_in(
+                        "header",
+                        0.0,
+                        8.0,
+                        false,
+                        self.render_header(cx).into_any_element(),
+                    ))
+                    .child(fly_in(
+                        "quotas",
+                        0.14,
+                        12.0,
+                        !cfg!(target_os = "macos"),
+                        quotas
+                            .py_2()
+                            .child(self.render_quotas(cx))
+                            .into_any_element(),
+                    ))
+                    .child(fly_in(
+                        "actions",
+                        0.28,
+                        14.0,
+                        false,
+                        self.render_actions(cx).into_any_element(),
+                    )),
+            );
         let panel = div().size_full();
         #[cfg(target_os = "macos")]
         let panel = panel
