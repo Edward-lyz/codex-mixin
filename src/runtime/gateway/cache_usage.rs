@@ -12,8 +12,8 @@ use serde_json::Value;
 use crate::provider::{ModelPrices, ProviderPreset};
 use crate::usage::{
     PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, UsageAggregateWrite, UsageSeriesBucket,
-    UsageSeriesWindow, enqueue_usage_aggregate, enqueue_usage_failure, ensure_usage_tables,
-    flush_usage_writer,
+    UsageSeriesWindow, configure_usage_connection, enqueue_usage_aggregate, enqueue_usage_failure,
+    ensure_usage_tables, flush_usage_writer,
 };
 
 const MAX_RECORDED_TTFT_MICROS: u64 = 50_000_000;
@@ -74,6 +74,7 @@ fn load_persisted_usage(path: &Path) -> anyhow::Result<TokenUsageState> {
     flush_usage_writer();
     let connection = Connection::open(path)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+    configure_usage_connection(&connection)?;
     ensure_usage_tables(&connection)?;
     let mut statement = connection.prepare(
         "SELECT provider_id, model_id, request_count, input_tokens, cache_read_tokens,
@@ -154,10 +155,17 @@ fn load_persisted_usage(path: &Path) -> anyhow::Result<TokenUsageState> {
             },
         ))
     })?;
-    Ok(TokenUsageState {
+    let daily_entries = daily_rows.collect::<Result<HashMap<_, _>, _>>()?;
+    drop(daily_statement);
+    let mut state = TokenUsageState {
         entries,
-        daily_entries: daily_rows.collect::<Result<HashMap<_, _>, _>>()?,
-    })
+        daily_entries,
+    };
+    // The maps are built by insertion, so they can carry a lot of slack after a
+    // large history load; release it before the gateway holds them for hours.
+    state.entries.shrink_to_fit();
+    state.daily_entries.shrink_to_fit();
+    Ok(state)
 }
 
 #[derive(Default)]
@@ -366,24 +374,37 @@ impl TokenUsageAggregator {
             })
             .map(|provider| provider.id.clone())
             .collect();
-        let prices = self.prices.current();
-        if let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) {
-            let connection = Connection::open(path)?;
-            connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+        let active_models: Vec<String> = {
             let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-            price_legacy_rows(
-                &connection,
-                state,
-                &prices,
-                &configured_providers,
-                &self.agy_providers,
-            )?;
-            self.turns.price_legacy_rows(
-                path,
-                &prices,
-                &configured_providers,
-                &self.agy_providers,
-            )?;
+            providers
+                .iter()
+                .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
+                .chain(state.entries.keys().map(|(_, model_id)| model_id.clone()))
+                .collect()
+        };
+        let has_persisted = self.persist_path.as_deref().is_some_and(Path::exists);
+        if has_persisted || !active_models.is_empty() {
+            let prices = self.prices.current();
+            self.prices.prewarm(&prices, &active_models);
+            if let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) {
+                let connection = Connection::open(path)?;
+                connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+                configure_usage_connection(&connection)?;
+                let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+                price_legacy_rows(
+                    &connection,
+                    state,
+                    &prices,
+                    &configured_providers,
+                    &self.agy_providers,
+                )?;
+                self.turns.price_legacy_rows(
+                    path,
+                    &prices,
+                    &configured_providers,
+                    &self.agy_providers,
+                )?;
+            }
         }
         self.configured_providers = Some(configured_providers);
         Ok(self)
@@ -447,8 +468,7 @@ impl TokenUsageAggregator {
     ) -> Option<f64> {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
-            let prices = self.prices.current();
-            prices
+            self.prices
                 .lookup(model_id)
                 .or_else(|| {
                     if self.agy_providers.contains(provider_id) {
@@ -534,8 +554,10 @@ impl TokenUsageAggregator {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (provider_id.to_owned(), model_id.to_owned());
         let entry = state.entries.entry(key).or_default();
-        entry.provider_id = provider_id.to_owned();
-        entry.model_id = model_id.to_owned();
+        if entry.provider_id.is_empty() {
+            entry.provider_id = provider_id.to_owned();
+            entry.model_id = model_id.to_owned();
+        }
         entry.error_count = entry.error_count.saturating_add(1);
         let day = match current_unix_day() {
             Ok(day) => {
@@ -543,8 +565,10 @@ impl TokenUsageAggregator {
                     .daily_entries
                     .entry((day, provider_id.to_owned(), model_id.to_owned()))
                     .or_default();
-                daily_entry.provider_id = provider_id.to_owned();
-                daily_entry.model_id = model_id.to_owned();
+                if daily_entry.provider_id.is_empty() {
+                    daily_entry.provider_id = provider_id.to_owned();
+                    daily_entry.model_id = model_id.to_owned();
+                }
                 daily_entry.error_count = daily_entry.error_count.saturating_add(1);
                 Some(day)
             }
@@ -716,8 +740,11 @@ fn add_usage(
     usage: &UpstreamCacheUsage,
     cost: Option<f64>,
 ) {
-    entry.provider_id = provider_id.to_owned();
-    entry.model_id = model_id.to_owned();
+    // The map key already owns these strings; only a fresh entry needs copies.
+    if entry.provider_id.is_empty() {
+        entry.provider_id = provider_id.to_owned();
+        entry.model_id = model_id.to_owned();
+    }
     entry.request_count = entry.request_count.saturating_add(1);
     match cost {
         Some(cost) => {

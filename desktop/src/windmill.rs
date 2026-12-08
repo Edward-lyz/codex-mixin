@@ -12,8 +12,12 @@ use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use crate::theme;
 
 pub const SPIN_DURATION: Duration = Duration::from_millis(740);
-const FRAME_COUNT: usize = 90;
-const TEXTURE_SIZE: u32 = 96;
+/// The rotor is pre-rotated into frames because GPUI paints SVGs as a
+/// single-color alpha mask, which would flatten this multi-color artwork.
+/// 18 frames across one spin is smooth for the 32-40 px mark and keeps the
+/// resident bitmap at 18 x 64 x 64 x 4 = 288 KB instead of 3.3 MB.
+const FRAME_COUNT: usize = 18;
+const TEXTURE_SIZE: u32 = 64;
 static ROTOR: LazyLock<Option<Arc<RenderImage>>> = LazyLock::new(|| {
     let source = include_bytes!("../assets/app/windmill.svg");
     let tree = resvg::usvg::Tree::from_data(source, &resvg::usvg::Options::default())

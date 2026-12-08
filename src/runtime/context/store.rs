@@ -264,8 +264,11 @@ impl Store {
         self.connection
             .pragma_update(None, "wal_autocheckpoint", 256)?;
         self.connection
-            .pragma_update(None, "cache_size", -256)
+            .pragma_update(None, "cache_size", -64)
             .context("set context sqlite cache size")?;
+        self.connection
+            .pragma_update(None, "temp_store", "FILE")
+            .context("set context sqlite temp store")?;
         // A new database starts in the current format, so it needs neither
         // the digest upgrade, its backup, nor a full VACUUM later.
         let fresh: bool = self
@@ -670,6 +673,7 @@ impl Store {
         transaction
             .commit()
             .context("commit lossless body migration")?;
+        self.shrink_memory();
         Ok(())
     }
 
@@ -706,7 +710,15 @@ impl Store {
             .execute_batch("VACUUM")
             .context("compact context database")?;
         self.checkpoint()?;
+        self.shrink_memory();
         Ok(())
+    }
+
+    /// Releases SQLite's transient page cache after a heavy maintenance pass.
+    fn shrink_memory(&self) {
+        if let Err(error) = self.connection.execute_batch("PRAGMA shrink_memory;") {
+            tracing::debug!(%error, "context sqlite shrink_memory failed");
+        }
     }
 
     fn checkpoint(&self) -> Result<(i64, i64, i64)> {
@@ -749,6 +761,7 @@ impl Store {
             {}
         }
         self.checkpoint()?;
+        self.shrink_memory();
         let free_pages: i64 = self
             .connection
             .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;

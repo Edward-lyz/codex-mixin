@@ -1,8 +1,6 @@
 //! The status panel that drops from the tray icon: gateway switch, quota
 //! dashboard and quick actions.
 
-#[cfg(target_os = "macos")]
-use gpui_kit::WeakEntity;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -22,9 +20,7 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSApplication, NSScreen, NSWindow};
-#[cfg(target_os = "macos")]
-use objc2_foundation::NSPoint;
+use objc2_app_kit::{NSApplication, NSWindow};
 use rust_i18n::t;
 
 use crate::console::{Console, Page};
@@ -46,23 +42,29 @@ const MAX_QUOTA_HEIGHT: Pixels = px(320.0);
 const PANEL_OFFSET: f32 = 6.0;
 #[cfg(target_os = "macos")]
 const PANEL_TITLE: &str = "Codex Mixin Provider Usage";
+/// Distinguishes each freshly opened panel from a window that AppKit has
+/// closed but not yet released, so the title lookup finds the new one.
+#[cfg(target_os = "macos")]
+static PANEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct PanelWindow {
     handle: AnyWindowHandle,
     #[cfg(target_os = "macos")]
     native: Option<Retained<NSWindow>>,
-    #[cfg(target_os = "macos")]
-    view: WeakEntity<StatusPanel>,
 }
 
 impl Global for PanelWindow {}
 
-#[cfg(target_os = "macos")]
-pub(crate) fn is_hidden(handle: AnyWindowHandle, cx: &App) -> bool {
-    cx.try_global::<PanelWindow>()
-        .filter(|panel| panel.handle == handle)
-        .and_then(|panel| panel.native.as_ref())
-        .is_some_and(|window| !window.isVisible() && !window.isMiniaturized())
+/// Removes `handle` and clears the panel global when it is the status panel,
+/// so a window closed through a shared shortcut leaves no state behind.
+pub(crate) fn close_window(handle: AnyWindowHandle, cx: &mut App) {
+    if cx
+        .try_global::<PanelWindow>()
+        .is_some_and(|panel| panel.handle == handle)
+    {
+        cx.remove_global::<PanelWindow>();
+    }
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
 }
 
 /// Which provider(s) the quota section shows; `None` shows all providers.
@@ -83,47 +85,10 @@ pub fn toggle(anchor: Option<Point<Pixels>>, cx: &mut App) {
     );
     if let Some(panel) = cx.try_global::<PanelWindow>() {
         let handle = panel.handle;
-        #[cfg(target_os = "macos")]
-        let view = panel.view.clone();
-        #[cfg(target_os = "macos")]
-        if let Some(native) = panel.native.clone()
-            && !native.isVisible()
-            && handle
-                .update(cx, |_, _, cx| {
-                    let _ = view.update(cx, |panel, cx| {
-                        panel.action_error = None;
-                        panel.open_seq = panel.open_seq.wrapping_add(1);
-                        cx.notify();
-                    });
-                    if anchor.is_some()
-                        && let Some(main) = MainThreadMarker::new()
-                            .and_then(|marker| NSScreen::screens(marker).firstObject())
-                    {
-                        native.setFrameTopLeftPoint(NSPoint::new(
-                            origin.x.into(),
-                            main.frame().size.height - f64::from(origin.y),
-                        ));
-                    }
-                    let store = Store::global(cx);
-                    store.update(cx, |store, cx| {
-                        store.refresh_status(cx);
-                        let ids: Vec<_> = store.quotas.keys().cloned().collect();
-                        for id in ids {
-                            store.refresh_quota(&id, cx);
-                        }
-                    });
-                    request_missing_quotas(&store, cx);
-                })
-                .is_ok()
-        {
-            // A nonactivating NSPanel can become key on its own. Activating
-            // NSApplication too lets AppKit hand key focus to the console.
-            native.makeKeyAndOrderFront(None);
-            return;
-        }
         if handle.update(cx, |_, window, cx| close(window, cx)).is_ok() {
             return;
         }
+        cx.remove_global::<PanelWindow>();
     }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -145,28 +110,33 @@ pub fn toggle(anchor: Option<Point<Pixels>>, cx: &mut App) {
         },
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    let title = format!(
+        "{PANEL_TITLE} {}",
+        PANEL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    #[cfg(target_os = "macos")]
+    let window_title = title.clone();
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         #[cfg(target_os = "macos")]
-        window.set_window_title(PANEL_TITLE);
+        window.set_window_title(&window_title);
         theme::follow_system_appearance(window, cx);
         cx.new(|cx| StatusPanel::new(window, cx))
     });
     match opened {
-        Ok((handle, _view)) => {
+        Ok((handle, _)) => {
             #[cfg(target_os = "macos")]
             let native = MainThreadMarker::new().and_then(|marker| {
                 NSApplication::sharedApplication(marker)
                     .windows()
                     .iter()
-                    .find(|window| window.title().to_string() == PANEL_TITLE)
+                    .find(|window| window.title().to_string() == title)
                     .inspect(|window| window.setExcludedFromWindowsMenu(true))
             });
             cx.set_global(PanelWindow {
                 handle,
                 #[cfg(target_os = "macos")]
                 native: native.clone(),
-                #[cfg(target_os = "macos")]
-                view: _view.downgrade(),
             });
             #[cfg(target_os = "macos")]
             {
@@ -188,16 +158,12 @@ fn close(window: &mut Window, cx: &mut App) {
     // A deferred close can run after a newer panel replaced this one.
     let current = cx
         .try_global::<PanelWindow>()
-        .filter(|panel| panel.handle == window.window_handle());
-    if current.is_some() {
-        #[cfg(target_os = "macos")]
-        if let Some(native) = current.and_then(|panel| panel.native.as_ref()) {
-            // Reuse the window so GPUI does not tear down AppKit's observed view.
-            native.orderOut(None);
-            return;
-        }
+        .is_some_and(|panel| panel.handle == window.window_handle());
+    if current {
         cx.remove_global::<PanelWindow>();
     }
+    // Tearing the window down frees its Metal layer and backing surfaces
+    // instead of keeping a hidden popover alive between openings.
     window.remove_window();
 }
 
@@ -483,7 +449,7 @@ impl StatusPanel {
             .child(
                 h_flex()
                     .gap_2p5()
-                    .child(img("app/app-icon.png").size_8().flex_none())
+                    .child(img("app/app-icon-128.png").size_8().flex_none())
                     .child(
                         v_flex()
                             .flex_1()

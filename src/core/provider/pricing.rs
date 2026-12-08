@@ -17,6 +17,9 @@ use serde::Deserialize;
 
 /// How often a running gateway checks whether the models.dev cache changed.
 const PRICE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Upper bound on the per-model lookup memo, so a long-lived table cannot
+/// accumulate every id ever seen.
+const PRICE_MEMO_CAP: usize = 256;
 /// models.dev's former name for its single long-context tier.
 const LEGACY_LONG_CONTEXT_TOKENS: u64 = 200_000;
 /// Antigravity overage is billed at Gemini Enterprise standard usage rates:
@@ -110,16 +113,51 @@ impl Rates {
 /// request path.
 #[derive(Debug, Default)]
 pub(crate) struct ModelPrices {
-    by_id: HashMap<String, Arc<ModelPrice>>,
+    by_id: HashMap<Box<str>, Arc<ModelPrice>>,
     /// Ids with their namespace ("siliconflow/deepseek-r1-0528"): a relay's
     /// own listing of a model it serves under that name.
-    by_qualified: HashMap<String, Arc<ModelPrice>>,
+    by_qualified: HashMap<Box<str>, Arc<ModelPrice>>,
     /// Undated ids whose undated and dated listings all share one price.
-    by_family: HashMap<String, Arc<ModelPrice>>,
-    by_alias: HashMap<String, Arc<ModelPrice>>,
+    by_family: HashMap<Box<str>, Arc<ModelPrice>>,
+    by_alias: HashMap<Box<str>, Arc<ModelPrice>>,
     /// Model vendors models.dev names in canonical ids ("openai", "anthropic").
-    vendors: HashSet<String>,
-    memo: Mutex<HashMap<String, Option<Arc<ModelPrice>>>>,
+    vendors: HashSet<Box<str>>,
+    memo: Mutex<HashMap<Box<str>, Option<Arc<ModelPrice>>>>,
+}
+
+/// Bit-pattern identity for interning equal rate cards without making `f64`
+/// part of an `Eq` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RateKey([u64; 4]);
+
+impl Rates {
+    fn key(&self) -> RateKey {
+        RateKey([
+            float_bits(self.input),
+            float_bits(self.output),
+            self.cache_read.map_or(u64::MAX, float_bits),
+            self.cache_write.map_or(u64::MAX, float_bits),
+        ])
+    }
+}
+
+fn float_bits(value: f64) -> u64 {
+    // Normalize -0.0 so equal rates intern to the same entry.
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+/// Hashable identity of one complete rate card.
+type PriceKey = (RateKey, Vec<(u64, RateKey)>);
+
+fn price_key(price: &ModelPrice) -> PriceKey {
+    (
+        price.base.key(),
+        price
+            .tiers
+            .iter()
+            .map(|(above, rates)| (*above, rates.key()))
+            .collect(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -235,45 +273,60 @@ impl ModelPrices {
     }
 
     fn bundled() -> anyhow::Result<Self> {
-        Self::from_catalog_slice(&super::models_dev::bundled_catalog_json()?)
+        // Deserialize the bundled snapshot straight from the zstd stream.
+        let catalog = super::models_dev::deserialize_bundled_catalog()?;
+        Self::from_catalog(catalog)
     }
 
     fn from_catalog_file(path: &Path) -> anyhow::Result<Self> {
-        Self::from_catalog_slice(&std::fs::read(path)?)
+        let file = std::fs::File::open(path)?;
+        Self::from_catalog_reader(std::io::BufReader::new(file))
     }
 
-    fn from_catalog_slice(raw: &[u8]) -> anyhow::Result<Self> {
-        let catalog: HashMap<String, RawProvider> =
-            serde_json::from_slice(raw).context("models.dev catalog has an unexpected shape")?;
+    fn from_catalog_reader<R: std::io::Read>(reader: R) -> anyhow::Result<Self> {
+        let catalog: HashMap<String, RawProvider> = serde_json::from_reader(reader)
+            .context("models.dev catalog has an unexpected shape")?;
+        Self::from_catalog(catalog)
+    }
+
+    fn from_catalog(catalog: HashMap<String, RawProvider>) -> anyhow::Result<Self> {
         // Every listing of a model id, then the one priced by its vendor. A
         // listing named without a namespace, then the model id itself, break
         // ties, so the choice never depends on map order.
-        type Listing<'a> = (&'a str, &'a str, Option<&'a str>, ModelPrice);
-        let mut bare = HashMap::<String, Vec<Listing>>::new();
-        let mut qualified = HashMap::<String, Vec<Listing>>::new();
+        type Listing<'a> = (&'a str, &'a str, Option<&'a str>, Arc<ModelPrice>);
+        let mut bare = HashMap::<Box<str>, Vec<Listing>>::new();
+        let mut qualified = HashMap::<Box<str>, Vec<Listing>>::new();
         let mut vendors = HashSet::new();
+        // Many listings repeat one rate card; keep a single allocation for it.
+        let mut interned = HashMap::<PriceKey, Arc<ModelPrice>>::new();
         for (provider_id, provider) in &catalog {
             for (model_id, model) in &provider.models {
                 let Some(price) = model.cost.as_ref().and_then(RawCost::price) else {
                     continue;
                 };
+                let price = interned
+                    .entry(price_key(&price))
+                    .or_insert_with(|| Arc::new(price))
+                    .clone();
                 let vendor = model
                     .canonical_model_id
                     .as_deref()
                     .and_then(|canonical| canonical.split_once('/'))
                     .map(|(vendor, _)| vendor);
-                vendors.extend(vendor.map(normalize));
+                vendors.extend(vendor.map(|vendor| Box::<str>::from(normalize(vendor))));
                 let listing = (provider_id.as_str(), model_id.as_str(), vendor, price);
                 if model_id.contains('/') {
                     qualified
-                        .entry(normalize_qualified(model_id))
+                        .entry(Box::<str>::from(normalize_qualified(model_id)))
                         .or_default()
                         .push(listing.clone());
                 }
-                bare.entry(normalize(model_id)).or_default().push(listing);
+                bare.entry(Box::<str>::from(normalize(model_id)))
+                    .or_default()
+                    .push(listing);
             }
         }
-        let pick = |listings: HashMap<String, Vec<Listing>>| {
+        let pick = |listings: HashMap<Box<str>, Vec<Listing>>| {
             listings
                 .into_iter()
                 .filter(|(id, _)| !id.is_empty())
@@ -292,7 +345,7 @@ impl ModelPrices {
                         )
                     });
                     let (_, _, _, price) = candidates.into_iter().next()?;
-                    Some((id, Arc::new(price)))
+                    Some((id, price))
                 })
                 .collect::<HashMap<_, _>>()
         };
@@ -300,10 +353,10 @@ impl ModelPrices {
         let by_qualified = pick(qualified);
         // A name several listings share keeps a price only when they agree.
         let unambiguous = |names: &mut dyn Iterator<Item = (&str, &Arc<ModelPrice>)>| {
-            let mut found = HashMap::<String, Option<Arc<ModelPrice>>>::new();
+            let mut found = HashMap::<Box<str>, Option<Arc<ModelPrice>>>::new();
             for (name, price) in names {
                 found
-                    .entry(name.to_owned())
+                    .entry(Box::<str>::from(name))
                     .and_modify(|existing| {
                         if existing.as_ref().is_some_and(|existing| existing != price) {
                             *existing = None;
@@ -324,7 +377,7 @@ impl ModelPrices {
                 .map(|(id, price)| (strip_date_suffix(id), price)),
         );
         let by_alias = unambiguous(&mut by_id.iter().filter_map(|(id, price)| {
-            (strip_date_suffix(id) == id)
+            (strip_date_suffix(id) == &**id)
                 .then(|| vendor_alias(id))
                 .flatten()
                 .filter(|alias| !by_id.contains_key(*alias))
@@ -353,18 +406,21 @@ impl ModelPrices {
         // only when the namespace is the model's vendor ("openai/gpt-4o"); a
         // relay namespace can resell the model at any price.
         let bare = match model.rsplit_once('/') {
-            Some((namespace, _)) => self.vendors.contains(&normalize(namespace)),
+            Some((namespace, _)) => self.vendors.contains(normalize(namespace).as_str()),
             None => true,
         };
         let found = model
             .contains('/')
-            .then(|| self.by_qualified.get(&normalize_qualified(model)))
+            .then(|| self.by_qualified.get(normalize_qualified(model).as_str()))
             .flatten()
-            .or_else(|| bare.then(|| self.by_id.get(&id)).flatten())
+            .or_else(|| bare.then(|| self.by_id.get(id.as_str())).flatten())
             .or_else(|| bare.then(|| self.by_family.get(undated)).flatten())
             .or_else(|| bare.then(|| self.by_alias.get(undated)).flatten())
             .cloned();
-        memo.insert(model.to_owned(), found.clone());
+        if memo.len() >= PRICE_MEMO_CAP {
+            memo.clear();
+        }
+        memo.insert(Box::<str>::from(model), found.clone());
         found
     }
 
@@ -459,18 +515,25 @@ fn vendor_alias(id: &str) -> Option<&str> {
     .then_some(alias)
 }
 
-/// Prices that follow the models.dev cache in a long-running gateway. A
-/// changed cache file is re-read on a background thread; lookups keep the
-/// previous prices until it finishes.
+/// Prices that follow the models.dev cache in a long-running gateway.
+///
+/// Only the small set of models actually looked up by the running gateway is
+/// kept in `hot_cache` (bounded by `PRICE_MEMO_CAP`); the full multi-megabyte
+/// models.dev table is loaded transiently on startup prewarm or a cache miss
+/// and immediately dropped afterwards.
 #[derive(Debug, Default)]
-pub(crate) struct LivePrices(Arc<Mutex<LiveState>>);
+pub(crate) struct LivePrices {
+    state: Arc<Mutex<LiveState>>,
+    /// Serializes transient catalog loads so concurrent first-time misses do
+    /// not parse `models_dev_api.json` simultaneously.
+    load_lock: Arc<Mutex<()>>,
+}
 
 #[derive(Debug, Default)]
 struct LiveState {
-    prices: Arc<ModelPrices>,
+    hot_cache: HashMap<Box<str>, Option<Arc<ModelPrice>>>,
     stamp: Option<(u64, SystemTime)>,
     checked_at: Option<Instant>,
-    loading: bool,
 }
 
 /// Size and modification time; None when the cache is absent.
@@ -479,47 +542,120 @@ fn cache_stamp(path: &Path) -> Option<(u64, SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
+fn load_default_prices_blocking(path: &Path) -> ModelPrices {
+    let in_multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if in_multi_thread {
+        tokio::task::block_in_place(|| ModelPrices::from_default_files(path))
+    } else {
+        ModelPrices::from_default_files(path)
+    }
+}
+
 impl LivePrices {
     pub(crate) fn load() -> Self {
         let path = super::models_dev::metadata_catalog_path();
-        // Stamped before reading: a write during the read triggers a reload.
-        let stamp = cache_stamp(&path);
-        Self(Arc::new(Mutex::new(LiveState {
-            prices: Arc::new(ModelPrices::from_default_files(&path)),
-            stamp,
-            checked_at: Some(Instant::now()),
-            loading: false,
-        })))
+        Self {
+            state: Arc::new(Mutex::new(LiveState {
+                hot_cache: HashMap::new(),
+                stamp: cache_stamp(&path),
+                checked_at: Some(Instant::now()),
+            })),
+            load_lock: Arc::new(Mutex::new(())),
+        }
     }
 
+    /// Loads a transient full table for batch operations (such as pricing
+    /// legacy rows and prewarming configured models at startup) without
+    /// pinning it in memory afterwards.
     pub(crate) fn current(&self) -> Arc<ModelPrices> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.loading
-            && state
-                .checked_at
-                .is_none_or(|checked| checked.elapsed() >= PRICE_RECHECK_INTERVAL)
+        let _guard = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = super::models_dev::metadata_catalog_path();
+        let stamp = cache_stamp(&path);
+        let prices = Arc::new(load_default_prices_blocking(&path));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stamp != stamp {
+            state.hot_cache.clear();
+            state.stamp = stamp;
+        }
+        state.checked_at = Some(Instant::now());
+        prices
+    }
+
+    /// Seeds `hot_cache` from an already-loaded `ModelPrices` table so active
+    /// configured models never trigger a disk parse on the request path.
+    pub(crate) fn prewarm<I, S>(&self, prices: &ModelPrices, models: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for model in models {
+            let model = model.as_ref();
+            if state.hot_cache.len() >= PRICE_MEMO_CAP {
+                break;
+            }
+            if state.hot_cache.contains_key(model) {
+                continue;
+            }
+            let found = prices.lookup(model);
+            state
+                .hot_cache
+                .insert(model.to_owned().into_boxed_str(), found);
+        }
+    }
+
+    /// Looks up one model's price using the bounded hot cache, loading the
+    /// catalog transiently (under a single-flight lock and off async workers)
+    /// only on a cache miss or file change.
+    pub(crate) fn lookup(&self, model: &str) -> Option<Arc<ModelPrice>> {
+        let now = Instant::now();
         {
-            state.checked_at = Some(Instant::now());
-            let path = super::models_dev::metadata_catalog_path();
-            let stamp = cache_stamp(&path);
-            if stamp != state.stamp {
-                state.loading = true;
-                let shared = Arc::clone(&self.0);
-                let spawned = std::thread::Builder::new()
-                    .name("model-prices-reload".to_owned())
-                    .spawn(move || {
-                        let prices = Arc::new(ModelPrices::from_default_files(&path));
-                        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        state.prices = prices;
-                        state.stamp = stamp;
-                        state.loading = false;
-                    });
-                if let Err(error) = spawned {
-                    state.loading = false;
-                    tracing::warn!(error = %error, "failed to start the model price reload");
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state
+                .checked_at
+                .is_none_or(|checked| now.duration_since(checked) >= PRICE_RECHECK_INTERVAL)
+            {
+                state.checked_at = Some(now);
+                let path = super::models_dev::metadata_catalog_path();
+                let stamp = cache_stamp(&path);
+                if stamp != state.stamp {
+                    state.hot_cache.clear();
+                    state.stamp = stamp;
                 }
             }
+            if let Some(found) = state.hot_cache.get(model) {
+                return found.clone();
+            }
         }
-        Arc::clone(&state.prices)
+        let _guard = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(found) = state.hot_cache.get(model) {
+                return found.clone();
+            }
+        }
+        let path = super::models_dev::metadata_catalog_path();
+        let stamp = cache_stamp(&path);
+        let found = load_default_prices_blocking(&path).lookup(model);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stamp != stamp {
+            state.hot_cache.clear();
+            state.stamp = stamp;
+        }
+        state.checked_at = Some(Instant::now());
+        if state.hot_cache.len() >= PRICE_MEMO_CAP {
+            state.hot_cache.clear();
+        }
+        state
+            .hot_cache
+            .insert(model.to_owned().into_boxed_str(), found.clone());
+        found
     }
 }

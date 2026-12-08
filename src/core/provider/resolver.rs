@@ -16,9 +16,16 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::models_dev::{
-    ModelsDevCatalog, ModelsDevModel, bundled_catalog_json, default_metadata_cache_path,
+    ModelsDevCatalog, ModelsDevModel, default_metadata_cache_path, deserialize_bundled_catalog,
 };
 use super::types::ProviderModel;
+
+const MODELS_DEV_SOURCE_PREFIX: &str = "models.dev:";
+
+/// One tokenized model id variant: tokens are boxed strings so thousands of
+/// entries do not each carry a growable `Vec` and `String` header.
+type TokenList = Box<[Box<str>]>;
+type TokenVariants = Box<[TokenList]>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelMetadata {
@@ -33,13 +40,12 @@ pub struct ModelMetadata {
 #[derive(Clone, Debug, Default)]
 pub struct MetadataResolver {
     entries: Vec<MetadataEntry>,
-    token_index: HashMap<String, Vec<usize>>,
+    token_index: HashMap<Box<str>, Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
 struct MetadataEntry {
-    key: String,
-    token_variants: Vec<Vec<String>>,
+    token_variants: TokenVariants,
     metadata: ModelMetadata,
 }
 
@@ -65,7 +71,6 @@ impl MetadataResolver {
                 else {
                     continue;
                 };
-                let key = format!("{provider_id}/{model_id}");
                 entries.push(MetadataEntry {
                     // Match on the bare model id; the provider prefix only
                     // breaks ties through provider_priority.
@@ -76,9 +81,10 @@ impl MetadataResolver {
                         input_modalities: models_dev_input_modalities(model),
                         supports_image: model_supports_image(model),
                         supports_thinking: model.reasoning,
-                        source: format!("models.dev:{key}"),
+                        // The key is kept only as this source string, so the
+                        // provider/model identity is not stored twice.
+                        source: format!("{MODELS_DEV_SOURCE_PREFIX}{provider_id}/{model_id}"),
                     },
-                    key,
                 });
             }
         }
@@ -86,9 +92,11 @@ impl MetadataResolver {
     }
 
     pub fn from_json_file(path: &Path) -> anyhow::Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
-        let value = serde_json::from_str(&raw)?;
-        Self::from_json(&value)
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open models.dev catalog {}", path.display()))?;
+        let catalog: ModelsDevCatalog = serde_json::from_reader(std::io::BufReader::new(file))
+            .context("models.dev catalog has an unexpected shape")?;
+        Ok(Self::from_catalog(&catalog))
     }
 
     pub fn from_default_files() -> anyhow::Result<Self> {
@@ -101,8 +109,8 @@ impl MetadataResolver {
         if cache_path.exists() {
             return Self::from_json_file(&cache_path);
         }
-        let raw = bundled_catalog_json()?;
-        Self::from_json(&serde_json::from_slice(&raw)?)
+        let catalog: ModelsDevCatalog = deserialize_bundled_catalog()?;
+        Ok(Self::from_catalog(&catalog))
     }
 
     pub fn len(&self) -> usize {
@@ -128,14 +136,14 @@ impl MetadataResolver {
             .map(|entry| &entry.metadata)
     }
 
-    fn best_match(&self, query_variants: &[Vec<String>]) -> Option<&MetadataEntry> {
+    fn best_match(&self, query_variants: &[TokenList]) -> Option<&MetadataEntry> {
         let mut candidates = vec![false; self.entries.len()];
         for query in query_variants {
             // Any shared token qualifies as a candidate: suffixed query ids
             // ("claude-haiku-4-5-preview") must reach entries whose first
             // token appears later in the query.
-            for token in query {
-                if let Some(indexes) = self.token_index.get(token) {
+            for token in query.iter() {
+                if let Some(indexes) = self.token_index.get(&**token) {
                     for &index in indexes {
                         candidates[index] = true;
                     }
@@ -159,31 +167,45 @@ impl MetadataResolver {
                 Some((score, entry))
             })
             .min_by_key(|(score, entry)| {
+                let key = metadata_source_key(&entry.metadata);
                 (
                     std::cmp::Reverse(*score),
-                    provider_priority(&entry.key),
-                    entry.key.matches('/').count(),
-                    entry.key.len(),
+                    provider_priority(key),
+                    key.matches('/').count(),
+                    key.len(),
                 )
             })
             .map(|(_, entry)| entry)
     }
 
-    fn from_entries(entries: Vec<MetadataEntry>) -> Self {
-        let mut token_index = HashMap::<String, Vec<usize>>::new();
+    fn from_entries(mut entries: Vec<MetadataEntry>) -> Self {
+        entries.shrink_to_fit();
+        let mut token_index = HashMap::<Box<str>, Vec<usize>>::new();
         for (index, entry) in entries.iter().enumerate() {
             let mut indexed = HashSet::new();
             for token in entry.token_variants.iter().flatten() {
-                if indexed.insert(token.as_str()) {
+                if indexed.insert(token.as_ref()) {
                     token_index.entry(token.clone()).or_default().push(index);
                 }
             }
         }
+        for indexes in token_index.values_mut() {
+            indexes.shrink_to_fit();
+        }
+        token_index.shrink_to_fit();
         Self {
             entries,
             token_index,
         }
     }
+}
+
+/// The provider/model key stored as the prefix of a models.dev source.
+fn metadata_source_key(metadata: &ModelMetadata) -> &str {
+    metadata
+        .source
+        .strip_prefix(MODELS_DEV_SOURCE_PREFIX)
+        .unwrap_or(&metadata.source)
 }
 
 /// Codex only deserializes these input modalities; any other value (for
@@ -206,6 +228,7 @@ fn input_modalities(input_modalities: Option<Vec<String>>, supports_vision: bool
             }
         }
         if !modalities.is_empty() {
+            modalities.shrink_to_fit();
             return modalities;
         }
     }
@@ -278,29 +301,27 @@ static BUILTIN_MODEL_RULES: LazyLock<Vec<BuiltinModelRule>> = LazyLock::new(|| {
         .collect()
 });
 
-fn token_variants(value: &str) -> Vec<Vec<String>> {
+fn token_variants(value: &str) -> TokenVariants {
     let normalized = value.to_ascii_lowercase();
-    let mut variants = vec![tokens(&normalized)];
+    let mut variants: Vec<TokenList> = vec![tokens(&normalized)];
     let p_variant = DECIMAL_MODEL_VERSION.replace_all(&normalized, "${1}p${2}");
     let p_tokens = tokens(&p_variant);
     if p_tokens != variants[0] {
         variants.push(p_tokens);
     }
-    variants
-        .into_iter()
-        .filter(|variant| !variant.is_empty())
-        .collect()
+    variants.retain(|variant| !variant.is_empty());
+    variants.into_boxed_slice()
 }
 
-fn tokens(value: &str) -> Vec<String> {
+fn tokens(value: &str) -> TokenList {
     value
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_owned)
+        .map(Box::<str>::from)
         .collect()
 }
 
-fn has_contiguous_subsequence(candidate: &[String], query: &[String]) -> bool {
+fn has_contiguous_subsequence(candidate: &[Box<str>], query: &[Box<str>]) -> bool {
     if query.is_empty() || query.len() > candidate.len() {
         return false;
     }
@@ -313,7 +334,7 @@ fn has_contiguous_subsequence(candidate: &[String], query: &[String]) -> bool {
 /// instead of a shorter "claude-haiku-4" sibling. Reverse containment (the
 /// entry inside a longer query) needs at least two tokens so single-token
 /// families do not grab every id sharing one word.
-fn match_score(entry_tokens: &[String], query: &[String]) -> Option<usize> {
+fn match_score(entry_tokens: &[Box<str>], query: &[Box<str>]) -> Option<usize> {
     if has_contiguous_subsequence(entry_tokens, query) {
         return Some(query.len());
     }

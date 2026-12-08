@@ -3,7 +3,8 @@
 //!
 //! Each plugin runs in its own isolated child process with an owner-only data
 //! directory, receives only its own namespace settings and secrets, and is
-//! evicted automatically after `IDLE_TTL` to avoid background RAM bloat.
+//! evicted automatically after a short `IDLE_TTL` so on-demand Node.js
+//! sidecars do not linger in the background.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -28,11 +29,38 @@ use super::store::{
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const IDLE_TTL_MS: u64 = 5 * 60 * 1000;
+/// On-demand sidecars exit quickly once their work is done: the reaper runs
+/// every 10s, so an idle child is reclaimed between 15s and 25s.
+const IDLE_TTL_MS: u64 = 15 * 1000;
+const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(10);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// Keeps a handle out of the idle reaper from `acquire` until the caller's RPC
+/// completes (or is cancelled), refreshing `last_used_ms` on drop.
+struct SidecarLease(Arc<SidecarHandle>);
+
+impl SidecarLease {
+    fn acquire(handle: Arc<SidecarHandle>) -> Self {
+        handle.in_flight.fetch_add(1, Ordering::AcqRel);
+        handle.last_used_ms.store(now_ms(), Ordering::Relaxed);
+        Self(handle)
+    }
+
+    fn handle(&self) -> &SidecarHandle {
+        &self.0
+    }
+}
+
+impl Drop for SidecarLease {
+    fn drop(&mut self) {
+        self.0.last_used_ms.store(now_ms(), Ordering::Relaxed);
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct SidecarHandle {
     fingerprint: String,
@@ -40,6 +68,7 @@ struct SidecarHandle {
     pending: PendingMap,
     next_id: AtomicU64,
     last_used_ms: AtomicU64,
+    in_flight: AtomicU64,
     stderr_tail: Arc<StdMutex<Vec<u8>>>,
     child: Mutex<Child>,
 }
@@ -99,6 +128,7 @@ impl SidecarHandle {
             pending,
             next_id: AtomicU64::new(1),
             last_used_ms: AtomicU64::new(now_ms()),
+            in_flight: AtomicU64::new(0),
             stderr_tail,
             child: Mutex::new(child),
         }))
@@ -110,7 +140,16 @@ impl SidecarHandle {
     }
 
     fn is_idle_expired(&self) -> bool {
-        now_ms().saturating_sub(self.last_used_ms.load(Ordering::Relaxed)) > IDLE_TTL_MS
+        self.in_flight.load(Ordering::Relaxed) == 0
+            && now_ms().saturating_sub(self.last_used_ms.load(Ordering::Relaxed)) > IDLE_TTL_MS
+    }
+
+    /// Kill and reap the child explicitly so evicted sidecars never linger as
+    /// zombies until the whole process exits.
+    async fn shutdown(&self) {
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await;
     }
 
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
@@ -284,15 +323,34 @@ impl SidecarPool {
         let handles = Arc::clone(&self.handles);
         let running = Arc::clone(&self.reaper_running);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(IDLE_REAP_INTERVAL);
             interval.tick().await;
             loop {
                 interval.tick().await;
-                let mut map = handles.lock().await;
-                map.retain(|_, handle| !handle.is_idle_expired());
-                if map.is_empty() {
-                    running.store(false, Ordering::Release);
-                    break;
+                let mut expired = Vec::new();
+                let should_stop = {
+                    let mut map = handles.lock().await;
+                    let idle: Vec<String> = map
+                        .iter()
+                        .filter(|(_, handle)| handle.is_idle_expired())
+                        .map(|(plugin_id, _)| plugin_id.clone())
+                        .collect();
+                    for plugin_id in idle {
+                        if let Some(handle) = map.remove(&plugin_id) {
+                            expired.push(handle);
+                        }
+                    }
+                    map.is_empty()
+                };
+                for handle in expired {
+                    handle.shutdown().await;
+                }
+                if should_stop {
+                    let map = handles.lock().await;
+                    if map.is_empty() {
+                        running.store(false, Ordering::Release);
+                        break;
+                    }
                 }
             }
         });
@@ -316,7 +374,8 @@ impl SidecarPool {
         payload: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
-        let handle = self.acquire(plugin).await?;
+        let lease = self.acquire(plugin).await?;
+        let handle = lease.handle();
         let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
         let mut secrets =
             if plugin.manifest.permissions.secrets == crate::plugin::SecretAccess::OwnNamespace {
@@ -344,7 +403,7 @@ impl SidecarPool {
                         .get("api_key")
                         .is_some_and(|key| !key.trim().is_empty()))
             {
-                secrets = refresh_workbuddy_session(root, &handle, &settings, key).await?;
+                secrets = refresh_workbuddy_session(root, handle, &settings, key).await?;
             }
         }
         let params = json!({
@@ -357,36 +416,75 @@ impl SidecarPool {
     }
 
     pub async fn evict(&self, plugin_id: &str) {
-        self.handles.lock().await.remove(plugin_id);
+        let removed = self.handles.lock().await.remove(plugin_id);
+        if let Some(handle) = removed {
+            handle.shutdown().await;
+        }
     }
 
     pub async fn evict_idle(&self) {
-        let mut map = self.handles.lock().await;
-        map.retain(|_, handle| !handle.is_idle_expired());
+        let mut expired = Vec::new();
+        {
+            let mut map = self.handles.lock().await;
+            let idle: Vec<String> = map
+                .iter()
+                .filter(|(_, handle)| handle.is_idle_expired())
+                .map(|(plugin_id, _)| plugin_id.clone())
+                .collect();
+            for plugin_id in idle {
+                if let Some(handle) = map.remove(&plugin_id) {
+                    expired.push(handle);
+                }
+            }
+        }
+        for handle in expired {
+            handle.shutdown().await;
+        }
     }
 
-    async fn acquire(&self, plugin: &LoadedPlugin) -> anyhow::Result<Arc<SidecarHandle>> {
+    async fn acquire(&self, plugin: &LoadedPlugin) -> anyhow::Result<SidecarLease> {
         let fingerprint = format!(
             "{}:{}",
             plugin.manifest.version, plugin.record.installed_at_ms
         );
+        let mut expired = Vec::new();
         let existing = {
             let mut map = self.handles.lock().await;
-            map.retain(|_, handle| !handle.is_idle_expired());
-            map.get(&plugin.manifest.id).cloned()
+            let idle: Vec<String> = map
+                .iter()
+                .filter(|(_, handle)| handle.is_idle_expired())
+                .map(|(plugin_id, _)| plugin_id.clone())
+                .collect();
+            for plugin_id in idle {
+                if let Some(handle) = map.remove(&plugin_id) {
+                    expired.push(handle);
+                }
+            }
+            map.get(&plugin.manifest.id)
+                .filter(|handle| handle.fingerprint == fingerprint)
+                .cloned()
+                .map(SidecarLease::acquire)
         };
-        if let Some(handle) = existing
-            && handle.fingerprint == fingerprint
-            && handle.is_alive().await
-        {
-            return Ok(handle);
+        for handle in expired {
+            handle.shutdown().await;
+        }
+        if let Some(lease) = existing {
+            if lease.handle().is_alive().await {
+                return Ok(lease);
+            }
+            drop(lease);
         }
         let spawned = SidecarHandle::spawn(plugin, fingerprint).await?;
-        let mut map = self.handles.lock().await;
-        map.insert(plugin.manifest.id.clone(), Arc::clone(&spawned));
-        drop(map);
+        let lease = SidecarLease::acquire(Arc::clone(&spawned));
+        let replaced = {
+            let mut map = self.handles.lock().await;
+            map.insert(plugin.manifest.id.clone(), spawned)
+        };
+        if let Some(previous) = replaced {
+            previous.shutdown().await;
+        }
         self.ensure_idle_reaper();
-        Ok(spawned)
+        Ok(lease)
     }
 }
 

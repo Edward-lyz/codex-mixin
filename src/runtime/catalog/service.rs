@@ -2,8 +2,8 @@
 //! Codex catalog response. Owns the catalog caches that used to live on the
 //! server composition; it never depends on the server or CLI layers.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -23,6 +23,8 @@ use super::{
 
 const CATALOG_SOURCE_CACHE_TTL: Duration = Duration::from_secs(60);
 const CATALOG_RESPONSE_CACHE_TTL: Duration = Duration::from_secs(30);
+const CONTEXT_WINDOW_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const CONTEXT_WINDOW_CACHE_CAP: usize = 256;
 
 struct CatalogSources {
     template: Option<Value>,
@@ -31,13 +33,18 @@ struct CatalogSources {
 
 struct CachedCatalogSources {
     loaded_at: Instant,
-    sources: Arc<CatalogSources>,
+    /// Weak so the parsed catalog and template are released as soon as the
+    /// request that built them finishes, instead of staying resident until the
+    /// next rebuild replaces them.
+    sources: Weak<CatalogSources>,
 }
 
 struct CachedCatalogResponse {
     generated_at: Instant,
     body: Bytes,
 }
+
+type ContextWindowCache = HashMap<(Box<str>, bool), (Instant, u64)>;
 
 #[derive(Clone)]
 pub(crate) struct CatalogService {
@@ -46,6 +53,9 @@ pub(crate) struct CatalogService {
     web_search_capabilities: WebSearchCapabilities,
     sources_cache: Arc<tokio::sync::Mutex<Option<CachedCatalogSources>>>,
     response_cache: Arc<tokio::sync::Mutex<Option<CachedCatalogResponse>>>,
+    /// Recently resolved context windows keyed by upstream model id, so a
+    /// repeated query does not reload the catalog resolver.
+    context_windows: Arc<tokio::sync::Mutex<ContextWindowCache>>,
 }
 
 impl CatalogService {
@@ -58,21 +68,44 @@ impl CatalogService {
         {
             return Ok(window);
         }
-        let sources = self.catalog_sources().await?;
         let upstream_model = resolved
             .as_ref()
             .map_or(model, |resolved| resolved.upstream_model_id);
-        if resolved.is_none()
-            && let Some(window) = sources.template.as_ref().and_then(|template| {
+        let unresolved = resolved.is_none();
+        let cache_key = (Box::from(upstream_model), unresolved);
+        {
+            let windows = self.context_windows.lock().await;
+            if let Some((cached_at, window)) = windows.get(&cache_key)
+                && cached_at.elapsed() < CONTEXT_WINDOW_CACHE_TTL
+            {
+                return Ok(*window);
+            }
+        }
+        let sources = self.catalog_sources().await?;
+        let template_window = if unresolved {
+            sources.template.as_ref().and_then(|template| {
                 super::template::template_model_context_window(Some(template), upstream_model)
             })
+        } else {
+            None
+        };
+        let window = match template_window {
+            Some(window) => window,
+            None => {
+                sources
+                    .metadata
+                    .resolve(upstream_model, self.config.default_context_window)
+                    .context_window
+            }
+        };
         {
-            return Ok(window);
+            let mut windows = self.context_windows.lock().await;
+            if windows.len() >= CONTEXT_WINDOW_CACHE_CAP {
+                windows.clear();
+            }
+            windows.insert(cache_key, (Instant::now(), window));
         }
-        Ok(sources
-            .metadata
-            .resolve(upstream_model, self.config.default_context_window)
-            .context_window)
+        Ok(window)
     }
 
     pub(crate) fn new(
@@ -86,6 +119,7 @@ impl CatalogService {
             web_search_capabilities,
             sources_cache: Arc::new(tokio::sync::Mutex::new(None)),
             response_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            context_windows: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -235,8 +269,9 @@ impl CatalogService {
         if let Some(cached) = cache
             .as_ref()
             .filter(|cached| cached.loaded_at.elapsed() < CATALOG_SOURCE_CACHE_TTL)
+            && let Some(sources) = cached.sources.upgrade()
         {
-            return Ok(Arc::clone(&cached.sources));
+            return Ok(sources);
         }
         let sources = tokio::task::spawn_blocking(|| -> anyhow::Result<CatalogSources> {
             Ok(CatalogSources {
@@ -249,18 +284,20 @@ impl CatalogService {
         let sources = Arc::new(sources);
         *cache = Some(CachedCatalogSources {
             loaded_at: Instant::now(),
-            sources: Arc::clone(&sources),
+            sources: Arc::downgrade(&sources),
         });
         Ok(sources)
     }
 
     pub(crate) async fn catalog_response(&self) -> Result<Bytes, GatewayError> {
         let mut cache = self.response_cache.lock().await;
-        if let Some(cached) = cache
-            .as_ref()
-            .filter(|cached| cached.generated_at.elapsed() < CATALOG_RESPONSE_CACHE_TTL)
-        {
-            return Ok(cached.body.clone());
+        if let Some(cached) = cache.as_ref() {
+            if cached.generated_at.elapsed() < CATALOG_RESPONSE_CACHE_TTL {
+                return Ok(cached.body.clone());
+            }
+            // Drop an expired body instead of holding its bytes until the next
+            // regeneration overwrites it.
+            *cache = None;
         }
 
         let models = self.fetch_models().await?;
@@ -282,6 +319,19 @@ impl CatalogService {
         *cache = Some(CachedCatalogResponse {
             generated_at: Instant::now(),
             body: body.clone(),
+        });
+        // Release the cached body once it expires even if no further request
+        // arrives to notice it; the mutex keeps the cleanup task cheap.
+        let response_cache = Arc::clone(&self.response_cache);
+        tokio::spawn(async move {
+            tokio::time::sleep(CATALOG_RESPONSE_CACHE_TTL).await;
+            let mut cache = response_cache.lock().await;
+            if cache
+                .as_ref()
+                .is_some_and(|cached| cached.generated_at.elapsed() >= CATALOG_RESPONSE_CACHE_TTL)
+            {
+                *cache = None;
+            }
         });
         Ok(body)
     }

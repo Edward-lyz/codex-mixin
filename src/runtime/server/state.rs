@@ -133,7 +133,8 @@ impl AppState {
             .clone()
             .apply(Client::builder())
             .timeout(config.request_timeout)
-            .pool_max_idle_per_host(64)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()?;
         let config = Arc::new(config);
         let plugins = Arc::new(match plugin_root {

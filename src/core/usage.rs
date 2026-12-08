@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, params};
@@ -25,6 +25,18 @@ pub(crate) const MAX_TURN_PAGE: usize = 5_000;
 pub(crate) const PERSIST_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BATCH_COMMANDS: usize = 256;
 const TURN_PRUNE_INTERVAL: u64 = 256;
+/// The writer keeps one persistent connection and readers are short-lived, so
+/// a 64 KiB page cache and file-backed temp store keep SQLite's footprint flat
+/// on small gateway hosts.
+const SMALL_SQLITE_CACHE: &str = "PRAGMA cache_size = -64; PRAGMA temp_store = FILE;";
+/// How often the idle writer returns transient pages to the allocator.
+const SHRINK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Applies the ledger's bounded page-cache settings to a connection.
+pub(crate) fn configure_usage_connection(connection: &Connection) -> anyhow::Result<()> {
+    connection.execute_batch(SMALL_SQLITE_CACHE)?;
+    Ok(())
+}
 
 /// Serialises writers and keeps WAL open between replies. Opening and closing
 /// the last connection per write forces repeated checkpoints and filesystem work.
@@ -288,6 +300,7 @@ pub(crate) fn latest_session_turn(
     }
     let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open usage ledger {}", path.display()))?;
+    configure_usage_connection(&connection)?;
     let has_table: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_turns')",
@@ -514,7 +527,9 @@ impl TurnLedger {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if write.as_ref().is_none_or(|(current, _)| current != path) {
-            *write = Some((path.to_path_buf(), Connection::open(path)?));
+            let connection = Connection::open(path)?;
+            configure_usage_connection(&connection)?;
+            *write = Some((path.to_path_buf(), connection));
         }
         let Some((_, connection)) = write.as_mut() else {
             anyhow::bail!("usage database connection is unavailable");
@@ -657,7 +672,7 @@ fn query_series(
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    connection.execute_batch("PRAGMA cache_size = -256;")?;
+    configure_usage_connection(&connection)?;
     let table_exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_turns')",
         [],
@@ -745,7 +760,7 @@ fn query_turns(
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
-    connection.execute_batch("PRAGMA cache_size = -256;")?;
+    configure_usage_connection(&connection)?;
     let table_exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_turns')",
         [],
@@ -911,6 +926,7 @@ pub(crate) fn flush_usage_writer() {
 struct UsageWriterState {
     initialized_path: Option<PathBuf>,
     turns_since_prune: u64,
+    last_shrink: Option<Instant>,
 }
 
 fn run_usage_writer_loop(rx: mpsc::Receiver<UsageWriteCommand>) {
@@ -926,6 +942,28 @@ fn run_usage_writer_loop(rx: mpsc::Receiver<UsageWriteCommand>) {
             }
         }
         process_usage_batch(&mut state, &mut batch);
+        // The batch just committed; shrinking now returns the pages it touched
+        // while the channel is otherwise idle. Rate-limit so bursts do not pay
+        // for a full page-cache rebuild on every batch.
+        let now = Instant::now();
+        if state
+            .last_shrink
+            .is_none_or(|last| now.duration_since(last) >= SHRINK_INTERVAL)
+        {
+            state.last_shrink = Some(now);
+            shrink_usage_writer_memory();
+        }
+    }
+}
+
+fn shrink_usage_writer_memory() {
+    let write = USAGE_DB_WRITE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, connection)) = write.as_ref()
+        && let Err(error) = connection.execute_batch("PRAGMA shrink_memory;")
+    {
+        tracing::debug!(%error, "failed to release usage database pages");
     }
 }
 
@@ -989,7 +1027,9 @@ fn commit_usage_ops(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        *write = Some((path.to_path_buf(), Connection::open(path)?));
+        let connection = Connection::open(path)?;
+        configure_usage_connection(&connection)?;
+        *write = Some((path.to_path_buf(), connection));
         state.initialized_path = None;
     }
     let Some((_, connection)) = write.as_mut() else {
@@ -1203,6 +1243,7 @@ fn upsert_usage_failure(
 }
 
 pub(crate) fn ensure_usage_tables(connection: &Connection) -> anyhow::Result<()> {
+    configure_usage_connection(connection)?;
     connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     connection.execute_batch(AGGREGATE_SCHEMA)?;
     ensure_timing_columns(connection, "token_usage")?;

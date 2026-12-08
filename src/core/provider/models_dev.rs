@@ -6,7 +6,7 @@
 //! exists, so offline and intranet installs still get models.dev data.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,20 +110,19 @@ pub fn metadata_catalog_path() -> PathBuf {
     }
 }
 
-/// The snapshot bundled at build time, decompressed.
-pub(crate) fn bundled_catalog_json() -> anyhow::Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    zstd::stream::read::Decoder::new(BUNDLED_CATALOG)?
-        .take(MAX_BUNDLED_BYTES)
-        .read_to_end(&mut raw)
+/// Deserialize the bundled snapshot straight from the decompression stream.
+///
+/// Callers deserialize their own view of the catalog, so nothing has to hold
+/// the ~6.5 MB decompressed JSON or a `serde_json::Value` copy at once.
+pub(crate) fn deserialize_bundled_catalog<T: serde::de::DeserializeOwned>() -> anyhow::Result<T> {
+    let reader = zstd::stream::read::Decoder::new(BUNDLED_CATALOG)
         .context("bundled models.dev snapshot is unreadable")?;
-    Ok(raw)
+    serde_json::from_reader(reader.take(MAX_BUNDLED_BYTES))
+        .context("bundled models.dev snapshot has an unexpected shape")
 }
 
 fn bundled_catalog() -> anyhow::Result<Arc<ModelsDevCatalog>> {
-    let raw = bundled_catalog_json()?;
-    let catalog = serde_json::from_slice(&raw)
-        .context("bundled models.dev snapshot has an unexpected shape")?;
+    let catalog: ModelsDevCatalog = deserialize_bundled_catalog()?;
     Ok(Arc::new(catalog))
 }
 
@@ -339,12 +338,16 @@ async fn refresh_models_dev_catalog(
 }
 
 async fn read_models_dev_catalog(path: &Path) -> anyhow::Result<Arc<ModelsDevCatalog>> {
-    let body = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("read models.dev cache {}", path.display()))?;
-    serde_json::from_slice(&body)
-        .map(Arc::new)
-        .context("models.dev cache contains invalid JSON")
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("read models.dev cache {}", path.display()))?;
+        let catalog = serde_json::from_reader(BufReader::new(file))
+            .context("models.dev cache contains invalid JSON")?;
+        Ok::<_, anyhow::Error>(Arc::new(catalog))
+    })
+    .await
+    .context("models.dev cache reader task failed")?
 }
 
 enum ModelsDevFetch {

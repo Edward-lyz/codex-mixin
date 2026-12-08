@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 
-#[cfg(target_os = "macos")]
 use gpui_kit::App;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -40,15 +39,6 @@ pub struct ProvidersPage {
 }
 
 impl ProvidersPage {
-    #[cfg(target_os = "macos")]
-    pub fn has_draft(&self, cx: &App) -> bool {
-        self.models.values().any(|view| view.read(cx).is_dirty())
-            || self
-                .connections
-                .values()
-                .any(|view| view.read(cx).is_dirty())
-    }
-
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let subscription =
@@ -129,7 +119,18 @@ impl ProvidersPage {
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.ensure_views(window, cx);
+        self.prune_views(cx);
         cx.notify();
+    }
+
+    /// Drops views for providers that are neither selected nor holding a
+    /// draft, so browsing providers does not keep one entity per click.
+    fn prune_views(&mut self, cx: &App) {
+        let selected = self.selected.clone();
+        self.models
+            .retain(|id, view| selected.as_ref() == Some(id) || view.read(cx).is_dirty());
+        self.connections
+            .retain(|id, view| selected.as_ref() == Some(id) || view.read(cx).is_dirty());
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

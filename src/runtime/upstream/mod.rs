@@ -83,7 +83,8 @@ impl UpstreamAccess {
             .apply(Client::builder())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout)
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()?;
         let legacy_ech = crate::config::EchSettings {
             enabled: config.official_ech_proxy,
@@ -429,6 +430,8 @@ impl UpstreamAccess {
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(std::time::Duration::from_secs(10))
                     .timeout(self.config.request_timeout)
+                    .pool_max_idle_per_host(4)
+                    .pool_idle_timeout(std::time::Duration::from_secs(30))
                     .build()
             })
             .await

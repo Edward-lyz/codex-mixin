@@ -354,15 +354,66 @@ pub(in crate::cli) use daemon::{logs, restart, start_daemon, stop};
 pub(in crate::cli) use logging::init_tracing;
 use logging::log_gateway_configuration;
 
-pub(in crate::cli) const CODEX_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+pub(in crate::cli) const CODEX_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(in crate::cli) const OFFICIAL_CODEX_CATALOG_REFRESH_INTERVAL: Duration =
-    Duration::from_secs(30);
-pub(in crate::cli) const PROVIDER_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+    Duration::from_secs(6 * 60 * 60);
+pub(in crate::cli) const PROVIDER_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const AGY_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Longest wait before a provider whose model refresh keeps failing is tried again.
 const PROVIDER_MODEL_REFRESH_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 /// How often the client-credential watch checks the stored configuration timestamp.
 const RUNTIME_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// `mtime + len` of one input file. Missing files stay `None`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogFileStamp {
+    modified_nanos: u128,
+    len: u64,
+}
+
+/// Inputs the periodic Codex catalog refresh reads. When every stamp is
+/// unchanged the tick can return without reading or parsing anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogRefreshStamp {
+    files: [Option<CatalogFileStamp>; 4],
+}
+
+fn catalog_file_stamp(metadata: &std::fs::Metadata) -> Option<CatalogFileStamp> {
+    let modified_nanos = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(CatalogFileStamp {
+        modified_nanos,
+        len: metadata.len(),
+    })
+}
+
+async fn catalog_refresh_stamp(config_path: &Path) -> Option<CatalogRefreshStamp> {
+    let stored = codex_mixin::config::stored_config_path();
+    let state_dir = stored
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let paths = [
+        stored,
+        state_dir.join("web-search-capabilities.json"),
+        state_dir.join("provider-capabilities.json"),
+        config_path.to_path_buf(),
+    ];
+    let mut files = [None; 4];
+    for (slot, path) in files.iter_mut().zip(paths) {
+        *slot = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => Some(catalog_file_stamp(&metadata)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // An unreadable stat cannot prove the inputs are unchanged, so
+            // report "unknown" and let the caller refresh.
+            Err(_) => return None,
+        };
+    }
+    Some(CatalogRefreshStamp { files })
+}
 
 struct ProviderModelRefreshTarget {
     id: String,
@@ -407,53 +458,80 @@ fn stored_watched_runtime_config() -> anyhow::Result<WatchedRuntimeConfig> {
 /// wrote; the serving gateway has to notice the change itself. Reading the
 /// document is gated on the config file's timestamp, so a file nobody rewrote
 /// costs one `stat` per tick while a rotation reaches the gateway within a
-/// couple of seconds.
+/// couple of seconds. Runs on the shared runtime so it does not own a thread
+/// and stack just to sleep.
+async fn async_config_fingerprint() -> anyhow::Result<Option<u64>> {
+    let path = codex_mixin::config::stored_config_path();
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let modified = metadata.modified()?;
+    let nanos = modified.duration_since(UNIX_EPOCH)?.as_nanos();
+    let nanos = u64::try_from(nanos)
+        .map_err(|_| anyhow::anyhow!("config modification time is outside the supported range"))?;
+    Ok(Some(nanos))
+}
+
 fn spawn_runtime_config_watch(
     served: WatchedRuntimeConfig,
     stop: Arc<AtomicBool>,
     reload: tokio::sync::watch::Sender<u64>,
-) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("runtime-config-watch".to_owned())
-        .spawn(move || {
-            let mut served = served;
-            // Also check once after startup, in case a save raced with the
-            // snapshot used to construct the initial gateway state.
-            let mut fingerprint = None;
-            while !stop.load(Ordering::Acquire) {
-                std::thread::sleep(RUNTIME_CONFIG_WATCH_INTERVAL);
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let current = config_fingerprint().ok().flatten();
-                if fingerprint.is_some_and(|fingerprint| current == fingerprint) {
-                    continue;
-                }
-                match stored_watched_runtime_config() {
-                    Ok(next) => {
-                        fingerprint = Some(current);
-                        if next != served {
-                            served = next;
-                            tracing::info!(
-                                "stored client keys or plugin models changed; reloading gateway"
-                            );
-                            reload.send_modify(|revision| *revision = (*revision).wrapping_add(1));
-                        }
-                    }
-                    Err(error) => tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "failed to read watched gateway configuration"
-                    ),
-                }
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut served = served;
+        // Also check once after startup, in case a save raced with the
+        // snapshot used to construct the initial gateway state.
+        let mut fingerprint = None;
+        let mut interval = tokio::time::interval(RUNTIME_CONFIG_WATCH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first tick resolves immediately; keep the original startup delay.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if stop.load(Ordering::Acquire) {
+                break;
             }
-        })
-        .map(|_| ())
+            let current = async_config_fingerprint().await.ok().flatten();
+            if fingerprint.is_some_and(|fingerprint| current == fingerprint) {
+                continue;
+            }
+            // Only a changed config pays for a full read; an unchanged file
+            // costs a single metadata stat.
+            let next = tokio::task::spawn_blocking(stored_watched_runtime_config).await;
+            match next {
+                Ok(Ok(next)) => {
+                    fingerprint = Some(current);
+                    if next != served {
+                        served = next;
+                        tracing::info!(
+                            "stored client keys or plugin models changed; reloading gateway"
+                        );
+                        reload.send_modify(|revision| *revision = (*revision).wrapping_add(1));
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "failed to read watched gateway configuration"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "failed to join watched gateway configuration task"
+                ),
+            }
+        }
+    })
 }
 
 async fn sync_all_provider_models_once(
     retries: &mut std::collections::HashMap<String, (u32, std::time::Instant)>,
 ) -> bool {
-    let Some(providers) = providers_or_log() else {
+    let Some(providers) = tokio::task::spawn_blocking(providers_or_log)
+        .await
+        .ok()
+        .flatten()
+    else {
         return false;
     };
     let mut changed = false;
@@ -501,7 +579,8 @@ async fn sync_all_provider_models_once(
 }
 
 async fn probe_all_missing_selected_models() {
-    let Ok(config) = GatewayConfig::from_stored_config() else {
+    let Ok(Ok(config)) = tokio::task::spawn_blocking(GatewayConfig::from_stored_config).await
+    else {
         return;
     };
     // Probes send real completions, so a disabled provider never spends the
@@ -574,13 +653,17 @@ async fn refresh_client_models_after_change(changed: bool) {
     if !changed {
         return;
     }
-    let codex_managed = resolve_codex_config_path(None)
-        .ok()
-        .is_some_and(|path| codex_config_is_managed(&path));
+    let codex_managed = blocking(|| {
+        Ok(resolve_codex_config_path(None)
+            .ok()
+            .is_some_and(|path| codex_config_is_managed(&path)))
+    })
+    .await
+    .unwrap_or(false);
     if codex_managed && let Err(error) = crate::cli::refresh_default_managed_codex_catalog().await {
         tracing::warn!(error = %format!("{error:#}"), "automatic Codex catalog refresh failed");
     }
-    if let Err(error) = crate::cli::sync_installed_client_models() {
+    if let Err(error) = blocking(crate::cli::sync_installed_client_models).await {
         tracing::warn!(error = %format!("{error:#}"), "automatic client model sync failed");
     }
 }
@@ -673,46 +756,55 @@ async fn finish_model_refresh(
 
 #[allow(clippy::cognitive_complexity)]
 async fn probe_missing_selected_models(provider_id: &str) {
-    let config = match GatewayConfig::from_stored_config() {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(provider_id, error = %format!("{error:#}"), "automatic capability probe could not load config");
-            return;
+    let owned_provider_id = provider_id.to_owned();
+    let model_ids = match tokio::task::spawn_blocking(move || -> Option<Vec<String>> {
+        let config = match GatewayConfig::from_stored_config() {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not load config");
+                return None;
+            }
+        };
+        let provider = config
+            .providers
+            .iter()
+            .find(|provider| provider.id == owned_provider_id)?;
+        // AGY discovery is read-only; capability checks require an explicit command.
+        if provider.preset_id.as_deref() == Some("agy") {
+            return None;
         }
-    };
-    let Some(provider) = config
-        .providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-    else {
-        return;
-    };
-    // AGY discovery is read-only; capability checks require an explicit command.
-    if provider.preset_id.as_deref() == Some("agy") {
-        return;
-    }
-    let capabilities = match ProviderCapabilities::from_default_path(&config.providers) {
-        Ok(capabilities) => capabilities,
-        Err(error) => {
-            tracing::warn!(provider_id, error = %format!("{error:#}"), "automatic capability probe could not load cache");
-            return;
+        let capabilities = match ProviderCapabilities::from_default_path(&config.providers) {
+            Ok(capabilities) => capabilities,
+            Err(error) => {
+                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not load cache");
+                return None;
+            }
+        };
+        let models = provider
+            .cached_models
+            .iter()
+            .filter(|model| {
+                provider
+                    .selected_models
+                    .iter()
+                    .any(|selected| selected == &model.id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        match capabilities.models_needing_probe(provider, &models) {
+            Ok(model_ids) => Some(model_ids),
+            Err(error) => {
+                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not inspect cache");
+                None
+            }
         }
-    };
-    let models = provider
-        .cached_models
-        .iter()
-        .filter(|model| {
-            provider
-                .selected_models
-                .iter()
-                .any(|selected| selected == &model.id)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let model_ids = match capabilities.models_needing_probe(provider, &models) {
-        Ok(model_ids) => model_ids,
+    })
+    .await
+    {
+        Ok(Some(model_ids)) => model_ids,
+        Ok(None) => return,
         Err(error) => {
-            tracing::warn!(provider_id, error = %format!("{error:#}"), "automatic capability probe could not inspect cache");
+            tracing::warn!(provider_id, error = %error, "automatic capability probe lookup task failed");
             return;
         }
     };
@@ -921,54 +1013,46 @@ pub(in crate::cli) async fn start(
         plugin_providers: managed_plugin_providers(&config.providers),
     };
     let stop_runtime_config_watch = Arc::new(AtomicBool::new(false));
-    spawn_runtime_config_watch(
+    let runtime_config_watch_task = spawn_runtime_config_watch(
         served,
         Arc::clone(&stop_runtime_config_watch),
         reload_sender.clone(),
-    )
-    .context("spawn gateway configuration watch thread")?;
-    let _provider_model_refresh_thread = std::thread::Builder::new()
-        .name("provider-model-refresh".to_owned())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    tracing::error!(error = %error, "failed to start provider model refresh runtime");
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                let mut retries = std::collections::HashMap::new();
-                if sync_all_provider_models_once(&mut retries).await {
-                    reload_sender
-                        .send_modify(|revision| *revision = (*revision).wrapping_add(1));
-                }
-                let mut interval = tokio::time::interval(PROVIDER_MODEL_REFRESH_INTERVAL);
-                interval.tick().await;
-                while !refresh_stop.load(Ordering::Acquire) {
-                    interval.tick().await;
-                    if refresh_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if sync_all_provider_models_once(&mut retries).await {
-                        reload_sender
-                            .send_modify(|revision| *revision = (*revision).wrapping_add(1));
-                    }
-                }
-            });
-        })
-        .context("spawn provider model refresh thread")?;
+    );
+    let provider_model_refresh_task = tokio::spawn(async move {
+        let mut retries = std::collections::HashMap::new();
+        if sync_all_provider_models_once(&mut retries).await {
+            reload_sender.send_modify(|revision| *revision = (*revision).wrapping_add(1));
+        }
+        let mut interval = tokio::time::interval(PROVIDER_MODEL_REFRESH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        while !refresh_stop.load(Ordering::Acquire) {
+            interval.tick().await;
+            if refresh_stop.load(Ordering::Acquire) {
+                break;
+            }
+            if sync_all_provider_models_once(&mut retries).await {
+                reload_sender.send_modify(|revision| *revision = (*revision).wrapping_add(1));
+            }
+        }
+    });
     let capabilities_config_path = config_path.clone();
     let refresh_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(CODEX_CATALOG_REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
+        let mut last_stamp: Option<CatalogRefreshStamp> = None;
         loop {
             interval.tick().await;
+            // Nothing the refresh reads has changed since the last pass, so
+            // skip the managed check, config read, and catalog re-parse
+            // entirely; only a handful of metadata stats run.
+            let stamp = catalog_refresh_stamp(&capabilities_config_path).await;
+            if stamp.is_some() && stamp == last_stamp {
+                continue;
+            }
             if !codex_config_is_managed(&capabilities_config_path) {
+                last_stamp = stamp;
                 continue;
             }
             log_codex_catalog_refresh_started(
@@ -998,12 +1082,17 @@ pub(in crate::cli) async fn start(
             .context("join periodic Codex catalog refresh")
             .and_then(|result| result);
             match refresh_result {
-                Ok(changed) => log_codex_catalog_refresh(
-                    &capabilities_config_path,
-                    "periodic",
-                    "capability_cache",
-                    changed,
-                ),
+                Ok(changed) => {
+                    // Only a completed refresh proves the inputs are consumed;
+                    // a failure retries on the next tick.
+                    last_stamp = stamp;
+                    log_codex_catalog_refresh(
+                        &capabilities_config_path,
+                        "periodic",
+                        "capability_cache",
+                        changed,
+                    );
+                }
                 Err(err) => tracing::warn!(
                     trigger = "periodic",
                     source = "capability_cache",
@@ -1023,6 +1112,7 @@ pub(in crate::cli) async fn start(
         )
         .await;
         let mut interval = tokio::time::interval(OFFICIAL_CODEX_CATALOG_REFRESH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -1141,6 +1231,8 @@ pub(in crate::cli) async fn start(
     refresh_task.abort();
     official_refresh_task.abort();
     startup_catalog_task.abort();
+    provider_model_refresh_task.abort();
+    runtime_config_watch_task.abort();
     stop_provider_model_refresh.store(true, Ordering::Release);
     stop_runtime_config_watch.store(true, Ordering::Release);
     match &result {

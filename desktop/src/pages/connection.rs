@@ -78,7 +78,6 @@ fn text(value: &Option<String>) -> String {
 }
 
 impl ConnectionView {
-    #[cfg(target_os = "macos")]
     pub(super) fn is_dirty(&self) -> bool {
         self.dirty
     }

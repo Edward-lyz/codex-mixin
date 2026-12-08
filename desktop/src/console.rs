@@ -1,5 +1,6 @@
-//! The console window: a title bar with page navigation and one retained
-//! entity per page, so switching pages keeps drafts and loaded data.
+//! The console window: a title bar with page navigation. The providers page
+//! stays resident; every other page is built on demand and released when the
+//! user leaves it, so only the page on screen costs memory.
 
 use std::time::Duration;
 
@@ -17,10 +18,6 @@ use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
     size,
 };
-#[cfg(target_os = "macos")]
-use objc2::{MainThreadMarker, rc::Retained};
-#[cfg(target_os = "macos")]
-use objc2_app_kit::{NSApplication, NSWindow};
 use rust_i18n::t;
 
 use crate::pages::{
@@ -95,8 +92,6 @@ impl Page {
 
 struct ConsoleWindow {
     handle: AnyWindowHandle,
-    #[cfg(target_os = "macos")]
-    native: Option<Retained<NSWindow>>,
 }
 
 impl Global for ConsoleWindow {}
@@ -145,7 +140,7 @@ pub fn init(cx: &mut App) {
                 .try_global::<ConsoleWindow>()
                 .map(|console| console.handle);
             if let Some(handle) = active.filter(|handle| Some(*handle) != console) {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                crate::panel::close_window(handle, cx);
             } else {
                 close_console(cx);
             }
@@ -211,27 +206,9 @@ fn close_console(cx: &mut App) {
         return;
     };
     let handle = console.handle;
-    #[cfg(target_os = "macos")]
-    if let Some(native) = console.native.clone() {
-        // AppKit's Touch Bar finder can still observe the view on the next
-        // display cycle. Keep the view alive when the main window is closed.
-        native.orderOut(None);
-        cx.set_activation_policy(ActivationPolicy::Accessory);
-        let _ = handle.update(cx, |root, _, cx| {
-            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                && let Ok(console) = root.read(cx).view().clone().downcast::<Console>()
-            {
-                console.update(cx, |console, _| console.provider_poll = None);
-                if let Some(usage) = console.read(cx).usage.clone() {
-                    usage.update(cx, |page, cx| page.set_active(false, cx));
-                }
-                if let Some(context) = console.read(cx).context.clone() {
-                    context.update(cx, |page, cx| page.set_active(false, cx));
-                }
-            }
-        });
-        return;
-    }
+    // Closing releases the GPUI window, its Metal layer and surfaces, and
+    // every page entity it retained. `on_window_closed` removes the global
+    // and returns the app to the menu bar.
     let _ = handle.update(cx, |_, window, _| window.remove_window());
 }
 
@@ -250,45 +227,12 @@ pub struct Console {
 }
 
 impl Console {
+    /// Whether no window is open, so restarting the app loses no visible or
+    /// draft state. Closing the console now tears its window down instead of
+    /// hiding it, so an empty window list is the only background state.
     #[cfg(target_os = "macos")]
-    pub fn can_restart_in_background(cx: &mut App) -> bool {
-        let console = cx.try_global::<ConsoleWindow>();
-        let console_handle = console.map(|console| console.handle);
-        let windows = cx.windows();
-        for &handle in &windows {
-            if Some(handle) == console_handle {
-                if !console
-                    .and_then(|console| console.native.as_ref())
-                    .is_some_and(|window| !window.isVisible() && !window.isMiniaturized())
-                {
-                    return false;
-                }
-            } else if !crate::panel::is_hidden(handle, cx) {
-                return false;
-            }
-        }
-        let Some(handle) = console_handle.filter(|handle| windows.contains(handle)) else {
-            return true;
-        };
-        // Closing the macOS console hides it and keeps its drafts in memory.
-        handle
-            .update(cx, |root, window, cx| {
-                let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
-                    return false;
-                };
-                let Ok(console) = root.read(cx).view().clone().downcast::<Console>() else {
-                    return false;
-                };
-                let console = console.read(cx);
-                !console.providers.read(cx).has_draft(cx)
-                    && !console
-                        .routing
-                        .as_ref()
-                        .is_some_and(|page| page.read(cx).has_draft())
-                    && !window.has_active_dialog(cx)
-                    && !window.has_active_sheet(cx)
-            })
-            .unwrap_or(false)
+    pub fn can_restart_in_background(cx: &App) -> bool {
+        cx.windows().is_empty()
     }
 
     /// Focuses a specific provider on the Providers page.
@@ -377,35 +321,11 @@ impl Console {
         let opened = gpui_kit::open_window(options, cx, |window, cx| {
             theme::follow_system_appearance(window, cx);
             window.set_window_title(&t!("console.window_title"));
-            #[cfg(target_os = "macos")]
-            window.on_window_should_close(cx, |_, cx| {
-                if cx
-                    .try_global::<ConsoleWindow>()
-                    .is_some_and(|console| console.native.is_some())
-                {
-                    cx.defer(close_console);
-                    false
-                } else {
-                    true
-                }
-            });
             cx.new(|cx| Console::new(page.unwrap_or(Page::Providers), window, cx))
         });
         match opened {
             Ok((handle, _)) => {
-                #[cfg(target_os = "macos")]
-                let native = MainThreadMarker::new().and_then(|marker| {
-                    let prefix = t!("console.window_title");
-                    NSApplication::sharedApplication(marker)
-                        .windows()
-                        .iter()
-                        .find(|window| window.title().to_string().starts_with(prefix.as_ref()))
-                });
-                cx.set_global(ConsoleWindow {
-                    handle,
-                    #[cfg(target_os = "macos")]
-                    native,
-                });
+                cx.set_global(ConsoleWindow { handle });
                 cx.activate(true);
             }
             Err(error) => {
@@ -515,12 +435,42 @@ impl Console {
                 context.set_active(page == Page::Context, cx)
             });
         }
+        self.release_inactive(page, cx);
         window.set_window_title(&format!(
             "{} · {}",
             t!("console.window_title"),
             page.title()
         ));
         cx.notify();
+    }
+
+    /// Drops pages that are off screen. They rebuild from the store when
+    /// reopened; routing alone keeps a page with unsaved draft edits so the
+    /// user does not lose them by navigating away.
+    fn release_inactive(&mut self, current: Page, cx: &App) {
+        if current != Page::Agents {
+            self.agents = None;
+        }
+        if current != Page::Plugins {
+            self.plugins = None;
+        }
+        if current != Page::Usage {
+            self.usage = None;
+        }
+        if current != Page::Context {
+            self.context = None;
+        }
+        if current != Page::Settings {
+            self.settings = None;
+        }
+        if current != Page::Routing
+            && !self
+                .routing
+                .as_ref()
+                .is_some_and(|page| page.read(cx).has_draft())
+        {
+            self.routing = None;
+        }
     }
 
     fn page_view(&self) -> AnyElement {

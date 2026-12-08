@@ -26,8 +26,12 @@ use crate::provider::ProviderRegistry;
 use crate::upstream::UpstreamAccess;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
+// The tested contract keeps four slots: the AGY worker-yield test holds a seed
+// target beside three busy sessions at once.
 const MAX_SESSIONS: usize = 4;
-const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Stored payloads are zstd-compressed, which keeps roughly 20-32 MiB of raw
+/// request JSON in these 4 MiB.
+const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_RETAINED_STATUSES: usize = 8;
@@ -72,36 +76,66 @@ struct TargetKey {
 }
 
 impl TargetKey {
-    fn new(
-        provider_id: &str,
-        model: String,
-        kind: WarmupKind,
-        session: Option<&str>,
-        request: &StoredRequest,
-    ) -> Self {
+    fn new(provider_id: &str, model: String, kind: WarmupKind, session: String) -> Self {
         Self {
             provider_id: provider_id.to_owned(),
             model,
             kind,
-            session: session_key(session, request),
+            session,
         }
+    }
+}
+
+/// One request body serialized once and zstd-compressed. Keeping the parsed
+/// AST would hold multi-megabyte `serde_json` trees (and their 640-byte map
+/// nodes) for the whole warmup window; the live gateway only needs the bytes
+/// again when a warmup job actually fires.
+#[derive(Clone)]
+struct EncodedPayload {
+    compressed: Bytes,
+}
+
+impl EncodedPayload {
+    fn compress(raw: Vec<u8>) -> Option<Self> {
+        let compressed = zstd::encode_all(raw.as_slice(), 1).ok()?;
+        Some(Self {
+            compressed: Bytes::from(compressed),
+        })
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        let raw = zstd::decode_all(self.compressed.as_ref()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn len(&self) -> usize {
+        self.compressed.len()
     }
 }
 
 #[derive(Clone)]
 enum StoredRequest {
-    Claude(Box<MessageRequest>),
-    Agy(Value),
-    Responses(Box<ResponsesWarmupRequest>),
+    Claude(EncodedPayload),
+    Agy(EncodedPayload),
+    Responses(Box<EncodedResponsesRequest>),
+}
+
+impl StoredRequest {
+    fn stored_bytes(&self) -> usize {
+        match self {
+            Self::Claude(payload) | Self::Agy(payload) => payload.len(),
+            Self::Responses(request) => request.payload.len(),
+        }
+    }
 }
 
 #[derive(Clone)]
-struct ResponsesWarmupRequest {
-    body: Value,
+struct EncodedResponsesRequest {
+    /// Serialized `(body, native_messages)` pair for the Responses payload.
+    payload: EncodedPayload,
     catalog_slug: String,
     routing: Option<UpstreamRouting>,
     headers: HeaderMap,
-    native_messages: Option<(MessageRequest, Value)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -316,15 +350,29 @@ impl WarmupManager {
         request: &MessageRequest,
         started_at: Instant,
     ) -> Option<RealRequestGuard> {
-        let stored = StoredRequest::Claude(Box::new(request.clone()));
+        let kind = WarmupKind::ClaudeCode;
+        if !self.warmup_enabled(provider_id) {
+            self.retire_disabled(provider_id, &request.model, kind, session);
+            return None;
+        }
+        // Serialize once: the bytes select the anonymous session and carry the
+        // payload, so a disabled warmup never clones the request AST and an
+        // enabled one only keeps the compressed copy.
+        let raw = serde_json::to_vec(request);
+        let request_bytes = raw
+            .as_ref()
+            .map_or(MAX_REQUEST_BYTES.saturating_add(1), Vec::len);
         let key = TargetKey::new(
             provider_id,
             request.model.clone(),
-            WarmupKind::ClaudeCode,
-            session,
-            &stored,
+            kind,
+            session_key(session, raw.as_ref().ok().map(Vec::as_slice)),
         );
-        self.note(key, stored, None, None, started_at)
+        let stored = raw
+            .ok()
+            .and_then(EncodedPayload::compress)
+            .map(StoredRequest::Claude);
+        self.note(key, stored, request_bytes, None, None, started_at)
     }
 
     pub(crate) fn note_agy(
@@ -335,17 +383,29 @@ impl WarmupManager {
         warmup: AgyWarmupRequest<'_>,
         started_at: Instant,
     ) -> Option<RealRequestGuard> {
-        let stored = StoredRequest::Agy(warmup.request);
+        let kind = WarmupKind::Agy;
+        if !self.warmup_enabled(provider_id) {
+            self.retire_disabled(provider_id, model, kind, session);
+            return None;
+        }
+        let raw = serde_json::to_vec(&warmup.request);
+        let request_bytes = raw
+            .as_ref()
+            .map_or(MAX_REQUEST_BYTES.saturating_add(1), Vec::len);
         let key = TargetKey::new(
             provider_id,
             model.to_owned(),
-            WarmupKind::Agy,
-            session,
-            &stored,
+            kind,
+            session_key(session, raw.as_ref().ok().map(Vec::as_slice)),
         );
+        let stored = raw
+            .ok()
+            .and_then(EncodedPayload::compress)
+            .map(StoredRequest::Agy);
         self.note(
             key,
             stored,
+            request_bytes,
             warmup.effort.map(str::to_owned),
             Some(warmup.transport),
             started_at,
@@ -384,50 +444,99 @@ impl WarmupManager {
             return None;
         }
         let started_at = Instant::now();
-        let mut headers = HeaderMap::new();
-        for name in [
-            "thread-id",
-            "session-id",
-            "session_id",
-            "x-session-id",
-            "anthropic-beta",
-        ] {
-            for value in request_headers.get_all(name) {
-                headers.append(name, value.clone());
-            }
+        let session = routing
+            .map(|routing| routing.session_id.as_str())
+            .filter(|session| !session.is_empty());
+        if !self.warmup_enabled(provider_id) {
+            self.retire_disabled(provider_id, model, WarmupKind::Responses, session);
+            return None;
         }
-        let stored = StoredRequest::Responses(Box::new(ResponsesWarmupRequest {
-            body: body.clone(),
-            catalog_slug: catalog_slug.to_owned(),
-            routing: routing.cloned(),
-            headers,
-            native_messages: native_messages.cloned(),
-        }));
+        let raw = serde_json::to_vec(&(body, native_messages));
+        let request_bytes = raw
+            .as_ref()
+            .map_or(MAX_REQUEST_BYTES.saturating_add(1), Vec::len);
         let key = TargetKey::new(
             provider_id,
             model.to_owned(),
             WarmupKind::Responses,
-            routing.map(|routing| routing.session_id.as_str()),
-            &stored,
+            session_key(session, raw.as_ref().ok().map(Vec::as_slice)),
         );
-        self.note(key, stored, None, None, started_at)
+        let stored = raw.ok().and_then(EncodedPayload::compress).map(|payload| {
+            let mut headers = HeaderMap::new();
+            for name in [
+                "thread-id",
+                "session-id",
+                "session_id",
+                "x-session-id",
+                "anthropic-beta",
+            ] {
+                for value in request_headers.get_all(name) {
+                    headers.append(name, value.clone());
+                }
+            }
+            StoredRequest::Responses(Box::new(EncodedResponsesRequest {
+                payload,
+                catalog_slug: catalog_slug.to_owned(),
+                routing: routing.cloned(),
+                headers,
+            }))
+        });
+        self.note(key, stored, request_bytes, None, None, started_at)
+    }
+
+    fn warmup_enabled(&self, provider_id: &str) -> bool {
+        self.definition(provider_id)
+            .and_then(crate::provider::ProviderDefinition::cache_warmup_policy)
+            .is_some_and(|policy| policy.enabled)
+    }
+
+    /// Drops a payload kept for this session while warmup was still enabled.
+    /// The fast path returns without scanning when nothing is retained.
+    fn retire_disabled(
+        &self,
+        provider_id: &str,
+        model: &str,
+        kind: WarmupKind,
+        session: Option<&str>,
+    ) {
+        let session = session.filter(|session| !session.is_empty());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.targets.is_empty() {
+            return;
+        }
+        let stale = state
+            .targets
+            .keys()
+            .filter(|key| {
+                let session_matches = match session {
+                    Some(session) => key.session == session,
+                    None => key.session.starts_with("anonymous:"),
+                };
+                key.provider_id == provider_id
+                    && key.model == model
+                    && key.kind == kind
+                    && session_matches
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in stale {
+            if let Some(target) = state.targets.remove(&key)
+                && let Some(abort) = target.abort
+            {
+                abort.abort();
+            }
+        }
     }
 
     fn note(
         self: &Arc<Self>,
         key: TargetKey,
-        request: StoredRequest,
+        request: Option<StoredRequest>,
+        request_bytes: usize,
         effort: Option<String>,
         transport: Option<AgyWarmupTransport>,
         started_at: Instant,
     ) -> Option<RealRequestGuard> {
-        let policy = self
-            .definition(&key.provider_id)
-            .and_then(crate::provider::ProviderDefinition::cache_warmup_policy);
-        let policy = policy.filter(|policy| policy.enabled);
-        // Serialization can touch a large request body, so keep it out of the
-        // shared warmup lock and skip it entirely when warmup is off.
-        let request_bytes = policy.as_ref().map_or(0, |_| serialized_len(&request));
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.retained.remove(&key);
         let previous = state.targets.remove(&key);
@@ -435,7 +544,12 @@ impl WarmupManager {
         if let Some(abort) = abort {
             abort.abort();
         }
-        let policy = policy?;
+        // Re-check under the lock: configuration may have changed while the
+        // payload was being compressed outside it.
+        let policy = self
+            .definition(&key.provider_id)
+            .and_then(crate::provider::ProviderDefinition::cache_warmup_policy)
+            .filter(|policy| policy.enabled)?;
         state.next_generation = state.next_generation.saturating_add(1);
         let generation = state.next_generation;
         state.next_touch = state.next_touch.saturating_add(1);
@@ -445,20 +559,23 @@ impl WarmupManager {
         let expires_at = started_at
             .checked_add(Duration::from_secs(policy.max_duration_seconds.max(1)))
             .unwrap_or(started_at);
+        let request = request.filter(|_| request_bytes <= MAX_REQUEST_BYTES);
+        let skipped_too_large = request.is_none();
+        let stored_bytes = request.as_ref().map_or(0, StoredRequest::stored_bytes);
         let mut target = WarmupTarget {
             kind: key.kind,
             transport,
-            request: Some(request),
+            stored_bytes,
+            request,
             effort,
             interval,
             next_due,
             expires_at,
             last_real_at_ms: unix_millis(),
             request_bytes,
-            stored_bytes: request_bytes,
-            skipped_too_large: false,
+            skipped_too_large,
             in_flight: false,
-            real_request_in_flight: true,
+            real_request_in_flight: !skipped_too_large,
             stopped_reason: None,
             active: false,
             last_run_at_ms: None,
@@ -468,9 +585,8 @@ impl WarmupManager {
             last_touch,
             abort: None,
         };
-        if request_bytes > MAX_REQUEST_BYTES {
+        if skipped_too_large {
             target.release_payload();
-            target.skipped_too_large = true;
             target.real_request_in_flight = false;
             target.last_error = Some(format!(
                 "request exceeds the {} MiB warmup limit",
@@ -682,7 +798,14 @@ impl WarmupManager {
 
     async fn execute_job(&self, executor: &GatewayExecutor, job: &WarmupJob) -> WarmupRunResult {
         if let StoredRequest::Responses(request) = &job.request {
-            let mut body = request.body.clone();
+            let Some((mut body, mut native_messages)) = request
+                .payload
+                .decode::<(Value, Option<(MessageRequest, Value)>)>()
+            else {
+                return WarmupRunResult::Failed(
+                    "stored warmup request could not be decoded".to_owned(),
+                );
+            };
             if let Some(Value::String(input)) = body.get("input") {
                 body["input"] =
                     serde_json::json!([{"type":"message","role":"user","content":input}]);
@@ -704,7 +827,6 @@ impl WarmupManager {
             {
                 body["tool_choice"] = serde_json::json!("none");
             }
-            let mut native_messages = request.native_messages.clone();
             if let Some((native, original)) = native_messages.as_mut() {
                 native.tool_choice = Some(serde_json::json!({"type":"none"}));
                 original["tool_choice"] = serde_json::json!({"type":"none"});
@@ -747,8 +869,12 @@ impl WarmupManager {
             return WarmupRunResult::Failed("provider is no longer available".to_owned());
         };
         let (stream, observation) = match (&job.request, job.kind) {
-            (StoredRequest::Claude(request), WarmupKind::ClaudeCode) => {
-                let mut replay = request.as_ref().clone();
+            (StoredRequest::Claude(payload), WarmupKind::ClaudeCode) => {
+                let Some(mut replay) = payload.decode::<MessageRequest>() else {
+                    return WarmupRunResult::Failed(
+                        "stored warmup request could not be decoded".to_owned(),
+                    );
+                };
                 replay.messages.push(Message {
                     role: "user".to_owned(),
                     content: vec![ContentBlock::Text {
@@ -767,16 +893,20 @@ impl WarmupManager {
                 let observation = record_provider_prefix(
                     &self.cache_shapes,
                     provider.id(),
-                    request.model.as_str(),
-                    request.model.as_str(),
+                    replay.model.as_str(),
+                    replay.model.as_str(),
                     None,
                     "cache-warmup",
                     CacheShape::from_anthropic(&replay),
                 );
                 (stream, observation)
             }
-            (StoredRequest::Agy(request), WarmupKind::Agy) => {
-                let mut replay = request.clone();
+            (StoredRequest::Agy(payload), WarmupKind::Agy) => {
+                let Some(mut replay) = payload.decode::<Value>() else {
+                    return WarmupRunResult::Failed(
+                        "stored warmup request could not be decoded".to_owned(),
+                    );
+                };
                 let has_wrapped_request = replay.get("request").is_some_and(Value::is_object);
                 let contents = if has_wrapped_request {
                     replay["request"].get_mut("contents")
@@ -1220,28 +1350,10 @@ fn evict_oldest(state: &mut WarmupState) {
     }
 }
 
-fn serialized_len(request: &StoredRequest) -> usize {
-    let value = match request {
-        StoredRequest::Claude(request) => serde_json::to_vec(request),
-        StoredRequest::Agy(request) => serde_json::to_vec(request),
-        StoredRequest::Responses(request) => {
-            serde_json::to_vec(&(&request.body, &request.native_messages))
-        }
-    };
-    value.map_or(MAX_REQUEST_BYTES.saturating_add(1), |bytes| bytes.len())
-}
-
-fn session_key(session: Option<&str>, request: &StoredRequest) -> String {
+fn session_key(session: Option<&str>, serialized: Option<&[u8]>) -> String {
     if let Some(session) = session.filter(|session| !session.is_empty()) {
         return session.to_owned();
     }
-    let serialized = match request {
-        StoredRequest::Claude(request) => serde_json::to_vec(request),
-        StoredRequest::Agy(request) => serde_json::to_vec(request),
-        StoredRequest::Responses(request) => {
-            serde_json::to_vec(&(&request.body, &request.native_messages))
-        }
-    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     serialized.unwrap_or_default().hash(&mut hasher);
     format!("anonymous:{:016x}", hasher.finish())

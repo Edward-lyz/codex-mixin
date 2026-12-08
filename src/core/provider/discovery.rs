@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use reqwest::Client;
@@ -95,15 +95,28 @@ pub fn official_models_from_catalog(
 
 // Keep one raw response per provider, bounded for small gateway hosts. Matching
 // the resolved headers also invalidates env-based credentials without logging them.
-const MAX_MODEL_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_MODEL_CACHE_ENTRIES: usize = 16;
+// Bodies are zstd-compressed: a JSON model list shrinks about 8-10x, so this
+// 1 MiB cache holds the same catalogs the old 8 MiB of strings did.
+const MAX_MODEL_CACHE_BYTES: usize = 1024 * 1024;
+const MAX_MODEL_CACHE_ENTRIES: usize = 8;
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone)]
 struct ModelsHttpCache {
     url: reqwest::Url,
     headers: reqwest::header::HeaderMap,
     etag: Option<reqwest::header::HeaderValue>,
     modified: Option<reqwest::header::HeaderValue>,
-    body: String,
+    /// zstd-compressed JSON body.
+    body: Vec<u8>,
+    fetched_at: Instant,
+}
+
+impl ModelsHttpCache {
+    fn body_json(&self) -> anyhow::Result<String> {
+        let raw = zstd::decode_all(self.body.as_slice())
+            .context("decode cached provider model catalog")?;
+        String::from_utf8(raw).context("cached provider model catalog is not UTF-8")
+    }
 }
 static MODELS_HTTP_CACHE: OnceLock<Mutex<HashMap<String, ModelsHttpCache>>> = OnceLock::new();
 
@@ -148,7 +161,16 @@ struct FoundationModelSummary {
     input_modalities: Vec<String>,
 }
 
-pub async fn discover_provider_models(
+pub fn discover_provider_models<'a>(
+    client: &'a Client,
+    definition: &'a ProviderDefinition,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<Vec<ProviderModel>>> + Send + 'a>,
+> {
+    Box::pin(discover_provider_models_inner(client, definition))
+}
+
+async fn discover_provider_models_inner(
     client: &Client,
     definition: &ProviderDefinition,
 ) -> anyhow::Result<Vec<ProviderModel>> {
@@ -481,7 +503,11 @@ async fn fetch_openai_catalog(
             .map_err(|_| anyhow::anyhow!("models HTTP cache lock poisoned"))?;
         entries
             .get(provider.id())
-            .filter(|entry| entry.url == request_url && entry.headers == request_headers)
+            .filter(|entry| {
+                entry.url == request_url
+                    && entry.headers == request_headers
+                    && entry.fetched_at.elapsed() < MODEL_CACHE_TTL
+            })
             .cloned()
     };
     if let Some(entry) = &cached {
@@ -507,7 +533,7 @@ async fn fetch_openai_catalog(
             status = 304,
             "provider catalog unchanged; cached body reused"
         );
-        entry.body
+        entry.body_json()?
     } else {
         let body = response.text().await?;
         if !status.is_success() {
@@ -537,9 +563,12 @@ async fn fetch_openai_catalog(
             .lock()
             .map_err(|_| anyhow::anyhow!("models HTTP cache lock poisoned"))?;
         entries.remove(provider.id());
+        let compressed = zstd::encode_all(body.as_bytes(), 1)
+            .ok()
+            .filter(|body| body.len() <= MAX_MODEL_CACHE_BYTES);
         if !no_store
-            && body.len() <= MAX_MODEL_CACHE_BYTES
             && (etag.is_some() || modified.is_some())
+            && let Some(body) = compressed
         {
             if entries.len() >= MAX_MODEL_CACHE_ENTRIES
                 || entries
@@ -559,6 +588,7 @@ async fn fetch_openai_catalog(
                     etag,
                     modified,
                     body,
+                    fetched_at: Instant::now(),
                 },
             );
         }

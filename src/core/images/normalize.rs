@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use crate::error::GatewayError;
@@ -16,8 +17,11 @@ const MAX_VISION_DIM: u32 = 1568;
 const FALLBACK_VISION_DIM: u32 = 768;
 const MAX_DECODE_PIXELS: u64 = 50_000_000;
 const MAX_CONCURRENT_IMAGE_NORMALIZATIONS: usize = 2;
-const MAX_IMAGE_CACHE_ENTRIES: usize = 64;
-const MAX_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 16;
+const MAX_IMAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Vision images are only reused by the next few turns; keeping them pinned
+/// through an idle gateway wastes the largest part of this cache.
+const IMAGE_CACHE_TTL: Duration = Duration::from_secs(180);
 const TOOL_IMAGE_PLACEHOLDER: &str = "[tool image omitted from replay to preserve prompt cache]";
 
 static IMAGE_NORMALIZATION_PERMITS: Semaphore =
@@ -47,21 +51,29 @@ struct ImageCacheKey {
 struct ImageCacheEntry {
     normalized: Option<String>,
     bytes: usize,
-    last_used: u64,
+    last_used: Instant,
 }
 
 #[derive(Default)]
 struct ImageNormCache {
     entries: HashMap<ImageCacheKey, ImageCacheEntry>,
     total_bytes: usize,
-    clock: u64,
 }
 
 impl ImageNormCache {
     fn get(&mut self, key: &ImageCacheKey) -> Option<Option<String>> {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.last_used.elapsed() > IMAGE_CACHE_TTL)
+        {
+            if let Some(expired) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(expired.bytes);
+            }
+            return None;
+        }
         let entry = self.entries.get_mut(key)?;
-        self.clock = self.clock.wrapping_add(1);
-        entry.last_used = self.clock;
+        entry.last_used = Instant::now();
         Some(entry.normalized.clone())
     }
 
@@ -70,6 +82,7 @@ impl ImageNormCache {
         if entry_bytes > MAX_IMAGE_CACHE_BYTES {
             return;
         }
+        self.evict_expired();
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
         }
@@ -89,16 +102,30 @@ impl ImageNormCache {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
             }
         }
-        self.clock = self.clock.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             key,
             ImageCacheEntry {
                 normalized,
                 bytes: entry_bytes,
-                last_used: self.clock,
+                last_used: Instant::now(),
             },
         );
+    }
+
+    fn evict_expired(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.last_used) > IMAGE_CACHE_TTL)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in expired {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+        }
     }
 }
 

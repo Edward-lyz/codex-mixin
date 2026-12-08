@@ -28,18 +28,30 @@ pub(crate) const LEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Polling interval while the lease is held by another turn.
 pub(crate) const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Upper bound on in-memory persona anchors. Without it a long-running gateway
+/// keeps one instruction string per session forever; evicting only costs a
+/// re-anchor (and a possible fork) on the next request for that session.
+const MAX_SESSION_ANCHORS: usize = 256;
+
 pub struct ContextEngine {
     store: Mutex<Store>,
     lease_directory: PathBuf,
     settings: crate::config::ContextSettings,
-    /// Instructions text that owns a raw session key, keyed by that key.
+    /// Instructions text that owns a raw session key, keyed by that key along
+    /// with a monotonic last-use counter for LRU eviction at `MAX_SESSION_ANCHORS`.
     ///
     /// One client session id can carry several personas (a title request, an
     /// auto-review call). The first persona anchors the raw key; any other one
     /// forks onto its own key so it cannot take the main turn's lease or
     /// overwrite its view. Anchors live in memory: a restart re-anchors on the
     /// next arrival, and the continuation check migrates them back.
-    anchors: Mutex<HashMap<String, String>>,
+    anchors: Mutex<AnchorTable>,
+}
+
+#[derive(Default)]
+struct AnchorTable {
+    next_seq: u64,
+    entries: HashMap<String, (String, u64)>,
 }
 
 /// The OS releases the session lock on drop, cancellation, or process exit.
@@ -66,7 +78,7 @@ impl ContextEngine {
             store: Mutex::new(store),
             lease_directory,
             settings,
-            anchors: Mutex::new(HashMap::new()),
+            anchors: Mutex::new(AnchorTable::default()),
         })
     }
 
@@ -182,9 +194,11 @@ impl ContextEngine {
         let persona = persona_fingerprint(instructions);
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
-        match anchors.get(base) {
+        let continues = history_len > 0 && divergence == history_len;
+        let replays = !continues && history_len > 0 && items.len() > history_len && !drops_summary;
+        match anchors.entries.get(base).map(|(anchor, _)| anchor.as_str()) {
             None => {
-                if history_len > 0 && (divergence == 0 || drops_summary) {
+                if history_len > 0 && !continues && !replays {
                     let forked = forked_session(base, &persona);
                     tracing::info!(
                         session = %session_display_name(base),
@@ -193,16 +207,16 @@ impl ContextEngine {
                     );
                     return Ok(forked);
                 }
-                anchors.insert(base.to_owned(), persona);
+                Self::remember_anchor(&mut anchors, base, persona);
                 Ok(base.to_owned())
             }
-            Some(anchor) if *anchor == persona => Ok(base.to_owned()),
+            Some(anchor) if anchor == persona => {
+                Self::touch_anchor(&mut anchors, base);
+                Ok(base.to_owned())
+            }
             Some(_) => {
-                let continues = history_len > 0 && divergence == history_len;
-                let replays =
-                    !continues && history_len > 0 && items.len() > history_len && !drops_summary;
                 if continues || replays {
-                    anchors.insert(base.to_owned(), persona);
+                    Self::remember_anchor(&mut anchors, base, persona);
                     return Ok(base.to_owned());
                 }
                 let forked = forked_session(base, &persona);
@@ -216,6 +230,31 @@ impl ContextEngine {
         }
     }
 
+    fn touch_anchor(anchors: &mut AnchorTable, base: &str) {
+        anchors.next_seq = anchors.next_seq.wrapping_add(1);
+        let seq = anchors.next_seq;
+        if let Some((_, last_used)) = anchors.entries.get_mut(base) {
+            *last_used = seq;
+        }
+    }
+
+    /// Records a persona anchor, evicting the least-recently-used one at the cap.
+    fn remember_anchor(anchors: &mut AnchorTable, base: &str, persona: String) {
+        anchors.next_seq = anchors.next_seq.wrapping_add(1);
+        let seq = anchors.next_seq;
+        if anchors.entries.len() >= MAX_SESSION_ANCHORS
+            && !anchors.entries.contains_key(base)
+            && let Some(evicted) = anchors
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| key.clone())
+        {
+            anchors.entries.remove(&evicted);
+        }
+        anchors.entries.insert(base.to_owned(), (persona, seq));
+    }
+
     /// Longest common prefix between the archived history and the incoming
     /// items, the archived length, and whether divergence discards a summary.
     fn history_shape(&self, key: &str, items: &[Value]) -> Result<(usize, usize, bool)> {
@@ -225,7 +264,7 @@ impl ContextEngine {
         Ok((history_len, divergence, drops_summary))
     }
 
-    fn lock_anchors(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, String>>> {
+    fn lock_anchors(&self) -> Result<std::sync::MutexGuard<'_, AnchorTable>> {
         self.anchors
             .lock()
             .map_err(|_| anyhow!("context anchor lock is poisoned"))

@@ -116,7 +116,7 @@ pub(crate) async fn headers_at(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    headers_checked(path, AccountExpectation::Any, cache).await
+    headers_checked(path.to_owned(), AccountExpectation::Any, cache).await
 }
 
 /// Headers for an instance whose binding names no ChatGPT account.
@@ -128,7 +128,7 @@ pub(crate) async fn headers_unbound(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    headers_checked(path, AccountExpectation::None, cache).await
+    headers_checked(path.to_owned(), AccountExpectation::None, cache).await
 }
 
 /// Account identity a caller is willing to spend from.
@@ -196,11 +196,10 @@ async fn read_owned_document(path: &Path) -> anyhow::Result<Option<Value>> {
 }
 
 async fn headers_checked(
-    path: &Path,
+    path: PathBuf,
     expectation: AccountExpectation<'_>,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    let path = path.to_owned();
     let modified = match tokio::fs::metadata(&path).await {
         Ok(metadata) => Some((metadata.modified()?, metadata.len())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -259,7 +258,12 @@ pub(crate) async fn headers_for_account(
     account_id: &str,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    headers_checked(path, AccountExpectation::Exact(account_id), cache).await
+    headers_checked(
+        path.to_owned(),
+        AccountExpectation::Exact(account_id),
+        cache,
+    )
+    .await
 }
 
 fn expires_within(document: &Value, seconds: i64) -> bool {
@@ -480,26 +484,33 @@ pub(crate) fn official_client() -> anyhow::Result<reqwest::Client> {
     )
 }
 
-pub(crate) async fn fetch_openai_account_resource_with_client(
-    client: &reqwest::Client,
-    definition: &crate::provider::ProviderDefinition,
+pub(crate) fn fetch_openai_account_resource_with_client<'a>(
+    client: &'a reqwest::Client,
+    definition: &'a crate::provider::ProviderDefinition,
     models: bool,
-) -> anyhow::Result<Value> {
-    let cache = Mutex::new(None);
-    let (authorization, account) = match definition.oauth.as_ref() {
-        Some(binding) => {
-            let path = binding.path(&definition.id);
-            match binding.account_id.as_deref() {
-                Some(account_id) => headers_for_account(&path, account_id, &cache).await?,
-                None => headers_unbound(&path, &cache).await?,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send + 'a>> {
+    Box::pin(async move {
+        let (authorization, account) = {
+            let cache: Mutex<Option<CachedOfficialAuth>> = Mutex::new(None);
+            match definition.oauth.as_ref() {
+                Some(binding) => {
+                    let path = binding.path(&definition.id);
+                    match binding.account_id.as_deref() {
+                        Some(account_id) => {
+                            headers_checked(path, AccountExpectation::Exact(account_id), &cache)
+                                .await?
+                        }
+                        None => headers_checked(path, AccountExpectation::None, &cache).await?,
+                    }
+                }
+                None => {
+                    let path = crate::platform::oauth::account_oauth_path(&definition.id);
+                    headers_checked(path, AccountExpectation::Any, &cache).await?
+                }
             }
-        }
-        None => {
-            let path = crate::platform::oauth::account_oauth_path(&definition.id);
-            headers_at(&path, &cache).await?
-        }
-    };
-    fetch_with_headers(client, authorization, account, models).await
+        };
+        fetch_with_headers(client, authorization, account, models).await
+    })
 }
 
 async fn fetch_with_headers(

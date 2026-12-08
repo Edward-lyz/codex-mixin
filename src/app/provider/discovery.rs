@@ -159,20 +159,23 @@ pub async fn refresh_provider_models(id: &str) -> anyhow::Result<ProviderRefresh
     // keeps the plain client it was built with. Building the ECH client inside
     // this future keeps a construction failure on the same recorded
     // refresh-failure path as a failed catalog request.
-    let discovery = async {
-        if provider.preset_id.as_deref() == Some("openai") {
+    let discovery_base_client = client.clone();
+    let discovery_provider = provider.clone();
+    let discovery = async move {
+        if discovery_provider.preset_id.as_deref() == Some("openai") {
             let catalog =
-                crate::application::ech::fetch_openai_account_resource(&provider, true).await?;
+                crate::application::ech::fetch_openai_account_resource(&discovery_provider, true)
+                    .await?;
             return crate::provider::official_models_from_catalog(&catalog);
         }
         let discovery_client = crate::ech::provider_http_client(
-            &client,
-            &reqwest::Url::parse(&provider.base_url)?,
+            &discovery_base_client,
+            &reqwest::Url::parse(&discovery_provider.base_url)?,
             Duration::from_secs(30),
-            Some(&provider.id),
+            Some(&discovery_provider.id),
         )
         .await?;
-        discover_provider_models(&discovery_client, &provider).await
+        discover_provider_models(&discovery_client, &discovery_provider).await
     };
     let (models, discovered_quota) = tokio::join!(discovery, quota_probe);
     let discovered_quota = match discovered_quota {

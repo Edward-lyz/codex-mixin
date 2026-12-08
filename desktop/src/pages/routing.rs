@@ -213,7 +213,6 @@ fn format_minute(minute: u64) -> String {
 }
 
 impl RoutingPage {
-    #[cfg(target_os = "macos")]
     pub fn has_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.dirty)
     }

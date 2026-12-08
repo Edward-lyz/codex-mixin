@@ -103,12 +103,16 @@ impl ProviderCapabilities {
             .collect())
     }
 
-    pub async fn probe_provider(
+    pub fn probe_provider<'a>(
         client: Client,
-        provider: &ProviderDefinition,
-        models: &[ProviderModel],
-    ) -> anyhow::Result<ProviderProbeSummary> {
-        Self::probe_provider_with_progress(client, provider, models, None).await
+        provider: &'a ProviderDefinition,
+        models: &'a [ProviderModel],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<ProviderProbeSummary>> + Send + 'a>,
+    > {
+        Box::pin(Self::probe_provider_with_progress(
+            client, provider, models, None,
+        ))
     }
 
     pub async fn probe_provider_with_progress(
@@ -141,8 +145,9 @@ impl ProviderCapabilities {
         let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let supported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let indeterminate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let total = models.len();
-        let mut results = stream::iter(models.iter().map(|model| {
+        let model_ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+        let total = model_ids.len();
+        let mut results = stream::iter(model_ids.into_iter().map(|model_id| {
             let client = client.clone();
             let runtime = Arc::clone(&runtime);
             let native_headers = native_headers.clone();
@@ -151,7 +156,6 @@ impl ProviderCapabilities {
             let supported = Arc::clone(&supported);
             let indeterminate = Arc::clone(&indeterminate);
             let progress = progress.clone();
-            let model_id = model.id.clone();
             async move {
                 let result = probe::probe_model(
                     &client,
