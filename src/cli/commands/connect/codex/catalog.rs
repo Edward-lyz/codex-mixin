@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item};
 
-use codex_mixin::anthropic::ModelInfo;
 use codex_mixin::catalog::{
     apply_auto_review_override, apply_official_context_overrides, apply_web_search_capabilities,
     codex_catalog_from_models_with_metadata, codex_oauth_proxy_catalog, load_template_catalog,
     migrate_managed_model_metadata, refresh_managed_oauth_catalog,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config};
-use codex_mixin::provider::{MetadataResolver, auxiliary_auto_review_slug};
+use codex_mixin::provider::{auxiliary_auto_review_slug, catalog_model_slug};
 use codex_mixin::server::AppState;
 use codex_mixin::web_search::WebSearchCapabilities;
 
@@ -53,13 +53,30 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         )?;
     }
     let metadata = load_model_metadata_resolver().await?;
-    let catalog = generated_codex_catalog(
-        &models,
-        gateway_config.default_context_window,
-        template.as_ref(),
-        &metadata,
-        oauth_proxy,
-    );
+    let mut catalog = if oauth_proxy {
+        codex_oauth_proxy_catalog(
+            &models,
+            gateway_config.default_context_window,
+            template.as_ref(),
+            &metadata,
+            None,
+        )
+    } else {
+        codex_catalog_from_models_with_metadata(
+            &models,
+            gateway_config.default_context_window,
+            template.as_ref(),
+            &metadata,
+        )
+    };
+    if oauth_proxy {
+        apply_default_account_model_visibility(
+            &mut catalog,
+            gateway_config
+                .default_openai_provider()
+                .map(|provider| provider.id.as_str()),
+        )?;
+    }
     let supported_models =
         WebSearchCapabilities::from_default_path(&gateway_config)?.supported_model_ids();
     let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
@@ -129,19 +146,38 @@ pub(in crate::cli) fn managed_catalog_settings(
     Ok(Some((oauth_proxy, catalog_path)))
 }
 
-/// Build the managed Codex catalog for the selected install mode.
-pub(in crate::cli) fn generated_codex_catalog(
-    models: &[ModelInfo],
-    default_context_window: u64,
-    template: Option<&serde_json::Value>,
-    metadata: &MetadataResolver,
-    oauth_proxy: bool,
-) -> serde_json::Value {
-    if oauth_proxy {
-        codex_oauth_proxy_catalog(models, default_context_window, template, metadata, None)
-    } else {
-        codex_catalog_from_models_with_metadata(models, default_context_window, template, metadata)
+pub(in crate::cli) fn apply_default_account_model_visibility(
+    catalog: &mut Value,
+    default_openai_provider_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(provider_id) = default_openai_provider_id else {
+        return Ok(());
+    };
+    let models = catalog["models"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("managed Codex catalog has no models array"))?;
+    let visible_native_slugs = models
+        .iter()
+        .filter(|model| !is_managed_catalog_model(model) && model["visibility"] == "list")
+        .filter_map(|model| model["slug"].as_str().map(str::to_owned))
+        .collect::<HashSet<_>>();
+    for model in models
+        .iter_mut()
+        .filter(|model| is_managed_catalog_model(model))
+    {
+        if let Some(upstream_id) = model["codex_mixin_upstream_model"].as_str()
+            && model["slug"].as_str() == Some(catalog_model_slug(upstream_id, provider_id).as_str())
+        {
+            // Keep existing alias references valid while offering only the
+            // native row for the same account and model.
+            model["visibility"] = json!(if visible_native_slugs.contains(upstream_id) {
+                "hide"
+            } else {
+                "list"
+            });
+        }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +259,7 @@ pub(in crate::cli) fn refresh_managed_codex_catalog_with_capabilities(
     config_path: &Path,
     supported_web_search_models: Option<&HashSet<String>>,
     auto_review_slug: Option<&str>,
+    default_openai_provider_id: Option<&str>,
 ) -> anyhow::Result<bool> {
     refresh_managed_codex_catalog_with_source(
         config_path,
@@ -230,6 +267,7 @@ pub(in crate::cli) fn refresh_managed_codex_catalog_with_capabilities(
         supported_web_search_models,
         auto_review_slug,
         None,
+        default_openai_provider_id,
     )
 }
 
@@ -239,6 +277,7 @@ pub(in crate::cli) fn refresh_managed_codex_catalog_from_official(
     supported_web_search_models: Option<&HashSet<String>>,
     auto_review_slug: Option<&str>,
     official_contexts: &BTreeMap<String, u64>,
+    default_openai_provider_id: Option<&str>,
 ) -> anyhow::Result<bool> {
     refresh_managed_codex_catalog_with_source(
         config_path,
@@ -246,6 +285,7 @@ pub(in crate::cli) fn refresh_managed_codex_catalog_from_official(
         supported_web_search_models,
         auto_review_slug,
         Some(official_contexts),
+        default_openai_provider_id,
     )
 }
 
@@ -255,6 +295,7 @@ fn refresh_managed_codex_catalog_with_source(
     supported_web_search_models: Option<&HashSet<String>>,
     auto_review_slug: Option<&str>,
     official_contexts: Option<&BTreeMap<String, u64>>,
+    default_openai_provider_id: Option<&str>,
 ) -> anyhow::Result<bool> {
     let config_path = absolute_path(config_path.to_path_buf())?;
     if !config_path.exists() {
@@ -294,6 +335,9 @@ fn refresh_managed_codex_catalog_with_source(
     } else {
         managed_catalog
     };
+    if oauth_proxy {
+        apply_default_account_model_visibility(&mut refreshed, default_openai_provider_id)?;
+    }
     if let Some(supported_web_search_models) = supported_web_search_models {
         apply_web_search_capabilities(&mut refreshed, supported_web_search_models)?;
     }
@@ -389,6 +433,9 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
         supported_web_search_models,
         auto_review_slug.as_deref(),
         &stored_config.official_model_contexts,
+        gateway_config
+            .default_openai_provider()
+            .map(|provider| provider.id.as_str()),
     )
 }
 

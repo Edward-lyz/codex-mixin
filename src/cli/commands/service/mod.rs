@@ -1001,6 +1001,9 @@ pub(in crate::cli) async fn start(
     config = codex_mixin::application::lifecycle::reload_for_listener(actual_bind)?;
     let supported_models = WebSearchCapabilities::from_default_path(&config)?.supported_model_ids();
     let auto_review_slug = codex_mixin::provider::auxiliary_auto_review_slug(&config.providers);
+    let default_openai_provider_id = config
+        .default_openai_provider()
+        .map(|provider| provider.id.clone());
     let stop_provider_model_refresh = Arc::new(AtomicBool::new(false));
     let refresh_stop = Arc::clone(&stop_provider_model_refresh);
     let (reload_sender, mut reload_receiver) = tokio::sync::watch::channel(0_u64);
@@ -1062,21 +1065,18 @@ pub(in crate::cli) async fn start(
             );
             let catalog_path = capabilities_config_path.clone();
             let refresh_result = tokio::task::spawn_blocking(move || {
-                GatewayConfig::from_stored_config()
-                    .and_then(|current| {
-                        let capabilities = WebSearchCapabilities::from_default_path(&current)?;
-                        Ok((
-                            capabilities.supported_model_ids(),
-                            codex_mixin::provider::auxiliary_auto_review_slug(&current.providers),
-                        ))
-                    })
-                    .and_then(|(supported_models, auto_review_slug)| {
-                        refresh_managed_codex_catalog_with_capabilities(
-                            &catalog_path,
-                            Some(&supported_models),
-                            auto_review_slug.as_deref(),
-                        )
-                    })
+                let current = GatewayConfig::from_stored_config()?;
+                let capabilities = WebSearchCapabilities::from_default_path(&current)?;
+                let auto_review_slug =
+                    codex_mixin::provider::auxiliary_auto_review_slug(&current.providers);
+                refresh_managed_codex_catalog_with_capabilities(
+                    &catalog_path,
+                    Some(&capabilities.supported_model_ids()),
+                    auto_review_slug.as_deref(),
+                    current
+                        .default_openai_provider()
+                        .map(|provider| provider.id.as_str()),
+                )
             })
             .await
             .context("join periodic Codex catalog refresh")
@@ -1147,6 +1147,7 @@ pub(in crate::cli) async fn start(
                 &startup_config_path,
                 Some(&supported_models),
                 auto_review_slug.as_deref(),
+                default_openai_provider_id.as_deref(),
             ) {
                 Ok(changed) => log_codex_catalog_refresh(
                     &startup_config_path,

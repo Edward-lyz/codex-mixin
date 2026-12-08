@@ -15,7 +15,9 @@ use crate::cli::commands::providers::official_models::{
 use crate::cli::metadata::load_model_metadata_resolver;
 use crate::cli::runtime::effective_gateway_bind;
 use codex_mixin::application::provider::normalize_base_url;
-use codex_mixin::catalog::apply_auto_review_override;
+use codex_mixin::catalog::{
+    apply_auto_review_override, codex_catalog_from_models_with_metadata, codex_oauth_proxy_catalog,
+};
 use codex_mixin::provider::auxiliary_auto_review_slug;
 
 #[derive(Debug, Args)]
@@ -122,13 +124,29 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     }
     crate::cli::progress_step("Loading model metadata");
     let metadata = load_model_metadata_resolver().await?;
-    let mut catalog = generated_codex_catalog(
-        &models,
-        gateway_config.default_context_window,
-        template.as_ref(),
-        &metadata,
-        codex_oauth_proxy,
-    );
+    let mut catalog = if codex_oauth_proxy {
+        let mut catalog = codex_oauth_proxy_catalog(
+            &models,
+            gateway_config.default_context_window,
+            template.as_ref(),
+            &metadata,
+            None,
+        );
+        apply_default_account_model_visibility(
+            &mut catalog,
+            gateway_config
+                .default_openai_provider()
+                .map(|provider| provider.id.as_str()),
+        )?;
+        catalog
+    } else {
+        codex_catalog_from_models_with_metadata(
+            &models,
+            gateway_config.default_context_window,
+            template.as_ref(),
+            &metadata,
+        )
+    };
     apply_auto_review_override(
         &mut catalog,
         auxiliary_auto_review_slug(&gateway_config.providers).as_deref(),
