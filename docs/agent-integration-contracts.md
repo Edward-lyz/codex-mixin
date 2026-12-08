@@ -68,6 +68,8 @@ Older pending Cindy connections used an import ID longer than Cindy accepts. Con
 
 Antigravity uses gateway authentication while connected. Restart after disconnecting to resume the previous settings and Google sign-in. Organization policy and `AGY_LLM_GATEWAY_*` environment variables can take precedence over user settings. An `agy` process started without its own gateway can inherit the shared desktop settings. [Google Enterprise Gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
 
+For a connected AGY CLI, run `codex-mixin agent model agy --json` to see the managed model and its saved effort. Run `codex-mixin agent model agy --effort high` to save an effort for that model, then start a new AGY session. AGY accepts `low`, `medium`, `high`, `xhigh`, and `max`. To override the saved effort for one session, run `codex-mixin agent run agy -- --effort low`.
+
 ## Vendor-native model management
 
 Cursor CLI (`cursor`), Copilot CLI (`copilot`) and Devin (`devin`) do not expose a verified general custom-backend endpoint. Their supported capability is explicitly `native_models`, using the vendor's account and model IDs. No gateway readiness, selected gateway model or client credential is required. Native files are `~/.cursor/cli-config.json`, `~/.copilot/settings.json`, and `$XDG_CONFIG_HOME/devin/config.json` (default `~/.config/devin/config.json`); Devin uses `%APPDATA%/devin/config.json` on Windows. Connecting captures the existing vendor-native model in a real undo journal. If no native model is configured, explicitly select one first; empty marker journals never count as managed.

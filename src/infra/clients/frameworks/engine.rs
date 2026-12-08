@@ -396,14 +396,34 @@ pub(super) fn apply(manifest: &Path, patches: Vec<Patch>) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A field the agent rewrites during normal use. Ignore it in drift checks.
-fn is_free(field: &Field, free: &[&[&str]]) -> bool {
+/// Fields changed during normal use do not invalidate the undo journal.
+fn is_free(field: &Field, current: Option<&Value>, free: &[&[&str]]) -> bool {
     free.iter().any(|path| {
-        field
+        if field
             .path
             .iter()
             .map(String::as_str)
             .eq(path.iter().copied())
+        {
+            return true;
+        }
+        // A journal can own an object whose individual child is editable.
+        // Match the declared parent path before comparing the other children.
+        if let Some((&child, parent)) = path.split_last()
+            && parent.len() == field.path.len()
+            && parent.contains(&"*")
+            && parent
+                .iter()
+                .zip(&field.path)
+                .all(|(&segment, actual)| segment == "*" || segment == actual)
+            && let Some(mut current) = current.and_then(Value::as_object).cloned()
+            && let Some(mut applied) = field.applied_value().and_then(Value::as_object).cloned()
+        {
+            current.remove(child);
+            applied.remove(child);
+            return current == applied;
+        }
+        false
     })
 }
 
@@ -429,10 +449,10 @@ pub(super) fn is_managed_except(manifest: &Path, free: &[&[&str]]) -> anyhow::Re
     for entry in journal.entries {
         let value = read_config(&entry.path, entry.format)?;
         anyhow::ensure!(
-            entry
-                .fields
-                .iter()
-                .all(|f| is_free(f, free) || get(&value, &f.path) == f.applied_value()),
+            entry.fields.iter().all(|field| {
+                let current = get(&value, &field.path);
+                current == field.applied_value() || is_free(field, current, free)
+            }),
             "managed fields changed or installation was interrupted at {}; disconnect to inspect recovery",
             entry.path.display()
         );
@@ -470,10 +490,12 @@ fn plan_removal<'a>(
             // The saved document distinguishes absent fields from explicit nulls
             // even for journals that serialized both as `"before": null`.
             let original = parse(entry.original.as_deref(), entry.format)?;
-            for field in entry.fields.iter().filter(|f| !is_free(f, free)) {
+            for field in &entry.fields {
                 let actual = get(&value, &field.path);
                 anyhow::ensure!(
-                    actual == field.applied_value() || actual == get(&original, &field.path),
+                    actual == field.applied_value()
+                        || actual == get(&original, &field.path)
+                        || is_free(field, actual, free),
                     "refusing to overwrite edited managed field in {}",
                     entry.path.display()
                 );
@@ -482,7 +504,7 @@ fn plan_removal<'a>(
                 // agy allows native models while connected. Keep that choice.
                 // Desktop gateway selections belong to its temporary catalog.
                 if field.path == ["model"]
-                    && is_free(field, free)
+                    && is_free(field, get(&value, &field.path), free)
                     && !get(&value, &field.path).is_some_and(names_mixin_model)
                 {
                     continue;
