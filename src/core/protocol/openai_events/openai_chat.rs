@@ -143,9 +143,9 @@ where
                 yield Ok(combined);
             }
         }
-        if !decoder.remaining().is_empty() || !finished && !state.tools.is_empty() {
+        if !decoder.remaining().is_empty() || !finished {
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
-            if let Some(failed) = state.emit_failed("Chat stream ended before tool calls or SSE data finished") {
+            if let Some(failed) = state.emit_failed("Chat stream ended before a finish reason or [DONE]") {
                 yield Ok(failed);
             }
             return;
