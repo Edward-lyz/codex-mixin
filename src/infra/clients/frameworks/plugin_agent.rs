@@ -2,7 +2,7 @@
 //! framework patch journal (`engine`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, ensure};
 use serde_json::{Map, Value, json};
@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use crate::clients::IntegrationStatus;
 use crate::plugin::{
     AgentConfigFormat, AgentConfigRoot, AgentFieldPatchSpec, AgentFilePatchSpec,
-    AgentTemplateCapability, RenderedAgentPatches, validate_agent_file_patch,
-    validate_agent_launch_env, validate_plugin_id,
+    AgentTemplateCapability, RenderedAgentPatches, is_protected_home_entry,
+    validate_agent_file_patch, validate_agent_launch_env, validate_plugin_id,
 };
 use crate::provider::ProviderProtocol;
 
@@ -42,7 +42,9 @@ pub fn status(cap: &AgentTemplateCapability, manifest: &Path) -> anyhow::Result<
         .map(|path| path.iter().map(String::as_str).collect())
         .collect();
     let free_refs: Vec<&[&str]> = free_owned.iter().map(Vec::as_slice).collect();
-    let state = match engine::is_managed_except(manifest, &free_refs) {
+    let state = match validate_journal_entries(manifest)
+        .and_then(|()| engine::is_managed_except(manifest, &free_refs))
+    {
         Ok(true) => "managed",
         Ok(false) => "unmanaged",
         Err(error) => {
@@ -158,9 +160,7 @@ pub fn install_rendered(
 
     let mut patches = Vec::with_capacity(rendered.files.len() + 1);
     for file in &rendered.files {
-        validate_agent_file_patch(file)?;
-        let root = resolve_root(file.root, file.root_env.as_deref())?;
-        let path = root.join(&file.relative_path);
+        let path = resolve_and_validate_target(file, manifest)?;
         let format = map_format(file.format);
         let mut fields = Vec::with_capacity(file.fields.len());
         for field in &file.fields {
@@ -213,6 +213,7 @@ pub fn install_rendered(
 }
 
 pub fn remove(cap: &AgentTemplateCapability, manifest: &Path) -> anyhow::Result<()> {
+    validate_journal_entries(manifest)?;
     let free_owned: Vec<Vec<&str>> = cap
         .free_fields
         .iter()
@@ -252,6 +253,147 @@ pub fn launch_environment(
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok((env_map, model))
+}
+
+fn resolve_canonical_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut existing = Some(path);
+    let mut suffix = Vec::new();
+    while let Some(cur) = existing {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut base = std::fs::canonicalize(cur)
+                    .with_context(|| format!("canonicalize {}", cur.display()))?;
+                for part in suffix.into_iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur
+                    .file_name()
+                    .with_context(|| format!("missing filename component in {}", cur.display()))?;
+                suffix.push(name.to_os_string());
+                existing = cur.parent();
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", cur.display()));
+            }
+        }
+    }
+    anyhow::bail!("path has no existing ancestor: {}", path.display())
+}
+
+fn validate_protected_target(
+    resolved_target: &Path,
+    home: &Path,
+    sanctioned: &[&Path],
+    manifest: &Path,
+) -> anyhow::Result<()> {
+    if let Ok(rel_home) = resolved_target.strip_prefix(home)
+        && let Some(Component::Normal(first)) = rel_home.components().next()
+        && first.to_str().is_some_and(is_protected_home_entry)
+    {
+        anyhow::bail!(
+            "plugin agent target points to protected path: {}",
+            resolved_target.display()
+        );
+    }
+    let config_path =
+        resolve_canonical_path(&std::path::absolute(crate::config::stored_config_path())?)?;
+    let mut config_key_path = config_path.as_os_str().to_os_string();
+    config_key_path.push(".key");
+    let config_key_path = PathBuf::from(config_key_path);
+    ensure!(
+        resolved_target != config_path && resolved_target != config_key_path,
+        "plugin agent target cannot overwrite gateway configuration: {}",
+        resolved_target.display()
+    );
+    if let Some(cfg_dir) = config_path.parent() {
+        ensure!(
+            !resolved_target.starts_with(cfg_dir.join("native-plugins"))
+                && !resolved_target.starts_with(cfg_dir.join("framework-integrations")),
+            "plugin agent target cannot overwrite mixin state directory: {}",
+            resolved_target.display()
+        );
+        if !sanctioned.iter().any(|root| root.starts_with(cfg_dir)) {
+            ensure!(
+                resolved_target != cfg_dir && !resolved_target.starts_with(cfg_dir),
+                "plugin agent target cannot overwrite mixin config directory: {}",
+                resolved_target.display()
+            );
+        }
+    }
+    if let Some(manifest_dir) = manifest.parent() {
+        let resolved_manifest_dir = resolve_canonical_path(manifest_dir)?;
+        ensure!(
+            resolved_target != resolved_manifest_dir
+                && !resolved_target.starts_with(&resolved_manifest_dir),
+            "plugin agent target cannot overwrite framework integration journals: {}",
+            resolved_target.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_sanctioned_target_path(
+    target: &Path,
+    expected_root: Option<&Path>,
+    manifest: &Path,
+) -> anyhow::Result<PathBuf> {
+    engine::validate_path(target)?;
+    let resolved_target = resolve_canonical_path(target)?;
+    let home = resolve_canonical_path(&crate::platform::home_dir_required()?)?;
+    let xdg = resolve_canonical_path(&config_home()?)?;
+    let app = resolve_canonical_path(&crate::platform::framework_app_root()?)?;
+    let sanctioned = [home.as_path(), xdg.as_path(), app.as_path()];
+
+    if let Some(root) = expected_root {
+        engine::validate_path(root)?;
+        let resolved_root = resolve_canonical_path(root)?;
+        ensure!(
+            sanctioned
+                .iter()
+                .any(|allowed| resolved_root.starts_with(allowed)),
+            "plugin agent root escapes sanctioned client directories: {}",
+            resolved_root.display()
+        );
+        ensure!(
+            resolved_target.starts_with(&resolved_root) && resolved_target != resolved_root,
+            "plugin agent target escapes configured root: {}",
+            resolved_target.display()
+        );
+    }
+    ensure!(
+        sanctioned
+            .iter()
+            .any(|allowed| resolved_target.starts_with(allowed) && resolved_target != *allowed),
+        "plugin agent target escapes sanctioned client directories: {}",
+        resolved_target.display()
+    );
+    validate_protected_target(&resolved_target, &home, &sanctioned, manifest)?;
+    Ok(resolved_target)
+}
+
+fn resolve_and_validate_target(
+    file: &AgentFilePatchSpec,
+    manifest: &Path,
+) -> anyhow::Result<PathBuf> {
+    validate_agent_file_patch(file)?;
+    let root = resolve_root(file.root, file.root_env.as_deref())?;
+    let target = root.join(&file.relative_path);
+    validate_sanctioned_target_path(&target, Some(&root), manifest)
+}
+
+fn validate_journal_entries(manifest: &Path) -> anyhow::Result<()> {
+    let launch_path = manifest.with_extension("launch.json");
+    for path in engine::entry_paths(manifest)? {
+        if path == launch_path {
+            engine::validate_path(&path)?;
+        } else {
+            validate_sanctioned_target_path(&path, None, manifest)?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_root(root: AgentConfigRoot, root_env: Option<&str>) -> anyhow::Result<PathBuf> {

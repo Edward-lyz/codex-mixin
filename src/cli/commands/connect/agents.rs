@@ -534,6 +534,7 @@ async fn connect_plugin_agent(
         .clone()
         .context("plugin does not declare agent capability")?;
     let _lock = integration_lock()?;
+    let client = codex_mixin::gateway_access::GatewayClient::framework(cap.id.clone());
     let manifest = plugin_agent::manifest_path(&cap.id, &crate::cli::runtime::state_dir())?;
     let cap_check = cap.clone();
     let manifest_check = manifest.clone();
@@ -543,45 +544,43 @@ async fn connect_plugin_agent(
         .state
         == "managed"
     {
+        anyhow::ensure!(
+            codex_mixin::config::gateway_client_key_exists(client)?,
+            "gateway client key for {} is missing; disconnect and reconnect",
+            cap.id
+        );
+        crate::cli::commands::service::ensure_ready().await?;
         return Ok(());
     }
     crate::cli::commands::service::ensure_ready().await?;
-    let client = codex_mixin::gateway_access::GatewayClient::framework(cap.id.clone());
     let cap_install = cap.clone();
     let manifest_install = manifest.clone();
-    codex_mixin::application::client::install_with_client_key_async(client.clone(), async move {
-        let (base, key, models) = tokio::task::spawn_blocking(move || {
-            let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
-            let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
-            let models = collect_framework_models(&config)?;
-            let key = config.require_client_key(client)?;
-            anyhow::Ok((format!("http://{bind}"), key, models))
-        })
-        .await
-        .context("plugin agent config worker failed")??;
-        let settings =
-            codex_mixin::plugin_host::effective_settings(&plugin.manifest, &plugin.record.settings);
-        let cap_verify = cap_install.clone();
-        let manifest_verify = manifest_install.clone();
-        match plugin.manifest.runtime.kind {
-            PluginRuntimeKind::Declarative => tokio::task::spawn_blocking(move || {
-                plugin_agent::install_declarative(
-                    &cap_install,
-                    &settings,
-                    &manifest_install,
-                    &base,
-                    &key,
-                    &models,
-                )
+    let client_for_install = client.clone();
+    let cap_verify = cap.clone();
+    let manifest_verify = manifest.clone();
+    let cap_rollback = cap.clone();
+    let manifest_rollback = manifest.clone();
+    let cap_id_for_err = cap.id.clone();
+    codex_mixin::application::client::install_and_verify_with_client_key_async(
+        client,
+        move || async move {
+            let (base, key, models) = tokio::task::spawn_blocking(move || {
+                let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
+                let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
+                let models = collect_framework_models(&config)?;
+                let key = config.require_client_key(client_for_install)?;
+                anyhow::Ok((format!("http://{bind}"), key, models))
             })
             .await
-            .context("plugin agent declarative install worker failed")??,
-            PluginRuntimeKind::NodeStdio => {
-                let rendered = render_plugin_agent_patches(&plugin, &base, &models).await?;
-                tokio::task::spawn_blocking(move || {
-                    plugin_agent::install_rendered(
+            .context("plugin agent config worker failed")??;
+            let settings = codex_mixin::plugin_host::effective_settings(
+                &plugin.manifest,
+                &plugin.record.settings,
+            );
+            match plugin.manifest.runtime.kind {
+                PluginRuntimeKind::Declarative => tokio::task::spawn_blocking(move || {
+                    plugin_agent::install_declarative(
                         &cap_install,
-                        rendered,
                         &settings,
                         &manifest_install,
                         &base,
@@ -590,23 +589,49 @@ async fn connect_plugin_agent(
                     )
                 })
                 .await
-                .context("plugin agent scripted install worker failed")??
+                .context("plugin agent declarative install worker failed")??,
+                PluginRuntimeKind::NodeStdio => {
+                    let rendered = render_plugin_agent_patches(&plugin, &base, &models).await?;
+                    tokio::task::spawn_blocking(move || {
+                        plugin_agent::install_rendered(
+                            &cap_install,
+                            rendered,
+                            &settings,
+                            &manifest_install,
+                            &base,
+                            &key,
+                            &models,
+                        )
+                    })
+                    .await
+                    .context("plugin agent scripted install worker failed")??
+                }
             }
-        }
-        crate::cli::commands::service::ensure_ready().await?;
-        let state = tokio::task::spawn_blocking(move || {
-            plugin_agent::status(&cap_verify, &manifest_verify)
-        })
-        .await
-        .context("plugin agent status worker failed")??;
-        anyhow::ensure!(
-            state.state == "managed",
-            "{} integration did not become managed: {}",
-            cap.id,
-            state.error.as_deref().unwrap_or(state.detail)
-        );
-        Ok(())
-    })
+            Ok(())
+        },
+        move || async move {
+            crate::cli::commands::service::ensure_ready().await?;
+            let state = tokio::task::spawn_blocking(move || {
+                plugin_agent::status(&cap_verify, &manifest_verify)
+            })
+            .await
+            .context("plugin agent status worker failed")??;
+            anyhow::ensure!(
+                state.state == "managed",
+                "{} integration did not become managed: {}",
+                cap_id_for_err,
+                state.error.as_deref().unwrap_or(state.detail)
+            );
+            Ok(())
+        },
+        move || async move {
+            tokio::task::spawn_blocking(move || {
+                plugin_agent::remove(&cap_rollback, &manifest_rollback)
+            })
+            .await
+            .context("plugin agent rollback worker failed")?
+        },
+    )
     .await?;
     crate::cli::progress_step("Agent configuration verified");
     Ok(())
@@ -649,15 +674,13 @@ fn collect_framework_models(
 ) -> anyhow::Result<Vec<codex_mixin::clients::frameworks::FrameworkModel>> {
     let mut models = Vec::new();
     for provider in config.providers.iter().filter(|p| p.enabled) {
-        for selected in &provider.selected_models {
-            let model = provider
-                .cached_models
-                .iter()
-                .find(|m| m.id == *selected)
-                .with_context(|| format!("missing cached model {selected} for {}", provider.id))?;
+        for selected in provider.effective_selected_models() {
+            let Some(model) = provider.cached_models.iter().find(|m| m.id == selected) else {
+                continue;
+            };
             let name = codex_mixin::provider::provider_model_display_name(model, provider);
             models.push(framework_model(
-                codex_mixin::provider::catalog_model_slug(selected, &provider.id),
+                codex_mixin::provider::catalog_model_slug(&selected, &provider.id),
                 name,
                 model,
                 config,

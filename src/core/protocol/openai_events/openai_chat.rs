@@ -78,20 +78,7 @@ where
                     {
                         state.usage.reasoning_tokens = Some(reasoning);
                     }
-                    let cached_candidates = [
-                        usage
-                            .pointer("/prompt_tokens_details/cached_tokens")
-                            .and_then(Value::as_u64),
-                        usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64),
-                        usage.get("cache_read_input_tokens").and_then(Value::as_u64),
-                        usage.get("cached_tokens").and_then(Value::as_u64),
-                    ];
-                    if let Some(cached) = cached_candidates
-                        .into_iter()
-                        .flatten()
-                        .find(|tokens| *tokens > 0)
-                        .or_else(|| cached_candidates.into_iter().flatten().next())
-                    {
+                    if let Some(cached) = crate::protocol::extract_cached_read_tokens(usage) {
                         state.usage.cached_tokens = Some(cached);
                     }
                 }

@@ -539,24 +539,27 @@ pub fn validate_relative_plugin_path(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn is_protected_home_entry(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".codex-mixin"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".zshrc"
+            | ".zprofile"
+            | ".profile"
+            | ".zshenv"
+    )
+}
+
 pub fn validate_agent_file_patch(spec: &AgentFilePatchSpec) -> anyhow::Result<()> {
     validate_relative_plugin_path(&spec.relative_path)?;
     if let Some(first) = spec.relative_path.split('/').next() {
-        let lower = first.to_ascii_lowercase();
         ensure!(
-            !matches!(
-                lower.as_str(),
-                ".codex-mixin"
-                    | ".ssh"
-                    | ".gnupg"
-                    | ".aws"
-                    | ".bashrc"
-                    | ".bash_profile"
-                    | ".zshrc"
-                    | ".zprofile"
-                    | ".profile"
-                    | ".zshenv"
-            ),
+            !is_protected_home_entry(first),
             "agent file patch targets protected path: {}",
             spec.relative_path
         );

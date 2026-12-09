@@ -17,9 +17,9 @@ pub use manifest::{
     MANIFEST_SCHEMA_VERSION, ParamOverrideSpec, PluginCapabilities, PluginKind, PluginManifest,
     PluginPermissions, PluginRuntimeKind, ProbeCapability, ProviderCapability, RedactionAction,
     RedactionRuleSpec, RuntimeSpec, SecretAccess, SettingField, SettingFieldKind, SettingOption,
-    StreamFilterSpec, UiActionSpec, UiSlot, UiSpec, validate_agent_file_patch,
-    validate_agent_launch_env, validate_plugin_id, validate_relative_plugin_path,
-    validate_setting_key,
+    StreamFilterSpec, UiActionSpec, UiSlot, UiSpec, is_protected_home_entry,
+    validate_agent_file_patch, validate_agent_launch_env, validate_plugin_id,
+    validate_relative_plugin_path, validate_setting_key,
 };
 pub use redaction::{
     CompiledRedactionRule, RedactionOutcome, RedactionSession, StreamRestoreFsm, ThinkTagStripper,

@@ -62,11 +62,12 @@ pub fn ensure_gateway_api_key() -> anyhow::Result<Option<String>> {
     Ok(generated)
 }
 
-pub fn ensure_gateway_client_key(
+pub fn ensure_gateway_client_key_at_path(
+    path: &std::path::Path,
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<String> {
     let mut client_key = None;
-    mutate_stored_config(|config| {
+    mutate_stored_config_at_path(path, |config| {
         let stored_key = config.gateway_client_keys.get_mut(client.clone());
         if stored_key.is_none() {
             *stored_key = Some(crate::gateway_access::generate_client_key(client.clone())?);
@@ -77,21 +78,41 @@ pub fn ensure_gateway_client_key(
     client_key.ok_or_else(|| anyhow!("gateway client key was not persisted"))
 }
 
+pub fn ensure_gateway_client_key(
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<String> {
+    ensure_gateway_client_key_at_path(&stored_config_path(), client)
+}
+
+pub fn gateway_client_key_exists_at_path(
+    path: &std::path::Path,
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<bool> {
+    Ok(load_stored_config_from_path(path)?
+        .and_then(|config| config.gateway_client_keys.get(client).map(str::to_owned))
+        .is_some())
+}
+
 pub fn gateway_client_key_exists(
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<bool> {
-    Ok(load_stored_config()?
-        .and_then(|config| config.gateway_client_keys.get(client).map(str::to_owned))
-        .is_some())
+    gateway_client_key_exists_at_path(&stored_config_path(), client)
+}
+
+pub fn revoke_gateway_client_key_at_path(
+    path: &std::path::Path,
+    client: crate::gateway_access::GatewayClient,
+) -> anyhow::Result<()> {
+    mutate_stored_config_at_path(path, |config| {
+        config.gateway_client_keys.revoke(client.clone());
+        Ok(())
+    })
 }
 
 pub fn revoke_gateway_client_key(
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<()> {
-    mutate_stored_config(|config| {
-        config.gateway_client_keys.revoke(client.clone());
-        Ok(())
-    })
+    revoke_gateway_client_key_at_path(&stored_config_path(), client)
 }
 pub fn stored_config_path() -> PathBuf {
     if let Some(path) = env::var("CODEX_GATEWAY_CONFIG")
