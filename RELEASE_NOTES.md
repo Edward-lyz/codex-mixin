@@ -1,4 +1,35 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.4
+
+这是 Mixin 的首个稳定插件 API 版本。服务商和 Agent 接入现在可以通过插件分发，无需随宿主一起发版。
+
+### 特性新增
+
+- **原生插件与市场**：插件 API 1.0 在安装时核对能力和授权；旧实验插件仍可使用，升级不会自动扩大授权。可在桌面端、Web 面板或 CLI 管理插件。
+- **多账号与新客户端**：OpenAI 和 Claude Code 可分别添加具名账号，通过模型后缀选择，默认登录保持不变。新增 FreeHand 和 CrommaCode 接入。
+- **安装包附带两套 Agent 技能**：`mixin-troubleshooting` 帮助沿请求链排障，`mixin-plugin-development` 带有可运行的插件示例。可把对应目录复制给 Agent，或直接指定其中的 `SKILL.md`；它们不会自动启用。
+
+### 体验优化
+
+- **减少闲置内存占用**：模型目录解析少做中间拷贝，为预热请求和多类缓存设置上限；插件子进程空闲后回收，macOS 关闭控制台或面板时会释放窗口资源。
+- **网关少做重复工作**：用量记录分批写入 SQLite，流式响应按增量解析 SSE，Web 面板并行读取状态、服务商和用量。
+- **回退后有序恢复**：主线路临时失败、备用线路确实完成响应后，同一路由才短暂优先备用。窗口到期后用真实请求重试主线，并发请求不必一起探测（#201）。
+
+### BUG 修复
+
+- 修复 AGY 通过 Gemini 接口调用官方 GPT 时，系统指令引发 HTTP 400 的问题（#195）；修复 Codex Desktop 压缩会话后下一轮无法续接的问题（#171、#179）。
+- 修复 OpenCode 2 加载托管上报插件导致会话无法启动（#189），以及 OpenAI Chat 流式用量漏记缓存命中 token 的问题（#199）。
+- WorkBuddy 同时配置静态密钥和浏览器登录时，使用静态密钥的请求不再被另一凭据续期失败拦住；选用浏览器凭据时仍按需续期。此项需搭配支持该能力的插件版本（#208）。
+
+### 升级说明
+
+- 旧 Pi 插件桥接已移除，Pi 客户端仍可用 `connect pi` 接入。迁移到配置 v4 会停用引用已移除服务商的路由；首次写入前在配置旁保留 `*.v4-migration.backup`。若退回旧版，请恢复该备份。
+
+### 致谢
+
+- 感谢 @co0l1ce 修复 Gemini 系统指令转发（#195），@Allen-Bayern 修复 OpenCode 2 插件加载（#189），@qcy615 修复 ECH 回退后 WebSocket 不走代理的问题（#181）。
+- 感谢 @BlackSmithM 接入 CrommaCode 并修复 DUCX 安装链接（#172、#173），@JaviS-Rei 提出 FreeHand 接入需求（#190），@xujianle 报告 Windows Codex Desktop 压缩后的续接问题（#171）。也感谢提供复现、日志和升级反馈的用户。
+
 ## v1.0.3
 
 AGY 请求现在运行在 Antigravity CLI 自带的系统提示词上，转换到 Anthropic 的请求会自动带上缓存断点；同时修复官方模型与 Claude 桌面版截图场景的 400 错误。
@@ -510,6 +541,37 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.4
+
+這是 Mixin 首個穩定的外掛 API 版本。服務商與 Agent 的串接現在可透過外掛分發，不必和宿主一起發版。
+
+### 特性新增
+
+- **原生外掛與市集**：外掛 API 1.0 會在安裝時核對能力與授權；舊實驗外掛仍可使用，升級不會自動擴大授權。可從桌面端、Web 面板或 CLI 管理外掛。
+- **多帳號與新用戶端**：OpenAI 與 Claude Code 可分別新增具名帳號，透過模型名稱後綴選用，預設登入不變。新增 FreeHand 與 CrommaCode 串接。
+- **安裝包附帶兩套 Agent 技能**：`mixin-troubleshooting` 協助沿請求路徑排錯，`mixin-plugin-development` 附有可執行的外掛範例。可將對應目錄複製給 Agent，或直接指定其中的 `SKILL.md`；兩者都不會自動啟用。
+
+### 體驗最佳化
+
+- **減少閒置記憶體用量**：解析模型目錄時減少中間複製，並為預熱請求及多種快取設上限；外掛子行程閒置後會回收，macOS 關閉控制台或面板時會釋放視窗資源。
+- **閘道減少重複工作**：用量紀錄分批寫入 SQLite，串流回應以增量方式解析 SSE，Web 面板並行讀取狀態、服務商和用量。
+- **切換後有序恢復**：主線暫時失敗且備援線路確實完成回應後，同一路由才會短暫優先使用備援。期限過後以實際請求重試主線，並行請求不必同時探測（#201）。
+
+### BUG 修正
+
+- 修正 AGY 透過 Gemini 介面呼叫官方 GPT 時，系統指令引發 HTTP 400 的問題（#195）；修正 Codex Desktop 壓縮工作階段後無法繼續下一輪的問題（#171、#179）。
+- 修正 OpenCode 2 載入託管回報外掛導致工作階段無法啟動（#189），以及 OpenAI Chat 串流用量漏計快取命中 token 的問題（#199）。
+- WorkBuddy 同時設定靜態金鑰和瀏覽器登入時，選用靜態金鑰的請求不再被另一憑證的更新失敗攔下；選用瀏覽器憑證時仍會按需更新。此項須搭配支援該能力的外掛版本（#208）。
+
+### 升級說明
+
+- 舊 Pi 外掛橋接已移除，Pi 用戶端仍可透過 `connect pi` 串接。升級至設定 v4 會停用引用已移除服務商的路由；首次寫入前會在設定旁保留 `*.v4-migration.backup`。若要退回舊版，請還原該備份。
+
+### 致謝
+
+- 感謝 @co0l1ce 修正 Gemini 系統指令轉送（#195）、@Allen-Bayern 修正 OpenCode 2 外掛載入（#189），以及 @qcy615 修正 ECH 回退後 WebSocket 未使用代理的問題（#181）。
+- 感謝 @BlackSmithM 串接 CrommaCode 並修正 DUCX 安裝連結（#172、#173）、@JaviS-Rei 提出 FreeHand 串接需求（#190）、@xujianle 回報 Windows Codex Desktop 壓縮後無法繼續工作階段的問題（#171）。也謝謝提供重現步驟、紀錄及升級回饋的使用者。
+
 ## v1.0.3
 
 AGY 請求現在執行在 Antigravity CLI 內建的系統提示詞上，轉換到 Anthropic 的請求會自動帶上快取斷點；同時修正官方模型與 Claude 桌面版截圖情境的 400 錯誤。
@@ -1021,6 +1083,37 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.4
+
+Mixin now has its first stable plugin API. Providers and agent integrations can ship as plugins without waiting for a new host release.
+
+### New features
+
+- **Native plugins and marketplace.** Plugin API 1.0 checks required capabilities and grants at install time. Experimental plugins still work, and upgrades do not grant new permissions automatically. Manage plugins in Desktop, the Web panel, or the CLI.
+- **Named accounts and new clients.** Add separate named OpenAI and Claude Code accounts and select one by its model suffix without changing the default login. FreeHand and CrommaCode are now supported.
+- **Two bundled agent skills.** `mixin-troubleshooting` traces a failed request through the gateway; `mixin-plugin-development` includes a runnable plugin example. Copy the relevant directory into your agent's skills folder or point it to the packaged `SKILL.md`. Neither skill is enabled automatically.
+
+### Improvements
+
+- **Lower idle memory use.** Loading the model catalog takes fewer copies, and warmup requests and several caches now have size limits. Idle plugin processes are reclaimed. On macOS, closing the console or panel releases its window resources.
+- **Less work on the gateway path.** Usage records are written to SQLite in batches, streamed SSE responses are parsed incrementally, and the Web panel reads status, providers, and usage in parallel.
+- **Fallback recovery.** A route briefly prefers its fallback only after the primary has a temporary failure and the fallback completes a response. When the hold expires, one real request retries the primary; other concurrent requests need not probe it too (#201).
+
+### Bug fixes
+
+- Fix system instructions causing HTTP 400 when AGY calls an official GPT model through the Gemini endpoint (#195), and fix the next turn failing to resume after Codex Desktop compacts a session (#171, #179).
+- Fix the managed reporting plugin preventing OpenCode 2 sessions from starting (#189), and missing cached-token counts in streamed OpenAI Chat usage (#199).
+- When WorkBuddy has both a static key and a browser login, a failed renewal no longer blocks a request signed with the static key. Requests using browser credentials still refresh as needed. This requires a plugin version that supports credential selection (#208).
+
+### Upgrade notes
+
+- The old Pi plugin bridge has been removed; the Pi client still works with `connect pi`. Migration to config v4 disables routes that reference removed providers. The first write saves a `*.v4-migration.backup` beside the config. Restore it if you return to an older host.
+
+### Thanks
+
+- Thanks to @co0l1ce for fixing Gemini system instruction forwarding (#195), @Allen-Bayern for fixing OpenCode 2 plugin loading (#189), and @qcy615 for restoring the WebSocket proxy after ECH fallback (#181).
+- Thanks to @BlackSmithM for the CrommaCode integration and DUCX install-link repair (#172, #173), @JaviS-Rei for requesting FreeHand support (#190), and @xujianle for reporting the Windows Codex Desktop compaction issue (#171). Thanks also to everyone who shared reproductions, logs, or upgrade feedback.
+
 ## v1.0.3
 
 AGY requests now run on the Antigravity CLI system prompt, Anthropic-bound requests carry prompt-cache breakpoints, and two 400 errors are fixed for official models and Claude Desktop screenshots.
