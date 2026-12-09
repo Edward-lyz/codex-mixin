@@ -44,8 +44,8 @@ use axum::{Json, Router};
 use base64::Engine;
 use codex_mixin::anthropic::ModelInfo;
 use codex_mixin::config::{
-    FailoverRoute, FusionDecisionRule, FusionEffort, FusionMode, FusionModelRole, FusionPolicy,
-    FusionProfile, FusionTimeRoute, FusionWorkflowPattern, PanelToolsConfig,
+    CriticToolsConfig, FailoverRoute, FusionDecisionRule, FusionEffort, FusionMode,
+    FusionModelRole, FusionPolicy, FusionProfile, FusionTimeRoute, FusionWorkflowPattern,
 };
 use codex_mixin::config::{GatewayConfig, ThinkingMode};
 use codex_mixin::protocol::sse::drain_events;
@@ -2117,7 +2117,7 @@ fn fusion_profile() -> FusionProfile {
         effort: FusionEffort::High,
         fast_model: Some("panel-a-custom".to_owned()),
         time_routes: Vec::new(),
-        panel_models: vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()],
+        critic_models: vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()],
         judge_model: "judge-custom".to_owned(),
         final_model: "final-custom".to_owned(),
         policy: None,
@@ -2125,9 +2125,9 @@ fn fusion_profile() -> FusionProfile {
         max_completion_tokens: 2048,
         timeout_ms: 5_000,
         show_intermediate_results: true,
-        panel_tools: PanelToolsConfig {
+        critic_tools: CriticToolsConfig {
             enabled: false,
-            ..PanelToolsConfig::default()
+            ..CriticToolsConfig::default()
         },
     }
 }

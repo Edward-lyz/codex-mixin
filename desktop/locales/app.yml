@@ -890,9 +890,9 @@ routing.request:
 routing.schedule_clock:
   en: "Local Time"
   zh-CN: "本地时间"
-routing.choose_panel_models:
-  en: "Choose Models"
-  zh-CN: "选择模型"
+routing.choose_critic_models:
+  en: "Choose Critic Models"
+  zh-CN: "选择 Critic 模型"
 routing.none_selected:
   en: "Select at least one model"
   zh-CN: "请选择至少一个模型"
@@ -1145,15 +1145,15 @@ routing.gallery.subtitle:
 routing.gallery.create:
   en: "Create"
   zh-CN: "创建"
-routing.flow.panels:
-  en: "Panel × N"
-  zh-CN: "Panel × N"
+routing.flow.critics:
+  en: "Critics × N"
+  zh-CN: "Critics × N"
 routing.flow.judge:
   en: "Judge"
   zh-CN: "Judge"
 routing.flow.final:
-  en: "Final"
-  zh-CN: "Final"
+  en: "Root"
+  zh-CN: "Root"
 routing.flow.clock:
   en: "Local time"
   zh-CN: "当前时间"
@@ -1227,14 +1227,14 @@ routing.intermediate:
   en: "Show intermediate results"
   zh-CN: "显示中间结果"
 routing.intermediate_detail:
-  en: "Show Cascade scores, Critique reviews, or Panel results before the final reply."
-  zh-CN: "在最终回答前展示 Cascade 评分、Critique 评审或 Panel 结果。"
+  en: "Show Cascade scores and Critique reviews before the final reply."
+  zh-CN: "在最终回答前展示 Cascade 评分与 Critique 评审结果。"
 routing.judge:
   en: "Judge"
   zh-CN: "评审模型"
 routing.judge_detail:
-  en: "Scores Cascade drafts 1–5 and synthesizes Panel reports."
-  zh-CN: "为 Cascade 草稿打 1–5 分并综合 Panel 报告。"
+  en: "Scores Cascade drafts 1–5 to decide whether to accept or escalate to Root."
+  zh-CN: "为 Cascade 草稿打 1–5 分，决定直接采纳或升级到 Root 修复。"
 routing.kind.failover:
   en: "Failover"
   zh-CN: "故障转移"
@@ -1292,12 +1292,12 @@ routing.no_models_detail:
 routing.otherwise:
   en: "Other times"
   zh-CN: "其他时段"
-routing.panel:
-  en: "Critics / Panel"
-  zh-CN: "Critic / 参与模型"
-routing.panel_detail:
-  en: "%{count} candidate models available for cross-family Critique and Panel review."
-  zh-CN: "共 %{count} 个候选模型，用于跨家族 Critique 与 Panel 并行评审。"
+routing.critics:
+  en: "Critics"
+  zh-CN: "Critic 评审模型"
+routing.critics_detail:
+  en: "%{count} candidate models available for cross-family Critique review."
+  zh-CN: "共 %{count} 个候选模型，用于跨家族 Critique 并行评审。"
 routing.save:
   en: "Save and Restart Gateway"
   zh-CN: "保存并重启网关"

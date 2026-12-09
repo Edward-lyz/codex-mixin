@@ -5,7 +5,7 @@ use crate::gateway::{GatewayExecutor, ResolvedModelRoute};
 use crate::plugin::HealthStatus;
 
 use super::scorer::TurnSignals;
-use super::session::FusionRuntime;
+use super::session::{CooldownCheck, FusionRuntime, TurnProbes};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum ModelHealth {
@@ -21,13 +21,16 @@ pub(super) struct ModelHealthCheck {
     pub(super) unit_cost_usd: Option<f64>,
 }
 
-/// Evaluates live model availability and health using existing gateway signals:
-/// provider routability, transient Fusion cooldowns, plugin `HealthStore`, and
-/// observed error rate from `TokenUsageAggregator`.
+/// Evaluates live model availability and health using decoupled runtime signals:
+/// provider routability, half-open Fusion failure cooldowns (which allow one
+/// recovery probe once cooldown elapses), and TTL-bounded plugin `HealthStore`.
+/// Persisted lifetime usage counters are intentionally NOT used for blocking
+/// traffic so recovered models are never permanently starved.
 pub(super) fn evaluate_model_health(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
     model_ref: &str,
+    probes: &mut TurnProbes,
 ) -> ModelHealthCheck {
     let route = match executor.resolve_model_reference(model_ref) {
         Ok(route) => route,
@@ -59,14 +62,7 @@ pub(super) fn evaluate_model_health(
         .usage()
         .model_blended_cost_per_million(&provider_id, &upstream_model_id);
 
-    if let Some(reason) = runtime.active_cooldown(model_ref) {
-        return ModelHealthCheck {
-            health: ModelHealth::Unhealthy,
-            reason: Some(format!("recent failure cooldown: {reason}")),
-            unit_cost_usd,
-        };
-    }
-
+    let mut plugin_degraded: Option<String> = None;
     if let Some(record) = executor
         .plugins
         .health_store()
@@ -85,49 +81,38 @@ pub(super) fn evaluate_model_health(
                 };
             }
             HealthStatus::Degraded | HealthStatus::SuspectedSubstitution => {
-                return ModelHealthCheck {
-                    health: ModelHealth::Degraded,
-                    reason: Some(format!(
-                        "plugin health {}: {}",
-                        record.status.as_str(),
-                        record.summary
-                    )),
-                    unit_cost_usd,
-                };
+                plugin_degraded = Some(format!(
+                    "plugin health {}: {}",
+                    record.status.as_str(),
+                    record.summary
+                ));
             }
             HealthStatus::Healthy => {}
         }
     }
 
-    let snapshot = executor.cache_shapes.usage_snapshot();
-    if let Some(usage) = snapshot
-        .iter()
-        .find(|item| item.provider_id == provider_id && item.model_id == upstream_model_id)
-    {
-        let attempts = usage.request_count.saturating_add(usage.error_count);
-        if attempts >= 4 && usage.error_count >= 4 {
-            let error_rate = usage.error_count as f64 / attempts as f64;
-            if error_rate >= 0.8 {
+    if !probes.contains(model_ref) {
+        match runtime.check_or_reserve_cooldown(model_ref) {
+            CooldownCheck::CoolingDown(reason) => {
                 return ModelHealthCheck {
                     health: ModelHealth::Unhealthy,
-                    reason: Some(format!(
-                        "high error rate ({}/{})",
-                        usage.error_count, attempts
-                    )),
+                    reason: Some(format!("recent failure cooldown: {reason}")),
                     unit_cost_usd,
                 };
             }
-            if error_rate >= 0.5 {
-                return ModelHealthCheck {
-                    health: ModelHealth::Degraded,
-                    reason: Some(format!(
-                        "elevated error rate ({}/{})",
-                        usage.error_count, attempts
-                    )),
-                    unit_cost_usd,
-                };
+            CooldownCheck::Reserved(guard) => {
+                probes.insert(model_ref.to_owned(), guard);
             }
+            CooldownCheck::Clear => {}
         }
+    }
+
+    if let Some(reason) = plugin_degraded {
+        return ModelHealthCheck {
+            health: ModelHealth::Degraded,
+            reason: Some(reason),
+            unit_cost_usd,
+        };
     }
 
     ModelHealthCheck {
@@ -138,12 +123,13 @@ pub(super) fn evaluate_model_health(
 }
 
 /// Resolves the efficient model for a profile: explicit `fast_model` first,
-/// otherwise the lowest-priced (or fast-named) non-final panel model, falling
+/// otherwise the lowest-priced (or fast-named) non-final critic model, falling
 /// back to `final_model`.
 pub(super) fn resolve_fast_model(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
     profile: &FusionProfile,
+    probes: &mut TurnProbes,
 ) -> String {
     if let Some(fast) = profile.fast_model.as_deref()
         && !fast.trim().is_empty()
@@ -151,11 +137,11 @@ pub(super) fn resolve_fast_model(
         return fast.to_owned();
     }
     let mut best: Option<(u8, u64, usize, &str)> = None;
-    for (index, model) in profile.panel_models.iter().enumerate() {
+    for (index, model) in profile.critic_models.iter().enumerate() {
         if model == &profile.final_model {
             continue;
         }
-        let check = evaluate_model_health(executor, runtime, model);
+        let check = evaluate_model_health(executor, runtime, model, probes);
         let health_rank = match check.health {
             ModelHealth::Healthy => 0,
             ModelHealth::Degraded => 1,
@@ -176,7 +162,7 @@ pub(super) fn resolve_fast_model(
     )
 }
 
-/// Selects up to `max_critics` healthy critics from `panel_models`, prioritizing
+/// Selects up to `max_critics` healthy critics from `critic_models`, prioritizing
 /// models from different model families than `root_model`.
 pub(super) fn select_critics(
     executor: &GatewayExecutor,
@@ -185,17 +171,18 @@ pub(super) fn select_critics(
     root_model: &str,
     max_critics: usize,
     skipped: &mut Vec<(String, String)>,
+    probes: &mut TurnProbes,
 ) -> Vec<String> {
     let root_family = model_family(root_model);
     let mut cross_family = Vec::new();
     let mut same_family = Vec::new();
     let mut seen = HashSet::new();
 
-    for model in &profile.panel_models {
+    for model in &profile.critic_models {
         if model == root_model || !seen.insert(model.as_str()) {
             continue;
         }
-        let check = evaluate_model_health(executor, runtime, model);
+        let check = evaluate_model_health(executor, runtime, model, probes);
         if check.health != ModelHealth::Healthy {
             if let Some(reason) = check.reason {
                 skipped.push((model.clone(), reason));
@@ -228,11 +215,12 @@ pub(super) fn rank_healthy_single(
     exclude: Option<&str>,
     signals: TurnSignals,
     skipped: &mut Vec<(String, String)>,
-) -> Option<String> {
+    probes: &mut TurnProbes,
+) -> Option<(String, ModelHealth)> {
     let candidates = collect_single_candidates(profile, fast_model, exclude);
-    let mut ranked: Vec<(i32, usize, &str)> = Vec::new();
+    let mut ranked = Vec::new();
     for (order, candidate) in candidates.iter().enumerate() {
-        let check = evaluate_model_health(executor, runtime, candidate);
+        let check = evaluate_model_health(executor, runtime, candidate, probes);
         if check.health == ModelHealth::Unhealthy {
             if let Some(reason) = check.reason
                 && !skipped.iter().any(|(model, _)| model == candidate)
@@ -243,11 +231,13 @@ pub(super) fn rank_healthy_single(
         }
         let score =
             score_single_candidate(&check, candidate, profile, fast_model, sticky_root, signals);
-        ranked.push((score, order, *candidate));
+        ranked.push((score, order, *candidate, check.health));
     }
 
     ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    ranked.first().map(|(_, _, model)| (*model).to_owned())
+    ranked
+        .first()
+        .map(|(_, _, model, health)| ((*model).to_owned(), *health))
 }
 
 fn collect_single_candidates<'a>(
@@ -259,7 +249,7 @@ fn collect_single_candidates<'a>(
     let mut seen = HashSet::new();
     for candidate in std::iter::once(profile.final_model.as_str())
         .chain(std::iter::once(fast_model))
-        .chain(profile.panel_models.iter().map(String::as_str))
+        .chain(profile.critic_models.iter().map(String::as_str))
         .chain(std::iter::once(profile.judge_model.as_str()))
     {
         if exclude != Some(candidate) && seen.insert(candidate) {

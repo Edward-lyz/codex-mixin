@@ -1,4 +1,4 @@
-use std::time::Instant;
+use tokio::time::Instant;
 
 use serde_json::Value;
 
@@ -12,7 +12,7 @@ use super::health::{
     ModelHealth, evaluate_model_health, rank_healthy_single, resolve_fast_model, select_critics,
 };
 use super::scorer::{TurnSignals, score_turn};
-use super::session::{FusionRuntime, FusionSessionState};
+use super::session::{FusionRuntime, FusionSessionState, ProbeGuard, TurnProbes};
 
 /// Concrete, observable execution plan produced for a single Fusion turn.
 #[derive(Clone, Debug)]
@@ -35,6 +35,8 @@ pub(super) struct TurnPlan {
     pub(super) switched_from: Option<String>,
     pub(super) skipped_models: Vec<(String, String)>,
     pub(super) fallback_reason: Option<String>,
+    /// Half-open recovery probe reservations held for the lifetime of this turn.
+    pub(super) _probe_guards: Vec<ProbeGuard>,
 }
 
 /// Evaluates the turn on the recent conversation, walks the profile's decision
@@ -49,7 +51,8 @@ pub(super) fn plan_turn(
     let signals = score_turn(body);
     let policy = profile.effective_policy();
     let rule = match_rule(&policy, signals);
-    let fast_model = resolve_fast_model(executor, runtime, profile);
+    let mut probes = TurnProbes::default();
+    let fast_model = resolve_fast_model(executor, runtime, profile, &mut probes);
 
     let mut pattern = rule.pattern;
     let mut rule_id = rule.id.clone();
@@ -81,6 +84,7 @@ pub(super) fn plan_turn(
             &mut rule_id,
             &mut sticky_kept,
             &mut switched_from,
+            &mut probes,
         );
     }
 
@@ -94,11 +98,8 @@ pub(super) fn plan_turn(
         root_effort,
         draft_model: (pattern == FusionWorkflowPattern::Cascade).then(|| fast_model.clone()),
         draft_effort,
-        judge_model: matches!(
-            pattern,
-            FusionWorkflowPattern::Cascade | FusionWorkflowPattern::Panel
-        )
-        .then(|| profile.judge_model.clone()),
+        judge_model: (pattern == FusionWorkflowPattern::Cascade)
+            .then(|| profile.judge_model.clone()),
         judge_effort,
         critic_models: Vec::new(),
         critic_effort,
@@ -107,6 +108,7 @@ pub(super) fn plan_turn(
         switched_from,
         skipped_models: Vec::new(),
         fallback_reason: None,
+        _probe_guards: Vec::new(),
     };
 
     apply_health_checks(
@@ -117,7 +119,15 @@ pub(super) fn plan_turn(
         &fast_model,
         prior.as_ref().map(|state| state.root_model.as_str()),
         &mut plan,
+        &mut probes,
     );
+    let selected: Vec<&str> = std::iter::once(plan.root_model.as_str())
+        .chain(plan.draft_model.as_deref())
+        .chain(plan.judge_model.as_deref())
+        .chain(plan.critic_models.iter().map(String::as_str))
+        .collect();
+    probes.retain_models(&selected);
+    plan._probe_guards = probes.into_guards();
 
     runtime.metrics().record_plan(
         plan.pattern,
@@ -151,13 +161,29 @@ pub(super) fn plan_turn(
     plan
 }
 
-fn match_rule(policy: &FusionPolicy, signals: TurnSignals) -> &FusionDecisionRule {
-    policy
-        .rules
-        .iter()
-        .find(|rule| rule_matches(rule, signals))
-        .or_else(|| policy.rules.last())
-        .unwrap_or(&policy.rules[0])
+fn match_rule(policy: &FusionPolicy, signals: TurnSignals) -> FusionDecisionRule {
+    if let Some(rule) = policy.rules.iter().find(|rule| rule_matches(rule, signals)) {
+        return rule.clone();
+    }
+    // Defense in depth: if an unvalidated custom policy has no matching rule,
+    // fall back to a safe Single fast turn instead of firing an unmatched
+    // conditional multi-model rule.
+    FusionDecisionRule {
+        id: "policy.default_single_fallback".to_owned(),
+        min_complexity: None,
+        max_complexity: None,
+        min_verifiability: None,
+        max_verifiability: None,
+        min_failure_pressure: None,
+        require_tools: None,
+        min_context_tokens: None,
+        pattern: FusionWorkflowPattern::Single,
+        root_role: FusionModelRole::Fast,
+        root_effort: Some("low".to_owned()),
+        draft_effort: None,
+        critic_effort: None,
+        judge_effort: None,
+    }
 }
 
 fn rule_matches(rule: &FusionDecisionRule, signals: TurnSignals) -> bool {
@@ -214,6 +240,7 @@ fn apply_cache_stickiness(
     rule_id: &mut String,
     sticky_kept: &mut bool,
     switched_from: &mut Option<String>,
+    probes: &mut TurnProbes,
 ) {
     // Only consider preserving a prior root model that is still configured and healthy.
     let prior_allowed = profile
@@ -223,7 +250,9 @@ fn apply_cache_stickiness(
     if !prior_allowed {
         return;
     }
-    if evaluate_model_health(executor, runtime, &prior.root_model).health != ModelHealth::Healthy {
+    if evaluate_model_health(executor, runtime, &prior.root_model, probes).health
+        != ModelHealth::Healthy
+    {
         return;
     }
 
@@ -237,8 +266,8 @@ fn apply_cache_stickiness(
 
     // Case 1: Session is already warm on the strong model; keep it by default
     // for routine Single or Cascade turns instead of cold-starting the fast
-    // model and discarding the cached prefix. Critique / Panel still escalate
-    // around the same warm root model.
+    // model and discarding the cached prefix. Critique still escalates around
+    // the same warm root model.
     if prior.root_model == profile.final_model
         && (*root_model != prior.root_model
             || (*pattern == FusionWorkflowPattern::Cascade
@@ -295,10 +324,7 @@ fn should_upgrade_to_strong(
         0
     };
     signals.failure_pressure >= 40
-        || matches!(
-            pattern,
-            FusionWorkflowPattern::Critique | FusionWorkflowPattern::Panel
-        )
+        || pattern == FusionWorkflowPattern::Critique
         || complexity_jump >= effective_switch_margin.saturating_add(shape_bias)
         || signals.context_tokens_est < policy.sticky_cache_min_tokens
             && signals.complexity >= prior.last_complexity.saturating_add(12)
@@ -316,6 +342,7 @@ fn compute_switch_margin(policy: &FusionPolicy, context_tokens: usize, warmth: f
     (base + extra).round().clamp(5.0, 90.0) as u8
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_health_checks(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
@@ -324,13 +351,30 @@ fn apply_health_checks(
     fast_model: &str,
     sticky_root: Option<&str>,
     plan: &mut TurnPlan,
+    probes: &mut TurnProbes,
 ) {
     match plan.pattern {
         FusionWorkflowPattern::Single => {
-            apply_single_health(executor, runtime, profile, fast_model, sticky_root, plan);
+            apply_single_health(
+                executor,
+                runtime,
+                profile,
+                fast_model,
+                sticky_root,
+                plan,
+                probes,
+            );
         }
         FusionWorkflowPattern::Cascade => {
-            apply_cascade_health(executor, runtime, profile, fast_model, sticky_root, plan);
+            apply_cascade_health(
+                executor,
+                runtime,
+                profile,
+                fast_model,
+                sticky_root,
+                plan,
+                probes,
+            );
         }
         FusionWorkflowPattern::Critique => {
             apply_critique_health(
@@ -341,10 +385,8 @@ fn apply_health_checks(
                 fast_model,
                 sticky_root,
                 plan,
+                probes,
             );
-        }
-        FusionWorkflowPattern::Panel => {
-            apply_panel_health(executor, runtime, profile, fast_model, sticky_root, plan);
         }
     }
 }
@@ -356,15 +398,16 @@ fn apply_single_health(
     fast_model: &str,
     sticky_root: Option<&str>,
     plan: &mut TurnPlan,
+    probes: &mut TurnProbes,
 ) {
-    let check = evaluate_model_health(executor, runtime, &plan.root_model);
+    let check = evaluate_model_health(executor, runtime, &plan.root_model, probes);
     if check.health == ModelHealth::Healthy {
         return;
     }
     if let Some(reason) = check.reason {
         plan.skipped_models.push((plan.root_model.clone(), reason));
     }
-    let Some(replacement) = rank_healthy_single(
+    let Some((replacement, health)) = rank_healthy_single(
         executor,
         runtime,
         profile,
@@ -373,6 +416,7 @@ fn apply_single_health(
         Some(&plan.root_model),
         plan.signals,
         &mut plan.skipped_models,
+        probes,
     ) else {
         plan.fallback_reason = Some(format!(
             "all configured models appear unhealthy; attempting {}",
@@ -381,7 +425,7 @@ fn apply_single_health(
         plan.rule_id.push_str("+health_fallback");
         return;
     };
-    let tier = health_tier_label(executor, runtime, &replacement);
+    let tier = health_tier_label(health);
     plan.fallback_reason = Some(format!(
         "root {} unhealthy; switched to {tier} single {replacement}",
         plan.root_model
@@ -398,6 +442,7 @@ fn apply_cascade_health(
     fast_model: &str,
     sticky_root: Option<&str>,
     plan: &mut TurnPlan,
+    probes: &mut TurnProbes,
 ) {
     let draft_model = plan
         .draft_model
@@ -407,16 +452,24 @@ fn apply_cascade_health(
         plan.pattern = FusionWorkflowPattern::Single;
         plan.draft_model = None;
         plan.judge_model = None;
-        apply_single_health(executor, runtime, profile, fast_model, sticky_root, plan);
+        apply_single_health(
+            executor,
+            runtime,
+            profile,
+            fast_model,
+            sticky_root,
+            plan,
+            probes,
+        );
         return;
     }
-    let draft_check = evaluate_model_health(executor, runtime, &draft_model);
+    let draft_check = evaluate_model_health(executor, runtime, &draft_model, probes);
     let judge_ref = plan
         .judge_model
         .clone()
         .unwrap_or_else(|| profile.judge_model.clone());
-    let judge_check = evaluate_model_health(executor, runtime, &judge_ref);
-    let root_check = evaluate_model_health(executor, runtime, &plan.root_model);
+    let judge_check = evaluate_model_health(executor, runtime, &judge_ref, probes);
+    let root_check = evaluate_model_health(executor, runtime, &plan.root_model, probes);
 
     if draft_check.health != ModelHealth::Healthy
         || judge_check.health != ModelHealth::Healthy
@@ -433,10 +486,12 @@ fn apply_cascade_health(
             sticky_root,
             plan,
             "cascade model unhealthy",
+            probes,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_critique_health(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
@@ -445,8 +500,9 @@ fn apply_critique_health(
     fast_model: &str,
     sticky_root: Option<&str>,
     plan: &mut TurnPlan,
+    probes: &mut TurnProbes,
 ) {
-    let root_check = evaluate_model_health(executor, runtime, &plan.root_model);
+    let root_check = evaluate_model_health(executor, runtime, &plan.root_model, probes);
     if root_check.health != ModelHealth::Healthy {
         record_unhealthy_skip(&mut plan.skipped_models, &plan.root_model, root_check);
         degrade_to_single(
@@ -457,6 +513,7 @@ fn apply_critique_health(
             sticky_root,
             plan,
             "critique root unhealthy",
+            probes,
         );
         return;
     }
@@ -467,6 +524,7 @@ fn apply_critique_health(
         &plan.root_model,
         policy.max_critics,
         &mut plan.skipped_models,
+        probes,
     );
     if critics.is_empty() {
         degrade_to_single(
@@ -476,65 +534,11 @@ fn apply_critique_health(
             fast_model,
             sticky_root,
             plan,
-            "no healthy cross-family or panel critics available",
+            "no healthy critic models available",
+            probes,
         );
     } else {
         plan.critic_models = critics;
-    }
-}
-
-fn apply_panel_health(
-    executor: &GatewayExecutor,
-    runtime: &FusionRuntime,
-    profile: &FusionProfile,
-    fast_model: &str,
-    sticky_root: Option<&str>,
-    plan: &mut TurnPlan,
-) {
-    let mut healthy_panels = Vec::new();
-    for model in &profile.panel_models {
-        let check = evaluate_model_health(executor, runtime, model);
-        if check.health == ModelHealth::Unhealthy {
-            if let Some(reason) = check.reason {
-                plan.skipped_models.push((model.clone(), reason));
-            }
-        } else {
-            healthy_panels.push(model.clone());
-        }
-    }
-    if healthy_panels.is_empty() {
-        degrade_to_single(
-            executor,
-            runtime,
-            profile,
-            fast_model,
-            sticky_root,
-            plan,
-            "all panel models unhealthy",
-        );
-        return;
-    }
-    plan.critic_models = healthy_panels;
-    let root_check = evaluate_model_health(executor, runtime, &plan.root_model);
-    if root_check.health == ModelHealth::Unhealthy {
-        record_unhealthy_skip(&mut plan.skipped_models, &plan.root_model, root_check);
-        if let Some(replacement) = rank_healthy_single(
-            executor,
-            runtime,
-            profile,
-            fast_model,
-            sticky_root,
-            Some(&plan.root_model),
-            plan.signals,
-            &mut plan.skipped_models,
-        ) {
-            plan.root_model = replacement;
-            sync_sticky_flag(plan, sticky_root);
-            plan.fallback_reason = Some(format!(
-                "panel final model unhealthy; reassigned to {}",
-                plan.root_model
-            ));
-        }
     }
 }
 
@@ -551,6 +555,7 @@ fn record_unhealthy_skip(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn degrade_to_single(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
@@ -559,6 +564,7 @@ fn degrade_to_single(
     sticky_root: Option<&str>,
     plan: &mut TurnPlan,
     cause: &str,
+    probes: &mut TurnProbes,
 ) {
     let replacement = rank_healthy_single(
         executor,
@@ -569,13 +575,14 @@ fn degrade_to_single(
         None,
         plan.signals,
         &mut plan.skipped_models,
+        probes,
     );
     plan.pattern = FusionWorkflowPattern::Single;
     plan.draft_model = None;
     plan.judge_model = None;
     plan.critic_models.clear();
-    if let Some(single) = replacement {
-        let tier = health_tier_label(executor, runtime, &single);
+    if let Some((single, health)) = replacement {
+        let tier = health_tier_label(health);
         plan.root_model = single.clone();
         plan.fallback_reason = Some(format!("{cause}; fell back to {tier} single {single}"));
     } else {
@@ -588,12 +595,8 @@ fn degrade_to_single(
     plan.rule_id.push_str("+health_fallback");
 }
 
-fn health_tier_label(
-    executor: &GatewayExecutor,
-    runtime: &FusionRuntime,
-    model: &str,
-) -> &'static str {
-    match evaluate_model_health(executor, runtime, model).health {
+fn health_tier_label(health: ModelHealth) -> &'static str {
+    match health {
         ModelHealth::Healthy => "healthy",
         ModelHealth::Degraded => "degraded",
         ModelHealth::Unhealthy => "primary",

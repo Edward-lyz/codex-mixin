@@ -2614,7 +2614,7 @@ function benchmarkResults(snapshot) {
 // The page keeps one draft; saving runs `route set` then `config apply`.
 
 const ROUTE_PREFIX = "auto/";
-const MAX_PANELS = 8;
+const MAX_CRITICS = 8;
 const MAX_FALLBACKS = 4;
 const MAX_SLOTS = 24;
 const ROUTE_KINDS = {
@@ -2665,11 +2665,14 @@ function activeScheduleModel(route) {
   return (route.time_routes || []).find((slot) => covers(slot.start_minute, slot.end_minute, minute))?.model || route.final_model;
 }
 
+const routeCritics = (route) => route.critic_models || route.panel_models || [];
+const routeCriticTools = (route) => route.critic_tools || route.panel_tools;
+
 function routeSummary(route) {
   if (route.kind === "fusion") {
     const effort = fusionEffortMeta(route.effort).label;
     const fast = route.fast_model ? routeModelName(route.fast_model) : t("自动");
-    return t("{0} · Fast {1} · {2} Critic → Judge {3} → Root {4}", effort, fast, (route.panel_models || []).length, routeModelName(route.judge_model), routeModelName(route.final_model));
+    return t("{0} · Fast {1} · {2} Critic → Judge {3} → Root {4}", effort, fast, routeCritics(route).length, routeModelName(route.judge_model), routeModelName(route.final_model));
   }
   if (route.kind === "schedule") return t("当前 {0} · {1} 个时段", routeModelName(activeScheduleModel(route)), (route.time_routes || []).length);
   return [route.source, ...(route.fallbacks || [])].map(routeModelName).join(" → ");
@@ -2681,7 +2684,7 @@ function routeCaption(route) {
   const kind = ROUTE_KINDS[route.kind].title;
   if (route.enabled === false) return t("{0} · 已停用", kind);
   if (route.kind === "fusion") {
-    const models = new Set([...(route.panel_models || []), route.fast_model, route.judge_model, route.final_model].filter(Boolean));
+    const models = new Set([...routeCritics(route), route.fast_model, route.judge_model, route.final_model].filter(Boolean));
     return t("{0} · {1} · {2} 个模型", kind, fusionEffortMeta(route.effort).label, models.size);
   }
   if (route.kind === "schedule") return t("{0} · 现在 {1}", kind, routeModelName(activeScheduleModel(route)));
@@ -2700,12 +2703,12 @@ function providerLogo(id, size) {
 // One SF Symbols-style glyph per route kind; the models live in the diagram.
 const routeGlyph = (kind, large = false) => h("span", { class: `route-glyph route-glyph-${kind}${large ? " is-large" : ""}`, "aria-hidden": "true" });
 
-// Built-in route groups: a fusion panel, a never-stuck chain across
+// Built-in route groups: an adaptive fusion route, a never-stuck chain across
 // providers, and one failover per model served by several providers.
 function routeSuggestions(ids, routes) {
   if (ids.length < 2) return [];
-  const panels = ids.slice(0, 3);
-  const drafts = [{ kind: "fusion", id: "fusion", effort: "high", fast_model: panels[0], panel_models: panels, judge_model: panels[0], final_model: panels[1] || panels[0] }];
+  const critics = ids.slice(0, 3);
+  const drafts = [{ kind: "fusion", id: "fusion", effort: "high", fast_model: critics[0], critic_models: critics, judge_model: critics[0], final_model: critics[1] || critics[0] }];
   const firsts = [];
   const seenProviders = new Set();
   for (const id of ids) if (!seenProviders.has(routeModelProvider(id))) { seenProviders.add(routeModelProvider(id)); firsts.push(id); }
@@ -2736,7 +2739,8 @@ function newDraft(kind, template, ids, models) {
   const route = template ? structuredClone(template) : { kind };
   if (kind === "fusion") {
     route.effort ||= "high";
-    route.panel_models ||= ids.slice(0, 3);
+    route.critic_models ||= route.panel_models || ids.slice(0, 3);
+    delete route.panel_models;
     route.judge_model ||= ids[0];
     route.final_model ||= ids[1] || ids[0];
     if (route.fast_model === undefined && ids[0] && ids[0] !== route.final_model) route.fast_model = ids[0];
@@ -2810,7 +2814,7 @@ function pickModels(title, current, multiple, onDone) {
       models.map((model) => multiple
         ? h("label", { class: "picker-item" },
           h("input", {
-            class: "check", type: "checkbox", checked: picked.has(model.id), disabled: !picked.has(model.id) && picked.size >= MAX_PANELS,
+            class: "check", type: "checkbox", checked: picked.has(model.id), disabled: !picked.has(model.id) && picked.size >= MAX_CRITICS,
             onchange: (event) => { event.target.checked ? picked.add(model.id) : picked.delete(model.id); draw(); },
           }),
           h("span", { class: "picker-name", text: model.display_name || model.id }), h("span", { class: "row-sub", text: model.id }))
@@ -2819,7 +2823,7 @@ function pickModels(title, current, multiple, onDone) {
           onclick: () => { closeSheet(); onDone([model.id]); },
         }, h("span", { class: "picker-name", text: model.display_name || model.id }), h("span", { class: "row-sub", text: model.id }))))));
     if (!groups.size) list.append(emptyState(t("没有匹配的模型"), null));
-    count.textContent = multiple ? t("已选 {0} / {1}", picked.size, MAX_PANELS) : "";
+    count.textContent = multiple ? t("已选 {0} / {1}", picked.size, MAX_CRITICS) : "";
     done.disabled = multiple && picked.size === 0;
   };
   search.addEventListener("input", draw);
@@ -2850,9 +2854,12 @@ const iconButton = (glyph, label, onclick, disabled = false) => h("button", { cl
   h("span", { class: `icon icon-${glyph}`, "aria-hidden": "true" }));
 
 function fusionFlow(route) {
-  const panels = route.panel_models || [];
+  const critics = routeCritics(route);
   const effort = fusionEffortMeta(route.effort);
-  const editPanels = () => pickModels(t("Critic / Panel 模型"), panels, true, (next) => changeDraft((draft) => { draft.panel_models = next; }));
+  const editCritics = () => pickModels(t("Critic 模型"), critics, true, (next) => changeDraft((draft) => {
+    draft.critic_models = next;
+    delete draft.panel_models;
+  }));
   const pickFast = () => pickModels(t("Fast 日常 / 草稿模型"), route.fast_model ? [route.fast_model] : [], false, ([next]) => changeDraft((draft) => { draft.fast_model = next; }));
   const column = (head, ...body) => h("div", { class: "route-column" }, head, h("div", { class: "route-column-body" }, ...body));
   const effortBar = h("div", { class: "fusion-effort-bar" },
@@ -2874,14 +2881,15 @@ function fusionFlow(route) {
       ? modelNode(route.fast_model, t("Fast 日常 / 草稿模型"), (next) => changeDraft((draft) => { draft.fast_model = next; }))
       : addNode(t("自动从 Critic 池择优（点击指定）"), pickFast));
   const flow = h("div", { class: "route-flow route-flow-fusion" },
-    column(stageHead(t("Critic / Panel · 并行（{0}）", panels.length), panels.length ? h("button", { class: "route-stage-action", type: "button", text: t("编辑"), "aria-label": t("编辑 Critic / Panel 模型"), onclick: editPanels }) : null),
-      panels.length ? h("div", { class: "route-fan" }, panels.map((id, index) => modelNode(id, t("Critic / Panel 模型 {0}", index + 1), (next) => changeDraft((draft) => {
-        draft.panel_models = draft.panel_models.map((model, position) => (position === index ? next : model)).filter((model, position, all) => all.indexOf(model) === position);
-      })))) : addNode(t("选择 Critic / Panel 模型"), editPanels)),
+    column(stageHead(t("Critic · 并行（{0}）", critics.length), critics.length ? h("button", { class: "route-stage-action", type: "button", text: t("编辑"), "aria-label": t("编辑 Critic 模型"), onclick: editCritics }) : null),
+      critics.length ? h("div", { class: "route-fan" }, critics.map((id, index) => modelNode(id, t("Critic 模型 {0}", index + 1), (next) => changeDraft((draft) => {
+        draft.critic_models = routeCritics(draft).map((model, position) => (position === index ? next : model)).filter((model, position, all) => all.indexOf(model) === position);
+        delete draft.panel_models;
+      })))) : addNode(t("选择 Critic 模型"), editCritics)),
     flowLink(),
-    column(stageHead(t("Judge · 1–5 评分 / 综合")), modelNode(route.judge_model, t("Judge 模型"), (next) => changeDraft((draft) => { draft.judge_model = next; }))),
+    column(stageHead(t("Judge · 1–5 评分")), modelNode(route.judge_model, t("Judge 模型"), (next) => changeDraft((draft) => { draft.judge_model = next; }))),
     flowLink(),
-    column(stageHead(t("Root · 主作答 / 修复")), modelNode(route.final_model, t("Root / Final 模型"), (next) => changeDraft((draft) => { draft.final_model = next; }), null, true)));
+    column(stageHead(t("Root · 主作答 / 修复")), modelNode(route.final_model, t("Root 主作答模型"), (next) => changeDraft((draft) => { draft.final_model = next; }), null, true)));
   return h("div", { class: "fusion-stage" }, effortBar, fastSlot, flow);
 }
 
@@ -2983,12 +2991,16 @@ function fusionAdvanced(route) {
   const number = (key, label, value, props, apply) => field(label, textInput(key, String(value), { type: "number", ...props, oninput: (event) => { apply(event.target.value); routing.draft.dirty = true; } }));
   const check = (label, checked, apply) => h("label", { class: "route-check" },
     h("input", { class: "check", type: "checkbox", checked, onchange: (event) => { apply(event.target.checked); routing.draft.dirty = true; } }), label);
+  const criticTools = routeCriticTools(route);
   return h("details", { class: "route-advanced" }, h("summary", { text: t("高级选项") }),
     h("div", { class: "form-row" },
-      number("min_successful", t("最少成功 Critic / Panel"), route.min_successful ?? 1, { min: "1", max: String(MAX_PANELS), step: "1" }, (value) => { route.min_successful = Number(value); }),
+      number("min_successful", t("最少成功 Critic"), route.min_successful ?? 1, { min: "1", max: String(MAX_CRITICS), step: "1" }, (value) => { route.min_successful = Number(value); }),
       number("timeout", t("单模型超时（秒）"), (route.timeout_ms ?? 300000) / 1000, { min: "1", step: "1" }, (value) => { route.timeout_ms = Math.round(Number(value) * 1000); })),
-    h("div", { class: "frow-title" }, check(t("在回答中显示 Cascade / Critique / Panel 中间结果"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }), helpTip(t("关闭后仅输出最终回复与必要降级提示，日常 Single 轮次始终保持精简输出。"))),
-    h("div", { class: "frow-title" }, check(t("允许 Critic / Panel 使用进程内只读工具"), route.panel_tools?.enabled !== false, (value) => { route.panel_tools = { max_rounds: 16, max_calls_per_model: 64, ...route.panel_tools, enabled: value }; }), helpTip(t("允许参与 Critique / Panel 评审的模型在安全只读模式下查阅工作区上下文。"))));
+    h("div", { class: "frow-title" }, check(t("在回答中显示 Cascade / Critique 中间结果"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }), helpTip(t("关闭后仅输出最终回复与必要降级提示，日常 Single 轮次始终保持精简输出。"))),
+    h("div", { class: "frow-title" }, check(t("允许 Critic 使用进程内只读工具"), criticTools?.enabled === true, (value) => {
+      route.critic_tools = { max_rounds: 16, max_calls_per_model: 64, ...criticTools, enabled: value };
+      delete route.panel_tools;
+    }), helpTip(t("默认关闭；仅在配置了授权工作区根目录（allowed_roots）或本机受信工作区头时提供只读文件工具。"))));
 }
 
 // Same checks as the native shells; the CLI validates again on save.
@@ -3002,17 +3014,20 @@ function routePayload(draft, models) {
   if (draft.kind !== "failover" && !name) throw new Error(t("名称不能为空。"));
   if (name) route.id = name; else delete route.id;
   if (draft.kind === "fusion") {
-    const panels = route.panel_models || [];
-    if (panels.length < 1 || panels.length > MAX_PANELS) throw new Error(t("请选择 1–8 个 Critic / Panel 模型。"));
+    const critics = routeCritics(route);
+    if (critics.length < 1 || critics.length > MAX_CRITICS) throw new Error(t("请选择 1–8 个 Critic 模型。"));
     const minimum = route.min_successful ?? 1;
-    if (!Number.isInteger(minimum) || minimum < 1 || minimum > panels.length) throw new Error(t("最少成功 Critic / Panel 必须是 1 到模型数量之间的整数。"));
+    if (!Number.isInteger(minimum) || minimum < 1 || minimum > critics.length) throw new Error(t("最少成功 Critic 必须是 1 到模型数量之间的整数。"));
     if (!(route.timeout_ms > 0)) route.timeout_ms = 300000;
     route.mode = "orchestration";
     route.effort = FUSION_EFFORTS.some((item) => item.id === route.effort) ? route.effort : "high";
     if (!String(route.fast_model || "").trim()) delete route.fast_model;
+    route.critic_models = critics;
+    delete route.panel_models;
     route.min_successful = minimum;
     route.show_intermediate_results = route.show_intermediate_results !== false;
-    route.panel_tools = { max_rounds: 16, max_calls_per_model: 64, enabled: true, ...route.panel_tools };
+    route.critic_tools = { max_rounds: 16, max_calls_per_model: 64, enabled: false, ...routeCriticTools(route) };
+    delete route.panel_tools;
   } else if (draft.kind === "schedule") {
     const slots = route.time_routes || [];
     if (slots.length < 1 || slots.length > MAX_SLOTS) throw new Error(t("请配置 1–24 个时段。"));
@@ -3021,7 +3036,8 @@ function routePayload(draft, models) {
       if (slots.filter((slot) => covers(slot.start_minute, slot.end_minute, minute)).length > 1) throw new Error(t("时段不能重叠。"));
     }
     route.mode = "time_rotation";
-    route.panel_models ||= [];
+    route.critic_models = routeCritics(route);
+    delete route.panel_models;
     route.judge_model ||= route.final_model;
   } else {
     const fallbacks = route.fallbacks || [];

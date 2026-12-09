@@ -64,8 +64,6 @@ pub enum FusionWorkflowPattern {
     /// Root model drafts, up to 3 cross-family critics review in parallel, and
     /// the original root model revises (or short-circuits when approved).
     Critique,
-    /// Parallel read-only advisory panel synthesized by judge before final model.
-    Panel,
 }
 
 impl FusionWorkflowPattern {
@@ -74,7 +72,6 @@ impl FusionWorkflowPattern {
             Self::Single => "single",
             Self::Cascade => "cascade",
             Self::Critique => "critique",
-            Self::Panel => "panel",
         }
     }
 }
@@ -347,7 +344,25 @@ impl FusionPolicy {
         for rule in &self.rules {
             validate_decision_rule(profile_id, rule, &mut rule_ids)?;
         }
+        anyhow::ensure!(
+            self.rules
+                .last()
+                .is_some_and(FusionDecisionRule::is_unconditional),
+            "fusion profile {profile_id} policy must end with an unconditional fallback rule"
+        );
         Ok(())
+    }
+}
+
+impl FusionDecisionRule {
+    pub fn is_unconditional(&self) -> bool {
+        self.min_complexity.is_none()
+            && self.max_complexity.is_none()
+            && self.min_verifiability.is_none()
+            && self.max_verifiability.is_none()
+            && self.min_failure_pressure.is_none()
+            && self.require_tools.is_none()
+            && self.min_context_tokens.is_none()
     }
 }
 
@@ -501,21 +516,42 @@ impl FusionTimeRoute {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct PanelToolsConfig {
-    #[serde(default = "default_true")]
+pub struct CriticToolsConfig {
+    /// Explicit opt-in for read-only host workspace tools during Critique
+    /// review. Defaults to `false` so remote models never gain filesystem access
+    /// unless explicitly enabled and authorized.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_max_rounds")]
     pub max_rounds: usize,
     #[serde(default = "default_max_calls_per_model")]
     pub max_calls_per_model: usize,
+    /// Explicit allowlist of canonical host directories that Critique tools are
+    /// authorized to read. When empty, host tools remain disabled unless a
+    /// trusted loopback host header explicitly names the workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<String>,
+    /// Optional allowlist of models authorized to receive host workspace file
+    /// contents via read-only tools. Empty means any model in this profile once
+    /// the workspace itself is authorized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_models: Vec<String>,
 }
 
-impl Default for PanelToolsConfig {
+impl CriticToolsConfig {
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.allowed_models.is_empty() || self.allowed_models.iter().any(|allowed| allowed == model)
+    }
+}
+
+impl Default for CriticToolsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_rounds: default_max_rounds(),
             max_calls_per_model: default_max_calls_per_model(),
+            allowed_roots: Vec::new(),
+            allowed_models: Vec::new(),
         }
     }
 }
@@ -531,7 +567,8 @@ pub struct FusionProfile {
     pub fast_model: Option<String>,
     #[serde(default)]
     pub time_routes: Vec<FusionTimeRoute>,
-    pub panel_models: Vec<String>,
+    #[serde(alias = "panel_models")]
+    pub critic_models: Vec<String>,
     pub judge_model: String,
     pub final_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -544,8 +581,8 @@ pub struct FusionProfile {
     pub timeout_ms: u64,
     #[serde(default = "default_true")]
     pub show_intermediate_results: bool,
-    #[serde(default)]
-    pub panel_tools: PanelToolsConfig,
+    #[serde(default, alias = "panel_tools")]
+    pub critic_tools: CriticToolsConfig,
 }
 
 impl FusionProfile {
@@ -566,7 +603,7 @@ impl FusionProfile {
         {
             return fast;
         }
-        self.panel_models
+        self.critic_models
             .iter()
             .find(|model| model.as_str() != self.final_model.as_str())
             .map_or(self.final_model.as_str(), String::as_str)
@@ -576,7 +613,7 @@ impl FusionProfile {
     pub fn referenced_models(&self) -> Vec<&str> {
         match self.mode {
             FusionMode::Orchestration => self
-                .panel_models
+                .critic_models
                 .iter()
                 .map(String::as_str)
                 .chain(
@@ -629,11 +666,11 @@ impl FusionProfile {
     }
 
     fn validate_orchestration(&self, id: &str) -> anyhow::Result<()> {
-        if !(1..=8).contains(&self.panel_models.len()) {
-            anyhow::bail!("fusion profile {id} must configure between 1 and 8 panel models");
+        if !(1..=8).contains(&self.critic_models.len()) {
+            anyhow::bail!("fusion profile {id} must configure between 1 and 8 critic models");
         }
         for model in self
-            .panel_models
+            .critic_models
             .iter()
             .map(String::as_str)
             .chain(self.fast_model.as_deref())
@@ -641,17 +678,27 @@ impl FusionProfile {
         {
             validate_model_reference(id, model)?;
         }
-        if self.min_successful == 0 || self.min_successful > self.panel_models.len() {
+        if self.min_successful == 0 || self.min_successful > self.critic_models.len() {
             anyhow::bail!(
-                "fusion profile {id} min_successful must be between 1 and the panel model count"
+                "fusion profile {id} min_successful must be between 1 and the critic model count"
             );
         }
-        if self.panel_tools.enabled
-            && (self.panel_tools.max_rounds == 0 || self.panel_tools.max_calls_per_model == 0)
+        if self.critic_tools.enabled
+            && (self.critic_tools.max_rounds == 0 || self.critic_tools.max_calls_per_model == 0)
         {
             anyhow::bail!(
-                "fusion profile {id} panel tool limits must be greater than zero when tools are enabled"
+                "fusion profile {id} critic tool limits must be greater than zero when tools are enabled"
             );
+        }
+        for root in &self.critic_tools.allowed_roots {
+            let trimmed = root.trim();
+            anyhow::ensure!(
+                !trimmed.is_empty() && std::path::Path::new(trimmed).is_absolute(),
+                "fusion profile {id} critic_tools.allowed_roots entries must be non-empty absolute paths"
+            );
+        }
+        for model in &self.critic_tools.allowed_models {
+            validate_model_reference(id, model)?;
         }
         self.effective_policy().validate(id)?;
         Ok(())

@@ -728,9 +728,10 @@ fn compact_generated_provider_ids(
     }
     for profile in &mut config.fusion_profiles {
         for reference in profile
-            .panel_models
+            .critic_models
             .iter_mut()
             .chain(profile.fast_model.iter_mut())
+            .chain(profile.critic_tools.allowed_models.iter_mut())
             .chain([&mut profile.judge_model, &mut profile.final_model])
         {
             if let Some(new_reference) = model_renames.get(reference) {
