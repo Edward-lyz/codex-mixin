@@ -120,7 +120,16 @@ pub struct RenderedAgentPatches {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ModelWireEndpoint {
+    #[serde(deserialize_with = "super::manifest::deserialize_plugin_protocol")]
+    pub protocol: crate::provider::ProviderProtocol,
+    pub api_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PluginModelEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<ModelWireEndpoint>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -241,7 +250,17 @@ pub struct ActionExecutionResult {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MarketArtifact {
+    pub version: String,
+    pub download_url: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MarketEntry {
+    /// Additive, opt-in artifact. Older hosts continue to select the original v1 fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated: Option<MarketArtifact>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -276,6 +295,16 @@ pub struct MarketIndex {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InstalledPluginSummary {
+    #[serde(default)]
+    pub plugin_api: Option<super::negotiation::Api>,
+    #[serde(default)]
+    pub compatibility: String,
+    #[serde(default)]
+    pub activation_stage: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable_optional: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<super::negotiation::Activation>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -294,6 +323,10 @@ pub struct InstalledPluginSummary {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NativePluginStatus {
+    #[serde(default)]
+    pub plugin_platform: Value,
+    #[serde(default)]
+    pub dropped_observer_events: u64,
     pub market_url: String,
     pub node_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

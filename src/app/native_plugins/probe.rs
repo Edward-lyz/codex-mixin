@@ -75,11 +75,18 @@ pub async fn run_probe(
             )
         })?;
     let plugin_root = root()?;
-    let (used_today, max_daily) = consume_probe_budget(
-        &plugin_root,
-        &plugin.manifest.id,
-        probe_cap.max_daily_probes,
-    )?;
+    let v2 = plugin.manifest.schema_version == 2;
+    let (used_today, max_daily) = {
+        let _active = plugin.effect_guard(&plugin_root)?;
+        if v2 {
+            plugin.activation()?.permits("probe.active@1")?;
+        }
+        consume_probe_budget(
+            &plugin_root,
+            &plugin.manifest.id,
+            probe_cap.max_daily_probes,
+        )?
+    };
 
     let stored = load_stored_config()?.unwrap_or_default();
     let registry = ProviderRegistry::new(crate::application::provider::runtime_providers(
@@ -94,12 +101,12 @@ pub async fn run_probe(
             &plugin_root,
             plugin,
             "probe.plan",
-            json!({
+            if v2{json!({"target":{"provider_id":provider_id,"model_id":model_id},"budget":{"used":used_today,"limit":max_daily}})}else{json!({
                 "provider_id": provider_id,
                 "model_id": model_id,
                 "budget_used": used_today,
                 "budget_limit": max_daily,
-            }),
+            })},
         )
         .await?;
     let plan: ProbePlanResponse =
@@ -115,6 +122,7 @@ pub async fn run_probe(
         .build()?;
     let mut observations = Vec::with_capacity(plan.challenges.len());
     for challenge in plan.challenges {
+        plugin.check_current(&plugin_root)?;
         let obs = execute_challenge(&plugin_root, &client, provider, model_id, &challenge).await;
         observations.push(obs);
     }
@@ -125,7 +133,9 @@ pub async fn run_probe(
             &plugin_root,
             plugin,
             "probe.analyze",
-            json!({
+            if v2{let scoped=existing_health.iter().filter(|h|h.plugin_id==plugin.manifest.id && h.provider_id==provider_id && h.model_id==model_id).collect::<Vec<_>>();
+                json!({"target":{"provider_id":provider_id,"model_id":model_id},"observations":observations,"scoped_health":scoped})}
+            else{json!({
                 "provider_id": provider_id,
                 "model_id": model_id,
                 "timestamp_ms": now_ms(),
@@ -133,9 +143,39 @@ pub async fn run_probe(
                 "budget_limit": max_daily,
                 "observations": observations,
                 "existing_health": existing_health,
-            }),
+            })},
         )
         .await?;
+    if v2 {
+        let summary = analyze_raw["summary"]
+            .as_str()
+            .filter(|s| s.len() <= 4096)
+            .context("invalid probe summary")?
+            .to_owned();
+        let mut updates = vec![];
+        if let Some(value) = analyze_raw
+            .get("health_suggestion")
+            .filter(|v| !v.is_null())
+        {
+            let s: crate::plugin::negotiation::HealthSuggestion =
+                serde_json::from_value(value.clone())?;
+            let record = s
+                .bind(&plugin.manifest.id, provider_id, model_id, now_ms())
+                .context("invalid probe health suggestion")?;
+            let _active = plugin.effect_guard(&plugin_root)?;
+            updates.push(record);
+            upsert_health_records(&plugin_root, &updates)?;
+        }
+        return Ok(ActionExecutionResult {
+            plugin_id: plugin.manifest.id.clone(),
+            action_id: "probe".into(),
+            message: summary,
+            ok: true,
+            view: None,
+            data: None,
+            health_updates: updates,
+        });
+    }
     let mut result: ActionExecutionResult =
         serde_json::from_value(analyze_raw).context("parse probe.analyze response")?;
     result.plugin_id = plugin.manifest.id.clone();

@@ -309,6 +309,29 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
         checks.push(check_gateway_models(live.bind, gateway_api_key.as_deref()).await);
     }
 
+    let plugins = codex_mixin::plugin_host::root()
+        .and_then(|root| codex_mixin::plugin_host::load_installed_plugins(&root));
+    checks.push(match plugins {
+        Ok(rows) => {
+            let stable = rows
+                .iter()
+                .filter(|p| p.manifest.schema_version == 2 && p.record.activation.is_some())
+                .count();
+            DoctorCheck::new(
+                "plugin_contract",
+                "Plugin contracts",
+                DoctorStatus::Ok,
+                format!("{stable} negotiated; {} experimental", rows.len() - stable),
+            )
+        }
+        Err(_) => DoctorCheck::new(
+            "plugin_contract",
+            "Plugin contracts",
+            DoctorStatus::Error,
+            "Cannot load the plugin registry or a required policy",
+        )
+        .hint("Run plugin status and verify the installed manifests."),
+    });
     checks.push(check_connected_clients());
     checks.push(check_gateway_log());
     let providers = match provider_task {

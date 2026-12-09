@@ -579,6 +579,7 @@ async fn connect_plugin_agent(
             );
             match plugin.manifest.runtime.kind {
                 PluginRuntimeKind::Declarative => tokio::task::spawn_blocking(move || {
+                    let _active = plugin.effect_guard(&codex_mixin::plugin_host::root()?)?;
                     plugin_agent::install_declarative(
                         &cap_install,
                         &settings,
@@ -593,6 +594,7 @@ async fn connect_plugin_agent(
                 PluginRuntimeKind::NodeStdio => {
                     let rendered = render_plugin_agent_patches(&plugin, &base, &models).await?;
                     tokio::task::spawn_blocking(move || {
+                        let _active = plugin.effect_guard(&codex_mixin::plugin_host::root()?)?;
                         plugin_agent::install_rendered(
                             &cap_install,
                             rendered,

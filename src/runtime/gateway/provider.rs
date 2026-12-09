@@ -330,10 +330,17 @@ pub(crate) async fn stream_provider_response(
     let session_id = routing
         .map(|routing| routing.session_id.as_str())
         .unwrap_or("default");
-    let redaction =
-        executor
-            .plugins
-            .before_request(provider.id(), upstream_model_id, session_id, body)?;
+    // Native replay uses more than canonical input (system, tools and additional wire
+    // fields). Both views must be redacted under ONE session before conversion restores them.
+    let (redaction, replay) = protect_native_replay(
+        executor,
+        provider.id(),
+        upstream_model_id,
+        session_id,
+        body,
+        native_messages,
+    )?;
+    let native_messages = replay.as_ref().or(native_messages);
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -384,6 +391,42 @@ pub(crate) async fn stream_provider_response(
             redaction,
         )
     })
+}
+
+type NativeReplay = (crate::anthropic::MessageRequest, Value);
+type ProtectedReplay = (
+    Option<std::sync::Arc<crate::plugin::RedactionSession>>,
+    Option<NativeReplay>,
+);
+fn protect_native_replay(
+    executor: &GatewayExecutor,
+    provider: &str,
+    model: &str,
+    session: &str,
+    body: &mut Value,
+    native_messages: Option<&NativeReplay>,
+) -> Result<ProtectedReplay, GatewayError> {
+    let mut replay = None;
+    let redaction = if let Some((native, original)) = native_messages
+        && executor.plugins.redacts(provider)
+    {
+        let mut typed = serde_json::to_value(native)?;
+        let mut original = original.clone();
+        let session = executor.plugins.before_request_with_replay(
+            provider,
+            model,
+            session,
+            body,
+            &mut [&mut typed, &mut original],
+        )?;
+        replay = Some((serde_json::from_value(typed)?, original));
+        session
+    } else {
+        executor
+            .plugins
+            .before_request(provider, model, session, body)?
+    };
+    Ok((redaction, replay))
 }
 
 async fn stream_anthropic_messages(

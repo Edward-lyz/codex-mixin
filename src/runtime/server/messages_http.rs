@@ -111,13 +111,21 @@ pub(super) async fn messages_body(
         )
         .await;
     }
-    if routing.is_some()
-        && !native_passthrough
+    let (required, observe) = state
+        .gateway
+        .plugins
+        .native_policy(provider.id(), upstream_model_id);
+    if required && native_passthrough {
+        return Err(GatewayError::BadRequest(
+            "native Messages payload cannot be represented with the active plugin policy".into(),
+        ));
+    }
+    let contextual = routing.is_some()
         && state
             .gateway
             .context_engine()
-            .is_some_and(|engine| engine.is_enabled())
-    {
+            .is_some_and(|engine| engine.is_enabled());
+    if !native_passthrough && (contextual || required || observe) {
         let responses_body =
             crate::protocol::anthropic_compat::native_message_request_to_responses(
                 &request,

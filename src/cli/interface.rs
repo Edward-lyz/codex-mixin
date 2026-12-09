@@ -8,6 +8,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
     let paths = crate::cli::commands::connect::codex::resolve_codex_install_paths(None, None)?;
     let value = json!({
         "protocol_version": PROTOCOL_VERSION,
+        "plugin_platform": codex_mixin::plugin::negotiation::diagnostics(),
         "version": env!("CARGO_PKG_VERSION"),
         "default_account": default_account_view(),
         "provider_catalog": provider_catalog(),
@@ -135,6 +136,10 @@ fn provider_catalog() -> Value {
 }
 
 pub(super) fn command_error(error: &anyhow::Error) -> Value {
+    if let Some(fault) = error.downcast_ref::<codex_mixin::plugin::negotiation::RpcFault>() {
+        return json!({"protocol_version":PROTOCOL_VERSION,"error":{"code":fault.code,"message":fault.to_string(),
+            "jsonrpc_code":fault.jsonrpc_code,"retryable":fault.retryable,"committed":fault.committed,"stage":fault.stage}});
+    }
     let (code, committed, stage) = if error
         .downcast_ref::<crate::cli::commands::connect::codex::CodexRequiresGatewayError>()
         .is_some()

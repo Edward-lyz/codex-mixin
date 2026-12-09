@@ -54,6 +54,7 @@ pub struct ProviderRuntime {
     definition: ProviderDefinition,
     adapter: &'static dyn ProviderAdapter,
     api_url: Url,
+    plugin_endpoints: std::collections::HashMap<String, (ProviderProtocol, Url)>,
     openai_responses_url: Option<Url>,
     models_url: Option<Url>,
     image_generation_url: Option<Url>,
@@ -102,7 +103,24 @@ impl ProviderRuntime {
         } else {
             HeaderMap::new()
         };
+        let mut plugin_endpoints = std::collections::HashMap::new();
+        if definition.native_plugin_id.is_some() && definition.request_policy.plugin_model_endpoints
+        {
+            for m in &definition.cached_models {
+                if let (Some(protocol), Some(path)) = (m.protocol, m.api_path.as_deref()) {
+                    anyhow::ensure!(
+                        path.starts_with('/') && !path.starts_with("//") && path.len() <= 2048,
+                        "invalid relative plugin model endpoint"
+                    );
+                    plugin_endpoints.insert(
+                        m.id.clone(),
+                        (protocol, endpoint_url(&definition.base_url, path)?),
+                    );
+                }
+            }
+        }
         Ok(Self {
+            plugin_endpoints,
             definition,
             adapter,
             api_url,
@@ -233,7 +251,10 @@ impl ProviderRuntime {
     }
 
     pub fn protocol_for_model(&self, model: &str) -> ProviderProtocol {
-        self.adapter.protocol_for_model(&self.definition, model)
+        self.plugin_endpoints.get(model).map_or_else(
+            || self.adapter.protocol_for_model(&self.definition, model),
+            |(protocol, _)| *protocol,
+        )
     }
 
     pub fn api_url(&self) -> &Url {
@@ -241,6 +262,9 @@ impl ProviderRuntime {
     }
 
     pub fn api_url_for_model(&self, model: &str) -> Cow<'_, Url> {
+        if let Some((_, url)) = self.plugin_endpoints.get(model) {
+            return Cow::Borrowed(url);
+        }
         self.adapter.api_url_for_model(
             &self.definition,
             &self.api_url,

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::plugin::{
     CompiledRedactionRule, HealthObserverSpec, HealthRecord, HealthStatus, ParamOverrideSpec,
     PluginRuntimeKind, RedactionAction, RedactionOutcome, RedactionRuleSpec, RedactionSession,
-    UiBadge, UiBlock, UiKeyValue, UiStatCard, UiTone, UiView, redact_request_body,
+    UiBadge, UiBlock, UiKeyValue, UiStatCard, UiTone, UiView,
 };
 
 use super::store::{LoadedPlugin, TelemetryStore, effective_settings};
@@ -46,11 +46,27 @@ pub struct CompiledDeclarative {
     pub health_observers: Vec<(String, HealthObserverSpec)>,
 }
 
+fn rule_settings(plugin: &LoadedPlugin) -> BTreeMap<String, Value> {
+    let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
+    if plugin.manifest.schema_version == 1 {
+        return settings;
+    }
+    plugin
+        .manifest
+        .declarative
+        .as_ref()
+        .into_iter()
+        .flat_map(|d| d.setting_bindings.iter())
+        .filter_map(|(role, key)| settings.get(key).map(|v| (role.clone(), v.clone())))
+        .collect()
+}
+
 impl CompiledDeclarative {
     pub fn compile(plugins: &[LoadedPlugin]) -> Self {
         let mut out = Self::default();
         for plugin in plugins {
             if !plugin.record.enabled
+                || !plugin.allows("declarative.rules@1")
                 || plugin.manifest.runtime.kind != PluginRuntimeKind::Declarative
             {
                 continue;
@@ -58,7 +74,7 @@ impl CompiledDeclarative {
             let Some(spec) = &plugin.manifest.declarative else {
                 continue;
             };
-            let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
+            let settings = rule_settings(plugin);
             compile_redaction_plugin(&mut out, plugin, spec, &settings);
             compile_param_overrides(&mut out, spec);
             compile_stream_filters(&mut out, spec, &settings);
@@ -75,6 +91,21 @@ impl CompiledDeclarative {
         self.strip_think_tags || self.guard_empty_reply
     }
 
+    pub fn redacts(&self, provider: &str) -> bool {
+        self.redaction_plugins
+            .iter()
+            .any(|p| p.applies_to(provider))
+    }
+    pub fn changes(&self, provider: &str, model: &str) -> bool {
+        self.redacts(provider)
+            || self.has_stream_filters()
+            || self.param_overrides.iter().any(|r| {
+                r.provider_regex
+                    .as_ref()
+                    .is_none_or(|re| re.is_match(provider))
+                    && r.model_regex.as_ref().is_none_or(|re| re.is_match(model))
+            })
+    }
     pub fn apply_before_request(
         &self,
         provider_id: &str,
@@ -82,6 +113,7 @@ impl CompiledDeclarative {
         session_id: &str,
         hmac_secret: &[u8],
         body: &mut Value,
+        replay: &mut [&mut Value],
     ) -> Result<Option<RedactionSession>, String> {
         apply_param_overrides(&self.param_overrides, provider_id, model_id, body);
         let mut active_rules: Vec<CompiledRedactionRule> = Vec::new();
@@ -93,7 +125,12 @@ impl CompiledDeclarative {
         if active_rules.is_empty() {
             return Ok(None);
         }
-        match redact_request_body(body, &active_rules, hmac_secret, session_id) {
+        match crate::plugin::redaction::redact_request_parts(
+            std::iter::once(body).chain(replay.iter_mut().map(|r| &mut **r)),
+            &active_rules,
+            hmac_secret,
+            session_id,
+        ) {
             RedactionOutcome::Unchanged => Ok(None),
             RedactionOutcome::Masked(session) => Ok(Some(session)),
             RedactionOutcome::Rejected { label, .. } => {
@@ -308,7 +345,7 @@ pub fn render_declarative_view(
     telemetry: &TelemetryStore,
     health: &[HealthRecord],
 ) -> UiView {
-    let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
+    let settings = rule_settings(plugin);
     let mut blocks = Vec::new();
     let mut badges = vec![
         UiBadge {

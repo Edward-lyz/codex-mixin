@@ -40,6 +40,8 @@ pub struct PluginRegistryState {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InstalledPluginRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<crate::plugin::negotiation::Activation>,
     pub enabled: bool,
     pub source: String,
     pub installed_at_ms: u64,
@@ -126,6 +128,8 @@ struct EncryptedSecretBox {
     encryption: String,
     nonce: String,
     ciphertext: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expires_at_ms: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +140,106 @@ pub struct LoadedPlugin {
     pub data_dir: PathBuf,
 }
 
+impl LoadedPlugin {
+    pub fn activation(&self) -> anyhow::Result<&crate::plugin::negotiation::Activation> {
+        self.record
+            .activation
+            .as_ref()
+            .filter(|_| self.manifest.schema_version == 2)
+            .context("v2 plugin is not activated")
+    }
+    pub fn allows(&self, capability: &str) -> bool {
+        self.manifest.schema_version == 1
+            || self
+                .activation()
+                .is_ok_and(|a| a.accepted.contains(capability))
+    }
+    pub fn credential_key(&self, purpose: &str) -> anyhow::Result<String> {
+        crate::plugin::negotiation::credential_key(
+            &self.manifest,
+            purpose,
+            &effective_settings(&self.manifest, &self.record.settings),
+        )
+    }
+    pub fn credential_keys(
+        &self,
+        method: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        self.activation()?
+            .credentials
+            .get(method)
+            .into_iter()
+            .flatten()
+            .map(|key| self.credential_key(key))
+            .collect()
+    }
+    /// Hold this guard across a local side effect; never across an RPC or network request.
+    pub fn effect_guard(&self, root: &Path) -> anyhow::Result<Option<fs::File>> {
+        if self.manifest.schema_version == 1 {
+            return Ok(None);
+        }
+        let lock = lock_state(root)?;
+        self.check_current(root)?;
+        Ok(Some(lock))
+    }
+    pub fn check_current(&self, root: &Path) -> anyhow::Result<()> {
+        if self.manifest.schema_version == 1 {
+            return Ok(());
+        }
+        let expected = self.activation()?;
+        let current = load_state(root)?.plugins.remove(&self.manifest.id);
+        anyhow::ensure!(
+            current.is_some_and(|r| r.enabled && r.activation.as_ref() == Some(expected)),
+            "stale_activation: plugin was removed, changed, or disabled"
+        );
+        Ok(())
+    }
+}
+/// Bounded host events only. Never log plug-in stdout, stderr, settings, URLs or credentials.
+#[derive(Deserialize, Serialize)]
+pub struct LifecycleEvent {
+    pub timestamp_ms: u64,
+    pub stage: String,
+}
+pub fn lifecycle_events(root: &Path, id: &str) -> anyhow::Result<Vec<LifecycleEvent>> {
+    validate_plugin_id(id)?;
+    let path = root.join("events").join(format!("{id}.json"));
+    match fs::read(path) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn record_lifecycle(root: &Path, id: &str, stage: &'static str) -> anyhow::Result<()> {
+    validate_plugin_id(id)?;
+    let path = root.join("events").join(format!("{id}.json"));
+    ensure_owner_only_dir(&root.join("events"))?;
+    let _guard = crate::platform::oauth::lock_oauth(&path)?;
+    let mut events = lifecycle_events(root, id)?;
+    events.push(LifecycleEvent {
+        timestamp_ms: now_ms(),
+        stage: stage.into(),
+    });
+    if events.len() > 32 {
+        events.drain(..events.len() - 32);
+    }
+    write_owner_only(&path, &serde_json::to_vec(&events)?)
+}
+pub fn observer_drops(root: &Path) -> anyhow::Result<u64> {
+    match fs::read(root.join("observer-drops.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn add_observer_drops(root: &Path, delta: u64) -> anyhow::Result<()> {
+    let path = root.join("observer-drops.json");
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    write_owner_only(
+        &path,
+        &serde_json::to_vec(&observer_drops(root)?.saturating_add(delta))?,
+    )
+}
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -234,7 +338,42 @@ pub fn load_manifest(plugin_dir: &Path) -> anyhow::Result<PluginManifest> {
     let path = plugin_dir.join(MANIFEST_FILE_NAME);
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("read plugin manifest {}", path.display()))?;
-    let manifest: PluginManifest = serde_json::from_str(&raw)
+    let mut raw: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse plugin manifest {}", path.display()))?;
+    // Extension names were unknown and ignored by schema 1. Do not reinterpret legacy data.
+    if raw["schema_version"] == 1
+        && let Some(obj) = raw.as_object_mut()
+    {
+        if let Some(d) = obj.get_mut("declarative").and_then(Value::as_object_mut) {
+            d.remove("setting_bindings");
+        }
+        if let Some(provider) = obj
+            .get_mut("capabilities")
+            .and_then(|v| v.get_mut("provider"))
+            .and_then(Value::as_object_mut)
+        {
+            provider.remove("credential_purpose");
+        }
+        for name in ["plugin_api", "requires", "optional"] {
+            obj.remove(name);
+        }
+        if let Some(p) = obj.get_mut("permissions").and_then(Value::as_object_mut) {
+            p.remove("upstream_origins");
+            p.remove("auth_origins");
+            p.remove("credentials");
+        }
+        if let Some(actions) = obj
+            .get_mut("ui")
+            .and_then(|v| v.get_mut("actions"))
+            .and_then(Value::as_array_mut)
+        {
+            for a in actions.iter_mut().filter_map(Value::as_object_mut) {
+                a.remove("binding");
+                a.remove("input_schema");
+            }
+        }
+    }
+    let manifest: PluginManifest = serde_json::from_value(raw)
         .with_context(|| format!("parse plugin manifest {}", path.display()))?;
     manifest.validate()?;
     Ok(manifest)
@@ -245,11 +384,21 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
     let mut loaded = Vec::with_capacity(state.plugins.len());
     for (id, record) in state.plugins {
         let dir = installed_dir(root, &id)?;
+        let required = record.enabled
+            && record
+                .activation
+                .as_ref()
+                .is_some_and(|a| a.accepted.contains("declarative.rules@1"));
         if !dir.join(MANIFEST_FILE_NAME).is_file() {
+            ensure!(!required, "mandatory plugin policy {id} is missing");
             continue;
         }
         match load_manifest(&dir) {
-            Ok(manifest) if manifest.id == id => {
+            Ok(manifest)
+                if manifest.id == id
+                    && (!required
+                        || manifest.schema_version == 2 && manifest.declarative.is_some()) =>
+            {
                 let data_dir = data_dir(root, &id)?;
                 loaded.push(LoadedPlugin {
                     manifest,
@@ -259,6 +408,7 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
                 });
             }
             Ok(manifest) => {
+                ensure!(!required, "mandatory plugin policy {id} has changed");
                 tracing::warn!(
                     expected = %id,
                     actual = %manifest.id,
@@ -266,6 +416,9 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
                 );
             }
             Err(error) => {
+                if required {
+                    return Err(error).context(format!("mandatory plugin policy {id} is invalid"));
+                }
                 tracing::warn!(
                     plugin_id = %id,
                     error = %format!("{error:#}"),
@@ -360,6 +513,86 @@ pub fn load_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<BTreeMap<Str
     serde_json::from_slice(plaintext).context("parse decrypted plugin secrets")
 }
 
+fn read_secret_box(root: &Path, id: &str) -> anyhow::Result<Option<EncryptedSecretBox>> {
+    validate_plugin_id(id)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes).context("invalid credential store")?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+/// The encryption nonce already changes on *every* atomic namespace write. It is an
+/// opaque revision, not derived from the plaintext. Namespace-wide conflicts are conservative.
+#[derive(Clone)]
+pub struct CredentialSnapshot {
+    pub revision: Option<String>,
+    pub expires_at_ms: Option<u64>,
+}
+pub fn credential_snapshot(root: &Path, id: &str, key: &str) -> anyhow::Result<CredentialSnapshot> {
+    let boxed = read_secret_box(root, id)?;
+    Ok(CredentialSnapshot {
+        revision: boxed.as_ref().map(|b| b.nonce.clone()),
+        expires_at_ms: boxed
+            .as_ref()
+            .and_then(|b| b.expires_at_ms.get(key).copied()),
+    })
+}
+pub fn commit_credential(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    key: &str,
+    method: &str,
+    snapshot: &CredentialSnapshot,
+    result: Value,
+    deadline: u64,
+) -> anyhow::Result<()> {
+    ensure!(
+        plugin.credential_keys(method)?.contains(key),
+        "permission_denied: undeclared credential write"
+    );
+    let update = &result["credential_update"];
+    ensure!(
+        update["key"].as_str() == Some(key)
+            && update.get("expected_revision") == Some(&serde_json::json!(snapshot.revision)),
+        "conflict: credential transaction does not match"
+    );
+    let value = update["value"]
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 128 * 1024)
+        .context("invalid credential update")?;
+    let expiry = match update.get("expires_at_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().context("invalid credential expiry")?),
+    };
+    let _state = lock_state(root)?;
+    plugin.check_current(root)?;
+    let id = &plugin.manifest.id;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _secret = crate::platform::oauth::lock_oauth(&path)?;
+    let boxed = read_secret_box(root, id)?;
+    ensure!(
+        boxed.as_ref().map(|b| &b.nonce) == snapshot.revision.as_ref(),
+        "conflict: credential changed during authorization"
+    );
+    let now = now_ms();
+    ensure!(
+        now < deadline && expiry.is_none_or(|v| v > now),
+        "expired credential transaction"
+    );
+    let mut values = load_plugin_secrets(root, id)?;
+    values.insert(key.into(), value.into());
+    let mut expires = boxed.map(|b| b.expires_at_ms).unwrap_or_default();
+    if let Some(ts) = expiry {
+        expires.insert(key.into(), ts);
+    } else {
+        expires.remove(key);
+    }
+    save_plugin_secrets(root, id, &values, expires)
+}
+
 pub fn update_plugin_secrets(
     root: &Path,
     id: &str,
@@ -370,7 +603,17 @@ pub fn update_plugin_secrets(
     let _lock = crate::platform::oauth::lock_oauth(&path)?;
     let mut secrets = load_plugin_secrets(root, id)?;
     if update(&mut secrets) {
-        save_plugin_secrets(root, id, &secrets)?;
+        // A manual change invalidates any expiry information about the old value.
+        let mut expiry = read_secret_box(root, id)?
+            .map(|boxed| boxed.expires_at_ms)
+            .unwrap_or_default();
+        if !expiry.is_empty() {
+            let original = load_plugin_secrets(root, id)?;
+            expiry.retain(|key, _| {
+                secrets.contains_key(key) && secrets.get(key) == original.get(key)
+            });
+        }
+        save_plugin_secrets(root, id, &secrets, expiry)?;
     }
     Ok(secrets)
 }
@@ -379,6 +622,7 @@ fn save_plugin_secrets(
     root: &Path,
     id: &str,
     secrets: &BTreeMap<String, String>,
+    expires_at_ms: BTreeMap<String, u64>,
 ) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     let secrets_dir = root.join("secrets");
@@ -405,6 +649,7 @@ fn save_plugin_secrets(
         encryption: SECRETS_ENCRYPTION.to_owned(),
         nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
         ciphertext: base64::engine::general_purpose::STANDARD.encode(&buf),
+        expires_at_ms,
     };
     write_owner_only(&path, &serde_json::to_vec_pretty(&boxed)?)?;
     touch_pipeline_generation(root)
