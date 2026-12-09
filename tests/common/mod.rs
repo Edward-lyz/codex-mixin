@@ -11,6 +11,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_codex-mixin");
 const DEAD_PROXY: &str = "http://127.0.0.1:9";
@@ -64,4 +65,20 @@ pub fn tokio_cli(root: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(BINARY);
     isolate(command.as_std_mut(), root);
     command
+}
+
+/// Reap the foreground gateway even when an assertion unwinds the test.
+/// Tokio's kill_on_drop alone can outlive a runtime that is shutting down.
+pub(super) struct Gateway(pub(super) tokio::process::Child);
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+        for _ in 0..100 {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
 }

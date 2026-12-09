@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 mod common;
+use common::Gateway;
 
 const MODEL: &str = "gemini-3.8-flash-high";
 static GATEWAY_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -129,22 +130,6 @@ fn path_with(bin: &Path) -> std::ffi::OsString {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&existing)))
         .expect("compose PATH")
-}
-
-struct Gateway(tokio::process::Child);
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-        // SIGKILL is synchronous, but the child must also be reaped; otherwise
-        // a test leaving the runtime immediately can leave it running.
-        for _ in 0..100 {
-            match self.0.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
-    }
 }
 
 async fn start_gateway(root: &Path, bin: &Path, capture: &Path) -> (Gateway, std::net::SocketAddr) {
