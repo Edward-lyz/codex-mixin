@@ -356,6 +356,27 @@ async fn fails_over_to_the_next_model_after_an_upstream_server_error() {
     assert_eq!(models, vec![json!("DeepSeek-V4-Flash"), json!("panel-a")]);
 }
 
+async fn failover_request(gateway: &str, model: &str) -> String {
+    let mut body = responses_request();
+    body["model"] = json!(model);
+    reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+async fn advance_route_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn a_route_briefly_prefers_only_a_backup_that_finished() {
     const A: &str = "DeepSeek-V4-Flash";
@@ -372,7 +393,8 @@ async fn a_route_briefly_prefers_only_a_backup_that_finished() {
             (A | B, 0 | 1) | (A, 4) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             (C, 3) => ([(header::CONTENT_TYPE, "text/event-stream")], "event: response.created\ndata: {\"type\":\"response.created\"}\n\n").into_response(),
             (A, 5) => StatusCode::BAD_REQUEST.into_response(),
-            (C, 0) => ([(header::CONTENT_TYPE,"text/event-stream")],
+            (A, 7) => ([(header::CONTENT_TYPE, "text/event-stream")], "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}\n\n").into_response(),
+            (C, 0) | (B, 6) => ([(header::CONTENT_TYPE,"text/event-stream")],
                 "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"interrupted\"}}}\n\n").into_response(),
             _ => ([(header::CONTENT_TYPE,"text/event-stream")],
                 "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n").into_response(),
@@ -391,31 +413,312 @@ async fn a_route_briefly_prefers_only_a_backup_that_finished() {
         ..Default::default()
     });
     let gateway = spawn_gateway_with_config(config).await;
-    let client = reqwest::Client::new();
     let send = |n, model: &'static str| {
         phase.store(n, Ordering::SeqCst);
-        let mut body = responses_request();
-        body["model"] = json!(model);
-        let req = client
-            .post(format!("{gateway}/v1/responses"))
-            .bearer_auth("gateway-key")
-            .json(&body);
-        async move { req.send().await.unwrap().text().await.unwrap() }
+        failover_request(&gateway, model)
     };
     let model = "DeepSeek-V4-Flash-custom";
     assert!(send(0, model).await.contains("response.failed"));
-    assert!(send(1, model).await.contains("response.completed")); // still A,B,C; remembers C
-    send(2, model).await;
+    assert!(send(1, model).await.contains("response.completed")); // A,B,C; remembers C
+    advance_route_clock(20).await;
+    send(2, model).await; // past 10 seconds: still C
     send(2, "panel-b-custom").await;
-    send(3, model).await; // remembered C fails: immediately give A a chance
+    send(3, model).await; // remembered C fails before output: retry A now
     send(4, model).await; // A fails; B answers
+    advance_route_clock(20).await;
+    send(2, model).await; // B hit must not renew
+    advance_route_clock(11).await;
+    send(5, model).await; // original order; HTTP 400 does not train
     send(2, model).await;
-    tokio::time::sleep(Duration::from_secs(11)).await;
-    send(5, model).await; // window expired: original order; client error does not train it
+    send(7, model).await; // stream-level input rejection: fallback only for this request
     send(2, model).await;
+    send(4, model).await;
+    assert!(send(6, model).await.contains("response.failed")); // do not replay partial B
+    send(2, model).await; // do not keep B after its failure
     assert_eq!(
         *calls.lock().unwrap(),
-        [A, B, C, A, B, C, C, "panel-b", C, A, A, B, B, A, B, A]
+        [
+            A, B, C, A, B, C, C, "panel-b", C, A, A, B, B, A, B, A, A, B, A, A, B, B, A
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failover_never_learns_a_truncated_chat_or_message_stream() {
+    for protocol in [
+        ProviderProtocol::OpenAiChat,
+        ProviderProtocol::AnthropicMessages,
+    ] {
+        let chat = protocol == ProviderProtocol::OpenAiChat;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let ups = Router::new().route(
+            "/fixture",
+            post(move |Json(body): Json<Value>| {
+                let model = body["model"].as_str().unwrap().to_owned();
+                let primary = model == "DeepSeek-V4-Flash";
+                let mut seen = log.lock().unwrap();
+                let first_backup = !seen.iter().any(|m| m == "panel-a");
+                seen.push(model);
+                let body = if chat {
+                    let text = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+                    if first_backup {
+                        text.to_owned()
+                    } else {
+                        format!("{text}data: [DONE]\n\n")
+                    }
+                } else {
+                    let text = text_sse_with("partial");
+                    if first_backup {
+                        text.split("event: message_delta")
+                            .next()
+                            .unwrap()
+                            .to_owned()
+                    } else {
+                        text
+                    }
+                };
+                let response = if primary {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                } else {
+                    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                };
+                async { response }
+            }),
+        );
+        let mut config = failover_config(spawn_router(ups).await);
+        config.providers[0].protocol = protocol;
+        config.providers[0].api_path = "/fixture".to_owned();
+        let gateway = spawn_gateway_with_config(config).await;
+        let first = failover_request(&gateway, "DeepSeek-V4-Flash-custom").await;
+        assert!(first.contains("partial"), "{first}");
+        assert!(!first.contains("response.completed"), "{first}");
+        assert!(first.contains("response.failed"), "{first}");
+        for _ in 0..2 {
+            assert!(
+                failover_request(&gateway, "DeepSeek-V4-Flash-custom")
+                    .await
+                    .contains("response.completed")
+            );
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "DeepSeek-V4-Flash",
+                "panel-a",
+                "DeepSeek-V4-Flash",
+                "panel-a",
+                "panel-a"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failover_doubles_only_a_failed_recovery_and_caps_and_resets() {
+    use std::sync::atomic::AtomicBool;
+    const A: &str = "DeepSeek-V4-Flash";
+    const B: &str = "panel-a";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (log, signal, wait, hold, mode_for_upstream) = (
+        calls.clone(),
+        entered.clone(),
+        release.clone(),
+        gate.clone(),
+        mode.clone(),
+    );
+    let ups = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let (signal, wait) = (signal.clone(), wait.clone());
+            let name = body["model"].as_str().unwrap().to_owned();
+            log.lock().unwrap().push(name.clone());
+            let block = name == A && hold.swap(false, Ordering::SeqCst);
+            let mode = mode_for_upstream.load(Ordering::SeqCst);
+            async move {
+                if block {
+                    signal.notify_one();
+                    wait.notified().await;
+                }
+                match (name.as_str(), mode) {
+                    (A, 2) => StatusCode::BAD_REQUEST.into_response(),
+                    (A, 0 | 3) | (B, 3) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    _ => {
+                        ([(header::CONTENT_TYPE, "text/event-stream")], text_sse()).into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let gateway = spawn_gateway_with_config(failover_config(spawn_router(ups).await)).await;
+    let send = || failover_request(&gateway, "DeepSeek-V4-Flash-custom");
+    let took = || std::mem::take(&mut *calls.lock().unwrap());
+    send().await;
+    assert_eq!(took(), [A, B]); // 30 s
+    advance_route_clock(20).await;
+    send().await;
+    assert_eq!(took(), [B]);
+    advance_route_clock(11).await;
+    gate.store(true, Ordering::SeqCst);
+    let g = gateway.clone();
+    let probe = tokio::spawn(async move { failover_request(&g, "DeepSeek-V4-Flash-custom").await });
+    tokio::time::timeout(Duration::from_secs(8), entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), join_all((0..3).map(|_| send())))
+        .await
+        .unwrap();
+    release.notify_one();
+    probe.await.unwrap();
+    assert_eq!(took(), [A, B, B, B, B]); // one A sampled, peers used B, then probe's B succeeded
+    for (advance, expected) in [
+        (31, &[B][..]),
+        (30, &[A, B]),
+        (61, &[B]),
+        (60, &[A, B]),
+        (121, &[A, B]),
+    ] {
+        advance_route_clock(advance).await;
+        send().await;
+        assert_eq!(took(), expected);
+    }
+    advance_route_clock(121).await;
+    mode.store(1, Ordering::SeqCst);
+    send().await;
+    assert_eq!(took(), [A]); // A's own ACK resets
+    mode.store(0, Ordering::SeqCst);
+    send().await;
+    assert_eq!(took(), [A, B]);
+    advance_route_clock(31).await;
+    mode.store(2, Ordering::SeqCst);
+    send().await;
+    assert_eq!(took(), [A, B]); // 400: don't extend
+    mode.store(3, Ordering::SeqCst);
+    send().await;
+    assert_eq!(took(), [A, B]); // failed B: don't extend
+    mode.store(1, Ordering::SeqCst);
+    send().await;
+    assert_eq!(took(), [A]);
+}
+
+#[tokio::test]
+async fn failover_late_preferred_failure_keeps_a_newer_confirmation() {
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (signal, gate, log) = (entered.clone(), release.clone(), calls.clone());
+    let ups = Router::new().route("/fixture",post(move |Json(body): Json<Value>| {
+        let (signal,gate) = (signal.clone(),gate.clone());
+        let model = body["model"].as_str().unwrap().to_owned();
+        let nth = { let mut log=log.lock().unwrap(); log.push(model.clone()); log.len() };
+        async move {
+            if model == "DeepSeek-V4-Flash" { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+            if nth == 3 {
+                let stream = async_stream::stream! {
+                    yield Ok::<_,std::convert::Infallible>("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n");
+                    signal.notify_one(); gate.notified().await;
+                    yield Ok("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"late\"}}}\n\n");
+                };
+                return ([(header::CONTENT_TYPE,"text/event-stream")],Body::from_stream(stream)).into_response();
+            }
+            ([(header::CONTENT_TYPE,"text/event-stream")], "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n").into_response()
+        }
+    }));
+    let mut config = failover_config(spawn_router(ups).await);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/fixture".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let model = "DeepSeek-V4-Flash-custom";
+    failover_request(&gateway, model).await;
+    let g = gateway.clone();
+    let old = tokio::spawn(async move { failover_request(&g, model).await });
+    tokio::time::timeout(Duration::from_secs(8), entered.notified())
+        .await
+        .unwrap();
+    advance_route_clock(31).await;
+    assert!(
+        failover_request(&gateway, model)
+            .await
+            .contains("response.completed")
+    );
+    release.notify_one();
+    assert!(old.await.unwrap().contains("response.failed"));
+    failover_request(&gateway, model).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "DeepSeek-V4-Flash",
+            "panel-a",
+            "panel-a",
+            "DeepSeek-V4-Flash",
+            "panel-a",
+            "panel-a"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failover_late_backup_does_not_override_a_newer_primary_answer() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (started, unblock, seen) = (entered.clone(), release.clone(), calls.clone());
+    let ups = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let (started, unblock) = (started.clone(), unblock.clone());
+            let name = body["model"].as_str().unwrap().to_owned();
+            let (first, wait) = {
+                let mut log = seen.lock().unwrap();
+                log.push(name.clone());
+                (log.len() == 1, log.len() == 2)
+            };
+            async move {
+                if first {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if name == "panel-a" && wait {
+                    started.notify_one();
+                    unblock.notified().await;
+                }
+                ([(header::CONTENT_TYPE, "text/event-stream")], text_sse()).into_response()
+            }
+        }),
+    );
+    let gateway = spawn_gateway_with_config(failover_config(spawn_router(ups).await)).await;
+    let first = gateway.clone();
+    let old =
+        tokio::spawn(async move { failover_request(&first, "DeepSeek-V4-Flash-custom").await });
+    tokio::time::timeout(Duration::from_secs(8), entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        failover_request(&gateway, "DeepSeek-V4-Flash-custom")
+            .await
+            .contains("response.completed")
+    );
+    release.notify_one();
+    assert!(old.await.unwrap().contains("response.completed"));
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        failover_request(&gateway, "DeepSeek-V4-Flash-custom"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "DeepSeek-V4-Flash",
+            "panel-a",
+            "DeepSeek-V4-Flash",
+            "DeepSeek-V4-Flash"
+        ]
     );
 }
 

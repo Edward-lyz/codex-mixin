@@ -7,8 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -28,36 +29,99 @@ const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STATUS_ITEM_ID: &str = "failover_status";
 
-/// A hint, not a ban: the configured order is always the fallback. Entries
-/// are keyed only by configured route; using a hint does not extend its life.
+const INITIAL_WINDOW: Duration = Duration::from_secs(30);
+const MAX_WINDOW: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
-pub(super) struct RecentFallbacks(Mutex<BTreeMap<String, (usize, Instant)>>);
+pub(super) struct RecentFallbacks(Mutex<BTreeMap<String, RouteHistory>>);
+
+/// One bounded record per configured route, independent of session or provider.
+#[derive(Default)]
+struct RouteHistory {
+    issued: u64,
+    applied: u64,
+    preferred: Option<(usize, Instant, Duration)>,
+    probe: Option<(Weak<()>, Instant)>,
+}
+
+pub(super) struct Turn {
+    serial: u64,
+    observed: u64,
+    pub(super) first: usize,
+    window: Duration,
+    // Dropping a cancelled recovery request releases its reservation without a timer task.
+    _probe: Option<Arc<()>>,
+}
 
 impl RecentFallbacks {
-    pub(super) fn preferred(&self, entry: &str) -> Option<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(entry)
-            .filter(|(_, since)| since.elapsed() < Duration::from_secs(10))
-            .map(|(slot, _)| *slot)
+    pub(super) fn begin(&self, entry: &str) -> Turn {
+        let mut routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = routes.entry(entry.to_owned()).or_default();
+        route.issued = route.issued.saturating_add(1);
+        let mut turn = Turn {
+            serial: route.issued,
+            observed: route.applied,
+            first: 0,
+            window: INITIAL_WINDOW,
+            _probe: None,
+        };
+        if let Some((slot, until, span)) = route.preferred {
+            let now = Instant::now();
+            if now < until
+                || route
+                    .probe
+                    .as_ref()
+                    .is_some_and(|(owner, end)| owner.strong_count() != 0 && now < *end)
+            {
+                turn.first = slot;
+            } else {
+                // Only a real request probes. Fence off a stalled predecessor;
+                // one still-open stream cannot keep the whole route on backup forever.
+                let owner = Arc::new(());
+                route.probe = Some((Arc::downgrade(&owner), now + MAX_WINDOW));
+                route.applied = turn.serial;
+                turn.observed = turn.serial;
+                turn.window = (span * 2).min(MAX_WINDOW);
+                turn._probe = Some(owner);
+            }
+        }
+        turn
     }
 
-    pub(super) fn forget(&self, entry: &str, slot: usize) {
-        let mut hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if hints.get(entry).is_some_and(|(old, _)| *old == slot) {
-            hints.remove(entry);
+    // Old completions cannot override a newer primary ACK. A failed preferred turn
+    // may only withdraw the exact routing decision it actually used.
+    fn update(&self, entry: &str, turn: &Turn, slot: Option<usize>, withdraw: bool) {
+        let mut routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(route) = routes.get_mut(entry) else {
+            return;
+        };
+        if turn.serial < route.applied || withdraw && route.applied != turn.observed {
+            return;
         }
+        route.applied = turn.serial;
+        route.probe = None;
+        route.preferred = slot.map(|slot| (slot, Instant::now() + turn.window, turn.window));
+    }
+
+    pub(super) fn withdraw(&self, entry: &str, turn: &Turn) {
+        self.update(entry, turn, None, true);
     }
 
     pub(super) fn on_completion(
         self: &Arc<Self>,
         stream: ResponseStream,
         entry: String,
+        turn: Turn,
         slot: usize,
     ) -> ResponseStream {
-        let hints = Arc::clone(self);
-        let mut observe = Some((SseDecoder::default(), entry));
+        let watch = Watch {
+            routes: Arc::clone(self),
+            entry,
+            turn,
+            slot,
+            answered: false,
+        };
+        let mut observe = Some((SseDecoder::default(), watch));
         let mut output = false;
         stream
             .inspect(move |item| {
@@ -65,7 +129,6 @@ impl RecentFallbacks {
                 let Some((decoder, _)) = observe.as_mut() else {
                     return;
                 };
-                // Observation must not buffer unbounded frames or delay the final upstream.
                 if decoder.remaining().len().saturating_add(bytes.len()) > 1024 * 1024 {
                     observe = None;
                     return;
@@ -90,25 +153,49 @@ impl RecentFallbacks {
                     }
                     output |= super::cache_shape::contains_output_delta(&value);
                     if value["type"] == "response.completed" {
-                        let answered = output
-                            || value
-                                .pointer("/response/output")
-                                .and_then(Value::as_array)
-                                .is_some_and(|items| !items.is_empty());
-                        if let Some((_, entry)) = observe.take()
-                            && answered
-                        {
-                            hints
-                                .0
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(entry, (slot, Instant::now()));
+                        let completed = value
+                            .pointer("/response/status")
+                            .is_none_or(|s| s == "completed")
+                            && value.pointer("/response/error").is_none_or(Value::is_null);
+                        if let Some((_, mut watch)) = observe.take() {
+                            watch.answered = completed
+                                && (output
+                                    || value
+                                        .pointer("/response/output")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|items| !items.is_empty()));
                         }
                         return;
                     }
                 }
             })
             .boxed()
+    }
+}
+
+struct Watch {
+    routes: Arc<RecentFallbacks>,
+    entry: String,
+    turn: Turn,
+    slot: usize,
+    answered: bool,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if self.slot == self.turn.first && self.slot != 0 {
+            // The backup cannot ACK the primary; hits never extend a window.
+            if !self.answered {
+                self.routes.withdraw(&self.entry, &self.turn);
+            }
+        } else if self.answered {
+            self.routes.update(
+                &self.entry,
+                &self.turn,
+                (self.slot != 0).then_some(self.slot),
+                false,
+            );
+        }
     }
 }
 
@@ -119,7 +206,8 @@ pub(super) fn temporary_error(error: &GatewayError) -> bool {
             status.is_server_error() || matches!(status.as_u16(), 408 | 429)
         }
         GatewayError::Http(error) => error.is_timeout() || error.is_connect() || error.is_body(),
-        GatewayError::Upstream(_) => true,
+        // A generic stream error lost its typed cause. It still fails this request
+        // over, but could be a per-input rejection and must not steer other requests.
         _ => false,
     }
 }

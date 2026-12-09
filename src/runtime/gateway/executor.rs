@@ -481,8 +481,8 @@ impl GatewayExecutor {
             body["model"] = serde_json::Value::String(model.to_owned());
         }
         let entry = route.entry_model();
-        let preferred = self.recent_fallbacks.preferred(&entry);
-        let first = preferred.unwrap_or(0);
+        let turn = self.recent_fallbacks.begin(&entry);
+        let first = turn.first;
         let mut remaining = (0..=route.fallbacks.len())
             .filter(|slot| *slot != first)
             .peekable();
@@ -526,10 +526,10 @@ impl GatewayExecutor {
             match super::failover::settle(attempt, last).await {
                 Ok((mut stream, body)) => {
                     // Observe the provider alone, never the synthetic switch announcement.
-                    if remember && slot != 0 {
-                        stream = self
-                            .recent_fallbacks
-                            .on_completion(stream, entry.clone(), slot);
+                    if slot == 0 || slot == first || remember {
+                        stream =
+                            self.recent_fallbacks
+                                .on_completion(stream, entry.clone(), turn, slot);
                     }
                     if let Some(switch) = &mut changed {
                         switch.served = Some(model.clone());
@@ -541,8 +541,8 @@ impl GatewayExecutor {
                     return Ok((stream, body));
                 }
                 Err(error) => {
-                    if Some(slot) == preferred {
-                        self.recent_fallbacks.forget(&entry, slot);
+                    if slot != 0 && slot == first {
+                        self.recent_fallbacks.withdraw(&entry, &turn);
                     }
                     if slot == 0 {
                         remember = !deprioritized && super::failover::temporary_error(&error);
