@@ -12,10 +12,14 @@ pub(in crate::cli) fn list_routes(json_output: bool) -> anyhow::Result<()> {
         println!("no model routes configured");
     } else {
         for entry in routes {
+            let kind_label = match &entry.route {
+                ModelRoute::Fusion(profile) => format!("fusion:{}", profile.effort.as_str()),
+                other => other.kind().to_owned(),
+            };
             println!(
                 "{} [{}] {}",
                 entry.model,
-                entry.route.kind(),
+                kind_label,
                 if entry.enabled { "enabled" } else { "disabled" }
             );
             if !entry.missing_models.is_empty() {

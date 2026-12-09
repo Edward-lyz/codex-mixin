@@ -457,6 +457,24 @@ impl TokenUsageAggregator {
             .is_none_or(|adapter| adapter.cache_metrics_available(model_id))
     }
 
+    /// Estimated list-price USD for 1M blended tokens (80% input, 20% output)
+    /// using the already-loaded `LivePrices` catalog.
+    pub(crate) fn model_blended_cost_per_million(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<f64> {
+        self.prices
+            .lookup(model_id)
+            .or_else(|| {
+                self.agy_providers
+                    .contains(provider_id)
+                    .then(|| ModelPrices::published_agy_price(model_id, SystemTime::now()))
+                    .flatten()
+            })
+            .map(|price| price.base_cost_usd(800_000, 0, 0, 200_000))
+    }
+
     /// Adds one reply's counters and returns its list-price estimate. A failed
     /// reply is estimated at zero; None means its model has no list price.
     pub(crate) fn record(

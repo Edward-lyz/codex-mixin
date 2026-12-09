@@ -176,6 +176,11 @@ impl Draft {
         self.payload.insert(field.to_owned(), value);
         self.dirty = true;
     }
+
+    fn remove(&mut self, field: &str) {
+        self.payload.remove(field);
+        self.dirty = true;
+    }
 }
 
 pub struct RoutingPage {
@@ -336,7 +341,11 @@ impl RoutingPage {
             ),
             Kind::Fusion => (
                 "fusion".to_owned(),
-                json!({ "id": "fusion", "panel_models": [first, second], "judge_model": first, "final_model": second }),
+                if first != second {
+                    json!({ "id": "fusion", "effort": "high", "fast_model": first, "panel_models": [first, second], "judge_model": first, "final_model": second })
+                } else {
+                    json!({ "id": "fusion", "effort": "high", "panel_models": [first, second], "judge_model": first, "final_model": second })
+                },
             ),
             Kind::Schedule => (
                 "schedule".to_owned(),
@@ -373,6 +382,13 @@ impl RoutingPage {
             .is_some_and(str::is_empty)
         {
             payload.remove("id");
+        }
+        if payload
+            .get("fast_model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            payload.remove("fast_model");
         }
         let mut args = vec![
             "route".to_owned(),
@@ -422,6 +438,25 @@ impl RoutingPage {
         cx: &mut Context<Self>,
         on_pick: impl Fn(&mut Draft, String) + 'static,
     ) -> AnyElement {
+        self.model_picker_with_placeholder(
+            id,
+            current,
+            tr!("routing.choose_model"),
+            window,
+            cx,
+            on_pick,
+        )
+    }
+
+    fn model_picker_with_placeholder(
+        &self,
+        id: impl Into<ElementId>,
+        current: Option<String>,
+        empty_placeholder: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Draft, String) + 'static,
+    ) -> AnyElement {
         let id = id.into();
         let current_index = self
             .models
@@ -465,7 +500,7 @@ impl RoutingPage {
                 }
             });
         }
-        let placeholder = current.map_or_else(|| tr!("routing.choose_model"), SharedString::from);
+        let placeholder = current.map_or(empty_placeholder, SharedString::from);
         div()
             .h_7()
             .w_full()
@@ -1004,6 +1039,52 @@ impl RoutingPage {
             .into_any_element()
     }
 
+    fn option_picker(
+        &self,
+        id: impl Into<ElementId>,
+        current: &str,
+        options: Vec<(&'static str, SharedString)>,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Draft, &'static str) + 'static,
+    ) -> AnyElement {
+        let label = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map_or_else(
+                || SharedString::from(current.to_owned()),
+                |(_, label)| label.clone(),
+            );
+        let view = cx.entity().downgrade();
+        let on_pick = std::rc::Rc::new(on_pick);
+        let current = current.to_owned();
+        Button::new(id)
+            .secondary()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                options.iter().fold(
+                    menu.scrollable(true).max_h(gpui_kit::px(320.0)),
+                    |menu, (value, label)| {
+                        let view = view.clone();
+                        let on_pick = on_pick.clone();
+                        let value = *value;
+                        menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(value == current)
+                                .on_click(move |_, _, cx| {
+                                    let on_pick = on_pick.clone();
+                                    Self::update_draft(&view, cx, move |draft| {
+                                        on_pick(draft, value)
+                                    });
+                                }),
+                        )
+                    },
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_fusion(
         &self,
         draft: &Draft,
@@ -1035,6 +1116,39 @@ impl RoutingPage {
                     }),
             )
         });
+        let effort = draft.text("effort").unwrap_or_else(|| "high".to_owned());
+        let effort_detail = match effort.as_str() {
+            "standard" => tr!("routing.effort_standard_detail"),
+            "max" => tr!("routing.effort_max_detail"),
+            _ => tr!("routing.effort_high_detail"),
+        };
+        let fast_model = draft.text("fast_model");
+        let clear_fast_view = view.clone();
+        let fast_control = h_flex()
+            .items_center()
+            .gap_2()
+            .child(self.model_picker_with_placeholder(
+                "fusion-fast",
+                fast_model.clone(),
+                tr!("routing.fast_auto"),
+                window,
+                cx,
+                |draft, picked| draft.set("fast_model", json!(picked)),
+            ))
+            .when(fast_model.is_some(), |row| {
+                row.child(
+                    Button::new("fusion-fast-auto")
+                        .ghost()
+                        .small()
+                        .label(t!("routing.fast_auto"))
+                        .on_click(move |_, _, cx| {
+                            Self::update_draft(&clear_fast_view, cx, |draft| {
+                                draft.remove("fast_model");
+                            });
+                        }),
+                )
+            })
+            .into_any_element();
         let minimum = draft
             .payload
             .get("min_successful")
@@ -1044,7 +1158,7 @@ impl RoutingPage {
             .payload
             .get("timeout_ms")
             .and_then(Value::as_u64)
-            .unwrap_or(120_000)
+            .unwrap_or(300_000)
             / 1_000;
         let intermediate = draft
             .payload
@@ -1053,6 +1167,30 @@ impl RoutingPage {
             .unwrap_or(true);
         let toggle_view = view.clone();
         let settings = v_flex()
+            .child(setting_row(
+                t!("routing.effort"),
+                Some(effort_detail),
+                self.option_picker(
+                    "fusion-effort",
+                    &effort,
+                    vec![
+                        ("standard", tr!("routing.effort_standard")),
+                        ("high", tr!("routing.effort_high")),
+                        ("max", tr!("routing.effort_max")),
+                    ],
+                    cx,
+                    |draft, value| draft.set("effort", json!(value)),
+                ),
+                cx,
+            ))
+            .child(row_divider(cx))
+            .child(setting_row(
+                t!("routing.fast_model"),
+                Some(tr!("routing.fast_model_detail")),
+                fast_control,
+                cx,
+            ))
+            .child(row_divider(cx))
             .child(setting_row(
                 t!("routing.min_successful"),
                 None,

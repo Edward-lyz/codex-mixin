@@ -24,9 +24,10 @@ pub use failover::{
 };
 pub(crate) use failover::{load_failover_activity, save_failover_activity};
 pub use fusion::{
-    FUSION_MODEL_PREFIX, FusionMode, FusionProfile, FusionTimeRoute, LEGACY_FUSION_MODEL_PREFIX,
-    OFFICIAL_MODEL_PREFIX, PanelToolsConfig, validate_fusion_model_references,
-    validate_fusion_profiles,
+    FUSION_MODEL_PREFIX, FUSION_POLICY_VERSION, FusionDecisionRule, FusionEffort, FusionMode,
+    FusionModelRole, FusionPolicy, FusionProfile, FusionTimeRoute, FusionWorkflowPattern,
+    LEGACY_FUSION_MODEL_PREFIX, OFFICIAL_MODEL_PREFIX, PanelToolsConfig,
+    VALID_FUSION_REASONING_EFFORTS, validate_fusion_model_references, validate_fusion_profiles,
 };
 mod migration;
 mod storage;
@@ -258,7 +259,9 @@ impl GatewayConfig {
         let fusion = self.fusion_profiles.iter().map(|profile| {
             let description = match profile.mode {
                 FusionMode::Orchestration => format!(
-                    "Fusion pipeline: {} panel models in parallel, judged by {}, finalized by {}",
+                    "Adaptive Fusion ({}): fast {}, {} critic/panel models, judged by {}, finalized by {}",
+                    profile.effort.as_str(),
+                    profile.fallback_fast_model(),
                     profile.panel_models.len(),
                     profile.judge_model,
                     profile.final_model

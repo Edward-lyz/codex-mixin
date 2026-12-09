@@ -151,18 +151,8 @@ pub(crate) fn disable_unavailable_routes(
 
 fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec<String> {
     let references = match route {
-        ModelRoute::Fusion(profile) => profile
-            .panel_models
-            .iter()
-            .chain([&profile.judge_model, &profile.final_model])
-            .collect::<Vec<_>>(),
-        ModelRoute::Schedule(profile) => profile
-            .time_routes
-            .iter()
-            .map(|route| &route.model)
-            .chain([&profile.final_model])
-            .collect::<Vec<_>>(),
-        ModelRoute::Failover(route) => route.models().collect::<Vec<_>>(),
+        ModelRoute::Fusion(profile) | ModelRoute::Schedule(profile) => profile.referenced_models(),
+        ModelRoute::Failover(route) => route.models().map(String::as_str).collect::<Vec<_>>(),
     };
     let mut missing = Vec::new();
     let default = providers
@@ -177,8 +167,8 @@ fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec
             }),
             None => providers.resolve(reference).is_some(),
         };
-        if !available && !missing.contains(reference) {
-            missing.push(reference.clone());
+        if !available && !missing.iter().any(|existing| existing == reference) {
+            missing.push(reference.to_owned());
         }
     }
     missing

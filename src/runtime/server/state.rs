@@ -20,6 +20,8 @@ pub struct AppState {
     pub(crate) upstream: Arc<UpstreamAccess>,
     /// Gateway execution: routing, request plans, single-request streaming.
     pub(crate) gateway: Arc<GatewayExecutor>,
+    /// Shared adaptive Fusion session stickiness, cooldowns, and routing metrics.
+    pub(crate) fusion: Arc<crate::fusion::FusionRuntime>,
     websocket_proxy_env: ProxySelection,
     pub(super) image_routes: ImageRouteRegistry,
     pub(super) realtime_calls:
@@ -95,13 +97,13 @@ impl AppState {
                 .failover_routes
                 .iter()
                 .flat_map(crate::config::FailoverRoute::models)
-                .chain(config.fusion_profiles.iter().flat_map(|profile| {
-                    profile
-                        .panel_models
+                .map(String::as_str)
+                .chain(
+                    config
+                        .fusion_profiles
                         .iter()
-                        .chain([&profile.judge_model, &profile.final_model])
-                        .chain(profile.time_routes.iter().map(|route| &route.model))
-                }))
+                        .flat_map(crate::config::FusionProfile::referenced_models),
+                )
                 .filter_map(|reference| {
                     reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
                 });
@@ -175,6 +177,7 @@ impl AppState {
             providers,
             upstream,
             gateway,
+            fusion: Arc::default(),
             websocket_proxy_env,
             image_routes,
             realtime_calls: Arc::default(),

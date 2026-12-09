@@ -630,8 +630,12 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-session-id", "ws-fusion-session".parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    let mut body = fusion_request();
+    let mut body = responses_request();
+    body["model"] = json!("auto/default");
     body.as_object_mut().unwrap().remove("stream");
     body["type"] = json!("response.create");
     socket
@@ -651,6 +655,8 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         .find(|event: &Value| event["type"] == "response.completed")
         .unwrap();
     assert_eq!(completed["response"]["model"], "auto/default");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap()[0]["model"], "panel-a");
 
     let follow_up = json!({
         "type":"response.create",
@@ -660,7 +666,7 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         "input":[{
             "type":"message",
             "role":"user",
-            "content":[{"type":"input_text","text":"follow up"}]
+            "content":[{"type":"input_text","text":"thanks, explain briefly"}]
         }]
     });
     socket
@@ -671,10 +677,10 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
     assert!(
         follow_up_frames
             .iter()
-            .any(|frame| frame.contains("response.reasoning_summary_text.delta"))
+            .any(|frame| frame.contains("sticky cache"))
     );
-    assert_eq!(requests.lock().unwrap().len(), 8);
-    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
     let follow_up_completed: Value = follow_up_frames
         .iter()
         .filter_map(|frame| serde_json::from_str(frame).ok())
@@ -700,8 +706,8 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
             .iter()
             .all(|frame| !frame.contains("response.reasoning_summary_text.delta"))
     );
-    assert_eq!(requests.lock().unwrap().len(), 9);
-    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
 }
 
 #[tokio::test]
