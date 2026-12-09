@@ -196,7 +196,7 @@ async fn proxy_custom_responses_ws(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let model = requested_model;
     let collaboration_tool = owned_account_collaboration_tool(state, &route, &body);
-    let context_engine = if matches!(&route, ResolvedModelRoute::Fusion { .. }) {
+    let context_engine = if !executor_owns_context(state, &route) {
         None
     } else {
         state
@@ -362,7 +362,7 @@ async fn expand_custom_websocket_history(
             .resolve_responses_route(model, headers, body)
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        if !matches!(route, ResolvedModelRoute::Fusion { .. })
+        if executor_owns_context(app_state, &route)
             && chains_through_context(app_state, headers, body)?
         {
             body["input"] = Value::Array(incremental_input);
@@ -397,6 +397,13 @@ async fn expand_custom_websocket_history(
     full_input.extend(incremental_input);
     body["input"] = Value::Array(full_input);
     Ok(false)
+}
+
+// The coordinator uses the ordinary executor when context is enabled. Unlike a
+// panel/schedule, it can therefore recover a named response anchor after reconnect.
+fn executor_owns_context(state: &AppState, route: &ResolvedModelRoute) -> bool {
+    !matches!(route, ResolvedModelRoute::Fusion { .. })
+        || state.coordinator_profile(route).is_some()
 }
 
 /// A chained request can be served from the context archive when the

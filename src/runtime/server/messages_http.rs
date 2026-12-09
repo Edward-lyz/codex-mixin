@@ -32,6 +32,12 @@ pub(super) async fn messages_body(
         .to_owned();
     let requested_model = requested_model.as_str();
     let route = state.gateway.resolve_model_route(requested_model).await?;
+    // Inspect the original Messages envelope before compatibility conversion. A signed
+    // thinking block or a native tool result cannot be reconstructed from Responses.
+    let direct_executor = state
+        .coordinator_profile(&route)
+        .filter(|_| !super::request_body::plain_coordinator_messages(&body))
+        .map(|profile| profile.final_model.as_str());
     if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;
         let responses_body = crate::protocol::anthropic_compat::message_request_to_responses(
@@ -53,8 +59,9 @@ pub(super) async fn messages_body(
         )
         .await;
     }
-    if matches!(route, ResolvedModelRoute::Fusion { .. })
-        || requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX)
+    if direct_executor.is_none()
+        && (matches!(route, ResolvedModelRoute::Fusion { .. })
+            || requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX))
     {
         // Routes speak OpenAI Responses; translate Claude requests into them.
         let request = normalize_message_request(&body, requested_model, false)?;
@@ -73,9 +80,15 @@ pub(super) async fn messages_body(
         )
         .await;
     }
-    let resolved = state
-        .gateway
-        .resolve_native_provider_model(requested_model)?;
+    let resolved = if let Some(model) = direct_executor {
+        state.gateway.resolved_provider_model(model).ok().filter(|r|
+            r.provider.endpoint_for_model(r.upstream_model_id).protocol == ProviderProtocol::AnthropicMessages)
+            .ok_or_else(|| GatewayError::BadRequest("This Messages request requires a native Anthropic executor; its state cannot be converted safely.".into()))?
+    } else {
+        state
+            .gateway
+            .resolve_native_provider_model(requested_model)?
+    };
     let provider = resolved.provider;
     let upstream_model_id = resolved.upstream_model_id;
     state

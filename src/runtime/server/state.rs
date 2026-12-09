@@ -34,6 +34,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(super) fn coordinator_profile(
+        &self,
+        route: &ResolvedModelRoute,
+    ) -> Option<&crate::config::FusionProfile> {
+        let ResolvedModelRoute::Fusion { profile_id } = route else {
+            return None;
+        };
+        self.config
+            .fusion_profiles
+            .iter()
+            .find(|p| &p.id == profile_id && p.mode == crate::config::FusionMode::Coordinator)
+    }
+
     pub fn new(config: GatewayConfig) -> anyhow::Result<Self> {
         Self::with_env_lookup(config, |name| std::env::var(name).ok())
     }
@@ -95,13 +108,12 @@ impl AppState {
                 .failover_routes
                 .iter()
                 .flat_map(crate::config::FailoverRoute::models)
-                .chain(config.fusion_profiles.iter().flat_map(|profile| {
-                    profile
-                        .panel_models
+                .chain(
+                    config
+                        .fusion_profiles
                         .iter()
-                        .chain([&profile.judge_model, &profile.final_model])
-                        .chain(profile.time_routes.iter().map(|route| &route.model))
-                }))
+                        .flat_map(crate::config::FusionProfile::model_references),
+                )
                 .filter_map(|reference| {
                     reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
                 });

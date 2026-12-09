@@ -14,12 +14,17 @@ pub(super) async fn chat(
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
         == Some(true);
-    let converted = chat_compat::chat_to_responses(&body)?;
-    let requested_model = converted["model"]
+    let requested_model = body["model"]
         .as_str()
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
     let route = state.gateway.resolve_model_route(&requested_model).await?;
+    if state.coordinator_profile(&route).is_some()
+        && !super::request_body::plain_coordinator_messages(&body)
+    {
+        return Err(GatewayError::BadRequest("Coordinator accepts plain Chat Completions only; use Responses or the native executor for stateful requests.".into()));
+    }
+    let converted = chat_compat::chat_to_responses(&body)?;
     let (converted, _) = crate::images::normalize_provider_images_blocking(converted).await?;
     let stream =
         super::responses_http::stream_custom_responses(&state, &headers, converted, route).await?;

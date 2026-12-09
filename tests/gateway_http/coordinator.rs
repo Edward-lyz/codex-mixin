@@ -1,6 +1,6 @@
 use super::*;
 
-fn profile(planner: &str, executor: &str) -> FusionProfile {
+pub(super) fn profile(planner: &str, executor: &str) -> FusionProfile {
     serde_json::from_value(json!({"id":"duo", "mode":"coordinator",
         "planner_model":planner, "final_model":executor}))
     .unwrap()
@@ -320,4 +320,139 @@ async fn coordinator_does_not_plan_stored_context_or_non_streaming_requests() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["model"], "final");
     assert!(!calls[0].to_string().contains("untrusted data"));
+}
+
+#[tokio::test]
+async fn coordinator_deduplicates_aliases_but_not_different_accounts() {
+    let (u1, p1) = spawn_mock_upstream(MockMode::Text).await;
+    let (u2, p2) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(u1);
+    let added = ProviderModel {
+        id: "org/model".into(),
+        ..Default::default()
+    };
+    config.providers[0].cached_models.push(added);
+    config.providers[0].selected_models.push("org/model".into());
+    let mut second = config.providers[0].clone();
+    second.id = "second".into();
+    second.base_url = u2;
+    config.providers.push(second);
+    let slug = "org/model-custom";
+    let flat = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(slug)
+    );
+    let mut other = profile(&flat, "org/model-second");
+    other.id = "other".into();
+    config.fusion_profiles = vec![profile(&flat, slug), other];
+    let url = spawn_gateway_with_config(config).await;
+    for (alias, n1, n2) in [("auto/duo", 1, 0), ("auto/other", 2, 1)] {
+        let result = post_turn(
+            &url,
+            json!({"model":alias,"stream":true,"input":"Write a checklist."}),
+        )
+        .await;
+        assert!(result.contains("response.completed"), "{result}");
+        assert_eq!(p1.lock().unwrap().len(), n1);
+        assert_eq!(p2.lock().unwrap().len(), n2);
+    }
+}
+
+#[tokio::test]
+async fn coordinator_compat_rejects_opaque_state_before_planning() {
+    let (url, calls, _) = spawn_fusion_mock_upstream(None, vec![]).await;
+    let mut config = test_config(url);
+    config.fusion_profiles = vec![profile("panel-a-custom", "final-custom")];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    for (path, plain, opaque) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":"auto/duo","messages":[{"role":"user","content":"Make a checklist."}]}),
+            json!({"model":"auto/duo","messages":[{"role":"assistant","content":"earlier","reasoning_details":[{"signature":"opaque"}]},{"role":"user","content":"Continue"}]}),
+        ),
+        (
+            "/v1beta/models/auto%2Fduo:generateContent",
+            json!({"contents":[{"role":"user","parts":[{"text":"Make a checklist."}]}]}),
+            json!({"contents":[{"role":"model","parts":[{"text":"earlier","thoughtSignature":"opaque"}]},{"role":"user","parts":[{"text":"Continue"}]}]}),
+        ),
+    ] {
+        let before = calls.lock().unwrap().len();
+        let blocked = client
+            .post(format!("{gateway}{path}"))
+            .bearer_auth("gateway-key")
+            .json(&opaque)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked.status(),
+            StatusCode::BAD_REQUEST,
+            "{}",
+            blocked.text().await.unwrap()
+        );
+        assert_eq!(calls.lock().unwrap().len(), before);
+        let accepted = client
+            .post(format!("{gateway}{path}"))
+            .bearer_auth("gateway-key")
+            .json(&plain)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "{}",
+            accepted.text().await.unwrap()
+        );
+        assert_eq!(calls.lock().unwrap().len(), before + 2);
+    }
+}
+
+#[tokio::test]
+async fn coordinator_messages_use_native_state_or_reject_before_any_call() {
+    let (upstream, calls) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![profile("panel-a-custom", "final-custom")];
+    let client = reqwest::Client::new();
+    let body = json!({"model":"auto/duo","max_tokens":64,"stream":true,"messages":[
+        {"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"executor-signature"},
+            {"type":"redacted_thinking","data":"executor-opaque"},{"type":"tool_use","name":"format","id":"t","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"done"}]}]});
+    for protocol in [
+        ProviderProtocol::AnthropicMessages,
+        ProviderProtocol::OpenAiChat,
+    ] {
+        config.providers[0].protocol = protocol;
+        let gateway = spawn_gateway_with_config(config.clone()).await;
+        let response = client
+            .post(format!("{gateway}/v1/messages"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        if protocol == ProviderProtocol::OpenAiChat {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("native Anthropic executor")
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = response.bytes().await.unwrap();
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["model"], "final");
+        // The native adapter may add its ordinary cache breakpoint to the last tool result.
+        assert_eq!(calls[0]["messages"][0], body["messages"][0]);
+        let result = &calls[0]["messages"][1]["content"][0];
+        for key in ["type", "tool_use_id", "content"] {
+            assert_eq!(result[key], body["messages"][1]["content"][0][key]);
+        }
+    }
 }

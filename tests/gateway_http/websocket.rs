@@ -472,9 +472,27 @@ async fn resumes_compacted_custom_websocket_on_a_new_connection() {
 
 #[tokio::test]
 async fn resumes_custom_websocket_on_a_new_connection() {
+    assert_named_ws_resume(false).await;
+}
+
+#[tokio::test]
+async fn coordinator_resumes_named_executor_context_on_a_new_connection() {
+    assert_named_ws_resume(true).await;
+}
+
+async fn assert_named_ws_resume(coordinated: bool) {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(upstream_url);
     config.context.enabled = true;
+    let model = if coordinated {
+        config.fusion_profiles = vec![super::coordinator::profile(
+            "panel-a-custom",
+            "DeepSeek-V4-Flash-custom",
+        )];
+        "auto/duo"
+    } else {
+        "DeepSeek-V4-Flash-custom"
+    };
     let database = tempfile::tempdir().unwrap();
     let gateway_url = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
     let websocket_url = gateway_url.replacen("http://", "ws://", 1);
@@ -491,6 +509,7 @@ async fn resumes_custom_websocket_on_a_new_connection() {
     let (mut socket, _) = connect_async(request).await.unwrap();
 
     let mut first = responses_request();
+    first["model"] = json!(model);
     first.as_object_mut().unwrap().remove("stream");
     first["type"] = json!("response.create");
     socket
@@ -519,7 +538,7 @@ async fn resumes_custom_websocket_on_a_new_connection() {
     let (mut resumed_socket, _) = connect_async(resume_request).await.unwrap();
     let follow_up = json!({
         "type": "response.create",
-        "model": "DeepSeek-V4-Flash-custom",
+        "model": model,
         "previous_response_id": first_response_id,
         "input": [{
             "type": "message",
@@ -542,6 +561,11 @@ async fn resumes_custom_websocket_on_a_new_connection() {
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|req| req["model"] == "DeepSeek-V4-Flash")
+    );
     let replayed = requests[1]["messages"]
         .as_array()
         .unwrap()

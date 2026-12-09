@@ -77,6 +77,13 @@ pub(super) async fn generate(
         ));
     }
     let body = super::request_body::parse_json(body).await?;
+    let route = state.gateway.resolve_model_route(model).await?;
+    if action != "countTokens"
+        && state.coordinator_profile(&route).is_some()
+        && !plain_coordinator_contents(&body)
+    {
+        return Err(GatewayError::BadRequest("Coordinator accepts plain Gemini text only; use Responses or the native executor for signed or stateful requests.".into()));
+    }
     let has_inline_data = body["contents"]
         .as_array()
         .into_iter()
@@ -91,7 +98,6 @@ pub(super) async fn generate(
         inbound::to_responses(&body, model)?
     };
     if action == "countTokens" {
-        state.gateway.resolve_model_route(model).await?;
         let input = converted["input"]
             .as_array()
             .into_iter()
@@ -124,7 +130,6 @@ pub(super) async fn generate(
         )
             .into_response());
     }
-    let route = state.gateway.resolve_model_route(model).await?;
     let stream =
         super::responses_http::stream_custom_responses(&state, &headers, converted, route).await?;
     if !streaming {
@@ -140,4 +145,20 @@ pub(super) async fn generate(
             model.to_owned(),
         )))
         .map_err(|error| GatewayError::Other(error.into()))
+}
+
+fn plain_coordinator_contents(body: &Value) -> bool {
+    body.as_object().is_some_and(|obj| obj.len() == 1)
+        && body["contents"].as_array().is_some_and(|contents| {
+            contents.iter().all(|content| {
+                content
+                    .as_object()
+                    .is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "role" | "parts")))
+                    && content["parts"].as_array().is_some_and(|parts| {
+                        parts.iter().all(|p| {
+                            p.as_object().is_some_and(|obj| obj.len() == 1) && p["text"].is_string()
+                        })
+                    })
+            })
+        })
 }

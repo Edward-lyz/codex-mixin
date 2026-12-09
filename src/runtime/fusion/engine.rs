@@ -43,9 +43,9 @@ impl FusionEngine {
 
     pub(crate) fn plans_turn(&self, body: &Value) -> bool {
         if self.profile.mode == FusionMode::Coordinator {
-            return self.profile.planner_model != self.profile.final_model
-                && !self.executor.context_required(body)
-                && super::coordinator::task_text(body).is_some();
+            return !self.executor.context_required(body)
+                && super::coordinator::task_text(body).is_some()
+                && !super::coordinator::same_target(&self.executor, &self.profile);
         }
         should_fuse_turn(body)
     }

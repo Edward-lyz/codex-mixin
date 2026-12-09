@@ -643,6 +643,36 @@ pub fn remove_provider_config(
         .iter()
         .position(|provider| provider.id == id)
         .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
+    let provider = &config.providers[index];
+    // A generated successor can inherit this exact id. Do not let an explicit
+    // data-sharing choice silently switch accounts when its owner is removed.
+    if let Some(profile) = config
+        .fusion_profiles
+        .iter()
+        .filter(|p| p.mode == crate::config::FusionMode::Coordinator)
+        .find(|p| {
+            [&p.planner_model, &p.final_model]
+                .into_iter()
+                .any(|reference| {
+                    (provider.is_default_account_binding()
+                        && reference.starts_with(crate::config::OFFICIAL_MODEL_PREFIX))
+                        || provider
+                            .selected_models
+                            .iter()
+                            .chain(provider.cached_models.iter().map(|m| &m.id))
+                            .any(|model| {
+                                let slug = catalog_model_slug(model, id);
+                                *reference == slug
+                                    || *reference == crate::provider::flat_model_id(&slug)
+                            })
+                })
+        })
+    {
+        anyhow::bail!(
+            "edit or remove coordinator route {} before removing provider {id}",
+            profile.model_slug()
+        );
+    }
     let removed = config.providers.remove(index);
     config.provider_ech.remove(id);
     if removed.is_default_account_binding() {
@@ -710,10 +740,15 @@ fn compact_generated_provider_ids(
             .iter()
             .chain(provider.cached_models.iter().map(|model| &model.id))
         {
-            model_renames.insert(
-                catalog_model_slug(model_id, old_id),
-                catalog_model_slug(model_id, new_id),
-            );
+            let old = catalog_model_slug(model_id, old_id);
+            let new = catalog_model_slug(model_id, new_id);
+            if old.contains('/') {
+                model_renames.insert(
+                    crate::provider::flat_model_id(&old),
+                    crate::provider::flat_model_id(&new),
+                );
+            }
+            model_renames.insert(old, new);
         }
     }
     let ech_settings: Vec<_> = renames
@@ -727,11 +762,11 @@ fn compact_generated_provider_ids(
         }
     }
     for profile in &mut config.fusion_profiles {
-        for reference in profile
-            .panel_models
-            .iter_mut()
-            .chain([&mut profile.judge_model, &mut profile.final_model])
-        {
+        for reference in profile.panel_models.iter_mut().chain([
+            &mut profile.judge_model,
+            &mut profile.final_model,
+            &mut profile.planner_model,
+        ]) {
             if let Some(new_reference) = model_renames.get(reference) {
                 reference.clone_from(new_reference);
             }

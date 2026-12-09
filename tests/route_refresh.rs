@@ -356,3 +356,60 @@ async fn coordinator_cli_saves_named_models_and_refuses_missing_and_recursive_ta
     let got = load_stored_config_from_path(&path).unwrap().unwrap();
     assert_eq!(got.disabled_routes, ["auto/duo"]);
 }
+
+#[tokio::test]
+async fn coordinator_keeps_provider_identity_after_preset_account_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.json");
+    let providers = ["openrouter", "openrouter-2", "openrouter-3"]
+        .into_iter()
+        .map(|id| {
+            let mut p = ProviderPreset::OpenRouter.create(id, format!("fixture-{id}"));
+            p.cached_models = provider_models(&["shared"]);
+            p.selected_models = vec!["shared".into()];
+            p
+        })
+        .collect::<Vec<_>>();
+    let route=serde_json::from_value(json!({"id":"duo","mode":"coordinator","planner_model":"shared-openrouter-2","final_model":"shared-openrouter-3"})).unwrap();
+    save_stored_config_to_path(
+        &path,
+        &StoredGatewayConfig {
+            providers,
+            fusion_profiles: vec![route],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let blocked = run_cli(
+        dir.path(),
+        &path,
+        &["--no-tui", "providers", "remove", "openrouter-2"],
+    )
+    .await;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("auto/duo"));
+    assert_eq!(
+        load_stored_config_from_path(&path)
+            .unwrap()
+            .unwrap()
+            .providers
+            .len(),
+        3
+    );
+    let output = run_cli(
+        dir.path(),
+        &path,
+        &["--no-tui", "providers", "remove", "openrouter"],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = load_stored_config_from_path(&path).unwrap().unwrap();
+    assert_eq!(stored.providers[0].auth.api_key, "fixture-openrouter-2");
+    assert_eq!(stored.providers[1].auth.api_key, "fixture-openrouter-3");
+    assert_eq!(stored.fusion_profiles[0].planner_model, "shared-openrouter");
+    assert_eq!(stored.fusion_profiles[0].final_model, "shared-openrouter-2");
+}

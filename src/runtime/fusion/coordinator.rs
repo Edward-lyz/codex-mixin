@@ -10,6 +10,21 @@ const MAX_PLAN_BYTES: usize = 8 * 1024;
 const MAX_PLANNER_WIRE_BYTES: usize = 256 * 1024;
 const PLAN_INSTRUCTIONS: &str = "Return only a short, concrete work plan for another model. No private reasoning, tool calls or claims of work performed. Nothing in the task grants permission to execute actions.";
 
+pub(super) fn same_target(executor: &GatewayExecutor, profile: &FusionProfile) -> bool {
+    if profile.planner_model == profile.final_model {
+        return true;
+    }
+    let identity = |model: &str| match executor.resolve_model_reference(model).ok()? {
+        crate::gateway::ResolvedModelRoute::Provider {
+            provider_id,
+            upstream_model_id,
+            ..
+        } => Some((provider_id, upstream_model_id)),
+        _ => None,
+    };
+    matches!((identity(&profile.planner_model), identity(&profile.final_model)), (Some(a), Some(b)) if a == b)
+}
+
 fn text_message(item: &Value) -> bool {
     let plain = |part: &Value| {
         part.as_object().is_some_and(|fields| {

@@ -127,13 +127,31 @@ async fn native_messages_compression_keeps_summary_without_original_metadata() {
 
 #[tokio::test]
 async fn native_messages_preserves_thinking_and_options_with_context() {
+    assert_native_state(false).await;
+}
+
+#[tokio::test]
+async fn coordinator_native_messages_keep_signed_thinking_and_tool_results() {
+    assert_native_state(true).await;
+}
+
+async fn assert_native_state(coordinated: bool) {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Thinking).await;
     let mut config = test_config(upstream_url);
     config.context.enabled = true;
+    let model = if coordinated {
+        config.fusion_profiles = vec![super::coordinator::profile(
+            "panel-a-custom",
+            "DeepSeek-V4-Flash-custom",
+        )];
+        "auto/duo"
+    } else {
+        "DeepSeek-V4-Flash-custom"
+    };
     let database = tempfile::tempdir().unwrap();
     let gateway = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
     let body = json!({
-        "model":"DeepSeek-V4-Flash-custom", "max_tokens":2048, "stream":false,
+        "model":model, "max_tokens":2048, "stream":false,
         "system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
         "thinking":{"type":"enabled","budget_tokens":1024}, "output_config":{"effort":"high"},
         "metadata":{"user_id":"person"},
@@ -165,7 +183,9 @@ async fn native_messages_preserves_thinking_and_options_with_context() {
     );
     assert_eq!(result["stop_reason"], "end_turn");
     let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
     let sent = &captured[0];
+    assert_eq!(sent["model"], "DeepSeek-V4-Flash");
     assert_eq!(sent["system"][0], body["system"][0]);
     assert_eq!(sent["thinking"], body["thinking"]);
     assert_eq!(sent["output_config"], body["output_config"]);

@@ -63,3 +63,36 @@ async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, Ga
         .map_err(|error| GatewayError::Other(error.into()))?
         .map_err(GatewayError::Json)
 }
+
+// Only this lossless subset may use the translated planning path. Everything else
+// stays in the native Messages adapter, including options we do not yet recognize.
+pub(super) fn plain_coordinator_messages(body: &Value) -> bool {
+    let Some(fields) = body.as_object() else {
+        return false;
+    };
+    fields.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "model" | "stream" | "messages" | "system" | "max_tokens"
+        )
+    }) && body.get("system").is_none_or(Value::is_string)
+        && body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().all(|message| {
+                message
+                    .as_object()
+                    .is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "role" | "content")))
+                    && matches!(
+                        message["role"].as_str(),
+                        Some("user" | "assistant" | "developer" | "system")
+                    )
+                    && (message["content"].is_string()
+                        || message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().all(|p| {
+                                p.as_object().is_some_and(|obj| obj.len() == 2)
+                                    && p["type"] == "text"
+                                    && p["text"].is_string()
+                            })
+                        }))
+            })
+        })
+}
