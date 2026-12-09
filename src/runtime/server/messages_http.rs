@@ -154,8 +154,46 @@ pub(super) async fn messages_body(
     let mut passthrough_body = if native_passthrough {
         let mut raw = std::mem::take(&mut body);
         raw["model"] = json!(upstream_model_id);
+        if provider.uses_session_affinity()
+            && let Some(hash_key) = hash_key.as_deref()
+        {
+            let has_user_id = raw
+                .pointer("/metadata/user_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            if !has_user_id {
+                match raw.get_mut("metadata").and_then(Value::as_object_mut) {
+                    Some(meta) => {
+                        meta.insert("user_id".to_owned(), json!(hash_key));
+                    }
+                    None => {
+                        raw["metadata"] = json!({"user_id": hash_key});
+                    }
+                }
+            }
+        }
         Some(raw)
     } else {
+        if provider.uses_session_affinity()
+            && let Some(hash_key) = hash_key.as_deref()
+        {
+            let has_user_id = request
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("user_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty());
+            if !has_user_id {
+                match request.metadata.as_mut().and_then(Value::as_object_mut) {
+                    Some(meta) => {
+                        meta.insert("user_id".to_owned(), json!(hash_key));
+                    }
+                    None => {
+                        request.metadata = Some(json!({"user_id": hash_key}));
+                    }
+                }
+            }
+        }
         cache_breakpoint_body(provider, upstream_model_id, &request)?
     };
     let first = state
