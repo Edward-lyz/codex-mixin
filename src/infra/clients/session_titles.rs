@@ -33,7 +33,7 @@ pub(crate) fn visit_titles(
         return;
     }
     let mut titles = HashMap::new();
-    let read = match client {
+    let read = match &client {
         GatewayClient::Dsh => client_home("DSH_HOME", ".dsh")
             .and_then(|home| read_dsh_titles(&home, &wanted, &mut titles)),
         GatewayClient::Claude => client_home("CLAUDE_CONFIG_DIR", ".claude")

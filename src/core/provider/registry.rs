@@ -354,7 +354,7 @@ impl ProviderRuntime {
 
     pub fn apply_session_affinity(
         &self,
-        request: RequestBuilder,
+        mut request: RequestBuilder,
         hash_key: Option<&str>,
     ) -> RequestBuilder {
         let header = self
@@ -369,17 +369,29 @@ impl ProviderRuntime {
             let session = hash_key
                 .map(str::to_owned)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            return request
-                .header(super::OPENCODE_SESSION_HEADER, session)
-                .header(
+            request = request.header(super::OPENCODE_SESSION_HEADER, session);
+            if self.definition.native_plugin_id.is_none() {
+                request = request.header(
                     reqwest::header::USER_AGENT,
                     concat!("codex-mixin/", env!("CARGO_PKG_VERSION")),
                 );
+            }
+        } else if let Some(header) = header {
+            if let Some(hash_key) = hash_key {
+                request = request.header(header, hash_key);
+            } else if self.definition.native_plugin_id.is_some() {
+                let session = uuid::Uuid::new_v4().to_string();
+                request = request.header(header, session);
+            }
         }
-        match (header, hash_key) {
-            (Some(header), Some(hash_key)) => request.header(header, hash_key),
-            _ => request,
+        let id_headers = &self.definition.request_policy.request_id_headers;
+        if !id_headers.is_empty() {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            for header_name in id_headers {
+                request = request.header(header_name, &request_id);
+            }
         }
+        request
     }
 
     pub fn uses_session_affinity(&self) -> bool {

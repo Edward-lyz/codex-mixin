@@ -60,6 +60,20 @@ codex-mixin --no-tui plugin action --id hello-mixin --action hello --json
 
 `node_stdio` 使用按行分隔的 JSON-RPC，标准输出留给协议，诊断写到标准错误。需要在详情页显示卡片或表格时，声明 `ui.slots` 并处理 `ui.render`。供应商、探测和响应结构见 [插件清单](../src/core/plugin/manifest.rs) 和 [RPC 数据结构](../src/core/plugin/contract.rs)。可参考市场中的 [WorkBuddy 供应商](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/workbuddy-proxy) 与 [声明式健康观测插件](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/model-health-observer)。只安装信任的 JavaScript 插件，插件子进程使用当前系统用户权限运行。
 
+### 供应商会话亲和与单次请求 ID 头
+
+需要把网关的会话标识和每请求 UUID 透传给上游（例如命中提示词缓存或满足链路追踪）时，在 `capabilities.provider` 声明：
+
+- `session_affinity_header`：例如 `"X-Conversation-ID"`，Rust 转发层自动写入当前会话稳定的 UUIDv5（独立调用无会话时回退为随机 UUID）。
+- `request_id_headers`：最多 8 个头名（例如 `["X-Conversation-Request-ID", "X-Request-ID"]`），每次请求由 Rust 生成同一个随机 UUID 写入这些头，无需插件热路径介入。
+
+### 通过插件扩展 Agent 连接
+
+未内置的编码客户端或 Agent 框架可通过 `kinds: ["agent"]` + `capabilities.agent` 接入 `agent list / connect / disconnect / run` 与桌面/Web 面板，配置写入与回滚统一走 `frameworks::engine`：
+
+- **声明式（`runtime.kind = "declarative"`）**：在 `capabilities.agent.files` 声明多个配置文件补丁（`root`: `home` | `xdg_config` | `app_config`、可选 `root_env`、`relative_path`、`format`: `json` | `yaml` | `toml` | `env`、`fields`、`remove_fields`），支持 `{{base_url}}`、`{{base_url_v1}}`、`{{api_key}}`、`{{default_model}}`、`{{provider}}`、`{{setting.<key>}}` 以及 `{{$models}}` / `{{$models_map}}` / `{{$model_ids}}` 占位符；可配合 `free_fields`、`detect_binaries`、`launch_env` 与 `model_template`。
+- **脚本式（`runtime.kind = "node_stdio"`）**：实现 `agent.render_patches` RPC。宿主只传入 `{ agent_id, base_url, base_url_v1, provider, client_auth, models }`（**不传递**真实网关 API Key），插件返回 `{ files, launch_env, default_model }`；需要写入网关密钥的位置使用 `"{{api_key}}"` 占位符，由 Rust 校验路径与环境变量白名单后替换落盘并记录撤销日志。
+
 ## 新增一个 provider 协议
 
 1. 在 `provider` 定义协议枚举与路由元数据（纯规则）。

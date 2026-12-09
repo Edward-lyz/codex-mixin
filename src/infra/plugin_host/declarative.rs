@@ -333,6 +333,9 @@ pub fn render_declarative_view(
         push_observer_blocks(&mut blocks, &mut badges, spec, telemetry, health);
         push_stream_filter_blocks(&mut blocks, spec, &settings);
     }
+    if let Some(agent) = &plugin.manifest.capabilities.agent {
+        push_agent_blocks(&mut blocks, agent);
+    }
     UiView {
         plugin_id: plugin.manifest.id.clone(),
         title: plugin.manifest.name.clone(),
@@ -535,5 +538,39 @@ fn push_stream_filter_blocks(
                 value: if guard { "Enabled" } else { "Disabled" }.to_owned(),
             },
         ],
+    });
+}
+
+fn push_agent_blocks(blocks: &mut Vec<UiBlock>, agent: &crate::plugin::AgentTemplateCapability) {
+    let config_files = if !agent.files.is_empty() {
+        agent.files.len()
+    } else if agent.relative_config_path.is_some() {
+        1
+    } else {
+        0
+    };
+    let mut items = vec![
+        UiKeyValue {
+            key: "Agent ID".to_owned(),
+            value: agent.id.clone(),
+        },
+        UiKeyValue {
+            key: "Display Name".to_owned(),
+            value: agent.name.clone(),
+        },
+        UiKeyValue {
+            key: "Config Files".to_owned(),
+            value: config_files.to_string(),
+        },
+    ];
+    if !agent.detect_binaries.is_empty() {
+        items.push(UiKeyValue {
+            key: "Detect Binaries".to_owned(),
+            value: agent.detect_binaries.join(", "),
+        });
+    }
+    blocks.push(UiBlock::KeyValues {
+        title: "Agent Integration".to_owned(),
+        items,
     });
 }

@@ -7,8 +7,8 @@ pub fn install_with_client_key<T>(
     client: GatewayClient,
     install: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let key_existed = gateway_client_key_exists(client)?;
-    ensure_gateway_client_key(client)?;
+    let key_existed = gateway_client_key_exists(client.clone())?;
+    ensure_gateway_client_key(client.clone())?;
     finish_client_install(client, key_existed, install())
 }
 
@@ -16,8 +16,8 @@ pub async fn install_with_client_key_async<T>(
     client: GatewayClient,
     install: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    let key_existed = gateway_client_key_exists(client)?;
-    ensure_gateway_client_key(client)?;
+    let key_existed = gateway_client_key_exists(client.clone())?;
+    ensure_gateway_client_key(client.clone())?;
     finish_client_install(client, key_existed, install.await)
 }
 
