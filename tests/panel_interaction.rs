@@ -2,9 +2,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-#[cfg(unix)]
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
-#[cfg(unix)]
 use codex_mixin::provider::ProviderPreset;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -218,6 +216,50 @@ async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lo
         200,
         "cancelled action must release its lock"
     );
+}
+
+/// A normalized PNG already cached by a desktop shell is served unchanged,
+/// without DNS or an upstream request. Keep the historical v3 name literal
+/// so changing both implementations cannot silently invalidate existing icons.
+#[tokio::test]
+async fn panel_serves_an_existing_v3_provider_favicon() {
+    use base64::Engine as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderPreset::Custom.create("icon-fixture", "fixture-key");
+    provider.base_url = "https://icons.example.invalid".to_owned();
+    provider.website_url = Some("https://icons.example.invalid/about".to_owned());
+    save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A generated, transparent 64x64 RGBA PNG, not a remote image.
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC")
+        .unwrap();
+    let dir = root.path().join("provider-icons");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("v3-4c2758fbe762380b-c879a63bc99c6304-ee5f4ae0.png"),
+        &png,
+    )
+    .unwrap();
+
+    let panel = Panel::start(root.path()).await;
+    let response = panel
+        .client
+        .get(format!("{}/api/provider-favicons/icon-fixture", panel.url))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), png.as_slice());
 }
 
 #[tokio::test]

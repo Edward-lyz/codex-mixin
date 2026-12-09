@@ -82,13 +82,13 @@ check_no_match "provider must not reference clients" 'crate::(infra::)?clients\b
 check_no_match "server must not reference crate::cli" 'crate::cli\b' src/runtime/server
 check_no_match "core must not reference concrete shells" 'crate::(tui|panel)\b|path\s*=\s*"\.\./(tui|panel)/' \
     src/lib.rs src/core src/infra src/runtime src/app src/cli
-check_no_match "panel shell must not reach CLI internals" 'crate::cli\b|super::super::cli' panel
+check_no_match "panel shell must not reach CLI internals" 'crate::cli\b|super::super::cli' panel shared
 
 # Every OS difference lives behind crates/platform; the rest of the code only
 # expresses intent through the platform API.
 check_no_match "platform-specific code must live in crates/platform" \
     '^\s*[^/\s].*(cfg!?\((not\()?(unix|windows)|any\((unix|windows)|target_os|target_family|std::os::(unix|windows)|consts::(OS|EXE_SUFFIX)|\.exe"|USERPROFILE|LOCALAPPDATA|"APPDATA|var(_os)?\("HOME"\)|env\("HOME"|launchctl|osascript|codesign|plutil|/Applications/|Library/|systemctl|schtasks|taskkill|tasklist|powershell|cmd\.exe|icacls|"/usr/|"/bin/|process_group\(0|kill_process_group|PermissionsExt|from_mode\()' \
-    --glob '*.rs' src panel
+    --glob '*.rs' src panel shared
 
 # Tests that run the real binary must use the hermetic launcher; a bare
 # spawn would stop the developer's real gateway through the shared service.

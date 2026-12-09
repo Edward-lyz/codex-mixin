@@ -8,28 +8,29 @@
 //! omits an SVG rasterizer); SVG-only sites fall back to the public PNG
 //! rasterizer or share normalized PNGs cached by the desktop shell.
 
+#[path = "../shared/favicon.rs"]
+mod common;
+
+use common::{
+    ICON_SIZE, PNG_MAGIC, cache_filename, cache_key, cache_origin_prefix, is_allowed_ip,
+    is_fake_ip_addr, is_fresh, is_public_host, normalize_raster_to_png, percent_encode,
+    push_unique, remove_stale_origin_files,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use codex_mixin::config::{effective_stored_config, stored_config_path};
-use image::imageops::FilterType;
-use image::{GenericImageView, ImageFormat, RgbaImage};
 use ring::digest::{SHA256, digest};
 use tempfile::NamedTempFile;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use url::Url;
 
-const ICON_SIZE: u32 = 64;
-const MIN_ICON_DIM: u32 = 8;
-const MAX_DECODE_DIM: u32 = 2048;
-const MAX_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_DECODES: usize = 4;
-const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -37,7 +38,6 @@ const MAX_HTML_BYTES: usize = 256 * 1024;
 const MAX_ICON_BYTES: usize = 512 * 1024;
 const MAX_CANDIDATES: usize = 6;
 const MAX_REDIRECTS: usize = 3;
-const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn failure_cache() -> &'static Mutex<HashMap<String, Instant>> {
@@ -278,19 +278,6 @@ async fn resolve_public_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> 
     Some(addrs)
 }
 
-fn is_fake_ip_addr(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 198 && (b & 0xfe) == 18
-        }
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
-            let [a, b, _, _] = v4.octets();
-            a == 198 && (b & 0xfe) == 18
-        }),
-    }
-}
-
 const FAKE_IP_PROBE_TTL: Duration = Duration::from_secs(15);
 
 /// Checks with a short TTL whether the host is currently running a local TUN
@@ -396,35 +383,6 @@ fn extract_ico_png_frame(bytes: &[u8]) -> Option<&[u8]> {
         }
     }
     best.map(|(_, slice)| slice)
-}
-
-fn normalize_raster_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut limits = image::Limits::no_limits();
-    limits.max_image_width = Some(MAX_DECODE_DIM);
-    limits.max_image_height = Some(MAX_DECODE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let (w, h) = decoded.dimensions();
-    if w < MIN_ICON_DIM || h < MIN_ICON_DIM {
-        return None;
-    }
-    let resized = decoded
-        .resize(ICON_SIZE, ICON_SIZE, FilterType::Triangle)
-        .to_rgba8();
-    let (rw, rh) = resized.dimensions();
-    let mut canvas = RgbaImage::new(ICON_SIZE, ICON_SIZE);
-    let ox = (ICON_SIZE.saturating_sub(rw)) / 2;
-    let oy = (ICON_SIZE.saturating_sub(rh)) / 2;
-    image::imageops::overlay(&mut canvas, &resized, i64::from(ox), i64::from(oy));
-    let mut out = Vec::new();
-    image::DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
-        .ok()?;
-    Some(out)
 }
 
 fn extract_icon_hrefs(html: &str) -> Vec<String> {
@@ -591,50 +549,10 @@ fn write_cache(provider_id: &str, origin: &str, png: &[u8]) -> Option<PathBuf> {
     Some(target)
 }
 
-fn remove_stale_origin_files(dir: &Path, provider_id: &str, origin: &str, keep: &str) {
-    let prefix = cache_origin_prefix(provider_id, origin);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with(&prefix) && name != keep {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 fn icons_dir() -> Option<PathBuf> {
     stored_config_path()
         .parent()
         .map(|parent| parent.join("provider-icons"))
-}
-
-fn cache_key(provider_id: &str, origin: &str) -> String {
-    format!(
-        "{}:{}",
-        short_hash(provider_id.as_bytes(), 8),
-        short_hash(origin.as_bytes(), 8)
-    )
-}
-
-fn cache_origin_prefix(provider_id: &str, origin: &str) -> String {
-    format!(
-        "v3-{}-{}-",
-        short_hash(provider_id.as_bytes(), 8),
-        short_hash(origin.as_bytes(), 8)
-    )
-}
-
-fn cache_filename(provider_id: &str, origin: &str, png: &[u8]) -> String {
-    format!(
-        "{}{}.png",
-        cache_origin_prefix(provider_id, origin),
-        short_hash(png, 4)
-    )
 }
 
 fn short_hash(bytes: &[u8], byte_len: usize) -> String {
@@ -660,90 +578,4 @@ fn parse_origin(raw: &str) -> Option<(String, String)> {
         None => format!("{}://{host}", parsed.scheme()),
     };
     Some((origin, host))
-}
-
-fn is_public_host(host: &str) -> bool {
-    !host.is_empty()
-        && host != "localhost"
-        && host.contains('.')
-        && !host.ends_with(".local")
-        && !host.ends_with(".localhost")
-        && !host.ends_with(".internal")
-        && !host.ends_with(".lan")
-        && host.parse::<IpAddr>().is_err()
-}
-
-fn is_allowed_ip(ip: IpAddr, allow_fake_ip: bool) -> bool {
-    if allow_fake_ip && is_fake_ip_addr(ip) {
-        return true;
-    }
-    is_public_ip(ip)
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, c, _] = v4.octets();
-    !(v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_unspecified()
-        || a == 0
-        || (a == 100 && (b & 0xc0) == 64)
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 198 && (b & 0xfe) == 18)
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 240)
-}
-
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    let seg = v6.segments();
-    !(v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] == 0x2001 && seg[1] == 0x0db8))
-}
-
-fn is_fresh(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age < CACHE_TTL)
-}
-
-fn push_unique(list: &mut Vec<String>, item: String) {
-    if !list.iter().any(|existing| existing == &item) {
-        list.push(item);
-    }
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
