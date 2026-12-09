@@ -18,6 +18,7 @@ Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `a
 | 能力 | 稳定边界 |
 |---|---|
 | `provider.http@1` | `prepare_request` 原因是 `request` 或 `auth_rejected`；模型和额度返回 `{models}` / `{windows}`。网关与主动探测共用出站校验；401 从未修改的请求重放，不保留上次补丁。|
+| `provider.selected_credential@1` | 同时支持静态凭据和浏览器凭据时，可显式声明此能力。`prepare_request` 的返回字段 `uses_refresh_credential` 表示**这次请求**是否使用清单中唯一的 `credential_purpose`。返回 false 不刷新无关账号；true 或明确的 `credential_expired` 才可触发已批准的刷新。宿主仍决定临期/401/CAS，不接收插件指定的任意凭据键。不协商此能力的插件保持原时序。|
 | `provider.wire_policy@1` | 若获授权，模型可返回 `wire:{protocol,api_path}`，只改变同一来源的受控路径；不覆盖凭据、受保护头、出站来源。|
 | `declarative.rules@1` | 显式 `setting_bindings`；请求改写/脱敏、流过滤使用宿主管线。普通转发不被强迫改格式；强制策略不能安全处理的原始消息返回错误，不发送上游。|
 | `observer.health@1` / `probe.active@1` | 每观察器独立有界队列、尽力交付，不能阻塞流。建议只带状态、置信度、TTL、信号；宿主绑定来源/目标/时钟。主动探测先预留每日预算，后续取消不退回；只读取本目标的记录。|

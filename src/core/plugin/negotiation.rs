@@ -13,6 +13,7 @@ pub const SUPPORTED: &[&str] = &[
     "declarative.rules@1",
     "observer.health@1",
     "provider.http@1",
+    "provider.selected_credential@1",
     "provider.wire_policy@1",
     "ui.action@1",
     "ui.view@1",
@@ -367,6 +368,11 @@ pub fn offer(
                             .hooks
                             .contains(&super::HookStage::OnTurnFinished)
                 }
+                "provider.selected_credential@1" => m
+                    .capabilities
+                    .provider
+                    .as_ref()
+                    .is_some_and(|p| p.credential_purpose.is_some()),
                 "provider.http@1" | "provider.wire_policy@1" => m.capabilities.provider.is_some(),
                 "ui.action@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
                 _ => true,

@@ -1,4 +1,6 @@
 mod common;
+#[path = "native_plugins/selected_credential.rs"]
+mod selected_credential;
 #[path = "native_plugins/v2.rs"]
 mod v2;
 

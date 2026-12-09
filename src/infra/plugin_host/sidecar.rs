@@ -486,6 +486,11 @@ impl SidecarPool {
                 .negotiated_call(root, plugin, method, payload, timeout)
                 .await;
         };
+        if plugin.allows("provider.selected_credential@1") {
+            return self
+                .prepare_with_selected_credential(root, plugin, purpose, payload, timeout)
+                .await;
+        }
         let key = plugin.credential_key(purpose)?;
         let s = super::store::credential_snapshot(root, &plugin.manifest.id, &key)?;
         let rejected = payload["force_refresh"].as_bool().unwrap_or(false);
@@ -528,6 +533,60 @@ impl SidecarPool {
         }
         result
     }
+    /// Only the provider knows which credential signed this particular request. A
+    /// static-key request stays independent of an unrelated, possibly expired session.
+    async fn prepare_with_selected_credential(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        purpose: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        const METHOD: &str = "provider.prepare_request";
+        let key = plugin.credential_key(purpose)?;
+        let snapshot = plugin
+            .credential_keys(METHOD)?
+            .contains(&key)
+            .then(|| super::store::credential_snapshot(root, &plugin.manifest.id, &key))
+            .transpose()?;
+        let response = self
+            .negotiated_call(root, plugin, METHOD, payload.clone(), timeout)
+            .await;
+        let expired = match &response {
+            Ok(result) if result["uses_refresh_credential"] != true => return response,
+            Ok(_) => snapshot
+                .as_ref()
+                .and_then(|s| s.expires_at_ms)
+                .is_some_and(|t| t <= now_ms().saturating_add(60_000)),
+            Err(e)
+                if e.downcast_ref::<crate::plugin::negotiation::RpcFault>()
+                    .is_some_and(|f| f.code == "credential_expired") =>
+            {
+                true
+            }
+            Err(_) => return response,
+        };
+        let reason = if payload["force_refresh"] == true {
+            "auth_rejected"
+        } else if expired {
+            "expiring"
+        } else {
+            return response;
+        };
+        let observed = snapshot.context(
+            "permission_denied: refresh credential is not granted to request preparation",
+        )?;
+        ensure!(
+            load_plugin_secrets(root, &plugin.manifest.id)?.contains_key(&key),
+            "missing selected refresh credential"
+        );
+        self.refresh_credential_at(root, plugin, purpose, reason, Some(observed))
+            .await?;
+        // Reprepare once, even if another host rotated the credential while this call was in flight.
+        self.negotiated_call(root, plugin, METHOD, payload, timeout)
+            .await
+    }
     async fn negotiated_call(
         &self,
         root: &Path,
@@ -552,6 +611,27 @@ impl SidecarPool {
             None
         };
         let result = lease.handle().call(method, params, timeout).await?;
+        if default_url.is_some() && plugin.allows("provider.selected_credential@1") {
+            let selected = result
+                .get("uses_refresh_credential")
+                .and_then(Value::as_bool)
+                .context("invalid provider credential selection")?;
+            if selected {
+                let purpose = plugin
+                    .manifest
+                    .capabilities
+                    .provider
+                    .as_ref()
+                    .and_then(|p| p.credential_purpose.as_deref())
+                    .context("missing refresh purpose")?;
+                ensure!(
+                    plugin
+                        .credential_keys(method)?
+                        .contains(&plugin.credential_key(purpose)?),
+                    "permission_denied: refresh credential is not granted to request preparation"
+                );
+            }
+        }
         if let Some(default) = default_url {
             let target = result
                 .get("url")
@@ -576,6 +656,17 @@ impl SidecarPool {
         purpose: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
+        self.refresh_credential_at(root, plugin, purpose, reason, None)
+            .await
+    }
+    async fn refresh_credential_at(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        purpose: &str,
+        reason: &str,
+        observed: Option<super::store::CredentialSnapshot>,
+    ) -> anyhow::Result<()> {
         let a = plugin.activation()?;
         a.permits("auth.refresh@1")?;
         let key = plugin.credential_key(purpose)?;
@@ -584,7 +675,10 @@ impl SidecarPool {
             plugin.credential_keys("auth.refresh")?.contains(purpose),
             "permission_denied: refresh purpose"
         );
-        let snapshot = super::store::credential_snapshot(root, &plugin.manifest.id, purpose)?;
+        let snapshot = match observed {
+            Some(s) => s,
+            None => super::store::credential_snapshot(root, &plugin.manifest.id, purpose)?,
+        };
         // Avoid redundant rotations across host processes. Do not hold the registry lock over RPC.
         let lock_path = root
             .join("auth-transactions")
