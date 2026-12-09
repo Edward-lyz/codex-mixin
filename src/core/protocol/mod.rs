@@ -26,6 +26,31 @@ mod types;
 
 pub use types::{ProviderProtocol, ThinkingMode};
 
+/// Extracts cached prompt/input read tokens from an upstream `usage` object
+/// using a single canonical precedence shared by protocol mappers and the
+/// gateway usage ledger.
+pub fn extract_cached_read_tokens(usage: &Value) -> Option<u64> {
+    let nested_cached = |parent: &str| {
+        usage
+            .get(parent)
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64)
+    };
+    let field = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let candidates = [
+        field("cache_read_input_tokens"),
+        field("prompt_cache_hit_tokens"),
+        nested_cached("prompt_tokens_details"),
+        nested_cached("input_tokens_details"),
+        field("cached_tokens"),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|tokens| *tokens > 0)
+        .or_else(|| candidates.into_iter().flatten().next())
+}
+
 use std::convert::Infallible;
 
 use bytes::Bytes;

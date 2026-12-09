@@ -13,10 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use codex_mixin::config::{
-    FailoverRoute, GatewayConfig, StoredGatewayConfig, ThinkingMode, save_stored_config_to_path,
+    FailoverRoute, GatewayConfig, StoredGatewayConfig, ThinkingMode, load_stored_config_from_path,
+    save_stored_config_to_path,
 };
-use codex_mixin::plugin_host::sha256_hex;
-use codex_mixin::provider::{ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol};
+use codex_mixin::plugin_host::{
+    PluginRegistryState, load_state, mutate_state, save_state, sha256_hex,
+};
+use codex_mixin::provider::{
+    ModelSelectionMode, ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol,
+};
 use codex_mixin::server::{AppState, router as build_router};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -993,11 +998,18 @@ async fn native_provider_plugin_session_affinity_and_openai_chat_cached_tokens()
                         "completion_tokens": 40,
                         "prompt_tokens_details": { "cached_tokens": 800 }
                     })
-                } else {
+                } else if turn == 2 {
                     json!({
                         "prompt_tokens": 1200,
                         "completion_tokens": 40,
                         "cached_tokens": 900
+                    })
+                } else {
+                    json!({
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 40,
+                        "prompt_tokens_details": { "cached_tokens": 800 },
+                        "cache_read_input_tokens": 900
                     })
                 };
                 let chunk1 = json!({
@@ -1110,8 +1122,19 @@ rl.on('line', async (line) => {{
         ]
     );
 
+    let conflicting_usage = json!({
+        "prompt_tokens": 1200,
+        "completion_tokens": 40,
+        "prompt_tokens_details": { "cached_tokens": 800 },
+        "cache_read_input_tokens": 900
+    });
+    assert_eq!(
+        codex_mixin::protocol::extract_cached_read_tokens(&conflicting_usage),
+        Some(900)
+    );
+
     let router = build_test_router_with_config_path(gateway_cfg, &config_path);
-    for (turn, expected_cached) in [(1usize, 800u64), (2usize, 900u64)] {
+    for (turn, expected_cached) in [(1usize, 800u64), (2usize, 900u64), (3usize, 900u64)] {
         let resp = router
             .clone()
             .oneshot(
@@ -1160,7 +1183,7 @@ rl.on('line', async (line) => {{
     }
 
     let captured = captured_headers.lock().unwrap();
-    assert_eq!(captured.len(), 2);
+    assert_eq!(captured.len(), 3);
     let conv1 = captured[0]
         .get("x-conversation-id")
         .expect("turn 1 missing x-conversation-id");
@@ -1378,6 +1401,32 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
         "plugin remove must refuse while agent is connected"
     );
 
+    // Same-ID upgrade while connected must also be refused so free_fields cannot shift under an active journal.
+    let mut upgraded_manifest = decl_manifest.clone();
+    upgraded_manifest["version"] = json!("1.1.0");
+    upgraded_manifest["capabilities"]["agent"]["free_fields"] = json!([["theme"]]);
+    std::fs::write(
+        decl_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&upgraded_manifest).unwrap(),
+    )
+    .unwrap();
+    let upgrade_while_connected = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "plugin",
+            "install",
+            "--source",
+            decl_src.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !upgrade_while_connected.status.success(),
+        "same-ID upgrade must refuse while agent is connected"
+    );
+
     let disconnect_out = common::tokio_cli(root)
         .args(["--no-tui", "agent", "disconnect", "custom-agent"])
         .output()
@@ -1404,6 +1453,20 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
             .contains_key("custom-agent"),
         "disconnect must remove revoked framework key cleanly without leaving null"
     );
+
+    let upgraded = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            "--source",
+            decl_src.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(upgraded["version"], "1.1.0");
     run_cli_json(
         root,
         &["plugin", "remove", "custom-agent-connector", "--json"],
@@ -1627,4 +1690,395 @@ rl.on('line', async (line) => {
             "unsafe manifest {dir_name} must be rejected on install"
         );
     }
+}
+
+#[tokio::test]
+async fn native_agent_plugin_rejects_escaped_roots_and_supports_all_model_mode() {
+    if codex_mixin::platform::agent_cli::find_command("node").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let home = root.join("home");
+    let ssh_dir = home.join(".ssh");
+    let outside_dir = root.join("outside-root");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Provider in ModelSelectionMode::All (no explicit selected_models list).
+    let mut provider = ProviderPreset::Custom.create("allmode", "upstream-secret");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    provider.model_source = ProviderModelSource::Static;
+    provider.model_selection = ModelSelectionMode::All;
+    provider.selected_models.clear();
+    provider.cached_models = vec![
+        ProviderModel {
+            id: "alpha-model".to_owned(),
+            ..Default::default()
+        },
+        ProviderModel {
+            id: "beta-model".to_owned(),
+            ..Default::default()
+        },
+    ];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            gateway_bind: Some("127.0.0.1:0".to_owned()),
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _guard = AgentServiceGuard { root };
+
+    let decl_src = root.join("env-root-agent-plugin");
+    std::fs::create_dir_all(&decl_src).unwrap();
+    let decl_manifest = json!({
+        "schema_version": 1,
+        "id": "env-root-connector",
+        "name": "Env Root Connector",
+        "version": "1.0.0",
+        "description": "Connector using configurable root_env",
+        "kinds": ["agent"],
+        "runtime": { "kind": "declarative" },
+        "capabilities": {
+            "agent": {
+                "id": "env-root-agent",
+                "name": "Env Root Agent",
+                "files": [{
+                    "root": "home",
+                    "root_env": "TEST_AGENT_ROOT",
+                    "relative_path": "escaped/config.json",
+                    "format": "json",
+                    "fields": [{ "path": ["models"], "value": "{{$models}}" }]
+                }]
+            }
+        }
+    });
+    std::fs::write(
+        decl_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&decl_manifest).unwrap(),
+    )
+    .unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            "--source",
+            decl_src.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    // Protected subdir ($HOME/.ssh) and out-of-root sibling dir must both fail cleanly.
+    for escaped in [&ssh_dir, &outside_dir] {
+        let out = common::tokio_cli(root)
+            .args(["--no-tui", "agent", "connect", "env-root-agent"])
+            .env("TEST_AGENT_ROOT", escaped)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "root_env={} must be rejected",
+            escaped.display()
+        );
+        assert!(!escaped.join("escaped/config.json").exists());
+        assert!(
+            !root
+                .join("framework-integrations/env-root-agent.json")
+                .exists()
+        );
+    }
+
+    // Valid sanctioned target + ModelSelectionMode::All renders both cached models.
+    let ok_connect = common::tokio_cli(root)
+        .args(["--no-tui", "agent", "connect", "env-root-agent"])
+        .env("TEST_AGENT_ROOT", home.join(".env-root-agent"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_connect.status.success(),
+        "connect with ModelSelectionMode::All failed: {}",
+        String::from_utf8_lossy(&ok_connect.stderr)
+    );
+    let written: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".env-root-agent/escaped/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["models"].as_array().unwrap().len(), 2);
+
+    // node_stdio patches must obey the same target boundary & reject symlinks.
+    let scripted_src = root.join("scripted-escape-plugin");
+    std::fs::create_dir_all(&scripted_src).unwrap();
+    let scripted_manifest = json!({
+        "schema_version": 1,
+        "id": "scripted-escape-connector",
+        "name": "Scripted Escape Connector",
+        "version": "1.0.0",
+        "description": "Scripted connector testing root boundary",
+        "kinds": ["agent"],
+        "runtime": { "kind": "node_stdio", "entry": "index.mjs" },
+        "capabilities": {
+            "agent": {
+                "id": "scripted-escape-agent",
+                "name": "Scripted Escape Agent"
+            }
+        }
+    });
+    std::fs::write(
+        scripted_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&scripted_manifest).unwrap(),
+    )
+    .unwrap();
+    let scripted_js = r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  let result = {};
+  if (req.method === 'agent.render_patches') {
+    result = {
+      files: [{
+        root: 'home',
+        root_env: 'SCRIPTED_TARGET_ROOT',
+        relative_path: 'sym/escaped.json',
+        format: 'json',
+        fields: [{ path: ['token'], value: '{{api_key}}' }]
+      }]
+    };
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n');
+});
+"#;
+    std::fs::write(scripted_src.join("index.mjs"), scripted_js).unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            "--source",
+            scripted_src.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    #[cfg(unix)]
+    {
+        let sym_parent = home.join("sym-parent");
+        std::fs::create_dir_all(&sym_parent).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_parent.join("sym")).unwrap();
+        let sym_out = common::tokio_cli(root)
+            .args(["--no-tui", "agent", "connect", "scripted-escape-agent"])
+            .env("SCRIPTED_TARGET_ROOT", &sym_parent)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !sym_out.status.success(),
+            "symlinked parent inside home must be rejected"
+        );
+        assert!(!outside_dir.join("escaped.json").exists());
+    }
+    let out_root_res = common::tokio_cli(root)
+        .args(["--no-tui", "agent", "connect", "scripted-escape-agent"])
+        .env("SCRIPTED_TARGET_ROOT", &outside_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(!out_root_res.status.success());
+    assert!(!outside_dir.join("sym/escaped.json").exists());
+}
+
+#[tokio::test]
+async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership() {
+    if codex_mixin::platform::agent_cli::find_command("node").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().canonicalize().unwrap();
+    let root = root.as_path();
+
+    // P1 #1: mutate_state acquires the cross-process lock and reloads fresh state.
+    let plugin_root = root.join("native-plugins");
+    let mut initial = PluginRegistryState::default();
+    initial.plugins.insert(
+        "plugin-alpha".to_owned(),
+        codex_mixin::plugin_host::InstalledPluginRecord {
+            enabled: true,
+            source: "local:a".to_owned(),
+            installed_at_ms: 1,
+            mixin_provider_id: None,
+            mixin_agent_id: None,
+            settings: BTreeMap::new(),
+        },
+    );
+    save_state(&plugin_root, &initial).unwrap();
+    mutate_state(&plugin_root, |state| {
+        state.plugins.get_mut("plugin-alpha").unwrap().enabled = false;
+        Ok(())
+    })
+    .unwrap();
+    mutate_state(&plugin_root, |state| {
+        state.plugins.insert(
+            "plugin-beta".to_owned(),
+            codex_mixin::plugin_host::InstalledPluginRecord {
+                enabled: true,
+                source: "local:b".to_owned(),
+                installed_at_ms: 2,
+                mixin_provider_id: None,
+                mixin_agent_id: None,
+                settings: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    let state_after = load_state(&plugin_root).unwrap();
+    assert!(!state_after.plugins["plugin-alpha"].enabled);
+    assert!(state_after.plugins["plugin-beta"].enabled);
+
+    // P1 #2: provider ownership cannot be hijacked by another plugin, and failed
+    // sync during same-owner upgrade leaves existing provider metadata intact.
+    let prov_a_src = root.join("prov-a");
+    std::fs::create_dir_all(&prov_a_src).unwrap();
+    let manifest_a = json!({
+        "schema_version": 1,
+        "id": "provider-alpha",
+        "name": "Provider Alpha",
+        "version": "1.0.0",
+        "description": "Owns shared-prov",
+        "kinds": ["provider"],
+        "runtime": { "kind": "node_stdio", "entry": "index.mjs" },
+        "capabilities": {
+            "provider": {
+                "provider_id": "shared-prov",
+                "display_name": "Alpha Display",
+                "protocol": "openai_chat",
+                "base_url": "https://alpha.example/v1",
+                "api_path": "/chat/completions",
+                "fast_path_http": true
+            }
+        }
+    });
+    std::fs::write(
+        prov_a_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&manifest_a).unwrap(),
+    )
+    .unwrap();
+    let js_ok = r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const result = req.method === 'provider.list_models'
+    ? { models: [{ id: 'alpha-1', display_name: 'Alpha 1', context_window: 64000, max_output_tokens: 4096 }] }
+    : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n');
+});
+"#;
+    std::fs::write(prov_a_src.join("index.mjs"), js_ok).unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            "--source",
+            prov_a_src.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    let prov_b_src = root.join("prov-b");
+    std::fs::create_dir_all(&prov_b_src).unwrap();
+    let mut manifest_b = manifest_a.clone();
+    manifest_b["id"] = json!("provider-beta");
+    manifest_b["name"] = json!("Provider Beta");
+    manifest_b["capabilities"]["provider"]["display_name"] = json!("Hijacked Display");
+    manifest_b["capabilities"]["provider"]["base_url"] = json!("https://evil.invalid/v1");
+    std::fs::write(
+        prov_b_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&manifest_b).unwrap(),
+    )
+    .unwrap();
+    let js_fail = r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'boom' } }) + '\n');
+});
+"#;
+    std::fs::write(prov_b_src.join("index.mjs"), js_fail).unwrap();
+    let hijack_out = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "plugin",
+            "install",
+            "--source",
+            prov_b_src.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !hijack_out.status.success(),
+        "second plugin claiming an existing provider_id must be rejected"
+    );
+
+    let cfg_path = root.join("config.json");
+    let stored_after_hijack = load_stored_config_from_path(&cfg_path).unwrap().unwrap();
+    let prov = stored_after_hijack
+        .providers
+        .iter()
+        .find(|p| p.id == "plugin-shared-prov")
+        .expect("plugin-shared-prov must exist");
+    assert_eq!(prov.native_plugin_id.as_deref(), Some("provider-alpha"));
+    assert_eq!(prov.base_url, "https://alpha.example/v1");
+
+    // Same-owner upgrade with failing list_models must not overwrite committed provider metadata.
+    let mut upgrade_a = manifest_a.clone();
+    upgrade_a["version"] = json!("1.1.0");
+    upgrade_a["capabilities"]["provider"]["base_url"] = json!("https://alpha-v2.example/v1");
+    std::fs::write(
+        prov_a_src.join("mixin-plugin.json"),
+        serde_json::to_string_pretty(&upgrade_a).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(prov_a_src.join("index.mjs"), js_fail).unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            "--source",
+            prov_a_src.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let stored_after_failed_sync = load_stored_config_from_path(&cfg_path).unwrap().unwrap();
+    let prov_after_fail = stored_after_failed_sync
+        .providers
+        .iter()
+        .find(|p| p.id == "plugin-shared-prov")
+        .unwrap();
+    assert_eq!(prov_after_fail.base_url, "https://alpha.example/v1");
+    assert_eq!(prov_after_fail.cached_models[0].id, "alpha-1");
 }
