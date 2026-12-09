@@ -1,6 +1,6 @@
 # 多模型编排规范
 
-继承上级规范。这里拥有 profile、路由、面板执行、工具协调与结果整合，普通模型发送复用 gateway。
+继承上级规范。这里拥有 profile、自适应路由（Single / Cascade / Critique）、Critic 工具协调与结果整合，普通模型发送复用 gateway。
 
 - profile 校验在执行前完成，成员/轮次/预算使用明确类型和上限；无可用成员不能返回伪造结果。
 - 复用单请求执行能力，不另建 provider HTTP/认证栈，不依赖入站服务器状态或 CLI。

@@ -1,11 +1,9 @@
 use super::types::{
-    CritiqueVerdict, FusionCascadeDetail, FusionCritiqueMember, FusionDetail, FusionJudgeDetail,
-    FusionPanelDetail, FusionPanelStatus, RenderedFusionDetail,
+    CritiqueVerdict, FusionCascadeDetail, FusionCriticStatus, FusionCritiqueMember, FusionDetail,
+    RenderedFusionDetail,
 };
 use super::*;
 
-pub(super) const PANEL_RESULTS_TITLE: &str = "Fusion \u{00b7} Panel Results";
-const JUDGE_RESULT_TITLE: &str = "Fusion \u{00b7} Judge Synthesis";
 const CASCADE_RESULT_TITLE: &str = "Fusion \u{00b7} Cascade Review";
 const CRITIQUE_RESULTS_TITLE: &str = "Fusion \u{00b7} Critique Review";
 
@@ -125,15 +123,22 @@ pub(super) fn render_fusion_details(details: &[FusionDetail]) -> Vec<RenderedFus
         .collect()
 }
 
+pub(super) struct ReplayedResponse {
+    pub(super) events: Vec<Bytes>,
+    pub(super) response_id: String,
+    pub(super) call_ids: Vec<String>,
+}
+
 /// Replays an already-collected Responses object (for an accepted Cascade draft
 /// or an approved Critique draft) as a complete, valid OpenAI Responses SSE
 /// event stream, including messages, tool calls, reasoning, usage, and any
-/// intermediate Fusion details.
+/// intermediate Fusion details. Returns the normalized `response_id` and
+/// tool `call_id`s emitted downstream so continuation routing records exact IDs.
 pub(super) fn replay_collected_response(
     collected: &crate::protocol::CollectedResponse,
     downstream_model: &str,
     details: &[FusionDetail],
-) -> Vec<Bytes> {
+) -> ReplayedResponse {
     let rendered_details = render_fusion_details(details);
     let detail_count = rendered_details.len();
     let response_id = collected
@@ -170,18 +175,45 @@ pub(super) fn replay_collected_response(
         .iter()
         .map(normalize_replayed_item)
         .collect();
+    let call_ids = normalized_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("function_call" | "custom_tool_call" | "tool_search_call")
+            )
+        })
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
     for (idx, item) in normalized_items.iter().enumerate() {
         let output_index = detail_count + idx;
         emit_replayed_output_item(&mut events, output_index, item);
     }
 
-    let mut completed_response = collected.response.clone();
-    if let Some(object) = completed_response.as_object_mut() {
-        object.insert("id".to_owned(), Value::String(response_id));
+    let is_incomplete = super::analysis::is_incomplete_response(collected);
+    let terminal_status = if is_incomplete {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let terminal_event = if is_incomplete {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+
+    let mut terminal_response = collected.response.clone();
+    if let Some(object) = terminal_response.as_object_mut() {
+        object.insert("id".to_owned(), Value::String(response_id.clone()));
         object
             .entry("object".to_owned())
             .or_insert_with(|| Value::String("response".to_owned()));
-        object.insert("status".to_owned(), Value::String("completed".to_owned()));
+        object.insert(
+            "status".to_owned(),
+            Value::String(terminal_status.to_owned()),
+        );
         object.insert(
             "model".to_owned(),
             Value::String(downstream_model.to_owned()),
@@ -193,19 +225,23 @@ pub(super) fn replay_collected_response(
         object.insert("output".to_owned(), Value::Array(combined_output));
     }
     if let Some(bytes) = encode_sse(
-        "response.completed",
+        terminal_event,
         &json!({
-            "type": "response.completed",
-            "response": completed_response
+            "type": terminal_event,
+            "response": terminal_response
         }),
     ) {
         events.push(bytes);
     }
-    events
+    ReplayedResponse {
+        events,
+        response_id,
+        call_ids,
+    }
 }
 
 /// Ensures every replayed output item has a stable non-empty `id` (and
-/// `call_id` for function calls, plus `output_text` part types for messages)
+/// `call_id` for tool calls, plus `output_text` part types for messages)
 /// so downstream Responses, Anthropic, Chat, and Gemini converters match added,
 /// done, and completed items without duplication or missing-id errors.
 fn normalize_replayed_item(item: &Value) -> Value {
@@ -222,7 +258,7 @@ fn normalize_replayed_item(item: &Value) -> Value {
     object.insert("id".to_owned(), Value::String(item_id.clone()));
 
     match object.get("type").and_then(Value::as_str) {
-        Some("function_call") => {
+        Some("function_call" | "custom_tool_call" | "tool_search_call") => {
             let needs_call_id = object
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -447,47 +483,6 @@ fn emit_replayed_function_call(
     }
 }
 
-pub(super) fn panel_results_detail(panels: &[FusionPanelDetail]) -> FusionDetail {
-    let rows = panels
-        .iter()
-        .map(|panel| {
-            let (status, summary) = match panel.status {
-                FusionPanelStatus::Completed => {
-                    let label = match panel.runner {
-                        Some(runner) if runner != "builtin" => format!("Completed ({runner})"),
-                        _ => "Completed".to_owned(),
-                    };
-                    (label, "Show output")
-                }
-                FusionPanelStatus::Failed => ("Failed".to_owned(), "Show error"),
-            };
-            format!(
-                "| {} | <code>{}</code> | {status} | <details><summary>{summary}</summary><br>{}</details> |",
-                panel.index + 1,
-                escape_table_cell(&panel.model),
-                escape_table_cell(&panel.text)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    FusionDetail {
-        title: PANEL_RESULTS_TITLE.to_owned(),
-        text: format!("| # | Panel Model | Status | Result |\n| --: | --- | --- | --- |\n{rows}"),
-    }
-}
-
-pub(super) fn judge_result_detail(judge: &FusionJudgeDetail) -> FusionDetail {
-    FusionDetail {
-        title: JUDGE_RESULT_TITLE.to_owned(),
-        text: format!(
-            "**Judge model:** <code>{}</code> \u{00b7} {}\n\n{}",
-            escape_html(&judge.model),
-            judge.status.label(),
-            judge.text
-        ),
-    }
-}
-
 pub(super) fn cascade_result_detail(cascade: &FusionCascadeDetail) -> FusionDetail {
     let score_text = cascade
         .score
@@ -522,14 +517,14 @@ pub(super) fn critique_results_detail(
         .iter()
         .map(|critic| {
             let (status, summary) = match (critic.status, critic.verdict) {
-                (FusionPanelStatus::Completed, Some(CritiqueVerdict::Approve)) => {
+                (FusionCriticStatus::Completed, Some(CritiqueVerdict::Approve)) => {
                     ("Approved", "Show review")
                 }
-                (FusionPanelStatus::Completed, Some(CritiqueVerdict::Revise)) => {
+                (FusionCriticStatus::Completed, Some(CritiqueVerdict::Revise)) => {
                     ("Revise", "Show review")
                 }
-                (FusionPanelStatus::Completed, None) => ("Completed", "Show review"),
-                (FusionPanelStatus::Failed, _) => ("Failed", "Show error"),
+                (FusionCriticStatus::Completed, None) => ("Completed", "Show review"),
+                (FusionCriticStatus::Failed, _) => ("Failed", "Show error"),
             };
             format!(
                 "| {} | <code>{}</code> | {status} | <details><summary>{summary}</summary><br>{}</details> |",

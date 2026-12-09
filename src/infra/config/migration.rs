@@ -334,7 +334,7 @@ fn upgrade_legacy_fusion_profiles(
             continue;
         }
         let candidate = profile
-            .panel_models
+            .critic_models
             .iter()
             .find(|model| {
                 model.as_str() != profile.final_model.as_str()
@@ -345,7 +345,7 @@ fn upgrade_legacy_fusion_profiles(
             })
             .or_else(|| {
                 profile
-                    .panel_models
+                    .critic_models
                     .iter()
                     .find(|model| model.as_str() != profile.final_model.as_str())
             })

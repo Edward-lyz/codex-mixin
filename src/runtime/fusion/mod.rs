@@ -15,10 +15,9 @@ use crate::gateway::{GatewayExecutor, RequestPlan, UpstreamRouting, collect_resp
 use crate::protocol::ResponseStream;
 use crate::protocol::sse::{SseDecoder, encode_event, encode_raw_event};
 
-use self::tools::PanelToolExecutor;
+use self::tools::CriticToolExecutor;
 
 mod analysis;
-mod cli_runner;
 mod engine;
 mod health;
 mod policy;

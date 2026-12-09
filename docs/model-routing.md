@@ -5,7 +5,7 @@
 
 | 类型 | 入口模型 | 行为 | 存储 |
 |---|---|---|---|
-| 融合 `fusion` | 虚拟模型 `auto/<id>` | 按每轮对话复杂度、可验证性与 Prompt Cache 热度自适应调度 `Single` / `Cascade` / `Critique` / `Panel` 工作流与各角色推理档位；支持 `standard` / `high` / `max` 档位、健康感知降级与会话粘性 Root；同一轮内的工具续调直达当前活跃 Root 模型 | `fusion_profiles`，`mode: orchestration` |
+| 融合 `fusion` | 虚拟模型 `auto/<id>` | 按每轮对话复杂度、可验证性与 Prompt Cache 热度自适应调度 `Single` / `Cascade` / `Critique` 工作流与各角色推理档位；支持 `standard` / `high` / `max` 档位、健康感知降级与会话粘性 Root；同一轮内的工具续调直达当前活跃 Root 模型 | `fusion_profiles`，`mode: orchestration` |
 | 定时 `schedule` | 虚拟模型 `auto/<id>` | 按本地时间选择模型（1–24 个不重叠时段，跨零点可用），时段外走默认模型 `final_model` | `fusion_profiles`，`mode: time_rotation` |
 | 故障转移 `failover` | 已有 provider 模型或 `official:<slug>`；设置 `id` 时另有虚拟模型 `auto/<id>`（源必须是 provider 模型） | 源模型失败时按顺序改用 1–4 个备用模型 | `failover_routes` |
 
@@ -17,19 +17,20 @@
 每个新用户轮次进入 `mode: orchestration` 的 Fusion 路由时，网关在零额外 LLM 调用开销下完成规划并执行：
 
 1. **对话级打分**：扫描最近最多 4 条用户消息（跳过工作区注入块）、声明的编码工具、工具调用轨迹与近期报错/用户纠错信号，计算 `complexity`（0–100）、`verifiability`（0–100）、`failure_pressure`（0–100）与上下文 token 估算。
-2. **Effort 档位与策略表（Policy-as-Data）**：按 `effort`（`standard` / `high` / `max`，默认 `high`）加载版本化决策表（可在配置中通过 `policy` 字段自定义，启动与保存时严格校验版本、维度边界、评分阈值与推理档位），自上而下命中首条规则并记录 `rule_id`：
+2. **Effort 档位与策略表（Policy-as-Data）**：按 `effort`（`standard` / `high` / `max`，默认 `high`）加载版本化决策表（可在配置中通过 `policy` 字段自定义，启动与保存时严格校验版本、维度边界、评分阈值、推理档位与**末条显式无条件兜底规则**），自上而下命中首条规则并记录 `rule_id`：
    - **`Single`**：单模型直接流式作答（绝大多数日常问答与常规续写直接落在此处，低延迟且保留缓存）。
-   - **`Cascade`**：高效 `fast_model` 先起草（含拟调用工具），只读 `judge_model` 给出 1–5 分；`score >= cascade_accept_score`（`standard`/`high` 默认 3，`max` 默认 4）直接采纳并回放草稿，否则将草稿与修复意见追加到上下文尾部交由 `final_model` 修复。
-   - **`Critique`**：由当前 Root 模型（`final_model`）先起草，再从 `panel_models` 并行挑选至多 1–3 位优先**跨模型家族**的只读 Critic 评审（可选只读工作区工具）；若全部成功 Critic 一致 `approve` 且无阻塞问题，直接短路返回草稿；否则由原 Root 模型吸收尾注评审意见完成修订。
-   - **`Panel`**：可在自定义 `policy` 中显式启用并行只读调研 → Judge 综合 → Final 作答流程。
-3. **Prompt Cache 粘性 Root**：
-   - 评审与裁判始终运行在只读旁路，不接管主对话上下文；修复与评审上下文只追加在 `input` 尾部，不改写 `system` 与既有前缀。
+   - **`Cascade`**：高效 `fast_model` 先起草（含拟调用工具），只读 `judge_model` 给出 1–5 分；若草稿完整且 `score >= cascade_accept_score`（`standard`/`high` 默认 3，`max` 默认 4）直接采纳并回放，否则（含 `max_output_tokens` 截断草稿）将草稿与修复意见交由 `final_model` 修复。
+   - **`Critique`**：由当前 Root 模型（`final_model`）先起草，再从 `critic_models` 并行挑选至多 1–3 位优先**跨模型家族**的只读 Critic 评审；若全部成功 Critic 一致 `approve` 且草稿未截断、达到最小评审数，直接短路返回草稿；任一 Critic 提出有效修订意见即由原 Root 模型完成修订；若截断草稿需直接回放，保持原 `response.incomplete` 状态与原因。
+3. **Prompt Cache 粘性 Root 与按调用续调归属**：
+   - 评审与裁判始终运行在只读旁路，不接管主对话上下文；修复与评审上下文在尾部拆分为固定的 `developer` 指令消息与独立的 `user` 不可信数据消息，既不污染 `system` / 前缀缓存，也不提升外部模型评语的指令权限。
    - 同一会话的后续轮次默认保留当前温热的 Root 模型；只有当历史较短、缓存已冷却/压缩，或任务复杂度跃迁 / 报错压力足以抵消重算前缀成本时才切换 Root。
-   - 同一轮内的工具续调（`function_call_output` 等）直达该会话当前活跃 Root 模型，避免快模型调用工具后被强行切到强模型导致缓存失效。
-4. **健康感知与可观测降级**：
-   - 规划前检查每个参与模型的路由可用性、近期瞬态失败冷却、原生插件 `HealthStore`（`rate_limited` / `error` / `degraded` / `suspected_substitution`）以及 `TokenUsageAggregator` 实时错误率。
+   - 网关按 `call_id` 与 `response_id` 精确记录每次回复的实际处理模型：同一轮或并发交错的工具续调（以及无会话头的增量续调）都会准确回到发出该工具调用的原模型，仅在未命中时回退到会话粘性 Root 或默认模型。
+4. **工作区工具授权边界**：
+   - `critic_tools.enabled` 默认关闭（`false`）。仅在显式开启 **且** 工作区通过 `critic_tools.allowed_roots` 绝对路径白名单校验（或来自本机回环受信头 `x-codex-mixin-workspace`）时才向 Critic 提供只读宿主文件工具；可通过 `critic_tools.allowed_models` 进一步限定允许接收工作区内容的模型。
+5. **健康感知、半开探测与可观测降级**：
+   - 规划前检查路由可用性、带指数退避的瞬态失败冷却与带 TTL 的插件 `HealthStore`（与持久化累计用量统计解耦，避免历史错误永久饿死已恢复模型）；冷却期满后自动放行单次并发受控的半开恢复探测，探测成功即恢复正常流量。
    - 任一 `Cascade` 或 `Critique` 关键角色不健康时自动跳过不健康模型，并按健康度、会话缓存亲和、任务复杂度匹配与价格排序降级为健康的 `Single` 模型；每次决策、跳过模型与降级均记录结构化日志与内存指标计数。
-5. **旧配置自动升级**：加载旧版 `fusion_profiles` 时自动补齐默认 `effort: "high"`，并从 `panel_models` 中自动推断非 `final_model` 的首个可用模型作为 `fast_model`（未显式设置时运行时也会按模型单价择优回退）。
+6. **旧配置自动升级**：加载旧版 `fusion_profiles` 时自动兼容 `panel_models` → `critic_models`、`panel_tools` → `critic_tools`，并为缺少 `effort` 的旧配置补齐默认 `effort: "high"` 与推断的 `fast_model`；新版显式留空 `fast_model`（Auto）跨重载保持 `None` 并在运行时按模型单价动态择优。
 
 ## 故障转移规则
 
@@ -55,7 +56,7 @@
 codex-mixin route list --json
 codex-mixin route models --json
 codex-mixin route get --model auto/night --json
-codex-mixin route set --route-json '{"kind":"fusion","id":"coding","effort":"high","fast_model":"gpt-5.4-mini-openai","panel_models":["gpt-5.4-openai","gemini-3-pro-agy"],"judge_model":"gpt-5.4-mini-openai","final_model":"claude-opus-4-6-anthropic"}'
+codex-mixin route set --route-json '{"kind":"fusion","id":"coding","effort":"high","fast_model":"gpt-5.4-mini-openai","critic_models":["gpt-5.4-openai","gemini-3-pro-agy"],"judge_model":"gpt-5.4-mini-openai","final_model":"claude-opus-4-6-anthropic"}'
 codex-mixin route set --route-json '{"kind":"failover","source":"official:gpt-5.5","fallbacks":["deepseek-v4"]}'
 codex-mixin route set --replace-model auto/old --route-json '{"kind":"schedule","id":"night",...}'
 codex-mixin route delete --model official:gpt-5.5

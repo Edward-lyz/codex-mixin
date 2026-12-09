@@ -342,9 +342,9 @@ impl RoutingPage {
             Kind::Fusion => (
                 "fusion".to_owned(),
                 if first != second {
-                    json!({ "id": "fusion", "effort": "high", "fast_model": first, "panel_models": [first, second], "judge_model": first, "final_model": second })
+                    json!({ "id": "fusion", "effort": "high", "fast_model": first, "critic_models": [first, second], "judge_model": first, "final_model": second })
                 } else {
-                    json!({ "id": "fusion", "effort": "high", "panel_models": [first, second], "judge_model": first, "final_model": second })
+                    json!({ "id": "fusion", "effort": "high", "critic_models": [first, second], "judge_model": first, "final_model": second })
                 },
             ),
             Kind::Schedule => (
@@ -352,7 +352,7 @@ impl RoutingPage {
                 json!({
                     "id": "schedule",
                     "final_model": first,
-                    "panel_models": [],
+                    "critic_models": [],
                     "judge_model": first,
                     "time_routes": [{ "start_minute": 9 * 60, "end_minute": 18 * 60, "model": second }],
                 }),
@@ -1092,26 +1092,35 @@ impl RoutingPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
-        let panels = draft.list("panel_models");
+        let critics = if draft.payload.contains_key("critic_models") {
+            draft.list("critic_models")
+        } else {
+            draft.list("panel_models")
+        };
         let view = cx.entity().downgrade();
         let members = self.models.iter().map(|model| {
-            let checked = panels.contains(&model.id);
+            let checked = critics.contains(&model.id);
             let id = model.id.clone();
             let view = view.clone();
             div().min_w_0().px_3().py_2().child(
-                Checkbox::new(ElementId::Name(format!("panel-{}", model.id).into()))
+                Checkbox::new(ElementId::Name(format!("critic-{}", model.id).into()))
                     .label(self.model_label(&model.id))
                     .checked(checked)
                     .on_change(move |checked, _, cx| {
                         let id = id.clone();
                         let checked = *checked;
                         Self::update_draft(&view, cx, move |draft| {
-                            let mut list = draft.list("panel_models");
+                            let mut list = if draft.payload.contains_key("critic_models") {
+                                draft.list("critic_models")
+                            } else {
+                                draft.list("panel_models")
+                            };
                             list.retain(|model| model != &id);
                             if checked {
                                 list.push(id);
                             }
-                            draft.set("panel_models", json!(list));
+                            draft.set("critic_models", json!(list));
+                            draft.remove("panel_models");
                         });
                     }),
             )
@@ -1197,7 +1206,7 @@ impl RoutingPage {
                 self.number_picker(
                     "fusion-minimum",
                     minimum,
-                    (1..=panels.len().max(1) as u64)
+                    (1..=critics.len().max(1) as u64)
                         .map(|value| (value, SharedString::from(value.to_string())))
                         .collect(),
                     cx,
@@ -1296,11 +1305,11 @@ impl RoutingPage {
                             )),
                     ),
             );
-        let count = panels.len().max(1);
+        let count = critics.len().max(1);
         let branches = v_flex()
             .flex_1()
             .min_w_0()
-            .when(panels.is_empty(), |list| {
+            .when(critics.is_empty(), |list| {
                 list.child(
                     h_flex().h(px(FLOW_ROW)).child(
                         flow_node(cx)
@@ -1311,7 +1320,7 @@ impl RoutingPage {
                     ),
                 )
             })
-            .children(panels.iter().map(|model| {
+            .children(critics.iter().map(|model| {
                 h_flex().h(px(FLOW_ROW)).child(
                     flow_node(cx)
                         .w_full()
@@ -1351,8 +1360,8 @@ impl RoutingPage {
         v_flex()
             .gap_5()
             .child(section(
-                t!("routing.panel"),
-                Some(tr!("routing.panel_detail", count = panels.len())),
+                t!("routing.critics"),
+                Some(tr!("routing.critics_detail", count = critics.len())),
                 v_flex()
                     .child(
                         div()
@@ -1368,7 +1377,7 @@ impl RoutingPage {
                             .pt_3()
                             .text_sm()
                             .font_semibold()
-                            .child(t!("routing.choose_panel_models")),
+                            .child(t!("routing.choose_critic_models")),
                     )
                     .child(div().grid().grid_cols(2).px_1().pb_2().children(members)),
                 cx,
@@ -1697,7 +1706,7 @@ impl Render for RoutingPage {
                         Kind::Fusion,
                         tr!("routing.kind.fusion_detail"),
                         [
-                            tr!("routing.flow.panels"),
+                            tr!("routing.flow.critics"),
                             tr!("routing.flow.judge"),
                             tr!("routing.flow.final"),
                         ],

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::routing::get;
 use codex_mixin::config::{
-    FailoverRoute, FusionMode, FusionProfile, PanelToolsConfig, StoredGatewayConfig,
+    CriticToolsConfig, FailoverRoute, FusionMode, FusionProfile, StoredGatewayConfig,
     load_stored_config_from_path, save_stored_config_to_path,
 };
 use codex_mixin::provider::{ProviderModel, ProviderPreset};
@@ -69,7 +69,7 @@ async fn refresh_disables_routes_with_removed_models_and_preserves_configuration
             .all(|model| model.id != "removed")
     );
     assert_eq!(
-        stored.fusion_profiles[0].panel_models,
+        stored.fusion_profiles[0].critic_models,
         vec!["panel-openrouter".to_owned(), MISSING_MODEL.to_owned(),]
     );
 
@@ -225,7 +225,7 @@ fn fusion_profile() -> FusionProfile {
         effort: Default::default(),
         fast_model: None,
         time_routes: Vec::new(),
-        panel_models: vec!["panel-openrouter".to_owned(), MISSING_MODEL.to_owned()],
+        critic_models: vec!["panel-openrouter".to_owned(), MISSING_MODEL.to_owned()],
         judge_model: "judge-openrouter".to_owned(),
         final_model: "final-openrouter".to_owned(),
         policy: None,
@@ -233,7 +233,7 @@ fn fusion_profile() -> FusionProfile {
         max_completion_tokens: 1024,
         timeout_ms: 10_000,
         show_intermediate_results: false,
-        panel_tools: PanelToolsConfig::default(),
+        critic_tools: CriticToolsConfig::default(),
     }
 }
 

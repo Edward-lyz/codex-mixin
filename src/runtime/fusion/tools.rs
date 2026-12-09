@@ -15,18 +15,18 @@ const MAX_GREP_MATCHES: usize = 200;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
-pub struct PanelToolExecutor {
+pub struct CriticToolExecutor {
     root: PathBuf,
 }
 
-impl PanelToolExecutor {
+impl CriticToolExecutor {
     pub fn new(root: impl AsRef<Path>) -> anyhow::Result<Self> {
         let root = root
             .as_ref()
             .canonicalize()
-            .map_err(|error| anyhow::anyhow!("canonicalize panel tool root: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("canonicalize critic tool root: {error}"))?;
         if !root.is_dir() {
-            anyhow::bail!("panel tool root is not a directory: {}", root.display());
+            anyhow::bail!("critic tool root is not a directory: {}", root.display());
         }
         Ok(Self { root })
     }
@@ -98,7 +98,7 @@ impl PanelToolExecutor {
             "list_files" => self.list_files(&arguments),
             "grep" => self.grep(&arguments),
             "git_inspect" => self.git_inspect(&arguments),
-            _ => Err(format!("unsupported panel tool: {name}")),
+            _ => Err(format!("unsupported critic tool: {name}")),
         }
     }
 
