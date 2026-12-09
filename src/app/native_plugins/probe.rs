@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -110,6 +110,7 @@ pub async fn run_probe(
     );
 
     let client = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PROBE_HTTP_TIMEOUT)
         .build()?;
     let mut observations = Vec::with_capacity(plan.challenges.len());
@@ -164,22 +165,14 @@ async fn execute_challenge(
         let next_path = format!("{stripped}:generateContent");
         url.set_path(&next_path);
     }
-    let (url, custom_headers, body_patch) =
-        match prepare_probe_auth(plugin_root, provider, model_id, url).await {
+    let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
+    let (url, custom_headers) =
+        match prepare_probe_auth(plugin_root, provider, model_id, url, &mut body).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 return failed_observation(&challenge.id, started, None, error.to_string());
             }
         };
-
-    let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
-    if let Some(patch) = body_patch.as_ref().and_then(Value::as_object)
-        && let Some(target) = body.as_object_mut()
-    {
-        for (k, v) in patch {
-            target.insert(k.clone(), v.clone());
-        }
-    }
 
     let mut request = client.post(url).json(&body);
     request = match custom_headers {
@@ -230,13 +223,10 @@ async fn prepare_probe_auth(
     provider: &ProviderRuntime,
     model_id: &str,
     default_url: reqwest::Url,
-) -> anyhow::Result<(
-    reqwest::Url,
-    Option<reqwest::header::HeaderMap>,
-    Option<Value>,
-)> {
+    body: &mut Value,
+) -> anyhow::Result<(reqwest::Url, Option<reqwest::header::HeaderMap>)> {
     if !is_native_plugin_provider(provider.definition()) {
-        return Ok((default_url, None, None));
+        return Ok((default_url, None));
     }
     let plugin_id = provider
         .definition()
@@ -259,19 +249,13 @@ async fn prepare_probe_auth(
         .await?;
     let prepared: crate::plugin::PreparedUpstreamRequest =
         serde_json::from_value(raw).context("parse provider.prepare_request")?;
-    let target_url = match prepared.url.as_deref() {
-        Some(url_str) if !url_str.trim().is_empty() => reqwest::Url::parse(url_str.trim())?,
-        _ => default_url,
-    };
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (k, v) in prepared.headers {
-        let name = reqwest::header::HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|_| anyhow!("invalid plugin header name: {k}"))?;
-        let val = reqwest::header::HeaderValue::from_str(&v)
-            .map_err(|_| anyhow!("invalid plugin header value for {k}"))?;
-        headers.insert(name, val);
-    }
-    Ok((target_url, Some(headers), prepared.body_patch))
+    let (url, headers) = crate::upstream::resolve_native_plugin_request(
+        &default_url,
+        &prepared,
+        &provider.definition().request_policy,
+        body,
+    )?;
+    Ok((url, Some(headers)))
 }
 
 fn build_probe_body(
