@@ -116,6 +116,8 @@ pub enum ProviderQuotaParser {
 pub struct ProviderRequestPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_affinity_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_id_headers: Vec<String>,
     #[serde(default)]
     pub mcp_bridge_for_fable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -552,13 +554,7 @@ impl ProviderDefinition {
         if let ProviderModelSource::OpenAiCompatible { path } = &self.model_source {
             validate_path(&self.id, "models", path)?;
         }
-        if let Some(header) = &self.request_policy.session_affinity_header {
-            ensure!(
-                is_valid_header_name(header),
-                "provider {} has invalid session affinity header {header}",
-                self.id
-            );
-        }
+        validate_request_policy_headers(&self.id, &self.request_policy)?;
         for (header, variable) in &self.request_policy.custom_headers_from_env {
             let parsed_header = HeaderName::from_bytes(header.as_bytes());
             ensure!(
@@ -937,8 +933,49 @@ fn validate_base_url(provider: &ProviderDefinition) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_request_policy_headers(
+    provider_id: &str,
+    policy: &ProviderRequestPolicy,
+) -> anyhow::Result<()> {
+    if let Some(header) = &policy.session_affinity_header {
+        validate_policy_header(provider_id, "session affinity", header)?;
+    }
+    ensure!(
+        policy.request_id_headers.len() <= 8,
+        "provider {provider_id} configures too many request_id_headers"
+    );
+    let mut seen_policy_headers = HashSet::new();
+    if let Some(affinity) = &policy.session_affinity_header {
+        seen_policy_headers.insert(affinity.to_ascii_lowercase());
+    }
+    for header in &policy.request_id_headers {
+        validate_policy_header(provider_id, "request id", header)?;
+        ensure!(
+            seen_policy_headers.insert(header.to_ascii_lowercase()),
+            "provider {provider_id} has duplicate or conflicting request id header {header}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_policy_header(provider_id: &str, label: &str, header: &str) -> anyhow::Result<()> {
+    ensure!(
+        is_valid_header_name(header),
+        "provider {provider_id} has invalid {label} header {header}"
+    );
+    let parsed = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
+        anyhow::anyhow!("provider {provider_id} has invalid {label} header {header}")
+    })?;
+    ensure!(
+        !is_forbidden_custom_header(&parsed),
+        "provider {provider_id} cannot configure {label} header {header}"
+    );
+    Ok(())
+}
+
 fn is_valid_header_name(header: &str) -> bool {
     !header.is_empty()
+        && header.len() <= 64
         && header.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(
@@ -966,16 +1003,20 @@ fn is_forbidden_custom_header(name: &HeaderName) -> bool {
         || matches!(
             name.as_str(),
             "authorization"
+                | "proxy-authorization"
+                | "host"
+                | "cookie"
                 | "comate_custom_header"
                 | "connection"
                 | "content-length"
-                | "host"
                 | "keep-alive"
                 | "te"
                 | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
                 | "x-api-key"
+                | "x-goog-api-key"
+                | "x-codex-mixin-client-key"
         )
 }
 

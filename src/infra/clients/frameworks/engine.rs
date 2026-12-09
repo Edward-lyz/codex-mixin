@@ -329,6 +329,18 @@ fn set(value: &mut Value, path: &[String], replacement: Option<Value>) -> anyhow
     Ok(())
 }
 
+pub(super) fn entry_paths(manifest: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let Some(text) = read(manifest)? else {
+        return Ok(Vec::new());
+    };
+    let journal: Journal = serde_json::from_str(&text).context("parse framework undo journal")?;
+    Ok(journal
+        .entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect())
+}
+
 pub(super) fn read_config(path: &Path, format: Format) -> anyhow::Result<Value> {
     parse(read(path)?.as_deref(), format).with_context(|| format!("parse {}", path.display()))
 }

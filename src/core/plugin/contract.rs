@@ -109,6 +109,16 @@ pub struct PreparedUpstreamRequest {
     pub cache_ttl_secs: u64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RenderedAgentPatches {
+    #[serde(default)]
+    pub files: Vec<super::manifest::AgentFilePatchSpec>,
+    #[serde(default)]
+    pub launch_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PluginModelEntry {
     pub id: String,

@@ -17,6 +17,7 @@ use crate::plugin::{
 };
 
 const STATE_FILE: &str = "state.json";
+const STATE_LOCK_FILE: &str = "state.lock";
 const PIPELINE_GENERATION_FILE: &str = "generation";
 const HEALTH_FILE: &str = "health.json";
 const HEALTH_GENERATION_FILE: &str = "health.generation";
@@ -44,6 +45,8 @@ pub struct InstalledPluginRecord {
     pub installed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixin_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixin_agent_id: Option<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
 }
@@ -158,6 +161,21 @@ pub fn data_dir(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     Ok(root.join("data").join(id))
 }
 
+pub fn lock_state(root: &Path) -> anyhow::Result<fs::File> {
+    ensure_owner_only_dir(root)?;
+    let lock_path = root.join(STATE_LOCK_FILE);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open plugin registry lock {}", lock_path.display()))?;
+    let _ = crate::platform::set_owner_only_mode(&lock_path);
+    crate::platform::lock_exclusive(&lock_file).context("acquire plugin registry lock")?;
+    Ok(lock_file)
+}
+
 pub fn load_state(root: &Path) -> anyhow::Result<PluginRegistryState> {
     let path = root.join(STATE_FILE);
     let raw = match fs::read_to_string(&path) {
@@ -175,6 +193,17 @@ pub fn save_state(root: &Path, state: &PluginRegistryState) -> anyhow::Result<()
     let bytes = serde_json::to_vec_pretty(state)?;
     write_owner_only(&root.join(STATE_FILE), &bytes)?;
     touch_pipeline_generation(root)
+}
+
+pub fn mutate_state<T>(
+    root: &Path,
+    mutation: impl FnOnce(&mut PluginRegistryState) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _lock = lock_state(root)?;
+    let mut state = load_state(root)?;
+    let result = mutation(&mut state)?;
+    save_state(root, &state)?;
+    Ok(result)
 }
 
 pub fn touch_pipeline_generation(root: &Path) -> anyhow::Result<()> {

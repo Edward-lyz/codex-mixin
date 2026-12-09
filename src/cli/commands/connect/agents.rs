@@ -2,7 +2,13 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use codex_mixin::application::agent_versions::{self, AGENT_VERSION_IDS};
-use codex_mixin::application::agents::{agent_name, integration_status};
+use codex_mixin::application::agents::{agent_name, discover_plugin_agent, integration_status};
+use codex_mixin::application::native_plugins::{
+    enabled_agent_plugins, find_agent_plugin, find_installed_agent_plugin,
+    render_plugin_agent_patches,
+};
+use codex_mixin::clients::frameworks::plugin_agent;
+use codex_mixin::plugin::PluginRuntimeKind;
 use serde_json::{Value, json};
 
 use crate::cli::args::{AgentCommand, AgentConnectMode, ConnectCommand};
@@ -17,6 +23,10 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
             for worker in futures_util::future::join_all(workers).await {
                 agents.push(worker.context("agent inspection worker failed")??);
             }
+            let plugin_agents = tokio::task::spawn_blocking(plugin_agent_snapshots)
+                .await
+                .context("plugin agent inspection worker failed")??;
+            agents.extend(plugin_agents);
             output(&json!({"agents": agents}), json)
         }
         AgentCommand::Versions { json, refresh } => output(
@@ -53,13 +63,14 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
         }
         AgentCommand::Run { id, arguments } => run_agent(&id, &arguments).await,
         AgentCommand::Launch { id } => {
+            let title = resolve_agent_display_name(&id)?;
             let executable = std::env::current_exe()?;
             let directory = crate::cli::runtime::state_dir()
                 .join("agent-launchers")
                 .join(&id);
             codex_mixin::platform::ensure_owner_only_dir(&directory)?;
             codex_mixin::platform::open_terminal_window(&codex_mixin::platform::TerminalCommand {
-                title: agent_name(&id)?,
+                title: &title,
                 script_directory: &directory,
                 home: None,
                 environment: &[],
@@ -72,25 +83,46 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
 }
 
 async fn run_agent(id: &str, arguments: &[String]) -> anyhow::Result<()> {
-    let (environment, model) = if is_legacy(id) {
-        (std::collections::BTreeMap::new(), None)
+    let (environment, model, program) = if agent_name(id).is_ok() {
+        let (environment, model) = if is_legacy(id) {
+            (std::collections::BTreeMap::new(), None)
+        } else {
+            let id = id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let (manifest, _) = integration_paths(&id)?;
+                codex_mixin::clients::frameworks::launch_environment(&id, &manifest)
+            })
+            .await
+            .context("managed launch inspection worker failed")??
+        };
+        let program = if id == "cursor-local" {
+            codex_mixin::platform::agent_cli::cursor_editor_program()?
+        } else {
+            PathBuf::from(
+                agent_versions::discover_agent(id)?
+                    .path
+                    .context("agent executable is not installed")?,
+            )
+        };
+        (environment, model, program)
     } else {
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let (manifest, _) = integration_paths(&id)?;
-            codex_mixin::clients::frameworks::launch_environment(&id, &manifest)
+        let plugin = find_agent_plugin(id)?.with_context(|| format!("unknown agent: {id}"))?;
+        let cap = plugin
+            .manifest
+            .capabilities
+            .agent
+            .context("plugin missing agent capability")?;
+        let state_dir = crate::cli::runtime::state_dir();
+        let (environment, model, cli_path) = tokio::task::spawn_blocking(move || {
+            let manifest = plugin_agent::manifest_path(&cap.id, &state_dir)?;
+            let (environment, model) = plugin_agent::launch_environment(&cap, &manifest)?;
+            let cli = discover_plugin_agent(&cap);
+            anyhow::Ok((environment, model, cli.path))
         })
         .await
-        .context("managed launch inspection worker failed")??
-    };
-    let program = if id == "cursor-local" {
-        codex_mixin::platform::agent_cli::cursor_editor_program()?
-    } else {
-        PathBuf::from(
-            agent_versions::discover_agent(id)?
-                .path
-                .context("agent executable is not installed")?,
-        )
+        .context("plugin agent launch inspection worker failed")??;
+        let program = PathBuf::from(cli_path.context("agent executable is not installed")?);
+        (environment, model, program)
     };
     let mut command = codex_mixin::platform::launcher_command(&program);
     command.envs(environment);
@@ -171,8 +203,7 @@ fn snapshot(id: &str) -> anyhow::Result<Value> {
     )
 }
 
-pub(in crate::cli) fn connected_agent_summary()
--> (Vec<&'static str>, Vec<&'static str>, Vec<String>) {
+pub(in crate::cli) fn connected_agent_summary() -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut connected = Vec::new();
     let mut drifted = Vec::new();
     let mut errors = Vec::new();
@@ -186,18 +217,82 @@ pub(in crate::cli) fn connected_agent_summary()
             Ok((path, _)) => codex_mixin::clients::frameworks::status(id, &path),
             Err(error) => Err(error),
         };
-        match status {
-            Ok(item) if item.state == "managed" => connected.push(name),
-            Ok(item) if item.state == "drift" => drifted.push(name),
-            Ok(item) if item.state == "error" => {
-                let reason = item.error.as_deref().unwrap_or(item.detail);
-                errors.push(format!("{name}: {reason}"));
-            }
-            Ok(_) => {}
-            Err(error) => errors.push(format!("{name}: {error:#}")),
+        record_summary_status(name, status, &mut connected, &mut drifted, &mut errors);
+    }
+    if let Ok(plugins) = enabled_agent_plugins() {
+        let state_dir = crate::cli::runtime::state_dir();
+        for plugin in plugins {
+            let Some(cap) = &plugin.manifest.capabilities.agent else {
+                continue;
+            };
+            let status = plugin_agent::manifest_path(&cap.id, &state_dir)
+                .and_then(|path| plugin_agent::status(cap, &path));
+            record_summary_status(&cap.name, status, &mut connected, &mut drifted, &mut errors);
         }
     }
     (connected, drifted, errors)
+}
+
+fn record_summary_status(
+    name: &str,
+    status: anyhow::Result<codex_mixin::clients::IntegrationStatus>,
+    connected: &mut Vec<String>,
+    drifted: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    match status {
+        Ok(item) if item.state == "managed" => connected.push(name.to_owned()),
+        Ok(item) if item.state == "drift" => drifted.push(name.to_owned()),
+        Ok(item) if item.state == "error" => {
+            let reason = item.error.as_deref().unwrap_or(item.detail);
+            errors.push(format!("{name}: {reason}"));
+        }
+        Ok(_) => {}
+        Err(error) => errors.push(format!("{name}: {error:#}")),
+    }
+}
+
+fn resolve_agent_display_name(id: &str) -> anyhow::Result<String> {
+    if let Ok(name) = agent_name(id) {
+        return Ok(name.to_owned());
+    }
+    if let Some(plugin) = find_agent_plugin(id)?
+        && let Some(cap) = plugin.manifest.capabilities.agent
+    {
+        return Ok(cap.name);
+    }
+    agent_name(id).map(str::to_owned)
+}
+
+fn plugin_agent_snapshots() -> anyhow::Result<Vec<Value>> {
+    let plugins = enabled_agent_plugins()?;
+    let state_dir = crate::cli::runtime::state_dir();
+    let mut out = Vec::with_capacity(plugins.len());
+    for plugin in plugins {
+        let Some(cap) = plugin.manifest.capabilities.agent else {
+            continue;
+        };
+        let cli = discover_plugin_agent(&cap);
+        let integration = match plugin_agent::manifest_path(&cap.id, &state_dir) {
+            Ok(path) => plugin_agent::status(&cap, &path)?,
+            Err(error) => codex_mixin::clients::IntegrationStatus {
+                state: "error",
+                mode: Some("plugin"),
+                detail: "Cannot resolve plugin agent configuration paths.",
+                error: Some(format!("{error:#}")),
+            },
+        };
+        let detected = cli.path.is_some() || cli.app_path.is_some() || cli.app_version.is_some();
+        out.push(json!({
+            "id": cap.id,
+            "name": cap.name,
+            "plugin_id": plugin.manifest.id,
+            "detected": detected,
+            "integration": integration,
+            "cli": cli,
+        }));
+    }
+    Ok(out)
 }
 
 async fn upgrade_all(json_output: bool) -> anyhow::Result<()> {
@@ -244,7 +339,12 @@ fn integration_lock() -> anyhow::Result<std::fs::File> {
 }
 
 async fn connect(id: &str, mode: Option<AgentConnectMode>) -> anyhow::Result<()> {
-    agent_name(id)?;
+    if agent_name(id).is_err() {
+        if let Some(plugin) = find_agent_plugin(id)? {
+            return connect_plugin_agent(plugin, mode).await;
+        }
+        agent_name(id)?;
+    }
     if !is_legacy(id) {
         return connect_framework(id, mode).await;
     }
@@ -300,7 +400,12 @@ fn connect_command(id: &str, mode: Option<AgentConnectMode>) -> anyhow::Result<C
 }
 
 async fn disconnect(id: &str) -> anyhow::Result<()> {
-    agent_name(id)?;
+    if agent_name(id).is_err() {
+        if let Some(plugin) = find_installed_agent_plugin(id)? {
+            return disconnect_plugin_agent(plugin).await;
+        }
+        agent_name(id)?;
+    }
     if !is_legacy(id) {
         let (manifest, _) = integration_paths(id)?;
         let client = framework_client(id)?;
@@ -310,7 +415,7 @@ async fn disconnect(id: &str) -> anyhow::Result<()> {
             // Manual native cleanup can outlive this command. Revoke access
             // before publishing its pending-removal state.
             if codex_mixin::clients::frameworks::revoke_key_before_remove(&owned_id) {
-                codex_mixin::config::revoke_gateway_client_key(client)?;
+                codex_mixin::config::revoke_gateway_client_key(client.clone())?;
             }
             codex_mixin::clients::frameworks::remove(&owned_id, &manifest)?;
             codex_mixin::config::revoke_gateway_client_key(client)
@@ -370,7 +475,7 @@ fn framework_client(id: &str) -> anyhow::Result<codex_mixin::gateway_access::Gat
         .into_iter()
         .find(|known| *known == id)
         .context("unknown framework client")?;
-    Ok(codex_mixin::gateway_access::GatewayClient::Framework(id))
+    Ok(codex_mixin::gateway_access::GatewayClient::framework(id))
 }
 
 async fn connect_framework(id: &str, mode: Option<AgentConnectMode>) -> anyhow::Result<()> {
@@ -398,52 +503,10 @@ async fn connect_framework(id: &str, mode: Option<AgentConnectMode>) -> anyhow::
     let client = framework_client(id)?;
     let id_owned = id.to_owned();
     tokio::task::spawn_blocking(move || {
-        codex_mixin::application::client::install_with_client_key(client, || {
+        codex_mixin::application::client::install_with_client_key(client.clone(), || {
             let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
             let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
-            let mut models = Vec::new();
-            for provider in config.providers.iter().filter(|p| p.enabled) {
-                for selected in &provider.selected_models {
-                    let model = provider
-                        .cached_models
-                        .iter()
-                        .find(|m| m.id == *selected)
-                        .with_context(|| {
-                            format!("missing cached model {selected} for {}", provider.id)
-                        })?;
-                    let name = codex_mixin::provider::provider_model_display_name(model, provider);
-                    models.push(framework_model(
-                        codex_mixin::provider::catalog_model_slug(selected, &provider.id),
-                        name,
-                        model,
-                        &config,
-                        provider.protocol,
-                    ));
-                }
-            }
-            for model in
-                crate::cli::commands::providers::official_models::selected_official_models(&config)?
-            {
-                models.push(framework_model(
-                    model.id.clone(),
-                    model
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| model.id.clone()),
-                    &model,
-                    &config,
-                    codex_mixin::provider::ProviderProtocol::OpenAiResponses,
-                ));
-            }
-            for route in config.route_models() {
-                models.push(framework_model(
-                    route.id.clone(),
-                    route.id.clone(),
-                    &route,
-                    &config,
-                    codex_mixin::provider::ProviderProtocol::OpenAiResponses,
-                ));
-            }
+            let models = collect_framework_models(&config)?;
             frameworks::install(
                 &id_owned,
                 &manifest,
@@ -457,6 +520,197 @@ async fn connect_framework(id: &str, mode: Option<AgentConnectMode>) -> anyhow::
     .context("framework install worker failed")??;
     crate::cli::commands::service::ensure_ready().await?;
     verify_integration(id, "managed").await
+}
+
+async fn connect_plugin_agent(
+    plugin: codex_mixin::plugin_host::LoadedPlugin,
+    mode: Option<AgentConnectMode>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(mode.is_none(), "--mode applies only to Codex");
+    let cap = plugin
+        .manifest
+        .capabilities
+        .agent
+        .clone()
+        .context("plugin does not declare agent capability")?;
+    let _lock = integration_lock()?;
+    let client = codex_mixin::gateway_access::GatewayClient::framework(cap.id.clone());
+    let manifest = plugin_agent::manifest_path(&cap.id, &crate::cli::runtime::state_dir())?;
+    let cap_check = cap.clone();
+    let manifest_check = manifest.clone();
+    if tokio::task::spawn_blocking(move || plugin_agent::status(&cap_check, &manifest_check))
+        .await
+        .context("plugin agent status worker failed")??
+        .state
+        == "managed"
+    {
+        anyhow::ensure!(
+            codex_mixin::config::gateway_client_key_exists(client)?,
+            "gateway client key for {} is missing; disconnect and reconnect",
+            cap.id
+        );
+        crate::cli::commands::service::ensure_ready().await?;
+        return Ok(());
+    }
+    crate::cli::commands::service::ensure_ready().await?;
+    let cap_install = cap.clone();
+    let manifest_install = manifest.clone();
+    let client_for_install = client.clone();
+    let cap_verify = cap.clone();
+    let manifest_verify = manifest.clone();
+    let cap_rollback = cap.clone();
+    let manifest_rollback = manifest.clone();
+    let cap_id_for_err = cap.id.clone();
+    codex_mixin::application::client::install_and_verify_with_client_key_async(
+        client,
+        move || async move {
+            let (base, key, models) = tokio::task::spawn_blocking(move || {
+                let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
+                let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
+                let models = collect_framework_models(&config)?;
+                let key = config.require_client_key(client_for_install)?;
+                anyhow::Ok((format!("http://{bind}"), key, models))
+            })
+            .await
+            .context("plugin agent config worker failed")??;
+            let settings = codex_mixin::plugin_host::effective_settings(
+                &plugin.manifest,
+                &plugin.record.settings,
+            );
+            match plugin.manifest.runtime.kind {
+                PluginRuntimeKind::Declarative => tokio::task::spawn_blocking(move || {
+                    plugin_agent::install_declarative(
+                        &cap_install,
+                        &settings,
+                        &manifest_install,
+                        &base,
+                        &key,
+                        &models,
+                    )
+                })
+                .await
+                .context("plugin agent declarative install worker failed")??,
+                PluginRuntimeKind::NodeStdio => {
+                    let rendered = render_plugin_agent_patches(&plugin, &base, &models).await?;
+                    tokio::task::spawn_blocking(move || {
+                        plugin_agent::install_rendered(
+                            &cap_install,
+                            rendered,
+                            &settings,
+                            &manifest_install,
+                            &base,
+                            &key,
+                            &models,
+                        )
+                    })
+                    .await
+                    .context("plugin agent scripted install worker failed")??
+                }
+            }
+            Ok(())
+        },
+        move || async move {
+            crate::cli::commands::service::ensure_ready().await?;
+            let state = tokio::task::spawn_blocking(move || {
+                plugin_agent::status(&cap_verify, &manifest_verify)
+            })
+            .await
+            .context("plugin agent status worker failed")??;
+            anyhow::ensure!(
+                state.state == "managed",
+                "{} integration did not become managed: {}",
+                cap_id_for_err,
+                state.error.as_deref().unwrap_or(state.detail)
+            );
+            Ok(())
+        },
+        move || async move {
+            tokio::task::spawn_blocking(move || {
+                plugin_agent::remove(&cap_rollback, &manifest_rollback)
+            })
+            .await
+            .context("plugin agent rollback worker failed")?
+        },
+    )
+    .await?;
+    crate::cli::progress_step("Agent configuration verified");
+    Ok(())
+}
+
+async fn disconnect_plugin_agent(
+    plugin: codex_mixin::plugin_host::LoadedPlugin,
+) -> anyhow::Result<()> {
+    let cap = plugin
+        .manifest
+        .capabilities
+        .agent
+        .context("plugin does not declare agent capability")?;
+    let manifest = plugin_agent::manifest_path(&cap.id, &crate::cli::runtime::state_dir())?;
+    let cap_remove = cap.clone();
+    let manifest_remove = manifest.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lock = integration_lock()?;
+        plugin_agent::remove(&cap_remove, &manifest_remove)?;
+        codex_mixin::config::revoke_gateway_client_key(
+            codex_mixin::gateway_access::GatewayClient::framework(cap_remove.id),
+        )
+    })
+    .await
+    .context("plugin agent disconnect worker failed")??;
+    let state = tokio::task::spawn_blocking(move || plugin_agent::status(&cap, &manifest))
+        .await
+        .context("plugin agent status worker failed")??;
+    anyhow::ensure!(
+        state.state == "unmanaged",
+        "plugin agent integration did not become unmanaged: {}",
+        state.error.as_deref().unwrap_or(state.detail)
+    );
+    crate::cli::progress_step("Agent configuration verified");
+    Ok(())
+}
+
+fn collect_framework_models(
+    config: &codex_mixin::config::GatewayConfig,
+) -> anyhow::Result<Vec<codex_mixin::clients::frameworks::FrameworkModel>> {
+    let mut models = Vec::new();
+    for provider in config.providers.iter().filter(|p| p.enabled) {
+        for selected in provider.effective_selected_models() {
+            let Some(model) = provider.cached_models.iter().find(|m| m.id == selected) else {
+                continue;
+            };
+            let name = codex_mixin::provider::provider_model_display_name(model, provider);
+            models.push(framework_model(
+                codex_mixin::provider::catalog_model_slug(&selected, &provider.id),
+                name,
+                model,
+                config,
+                provider.protocol,
+            ));
+        }
+    }
+    for model in crate::cli::commands::providers::official_models::selected_official_models(config)?
+    {
+        models.push(framework_model(
+            model.id.clone(),
+            model
+                .display_name
+                .clone()
+                .unwrap_or_else(|| model.id.clone()),
+            &model,
+            config,
+            codex_mixin::provider::ProviderProtocol::OpenAiResponses,
+        ));
+    }
+    for route in config.route_models() {
+        models.push(framework_model(
+            route.id.clone(),
+            route.id.clone(),
+            &route,
+            config,
+            codex_mixin::provider::ProviderProtocol::OpenAiResponses,
+        ));
+    }
+    Ok(models)
 }
 
 fn framework_model(

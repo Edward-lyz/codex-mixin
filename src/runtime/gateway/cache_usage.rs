@@ -882,18 +882,8 @@ impl UpstreamCacheUsage {
         // Anthropic Messages reports uncached input directly; DeepSeek and other
         // Chat Completions upstreams split it into hit and miss counters, and
         // OpenAI Responses nests the hit inside `input_tokens_details`.
-        let nested_cached = |parent: &str| {
-            usage
-                .get(parent)
-                .and_then(|details| details.get("cached_tokens"))
-                .and_then(Value::as_u64)
-        };
         let field = |name: &str| usage.get(name).and_then(Value::as_u64);
-        let cache_read = field("cache_read_input_tokens")
-            .or_else(|| field("prompt_cache_hit_tokens"))
-            .or_else(|| nested_cached("prompt_tokens_details"))
-            .or_else(|| nested_cached("input_tokens_details"));
-        if let Some(cache_read) = cache_read {
+        if let Some(cache_read) = crate::protocol::extract_cached_read_tokens(usage) {
             self.cache_read_tokens = Some(cache_read);
         }
         // `prompt_tokens` counts the whole prompt including cache reads, so the

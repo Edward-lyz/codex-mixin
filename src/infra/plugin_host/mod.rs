@@ -22,9 +22,9 @@ pub use store::{
     build_declarative_health_update, clear_plugin_health, consume_probe_budget, data_dir,
     effective_settings, ensure_redaction_key, installed_dir, load_health_records,
     load_installed_plugins, load_manifest, load_plugin, load_plugin_secrets, load_state,
-    load_telemetry, now_ms, probe_budget_usage, read_health_generation, read_pipeline_generation,
-    record_redaction_counters, record_telemetry, remove_plugin_secrets, root, save_state,
-    touch_health_generation, touch_pipeline_generation, update_plugin_secrets,
+    load_telemetry, lock_state, mutate_state, now_ms, probe_budget_usage, read_health_generation,
+    read_pipeline_generation, record_redaction_counters, record_telemetry, remove_plugin_secrets,
+    root, save_state, touch_health_generation, touch_pipeline_generation, update_plugin_secrets,
     upsert_health_records,
 };
 

@@ -23,7 +23,7 @@ use crate::plugin_host::{
     copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
     ensure_plugin_node, fetch_market_index, installed_dir, load_health_records,
     load_installed_plugins, load_plugin, load_plugin_secrets, load_state, load_telemetry,
-    market_url, now_ms, plugin_node, probe_budget_usage, remove_plugin_secrets,
+    lock_state, market_url, now_ms, plugin_node, probe_budget_usage, remove_plugin_secrets,
     render_declarative_view, root, save_state, update_plugin_secrets, upsert_health_records,
 };
 use crate::provider::{
@@ -120,40 +120,32 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
         (manifest, format!("market:{}", entry.id))
     };
 
-    let target_dir = installed_dir(&plugin_root, &manifest.id)?;
-    let target_parent = target_dir
-        .parent()
-        .context("installed plugin path has no parent")?;
-    ensure_owner_only_dir(target_parent)?;
-    prewarm_node_runtime(&plugin_root, &manifest).await;
-    if target_dir.exists() {
-        fs::remove_dir_all(&target_dir).with_context(|| {
-            format!("replace existing plugin directory {}", target_dir.display())
-        })?;
-    }
-    let staged_path = staging.keep();
-    fs::rename(&staged_path, &target_dir)
-        .with_context(|| format!("move staged plugin into {}", target_dir.display()))?;
-    ensure_owner_only_dir(&data_dir(&plugin_root, &manifest.id)?)?;
-
-    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
-
-    let mut state = load_state(&plugin_root)?;
+    let state = load_state(&plugin_root)?;
     let previous = state.plugins.get(&manifest.id).cloned();
-    let mixin_provider_id = manifest
+    let mixin_agent_id = manifest
         .capabilities
-        .provider
+        .agent
         .as_ref()
-        .map(|cap| mixin_provider_id_for(&cap.provider_id));
-    let record = InstalledPluginRecord {
-        enabled: previous.as_ref().is_none_or(|prev| prev.enabled),
-        source: resolved_source,
-        installed_at_ms: now_ms(),
-        mixin_provider_id: mixin_provider_id.clone(),
-        settings: previous.map(|prev| prev.settings).unwrap_or_default(),
-    };
-    state.plugins.insert(manifest.id.clone(), record.clone());
-    save_state(&plugin_root, &state)?;
+        .map(|cap| cap.id.clone());
+    validate_agent_install_conflicts(
+        &plugin_root,
+        &state,
+        &manifest.id,
+        previous.as_ref(),
+        mixin_agent_id.as_deref(),
+    )?;
+    validate_provider_install_conflicts(
+        &plugin_root,
+        &state,
+        &manifest.id,
+        manifest.capabilities.provider.as_ref(),
+    )?;
+    drop(state);
+
+    prewarm_node_runtime(&plugin_root, &manifest).await;
+    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
+    commit_staged_plugin_install(&plugin_root, staging, &manifest, resolved_source)?;
+    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
 
     if manifest.capabilities.provider.is_some()
         && let Err(error) = sync_provider_plugin(&manifest.id).await
@@ -167,6 +159,110 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
 
     let loaded = load_plugin(&plugin_root, &manifest.id)?;
     Ok(summary_of(loaded))
+}
+
+fn commit_staged_plugin_install(
+    plugin_root: &Path,
+    staging: tempfile::TempDir,
+    manifest: &PluginManifest,
+    resolved_source: String,
+) -> anyhow::Result<()> {
+    let _lock = lock_state(plugin_root)?;
+    let mut state = load_state(plugin_root)?;
+    let previous = state.plugins.get(&manifest.id).cloned();
+    let mixin_agent_id = manifest
+        .capabilities
+        .agent
+        .as_ref()
+        .map(|cap| cap.id.clone());
+    validate_agent_install_conflicts(
+        plugin_root,
+        &state,
+        &manifest.id,
+        previous.as_ref(),
+        mixin_agent_id.as_deref(),
+    )?;
+    validate_provider_install_conflicts(
+        plugin_root,
+        &state,
+        &manifest.id,
+        manifest.capabilities.provider.as_ref(),
+    )?;
+
+    let target_dir = installed_dir(plugin_root, &manifest.id)?;
+    let had_previous_provider = previous
+        .as_ref()
+        .and_then(|prev| prev.mixin_provider_id.as_deref())
+        .is_some();
+    let mixin_provider_id = manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .map(|cap| mixin_provider_id_for(&cap.provider_id));
+    let enabled = previous.as_ref().is_none_or(|prev| prev.enabled);
+    let record = InstalledPluginRecord {
+        enabled,
+        source: resolved_source,
+        installed_at_ms: now_ms(),
+        mixin_provider_id,
+        mixin_agent_id,
+        settings: previous.map(|prev| prev.settings).unwrap_or_default(),
+    };
+    state.plugins.insert(manifest.id.clone(), record);
+
+    install_dir_with_backup(staging, &target_dir, || {
+        ensure_owner_only_dir(&data_dir(plugin_root, &manifest.id)?)?;
+        if manifest.capabilities.provider.is_none()
+            && (had_previous_provider
+                || crate::config::load_stored_config_read_only()?.is_some_and(|c| {
+                    c.providers
+                        .iter()
+                        .any(|p| p.native_plugin_id.as_deref() == Some(&manifest.id))
+                }))
+        {
+            remove_plugin_provider_from_config(&manifest.id)?;
+        }
+        save_state(plugin_root, &state)
+    })
+}
+
+fn install_dir_with_backup<T>(
+    staging: tempfile::TempDir,
+    target_dir: &Path,
+    after_swap: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let target_parent = target_dir
+        .parent()
+        .context("installed plugin path has no parent")?;
+    ensure_owner_only_dir(target_parent)?;
+    let backup_holder =
+        tempfile::tempdir_in(target_parent).context("create plugin backup directory")?;
+    let backup_path = backup_holder.path().join("previous");
+    let had_existing = target_dir.exists();
+    if had_existing {
+        fs::rename(target_dir, &backup_path).with_context(|| {
+            format!("back up existing plugin directory {}", target_dir.display())
+        })?;
+    }
+    let staged_path = staging.path().to_path_buf();
+    if let Err(error) = fs::rename(&staged_path, target_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_path, target_dir);
+        }
+        return Err(error)
+            .with_context(|| format!("move staged plugin into {}", target_dir.display()));
+    }
+    let _ = staging.keep();
+    match after_swap() {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            let _ = fs::remove_dir_all(target_dir);
+            if had_existing {
+                let _ = fs::rename(&backup_path, target_dir);
+            }
+            Err(error)
+        }
+    }
 }
 
 async fn prewarm_node_runtime(plugin_root: &Path, manifest: &PluginManifest) {
@@ -188,59 +284,70 @@ pub async fn remove(id: &str) -> anyhow::Result<()> {
     let plugin_root = root()?;
     SHARED_SIDECAR_POOL.evict(id).await;
 
-    let mut state = load_state(&plugin_root)?;
-    let removed = state
-        .plugins
-        .get(id)
-        .cloned()
-        .with_context(|| format!("native plugin `{id}` is not installed"))?;
+    {
+        let _lock = lock_state(&plugin_root)?;
+        let mut state = load_state(&plugin_root)?;
+        let removed = state
+            .plugins
+            .get(id)
+            .cloned()
+            .with_context(|| format!("native plugin `{id}` is not installed"))?;
 
-    // Commit main provider removal first so a failed config write never leaves
-    // a dangling provider pointing at a deleted plugin directory.
-    if let Some(provider_id) = removed.mixin_provider_id.as_deref() {
-        crate::config::mutate_stored_config(|config| {
-            config
-                .providers
-                .retain(|p| p.id != provider_id && p.native_plugin_id.as_deref() != Some(id));
-            Ok(())
-        })
-        .with_context(|| format!("remove managed provider `{provider_id}` from stored config"))?;
-    }
+        if let Some(agent_id) = resolve_record_agent_id(&plugin_root, id, &removed) {
+            ensure_agent_disconnected(&agent_id, "removing", id)?;
+        }
 
-    state.plugins.remove(id);
-    save_state(&plugin_root, &state)?;
-    remove_plugin_secrets(&plugin_root, id)?;
-    clear_plugin_health(&plugin_root, id)?;
-    let dir = installed_dir(&plugin_root, id)?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        // Commit main provider removal first so a failed config write never leaves
+        // a dangling provider pointing at a deleted plugin directory.
+        if plugin_owns_provider(&plugin_root, id, &removed)? {
+            remove_plugin_provider_from_config(id)?;
+        }
+
+        state.plugins.remove(id);
+        save_state(&plugin_root, &state)?;
+        remove_plugin_secrets(&plugin_root, id)?;
+        clear_plugin_health(&plugin_root, id)?;
+        let dir = installed_dir(&plugin_root, id)?;
+        if dir.exists() {
+            fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        }
     }
+    SHARED_SIDECAR_POOL.evict(id).await;
     Ok(())
 }
 
 pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPluginSummary> {
     validate_plugin_id(id)?;
     let plugin_root = root()?;
-    let mut state = load_state(&plugin_root)?;
-    let provider_id = state
-        .plugins
-        .get(id)
-        .with_context(|| format!("native plugin `{id}` is not installed"))?
-        .mixin_provider_id
-        .clone();
-    if let Some(provider_id) = provider_id {
-        crate::config::mutate_stored_config(|config| {
-            if let Some(provider) = config.providers.iter_mut().find(|p| p.id == provider_id) {
-                provider.enabled = enabled;
-            }
-            Ok(())
-        })
-        .with_context(|| format!("update enabled state for managed provider `{provider_id}`"))?;
+    {
+        let _lock = lock_state(&plugin_root)?;
+        let mut state = load_state(&plugin_root)?;
+        let record = state
+            .plugins
+            .get(id)
+            .cloned()
+            .with_context(|| format!("native plugin `{id}` is not installed"))?;
+        if !enabled && let Some(agent_id) = resolve_record_agent_id(&plugin_root, id, &record) {
+            ensure_agent_disconnected(&agent_id, "disabling", id)?;
+        }
+        if plugin_owns_provider(&plugin_root, id, &record)? {
+            crate::config::mutate_stored_config(|config| {
+                if let Some(provider) = config
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.native_plugin_id.as_deref() == Some(id))
+                {
+                    provider.enabled = enabled;
+                }
+                Ok(())
+            })
+            .with_context(|| format!("update enabled state for managed plugin `{id}`"))?;
+        }
+        if let Some(record) = state.plugins.get_mut(id) {
+            record.enabled = enabled;
+        }
+        save_state(&plugin_root, &state)?;
     }
-    if let Some(record) = state.plugins.get_mut(id) {
-        record.enabled = enabled;
-    }
-    save_state(&plugin_root, &state)?;
     if !enabled {
         SHARED_SIDECAR_POOL.evict(id).await;
     }
@@ -267,41 +374,45 @@ pub async fn set_config(
 ) -> anyhow::Result<PluginConfigView> {
     validate_plugin_id(id)?;
     let plugin_root = root()?;
-    let loaded = load_plugin(&plugin_root, id)?;
-    validate_settings_patch(&loaded.manifest, &values, &secret_updates)?;
+    let has_provider = {
+        let _lock = lock_state(&plugin_root)?;
+        let loaded = load_plugin(&plugin_root, id)?;
+        validate_settings_patch(&loaded.manifest, &values, &secret_updates)?;
 
-    let mut state = load_state(&plugin_root)?;
-    let record = state
-        .plugins
-        .get_mut(id)
-        .with_context(|| format!("native plugin `{id}` is not installed"))?;
-    for (key, value) in values {
-        if value.is_null() {
-            record.settings.remove(&key);
-        } else {
-            record.settings.insert(key, value);
+        let mut state = load_state(&plugin_root)?;
+        let record = state
+            .plugins
+            .get_mut(id)
+            .with_context(|| format!("native plugin `{id}` is not installed"))?;
+        for (key, value) in values {
+            if value.is_null() {
+                record.settings.remove(&key);
+            } else {
+                record.settings.insert(key, value);
+            }
         }
-    }
-    save_state(&plugin_root, &state)?;
+        save_state(&plugin_root, &state)?;
 
-    if !secret_updates.is_empty() {
-        update_plugin_secrets(&plugin_root, id, |secrets| {
-            for (key, maybe_val) in secret_updates {
-                match maybe_val {
-                    Some(val) if !val.is_empty() => {
-                        secrets.insert(key, val);
-                    }
-                    _ => {
-                        secrets.remove(&key);
+        if !secret_updates.is_empty() {
+            update_plugin_secrets(&plugin_root, id, |secrets| {
+                for (key, maybe_val) in secret_updates {
+                    match maybe_val {
+                        Some(val) if !val.is_empty() => {
+                            secrets.insert(key, val);
+                        }
+                        _ => {
+                            secrets.remove(&key);
+                        }
                     }
                 }
-            }
-            true
-        })?;
-    }
+                true
+            })?;
+        }
+        loaded.manifest.capabilities.provider.is_some()
+    };
 
     SHARED_SIDECAR_POOL.evict(id).await;
-    if loaded.manifest.capabilities.provider.is_some() {
+    if has_provider {
         let _ = sync_provider_plugin(id).await;
     }
     get_config(id)
@@ -310,29 +421,65 @@ pub async fn set_config(
 pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, id)?;
-    let cap = loaded
+    let initial_cap = loaded
         .manifest
         .capabilities
         .provider
         .as_ref()
         .with_context(|| format!("plugin `{id}` is not a provider plugin"))?;
+    let expected_provider_id = initial_cap.provider_id.clone();
     let models = fetch_plugin_models(&plugin_root, &loaded).await?;
-    let mixin_provider_id = mixin_provider_id_for(&cap.provider_id);
     let model_count = models.len();
     let provider_models: Vec<ProviderModel> = models.into_iter().map(into_provider_model).collect();
+
+    let _lock = lock_state(&plugin_root)?;
+    let current = load_plugin(&plugin_root, id)
+        .with_context(|| format!("native plugin `{id}` is no longer installed"))?;
+    anyhow::ensure!(
+        current.record.installed_at_ms == loaded.record.installed_at_ms,
+        "native plugin `{id}` changed during model sync"
+    );
+    let cap = current
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .with_context(|| format!("plugin `{id}` is no longer a provider plugin"))?;
+    anyhow::ensure!(
+        cap.provider_id == expected_provider_id,
+        "plugin `{id}` provider capability changed during model sync"
+    );
+    let mixin_provider_id = mixin_provider_id_for(&cap.provider_id);
     crate::config::mutate_stored_config(|config| {
+        if let Some(conflict) = config
+            .providers
+            .iter()
+            .find(|p| p.id == mixin_provider_id && p.native_plugin_id.as_deref() != Some(id))
+        {
+            anyhow::bail!(
+                "provider id `{}` is already owned by another provider configuration (`{}`)",
+                mixin_provider_id,
+                conflict
+                    .native_plugin_id
+                    .as_deref()
+                    .unwrap_or("builtin_or_custom")
+            );
+        }
         if let Some(existing) = config
             .providers
             .iter_mut()
-            .find(|p| p.id == mixin_provider_id || p.native_plugin_id.as_deref() == Some(id))
+            .find(|p| p.native_plugin_id.as_deref() == Some(id))
         {
+            existing.id = mixin_provider_id;
             existing.display_name = cap.display_name.clone();
             existing.protocol = cap.protocol;
             existing.base_url = cap.base_url.clone();
             existing.api_path = cap.api_path.clone();
             existing.website_url = cap.website_url.clone();
+            existing.request_policy.session_affinity_header = cap.session_affinity_header.clone();
+            existing.request_policy.request_id_headers = cap.request_id_headers.clone();
             existing.native_plugin_id = Some(id.to_owned());
-            existing.enabled = loaded.record.enabled;
+            existing.enabled = current.record.enabled;
             let _ = apply_discovered_models(existing, provider_models.clone());
             existing.models_refreshed_at_ms = Some(now_ms());
             existing.models_refresh_error = None;
@@ -343,9 +490,11 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             provider.base_url = cap.base_url.clone();
             provider.api_path = cap.api_path.clone();
             provider.website_url = cap.website_url.clone();
+            provider.request_policy.session_affinity_header = cap.session_affinity_header.clone();
+            provider.request_policy.request_id_headers = cap.request_id_headers.clone();
             provider.model_source = ProviderModelSource::Static;
             provider.native_plugin_id = Some(id.to_owned());
-            provider.enabled = loaded.record.enabled;
+            provider.enabled = current.record.enabled;
             provider.selected_models = provider_models.iter().map(|m| m.id.clone()).collect();
             provider.cached_models = provider_models;
             provider.models_refreshed_at_ms = Some(now_ms());
@@ -481,6 +630,271 @@ pub fn health_snapshot() -> anyhow::Result<Vec<HealthRecord>> {
 
 pub fn mixin_provider_id_for(provider_id: &str) -> String {
     format!("plugin-{provider_id}")
+}
+
+pub fn enabled_agent_plugins() -> anyhow::Result<Vec<LoadedPlugin>> {
+    let plugin_root = root()?;
+    let installed = load_installed_plugins(&plugin_root)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for plugin in installed {
+        if !plugin.record.enabled {
+            continue;
+        }
+        let Some(agent) = &plugin.manifest.capabilities.agent else {
+            continue;
+        };
+        if crate::gateway_access::AGENT_VERSION_IDS.contains(&agent.id.as_str()) {
+            tracing::warn!(
+                plugin_id = %plugin.manifest.id,
+                agent_id = %agent.id,
+                "ignoring plugin agent whose id conflicts with a built-in agent"
+            );
+            continue;
+        }
+        if !seen.insert(agent.id.clone()) {
+            tracing::warn!(
+                plugin_id = %plugin.manifest.id,
+                agent_id = %agent.id,
+                "ignoring duplicate plugin agent id"
+            );
+            continue;
+        }
+        out.push(plugin);
+    }
+    Ok(out)
+}
+
+pub fn find_agent_plugin(agent_id: &str) -> anyhow::Result<Option<LoadedPlugin>> {
+    Ok(enabled_agent_plugins()?.into_iter().find(|plugin| {
+        plugin
+            .manifest
+            .capabilities
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.id == agent_id)
+    }))
+}
+
+pub fn find_installed_agent_plugin(agent_id: &str) -> anyhow::Result<Option<LoadedPlugin>> {
+    let plugin_root = root()?;
+    let installed = load_installed_plugins(&plugin_root)?;
+    Ok(installed.into_iter().find(|plugin| {
+        plugin
+            .manifest
+            .capabilities
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.id == agent_id)
+    }))
+}
+
+pub async fn render_plugin_agent_patches(
+    plugin: &LoadedPlugin,
+    base: &str,
+    models: &[crate::clients::frameworks::FrameworkModel],
+) -> anyhow::Result<crate::plugin::RenderedAgentPatches> {
+    let plugin_root = root()?;
+    let agent = plugin
+        .manifest
+        .capabilities
+        .agent
+        .as_ref()
+        .with_context(|| {
+            format!(
+                "plugin `{}` does not declare agent capability",
+                plugin.manifest.id
+            )
+        })?;
+    let serialized_models: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            let protocol = match model.protocol {
+                crate::provider::ProviderProtocol::OpenAiChat => "openai_chat",
+                crate::provider::ProviderProtocol::OpenAiResponses => "openai_responses",
+                crate::provider::ProviderProtocol::AnthropicMessages => "anthropic_messages",
+                crate::provider::ProviderProtocol::GoogleGemini => "google_gemini",
+            };
+            json!({
+                "id": model.id,
+                "name": model.name,
+                "protocol": protocol,
+                "context_window": model.context_window,
+                "max_tokens": model.max_tokens,
+                "supports_image": model.supports_image,
+                "efforts": model.efforts,
+                "default_effort": model.default_effort,
+            })
+        })
+        .collect();
+    let raw = SHARED_SIDECAR_POOL
+        .call_plugin(
+            &plugin_root,
+            plugin,
+            "agent.render_patches",
+            json!({
+                "agent_id": agent.id,
+                "base_url": base,
+                "base_url_v1": format!("{base}/v1"),
+                "provider": crate::CODEX_MIXIN_PROVIDER,
+                "client_auth": cfg!(feature = "client-auth"),
+                "models": serialized_models,
+            }),
+        )
+        .await?;
+    let rendered: crate::plugin::RenderedAgentPatches =
+        serde_json::from_value(raw).context("parse agent.render_patches response")?;
+    ensure!(
+        rendered.files.len() <= 16,
+        "agent.render_patches returned too many config files"
+    );
+    ensure!(
+        !rendered.files.is_empty() || !rendered.launch_env.is_empty(),
+        "agent.render_patches returned no config files or launch_env"
+    );
+    for file in &rendered.files {
+        crate::plugin::validate_agent_file_patch(file)?;
+    }
+    crate::plugin::validate_agent_launch_env(&rendered.launch_env)?;
+    Ok(rendered)
+}
+
+fn plugin_agent_state_dir() -> anyhow::Result<std::path::PathBuf> {
+    let config_path = std::path::absolute(crate::config::stored_config_path())
+        .context("resolve absolute stored config path")?;
+    Ok(config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from(".")))
+}
+
+fn ensure_agent_disconnected(agent_id: &str, action: &str, plugin_id: &str) -> anyhow::Result<()> {
+    let state_dir = plugin_agent_state_dir()?;
+    let manifest_path =
+        crate::clients::frameworks::plugin_agent::manifest_path(agent_id, &state_dir)?;
+    ensure!(
+        !manifest_path.exists(),
+        "plugin agent `{agent_id}` is still connected; disconnect it before {action} plugin `{plugin_id}`"
+    );
+    Ok(())
+}
+
+fn resolve_record_agent_id(
+    plugin_root: &Path,
+    plugin_id: &str,
+    record: &InstalledPluginRecord,
+) -> Option<String> {
+    if let Some(agent_id) = &record.mixin_agent_id {
+        return Some(agent_id.clone());
+    }
+    load_plugin(plugin_root, plugin_id)
+        .ok()
+        .and_then(|loaded| loaded.manifest.capabilities.agent.map(|agent| agent.id))
+}
+
+fn validate_agent_install_conflicts(
+    plugin_root: &Path,
+    state: &crate::plugin_host::PluginRegistryState,
+    plugin_id: &str,
+    previous: Option<&InstalledPluginRecord>,
+    new_agent_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(prev) = previous
+        && let Some(old_id) = resolve_record_agent_id(plugin_root, plugin_id, prev)
+    {
+        ensure_agent_disconnected(&old_id, "upgrading", plugin_id)?;
+    }
+    let Some(agent_id) = new_agent_id else {
+        return Ok(());
+    };
+    for (other_id, rec) in &state.plugins {
+        if other_id == plugin_id {
+            continue;
+        }
+        if resolve_record_agent_id(plugin_root, other_id, rec).as_deref() == Some(agent_id) {
+            anyhow::bail!(
+                "agent id `{agent_id}` is already claimed by installed plugin `{other_id}`"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn plugin_owns_provider(
+    plugin_root: &Path,
+    plugin_id: &str,
+    record: &InstalledPluginRecord,
+) -> anyhow::Result<bool> {
+    if resolve_record_provider_id(plugin_root, plugin_id, record).is_some() {
+        return Ok(true);
+    }
+    Ok(
+        crate::config::load_stored_config_read_only()?.is_some_and(|config| {
+            config
+                .providers
+                .iter()
+                .any(|p| p.native_plugin_id.as_deref() == Some(plugin_id))
+        }),
+    )
+}
+
+fn remove_plugin_provider_from_config(plugin_id: &str) -> anyhow::Result<()> {
+    crate::config::mutate_stored_config(|config| {
+        config
+            .providers
+            .retain(|p| p.native_plugin_id.as_deref() != Some(plugin_id));
+        Ok(())
+    })
+    .with_context(|| format!("remove managed provider for plugin `{plugin_id}` from stored config"))
+}
+
+fn resolve_record_provider_id(
+    plugin_root: &Path,
+    plugin_id: &str,
+    record: &InstalledPluginRecord,
+) -> Option<String> {
+    if let Some(provider_id) = &record.mixin_provider_id {
+        return Some(provider_id.clone());
+    }
+    load_plugin(plugin_root, plugin_id)
+        .ok()
+        .and_then(|loaded| loaded.manifest.capabilities.provider)
+        .map(|cap| mixin_provider_id_for(&cap.provider_id))
+}
+
+fn validate_provider_install_conflicts(
+    plugin_root: &Path,
+    state: &crate::plugin_host::PluginRegistryState,
+    plugin_id: &str,
+    cap: Option<&crate::plugin::ProviderCapability>,
+) -> anyhow::Result<()> {
+    let Some(cap) = cap else {
+        return Ok(());
+    };
+    let mixin_provider_id = mixin_provider_id_for(&cap.provider_id);
+    for (other_id, rec) in &state.plugins {
+        if other_id == plugin_id {
+            continue;
+        }
+        if resolve_record_provider_id(plugin_root, other_id, rec).as_deref()
+            == Some(mixin_provider_id.as_str())
+        {
+            anyhow::bail!(
+                "provider id `{mixin_provider_id}` is already claimed by installed plugin `{other_id}`"
+            );
+        }
+    }
+    if let Some(config) = crate::config::load_stored_config_read_only()?
+        && config
+            .providers
+            .iter()
+            .any(|p| p.id == mixin_provider_id && p.native_plugin_id.as_deref() != Some(plugin_id))
+    {
+        anyhow::bail!(
+            "provider id `{mixin_provider_id}` is already owned by another provider configuration"
+        );
+    }
+    Ok(())
 }
 
 fn run_declarative_action(

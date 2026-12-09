@@ -30,4 +30,6 @@ Tests and `scripts/e2e_multi_provider.sh` need `rg` (ripgrep) and `jq`. CI also 
 
 See [AGENTS.md](AGENTS.md) for module layering and coding rules; `scripts/check_arch.sh` enforces the boundaries.
 
+For code changes, the PR description must name each touched layer in the [dependency matrix](docs/architecture.md#模块职责), give a representative module or path, and explain why the change belongs there. If several layers change, identify the interface, who depends on whom, and why changing only one layer would not suffice. Name components outside the matrix directly. This applies even when not using the [PR template](.github/pull_request_template.md).
+
 Contributors do not need the `codex/` branch prefix.

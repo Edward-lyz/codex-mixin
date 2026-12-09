@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use ring::rand;
@@ -102,7 +104,7 @@ pub const AGENT_VERSION_IDS: [&str; 53] = [
     "crommacode",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GatewayClient {
     Codex,
     Claude,
@@ -110,11 +112,15 @@ pub enum GatewayClient {
     Dsh,
     OpenCode,
     Pi,
-    Framework(&'static str),
+    Framework(Cow<'static, str>),
 }
 
 impl GatewayClient {
-    fn as_str(self) -> &'static str {
+    pub fn framework(id: impl Into<Cow<'static, str>>) -> Self {
+        Self::Framework(id.into())
+    }
+
+    fn as_str(&self) -> &str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
@@ -122,11 +128,11 @@ impl GatewayClient {
             Self::Dsh => "dsh",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
-            Self::Framework(id) => id,
+            Self::Framework(id) => id.as_ref(),
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub fn display_name(&self) -> &str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
@@ -134,7 +140,7 @@ impl GatewayClient {
             Self::Dsh => "DSH",
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
-            Self::Framework(id) => id,
+            Self::Framework(id) => id.as_ref(),
         }
     }
 }
@@ -175,7 +181,9 @@ impl GatewayClientKeys {
             GatewayClient::Dsh => self.dsh.as_deref(),
             GatewayClient::OpenCode => self.opencode.as_deref(),
             GatewayClient::Pi => self.pi.as_deref(),
-            GatewayClient::Framework(id) => self.frameworks.get(id).and_then(Option::as_deref),
+            GatewayClient::Framework(id) => {
+                self.frameworks.get(id.as_ref()).and_then(Option::as_deref)
+            }
         }
     }
 
@@ -187,7 +195,21 @@ impl GatewayClientKeys {
             GatewayClient::Dsh => &mut self.dsh,
             GatewayClient::OpenCode => &mut self.opencode,
             GatewayClient::Pi => &mut self.pi,
-            GatewayClient::Framework(id) => self.frameworks.entry(id.to_owned()).or_default(),
+            GatewayClient::Framework(id) => self.frameworks.entry(id.into_owned()).or_default(),
+        }
+    }
+
+    pub fn revoke(&mut self, client: GatewayClient) {
+        match client {
+            GatewayClient::Codex => self.codex = None,
+            GatewayClient::Claude => self.claude = None,
+            GatewayClient::ClaudeDesktop => self.claude_desktop = None,
+            GatewayClient::Dsh => self.dsh = None,
+            GatewayClient::OpenCode => self.opencode = None,
+            GatewayClient::Pi => self.pi = None,
+            GatewayClient::Framework(id) => {
+                self.frameworks.remove(id.as_ref());
+            }
         }
     }
 
@@ -195,7 +217,7 @@ impl GatewayClientKeys {
         let codex_key = headers
             .get(CODEX_CLIENT_KEY_HEADER)
             .and_then(|value| value.to_str().ok());
-        if self.matches(GatewayClient::Codex, codex_key) {
+        if self.matches(&GatewayClient::Codex, codex_key) {
             return Some(GatewayClient::Codex);
         }
         let bearer = headers
@@ -211,17 +233,19 @@ impl GatewayClientKeys {
             GatewayClient::Pi,
         ]
         .into_iter()
-        .find(|client| self.matches(*client, bearer))
+        .find(|client| self.matches(client, bearer))
         .or_else(|| {
-            AGENT_VERSION_IDS
-                .into_iter()
-                .map(GatewayClient::Framework)
-                .find(|client| self.matches(*client, bearer))
+            let actual = bearer?;
+            self.frameworks.iter().find_map(|(id, expected)| {
+                let expected = expected.as_deref()?;
+                bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))
+                    .then(|| GatewayClient::framework(id.clone()))
+            })
         })
     }
 
-    fn matches(&self, client: GatewayClient, actual: Option<&str>) -> bool {
-        let (Some(expected), Some(actual)) = (self.get(client), actual) else {
+    fn matches(&self, client: &GatewayClient, actual: Option<&str>) -> bool {
+        let (Some(expected), Some(actual)) = (self.get(client.clone()), actual) else {
             return false;
         };
         bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))

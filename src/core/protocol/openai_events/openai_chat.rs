@@ -65,10 +65,22 @@ where
                     }
                     return;
                 }
-                if let Some(usage) = data.get("usage") {
-                    state.usage.input_tokens = usage.get("prompt_tokens").and_then(Value::as_u64);
-                    state.usage.output_tokens = usage.get("completion_tokens").and_then(Value::as_u64);
-                    state.usage.reasoning_tokens = usage.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64);
+                if let Some(usage) = data.get("usage").filter(|value| !value.is_null()) {
+                    if let Some(input) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                        state.usage.input_tokens = Some(input);
+                    }
+                    if let Some(output) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                        state.usage.output_tokens = Some(output);
+                    }
+                    if let Some(reasoning) = usage
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64)
+                    {
+                        state.usage.reasoning_tokens = Some(reasoning);
+                    }
+                    if let Some(cached) = crate::protocol::extract_cached_read_tokens(usage) {
+                        state.usage.cached_tokens = Some(cached);
+                    }
                 }
                 let Some(choice) = data.get("choices").and_then(Value::as_array).and_then(|choices| choices.first()) else {
                     continue;
@@ -143,9 +155,9 @@ where
                 yield Ok(combined);
             }
         }
-        if !decoder.remaining().is_empty() || !finished && !state.tools.is_empty() {
+        if !decoder.remaining().is_empty() || !finished {
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
-            if let Some(failed) = state.emit_failed("Chat stream ended before tool calls or SSE data finished") {
+            if let Some(failed) = state.emit_failed("Chat stream ended before a finish reason or [DONE]") {
                 yield Ok(failed);
             }
             return;

@@ -40,6 +40,7 @@ where
         let mut decoder = SseDecoder::default();
         tokio::pin!(upstream);
         let mut pending = Vec::new();
+        let mut finished = false;
         while let Some(chunk) = upstream.next().await {
             let bytes = match chunk {
                 Ok(bytes) => bytes,
@@ -61,6 +62,7 @@ where
                     pending.push(encode_raw_event("response.warning", &json!({"type":"response.warning","warning":"invalid upstream SSE JSON"}).to_string()));
                     continue;
                 };
+                finished |= data["type"] == "message_delta" && data.pointer("/delta/stop_reason").is_some_and(Value::is_string);
                 match handle_anthropic_event(
                     &mut state,
                     &data,
@@ -95,6 +97,12 @@ where
             if let Some(combined) = coalesce_events(&mut pending) {
                 yield Ok(combined);
             }
+        }
+        if !decoder.remaining().is_empty() || !finished {
+            if let Some(failed) = state.emit_failed("Anthropic stream ended before a stop reason or message_stop") {
+                yield Ok(failed);
+            }
+            return;
         }
         pending.extend(state.finalize_anthropic(image_routes.as_ref()));
         if let Some(combined) = coalesce_events(&mut pending) {

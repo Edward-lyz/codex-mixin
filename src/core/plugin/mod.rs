@@ -8,15 +8,17 @@ pub mod redaction;
 pub use contract::{
     ActionExecutionResult, HealthRecord, HealthStatus, InstalledPluginSummary, MarketEntry,
     MarketIndex, NativePluginStatus, PluginConfigView, PluginModelEntry, PreparedUpstreamRequest,
-    QuotaWindowRow, TurnTelemetry, UiBadge, UiBlock, UiKeyValue, UiProgressItem, UiStatCard,
-    UiTone, UiView,
+    QuotaWindowRow, RenderedAgentPatches, TurnTelemetry, UiBadge, UiBlock, UiKeyValue,
+    UiProgressItem, UiStatCard, UiTone, UiView,
 };
 pub use manifest::{
+    AgentConfigFormat, AgentConfigRoot, AgentFieldPatchSpec, AgentFilePatchSpec,
     AgentTemplateCapability, DeclarativeSpec, HealthObserverSpec, HookStage, MANIFEST_FILE_NAME,
     MANIFEST_SCHEMA_VERSION, ParamOverrideSpec, PluginCapabilities, PluginKind, PluginManifest,
     PluginPermissions, PluginRuntimeKind, ProbeCapability, ProviderCapability, RedactionAction,
     RedactionRuleSpec, RuntimeSpec, SecretAccess, SettingField, SettingFieldKind, SettingOption,
-    StreamFilterSpec, UiActionSpec, UiSlot, UiSpec, validate_plugin_id,
+    StreamFilterSpec, UiActionSpec, UiSlot, UiSpec, is_protected_home_entry,
+    validate_agent_file_patch, validate_agent_launch_env, validate_plugin_id,
     validate_relative_plugin_path, validate_setting_key,
 };
 pub use redaction::{

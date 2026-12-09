@@ -126,6 +126,29 @@ pub fn agent_name(id: &str) -> anyhow::Result<&'static str> {
     }
 }
 
+pub fn discover_plugin_agent(
+    cap: &crate::plugin::AgentTemplateCapability,
+) -> crate::application::agent_versions::AgentCliInfo {
+    let mut info = crate::application::agent_versions::AgentCliInfo::default();
+    let home = crate::platform::home_dir_required().ok();
+    for binary in &cap.detect_binaries {
+        if let Some(path) = crate::platform::agent_cli::find_command(binary) {
+            info.path = Some(path.to_string_lossy().into_owned());
+            return info;
+        }
+        if let (Some(home), Some(home_bin)) = (&home, cap.detect_home_bin.as_deref()) {
+            let candidate = home
+                .join(home_bin)
+                .join(crate::platform::executable_file_name(binary));
+            if candidate.is_file() {
+                info.path = Some(candidate.to_string_lossy().into_owned());
+                return info;
+            }
+        }
+    }
+    info
+}
+
 pub fn integration_status(
     id: &str,
     config: &Path,
