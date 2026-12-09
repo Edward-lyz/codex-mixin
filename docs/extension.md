@@ -60,7 +60,7 @@ codex-mixin --no-tui plugin action --id hello-mixin --action hello --json
 
 也可以在 Desktop 打开 **插件 → 从来源安装**，粘贴 `hello-mixin` 的绝对目录路径。安装后，从 **已安装 → Hello Mixin** 打开详情。Mixin 会复制源码，编辑后再次执行安装命令即可更新同 ID 的插件并保留其设置。依赖请打包进插件，安装时会跳过 `node_modules`，含符号链接的源码目录会被拒绝。
 
-`node_stdio` 使用按行分隔的 JSON-RPC，标准输出留给协议，诊断写到标准错误。需要在详情页显示卡片或表格时，声明 `ui.slots` 并处理 `ui.render`。供应商、探测和响应结构见 [插件清单](../src/core/plugin/manifest.rs) 和 [RPC 数据结构](../src/core/plugin/contract.rs)。可参考市场中的 [WorkBuddy 供应商](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/workbuddy-proxy) 与 [声明式健康观测插件](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/model-health-observer)。只安装信任的 JavaScript 插件，插件子进程使用当前系统用户权限运行。
+`node_stdio` 使用按行分隔的 JSON-RPC，标准输出留给协议，诊断写到标准错误。需要在详情页显示卡片或表格时，声明 `ui.slots` 并处理 `ui.render`。供应商、探测和响应结构见 [插件清单](../src/core/plugin/manifest.rs) 和 [RPC 数据结构](../src/core/plugin/contract.rs)；插件平台的长期版本演进、能力协商与兼容性契约见 [RFC 0001: 插件平台长期架构与兼容性契约](rfcs/0001-plugin-platform-contract.md)。可参考市场中的 [WorkBuddy 供应商](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/workbuddy-proxy) 与 [声明式健康观测插件](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins/model-health-observer)。只安装信任的 JavaScript 插件，插件子进程使用当前系统用户权限运行。
 
 ### 供应商会话亲和与单次请求 ID 头
 
