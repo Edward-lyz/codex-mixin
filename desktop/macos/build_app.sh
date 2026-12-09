@@ -12,25 +12,39 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.1}"
 
-CLI_ARGS=(--release --locked)
-DESKTOP_ARGS=(--release --locked)
-CLI_TARGET_DIR="$ROOT_DIR/target/release"
-DESKTOP_TARGET_DIR="$DESKTOP_DIR/target/release"
-if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
-  CLI_ARGS+=(--target "$CARGO_BUILD_TARGET")
-  DESKTOP_ARGS+=(--target "$CARGO_BUILD_TARGET")
-  CLI_TARGET_DIR="$ROOT_DIR/target/$CARGO_BUILD_TARGET/release"
-  DESKTOP_TARGET_DIR="$DESKTOP_DIR/target/$CARGO_BUILD_TARGET/release"
-fi
-if [[ -n "${CARGO_BUILD_FEATURES:-}" ]]; then
-  CLI_ARGS+=(--features "$CARGO_BUILD_FEATURES")
-fi
+# The workspaces have independent lockfiles, but Cargo can share a target
+# directory. Consume the actual executable rather than guessing its path.
+build_binary() {
+  local name="$1"
+  shift
+  cargo build --release --locked --bin "$name" --message-format=json-render-diagnostics "$@" |
+    python3 -c '
+import json, sys
+artifacts = [m["executable"] for m in map(json.loads, sys.stdin)
+             if m.get("reason") == "compiler-artifact" and m["target"]["name"] == sys.argv[1]
+             and "bin" in m["target"]["kind"] and m.get("executable")]
+if len(artifacts) != 1:
+    sys.exit("Cargo did not report exactly one executable for " + sys.argv[1])
+print(artifacts[0])
+' "$name"
+}
 
 cd "$ROOT_DIR"
-if [[ "${CODEX_MIXIN_SKIP_CLI_BUILD:-0}" != "1" ]]; then
-  cargo build "${CLI_ARGS[@]}" --bin codex-mixin
+# CARGO_BUILD_TARGET is already Cargo's native build.target setting.
+CLI_BINARY="${CODEX_MIXIN_PREBUILT_CLI:-}"
+if [[ -n "$CLI_BINARY" ]]; then
+  [[ -f "$CLI_BINARY" && -x "$CLI_BINARY" ]] || { echo "missing prebuilt CLI: $CLI_BINARY" >&2; exit 1; }
+else
+  if [[ "${CODEX_MIXIN_SKIP_CLI_BUILD:-0}" == "1" ]]; then
+    echo "Set CODEX_MIXIN_PREBUILT_CLI to reuse a specific binary; asking Cargo for the current CLI." >&2
+  fi
+  if [[ -n "${CARGO_BUILD_FEATURES:-}" ]]; then
+    CLI_BINARY="$(build_binary codex-mixin --features "$CARGO_BUILD_FEATURES")"
+  else
+    CLI_BINARY="$(build_binary codex-mixin)"
+  fi
 fi
-cargo build "${DESKTOP_ARGS[@]}" --manifest-path "$DESKTOP_DIR/Cargo.toml"
+DESKTOP_BINARY="$(build_binary codex-mixin-desktop --manifest-path "$DESKTOP_DIR/Cargo.toml")"
 "$ROOT_DIR/scripts/check_localizations.sh"
 
 PACKAGE_ID="$(cargo pkgid --package codex-mixin)"
@@ -95,8 +109,8 @@ for group in agents providers nasa-wallpapers; do
   cp "$DESKTOP_DIR/assets/$group/ATTRIBUTION.md" "$RESOURCES_DIR/Attribution/$group.md"
 done
 
-cp "$DESKTOP_TARGET_DIR/codex-mixin-desktop" "$MACOS_DIR/codex-mixin-desktop"
-cp "$CLI_TARGET_DIR/codex-mixin" "$MACOS_DIR/codex-mixin"
+cp "$DESKTOP_BINARY" "$MACOS_DIR/codex-mixin-desktop"
+cp "$CLI_BINARY" "$MACOS_DIR/codex-mixin"
 chmod +x "$MACOS_DIR/codex-mixin-desktop" "$MACOS_DIR/codex-mixin"
 # Installed menu LaunchAgents from the SwiftUI app still use this name.
 ln -s codex-mixin-desktop "$MACOS_DIR/CodexMixinMenu"

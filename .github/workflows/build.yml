@@ -192,7 +192,7 @@ jobs:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: "13.1"
           CODEX_MIXIN_REQUIRE_ADAPTIVE_ICON: "1"
-          CODEX_MIXIN_SKIP_CLI_BUILD: "1"
+          CODEX_MIXIN_PREBUILT_CLI: target/${{ matrix.target }}/release/codex-mixin
           # Ad-hoc signing unless a Developer ID certificate is configured.
           CODE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
