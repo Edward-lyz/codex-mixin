@@ -735,7 +735,7 @@ impl UpstreamAccess {
     pub(crate) async fn anthropic_stream_with_web_search_retry(
         &self,
         provider: &ProviderRuntime,
-        request: crate::anthropic::MessageRequest,
+        mut request: crate::anthropic::MessageRequest,
         hash_key: Option<&str>,
         client_beta: Option<&str>,
         native_body: &mut Option<Value>,
@@ -747,6 +747,22 @@ impl UpstreamAccess {
                     .and_then(Value::as_str)
                     .is_some_and(|tool_type| tool_type.starts_with("web_search_"))
         });
+        let client_supplied_user_id = native_body
+            .as_ref()
+            .and_then(|body| body.pointer("/metadata/user_id"))
+            .or_else(|| {
+                request
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("user_id"))
+            })
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let gateway_managed_user_id =
+            provider.uses_session_affinity() && hash_key.is_some() && !client_supplied_user_id;
+        if gateway_managed_user_id && let Some(key) = hash_key {
+            set_anthropic_metadata_user_id(&mut request.metadata, native_body.as_mut(), key);
+        }
         let (upstream, mut request) = self
             .send_anthropic_request(provider, request, hash_key, client_beta, native_body)
             .await?;
@@ -762,16 +778,15 @@ impl UpstreamAccess {
                 );
                 request.tool_choice = Some(json!({"type":"tool","name":"web_search"}));
                 let retry_hash_key = hash_key.map(|_| Uuid::new_v4().to_string());
-                if let Some(retry_hash_key) = retry_hash_key.as_ref()
-                    && let Some(metadata) = request.metadata.as_mut().and_then(Value::as_object_mut)
-                {
-                    metadata.insert("user_id".to_owned(), json!(retry_hash_key));
+                if gateway_managed_user_id && let Some(retry_hash_key) = retry_hash_key.as_deref() {
+                    set_anthropic_metadata_user_id(
+                        &mut request.metadata,
+                        native_body.as_mut(),
+                        retry_hash_key,
+                    );
                 }
                 if let Some(body) = native_body.as_mut() {
                     body["tool_choice"] = json!({"type":"tool","name":"web_search"});
-                    if let Some(metadata) = &request.metadata {
-                        body["metadata"] = metadata.clone();
-                    }
                 }
                 let (retry, request) = self
                     .send_anthropic_request(
@@ -791,6 +806,38 @@ impl UpstreamAccess {
                         )))
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Write `metadata.user_id` into both the structured Anthropic request and the
+/// pre-serialized outbound body (if present) while preserving any other keys in
+/// `metadata`.
+///
+/// Upstreams that convert Anthropic Messages to OpenAI accept only an optional
+/// string `metadata.user_id`, and sticky-cache gateways such as Baidu OneAPI
+/// require it alongside the affinity header to hit prompt cache.
+fn set_anthropic_metadata_user_id(
+    request_metadata: &mut Option<Value>,
+    native_body: Option<&mut Value>,
+    user_id: &str,
+) {
+    match request_metadata.as_mut().and_then(Value::as_object_mut) {
+        Some(meta) => {
+            meta.insert("user_id".to_owned(), json!(user_id));
+        }
+        None => {
+            *request_metadata = Some(json!({"user_id": user_id}));
+        }
+    }
+    if let Some(body) = native_body {
+        match body.get_mut("metadata").and_then(Value::as_object_mut) {
+            Some(meta) => {
+                meta.insert("user_id".to_owned(), json!(user_id));
+            }
+            None => {
+                body["metadata"] = json!({"user_id": user_id});
             }
         }
     }
