@@ -448,39 +448,6 @@ async fn stream_anthropic_messages(
             tools.extend(converted.request.tools);
             converted.request.tools = tools;
         }
-        if wire_policy.uses_session_affinity()
-            && let Some(routing) = routing
-        {
-            // Upstreams that convert Anthropic Messages to OpenAI accept only
-            // an optional string `metadata.user_id`. `session_id` is a 400
-            // ("Anthropic feature at \"metadata\" ... is not supported")
-            // on models behind that conversion, such as GLM-5.3.
-            // Session affinity still travels in the configured header, and
-            // sticky-cache gateways such as Baidu OneAPI also require
-            // `metadata.user_id` to hit prompt cache on models like Neon.
-            let has_user_id = converted
-                .request
-                .metadata
-                .as_ref()
-                .and_then(|meta| meta.get("user_id"))
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty());
-            if !has_user_id {
-                match converted
-                    .request
-                    .metadata
-                    .as_mut()
-                    .and_then(Value::as_object_mut)
-                {
-                    Some(meta) => {
-                        meta.insert("user_id".to_owned(), json!(routing.hash_key));
-                    }
-                    None => {
-                        converted.request.metadata = Some(json!({"user_id": routing.hash_key}));
-                    }
-                }
-            }
-        }
         Ok::<_, GatewayError>(converted)
     };
     let send = |converted: crate::protocol::convert::ConvertedRequest| async move {

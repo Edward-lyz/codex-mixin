@@ -883,3 +883,145 @@ async fn anthropic_messages_leave_text_only_tool_results_alone() {
     assert_eq!(turn.as_array().map(Vec::len), Some(1), "{turn}");
     assert_eq!(turn[0]["content"], json!([{"type": "text", "text": "ok"}]));
 }
+
+fn client_style_web_search_sse() -> String {
+    [
+        json!({"type":"message_start","message":{"id":"msg_retry","type":"message","role":"assistant","content":[],"model":"Claude Sonnet 5","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_ws","name":"web_search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"OpenAI Codex\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]
+    .into_iter()
+    .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+    .collect()
+}
+
+#[tokio::test]
+async fn native_messages_backfills_and_rotates_gateway_user_id_on_hosted_web_search_retry() {
+    let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+    let log = Arc::clone(&captured);
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let log = Arc::clone(&log);
+            async move {
+                let hash_key = headers
+                    .get("x-hash-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let attempt = {
+                    let mut guard = log.lock().unwrap();
+                    guard.push((hash_key, body));
+                    guard.len()
+                };
+                let sse = if attempt == 1 {
+                    client_style_web_search_sse()
+                } else {
+                    web_search_sse()
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+    let mut config = test_config(upstream);
+    config.providers[0].request_policy.session_affinity_header = Some("x-hash-key".to_owned());
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "native-ws-retry")
+        .json(&json!({
+            "model": "DeepSeek-V4-Flash-custom",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "search"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let first_header = calls[0].0.as_deref().expect("first x-hash-key");
+    let second_header = calls[1].0.as_deref().expect("second x-hash-key");
+    assert_ne!(first_header, second_header);
+    assert_eq!(
+        calls[0].1["metadata"]["user_id"].as_str(),
+        Some(first_header)
+    );
+    assert_eq!(
+        calls[1].1["metadata"]["user_id"].as_str(),
+        Some(second_header)
+    );
+}
+
+#[tokio::test]
+async fn native_messages_preserves_client_metadata_user_id_across_hosted_web_search_retry() {
+    let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+    let log = Arc::clone(&captured);
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let log = Arc::clone(&log);
+            async move {
+                let hash_key = headers
+                    .get("x-hash-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let attempt = {
+                    let mut guard = log.lock().unwrap();
+                    guard.push((hash_key, body));
+                    guard.len()
+                };
+                let sse = if attempt == 1 {
+                    client_style_web_search_sse()
+                } else {
+                    web_search_sse()
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+    let mut config = test_config(upstream);
+    config.providers[0].request_policy.session_affinity_header = Some("x-hash-key".to_owned());
+    let gateway = spawn_gateway_with_config(config).await;
+    let client_metadata = json!({"user_id": "client-user-42", "trace": "keep-me"});
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "native-ws-client-meta")
+        .json(&json!({
+            "model": "DeepSeek-V4-Flash-custom",
+            "max_tokens": 1024,
+            "stream": true,
+            "metadata": client_metadata,
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "search"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].0, calls[1].0);
+    assert_eq!(calls[0].1["metadata"], client_metadata);
+    assert_eq!(calls[1].1["metadata"], client_metadata);
+}
