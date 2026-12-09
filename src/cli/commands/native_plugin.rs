@@ -41,9 +41,34 @@ pub(in crate::cli) enum NativePluginCommand {
         source_positional: Option<String>,
         #[arg(long)]
         source: Option<String>,
+        /// Approve one declared schema-2 capability (repeatable).
+        #[arg(long)]
+        grant: Vec<String>,
+        /// Approve one declared provider origin (repeatable).
+        #[arg(long)]
+        grant_origin: Vec<String>,
+        /// Approve a declared HTTPS login origin (repeatable).
+        #[arg(long)]
+        grant_auth_origin: Vec<String>,
+        /// Grant a declared method read/write scope on one credential, METHOD:KEY.
+        #[arg(long)]
+        grant_credential: Vec<String>,
+        /// Replace an existing negotiated installation with the legacy package and v1 permissions.
+        #[arg(long)]
+        allow_legacy_downgrade: bool,
         #[arg(long)]
         json: bool,
     },
+    /// Validate a local manifest without executing plugin code, downloading or changing state.
+    Validate {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update from the recorded source without expanding the installation's grants.
+    Update(PluginIdArg),
+    /// Read bounded host lifecycle events; plugin output and credentials are never included.
+    Logs(PluginIdArg),
     /// Remove an installed native plugin and clean up its managed provider and secrets.
     Remove(PluginIdArg),
     /// Enable an installed native plugin.
@@ -147,13 +172,37 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             run_market(&query, limit, json).await
         }
         NativePluginCommand::MarketUrl { url, json } => run_market_url(url, json),
+        NativePluginCommand::Validate { path, json } => {
+            let m = codex_mixin::plugin_host::load_manifest(&path)?;
+            if json {
+                print_json(
+                    &serde_json::json!({"id":m.id,"manifest_schema":m.schema_version,"plugin_api":m.plugin_api,"requires":m.requires,"optional":m.optional,"permissions":m.permissions,"executed":false}),
+                )
+            } else {
+                println!("Valid manifest: {} ({})", m.id, m.version);
+                Ok(())
+            }
+        }
         NativePluginCommand::Install {
+            grant,
+            grant_origin,
+            grant_auth_origin,
+            grant_credential,
+            allow_legacy_downgrade,
             source_positional,
             source,
             json,
         } => {
             let source = source.or(source_positional).unwrap_or_default();
-            let installed = native_plugins::install(&source).await?;
+            let installed = native_plugins::install_with_grants(
+                &source,
+                &grant,
+                &grant_origin,
+                &grant_auth_origin,
+                &grant_credential,
+                allow_legacy_downgrade,
+            )
+            .await?;
             if json {
                 print_json(&installed)
             } else {
@@ -164,6 +213,8 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
                 Ok(())
             }
         }
+        NativePluginCommand::Update(arg) => update_plugin(arg).await,
+        NativePluginCommand::Logs(arg) => plugin_logs(arg),
         NativePluginCommand::Remove(arg) => {
             let id = arg.id.or(arg.id_positional).unwrap_or_default();
             native_plugins::remove(&id).await?;
@@ -207,21 +258,7 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             action,
             params_json,
             json,
-        } => {
-            let params = match params_json {
-                Some(raw) if !raw.trim().is_empty() => {
-                    serde_json::from_str::<Value>(&raw).context("parse --params-json")?
-                }
-                _ => json!({}),
-            };
-            let result = native_plugins::run_action(&id, &action, params).await?;
-            if json {
-                print_json(&result)
-            } else {
-                println!("{}: {}", result.action_id, result.message);
-                Ok(())
-            }
-        }
+        } => plugin_action(&id, &action, params_json, json).await,
         NativePluginCommand::Probe {
             id,
             provider,
@@ -449,4 +486,49 @@ fn print_view(view: &codex_mixin::plugin::UiView) {
 fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+async fn update_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    let p = native_plugins::update(&id).await?;
+    if arg.json {
+        print_json(&p)
+    } else {
+        println!("Updated {} {}", p.id, p.version);
+        Ok(())
+    }
+}
+fn plugin_logs(arg: PluginIdArg) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    let events =
+        codex_mixin::plugin_host::store::lifecycle_events(&codex_mixin::plugin_host::root()?, &id)?;
+    if arg.json {
+        print_json(&events)
+    } else {
+        for event in events {
+            println!("{} {}", event.timestamp_ms, event.stage);
+        }
+        Ok(())
+    }
+}
+
+async fn plugin_action(
+    id: &str,
+    action: &str,
+    params_json: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let params = match params_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Value>(&raw).context("parse --params-json")?
+        }
+        _ => json!({}),
+    };
+    let result = native_plugins::run_action(id, action, params).await?;
+    if json {
+        print_json(&result)
+    } else {
+        println!("{}: {}", result.action_id, result.message);
+        Ok(())
+    }
 }

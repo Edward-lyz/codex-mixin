@@ -74,6 +74,15 @@ pub fn redact_request_body(
     hmac_secret: &[u8],
     session_id: &str,
 ) -> RedactionOutcome {
+    redact_request_parts(std::iter::once(body), rules, hmac_secret, session_id)
+}
+/// Redact wire-replay metadata and the canonical input in the same restoration session.
+pub fn redact_request_parts<'a>(
+    parts: impl IntoIterator<Item = &'a mut Value>,
+    rules: &[CompiledRedactionRule],
+    hmac_secret: &[u8],
+    session_id: &str,
+) -> RedactionOutcome {
     if rules.is_empty() {
         return RedactionOutcome::Unchanged;
     }
@@ -86,7 +95,9 @@ pub fn redact_request_body(
         masked_count: 0,
         rejected: None,
     };
-    walk_request_value(body, None, &mut state);
+    for part in parts {
+        walk_request_value(part, None, &mut state);
+    }
     if let Some((rule_id, label)) = state.rejected {
         return RedactionOutcome::Rejected { rule_id, label };
     }

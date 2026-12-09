@@ -38,6 +38,7 @@ use telemetry::{TelemetryEvent, TelemetryHub};
 const FLAG_BEFORE_REQUEST: u64 = 1 << 0;
 const FLAG_STREAM_FILTER: u64 = 1 << 1;
 const FLAG_TELEMETRY: u64 = 1 << 2;
+const FLAG_OBSERVER: u64 = 1 << 3;
 const AUTH_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -119,12 +120,36 @@ impl PluginPipeline {
             .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
     }
 
+    /// Whether native Messages must use the shared data path or only best-effort telemetry.
+    pub(crate) fn native_policy(&self, provider: &str, model: &str) -> (bool, bool) {
+        let flags = self.shared.flags.load(Ordering::Relaxed);
+        if flags == 0 {
+            return (false, false);
+        }
+        (
+            self.current_snapshot().compiled.changes(provider, model),
+            flags & FLAG_OBSERVER != 0,
+        )
+    }
+    pub(crate) fn redacts(&self, provider: &str) -> bool {
+        self.has_before_request_hooks() && self.current_snapshot().compiled.redacts(provider)
+    }
     pub fn before_request(
         &self,
         provider_id: &str,
         model_id: &str,
         session_id: &str,
         body: &mut Value,
+    ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
+        self.before_request_with_replay(provider_id, model_id, session_id, body, &mut [])
+    }
+    pub(crate) fn before_request_with_replay(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        session_id: &str,
+        body: &mut Value,
+        replay: &mut [&mut Value],
     ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
         if !self.has_before_request_hooks() {
             return Ok(None);
@@ -138,6 +163,7 @@ impl PluginPipeline {
                 session_id,
                 &snapshot.redaction_key,
                 body,
+                replay,
             )
             .map(|session| session.map(Arc::new))
             .map_err(GatewayError::BadRequest)
@@ -212,19 +238,6 @@ impl PluginPipeline {
         default_url: &str,
         force_refresh: bool,
     ) -> Result<PreparedUpstreamRequest, GatewayError> {
-        let key = AuthCacheKey {
-            plugin_id: plugin_id.to_owned(),
-            provider_id: provider_id.to_owned(),
-            model_id: model_id.to_owned(),
-        };
-        if !force_refresh {
-            let cache = self.shared.auth_cache.lock().await;
-            if let Some(entry) = cache.get(&key)
-                && entry.expires_at > Instant::now()
-            {
-                return Ok(entry.prepared.clone());
-            }
-        }
         let snapshot = self.current_snapshot();
         let plugin = snapshot
             .enabled_plugins
@@ -235,6 +248,19 @@ impl PluginPipeline {
                     "native plugin `{plugin_id}` is not installed or is disabled"
                 ))
             })?;
+        let key = AuthCacheKey {
+            plugin_id: plugin_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        };
+        if !force_refresh && plugin.manifest.schema_version == 1 {
+            let cache = self.shared.auth_cache.lock().await;
+            if let Some(entry) = cache.get(&key)
+                && entry.expires_at > Instant::now()
+            {
+                return Ok(entry.prepared.clone());
+            }
+        }
         let raw = SHARED_SIDECAR_POOL
             .call_plugin_with_timeout(
                 &self.shared.root,
@@ -260,7 +286,7 @@ impl PluginPipeline {
         let prepared: PreparedUpstreamRequest = serde_json::from_value(raw)
             .context("parse provider.prepare_request response")
             .map_err(|error| GatewayError::Upstream(error.to_string()))?;
-        if prepared.cache_ttl_secs > 0 {
+        if prepared.cache_ttl_secs > 0 && plugin.manifest.schema_version == 1 {
             let ttl = Duration::from_secs(prepared.cache_ttl_secs.min(3600));
             self.shared.auth_cache.lock().await.insert(
                 key,
@@ -289,6 +315,7 @@ fn build_snapshot(
         .iter()
         .filter(|plugin| {
             plugin.record.enabled
+                && plugin.allows("observer.health@1")
                 && plugin.manifest.runtime.kind == PluginRuntimeKind::NodeStdio
                 && plugin
                     .manifest
@@ -303,6 +330,7 @@ fn build_snapshot(
         .filter(|plugin| plugin.record.enabled)
         .map(|plugin| (plugin.manifest.id.clone(), plugin))
         .collect();
+    let has_observers = !compiled.health_observers.is_empty() || !sidecar_observers.is_empty();
     let needs_telemetry = !compiled.health_observers.is_empty()
         || !compiled.redaction_plugins.is_empty()
         || !sidecar_observers.is_empty();
@@ -316,7 +344,7 @@ fn build_snapshot(
     } else {
         None
     };
-    let mut flags = 0u64;
+    let mut flags = if has_observers { FLAG_OBSERVER } else { 0 };
     if compiled.has_before_request() {
         flags |= FLAG_BEFORE_REQUEST;
     }

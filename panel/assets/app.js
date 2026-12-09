@@ -3816,10 +3816,28 @@ function nativePluginCommands(plugin, detail) {
     void loadNativePluginStatus();
   };
   const actions = (plugin.manifest.ui?.actions || []).filter((action) => !action.requires_target_model);
-  const commands = actions.map((action) => nativePluginAction(pluginText(action.label), "action", { id: plugin.id, action_id: action.id, params: {} }, {
-    ok: t("操作完成"), onSuccess: showResult,
-    confirm: action.dangerous ? [t("执行 {0}？", pluginText(action.label)), pluginText(action.description) || plugin.name, pluginText(action.label)] : null,
-  }, action.dangerous ? "btn-sm btn-danger" : "btn-sm", inline));
+  const commands = actions.map((action) => {
+    const properties = action.input_schema?.properties || {};
+    const inputs = Object.entries(properties).map(([key, spec]) => {
+      const control = spec.type === "boolean" ? h("select", { class: "select" },
+        ["", "true", "false"].map((value) => h("option", { value, text: value || "–" }))) :
+        h("input", { class: "input", type: spec.type === "string" ? "text" : "number", step: spec.type === "integer" ? "1" : "any" });
+      return { key, spec, control };
+    });
+    const button = nativePluginAction(pluginText(action.label), "action", () => {
+      const params = Object.create(null);
+      for (const { key, spec, control } of inputs) {
+        if (control.value === "") continue;
+        params[key] = spec.type === "boolean" ? control.value === "true" :
+          spec.type === "string" ? control.value : control.valueAsNumber;
+      }
+      return { id: plugin.id, action_id: action.id, params };
+    }, { ok: t("操作完成"), onSuccess: showResult,
+      confirm: action.dangerous ? [t("执行 {0}？", pluginText(action.label)), pluginText(action.description) || plugin.name, pluginText(action.label)] : null,
+    }, action.dangerous ? "btn-sm btn-danger" : "btn-sm", inline);
+    return inputs.length ? h("div", { class: "np-probe-form" }, inputs.map(({key,control}) =>
+      h("label", {}, `${key}${action.input_schema.required?.includes(key) ? " *" : ""}`, control)), button) : button;
+  });
   if (plugin.manifest.capabilities?.probe?.enabled) {
     const targets = (state.snapshot?.providers || []).filter((provider) => provider.enabled)
       .flatMap((provider) => (provider.selected_models || []).map((model) => ({ provider: provider.id, model, name: `${providerName(provider)} / ${model}` })));

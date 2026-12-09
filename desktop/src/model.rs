@@ -532,6 +532,7 @@ pub struct NativeUiSpec {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NativeUiAction {
+    pub input_schema: Option<serde_json::Value>,
     pub description: Option<String>,
     #[serde(default)]
     pub dangerous: bool,

@@ -2,6 +2,7 @@
 //! SHA-256 verified installation, per-plugin encrypted secret configuration,
 //! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
 
+mod negotiated_auth;
 mod probe;
 mod workbuddy_login;
 
@@ -39,6 +40,8 @@ pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let node_ver = plugin_node().await.map(|(_, version)| version);
     let plugins = installed.into_iter().map(summary_of).collect();
     Ok(NativePluginStatus {
+        plugin_platform: crate::plugin::negotiation::diagnostics(),
+        dropped_observer_events: plugin_host::store::observer_drops(&plugin_root)?,
         market_url: market_url()?,
         node_available: node_ver.is_some(),
         node_version: node_ver,
@@ -83,6 +86,67 @@ pub async fn search_market(query: &str, limit: usize) -> anyhow::Result<Vec<Mark
 }
 
 pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
+    install_with_grants(source, &[], &[], &[], &[], false).await
+}
+
+pub async fn install_with_grants(
+    source: &str,
+    grants: &[String],
+    origins: &[String],
+    auth_origins: &[String],
+    credentials: &[String],
+    allow_legacy: bool,
+) -> anyhow::Result<InstalledPluginSummary> {
+    ensure!(
+        !allow_legacy || grants.is_empty(),
+        "legacy downgrade cannot include v2 grants"
+    );
+    install_impl(
+        source,
+        grants,
+        origins,
+        auth_origins,
+        credentials,
+        allow_legacy,
+        None,
+    )
+    .await
+}
+
+pub async fn update(id: &str) -> anyhow::Result<InstalledPluginSummary> {
+    let p = load_plugin(&root()?, id)?;
+    let stored = &p.record.source;
+    let source = stored
+        .strip_prefix("market:")
+        .or_else(|| stored.strip_prefix("local:"))
+        .unwrap_or(stored);
+    let a = p.record.activation.as_ref();
+    let caps = a
+        .map(|v| v.offered.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let origins = a
+        .map(|v| v.upstream_origins.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let auth = a
+        .map(|v| v.auth_origins.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let creds = a
+        .into_iter()
+        .flat_map(|v| v.credentials.iter())
+        .flat_map(|(method, keys)| keys.iter().map(move |key| format!("{method}:{key}")))
+        .collect::<Vec<_>>();
+    install_impl(source, &caps, &origins, &auth, &creds, false, Some(&p)).await
+}
+
+async fn install_impl(
+    source: &str,
+    grants: &[String],
+    origins: &[String],
+    auth_origins: &[String],
+    credentials: &[String],
+    allow_legacy: bool,
+    expected: Option<&LoadedPlugin>,
+) -> anyhow::Result<InstalledPluginSummary> {
     let source = source.trim();
     ensure!(!source.is_empty(), "plugin source must not be empty");
     let plugin_root = root()?;
@@ -108,9 +172,19 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
             .with_context(|| {
                 format!("plugin `{source}` was not found in the Mixin plugin market")
             })?;
-        let manifest =
-            download_and_extract_bundle(&entry.download_url, Some(&entry.sha256), staging.path())
-                .await?;
+        let negotiated = (!grants.is_empty())
+            .then_some(entry.negotiated.as_ref())
+            .flatten();
+        let (url, digest) = negotiated.map_or((&entry.download_url, &entry.sha256), |art| {
+            (&art.download_url, &art.sha256)
+        });
+        let manifest = download_and_extract_bundle(url, Some(digest), staging.path()).await?;
+        if let Some(artifact) = negotiated {
+            ensure!(
+                manifest.schema_version == 2 && manifest.version == artifact.version,
+                "negotiated market artifact metadata mismatch"
+            );
+        }
         ensure!(
             manifest.id == entry.id,
             "bundle manifest id `{}` does not match market id `{}`",
@@ -120,8 +194,20 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
         (manifest, format!("market:{}", entry.id))
     };
 
+    if let Some(p) = expected {
+        ensure!(
+            p.manifest.id == manifest.id,
+            "updated source changed plugin identity"
+        );
+    }
     let state = load_state(&plugin_root)?;
     let previous = state.plugins.get(&manifest.id).cloned();
+    ensure!(
+        allow_legacy
+            || manifest.schema_version == 2
+            || previous.as_ref().is_none_or(|r| r.activation.is_none()),
+        "refusing implicit downgrade: use --allow-legacy-downgrade"
+    );
     let mixin_agent_id = manifest
         .capabilities
         .agent
@@ -142,9 +228,36 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
     )?;
     drop(state);
 
+    let activation = if manifest.schema_version == 2 {
+        let offer = crate::plugin::negotiation::offer(
+            &manifest,
+            grants,
+            origins,
+            auth_origins,
+            credentials,
+        )?;
+        Some(plugin_host::sidecar::preflight(&plugin_root, staging.path(), &manifest, offer).await?)
+    } else {
+        ensure!(
+            grants.is_empty()
+                && origins.is_empty()
+                && auth_origins.is_empty()
+                && credentials.is_empty(),
+            "v1 has no negotiated grants"
+        );
+        None
+    };
     prewarm_node_runtime(&plugin_root, &manifest).await;
     SHARED_SIDECAR_POOL.evict(&manifest.id).await;
-    commit_staged_plugin_install(&plugin_root, staging, &manifest, resolved_source)?;
+    commit_staged_plugin_install(
+        &plugin_root,
+        staging,
+        &manifest,
+        resolved_source,
+        activation,
+        allow_legacy,
+        expected,
+    )?;
     SHARED_SIDECAR_POOL.evict(&manifest.id).await;
 
     if manifest.capabilities.provider.is_some()
@@ -157,6 +270,7 @@ pub async fn install(source: &str) -> anyhow::Result<InstalledPluginSummary> {
         );
     }
 
+    let _ = plugin_host::store::record_lifecycle(&plugin_root, &manifest.id, "installed");
     let loaded = load_plugin(&plugin_root, &manifest.id)?;
     Ok(summary_of(loaded))
 }
@@ -166,10 +280,28 @@ fn commit_staged_plugin_install(
     staging: tempfile::TempDir,
     manifest: &PluginManifest,
     resolved_source: String,
+    activation: Option<crate::plugin::negotiation::Activation>,
+    allow_legacy: bool,
+    expected: Option<&LoadedPlugin>,
 ) -> anyhow::Result<()> {
     let _lock = lock_state(plugin_root)?;
     let mut state = load_state(plugin_root)?;
     let previous = state.plugins.get(&manifest.id).cloned();
+    if let Some(p) = expected {
+        ensure!(
+            previous
+                .as_ref()
+                .is_some_and(|r| r.activation == p.record.activation
+                    && r.installed_at_ms == p.record.installed_at_ms),
+            "stale installation during update"
+        );
+    }
+    ensure!(
+        allow_legacy
+            || manifest.schema_version == 2
+            || previous.as_ref().is_none_or(|r| r.activation.is_none()),
+        "refusing implicit downgrade"
+    );
     let mixin_agent_id = manifest
         .capabilities
         .agent
@@ -201,6 +333,7 @@ fn commit_staged_plugin_install(
         .map(|cap| mixin_provider_id_for(&cap.provider_id));
     let enabled = previous.as_ref().is_none_or(|prev| prev.enabled);
     let record = InstalledPluginRecord {
+        activation,
         enabled,
         source: resolved_source,
         installed_at_ms: now_ms(),
@@ -344,10 +477,20 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
             .with_context(|| format!("update enabled state for managed plugin `{id}`"))?;
         }
         if let Some(record) = state.plugins.get_mut(id) {
+            if record.enabled != enabled
+                && let Some(a) = record.activation.as_mut()
+            {
+                a.grant_revision = uuid::Uuid::new_v4().to_string();
+            }
             record.enabled = enabled;
         }
         save_state(&plugin_root, &state)?;
     }
+    let _ = plugin_host::store::record_lifecycle(
+        &plugin_root,
+        id,
+        if enabled { "enabled" } else { "disabled" },
+    );
     if !enabled {
         SHARED_SIDECAR_POOL.evict(id).await;
     }
@@ -384,6 +527,9 @@ pub async fn set_config(
             .plugins
             .get_mut(id)
             .with_context(|| format!("native plugin `{id}` is not installed"))?;
+        if let Some(a) = record.activation.as_mut() {
+            a.grant_revision = uuid::Uuid::new_v4().to_string();
+        }
         for (key, value) in values {
             if value.is_null() {
                 record.settings.remove(&key);
@@ -430,13 +576,16 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
     let expected_provider_id = initial_cap.provider_id.clone();
     let models = fetch_plugin_models(&plugin_root, &loaded).await?;
     let model_count = models.len();
+    let wire = loaded.manifest.schema_version == 2 && loaded.allows("provider.wire_policy@1");
     let provider_models: Vec<ProviderModel> = models.into_iter().map(into_provider_model).collect();
 
     let _lock = lock_state(&plugin_root)?;
     let current = load_plugin(&plugin_root, id)
         .with_context(|| format!("native plugin `{id}` is no longer installed"))?;
     anyhow::ensure!(
-        current.record.installed_at_ms == loaded.record.installed_at_ms,
+        current.record.installed_at_ms == loaded.record.installed_at_ms
+            && current.record.activation == loaded.record.activation
+            && (current.manifest.schema_version == 1 || current.record.enabled),
         "native plugin `{id}` changed during model sync"
     );
     let cap = current
@@ -476,6 +625,7 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             existing.base_url = cap.base_url.clone();
             existing.api_path = cap.api_path.clone();
             existing.website_url = cap.website_url.clone();
+            existing.request_policy.plugin_model_endpoints = wire;
             existing.request_policy.session_affinity_header = cap.session_affinity_header.clone();
             existing.request_policy.request_id_headers = cap.request_id_headers.clone();
             existing.native_plugin_id = Some(id.to_owned());
@@ -490,6 +640,7 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             provider.base_url = cap.base_url.clone();
             provider.api_path = cap.api_path.clone();
             provider.website_url = cap.website_url.clone();
+            provider.request_policy.plugin_model_endpoints = wire;
             provider.request_policy.session_affinity_header = cap.session_affinity_header.clone();
             provider.request_policy.request_id_headers = cap.request_id_headers.clone();
             provider.model_source = ProviderModelSource::Static;
@@ -522,6 +673,10 @@ pub async fn fetch_provider_quota_rows(
             json!({ "provider_id": provider.id }),
         )
         .await?;
+    ensure!(
+        loaded.manifest.schema_version == 1 || raw.get("windows").is_some(),
+        "v2 quota response requires windows"
+    );
     let rows: Vec<QuotaWindowRow> = if let Some(inner) = raw.get("windows") {
         serde_json::from_value(inner.clone()).context("parse provider.fetch_quota windows")?
     } else {
@@ -536,6 +691,29 @@ pub async fn fetch_provider_quota_rows(
 pub async fn render_view(id: &str, slot: Option<&str>) -> anyhow::Result<UiView> {
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, id)?;
+    if loaded.manifest.schema_version == 2 {
+        loaded.check_current(&plugin_root)?;
+        loaded.activation()?.permits("ui.view@1")?;
+        let slot = slot.unwrap_or("plugin_detail");
+        let slot_id = match slot {
+            "plugin_detail" => crate::plugin::UiSlot::PluginDetail,
+            "quota_wall" => crate::plugin::UiSlot::QuotaWall,
+            _ => anyhow::bail!("inactive UI slot"),
+        };
+        ensure!(
+            loaded.manifest.ui.slots.contains(&slot_id),
+            "undeclared UI slot"
+        );
+        if loaded.manifest.runtime.kind == PluginRuntimeKind::Declarative {
+            return Ok(render_declarative_view(&loaded, &Default::default(), &[]));
+        }
+        let raw=SHARED_SIDECAR_POOL.call_plugin(&plugin_root,&loaded,"ui.render",json!({"slot":slot,"supported_blocks":["notice","summary_cards","progress_list","table","key_values","badges","text"]})).await?;
+        let mut wire = raw;
+        wire.as_object_mut()
+            .context("invalid view")?
+            .insert("plugin_id".into(), json!(id));
+        return serde_json::from_value(wire).context("invalid v2 view");
+    }
     let telemetry = load_telemetry(&plugin_root).unwrap_or_default();
     let health = load_health_records(&plugin_root).unwrap_or_default();
     match loaded.manifest.runtime.kind {
@@ -579,6 +757,39 @@ pub async fn run_action(
             .any(|action| action.id == action_id),
         "plugin `{id}` does not declare action `{action_id}`"
     );
+    if loaded.manifest.schema_version == 2 {
+        let action = loaded
+            .manifest
+            .ui
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .context("undeclared action")?;
+        if let Some(schema) = &action.input_schema {
+            schema.check(&params)?;
+        }
+        if let Some(binding) = crate::plugin::negotiation::auth_binding(action)? {
+            return negotiated_auth::run(&plugin_root, &loaded, action_id, binding, |url| {
+                crate::platform::oauth::open_oauth_url(url)
+            })
+            .await;
+        }
+        loaded.activation()?.permits("ui.action@1")?;
+        ensure!(
+            !action.requires_target_model,
+            "action requires an explicit target"
+        );
+        let raw=SHARED_SIDECAR_POOL.call_plugin(&plugin_root,&loaded,"action.run",json!({"action_id":action_id,"input":params,"operation_id":uuid::Uuid::new_v4().to_string()})).await?;
+        let mut wire = raw;
+        let object = wire.as_object_mut().context("invalid action response")?;
+        object.insert("plugin_id".into(), json!(id));
+        object.insert("action_id".into(), json!(action_id));
+        object.remove("health_updates");
+        if let Some(view) = object.get_mut("view").and_then(Value::as_object_mut) {
+            view.insert("plugin_id".into(), json!(id));
+        }
+        return serde_json::from_value(wire).context("invalid v2 action");
+    }
     match loaded.manifest.runtime.kind {
         PluginRuntimeKind::Declarative => run_declarative_action(&plugin_root, &loaded, action_id),
         PluginRuntimeKind::NodeStdio => {
@@ -947,17 +1158,38 @@ async fn fetch_plugin_models(
         return Ok(Vec::new());
     }
     let raw = SHARED_SIDECAR_POOL
-        .call_plugin(plugin_root, loaded, "provider.list_models", json!({}))
+        .call_plugin(plugin_root, loaded, "provider.list_models", if loaded.manifest.schema_version==2 {json!({"provider_id":loaded.manifest.capabilities.provider.as_ref().context("missing provider")?.provider_id})}else{json!({})})
         .await?;
-    if let Some(models) = raw.get("models") {
-        serde_json::from_value(models.clone()).context("parse provider.list_models models")
-    } else {
-        serde_json::from_value(raw).context("parse provider.list_models list")
+    ensure!(
+        loaded.manifest.schema_version == 1 || raw.get("models").is_some(),
+        "v2 model response requires models"
+    );
+    let mut models = raw.get("models").cloned().unwrap_or(raw);
+    let wire = loaded.manifest.schema_version == 2 && loaded.allows("provider.wire_policy@1");
+    if !wire && let Some(rows) = models.as_array_mut() {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.remove("wire");
+        }
     }
+    let models: Vec<PluginModelEntry> =
+        serde_json::from_value(models).context("parse provider.list_models models")?;
+    for m in &models {
+        if let Some(w) = &m.wire {
+            ensure!(
+                w.api_path.starts_with('/')
+                    && !w.api_path.starts_with("//")
+                    && w.api_path.len() <= 2048,
+                "invalid relative model endpoint"
+            );
+        }
+    }
+    Ok(models)
 }
 
 fn into_provider_model(entry: PluginModelEntry) -> ProviderModel {
     ProviderModel {
+        protocol: entry.wire.as_ref().map(|w| w.protocol),
+        api_path: entry.wire.map(|w| w.api_path),
         id: entry.id,
         display_name: entry.display_name,
         context_window: entry.context_window,
@@ -1062,7 +1294,45 @@ fn matches_terms(entry: &MarketEntry, terms: &[String]) -> bool {
 }
 
 fn summary_of(loaded: LoadedPlugin) -> InstalledPluginSummary {
+    let unavailable_optional = loaded
+        .record
+        .activation
+        .as_ref()
+        .map(|a| {
+            loaded
+                .manifest
+                .optional
+                .iter()
+                .filter(|c| !a.accepted.contains(*c))
+                .map(|c| {
+                    let why = if !crate::plugin::negotiation::SUPPORTED.contains(&c.as_str()) {
+                        "unsupported"
+                    } else if a.offered.contains(c) {
+                        "declined"
+                    } else {
+                        "not_granted"
+                    };
+                    (c.clone(), why.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     InstalledPluginSummary {
+        unavailable_optional,
+        activation_stage: if loaded.record.enabled {
+            "active"
+        } else {
+            "disabled"
+        }
+        .into(),
+        compatibility: if loaded.manifest.schema_version == 1 {
+            "experimental_legacy"
+        } else {
+            "stable"
+        }
+        .into(),
+        plugin_api: loaded.record.activation.as_ref().map(|a| a.api),
+        activation: loaded.record.activation,
         id: loaded.manifest.id.clone(),
         name: loaded.manifest.name.clone(),
         version: loaded.manifest.version.clone(),

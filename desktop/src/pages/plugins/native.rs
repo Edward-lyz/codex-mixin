@@ -99,6 +99,7 @@ struct PluginDetail {
     view: Snapshot<NativeUiView>,
     quota: Snapshot<NativeUiView>,
     action_result: Option<NativeActionResult>,
+    action_inputs: BTreeMap<String, Entity<InputState>>,
     form_error: Option<SharedString>,
     probe_provider: Entity<SelectState<SearchableVec<NativeSettingOption>>>,
     probe_model: Entity<SelectState<SearchableVec<NativeSettingOption>>>,
@@ -161,6 +162,7 @@ impl PluginDetail {
             view: Snapshot::default(),
             quota: Snapshot::default(),
             action_result: None,
+            action_inputs: BTreeMap::new(),
             form_error: None,
             probe_provider,
             probe_model,
@@ -196,6 +198,24 @@ impl PluginDetail {
         self.installed_signature = signature;
         if let Some(plugin) = installed {
             if version_changed {
+                self.action_inputs.clear();
+                for action in &plugin.manifest.ui.actions {
+                    if let Some(schema) = &action.input_schema {
+                        let hint = schema["properties"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(k, p)| format!("{}:{}", k, p["type"].as_str().unwrap_or("?")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.action_inputs.insert(
+                            action.id.clone(),
+                            cx.new(|cx| {
+                                InputState::new(window, cx).placeholder(format!("JSON: {hint}"))
+                            }),
+                        );
+                    }
+                }
                 self.settings.clear();
                 self.load_config(&plugin, window, cx);
             }
@@ -917,6 +937,8 @@ impl PluginDetail {
             ];
             let label = plugin_text(&action.label);
             let dangerous = action.dangerous;
+            let editor = self.action_inputs.get(&action.id).cloned();
+            let input = editor.clone();
             let button = Button::new(("plugin-custom-action", index))
                 .small()
                 .when(dangerous, |button| button.danger())
@@ -924,6 +946,14 @@ impl PluginDetail {
                 .label(label.clone())
                 .disabled(busy)
                 .on_click(cx.listener(move |detail, _, window, cx| {
+                    let mut args = args.clone();
+                    if let Some(input) = input.as_ref() {
+                        let raw = input.read(cx).value();
+                        let raw = raw.trim();
+                        if !raw.is_empty() {
+                            args.push(format!("--params-json={raw}"));
+                        }
+                    }
                     if dangerous {
                         let weak = cx.weak_entity();
                         let action_label = label.clone();
@@ -955,6 +985,9 @@ impl PluginDetail {
                 }));
             v_flex()
                 .when(index > 0, |row| row.child(row_divider(cx)))
+                .when_some(editor, |row, input| {
+                    row.child(Input::new(&input).small().disabled(busy))
+                })
                 .child(setting_row(
                     plugin_text(&action.label),
                     action.description.as_deref().map(plugin_text),
