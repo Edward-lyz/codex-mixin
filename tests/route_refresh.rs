@@ -1,6 +1,6 @@
 //! Provider model refreshes must keep the new catalog even when a saved route
-//! references a model that disappeared upstream. The route is disabled with
-//! its configuration intact and can be enabled again after the model returns.
+//! references a model that disappeared upstream. Unusable routes are disabled
+//! with their configuration intact; failover can use any remaining member.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -171,16 +171,21 @@ async fn refresh_disables_routes_with_removed_models_and_preserves_configuration
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn failover_route_is_disabled_when_a_fallback_disappears() {
-    let models = Arc::new(Mutex::new(vec!["source".to_owned()]));
+async fn refresh_keeps_failover_enabled_until_no_members_remain() {
+    let models = Arc::new(Mutex::new(vec![
+        "fallback".to_owned(),
+        "unrelated".to_owned(),
+    ]));
     let address = spawn_models_upstream(Arc::clone(&models)).await;
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("gateway.json");
     let mut provider = ProviderPreset::OpenRouter.create("openrouter", "upstream-key");
     provider.base_url = format!("http://{address}");
     provider.models_refreshed_at_ms = Some(1);
-    provider.cached_models = provider_models(&["source", "fallback"]);
-    provider.selected_models = ["source", "fallback"].map(str::to_owned).to_vec();
+    provider.cached_models = provider_models(&["source", "fallback", "unrelated"]);
+    provider.selected_models = ["source", "fallback", "unrelated"]
+        .map(str::to_owned)
+        .to_vec();
     save_stored_config_to_path(
         &config_path,
         &StoredGatewayConfig {
@@ -208,14 +213,38 @@ async fn failover_route_is_disabled_when_a_fallback_disappears() {
     );
 
     let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    assert!(stored.disabled_routes.is_empty());
+    assert_eq!(stored.failover_routes[0].source, "source-openrouter");
+    assert_eq!(stored.failover_routes[0].fallbacks, ["fallback-openrouter"]);
+
+    let routes = run_cli(
+        directory.path(),
+        &config_path,
+        &["--no-tui", "route", "list", "--json"],
+    )
+    .await;
+    assert!(routes.status.success());
+    let routes: Value = serde_json::from_slice(&routes.stdout).unwrap();
+    assert_eq!(routes["routes"][0]["enabled"], true);
     assert_eq!(
-        stored.disabled_routes,
-        vec!["auto/failover-route".to_owned()]
+        routes["routes"][0]["missing_models"],
+        json!(["source-openrouter"])
     );
-    assert_eq!(
-        stored.failover_routes[0].fallbacks,
-        vec!["fallback-openrouter".to_owned()]
+
+    models.lock().unwrap().retain(|model| model != "fallback");
+    let discover = run_cli(
+        directory.path(),
+        &config_path,
+        &["--no-tui", "providers", "discover", "openrouter"],
+    )
+    .await;
+    assert!(
+        discover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discover.stderr)
     );
+    let stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
+    assert_eq!(stored.disabled_routes, ["auto/failover-route"]);
 }
 
 fn fusion_profile() -> FusionProfile {

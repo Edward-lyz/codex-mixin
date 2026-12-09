@@ -28,6 +28,21 @@ const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STATUS_ITEM_ID: &str = "failover_status";
 
+pub(super) fn route_by_entry<'a>(
+    routes: &'a [FailoverRoute],
+    model: &str,
+) -> Option<&'a FailoverRoute> {
+    if let Some(id) = model
+        .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
+        .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+    {
+        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+    }
+    routes
+        .iter()
+        .find(|route| route.id.is_none() && route.source == model)
+}
+
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
     executor: &GatewayExecutor,
@@ -38,12 +53,14 @@ pub(super) fn route_for<'a>(
     if routes.is_empty() {
         return None;
     }
-    if let Some(id) = requested.and_then(|model| {
-        model
-            .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
-            .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
-    }) {
-        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+    if let Some(model) = requested {
+        let entry = route_by_entry(routes, model);
+        if model.starts_with(crate::config::FUSION_MODEL_PREFIX)
+            || model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
+            || entry.is_some_and(|route| executor.resolve_model_reference(&route.source).is_err())
+        {
+            return entry;
+        }
     }
     routes.iter().find(|route| {
         route.id.is_none()

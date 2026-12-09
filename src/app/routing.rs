@@ -126,16 +126,21 @@ pub fn route_reference_issues(
     Ok(issues)
 }
 
-/// Disables enabled routes whose model references disappeared after a
-/// provider catalog changed. The return value contains only routes newly
-/// disabled by this call.
+/// Disables enabled routes that can no longer run after a catalog change.
+/// A failover route can run if any member is available. Partial failures
+/// remain visible through route_reference_issues.
 pub(crate) fn disable_unavailable_routes(
     config: &mut StoredGatewayConfig,
 ) -> anyhow::Result<Vec<RouteReferenceIssue>> {
     let issues = route_reference_issues(config)?;
     let mut disabled = Vec::new();
     for issue in issues {
-        if config.disabled_routes.contains(&issue.model) {
+        if config.disabled_routes.contains(&issue.model)
+            || config.failover_routes.iter().any(|route| {
+                route.entry_model() == issue.model
+                    && issue.missing_models.len() < route.models().count()
+            })
+        {
             continue;
         }
         tracing::warn!(

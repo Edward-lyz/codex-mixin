@@ -154,18 +154,20 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        let model = self
-            .config
-            .failover_routes
-            .iter()
-            .find(|route| {
-                route.entry_model() == model
-                    || route.id.as_ref().is_some_and(|id| {
-                        model == format!("{}{id}", crate::config::LEGACY_FUSION_MODEL_PREFIX)
-                    })
-            })
-            .map(|route| route.source.as_str())
-            .unwrap_or(model);
+        if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
+            match self.resolve_model_reference(&route.source) {
+                Ok(primary) => return Ok(primary),
+                Err(error) => {
+                    // Plan with a routable target, but keep the requested entry
+                    // so send_round can record and skip the missing source.
+                    return route
+                        .fallbacks
+                        .iter()
+                        .find_map(|fallback| self.resolve_model_reference(fallback).ok())
+                        .ok_or(error);
+                }
+            }
+        }
         if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(model, upstream_model);
         }
@@ -262,7 +264,11 @@ impl GatewayExecutor {
         if let Some(model) = reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(reference, model);
         }
-        let resolved = self.resolved_provider_model(reference)?;
+        // Explicit route references must be present in the routable catalog.
+        // Auxiliary lookups can address cached but unselected models.
+        let resolved = self.providers.resolve(reference).ok_or_else(|| {
+            GatewayError::BadRequest(format!("model is not routable: {reference}"))
+        })?;
         self.bind_model_route(super::ResolvedModelRoute::Provider {
             catalog_slug: resolved.catalog_slug.to_owned(),
             provider_id: resolved.provider.id().to_owned(),
@@ -299,6 +305,7 @@ impl GatewayExecutor {
         }
         let resolved = self.resolve_model_route(model).await;
         if resolved.is_err()
+            && super::failover::route_by_entry(&self.config.failover_routes, model).is_none()
             && crate::provider::is_official_model_slug(model)
             && self.providers.resolve_known(model).is_none()
             && headers
@@ -468,6 +475,21 @@ impl GatewayExecutor {
             return self.dispatch_round(plan, body, headers).await;
         };
         let original = body.clone();
+        // Missing members cannot answer. The last resolvable member, not
+        // the last configured slot, keeps its full timeout and original error.
+        let end = route
+            .fallbacks
+            .iter()
+            .rposition(|model| self.resolve_model_reference(model).is_ok())
+            .map_or(0, |last| last + 1);
+        let fallbacks = &route.fallbacks[..end];
+        if plan.target.catalog_slug != route.source
+            && let Err(error) = self.resolve_model_reference(&route.source)
+        {
+            return self
+                .try_fallbacks(route, fallbacks, &original, plan, headers, error)
+                .await;
+        }
         if let Some(model) = route
             .source
             .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
@@ -479,7 +501,7 @@ impl GatewayExecutor {
             });
             body["model"] = serde_json::Value::String(model.to_owned());
         }
-        let last = route.fallbacks.is_empty();
+        let last = fallbacks.is_empty();
         if !last
             && self
                 .plugins
@@ -490,7 +512,7 @@ impl GatewayExecutor {
                 plan.target.provider_id, plan.target.upstream_model_id
             ));
             return self
-                .try_fallbacks(route, &original, plan, headers, health_error)
+                .try_fallbacks(route, fallbacks, &original, plan, headers, health_error)
                 .await;
         }
         let primary = match prepare_body(body, &plan.target).await {
@@ -504,9 +526,12 @@ impl GatewayExecutor {
                 return Ok(served);
             }
             Err(error) if !last => error,
-            Err(error) => return Err(error),
+            Err(error) => {
+                super::failover::record(route.entry_model(), None, None).await;
+                return Err(error);
+            }
         };
-        self.try_fallbacks(route, &original, plan, headers, error)
+        self.try_fallbacks(route, fallbacks, &original, plan, headers, error)
             .await
     }
 
@@ -515,6 +540,7 @@ impl GatewayExecutor {
     async fn try_fallbacks(
         &self,
         route: &crate::config::FailoverRoute,
+        fallbacks: &[String],
         original: &serde_json::Value,
         plan: &RequestPlan,
         headers: &HeaderMap,
@@ -529,8 +555,8 @@ impl GatewayExecutor {
             switch.served = served.map(str::to_owned);
             super::failover::record(route.entry_model(), served.map(str::to_owned), Some(switch))
         };
-        for (index, fallback) in route.fallbacks.iter().enumerate() {
-            let last = index + 1 == route.fallbacks.len();
+        for (index, fallback) in fallbacks.iter().enumerate() {
+            let last = index + 1 == fallbacks.len();
             let failed = failed_models.last().map_or("", String::as_str);
             tracing::warn!(
                 source = route.source,

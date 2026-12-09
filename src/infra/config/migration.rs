@@ -1,5 +1,6 @@
 use super::StoredGatewayConfig;
-use crate::config::{validate_failover_model_references, validate_fusion_model_references};
+use super::failover::validate_all_failover_model_references;
+use crate::config::validate_fusion_model_references;
 use crate::provider::CONFIG_VERSION;
 use crate::provider::ProviderModel;
 use crate::provider::ProviderModelSource;
@@ -279,7 +280,8 @@ fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
         }
     }
     for route in &config.failover_routes {
-        if validate_failover_model_references(std::slice::from_ref(route), &providers).is_err() {
+        if validate_all_failover_model_references(std::slice::from_ref(route), &providers).is_err()
+        {
             unavailable_routes.push(route.entry_model());
         }
     }
