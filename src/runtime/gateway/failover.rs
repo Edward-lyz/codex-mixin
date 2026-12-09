@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -21,12 +21,108 @@ use crate::config::{
 };
 use crate::error::GatewayError;
 use crate::protocol::ResponseStream;
-use crate::protocol::sse::{SseDecoder, encode_event};
+use crate::protocol::sse::{SseDecoder, encode_event, event_contains_response_metadata};
 
 /// How long a non-final model may take to produce its first output.
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STATUS_ITEM_ID: &str = "failover_status";
+
+/// A hint, not a ban: the configured order is always the fallback. Entries
+/// are keyed only by configured route; using a hint does not extend its life.
+#[derive(Default)]
+pub(super) struct RecentFallbacks(Mutex<BTreeMap<String, (usize, Instant)>>);
+
+impl RecentFallbacks {
+    pub(super) fn preferred(&self, entry: &str) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(entry)
+            .filter(|(_, since)| since.elapsed() < Duration::from_secs(10))
+            .map(|(slot, _)| *slot)
+    }
+
+    pub(super) fn forget(&self, entry: &str, slot: usize) {
+        let mut hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if hints.get(entry).is_some_and(|(old, _)| *old == slot) {
+            hints.remove(entry);
+        }
+    }
+
+    pub(super) fn on_completion(
+        self: &Arc<Self>,
+        stream: ResponseStream,
+        entry: String,
+        slot: usize,
+    ) -> ResponseStream {
+        let hints = Arc::clone(self);
+        let mut observe = Some((SseDecoder::default(), entry));
+        let mut output = false;
+        stream
+            .inspect(move |item| {
+                let Ok(bytes) = item.as_ref() else { return };
+                let Some((decoder, _)) = observe.as_mut() else {
+                    return;
+                };
+                // Observation must not buffer unbounded frames or delay the final upstream.
+                if decoder.remaining().len().saturating_add(bytes.len()) > 1024 * 1024 {
+                    observe = None;
+                    return;
+                }
+                for event in decoder.push(bytes) {
+                    if output
+                        && event.event.as_deref().is_some_and(|kind| {
+                            !matches!(kind, "message" | "error")
+                                && !event_contains_response_metadata(kind)
+                        })
+                    {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                        continue;
+                    };
+                    if super::cache_shape::stream_failure(&value).is_some()
+                        || value["type"] == "response.incomplete"
+                    {
+                        observe = None;
+                        return;
+                    }
+                    output |= super::cache_shape::contains_output_delta(&value);
+                    if value["type"] == "response.completed" {
+                        let answered = output
+                            || value
+                                .pointer("/response/output")
+                                .and_then(Value::as_array)
+                                .is_some_and(|items| !items.is_empty());
+                        if let Some((_, entry)) = observe.take()
+                            && answered
+                        {
+                            hints
+                                .0
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(entry, (slot, Instant::now()));
+                        }
+                        return;
+                    }
+                }
+            })
+            .boxed()
+    }
+}
+
+/// Request/credential errors may fall back as before but cannot steer the next request.
+pub(super) fn temporary_error(error: &GatewayError) -> bool {
+    match error {
+        GatewayError::UpstreamStatus { status, .. } => {
+            status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+        }
+        GatewayError::Http(error) => error.is_timeout() || error.is_connect() || error.is_body(),
+        GatewayError::Upstream(_) => true,
+        _ => false,
+    }
+}
 
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
@@ -98,7 +194,9 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
                 }
             }
         }
-        Ok(())
+        Err(GatewayError::Upstream(
+            "stream ended before output".to_owned(),
+        ))
     };
     match tokio::time::timeout(FIRST_OUTPUT_TIMEOUT, wait).await {
         Ok(Ok(())) => {}
