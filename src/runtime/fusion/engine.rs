@@ -41,6 +41,15 @@ impl FusionEngine {
         self
     }
 
+    pub(crate) fn plans_turn(&self, body: &Value) -> bool {
+        if self.profile.mode == FusionMode::Coordinator {
+            return self.profile.planner_model != self.profile.final_model
+                && !self.executor.context_required(body)
+                && super::coordinator::task_text(body).is_some();
+        }
+        should_fuse_turn(body)
+    }
+
     pub(crate) async fn stream_final_continuation(
         &self,
         body: Value,
@@ -56,6 +65,16 @@ impl FusionEngine {
         body: Value,
         routing: Option<&UpstreamRouting>,
     ) -> Result<(ResponseStream, Value), GatewayError> {
+        if self.profile.mode == FusionMode::Coordinator {
+            return super::coordinator::execute(
+                &self.executor,
+                &self.profile,
+                &self.headers,
+                body,
+                routing.cloned(),
+            )
+            .await;
+        }
         let fusion_model = self.profile.model_slug();
         let active_model = self.profile.active_model_now();
         let plan = fusion_request_plan(
@@ -75,6 +94,15 @@ impl FusionEngine {
         body: Value,
         routing: Option<UpstreamRouting>,
     ) -> ResponseStream {
+        if self.profile.mode == FusionMode::Coordinator {
+            return super::coordinator::stream(
+                self.executor,
+                self.profile,
+                self.headers,
+                body,
+                routing,
+            );
+        }
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
             if self.profile.mode == FusionMode::TimeRotation {
@@ -627,7 +655,7 @@ pub(super) async fn stream_fusion_response(
     executor.stream(plan, headers).await
 }
 
-fn fusion_request_plan(
+pub(super) fn fusion_request_plan(
     executor: &GatewayExecutor,
     model_reference: &str,
     mut body: Value,

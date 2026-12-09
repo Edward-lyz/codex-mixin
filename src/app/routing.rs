@@ -21,6 +21,8 @@ pub enum ModelRoute {
     Fusion(FusionProfile),
     /// Virtual model that forwards to a different model by local time of day.
     Schedule(FusionProfile),
+    /// An explicit virtual model that sends a text task to a planner, then an executor.
+    Coordinator(FusionProfile),
     /// Retry an existing model's failed request against fallback models.
     Failover(FailoverRoute),
 }
@@ -29,7 +31,9 @@ impl ModelRoute {
     /// The model clients request to enter this route.
     pub fn model(&self) -> String {
         match self {
-            Self::Fusion(profile) | Self::Schedule(profile) => profile.model_slug(),
+            Self::Fusion(profile) | Self::Schedule(profile) | Self::Coordinator(profile) => {
+                profile.model_slug()
+            }
             Self::Failover(route) => route.entry_model(),
         }
     }
@@ -38,6 +42,7 @@ impl ModelRoute {
         match self {
             Self::Fusion(_) => "fusion",
             Self::Schedule(_) => "schedule",
+            Self::Coordinator(_) => "coordinator",
             Self::Failover(_) => "failover",
         }
     }
@@ -46,6 +51,7 @@ impl ModelRoute {
         match profile.mode {
             FusionMode::Orchestration => Self::Fusion(profile),
             FusionMode::TimeRotation => Self::Schedule(profile),
+            FusionMode::Coordinator => Self::Coordinator(profile),
         }
     }
 
@@ -61,13 +67,19 @@ impl ModelRoute {
                 profile.mode = FusionMode::TimeRotation;
                 Self::Schedule(profile)
             }
+            Self::Coordinator(mut profile) => {
+                profile.mode = FusionMode::Coordinator;
+                Self::Coordinator(profile)
+            }
             route @ Self::Failover(_) => route,
         }
     }
 
     fn validate(&self) -> anyhow::Result<()> {
         match self {
-            Self::Fusion(profile) | Self::Schedule(profile) => profile.validate(),
+            Self::Fusion(profile) | Self::Schedule(profile) | Self::Coordinator(profile) => {
+                profile.validate()
+            }
             Self::Failover(route) => route.validate(),
         }
     }
@@ -151,17 +163,9 @@ pub(crate) fn disable_unavailable_routes(
 
 fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec<String> {
     let references = match route {
-        ModelRoute::Fusion(profile) => profile
-            .panel_models
-            .iter()
-            .chain([&profile.judge_model, &profile.final_model])
-            .collect::<Vec<_>>(),
-        ModelRoute::Schedule(profile) => profile
-            .time_routes
-            .iter()
-            .map(|route| &route.model)
-            .chain([&profile.final_model])
-            .collect::<Vec<_>>(),
+        ModelRoute::Fusion(profile)
+        | ModelRoute::Schedule(profile)
+        | ModelRoute::Coordinator(profile) => profile.model_references(),
         ModelRoute::Failover(route) => route.models().collect::<Vec<_>>(),
     };
     let mut missing = Vec::new();
@@ -171,6 +175,7 @@ fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec
         .find(|provider| provider.definition().is_default_account_binding());
     for reference in references {
         let available = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+            Some(_) if default.is_none() && matches!(route, ModelRoute::Coordinator(_)) => false,
             Some(model) => default.is_none_or(|provider| {
                 crate::config::validate_official_model_selection(provider.definition(), model)
                     .is_ok()
@@ -352,7 +357,9 @@ fn upsert_route(config: &mut StoredGatewayConfig, route: ModelRoute, replace_mod
     let model = route.model();
     let previous = replace_model.unwrap_or(&model);
     match route {
-        ModelRoute::Fusion(profile) | ModelRoute::Schedule(profile) => {
+        ModelRoute::Fusion(profile)
+        | ModelRoute::Schedule(profile)
+        | ModelRoute::Coordinator(profile) => {
             config
                 .failover_routes
                 .retain(|route| route.entry_model() != previous);

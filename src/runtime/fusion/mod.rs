@@ -19,6 +19,7 @@ use self::tools::PanelToolExecutor;
 
 mod analysis;
 mod cli_runner;
+mod coordinator;
 mod engine;
 mod prompts;
 mod render;

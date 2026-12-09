@@ -16,6 +16,7 @@ pub enum FusionMode {
     #[default]
     Orchestration,
     TimeRotation,
+    Coordinator,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -62,8 +63,12 @@ pub struct FusionProfile {
     pub mode: FusionMode,
     #[serde(default)]
     pub time_routes: Vec<FusionTimeRoute>,
+    #[serde(default)]
     pub panel_models: Vec<String>,
+    #[serde(default)]
     pub judge_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub planner_model: String,
     pub final_model: String,
     #[serde(default = "default_min_successful")]
     pub min_successful: usize,
@@ -96,6 +101,27 @@ impl FusionProfile {
         match self.mode {
             FusionMode::Orchestration => self.validate_orchestration(id),
             FusionMode::TimeRotation => self.validate_time_rotation(id),
+            FusionMode::Coordinator => {
+                validate_model_reference(id, &self.planner_model)?;
+                validate_model_reference(id, &self.final_model)
+            }
+        }
+    }
+
+    pub(crate) fn model_references(&self) -> Vec<&String> {
+        match self.mode {
+            FusionMode::Orchestration => self
+                .panel_models
+                .iter()
+                .chain([&self.judge_model, &self.final_model])
+                .collect(),
+            FusionMode::TimeRotation => self
+                .time_routes
+                .iter()
+                .map(|route| &route.model)
+                .chain([&self.final_model])
+                .collect(),
+            FusionMode::Coordinator => vec![&self.planner_model, &self.final_model],
         }
     }
 
@@ -200,25 +226,18 @@ pub fn validate_fusion_model_references(
         .iter()
         .find(|provider| provider.definition().is_default_account_binding());
     for profile in profiles {
-        let references = match profile.mode {
-            FusionMode::Orchestration => profile
-                .panel_models
-                .iter()
-                .chain([&profile.judge_model, &profile.final_model])
-                .collect::<Vec<_>>(),
-            FusionMode::TimeRotation => profile
-                .time_routes
-                .iter()
-                .map(|route| &route.model)
-                .chain([&profile.final_model])
-                .collect::<Vec<_>>(),
-        };
-        for reference in references {
+        for reference in profile.model_references() {
             if let Some(official_model) = reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
                 anyhow::ensure!(
                     !official_model.trim().is_empty(),
                     "fusion profile {} contains an empty official model reference",
                     profile.id
+                );
+                anyhow::ensure!(
+                    profile.mode != FusionMode::Coordinator || default.is_some(),
+                    "coordinator profile {} requires a configured default account for {}",
+                    profile.id,
+                    reference
                 );
                 if let Some(provider) = default {
                     super::validate_official_model_selection(

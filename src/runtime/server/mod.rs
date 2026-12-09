@@ -21,7 +21,7 @@ use crate::benchmark::{BenchmarkSnapshotResponse, ModelBenchmarkManager, StartBe
 use crate::config::GatewayConfig;
 use crate::config::validate_fusion_profiles;
 use crate::error::GatewayError;
-use crate::fusion::{FusionEngine, should_fuse_turn};
+use crate::fusion::FusionEngine;
 use crate::gateway::{CacheShapeTracker, ProviderTokenUsage, RequestPlan, ResolvedModelRoute};
 use crate::images::ImageRouteRegistry;
 use crate::protocol::ResponseStream;

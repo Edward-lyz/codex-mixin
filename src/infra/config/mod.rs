@@ -263,6 +263,10 @@ impl GatewayConfig {
                     profile.judge_model,
                     profile.final_model
                 ),
+                FusionMode::Coordinator => format!(
+                    "Text planning by {}, execution by {}",
+                    profile.planner_model, profile.final_model
+                ),
                 FusionMode::TimeRotation => format!(
                     "Fusion time rotation: {} scheduled ranges, defaulting to {}",
                     profile.time_routes.len(),

@@ -99,14 +99,17 @@ async fn stream_fusion_responses(
         .find(|profile| profile.id == profile_id)
         .ok_or_else(|| GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}")))?
         .clone();
-    if should_fuse_turn(&body) {
-        Ok(FusionEngine::new(state.gateway.as_ref(), &profile)
-            .with_headers(headers.clone())
-            .stream_with_routing(body, provider_routing))
+    if profile.mode == crate::config::FusionMode::Coordinator && body["stream"] != true {
+        return Err(GatewayError::BadRequest(
+            "Coordinator route requires stream=true".into(),
+        ));
+    }
+    let engine = FusionEngine::new(state.gateway.as_ref(), &profile).with_headers(headers.clone());
+    if engine.plans_turn(&body) {
+        Ok(engine.stream_with_routing(body, provider_routing))
     } else {
         body["stream"] = Value::Bool(true);
-        FusionEngine::new(state.gateway.as_ref(), &profile)
-            .with_headers(headers.clone())
+        engine
             .stream_final_continuation(body, provider_routing.as_ref())
             .await
     }

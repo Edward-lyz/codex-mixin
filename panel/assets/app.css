@@ -1376,7 +1376,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   box-shadow: inset 0 0 0 0.5px var(--accent-24);
 }
 .route-glyph.is-large::before { width: 22px; height: 22px; }
-.route-glyph-fusion { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2v2.4c0 2.3 1.8 3.5 4.5 4.6M12.5 2v2.4c0 2.3-1.8 3.5-4.5 4.6V14'/%3E%3Cpath d='m5.8 11.8 2.2 2.2 2.2-2.2'/%3E%3C/svg%3E"); }
+.route-glyph-coordinator, .route-glyph-fusion { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2v2.4c0 2.3 1.8 3.5 4.5 4.6M12.5 2v2.4c0 2.3-1.8 3.5-4.5 4.6V14'/%3E%3Cpath d='m5.8 11.8 2.2 2.2 2.2-2.2'/%3E%3C/svg%3E"); }
 .route-glyph-schedule { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1'/%3E%3Cpath d='M8 4.6V8l2.4 1.6'/%3E%3C/svg%3E"); }
 .route-glyph-failover { --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 4.6h11.2M4.4 4.6v4.2a2.8 2.8 0 0 0 2.8 2.8h6'/%3E%3Cpath d='m11.2 2.4 2.2 2.2-2.2 2.2M11.2 9.4l2.2 2.2-2.2 2.2'/%3E%3C/svg%3E"); }
 .svc-row.is-selected .route-glyph { background: color-mix(in oklab, var(--on-accent) 22%, transparent); }

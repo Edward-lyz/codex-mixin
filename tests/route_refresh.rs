@@ -221,6 +221,7 @@ async fn failover_route_is_disabled_when_a_fallback_disappears() {
 fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "panel-route".to_owned(),
+        planner_model: String::new(),
         mode: FusionMode::Orchestration,
         time_routes: Vec::new(),
         panel_models: vec!["panel-openrouter".to_owned(), MISSING_MODEL.to_owned()],
@@ -278,4 +279,80 @@ async fn spawn_models_upstream(models: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     address
+}
+
+#[tokio::test]
+async fn coordinator_cli_saves_named_models_and_refuses_missing_and_recursive_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.json");
+    let mut provider = ProviderPreset::OpenRouter.create("openrouter", "fixture-key");
+    provider.cached_models = provider_models(&["plan", "answer"]);
+    provider.selected_models = vec!["plan".into(), "answer".into()];
+    save_stored_config_to_path(
+        &path,
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let route = json!({"kind":"coordinator","id":"duo","planner_model":"plan-openrouter","final_model":"answer-openrouter"});
+    let set = run_cli(
+        dir.path(),
+        &path,
+        &[
+            "--no-tui",
+            "route",
+            "set",
+            "--route-json",
+            &route.to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    for bad in [
+        "",
+        "auto/duo",
+        "absent-openrouter",
+        "official:no-bound-account",
+    ] {
+        let mut changed = route.clone();
+        changed["planner_model"] = json!(bad);
+        let set = run_cli(
+            dir.path(),
+            &path,
+            &[
+                "--no-tui",
+                "route",
+                "set",
+                "--route-json",
+                &changed.to_string(),
+            ],
+        )
+        .await;
+        assert!(!set.status.success(), "accepted {bad}");
+    }
+    let get = run_cli(
+        dir.path(),
+        &path,
+        &["--no-tui", "route", "get", "--model", "auto/duo", "--json"],
+    )
+    .await;
+    let got: Value = serde_json::from_slice(&get.stdout).unwrap();
+    assert_eq!(got["route"]["kind"], "coordinator");
+    assert_eq!(got["route"]["planner_model"], "plan-openrouter");
+    assert_eq!(got["route"]["final_model"], "answer-openrouter");
+    let disable = run_cli(
+        dir.path(),
+        &path,
+        &["--no-tui", "route", "disable", "--model", "auto/duo"],
+    )
+    .await;
+    assert!(disable.status.success());
+    let got = load_stored_config_from_path(&path).unwrap().unwrap();
+    assert_eq!(got.disabled_routes, ["auto/duo"]);
 }

@@ -9,7 +9,7 @@ use super::super::AppState;
 use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
-use crate::fusion::{FusionEngine, should_fuse_turn};
+use crate::fusion::FusionEngine;
 use crate::gateway::{RequestPlan, ResolvedModelRoute};
 use crate::protocol::convert::collaboration;
 use crate::protocol::sse::SseDecoder;
@@ -113,12 +113,16 @@ pub(super) async fn run_custom_ws_request(
         .await
         .map(Some);
     }
+    let chained = body
+        .get("previous_response_id")
+        .is_some_and(Value::is_string);
     strip_custom_websocket_envelope(body, keep_chained_id);
     proxy_custom_responses_ws(
         context.state,
         context.headers,
         context.client_sender,
         body.take(),
+        chained,
     )
     .await
 }
@@ -178,6 +182,7 @@ async fn proxy_custom_responses_ws(
     headers: &HeaderMap,
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
     mut body: Value,
+    chained: bool,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
     let requested_model = body
         .get("model")
@@ -232,21 +237,22 @@ async fn proxy_custom_responses_ws(
                 .find(|profile| profile.id == *profile_id)
                 .ok_or_else(|| anyhow::anyhow!("unknown fusion profile: {profile_id}"))?
                 .clone();
-            if should_fuse_turn(&body) {
+            let engine =
+                FusionEngine::new(state.gateway.as_ref(), &profile).with_headers(headers.clone());
+            body["stream"] = Value::Bool(true); // response.create on a WebSocket always streams.
+            if !(chained && profile.mode == crate::config::FusionMode::Coordinator)
+                && engine.plans_turn(&body)
+            {
                 preserved_history = Some(
                     body.get("input")
                         .and_then(Value::as_array)
                         .cloned()
                         .expect("validated custom request input"),
                 );
-                let stream = FusionEngine::new(state.gateway.as_ref(), &profile)
-                    .with_headers(headers.clone())
-                    .stream_with_routing(body, provider_routing);
+                let stream = engine.stream_with_routing(body, provider_routing);
                 (stream, None)
             } else {
-                body["stream"] = Value::Bool(true);
-                let (stream, body) = FusionEngine::new(state.gateway.as_ref(), &profile)
-                    .with_headers(headers.clone())
+                let (stream, body) = engine
                     .stream_final_continuation_and_body(body, provider_routing.as_ref())
                     .await?;
                 (stream, Some(body))

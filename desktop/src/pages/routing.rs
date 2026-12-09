@@ -46,6 +46,7 @@ const DAY_MINUTES: u64 = 24 * 60;
 enum Kind {
     Failover,
     Fusion,
+    Coordinator,
     Schedule,
 }
 
@@ -53,6 +54,7 @@ impl Kind {
     fn parse(value: &str) -> Self {
         match value {
             "fusion" => Kind::Fusion,
+            "coordinator" => Kind::Coordinator,
             "schedule" => Kind::Schedule,
             _ => Kind::Failover,
         }
@@ -62,6 +64,7 @@ impl Kind {
         match self {
             Kind::Failover => "failover",
             Kind::Fusion => "fusion",
+            Kind::Coordinator => "coordinator",
             Kind::Schedule => "schedule",
         }
     }
@@ -70,6 +73,7 @@ impl Kind {
         match self {
             Kind::Failover => tr!("routing.kind.failover"),
             Kind::Fusion => tr!("routing.kind.fusion"),
+            Kind::Coordinator => tr!("routing.kind.coordinator"),
             Kind::Schedule => tr!("routing.kind.schedule"),
         }
     }
@@ -78,6 +82,7 @@ impl Kind {
         match self {
             Kind::Failover => IconName::Shield,
             Kind::Fusion => IconName::Layers,
+            Kind::Coordinator => IconName::Route,
             Kind::Schedule => IconName::Clock,
         }
     }
@@ -333,6 +338,10 @@ impl RoutingPage {
             Kind::Failover => (
                 String::new(),
                 json!({ "source": first, "fallbacks": [second] }),
+            ),
+            Kind::Coordinator => (
+                "coordinator".to_owned(),
+                json!({ "id": "coordinator", "planner_model": first, "final_model": second }),
             ),
             Kind::Fusion => (
                 "fusion".to_owned(),
@@ -718,9 +727,16 @@ impl RoutingPage {
                                     .dropdown_menu_with_anchor(
                                         Anchor::TopRight,
                                         move |menu, _, _| {
-                                            [Kind::Failover, Kind::Fusion, Kind::Schedule]
-                                                .into_iter()
-                                                .fold(menu, |menu, kind| {
+                                            [
+                                                Kind::Failover,
+                                                Kind::Fusion,
+                                                Kind::Schedule,
+                                                Kind::Coordinator,
+                                            ]
+                                            .into_iter()
+                                            .fold(
+                                                menu,
+                                                |menu, kind| {
                                                     let view = view.clone();
                                                     menu.item(
                                                         PopupMenuItem::new(kind.title())
@@ -732,7 +748,8 @@ impl RoutingPage {
                                                                 .ok();
                                                             }),
                                                     )
-                                                })
+                                                },
+                                            )
                                         },
                                     ),
                             )
@@ -1452,6 +1469,26 @@ impl RoutingPage {
         );
         let body = match kind {
             Kind::Failover => self.render_failover(draft, window, cx),
+            Kind::Coordinator => v_flex()
+                .gap_3()
+                .child(t!("routing.kind.coordinator_detail"))
+                .child(t!("routing.planner"))
+                .child(self.model_picker(
+                    "coordinator-planner",
+                    draft.text("planner_model"),
+                    window,
+                    cx,
+                    |draft, model| draft.set("planner_model", json!(model)),
+                ))
+                .child(t!("routing.executor"))
+                .child(self.model_picker(
+                    "coordinator-executor",
+                    draft.text("final_model"),
+                    window,
+                    cx,
+                    |draft, model| draft.set("final_model", json!(model)),
+                ))
+                .into_any_element(),
             Kind::Fusion => self.render_fusion(draft, window, cx),
             Kind::Schedule => self.render_schedule(draft, window, cx),
         };
@@ -1555,6 +1592,15 @@ impl Render for RoutingPage {
                 // The start page: one card per route type, each showing how
                 // the route sends a request and creating a draft on click.
                 let cards = [
+                    (
+                        Kind::Coordinator,
+                        tr!("routing.kind.coordinator_detail"),
+                        [
+                            tr!("routing.planner"),
+                            tr!("routing.plan_note"),
+                            tr!("routing.executor"),
+                        ],
+                    ),
                     (
                         Kind::Fusion,
                         tr!("routing.kind.fusion_detail"),

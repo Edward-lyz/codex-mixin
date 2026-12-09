@@ -2618,6 +2618,7 @@ const MAX_PANELS = 8;
 const MAX_FALLBACKS = 4;
 const MAX_SLOTS = 24;
 const ROUTE_KINDS = {
+  coordinator: { title: t("规划与执行"), description: t("只在选择此路由时，将本轮文本发给规划模型，再将原请求和计划发给执行模型。两个模型可以来自不同供应商；可能产生两次费用。工具续调由执行模型处理。") },
   fusion: { title: t("融合"), description: t("每个新用户轮次先由 Panel 模型并行给出意见，Judge 对比汇总，再由 Final 模型修改和回复；同一轮内的工具续调直接交给 Final 模型。") },
   schedule: { title: t("定时"), description: t("按本机当前时间选择模型。开始时间包含、结束时间不包含；结束早于开始表示跨午夜，时段不能重叠。") },
   failover: { title: t("故障转移"), description: t("原模型在输出内容前报任何错误，或 30 秒内没有输出时，按顺序改用备用模型；最后一个模型不设超时，它的错误会直接返回。") },
@@ -2660,6 +2661,7 @@ function activeScheduleModel(route) {
 }
 
 function routeSummary(route) {
+  if (route.kind === "coordinator") return [route.planner_model, route.final_model].map(routeModelName).join(" → ");
   if (route.kind === "fusion") return t("{0} 个 Panel → Judge {1} → Final {2}", (route.panel_models || []).length, routeModelName(route.judge_model), routeModelName(route.final_model));
   if (route.kind === "schedule") return t("当前 {0} · {1} 个时段", routeModelName(activeScheduleModel(route)), (route.time_routes || []).length);
   return [route.source, ...(route.fallbacks || [])].map(routeModelName).join(" → ");
@@ -2670,6 +2672,7 @@ const routeTitle = (route) => (route.kind === "failover" && !route.id ? routeMod
 function routeCaption(route) {
   const kind = ROUTE_KINDS[route.kind].title;
   if (route.enabled === false) return t("{0} · 已停用", kind);
+  if (route.kind === "coordinator") return kind;
   if (route.kind === "fusion") return t("{0} · {1} 个模型", kind, new Set([...(route.panel_models || []), route.judge_model, route.final_model]).size);
   if (route.kind === "schedule") return t("{0} · 现在 {1}", kind, routeModelName(activeScheduleModel(route)));
   return t("{0} · {1} 个备用", kind, (route.fallbacks || []).length);
@@ -2721,7 +2724,11 @@ function uniqueRouteName(stem, models) {
 // A draft is a working copy of the route plus the entry model it replaces.
 function newDraft(kind, template, ids, models) {
   const route = template ? structuredClone(template) : { kind };
-  if (kind === "fusion") {
+  if (kind === "coordinator") {
+    route.planner_model ||= ids[0];
+    route.final_model ||= ids[1] || ids[0];
+    route.id = uniqueRouteName(route.id || "coordinator", models);
+  } else if (kind === "fusion") {
     route.panel_models ||= ids.slice(0, 3);
     route.judge_model ||= ids[0];
     route.final_model ||= ids[1] || ids[0];
@@ -2965,7 +2972,9 @@ function routePayload(draft, models) {
   if (name.includes("/")) throw new Error(t("名称不能包含 /。"));
   if (draft.kind !== "failover" && !name) throw new Error(t("名称不能为空。"));
   if (name) route.id = name; else delete route.id;
-  if (draft.kind === "fusion") {
+  if (draft.kind === "coordinator") {
+    if (!route.planner_model || !route.final_model) throw new Error(t("请选择规划模型和执行模型。"));
+  } else if (draft.kind === "fusion") {
     const panels = route.panel_models || [];
     if (panels.length < 1 || panels.length > MAX_PANELS) throw new Error(t("请选择 1–8 个 Panel 模型。"));
     const minimum = route.min_successful ?? 1;
@@ -3036,7 +3045,10 @@ function routeEditor(draft) {
     "-",
     { label: t("删除路由…"), run: () => routeAction("route_delete", saved.model, { ok: t("模型路由已删除"), confirm: [t("删除模型路由？"), t("将删除 {0}，并立即应用到网关。此操作不可撤销。", saved.model), t("删除")] }) },
   ]) : null;
-  const flow = draft.kind === "fusion" ? fusionFlow(route) : draft.kind === "schedule" ? scheduleFlow(route) : failoverFlow(route);
+  const flow = draft.kind === "coordinator" ? h("div", { class: "route-flow" },
+    stageHead(t("规划模型")), modelNode(route.planner_model, t("规划模型"), (id) => changeDraft((d) => { d.planner_model = id; })),
+    stageHead(t("执行模型")), modelNode(route.final_model, t("执行模型"), (id) => changeDraft((d) => { d.final_model = id; })))
+    : draft.kind === "fusion" ? fusionFlow(route) : draft.kind === "schedule" ? scheduleFlow(route) : failoverFlow(route);
   const save = h("button", { class: "btn btn-primary", type: "button", "data-action": "", text: t("保存并应用"), disabled: state.busy || !draft.dirty });
   save.addEventListener("click", () => saveRoute(save));
   const status = h("span", {

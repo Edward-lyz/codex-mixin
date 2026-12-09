@@ -383,6 +383,7 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
     config.fusion_profiles = vec![FusionProfile {
         id: "mixed".to_owned(),
         mode: Default::default(),
+        planner_model: String::new(),
         time_routes: Vec::new(),
         panel_models: vec![
             "official:gpt-5.6-sol".to_owned(),

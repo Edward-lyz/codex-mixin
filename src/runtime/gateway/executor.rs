@@ -563,6 +563,17 @@ impl GatewayExecutor {
         }
     }
 
+    /// One explicitly selected model, without applying a second virtual route.
+    /// The coordinator uses this for its isolated planner and pinned executor.
+    pub(crate) async fn stream_selected(
+        &self,
+        mut plan: RequestPlan,
+        headers: &HeaderMap,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        let body = std::mem::take(&mut plan.body);
+        self.dispatch_round(&plan, body, headers).await
+    }
+
     async fn dispatch_round(
         &self,
         plan: &RequestPlan,

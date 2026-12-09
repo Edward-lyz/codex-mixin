@@ -16,6 +16,8 @@ mod compression;
 mod context;
 #[path = "gateway_http/conversion.rs"]
 mod conversion;
+#[path = "gateway_http/coordinator.rs"]
+mod coordinator;
 #[path = "gateway_http/corpus.rs"]
 mod corpus;
 #[path = "gateway_http/fusion.rs"]
@@ -2113,6 +2115,7 @@ fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "default".to_owned(),
         mode: Default::default(),
+        planner_model: String::new(),
         time_routes: Vec::new(),
         panel_models: vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()],
         judge_model: "judge-custom".to_owned(),

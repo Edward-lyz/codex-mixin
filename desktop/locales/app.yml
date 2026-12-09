@@ -1211,6 +1211,21 @@ routing.kind.failover:
 routing.kind.failover_detail:
   en: "Retry a failed request on fallback models"
   zh-CN: "失败请求自动转给备用模型"
+routing.kind.coordinator:
+  en: "Plan and execute"
+  zh-CN: "规划与执行"
+routing.kind.coordinator_detail:
+  en: "Shares the current text with the planner, then the request and plan with the executor. These may be different providers and both may charge."
+  zh-CN: "本轮文本会发给规划模型，原请求和计划会发给执行模型。两者可能属于不同供应商，可能分别计费。"
+routing.planner:
+  en: "Planner"
+  zh-CN: "规划模型"
+routing.executor:
+  en: "Executor"
+  zh-CN: "执行模型"
+routing.plan_note:
+  en: "Work plan"
+  zh-CN: "工作计划"
 routing.kind.fusion:
   en: "Fusion"
   zh-CN: "多模型融合"
