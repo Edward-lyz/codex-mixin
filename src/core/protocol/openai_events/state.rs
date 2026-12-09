@@ -184,12 +184,38 @@ impl MapperState {
         Some(self.incomplete_chat(reason))
     }
 
+    /// EOF is not a successful empty answer: ignore synthetic response-start
+    /// metadata unless the provider produced content or signalled completion.
+    pub(super) fn has_output(&self) -> bool {
+        !self.output.is_empty()
+            || self
+                .current_text
+                .as_ref()
+                .is_some_and(|block| !block.text.is_empty())
+            || self
+                .chat_reasoning
+                .as_ref()
+                .is_some_and(|block| !block.text.is_empty())
+            || self
+                .thinking
+                .values()
+                .any(|block| !block.thinking.is_empty())
+    }
+
     pub(super) fn emit_failed(&mut self, message: impl Into<String>) -> Option<Bytes> {
-        if self.is_terminal() {
-            return None;
+        self.emit_error_fields(json!({"message":message.into()}))
+    }
+
+    pub(super) fn emit_upstream_error(&mut self, error: &Value, fallback: &str) -> Option<Bytes> {
+        let mut fields =
+            json!({"message":error.get("message").and_then(Value::as_str).unwrap_or(fallback)});
+        if let Some(quota) = crate::error::QuotaExhaustion::from_error(error) {
+            fields["code"] = json!("quota_exhausted");
+            if let Some(reset) = quota.resets_at {
+                fields["resets_at"] = json!(reset);
+            }
         }
-        self.phase = ResponsePhase::Failed;
-        Some(self.failed_event(message))
+        self.emit_error_fields(fields)
     }
 
     /// Close all open Anthropic-style items and emit a single terminal event
@@ -305,17 +331,18 @@ impl MapperState {
         response
     }
 
-    pub(super) fn failed_event(&self, message: impl Into<String>) -> Bytes {
-        let message = message.into();
-        tracing::warn!(error = %message, "upstream response stream failed");
-        let error = json!({"message":message});
+    fn emit_error_fields(&mut self, error: Value) -> Option<Bytes> {
+        if self.is_terminal() {
+            return None;
+        }
+        self.phase = ResponsePhase::Failed;
+        tracing::warn!(error = %error["message"], "upstream response stream failed");
         let mut response = self.response_base("failed");
         response["error"] = error.clone();
-        encode_event(
+        Some(encode_raw_event(
             "response.failed",
-            &json!({"type":"response.failed","response":response,"error":error}),
-        )
-        .unwrap()
+            &json!({"type":"response.failed","response":response,"error":error}).to_string(),
+        ))
     }
 
     pub(super) fn start_text(&mut self) -> Vec<Bytes> {

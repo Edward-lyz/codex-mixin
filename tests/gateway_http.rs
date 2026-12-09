@@ -28,6 +28,8 @@ mod official;
 mod payload_and_failover;
 #[path = "gateway_http/providers.rs"]
 mod providers;
+#[path = "gateway_http/quota_failover.rs"]
+mod quota_failover;
 #[path = "gateway_http/websocket.rs"]
 mod websocket;
 

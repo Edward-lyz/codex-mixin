@@ -555,6 +555,7 @@ async fn stream_anthropic_messages(
             body: error_body,
             content_type,
             context,
+            retry_at,
         }) if defaulted && status.is_client_error() => {
             if let Some(limit) =
                 super::output_limit::output_limit_from_error(&error_body, requested)
@@ -577,6 +578,7 @@ async fn stream_anthropic_messages(
                     body: error_body,
                     content_type,
                     context,
+                    retry_at,
                 });
             }
         }
@@ -780,6 +782,7 @@ async fn stream_openai_responses(
                 status: reqwest::StatusCode::BAD_REQUEST,
                 body: error_text,
                 content_type,
+                retry_at: None,
                 context: format!("provider {} responses endpoint", provider.id()),
             })
         } else {

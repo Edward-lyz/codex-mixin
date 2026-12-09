@@ -6,6 +6,7 @@ mod compaction;
 mod context_loop;
 mod executor;
 mod failover;
+mod failover_quota;
 mod output_limit;
 mod plan;
 mod provider;

@@ -147,11 +147,7 @@ where
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
                     }
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Gemini upstream returned an error");
-                    if let Some(failed) = state.emit_failed(message) {
+                    if let Some(failed) = state.emit_upstream_error(error, "Gemini upstream returned an error") {
                         yield Ok(failed);
                     }
                     return;

@@ -56,11 +56,7 @@ where
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
                     }
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("OpenAI Chat upstream returned an error");
-                    if let Some(failed) = state.emit_failed(message) {
+                    if let Some(failed) = state.emit_upstream_error(error, "OpenAI Chat upstream returned an error") {
                         yield Ok(failed);
                     }
                     return;
@@ -143,7 +139,7 @@ where
                 yield Ok(combined);
             }
         }
-        if !decoder.remaining().is_empty() || !finished && !state.tools.is_empty() {
+        if !decoder.remaining().is_empty() || !finished && (!state.tools.is_empty() || !state.has_output()) {
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
             if let Some(failed) = state.emit_failed("Chat stream ended before tool calls or SSE data finished") {
                 yield Ok(failed);

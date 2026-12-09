@@ -45,6 +45,7 @@ pub(crate) struct GatewayExecutor {
     pub(crate) upstream: Arc<UpstreamAccess>,
     pub(crate) cache_shapes: Arc<CacheShapeTracker>,
     pub(crate) warmup: Arc<super::warmup::WarmupManager>,
+    route_quotas: Arc<[Arc<super::failover_quota::RouteQuota>]>,
     pub(crate) output_limits: Arc<super::output_limit::OutputLimitMemory>,
     web_search_capabilities: WebSearchCapabilities,
     image_routes: ImageRouteRegistry,
@@ -85,6 +86,11 @@ impl GatewayExecutor {
             web_search_capabilities.clone(),
         ));
         Self {
+            route_quotas: config
+                .failover_routes
+                .iter()
+                .map(|_| Arc::default())
+                .collect(),
             config,
             providers,
             upstream,
@@ -463,7 +469,7 @@ impl GatewayExecutor {
                 .or_else(|| plan.body["model"].as_str()),
         );
         let mut body = std::mem::take(&mut plan.body);
-        let Some(route) = route else {
+        let Some((route_index, route)) = route else {
             let body = prepare_body(body, &plan.target).await?;
             return self.dispatch_round(plan, body, headers).await;
         };
@@ -490,24 +496,47 @@ impl GatewayExecutor {
                 plan.target.provider_id, plan.target.upstream_model_id
             ));
             return self
-                .try_fallbacks(route, &original, plan, headers, health_error)
+                .try_fallbacks(route, &original, plan, headers, health_error, None)
                 .await;
         }
+        let quota = if last {
+            None
+        } else {
+            let Some(primary) = self.route_quotas[route_index].admit() else {
+                let held = GatewayError::Upstream(
+                    "primary quota cooldown or recovery probe in progress".to_owned(),
+                );
+                return self
+                    .try_fallbacks(route, &original, plan, headers, held, None)
+                    .await;
+            };
+            Some(primary)
+        };
         let primary = match prepare_body(body, &plan.target).await {
             Ok(body) => self.dispatch_round(plan, body, headers).await,
             Err(error) => Err(error),
         };
         let error = match super::failover::settle(primary, last).await {
             Ok(served) => {
+                if let Some(primary) = quota {
+                    primary.finish(None);
+                }
                 super::failover::record(route.entry_model(), Some(route.source.clone()), None)
                     .await;
                 return Ok(served);
             }
             Err(error) if !last => error,
-            Err(error) => return Err(error),
+            Err(error) => return Err(*error.cause),
         };
-        self.try_fallbacks(route, &original, plan, headers, error)
-            .await
+        self.try_fallbacks(
+            route,
+            &original,
+            plan,
+            headers,
+            *error.cause,
+            quota.zip(error.retry),
+        )
+        .await
     }
 
     /// Try each fallback in order after the source model failed with
@@ -519,6 +548,7 @@ impl GatewayExecutor {
         plan: &RequestPlan,
         headers: &HeaderMap,
         primary_error: GatewayError,
+        pending: Option<(super::failover_quota::Primary, std::time::Instant)>,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let mut failed_models = vec![route.source.clone()];
         let mut error = primary_error;
@@ -536,7 +566,7 @@ impl GatewayExecutor {
                 source = route.source,
                 failed,
                 fallback,
-                error = %error,
+                error = %super::failover::reason(&error),
                 "model failover"
             );
             let attempt = match super::failover::fallback_plan(
@@ -558,18 +588,24 @@ impl GatewayExecutor {
             match super::failover::settle(attempt, last).await {
                 Ok((stream, body)) => {
                     record_switch(&failed_models, Some(fallback)).await;
+                    let stream = match pending {
+                        Some((primary, until)) => {
+                            super::failover::on_fallback_answer(stream, primary, until)
+                        }
+                        None => stream,
+                    };
                     let stream =
                         super::failover::announce(stream, &route.source, fallback, &error)?;
                     return Ok((stream, body));
                 }
                 Err(next) if !last => {
-                    error = next;
+                    error = *next.cause;
                     failed_models.push(fallback.clone());
                 }
                 Err(next) => {
                     failed_models.push(fallback.clone());
                     record_switch(&failed_models, None).await;
-                    return Err(next);
+                    return Err(*next.cause);
                 }
             }
         }

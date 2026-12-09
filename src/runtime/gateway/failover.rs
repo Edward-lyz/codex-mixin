@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -19,13 +19,16 @@ use super::{GatewayExecutor, RequestPlan, ResolvedModelRoute};
 use crate::config::{
     FailoverActivity, FailoverRoute, FailoverSwitch, load_failover_activity, save_failover_activity,
 };
-use crate::error::GatewayError;
+use crate::error::{GatewayError, QuotaExhaustion};
 use crate::protocol::ResponseStream;
 use crate::protocol::sse::{SseDecoder, encode_event};
 
 /// How long a non-final model may take to produce its first output.
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
+const DEFAULT_QUOTA_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const MAX_QUOTA_COOLDOWN: Duration = Duration::from_secs(31 * 24 * 3600);
+const MAX_WITNESS_FRAME_BYTES: usize = 1024 * 1024;
 const STATUS_ITEM_ID: &str = "failover_status";
 
 pub(super) fn route_for<'a>(
@@ -34,7 +37,7 @@ pub(super) fn route_for<'a>(
     provider_id: &str,
     upstream_model_id: &str,
     requested: Option<&str>,
-) -> Option<&'a FailoverRoute> {
+) -> Option<(usize, &'a FailoverRoute)> {
     if routes.is_empty() {
         return None;
     }
@@ -43,9 +46,12 @@ pub(super) fn route_for<'a>(
             .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
             .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
     }) {
-        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+        return routes
+            .iter()
+            .enumerate()
+            .find(|(_, route)| route.id.as_deref() == Some(id));
     }
-    routes.iter().find(|route| {
+    routes.iter().enumerate().find(|(_, route)| {
         route.id.is_none()
             && matches!(
                 executor.resolve_model_reference(&route.source),
@@ -55,13 +61,133 @@ pub(super) fn route_for<'a>(
     })
 }
 
+pub(super) struct FailedAttempt {
+    pub(super) cause: Box<GatewayError>,
+    pub(super) retry: Option<Instant>,
+}
+
+impl FailedAttempt {
+    fn new(
+        cause: GatewayError,
+        quota: Option<QuotaExhaustion>,
+        retry_at: Option<SystemTime>,
+    ) -> Self {
+        let retry = quota.map(|quota| {
+            let wall_time = quota
+                .resets_at
+                .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
+                .or(retry_at);
+            let delay = wall_time.map_or(DEFAULT_QUOTA_COOLDOWN, |at| {
+                at.duration_since(SystemTime::now())
+                    .unwrap_or_default()
+                    .min(MAX_QUOTA_COOLDOWN)
+            });
+            Instant::now() + delay
+        });
+        Self {
+            cause: Box::new(cause),
+            retry,
+        }
+    }
+}
+
+impl From<GatewayError> for FailedAttempt {
+    fn from(cause: GatewayError) -> Self {
+        if let GatewayError::UpstreamStatus {
+            status,
+            body,
+            retry_at,
+            ..
+        } = &cause
+            && matches!(status.as_u16(), 402 | 403 | 429)
+        {
+            let quota = match serde_json::from_str::<Value>(body) {
+                Ok(value) => QuotaExhaustion::from_error(value.get("error").unwrap_or(&value)),
+                Err(_) => QuotaExhaustion::explicit_message(body)
+                    .then_some(QuotaExhaustion { resets_at: None }),
+            };
+            let retry_at = *retry_at;
+            return Self::new(cause, quota, retry_at);
+        }
+        Self {
+            cause: Box::new(cause),
+            retry: None,
+        }
+    }
+}
+
+enum FirstEvent {
+    Answer,
+    Incomplete,
+    Failed(FailedAttempt),
+}
+
+fn first_event(value: &Value) -> Option<FirstEvent> {
+    if let Some(message) = super::cache_shape::stream_failure(value) {
+        let quota = QuotaExhaustion::from_error(
+            value
+                .pointer("/response/error")
+                .or_else(|| value.get("error"))
+                .unwrap_or(value),
+        );
+        return Some(FirstEvent::Failed(FailedAttempt::new(
+            GatewayError::Upstream(if quota.is_some() {
+                "quota exhausted".to_owned()
+            } else {
+                message
+            }),
+            quota,
+            None,
+        )));
+    }
+    match value.get("type").and_then(Value::as_str) {
+        Some("response.completed") => Some(FirstEvent::Answer),
+        Some("response.incomplete") => Some(FirstEvent::Incomplete),
+        _ if super::cache_shape::contains_output_delta(value) => Some(FirstEvent::Answer),
+        _ => None,
+    }
+}
+
+/// The final model is deliberately not settled before returning to the client.
+/// Observe actual fallback bytes (before the synthetic switch announcement),
+/// relinquishing the pending hold on failure, early EOF or cancellation.
+pub(super) fn on_fallback_answer(
+    stream: ResponseStream,
+    primary: super::failover_quota::Primary,
+    until: Instant,
+) -> ResponseStream {
+    let mut watch = Some((primary, SseDecoder::default()));
+    stream
+        .map(move |item| {
+            let Ok(ref bytes) = item;
+            if let Some((primary, decoder)) = &mut watch {
+                // Observation must never make a large or malformed frame block delivery.
+                if decoder.remaining().len().saturating_add(bytes.len()) > MAX_WITNESS_FRAME_BYTES {
+                    watch = None;
+                } else if let Some(event) = decoder
+                    .push(bytes)
+                    .into_iter()
+                    .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+                    .find_map(|value| first_event(&value))
+                {
+                    if matches!(event, FirstEvent::Answer) {
+                        primary.finish(Some(until));
+                    }
+                    watch = None;
+                }
+            }
+            item
+        })
+        .boxed()
+}
+
 /// Settle one attempt. The last model passes through as is; earlier models
 /// must produce output (or finish) within `FIRST_OUTPUT_TIMEOUT` without an
 /// error, otherwise the attempt fails so the next model is tried.
 pub(super) async fn settle(
     attempt: Result<(ResponseStream, Value), GatewayError>,
     last: bool,
-) -> Result<(ResponseStream, Value), GatewayError> {
+) -> Result<(ResponseStream, Value), FailedAttempt> {
     let (stream, body) = attempt?;
     if last {
         return Ok((stream, body));
@@ -71,7 +197,7 @@ pub(super) async fn settle(
 
 /// Wait for the first output delta, a terminal event, or a stream failure,
 /// then replay the buffered bytes ahead of the rest of the stream.
-async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, GatewayError> {
+async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, FailedAttempt> {
     let mut seen: Vec<Bytes> = Vec::new();
     let wait = async {
         let mut decoder = SseDecoder::default();
@@ -86,19 +212,14 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
                 let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
                     continue;
                 };
-                if let Some(message) = super::cache_shape::stream_failure(&value) {
-                    return Err(GatewayError::Upstream(message));
-                }
-                let terminal = matches!(
-                    value.get("type").and_then(Value::as_str),
-                    Some("response.completed" | "response.incomplete")
-                );
-                if terminal || super::cache_shape::contains_output_delta(&value) {
-                    return Ok(());
+                match first_event(&value) {
+                    Some(FirstEvent::Failed(error)) => return Err(error),
+                    Some(FirstEvent::Answer | FirstEvent::Incomplete) => return Ok(()),
+                    None => {}
                 }
             }
         }
-        Ok(())
+        Err(GatewayError::Upstream("stream ended before output".to_owned()).into())
     };
     match tokio::time::timeout(FIRST_OUTPUT_TIMEOUT, wait).await {
         Ok(Ok(())) => {}
@@ -107,7 +228,8 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
             return Err(GatewayError::Upstream(format!(
                 "no output within {}s",
                 FIRST_OUTPUT_TIMEOUT.as_secs()
-            )));
+            ))
+            .into());
         }
     }
     let buffered = futures_util::stream::iter(seen.into_iter().map(Ok::<Bytes, Infallible>));
@@ -171,7 +293,7 @@ pub(super) fn switch(
     }
 }
 
-fn reason(error: &GatewayError) -> String {
+pub(super) fn reason(error: &GatewayError) -> String {
     match error {
         GatewayError::UpstreamStatus { status, .. } => status.to_string(),
         GatewayError::Http(error) if error.is_timeout() => "timeout".to_owned(),

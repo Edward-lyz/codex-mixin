@@ -318,11 +318,30 @@ pub(crate) async fn response_error(
 ) -> Result<GatewayError, GatewayError> {
     let status = response.status();
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
+    let retry_at = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|secs| {
+                    std::time::SystemTime::now().checked_add(std::time::Duration::from_secs(secs))
+                })
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(value)
+                        .ok()
+                        .map(Into::into)
+                })
+        });
     let body = read_error_text(response).await?;
     Ok(GatewayError::UpstreamStatus {
         status,
         body,
         content_type,
+        retry_at,
         context: context.into(),
     })
 }

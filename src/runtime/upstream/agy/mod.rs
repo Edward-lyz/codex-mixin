@@ -61,6 +61,7 @@ impl UpstreamAccess {
                 status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                 body: "All personal Antigravity workers are busy".to_owned(),
                 content_type: None,
+                retry_at: None,
                 context: "personal Antigravity transport".to_owned(),
             }
         })?;
@@ -303,6 +304,7 @@ impl UpstreamAccess {
                 status: reqwest::StatusCode::BAD_REQUEST,
                 body: error_text,
                 content_type,
+                retry_at: None,
                 context: format!("provider {} gemini endpoint", provider.id()),
             })
         }
