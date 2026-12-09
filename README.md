@@ -43,11 +43,11 @@ macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立
 | --- | --- |
 | **四协议本地互转** | OpenAI Responses、Chat Completions、Anthropic Messages 与 Gemini 之间互转请求与流式响应，完整保留思考内容、工具调用与图片；自动标注 Anthropic 缓存断点并稳定前缀缓存。 |
 | **官方 Codex 无损共存 & 52 款 Agent** | 一键接入 **49 款 Coding Agent 与 CrommaCode**（断开自动恢复原配置），另支持 Cursor CLI、Copilot CLI、Devin 原生模型管理；Codex「官方账号模式」把自定义模型并入官方选择器，ChatGPT 登录、历史会话、语音与移动端远程任务照常可用。 |
-| **13 预设与原生会话桥接** | 内置 OpenAI、Claude Code、Google Antigravity、Gemini CLI、GitHub Copilot、Kiro、DeepSeek、OpenRouter、Amazon Bedrock 等 13 个预设，支持多账号独立凭据与模型后缀；反代 Claude Code 与 AGY 时先构造真实会话历史，分别经官方 `claude`（PTY／ConPTY 终端桥接）与 `agy --resume` 恢复会话输出，规避计费与风控异常。 |
+| **13 预设与原生 CLI 桥接** | 内置 OpenAI、Claude Code、Google Antigravity、Gemini CLI、GitHub Copilot、Kiro、DeepSeek、OpenRouter、Amazon Bedrock 等 13 个预设，支持多账号独立凭据与模型后缀；接入 Claude Code 与 AGY 时自动维护完整会话上下文，分别经官方 `claude`（PTY／ConPTY 终端桥接）与 `agy --resume` 复用原生会话能力。 |
 | **可视化路由与融合** | 融合、定时与具名故障转移路由对外暴露为 `auto/<名称>`，桌面端与 Web 面板支持流程图编辑，命令行使用 `codex-mixin route`：**故障转移**（报错或 30s 无输出顺切 1–4 备选并有序恢复主线）、**多模型融合**（1–8 模型并行作答 → 裁判评审 → 终稿输出）、**定时路由**（1–24 本地时段分流）。[模型路由 →](docs/model-routing.md) |
 | **原生支持插件** | 纯 Rust 声明式热路径 + 按需 Node.js 双运行时，自由扩展供应商、流式脱敏与守护、健康观测、主动探测、Agent 接入与工具；自带 Coding Agent Skill，用自然语言就能辅助写插件和排障。[详见原生插件 →](#原生插件) |
 | **长上下文与逐次用量** | 可选三级分层压缩，始终保留最近 10,000 tokens 原文，历史归档在本地 SQLite 供模型按需检索恢复；记录最近 100,000 次回复的 Token、费用、缓存命中、首字延迟与速度并按密钥分客户端统计，菜单栏／托盘直看额度。[上下文引擎 →](docs/context-engine.md) |
-| **开箱即用，本地零遥测** | 内置模型测速与能力探测（`benchmark`）、官方 GPT [ECH 直连](docs/ech-gpt.md)、多把 `sk-` 访问密钥与 [CORS 白名单](docs/cors.md)、Base64 备份恢复、`doctor` 一键诊断、桌面端 Ed25519 签名静默更新；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报。 |
+| **开箱即用，本地零遥测** | 内置模型测速与能力探测（`benchmark`）、多把 `sk-` 访问密钥与 [CORS 白名单](docs/cors.md)、Base64 备份恢复、`doctor` 一键诊断、桌面端 Ed25519 签名静默更新；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报。 |
 
 <details>
 <summary>查看网关全部外发请求（均服务于具体功能，不携带使用数据）</summary>
