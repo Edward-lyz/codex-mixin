@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "plugin_api": { "major": 1, "min_minor": 0, "max_minor": 0 },
+  "id": "hello-mixin-stable",
+  "name": "Hello Mixin (stable)",
+  "version": "0.1.0",
+  "description": "A local greeting view with an optional action. No credentials or network.",
+  "kinds": ["tools"],
+  "runtime": { "kind": "node_stdio", "entry": "index.mjs" },
+  "requires": ["ui.view@1"],
+  "optional": ["ui.action@1"],
+  "settings_schema": [
+    { "key": "greeting", "label": "Greeting", "kind": "text", "default": "Hello, Mixin!" }
+  ],
+  "ui": {
+    "slots": ["plugin_detail"],
+    "actions": [{ "id": "hello", "label": "Say hello" }]
+  }
+}
