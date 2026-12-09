@@ -1,0 +1,34 @@
+name: Warm Intel release cache
+
+# Tags cannot restore another tag's cache. Seed the default branch when build
+# inputs change, not on each PR or application-source push. After eviction or
+# a hosted toolchain update, this can also be run on main before tagging.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/warm-intel-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-intel-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    # Identical target, native fingerprint, toolchains and workspaces as the
+    # tag build. No signing credentials are passed and nothing is published.
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: macos-x86_64
+      ref: ${{ github.sha }}
+      version: ""
