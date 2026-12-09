@@ -150,7 +150,7 @@ impl GatewayConfig {
         &self,
         client: crate::gateway_access::GatewayClient,
     ) -> anyhow::Result<String> {
-        let name = client.display_name();
+        let name = client.display_name().to_owned();
         let key = self
             .gateway_client_keys
             .get(client)

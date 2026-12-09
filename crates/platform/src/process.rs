@@ -59,6 +59,45 @@ pub fn apply_safe_plugin_env(command: &mut tokio::process::Command) {
     }
 }
 
+/// Reject environment variable names that hijack OS loaders, shells, or home
+/// directories when launching a plugin-managed agent session.
+pub fn is_forbidden_agent_launch_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "SHELL"
+                | "COMSPEC"
+                | "IFS"
+                | "NODE_OPTIONS"
+                | "NODE_EXTRA_CA_CERTS"
+                | "SSL_CERT_FILE"
+                | "RUSTC_WRAPPER"
+                | "ENV"
+                | "BASH_ENV"
+                | "ZDOTDIR"
+                | "PROMPT_COMMAND"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "PERL5OPT"
+                | "RUBYOPT"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "CODEX_GATEWAY_CONFIG"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+        )
+}
+
 /// Route an interactive child's stdout to the caller's stderr while reserving
 /// the caller's stdout for structured output.
 pub fn interactive_output_to_stderr(command: &mut tokio::process::Command) -> std::io::Result<()> {

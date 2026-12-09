@@ -296,8 +296,9 @@ impl UpstreamAccess {
                 false,
             )
             .await?;
+        let policy = &provider.definition().request_policy;
         let (mut target_url, headers) =
-            resolve_native_plugin_request(&default_url, &prepared, &mut body)?;
+            resolve_native_plugin_request(&default_url, &prepared, policy, &mut body)?;
         if protocol == ProviderProtocol::GoogleGemini
             && !target_url.query_pairs().any(|(key, _)| key == "alt")
         {
@@ -322,7 +323,7 @@ impl UpstreamAccess {
             .await?;
         drop(response);
         let (mut target_url, headers) =
-            resolve_native_plugin_request(&default_url, &refreshed, &mut body)?;
+            resolve_native_plugin_request(&default_url, &refreshed, policy, &mut body)?;
         if protocol == ProviderProtocol::GoogleGemini
             && !target_url.query_pairs().any(|(key, _)| key == "alt")
         {
@@ -694,8 +695,12 @@ impl UpstreamAccess {
                 )
                 .await?;
             let mut outbound = retained_body.clone();
-            let (target_url, headers) =
-                resolve_native_plugin_request(&default_url, &prepared, &mut outbound)?;
+            let (target_url, headers) = resolve_native_plugin_request(
+                &default_url,
+                &prepared,
+                &provider.definition().request_policy,
+                &mut outbound,
+            )?;
             let base_req = self
                 .request(reqwest::Method::POST, target_url, provider.id())
                 .await?
@@ -794,6 +799,7 @@ impl UpstreamAccess {
 fn resolve_native_plugin_request(
     default_url: &reqwest::Url,
     prepared: &crate::plugin::PreparedUpstreamRequest,
+    policy: &crate::provider::ProviderRequestPolicy,
     body: &mut Value,
 ) -> Result<(reqwest::Url, reqwest::header::HeaderMap), GatewayError> {
     let target_url = match prepared.url.as_deref() {
@@ -816,6 +822,36 @@ fn resolve_native_plugin_request(
             reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
                 GatewayError::Upstream("native plugin returned an invalid header name".to_owned())
             })?;
+        let lower = header_name.as_str();
+        if lower.starts_with("proxy-")
+            || matches!(
+                lower,
+                "host"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "keep-alive"
+                    | "x-codex-mixin-client-key"
+            )
+        {
+            return Err(GatewayError::Upstream(
+                "native plugin returned a forbidden upstream header".to_owned(),
+            ));
+        }
+        if policy
+            .session_affinity_header
+            .as_deref()
+            .is_some_and(|affinity| affinity.eq_ignore_ascii_case(lower))
+            || policy
+                .request_id_headers
+                .iter()
+                .any(|id_header| id_header.eq_ignore_ascii_case(lower))
+        {
+            continue;
+        }
         let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
             GatewayError::Upstream("native plugin returned an invalid header value".to_owned())
         })?;

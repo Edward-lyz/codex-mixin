@@ -14,6 +14,7 @@ mod dotenv;
 mod engine;
 mod hanako;
 mod native_http;
+pub mod plugin_agent;
 mod registry;
 mod schemas;
 mod startup;

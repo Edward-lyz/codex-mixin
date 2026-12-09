@@ -67,9 +67,9 @@ pub fn ensure_gateway_client_key(
 ) -> anyhow::Result<String> {
     let mut client_key = None;
     mutate_stored_config(|config| {
-        let stored_key = config.gateway_client_keys.get_mut(client);
+        let stored_key = config.gateway_client_keys.get_mut(client.clone());
         if stored_key.is_none() {
-            *stored_key = Some(crate::gateway_access::generate_client_key(client)?);
+            *stored_key = Some(crate::gateway_access::generate_client_key(client.clone())?);
         }
         client_key.clone_from(stored_key);
         Ok(())
@@ -89,7 +89,7 @@ pub fn revoke_gateway_client_key(
     client: crate::gateway_access::GatewayClient,
 ) -> anyhow::Result<()> {
     mutate_stored_config(|config| {
-        *config.gateway_client_keys.get_mut(client) = None;
+        config.gateway_client_keys.revoke(client.clone());
         Ok(())
     })
 }

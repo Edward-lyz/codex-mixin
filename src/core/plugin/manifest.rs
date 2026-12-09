@@ -65,6 +65,10 @@ pub struct ProviderCapability {
     pub supports_auth_login: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub website_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_id_headers: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Deserialize, Serialize)]
@@ -83,14 +87,66 @@ pub struct ProbeCapability {
     pub max_daily_probes: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentConfigRoot {
+    #[default]
+    Home,
+    XdgConfig,
+    AppConfig,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentConfigFormat {
+    Json,
+    Yaml,
+    Toml,
+    Env,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentFieldPatchSpec {
+    pub path: Vec<String>,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentFilePatchSpec {
+    #[serde(default)]
+    pub root: AgentConfigRoot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_env: Option<String>,
+    pub relative_path: String,
+    pub format: AgentConfigFormat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AgentFieldPatchSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_fields: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct AgentTemplateCapability {
     pub id: String,
     pub name: String,
-    pub config_format: String,
-    pub relative_config_path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_format: Option<AgentConfigFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_fields: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<AgentFilePatchSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_binaries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_home_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_fields: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_template: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -354,6 +410,24 @@ impl PluginManifest {
                 provider.api_path.starts_with('/'),
                 "provider api_path must start with '/'"
             );
+            if let Some(header) = provider.session_affinity_header.as_deref() {
+                validate_plugin_header_name(header, "session_affinity_header")?;
+            }
+            ensure!(
+                provider.request_id_headers.len() <= 8,
+                "too many request_id_headers"
+            );
+            let mut seen_headers = std::collections::HashSet::new();
+            if let Some(affinity) = provider.session_affinity_header.as_deref() {
+                seen_headers.insert(affinity.to_ascii_lowercase());
+            }
+            for header in &provider.request_id_headers {
+                validate_plugin_header_name(header, "request_id_headers")?;
+                ensure!(
+                    seen_headers.insert(header.to_ascii_lowercase()),
+                    "duplicate or conflicting header in request_id_headers: {header}"
+                );
+            }
         }
         if let Some(declarative) = &self.declarative {
             ensure!(
@@ -381,8 +455,7 @@ impl PluginManifest {
             }
         }
         if let Some(agent) = &self.capabilities.agent {
-            validate_plugin_id(&agent.id)?;
-            validate_relative_plugin_path(&agent.relative_config_path)?;
+            validate_agent_capability(agent, self.runtime.kind)?;
         }
         Ok(())
     }
@@ -456,10 +529,235 @@ pub fn validate_relative_plugin_path(raw: &str) -> anyhow::Result<()> {
             && !raw.starts_with('/')
             && !raw.starts_with('\\')
             && !raw.contains('\\')
+            && !raw.contains(':')
+            && !raw.chars().any(char::is_control)
             && !raw
                 .split('/')
                 .any(|part| part.is_empty() || part == ".." || part == "."),
         "plugin relative path must not escape the plugin directory: {raw}"
+    );
+    Ok(())
+}
+
+pub fn validate_agent_file_patch(spec: &AgentFilePatchSpec) -> anyhow::Result<()> {
+    validate_relative_plugin_path(&spec.relative_path)?;
+    if let Some(first) = spec.relative_path.split('/').next() {
+        let lower = first.to_ascii_lowercase();
+        ensure!(
+            !matches!(
+                lower.as_str(),
+                ".codex-mixin"
+                    | ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".bashrc"
+                    | ".bash_profile"
+                    | ".zshrc"
+                    | ".zprofile"
+                    | ".profile"
+                    | ".zshenv"
+            ),
+            "agent file patch targets protected path: {}",
+            spec.relative_path
+        );
+    }
+    if let Some(root_env) = spec.root_env.as_deref() {
+        validate_env_var_name(root_env, "agent file root_env")?;
+        let upper = root_env.to_ascii_uppercase();
+        ensure!(
+            !crate::platform::is_forbidden_agent_launch_env(root_env)
+                && !matches!(upper.as_str(), "PWD" | "TMPDIR" | "TEMP" | "TMP"),
+            "forbidden agent file root_env variable: {root_env}"
+        );
+    }
+    ensure!(
+        !spec.fields.is_empty() || !spec.remove_fields.is_empty(),
+        "agent file patch for {} must modify or remove at least one field",
+        spec.relative_path
+    );
+    ensure!(spec.fields.len() <= 64, "too many agent file patch fields");
+    ensure!(
+        spec.remove_fields.len() <= 64,
+        "too many agent file remove_fields"
+    );
+    for field in &spec.fields {
+        validate_agent_field_path(&field.path, "agent field patch path")?;
+        if spec.format == AgentConfigFormat::Env {
+            validate_env_patch_key(&field.path)?;
+        }
+    }
+    for path in &spec.remove_fields {
+        validate_agent_field_path(path, "agent remove_fields path")?;
+        if spec.format == AgentConfigFormat::Env {
+            validate_env_patch_key(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_patch_key(path: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        path.len() == 1,
+        "env agent file patch keys must have exactly 1 segment"
+    );
+    let key = &path[0];
+    ensure!(
+        key != "$lines" && key != "$newline",
+        "reserved env key cannot be patched: {key}"
+    );
+    validate_env_var_name(key, "env config key")
+}
+
+pub fn validate_agent_launch_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    ensure!(env.len() <= 32, "too many agent launch_env entries");
+    for (name, value) in env {
+        validate_env_var_name(name, "agent launch_env")?;
+        ensure!(
+            !crate::platform::is_forbidden_agent_launch_env(name),
+            "forbidden agent launch_env variable: {name}"
+        );
+        ensure!(
+            !value.chars().any(char::is_control),
+            "agent launch_env value for {name} contains control characters"
+        );
+    }
+    Ok(())
+}
+
+fn validate_agent_capability(
+    agent: &AgentTemplateCapability,
+    runtime_kind: PluginRuntimeKind,
+) -> anyhow::Result<()> {
+    validate_plugin_id(&agent.id)?;
+    ensure!(
+        !crate::gateway_access::AGENT_VERSION_IDS.contains(&agent.id.as_str()),
+        "plugin agent id `{}` conflicts with a built-in agent",
+        agent.id
+    );
+    ensure!(
+        !agent.name.trim().is_empty()
+            && agent.name.len() <= MAX_DISPLAY_NAME_LEN
+            && !agent.name.chars().any(char::is_control),
+        "agent name must be 1..={MAX_DISPLAY_NAME_LEN} printable bytes"
+    );
+    if runtime_kind == PluginRuntimeKind::Declarative {
+        let has_legacy = agent.config_format.is_some()
+            && agent.relative_config_path.is_some()
+            && !agent.managed_fields.is_empty();
+        ensure!(
+            !agent.files.is_empty() || has_legacy || !agent.launch_env.is_empty(),
+            "declarative agent plugin must define files, legacy config path/format/fields, or launch_env"
+        );
+    }
+    if let Some(path) = agent.relative_config_path.as_deref() {
+        validate_relative_plugin_path(path)?;
+    }
+    ensure!(agent.files.len() <= 16, "too many agent config files");
+    for file in &agent.files {
+        validate_agent_file_patch(file)?;
+    }
+    ensure!(
+        agent.detect_binaries.len() <= 8,
+        "too many agent detect_binaries"
+    );
+    for binary in &agent.detect_binaries {
+        ensure!(
+            !binary.is_empty()
+                && binary.len() <= 64
+                && !binary.contains('/')
+                && !binary.contains('\\')
+                && !binary.contains("..")
+                && !binary
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control()),
+            "invalid agent detect_binaries entry: {binary}"
+        );
+    }
+    if let Some(home_bin) = agent.detect_home_bin.as_deref() {
+        validate_relative_plugin_path(home_bin)?;
+    }
+    ensure!(agent.free_fields.len() <= 32, "too many agent free_fields");
+    for path in &agent.free_fields {
+        validate_agent_field_path(path, "agent free_fields path")?;
+    }
+    validate_agent_launch_env(&agent.launch_env)?;
+    Ok(())
+}
+
+fn validate_agent_field_path(path: &[String], label: &str) -> anyhow::Result<()> {
+    ensure!(
+        !path.is_empty() && path.len() <= 16,
+        "{label} must have 1..=16 segments"
+    );
+    for segment in path {
+        ensure!(!segment.is_empty(), "{label} cannot contain empty segments");
+    }
+    Ok(())
+}
+
+fn validate_env_var_name(name: &str, label: &str) -> anyhow::Result<()> {
+    let mut bytes = name.bytes();
+    let first = bytes.next().unwrap_or_default();
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        "invalid {label} variable name: {name}"
+    );
+    Ok(())
+}
+
+fn validate_plugin_header_name(header: &str, field: &str) -> anyhow::Result<()> {
+    ensure!(
+        !header.is_empty() && header.len() <= 64,
+        "{field} header name must be 1..=64 bytes: {header}"
+    );
+    ensure!(
+        header.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        }),
+        "{field} contains invalid HTTP header name: {header}"
+    );
+    let lower = header.to_ascii_lowercase();
+    ensure!(
+        !lower.starts_with("proxy-")
+            && !matches!(
+                lower.as_str(),
+                "authorization"
+                    | "proxy-authorization"
+                    | "host"
+                    | "cookie"
+                    | "connection"
+                    | "content-length"
+                    | "keep-alive"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "x-api-key"
+                    | "x-goog-api-key"
+                    | "x-codex-mixin-client-key"
+                    | "comate_custom_header"
+            ),
+        "{field} cannot override protected header: {header}"
     );
     Ok(())
 }

@@ -889,10 +889,18 @@ impl UpstreamCacheUsage {
                 .and_then(Value::as_u64)
         };
         let field = |name: &str| usage.get(name).and_then(Value::as_u64);
-        let cache_read = field("cache_read_input_tokens")
-            .or_else(|| field("prompt_cache_hit_tokens"))
-            .or_else(|| nested_cached("prompt_tokens_details"))
-            .or_else(|| nested_cached("input_tokens_details"));
+        let cache_candidates = [
+            field("cache_read_input_tokens"),
+            field("prompt_cache_hit_tokens"),
+            nested_cached("prompt_tokens_details"),
+            nested_cached("input_tokens_details"),
+            field("cached_tokens"),
+        ];
+        let cache_read = cache_candidates
+            .into_iter()
+            .flatten()
+            .find(|tokens| *tokens > 0)
+            .or_else(|| cache_candidates.into_iter().flatten().next());
         if let Some(cache_read) = cache_read {
             self.cache_read_tokens = Some(cache_read);
         }

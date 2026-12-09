@@ -44,6 +44,8 @@ pub struct InstalledPluginRecord {
     pub installed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixin_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixin_agent_id: Option<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
 }
