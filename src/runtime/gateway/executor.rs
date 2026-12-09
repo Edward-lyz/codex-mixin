@@ -45,6 +45,7 @@ pub(crate) struct GatewayExecutor {
     pub(crate) upstream: Arc<UpstreamAccess>,
     pub(crate) cache_shapes: Arc<CacheShapeTracker>,
     pub(crate) warmup: Arc<super::warmup::WarmupManager>,
+    recent_fallbacks: Arc<super::failover::RecentFallbacks>,
     pub(crate) output_limits: Arc<super::output_limit::OutputLimitMemory>,
     web_search_capabilities: WebSearchCapabilities,
     image_routes: ImageRouteRegistry,
@@ -91,6 +92,7 @@ impl GatewayExecutor {
             cache_shapes,
             warmup,
             output_limits: Arc::default(),
+            recent_fallbacks: Arc::default(),
             web_search_capabilities,
             image_routes,
             context,
@@ -464,7 +466,6 @@ impl GatewayExecutor {
         );
         let mut body = std::mem::take(&mut plan.body);
         let Some(route) = route else {
-            let body = prepare_body(body, &plan.target).await?;
             return self.dispatch_round(plan, body, headers).await;
         };
         let original = body.clone();
@@ -479,102 +480,87 @@ impl GatewayExecutor {
             });
             body["model"] = serde_json::Value::String(model.to_owned());
         }
-        let last = route.fallbacks.is_empty();
-        if !last
-            && self
-                .plugins
-                .is_target_deprioritized(&plan.target.provider_id, &plan.target.upstream_model_id)
-        {
-            let health_error = GatewayError::Upstream(format!(
-                "model {}/{} deprioritized by native plugin health signal",
-                plan.target.provider_id, plan.target.upstream_model_id
-            ));
-            return self
-                .try_fallbacks(route, &original, plan, headers, health_error)
-                .await;
-        }
-        let primary = match prepare_body(body, &plan.target).await {
-            Ok(body) => self.dispatch_round(plan, body, headers).await,
-            Err(error) => Err(error),
-        };
-        let error = match super::failover::settle(primary, last).await {
-            Ok(served) => {
-                super::failover::record(route.entry_model(), Some(route.source.clone()), None)
-                    .await;
-                return Ok(served);
+        let entry = route.entry_model();
+        let preferred = self.recent_fallbacks.preferred(&entry);
+        let first = preferred.unwrap_or(0);
+        let mut remaining = (0..=route.fallbacks.len())
+            .filter(|slot| *slot != first)
+            .peekable();
+        let name = |slot: usize| {
+            if slot == 0 {
+                &route.source
+            } else {
+                &route.fallbacks[slot - 1]
             }
-            Err(error) if !last => error,
-            Err(error) => return Err(error),
         };
-        self.try_fallbacks(route, &original, plan, headers, error)
-            .await
-    }
-
-    /// Try each fallback in order after the source model failed with
-    /// `primary_error`, recording the switch for the app.
-    async fn try_fallbacks(
-        &self,
-        route: &crate::config::FailoverRoute,
-        original: &serde_json::Value,
-        plan: &RequestPlan,
-        headers: &HeaderMap,
-        primary_error: GatewayError,
-    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
-        let mut failed_models = vec![route.source.clone()];
-        let mut error = primary_error;
-        let cause = super::failover::switch(Vec::new(), None, &error);
-        let record_switch = |failed: &[String], served: Option<&str>| {
-            let mut switch = cause.clone();
-            switch.failed = failed.to_vec();
-            switch.served = served.map(str::to_owned);
-            super::failover::record(route.entry_model(), served.map(str::to_owned), Some(switch))
-        };
-        for (index, fallback) in route.fallbacks.iter().enumerate() {
-            let last = index + 1 == route.fallbacks.len();
-            let failed = failed_models.last().map_or("", String::as_str);
-            tracing::warn!(
-                source = route.source,
-                failed,
-                fallback,
-                error = %error,
-                "model failover"
-            );
-            let attempt = match super::failover::fallback_plan(
-                self,
-                fallback,
-                original.clone(),
-                plan,
-                headers,
-            ) {
-                Ok(mut fallback_plan) => {
-                    let body = std::mem::take(&mut fallback_plan.body);
-                    match prepare_body(body, &fallback_plan.target).await {
-                        Ok(body) => self.dispatch_round(&fallback_plan, body, headers).await,
-                        Err(error) => Err(error),
+        let mut slot = first;
+        let mut changed: Option<crate::config::FailoverSwitch> = None;
+        let mut last_error = None;
+        let mut remember = false;
+        loop {
+            let model = name(slot);
+            let last = remaining.peek().is_none();
+            let deprioritized = slot == 0
+                && !last
+                && self.plugins.is_target_deprioritized(
+                    &plan.target.provider_id,
+                    &plan.target.upstream_model_id,
+                );
+            let attempt = if deprioritized {
+                Err(GatewayError::Upstream(format!(
+                    "model {}/{} deprioritized by native plugin health signal",
+                    plan.target.provider_id, plan.target.upstream_model_id
+                )))
+            } else if slot == 0 {
+                self.dispatch_round(plan, std::mem::take(&mut body), headers)
+                    .await
+            } else {
+                match super::failover::fallback_plan(self, model, original.clone(), plan, headers) {
+                    Ok(mut backup) => {
+                        let body = std::mem::take(&mut backup.body);
+                        self.dispatch_round(&backup, body, headers).await
                     }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
             };
             match super::failover::settle(attempt, last).await {
-                Ok((stream, body)) => {
-                    record_switch(&failed_models, Some(fallback)).await;
-                    let stream =
-                        super::failover::announce(stream, &route.source, fallback, &error)?;
+                Ok((mut stream, body)) => {
+                    // Observe the provider alone, never the synthetic switch announcement.
+                    if remember && slot != 0 {
+                        stream = self
+                            .recent_fallbacks
+                            .on_completion(stream, entry.clone(), slot);
+                    }
+                    if let Some(switch) = &mut changed {
+                        switch.served = Some(model.clone());
+                        if let (Some(failed), Some(error)) = (switch.failed.last(), &last_error) {
+                            stream = super::failover::announce(stream, failed, model, error)?;
+                        }
+                    }
+                    super::failover::record(entry, Some(model.clone()), changed).await;
                     return Ok((stream, body));
                 }
-                Err(next) if !last => {
-                    error = next;
-                    failed_models.push(fallback.clone());
-                }
-                Err(next) => {
-                    failed_models.push(fallback.clone());
-                    record_switch(&failed_models, None).await;
-                    return Err(next);
+                Err(error) => {
+                    if Some(slot) == preferred {
+                        self.recent_fallbacks.forget(&entry, slot);
+                    }
+                    if slot == 0 {
+                        remember = !deprioritized && super::failover::temporary_error(&error);
+                    }
+                    changed
+                        .get_or_insert_with(|| super::failover::switch(Vec::new(), None, &error))
+                        .failed
+                        .push(model.clone());
+                    let Some(next) = remaining.next() else {
+                        super::failover::record(entry, None, changed).await;
+                        return Err(error);
+                    };
+                    tracing::warn!(source = route.source, failed = model, fallback = name(next), error = %error, "model failover");
+                    last_error = Some(error);
+                    slot = next;
                 }
             }
         }
-        record_switch(&failed_models, None).await;
-        Err(error)
     }
 
     async fn dispatch_round(
@@ -584,6 +570,7 @@ impl GatewayExecutor {
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        let body = prepare_body(body, target).await?;
         match &target.native_responses {
             Some(endpoint) => {
                 let catalog_slug = plan

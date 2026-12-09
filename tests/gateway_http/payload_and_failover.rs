@@ -357,6 +357,69 @@ async fn fails_over_to_the_next_model_after_an_upstream_server_error() {
 }
 
 #[tokio::test]
+async fn a_route_briefly_prefers_only_a_backup_that_finished() {
+    const A: &str = "DeepSeek-V4-Flash";
+    const B: &str = "panel-a";
+    const C: &str = "judge";
+    let phase = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (mode, log) = (phase.clone(), calls.clone());
+    let upstream = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let model = body["model"].as_str().unwrap();
+        log.lock().unwrap().push(model.to_owned());
+        let mode = mode.load(Ordering::SeqCst);
+        let response = match (model, mode) {
+            (A | B, 0 | 1) | (A, 4) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            (C, 3) => ([(header::CONTENT_TYPE, "text/event-stream")], "event: response.created\ndata: {\"type\":\"response.created\"}\n\n").into_response(),
+            (A, 5) => StatusCode::BAD_REQUEST.into_response(),
+            (C, 0) => ([(header::CONTENT_TYPE,"text/event-stream")],
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"interrupted\"}}}\n\n").into_response(),
+            _ => ([(header::CONTENT_TYPE,"text/event-stream")],
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n").into_response(),
+        };
+        async { response }
+    }));
+    let mut config = failover_config(spawn_router(upstream).await);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    config.failover_routes[0]
+        .fallbacks
+        .push("judge-custom".to_owned());
+    config.failover_routes.push(FailoverRoute {
+        source: "panel-b-custom".to_owned(),
+        fallbacks: vec!["judge-custom".to_owned()],
+        ..Default::default()
+    });
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let send = |n, model: &'static str| {
+        phase.store(n, Ordering::SeqCst);
+        let mut body = responses_request();
+        body["model"] = json!(model);
+        let req = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body);
+        async move { req.send().await.unwrap().text().await.unwrap() }
+    };
+    let model = "DeepSeek-V4-Flash-custom";
+    assert!(send(0, model).await.contains("response.failed"));
+    assert!(send(1, model).await.contains("response.completed")); // still A,B,C; remembers C
+    send(2, model).await;
+    send(2, "panel-b-custom").await;
+    send(3, model).await; // remembered C fails: immediately give A a chance
+    send(4, model).await; // A fails; B answers
+    send(2, model).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    send(5, model).await; // window expired: original order; client error does not train it
+    send(2, model).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [A, B, C, A, B, C, C, "panel-b", C, A, A, B, B, A, B, A]
+    );
+}
+
+#[tokio::test]
 async fn fails_over_when_the_stream_reports_an_error_before_output() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_route = requests.clone();
