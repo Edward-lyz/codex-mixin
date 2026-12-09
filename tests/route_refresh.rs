@@ -222,10 +222,13 @@ fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "panel-route".to_owned(),
         mode: FusionMode::Orchestration,
+        effort: Default::default(),
+        fast_model: None,
         time_routes: Vec::new(),
         panel_models: vec!["panel-openrouter".to_owned(), MISSING_MODEL.to_owned()],
         judge_model: "judge-openrouter".to_owned(),
         final_model: "final-openrouter".to_owned(),
+        policy: None,
         min_successful: 1,
         max_completion_tokens: 1024,
         timeout_ms: 10_000,

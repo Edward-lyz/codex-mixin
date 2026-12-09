@@ -54,6 +54,7 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         )?;
         migrate_legacy_ducc_config(&mut document);
         let dropped_pi_providers = drop_pi_plugin_providers(&mut document);
+        let legacy_fusion_ids = legacy_fusion_profile_ids(&document);
         let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
         // The file keeps its version until the next explicit write, which
         // upgrades it to the current one under the configuration lock.
@@ -65,6 +66,7 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         upgrade_opencode_go_transport(&mut parsed);
         upgrade_aws_bedrock_model_source(&mut parsed);
         upgrade_aws_bedrock_sigv4_endpoint(&mut parsed);
+        upgrade_legacy_fusion_profiles(&mut parsed, Some(&legacy_fusion_ids));
         bootstrap_unrefreshed_selected_models(&mut parsed);
         backfill_data_report_executable(&mut parsed);
         let providers_before_retirement = parsed.providers.len();
@@ -111,6 +113,7 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
     upgrade_agy_endpoint(&mut migrated);
     upgrade_opencode_go_quota_defaults(&mut migrated);
     upgrade_opencode_go_transport(&mut migrated);
+    upgrade_legacy_fusion_profiles(&mut migrated, None);
     bootstrap_unrefreshed_selected_models(&mut migrated);
     backfill_data_report_executable(&mut migrated);
     migrated.apply_model_order();
@@ -293,6 +296,64 @@ fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
         }
     }
 }
+/// Collects `fusion_profiles` IDs from raw config JSON that predate adaptive
+/// Fusion (no explicit `"effort"` field), so only legacy profiles receive a
+/// `fast_model` backfill while intentional `"effort"` + Auto (`fast_model: None`)
+/// configs remain unset across reloads.
+fn legacy_fusion_profile_ids(document: &serde_json::Value) -> std::collections::HashSet<String> {
+    document
+        .get("fusion_profiles")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|profile| profile.get("effort").is_none())
+        .filter_map(|profile| profile.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn upgrade_legacy_fusion_profiles(
+    config: &mut StoredGatewayConfig,
+    legacy_ids: Option<&std::collections::HashSet<String>>,
+) {
+    let registry = ProviderRegistry::new(config.providers.clone()).ok();
+    for profile in &mut config.fusion_profiles {
+        if profile.mode != crate::config::FusionMode::Orchestration {
+            continue;
+        }
+        if let Some(ids) = legacy_ids
+            && !ids.contains(&profile.id)
+        {
+            continue;
+        }
+        if profile
+            .fast_model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+        {
+            continue;
+        }
+        let candidate = profile
+            .panel_models
+            .iter()
+            .find(|model| {
+                model.as_str() != profile.final_model.as_str()
+                    && registry.as_ref().is_none_or(|providers| {
+                        model.starts_with(crate::config::OFFICIAL_MODEL_PREFIX)
+                            || providers.resolve(model).is_some()
+                    })
+            })
+            .or_else(|| {
+                profile
+                    .panel_models
+                    .iter()
+                    .find(|model| model.as_str() != profile.final_model.as_str())
+            })
+            .cloned();
+        profile.fast_model = candidate;
+    }
+}
+
 fn upgrade_deepseek_quota_defaults(config: &mut StoredGatewayConfig) {
     for provider in &mut config.providers {
         if provider.preset_id.as_deref() == Some("deepseek")

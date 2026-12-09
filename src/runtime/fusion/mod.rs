@@ -20,11 +20,16 @@ use self::tools::PanelToolExecutor;
 mod analysis;
 mod cli_runner;
 mod engine;
+mod health;
+mod policy;
 mod prompts;
 mod render;
 mod routing;
+mod scorer;
+mod session;
 mod tools;
 mod types;
 
 pub use engine::FusionEngine;
 pub use routing::should_fuse_turn;
+pub use session::{FusionMetricsSnapshot, FusionRuntime};

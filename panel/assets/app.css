@@ -1474,7 +1474,37 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .route-stage-action:hover { opacity: 0.72; }
 .route-stage-action:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
-/* Fusion: Panel fan-in, Judge, Final, joined by connectors. */
+/* Fusion: Effort selector, optional Fast model, and Critic/Judge/Root flow. */
+.fusion-stage { display: grid; gap: 16px; }
+.fusion-effort-bar { display: grid; gap: 8px; }
+.fusion-effort-pills {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  width: fit-content;
+  border-radius: var(--radius);
+  background: var(--ink-05);
+}
+.fusion-effort-pill {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-64);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+}
+.fusion-effort-pill:hover { color: var(--c-ink); }
+.fusion-effort-pill.is-active {
+  background: var(--c-base);
+  color: var(--c-ink);
+  box-shadow: 0 1px 2px var(--ink-14);
+}
+.fusion-effort-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.fusion-fast-slot { display: grid; gap: 8px; max-width: 340px; }
 .route-flow-fusion {
   grid-template-columns: minmax(0, 1fr) 40px minmax(0, 1fr) 40px minmax(0, 1fr);
   gap: 0;

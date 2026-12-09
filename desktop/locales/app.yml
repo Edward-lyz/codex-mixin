@@ -1187,24 +1187,54 @@ routing.fallbacks:
 routing.fallbacks_detail:
   en: "Tried in order when the entry model fails."
   zh-CN: "入口模型失败时按顺序尝试。"
+routing.effort:
+  en: "Effort level"
+  zh-CN: "调度档位"
+routing.effort_standard:
+  en: "Standard"
+  zh-CN: "Standard"
+routing.effort_high:
+  en: "High"
+  zh-CN: "High"
+routing.effort_max:
+  en: "Max"
+  zh-CN: "Max"
+routing.effort_standard_detail:
+  en: "Everyday edits and questions: favors fast Single turns with lightweight Cascade."
+  zh-CN: "日常编辑与问答：优先快模型 Single，必要时轻量 Cascade。"
+routing.effort_high_detail:
+  en: "Feature work and debugging: Single for routine turns, Cascade for verifiable tasks, Critique for complex work."
+  zh-CN: "功能开发与调试：日常走 Single，可验证任务走 Cascade，复杂任务触发跨家族 Critique。"
+routing.effort_max_detail:
+  en: "Long refactors and hard terminal tasks: opens up to 3 cross-family critics and max reasoning while keeping easy steps cheap."
+  zh-CN: "长链路重构与高难终端任务：开放至多 3 位跨家族 Critic 与最高推理深度，简单步仍保持低成本。"
+routing.fast_model:
+  en: "Fast / draft model"
+  zh-CN: "Fast 日常 / 草稿模型"
+routing.fast_model_detail:
+  en: "Handles routine Single turns and Cascade drafts; leave unset to auto-pick from the critic pool."
+  zh-CN: "处理日常 Single 轮次与 Cascade 草稿；留空时自动从 Critic 模型池择优。"
+routing.fast_auto:
+  en: "Auto"
+  zh-CN: "自动"
 routing.final:
-  en: "Final answer"
-  zh-CN: "最终回答"
+  en: "Root / final model"
+  zh-CN: "Root / 主作答模型"
 routing.final_detail:
-  en: "Writes the reply the client receives."
-  zh-CN: "生成客户端收到的回复。"
+  en: "Owns complex turns, Cascade repairs, and Critique revisions while preserving prompt cache."
+  zh-CN: "主导复杂轮次、Cascade 修复与 Critique 修订，并保持会话 Prompt Cache 稳定。"
 routing.intermediate:
   en: "Show intermediate results"
   zh-CN: "显示中间结果"
 routing.intermediate_detail:
-  en: "Stream each panel model's answer before the final one."
-  zh-CN: "在最终回答前展示各参与模型的结果。"
+  en: "Show Cascade scores, Critique reviews, or Panel results before the final reply."
+  zh-CN: "在最终回答前展示 Cascade 评分、Critique 评审或 Panel 结果。"
 routing.judge:
   en: "Judge"
   zh-CN: "评审模型"
 routing.judge_detail:
-  en: "Compares the panel answers."
-  zh-CN: "比较各参与模型的回答。"
+  en: "Scores Cascade drafts 1–5 and synthesizes Panel reports."
+  zh-CN: "为 Cascade 草稿打 1–5 分并综合 Panel 报告。"
 routing.kind.failover:
   en: "Failover"
   zh-CN: "故障转移"
@@ -1215,8 +1245,8 @@ routing.kind.fusion:
   en: "Fusion"
   zh-CN: "多模型融合"
 routing.kind.fusion_detail:
-  en: "Ask several models and merge their answers"
-  zh-CN: "并行询问多个模型并合并回答"
+  en: "Turn-by-turn adaptive routing (Single / Cascade / Critique) with cache stickiness"
+  zh-CN: "按轮次自适应调度（Single / Cascade / Critique）并保持缓存粘性"
 routing.kind.schedule:
   en: "Schedule"
   zh-CN: "定时切换"
@@ -1263,11 +1293,11 @@ routing.otherwise:
   en: "Other times"
   zh-CN: "其他时段"
 routing.panel:
-  en: "Panel"
-  zh-CN: "参与模型"
+  en: "Critics / Panel"
+  zh-CN: "Critic / 参与模型"
 routing.panel_detail:
-  en: "%{count} models answer in parallel."
-  zh-CN: "%{count} 个模型并行回答。"
+  en: "%{count} candidate models available for cross-family Critique and Panel review."
+  zh-CN: "共 %{count} 个候选模型，用于跨家族 Critique 与 Panel 并行评审。"
 routing.save:
   en: "Save and Restart Gateway"
   zh-CN: "保存并重启网关"
