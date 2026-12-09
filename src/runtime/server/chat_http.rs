@@ -20,7 +20,7 @@ pub(super) async fn chat(
         .to_owned();
     let route = state.gateway.resolve_model_route(&requested_model).await?;
     if state.coordinator_profile(&route).is_some()
-        && !super::request_body::plain_coordinator_messages(&body)
+        && !super::request_body::plain_coordinator_messages(&body, true)
     {
         return Err(GatewayError::BadRequest("Coordinator accepts plain Chat Completions only; use Responses or the native executor for stateful requests.".into()));
     }

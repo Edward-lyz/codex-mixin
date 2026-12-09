@@ -66,15 +66,19 @@ async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, Ga
 
 // Only this lossless subset may use the translated planning path. Everything else
 // stays in the native Messages adapter, including options we do not yet recognize.
-pub(super) fn plain_coordinator_messages(body: &Value) -> bool {
+pub(super) fn plain_coordinator_messages(body: &Value, chat: bool) -> bool {
     let Some(fields) = body.as_object() else {
         return false;
     };
-    fields.keys().all(|key| {
-        matches!(
-            key.as_str(),
-            "model" | "stream" | "messages" | "system" | "max_tokens"
-        )
+    fields.keys().all(|key| match key.as_str() {
+        "model" | "stream" | "messages" | "max_tokens" => true,
+        "max_completion_tokens" | "stream_options" | "reasoning_effort" => chat,
+        "system" => !chat,
+        _ => false,
+    }) && body.get("stream_options").is_none_or(|options| {
+        options
+            .as_object()
+            .is_some_and(|obj| obj.len() == 1 && options["include_usage"].is_boolean())
     }) && body.get("system").is_none_or(Value::is_string)
         && body["messages"].as_array().is_some_and(|messages| {
             messages.iter().all(|message| {

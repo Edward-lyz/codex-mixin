@@ -368,7 +368,7 @@ async fn coordinator_compat_rejects_opaque_state_before_planning() {
     for (path, plain, opaque) in [
         (
             "/v1/chat/completions",
-            json!({"model":"auto/duo","messages":[{"role":"user","content":"Make a checklist."}]}),
+            json!({"model":"auto/duo","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":73,"messages":[{"role":"user","content":"Make a checklist."}]}),
             json!({"model":"auto/duo","messages":[{"role":"assistant","content":"earlier","reasoning_details":[{"signature":"opaque"}]},{"role":"user","content":"Continue"}]}),
         ),
         (
@@ -399,60 +399,79 @@ async fn coordinator_compat_rejects_opaque_state_before_planning() {
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            accepted.status(),
-            StatusCode::OK,
-            "{}",
-            accepted.text().await.unwrap()
-        );
-        assert_eq!(calls.lock().unwrap().len(), before + 2);
+        let status = accepted.status();
+        let response = accepted.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 2);
+        if path == "/v1/chat/completions" {
+            assert!(response.contains("\"usage\""), "{response}");
+            assert_eq!(calls[before + 1]["max_tokens"], 73);
+        }
     }
 }
 
 #[tokio::test]
 async fn coordinator_messages_use_native_state_or_reject_before_any_call() {
-    let (upstream, calls) = spawn_mock_upstream(MockMode::Text).await;
+    let (upstream, calls) = spawn_mock_upstream(MockMode::ToolThenText).await;
     let mut config = test_config(upstream);
     config.fusion_profiles = vec![profile("panel-a-custom", "final-custom")];
     let client = reqwest::Client::new();
-    let body = json!({"model":"auto/duo","max_tokens":64,"stream":true,"messages":[
-        {"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"executor-signature"},
-            {"type":"redacted_thinking","data":"executor-opaque"},{"type":"tool_use","name":"format","id":"t","input":{}}]},
-        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"done"}]}]});
-    for protocol in [
-        ProviderProtocol::AnthropicMessages,
-        ProviderProtocol::OpenAiChat,
-    ] {
-        config.providers[0].protocol = protocol;
-        let gateway = spawn_gateway_with_config(config.clone()).await;
-        let response = client
-            .post(format!("{gateway}/v1/messages"))
+    let url = spawn_gateway_with_config(config.clone()).await;
+    let send = |url: String, body: &Value| {
+        client
+            .post(format!("{url}/v1/messages"))
             .bearer_auth("gateway-key")
-            .json(&body)
+            .json(body)
             .send()
-            .await
-            .unwrap();
-        if protocol == ProviderProtocol::OpenAiChat {
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                response
-                    .text()
-                    .await
-                    .unwrap()
-                    .contains("native Anthropic executor")
-            );
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            let _ = response.bytes().await.unwrap();
-        }
+    };
+    let mut turn = json!({"model":"auto/duo","max_tokens":64,"stream":true,"stop_sequences":["END"],"tools":[{"name":"exec_command","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Format a note."}]});
+    let first = send(url.clone(), &turn).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let mut wire = first.bytes().await.unwrap().to_vec();
+    let frames: Vec<Value> = drain_events(&mut wire)
+        .into_iter()
+        .map(|ev| serde_json::from_str(&ev.data).unwrap())
+        .collect();
+    let mut tool = frames
+        .iter()
+        .find_map(|ev| {
+            (ev["content_block"]["type"] == "tool_use").then(|| ev["content_block"].clone())
+        })
+        .unwrap();
+    let arguments = frames
+        .iter()
+        .filter_map(|ev| ev["delta"]["partial_json"].as_str())
+        .collect::<String>();
+    tool["input"] = serde_json::from_str(&arguments).unwrap();
+    let id = tool["id"].clone();
+    turn["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"executor-signature"},
+            {"type":"redacted_thinking","data":"executor-opaque"},tool]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":"format unavailable"}]}),
+    ]);
+    let reply = send(url, &turn).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let _ = reply.bytes().await.unwrap();
+    {
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["model"], "final");
-        // The native adapter may add its ordinary cache breakpoint to the last tool result.
-        assert_eq!(calls[0]["messages"][0], body["messages"][0]);
-        let result = &calls[0]["messages"][1]["content"][0];
-        for key in ["type", "tool_use_id", "content"] {
-            assert_eq!(result[key], body["messages"][1]["content"][0][key]);
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(call["model"], "final");
+            assert_eq!(call["stop_sequences"], turn["stop_sequences"]);
         }
+        assert_eq!(calls[1]["messages"], turn["messages"]);
     }
+    config.providers[0].protocol = ProviderProtocol::OpenAiChat;
+    let other = spawn_gateway_with_config(config).await;
+    let blocked = send(other, &turn).await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        blocked
+            .text()
+            .await
+            .unwrap()
+            .contains("native Anthropic executor")
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
 }

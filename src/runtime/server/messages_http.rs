@@ -36,7 +36,7 @@ pub(super) async fn messages_body(
     // thinking block or a native tool result cannot be reconstructed from Responses.
     let direct_executor = state
         .coordinator_profile(&route)
-        .filter(|_| !super::request_body::plain_coordinator_messages(&body))
+        .filter(|_| !super::request_body::plain_coordinator_messages(&body, false))
         .map(|profile| profile.final_model.as_str());
     if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;
@@ -172,7 +172,11 @@ pub(super) async fn messages_body(
     let hash_key = routing.as_ref().map(|routing| routing.hash_key.clone());
     let client = state.gateway.client_identity(&headers);
     let shape = crate::gateway::CacheShape::from_anthropic(&request);
-    let mut passthrough_body = if native_passthrough {
+    // After native plugin/context handling, relay the coordinator's executor payload
+    // from the original JSON. Re-serializing the typed view loses tool_result.is_error,
+    // stop_sequences, and future native-only fields.
+    let relay_native_json = native_passthrough || direct_executor.is_some();
+    let mut passthrough_body = if relay_native_json {
         let mut raw = std::mem::take(&mut body);
         raw["model"] = json!(upstream_model_id);
         Some(raw)
@@ -201,7 +205,7 @@ pub(super) async fn messages_body(
                 provider,
                 upstream_model_id,
                 native_protocol,
-                native_passthrough,
+                native_passthrough: relay_native_json,
                 hash_key: hash_key.as_deref(),
                 client_beta: client_beta.as_deref(),
             };
