@@ -49,7 +49,7 @@ pub struct HandshakeReply {
 }
 
 pub fn diagnostics() -> serde_json::Value {
-    serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,
+    serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,"plugin_apis":[CURRENT],
         "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall"],"runtimes":["declarative","node_stdio"],"reverse_rpc":false})
 }
 fn valid_cap(c: &str) -> bool {
