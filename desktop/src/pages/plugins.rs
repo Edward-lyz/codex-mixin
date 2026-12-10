@@ -29,12 +29,14 @@ use crate::model::{
 };
 use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
-use crate::widgets::{Segmented, letter_logo_tile, page_header, pill};
+use crate::widgets::{page_header, plugin_icon_tile};
 
 mod native;
 
-const CARD_MIN_WIDTH: f32 = 262.0;
-const CARD_GAP: f32 = 10.0;
+const CONTENT_MAX_WIDTH: f32 = 1040.0;
+const CARD_MIN_WIDTH: f32 = 360.0;
+const CARD_GAP: f32 = 14.0;
+const CARD_HEIGHT: f32 = 148.0;
 const SEARCH_DELAY: Duration = Duration::from_millis(350);
 const KINDS: [&str; 6] = [
     "provider",
@@ -484,13 +486,15 @@ impl PluginsPage {
         Some(feedback(failure.error.clone(), cx.theme().colors.danger, button).into_any_element())
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let installed_label = self.status.value.as_ref().map_or_else(
-            || tr!("plugins.installed"),
-            |status| tr!("plugins.installed_count", count = status.plugins.len()),
-        );
+        let installed_count = self
+            .status
+            .value
+            .as_ref()
+            .map(|status| status.plugins.len());
         let busy = is_busy(cx);
+        let refreshing = self.status.loading || self.market.loading;
         let direct_busy = self.running.as_ref() == Some(&None);
         let source = self.source.read(cx).value();
         let label = if direct_busy {
@@ -498,133 +502,312 @@ impl PluginsPage {
         } else {
             tr!("plugins.install")
         };
-        v_flex()
-            .px_6()
-            .gap_3()
-            .child(page_header(
-                IconName::Puzzle,
-                t!("console.page.plugins"),
-                None,
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("plugins-install-source")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(t!("plugins.install_from_source"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.direct_install_open = !page.direct_install_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("plugins-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label(t!("plugins.refresh"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.reload_status(cx);
-                                page.refresh_market(cx);
-                            })),
-                    ),
-                cx,
-            ))
-            .when(self.direct_install_open, |toolbar| {
-                toolbar.child(
-                    v_flex()
+        let discover_active = self.tab == Tab::Discover;
+        let installed_active = self.tab == Tab::Installed;
+        let discover_focus = window
+            .use_keyed_state("plugins-tab-discover-focus", cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        let installed_focus = window
+            .use_keyed_state("plugins-tab-installed-focus", cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        div().w_full().px_6().child(
+            v_flex()
+                .mx_auto()
+                .w_full()
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .gap_3()
+                .child(page_header(
+                    IconName::Puzzle,
+                    t!("console.page.plugins"),
+                    None,
+                    h_flex()
                         .gap_2()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.source).small().disabled(busy)),
-                                )
-                                .child(
-                                    Button::new("plugins-direct-install")
-                                        .small()
-                                        .primary()
-                                        .label(label)
-                                        .loading(direct_busy)
-                                        .disabled(busy || source.trim().is_empty())
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            let source =
-                                                page.source.read(cx).value().trim().to_owned();
-                                            page.run_change(
-                                                None,
-                                                Change::new(
-                                                    t!("plugins.install"),
-                                                    [
-                                                        "plugin".into(),
-                                                        "install".into(),
-                                                        format!("--source={source}"),
-                                                        "--json".into(),
-                                                    ],
-                                                ),
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .children(self.change_error(None, cx.weak_entity(), cx)),
-                )
-            })
-            .when(
-                self.status
-                    .value
-                    .as_ref()
-                    .is_some_and(|status| !status.node_available),
-                |toolbar| {
-                    toolbar.child(feedback(tr!("plugins.node_missing"), colors.warning, None))
-                },
-            )
-            .when_some(self.status.error.clone(), |toolbar, error| {
-                toolbar.child(feedback(
-                    error,
-                    colors.danger,
-                    Some(
-                        Button::new("plugins-retry-status")
-                            .small()
-                            .ghost()
-                            .label(t!("plugins.retry"))
-                            .disabled(self.status.loading)
-                            .on_click(cx.listener(|page, _, _, cx| page.reload_status(cx))),
-                    ),
-                ))
-            })
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        Segmented::new("plugins-tabs")
-                            .items([tr!("plugins.discover"), installed_label])
-                            .selected(usize::from(self.tab == Tab::Installed))
-                            .on_change(cx.listener(|page, selected, _, cx| {
-                                page.set_tab(
-                                    if *selected == 0 {
-                                        Tab::Discover
-                                    } else {
-                                        Tab::Installed
-                                    },
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(Select::new(&self.kind).small().w(px(125.0)))
-                    .child(
-                        div().w(px(215.0)).child(
-                            Input::new(&self.search)
+                            Button::new("plugins-install-source")
+                                .outline()
                                 .small()
-                                .prefix(Icon::new(IconName::Search).small()),
+                                .icon(IconName::Plus)
+                                .label(t!("plugins.install_from_source"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.direct_install_open = !page.direct_install_open;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("plugins-refresh")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(t!("plugins.refresh"))
+                                .loading(refreshing)
+                                .disabled(busy)
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.reload_status(cx);
+                                    page.refresh_market(cx);
+                                })),
                         ),
-                    ),
-            )
+                    cx,
+                ))
+                .when(self.direct_install_open, |toolbar| {
+                    toolbar.child(
+                        v_flex()
+                            .px_3()
+                            .py_2p5()
+                            .gap_2()
+                            .rounded_lg()
+                            .bg(colors.muted)
+                            .border_1()
+                            .border_color(colors.border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.source).small().disabled(busy)),
+                                    )
+                                    .child(
+                                        Button::new("plugins-direct-install")
+                                            .small()
+                                            .primary()
+                                            .label(label)
+                                            .loading(direct_busy)
+                                            .disabled(busy || source.trim().is_empty())
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                let source =
+                                                    page.source.read(cx).value().trim().to_owned();
+                                                page.run_change(
+                                                    None,
+                                                    Change::new(
+                                                        t!("plugins.install"),
+                                                        [
+                                                            "plugin".into(),
+                                                            "install".into(),
+                                                            format!("--source={source}"),
+                                                            "--json".into(),
+                                                        ],
+                                                    ),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("plugins-direct-install-close")
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::X)
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                page.direct_install_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .children(self.change_error(None, cx.weak_entity(), cx)),
+                    )
+                })
+                .when(
+                    self.status
+                        .value
+                        .as_ref()
+                        .is_some_and(|status| !status.node_available),
+                    |toolbar| {
+                        toolbar.child(feedback(tr!("plugins.node_missing"), colors.warning, None))
+                    },
+                )
+                .when_some(self.status.error.clone(), |toolbar, error| {
+                    toolbar.child(feedback(
+                        error,
+                        colors.danger,
+                        Some(
+                            Button::new("plugins-retry-status")
+                                .small()
+                                .ghost()
+                                .label(t!("plugins.retry"))
+                                .disabled(self.status.loading)
+                                .on_click(cx.listener(|page, _, _, cx| page.reload_status(cx))),
+                        ),
+                    ))
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_end()
+                        .justify_between()
+                        .gap_3()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_5()
+                                .child({
+                                    let focus = discover_focus.clone();
+                                    div()
+                                        .id("plugins-tab-discover")
+                                        .track_focus(&discover_focus)
+                                        .tab_stop(true)
+                                        .relative()
+                                        .pt(px(4.0))
+                                        .pb(px(10.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_size(px(13.5))
+                                        .when(discover_active, |tab| {
+                                            tab.font_semibold().text_color(colors.foreground)
+                                        })
+                                        .when(!discover_active, |tab| {
+                                            tab.font_medium()
+                                                .text_color(colors.muted_foreground)
+                                                .hover(move |style| {
+                                                    style.text_color(colors.foreground)
+                                                })
+                                        })
+                                        .focus_visible(move |tab| {
+                                            tab.shadow(vec![BoxShadow {
+                                                color: colors.ring,
+                                                offset: point(px(0.0), px(0.0)),
+                                                blur_radius: px(0.0),
+                                                spread_radius: px(2.0),
+                                                inset: false,
+                                            }])
+                                        })
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            page.set_tab(Tab::Discover, cx);
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            move |page,
+                                                  event: &gpui_kit::KeyDownEvent,
+                                                  window,
+                                                  cx| {
+                                                if focus.is_focused(window)
+                                                    && matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    )
+                                                {
+                                                    page.set_tab(Tab::Discover, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(tr!("plugins.discover"))
+                                        .when(discover_active, |tab| {
+                                            tab.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom(px(-1.0))
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(colors.foreground),
+                                            )
+                                        })
+                                })
+                                .child({
+                                    let focus = installed_focus.clone();
+                                    h_flex()
+                                        .id("plugins-tab-installed")
+                                        .track_focus(&installed_focus)
+                                        .tab_stop(true)
+                                        .relative()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .pt(px(4.0))
+                                        .pb(px(10.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_size(px(13.5))
+                                        .when(installed_active, |tab| {
+                                            tab.font_semibold().text_color(colors.foreground)
+                                        })
+                                        .when(!installed_active, |tab| {
+                                            tab.font_medium()
+                                                .text_color(colors.muted_foreground)
+                                                .hover(move |style| {
+                                                    style.text_color(colors.foreground)
+                                                })
+                                        })
+                                        .focus_visible(move |tab| {
+                                            tab.shadow(vec![BoxShadow {
+                                                color: colors.ring,
+                                                offset: point(px(0.0), px(0.0)),
+                                                blur_radius: px(0.0),
+                                                spread_radius: px(2.0),
+                                                inset: false,
+                                            }])
+                                        })
+                                        .on_click(cx.listener(|page, _, _, cx| {
+                                            page.set_tab(Tab::Installed, cx);
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            move |page,
+                                                  event: &gpui_kit::KeyDownEvent,
+                                                  window,
+                                                  cx| {
+                                                if focus.is_focused(window)
+                                                    && matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    )
+                                                {
+                                                    page.set_tab(Tab::Installed, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(tr!("plugins.installed"))
+                                        .when_some(installed_count, |tab, count| {
+                                            tab.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(colors.muted)
+                                                    .text_size(px(11.0))
+                                                    .font_medium()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(count.to_string()),
+                                            )
+                                        })
+                                        .when(installed_active, |tab| {
+                                            tab.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom(px(-1.0))
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(colors.foreground),
+                                            )
+                                        })
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .pb(px(7.0))
+                                .child(Select::new(&self.kind).small().w(px(124.0)))
+                                .child(
+                                    div().w(px(220.0)).child(
+                                        Input::new(&self.search)
+                                            .small()
+                                            .prefix(Icon::new(IconName::Search).small()),
+                                    ),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn visible_entries(&self, cx: &App) -> Vec<String> {
@@ -724,41 +907,103 @@ impl PluginsPage {
 
     fn loading_placeholder(
         &self,
-        width: f32,
+        discover: bool,
         columns: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
-        v_flex()
+        if !discover {
+            return div()
+                .w_full()
+                .px_6()
+                .pt_2()
+                .child(
+                    v_flex()
+                        .mx_auto()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_WIDTH))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.group_box)
+                        .overflow_hidden()
+                        .children((0usize..3).map(|row| {
+                            h_flex()
+                                .id(("plugin-row-skeleton", row))
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_3()
+                                .when(row > 0, |item| {
+                                    item.border_t_1().border_color(colors.border)
+                                })
+                                .child(Skeleton::new().size(px(34.0)).rounded(px(7.0)))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_2()
+                                        .child(Skeleton::new().w_40().h_3())
+                                        .child(Skeleton::new().w_72().h_3()),
+                                )
+                        })),
+                )
+                .into_any_element();
+        }
+        div()
+            .w_full()
             .px_6()
-            .gap_2()
-            .children((0..2).map(|row| {
-                h_flex()
+            .pt_2()
+            .child(
+                v_flex()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_WIDTH))
                     .gap(px(CARD_GAP))
-                    .children((0..columns).map(move |column| {
-                        v_flex()
-                            .id(("plugin-skeleton", row * columns + column))
-                            .w(px(width))
-                            .h(px(154.0))
-                            .px_3()
-                            .py_3()
-                            .gap_2()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.secondary)
-                            .child(Skeleton::new().size_9().rounded_lg())
-                            .child(Skeleton::new().w_32().h_3())
-                            .child(Skeleton::new().w_48().h_3())
-                    }))
-            }))
+                    .children((0..2).map(|row| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(CARD_GAP))
+                            .children((0..columns).map(move |column| {
+                                v_flex()
+                                    .id(("plugin-skeleton", row * columns + column))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(CARD_HEIGHT))
+                                    .px_4()
+                                    .py(px(14.0))
+                                    .justify_between()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .bg(colors.group_box)
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .child(Skeleton::new().size(px(34.0)).rounded(px(7.0)))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1p5()
+                                                    .child(Skeleton::new().w_40().h_3())
+                                                    .child(Skeleton::new().w_24().h_2p5()),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1p5()
+                                            .child(Skeleton::new().w_full().h_3())
+                                            .child(Skeleton::new().w_48().h_3()),
+                                    )
+                                    .child(Skeleton::new().w_32().h_3())
+                            }))
+                    })),
+            )
             .into_any_element()
     }
 
     fn render_card(
         &self,
         entry: &NativeMarketEntry,
-        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -773,40 +1018,72 @@ impl PluginsPage {
             .use_keyed_state(focus_id, cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx)
             .clone();
-        let shadow = BoxShadow {
-            color: colors.foreground.opacity(0.07),
-            offset: point(px(0.0), px(4.0)),
-            blur_radius: px(14.0),
-            spread_radius: px(0.0),
-            inset: false,
-        };
         let card_id = id.clone();
         let failure = self.changes.get(&Some(id.clone()));
         let keyboard_id = id.clone();
+        let action_control: AnyElement = if matches!(action, CardAction::Installed) {
+            installed_indicator(pending, cx).into_any_element()
+        } else {
+            let primary = matches!(action, CardAction::Install | CardAction::Update);
+            let button = Button::new(ElementId::Name(format!("plugin-action-{detail_id}").into()))
+                .small()
+                .when(primary, |button| button.primary())
+                .when(!primary, |button| button.outline())
+                .label(if pending {
+                    tr!("plugins.working")
+                } else {
+                    action.label()
+                })
+                .loading(pending)
+                .disabled(is_busy(cx))
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    cx.stop_propagation();
+                    match action {
+                        CardAction::Configure => page.open_detail(&action_id, window, cx),
+                        CardAction::Install | CardAction::Update => page.run_change(
+                            Some(action_id.clone()),
+                            Change::new(
+                                action.label(),
+                                [
+                                    "plugin".into(),
+                                    "install".into(),
+                                    format!("--source={action_id}"),
+                                    "--json".into(),
+                                ],
+                            ),
+                            cx,
+                        ),
+                        CardAction::Enable => page.run_change(
+                            Some(action_id.clone()),
+                            plugin_change(action.label(), "enable", &action_id),
+                            cx,
+                        ),
+                        CardAction::Installed => {}
+                    }
+                }));
+            button.into_any_element()
+        };
         v_flex()
             .id(ElementId::Name(format!("plugin-card-{id}").into()))
             .track_focus(&focus)
             .tab_stop(true)
-            .w(px(width))
-            .h(px(155.0))
-            .px(px(13.0))
-            .py(px(11.0))
-            .gap_2()
-            .rounded(px(12.0))
+            .flex_1()
+            .min_w_0()
+            .h(px(CARD_HEIGHT))
+            .px_4()
+            .py(px(14.0))
+            .justify_between()
+            .rounded(px(8.0))
             .border_1()
             .border_color(colors.border)
-            .bg(colors.secondary)
-            .hover(move |style| {
-                style
-                    .border_color(colors.muted_foreground.opacity(0.42))
-                    .shadow(vec![shadow.clone()])
-            })
+            .bg(colors.group_box)
+            .hover(move |style| style.bg(colors.list_hover).border_color(colors.input))
             .focus_visible(move |card| {
                 card.border_color(colors.primary).shadow(vec![BoxShadow {
-                    color: colors.primary.opacity(0.26),
+                    color: colors.ring,
                     offset: point(px(0.0), px(0.0)),
                     blur_radius: px(0.0),
-                    spread_radius: px(3.0),
+                    spread_radius: px(2.0),
                     inset: false,
                 }])
             })
@@ -826,22 +1103,25 @@ impl PluginsPage {
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(letter_logo_tile(&entry.name, cx))
+                    .items_start()
+                    .gap_3()
+                    .child(plugin_icon_tile(&entry.kinds, false, cx))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(13.5))
                                     .font_semibold()
+                                    .text_color(colors.foreground)
                                     .truncate()
                                     .child(entry.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(11.5))
                                     .text_color(colors.muted_foreground)
                                     .truncate()
                                     .child(entry.author.as_ref().map_or_else(
@@ -849,17 +1129,19 @@ impl PluginsPage {
                                         |author| format!("{author} \u{b7} {}", entry.id),
                                     )),
                             ),
-                    ),
+                    )
+                    .child(div().flex_none().child(action_control)),
             )
             .child(
                 div()
-                    .h(px(35.0))
-                    .text_size(px(12.0))
-                    .line_height(px(17.4))
+                    .h(px(38.0))
+                    .overflow_hidden()
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
                     .text_color(if failure.is_some() {
                         colors.danger
                     } else {
-                        colors.muted_foreground
+                        colors.foreground.opacity(0.74)
                     })
                     .line_clamp(2)
                     .child(failure.map_or_else(
@@ -869,67 +1151,37 @@ impl PluginsPage {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .items_center()
+                            .gap_1p5()
                             .overflow_hidden()
-                            .children(entry.kinds.iter().take(1).map(|kind| {
-                                pill(kind_label(kind), colors.primary)
-                                    .h(px(17.0))
-                                    .py_0()
-                                    .line_height(px(17.0))
-                            }))
-                            .when(width >= 285.0, |badges| {
-                                badges.child(
-                                    pill(runtime_label(&entry.runtime), colors.muted_foreground)
-                                        .h(px(17.0))
-                                        .py_0()
-                                        .line_height(px(17.0)),
-                                )
-                            }),
+                            .children(
+                                entry
+                                    .kinds
+                                    .iter()
+                                    .take(2)
+                                    .map(|kind| muted_tag(kind_label(kind), cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(colors.muted_foreground)
+                                    .truncate()
+                                    .child(format!("\u{b7}  {}", runtime_label(&entry.runtime))),
+                            ),
                     )
                     .child(
-                        Button::new(ElementId::Name(format!("plugin-action-{detail_id}").into()))
-                            .small()
-                            .primary()
-                            .label(if pending {
-                                tr!("plugins.working")
-                            } else {
-                                action.label()
-                            })
-                            .loading(pending)
-                            .disabled(matches!(action, CardAction::Installed) || is_busy(cx))
-                            .on_click(cx.listener(move |page, _, window, cx| {
-                                cx.stop_propagation();
-                                match action {
-                                    CardAction::Configure => {
-                                        page.open_detail(&action_id, window, cx)
-                                    }
-                                    CardAction::Install | CardAction::Update => page.run_change(
-                                        Some(action_id.clone()),
-                                        Change::new(
-                                            action.label(),
-                                            [
-                                                "plugin".into(),
-                                                "install".into(),
-                                                format!("--source={action_id}"),
-                                                "--json".into(),
-                                            ],
-                                        ),
-                                        cx,
-                                    ),
-                                    CardAction::Enable => page.run_change(
-                                        Some(action_id.clone()),
-                                        plugin_change(action.label(), "enable", &action_id),
-                                        cx,
-                                    ),
-                                    CardAction::Installed => {}
-                                }
-                            })),
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(colors.muted_foreground.opacity(0.78))
+                            .child(format!("v{}", entry.version)),
                     ),
             )
             .into_any_element()
@@ -971,12 +1223,12 @@ impl PluginsPage {
             .track_focus(&focus)
             .tab_stop(true)
             .w_full()
-            .min_h(px(54.0))
-            .px_3()
-            .py_2()
+            .min_h(px(62.0))
+            .px_4()
+            .py_3()
             .gap_3()
-            .hover(move |row| row.bg(colors.secondary))
-            .focus_visible(move |row| row.bg(colors.secondary))
+            .hover(move |row| row.bg(colors.list_hover))
+            .focus_visible(move |row| row.bg(colors.list_hover))
             .cursor_pointer()
             .on_click(cx.listener(move |page, _, window, cx| page.open_detail(&row_id, window, cx)))
             .on_key_down(
@@ -991,8 +1243,8 @@ impl PluginsPage {
             )
             .child(
                 div()
-                    .opacity(if enabled { 1.0 } else { 0.5 })
-                    .child(letter_logo_tile(&plugin.name, cx)),
+                    .opacity(if enabled { 1.0 } else { 0.45 })
+                    .child(plugin_icon_tile(&plugin.kinds, false, cx)),
             )
             .child(
                 v_flex()
@@ -1002,12 +1254,18 @@ impl PluginsPage {
                     .child(
                         h_flex()
                             .flex_wrap()
+                            .items_center()
                             .gap_2()
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(13.0))
+                                    .text_size(px(13.5))
                                     .font_semibold()
+                                    .text_color(if enabled {
+                                        colors.foreground
+                                    } else {
+                                        colors.muted_foreground
+                                    })
                                     .truncate()
                                     .child(plugin.name.clone()),
                             )
@@ -1021,13 +1279,17 @@ impl PluginsPage {
                                 plugin
                                     .kinds
                                     .iter()
-                                    .map(|kind| pill(kind_label(kind), colors.muted_foreground)),
+                                    .map(|kind| muted_tag(kind_label(kind), cx)),
                             )
                             .when(!enabled, |row| {
-                                row.child(pill(t!("plugins.disabled"), colors.muted_foreground))
+                                row.child(muted_tag(tr!("plugins.disabled"), cx))
                             })
                             .when(missing, |row| {
-                                row.child(pill(t!("plugins.credentials_missing"), colors.warning))
+                                row.child(status_label(
+                                    tr!("plugins.credentials_missing"),
+                                    colors.warning,
+                                    colors.warning,
+                                ))
                             })
                             .when_some(health, |row, health| {
                                 row.child(health_badge(&health.status, cx))
@@ -1062,6 +1324,7 @@ impl PluginsPage {
             )
             .child(
                 h_flex()
+                    .items_center()
                     .gap_1()
                     .flex_none()
                     .child(
@@ -1104,6 +1367,11 @@ impl PluginsPage {
                                 cx,
                             );
                         })),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(14.0))
+                            .text_color(colors.muted_foreground.opacity(0.45)),
                     ),
             )
             .into_any_element()
@@ -1151,10 +1419,14 @@ impl PluginsPage {
 
 impl Render for PluginsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - SHEET_INSET - 50.0;
-        let columns = (((width + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor() as usize).max(1);
-        let card_width =
-            ((width - CARD_GAP * (columns - 1) as f32) / columns as f32).max(CARD_MIN_WIDTH);
+        let viewport_width =
+            (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - SHEET_INSET - 48.0)
+                .min(CONTENT_MAX_WIDTH);
+        let columns = if viewport_width >= CARD_MIN_WIDTH * 2.0 + CARD_GAP {
+            2
+        } else {
+            1
+        };
         let ids = self.visible_entries(cx);
         let count = ids.len();
         let has_filter = !self.search.read(cx).value().trim().is_empty() || self.kind_index != 0;
@@ -1167,7 +1439,7 @@ impl Render for PluginsPage {
             self.status.value.is_none() && self.status.loading
         };
         let body = if count == 0 && is_loading {
-            self.loading_placeholder(card_width, if discover { columns } else { 1 }, cx)
+            self.loading_placeholder(discover, columns, cx)
         } else if count == 0 {
             let title = match (discover, has_filter, self.status.value.is_some()) {
                 (_, true, _) => tr!("plugins.no_results"),
@@ -1226,19 +1498,25 @@ impl Render for PluginsPage {
                 cx.processor(move |page, range: std::ops::Range<usize>, window, cx| {
                     range
                         .map(|row| {
-                            h_flex()
-                                .w_full()
-                                .px_6()
-                                .pt(px(4.0))
-                                .pb(px(6.0))
-                                .gap(px(CARD_GAP))
-                                .children(ids.iter().skip(row * columns).take(columns).filter_map(
-                                    |id| {
-                                        page.market_entry(id, cx).map(|entry| {
-                                            page.render_card(entry, card_width, window, cx)
-                                        })
-                                    },
-                                ))
+                            let cards: Vec<AnyElement> = ids
+                                .iter()
+                                .skip(row * columns)
+                                .take(columns)
+                                .filter_map(|id| {
+                                    page.market_entry(id, cx)
+                                        .map(|entry| page.render_card(entry, window, cx))
+                                })
+                                .collect();
+                            let trailing = columns.saturating_sub(cards.len());
+                            div().w_full().px_6().pt(px(6.0)).pb(px(8.0)).child(
+                                h_flex()
+                                    .mx_auto()
+                                    .w_full()
+                                    .max_w(px(CONTENT_MAX_WIDTH))
+                                    .gap(px(CARD_GAP))
+                                    .children(cards)
+                                    .children((0..trailing).map(|_| div().flex_1().min_w_0())),
+                            )
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -1246,17 +1524,23 @@ impl Render for PluginsPage {
             .size_full()
             .into_any_element()
         } else {
+            let colors = cx.theme().colors;
             div()
                 .id("plugin-installed-list")
                 .size_full()
                 .px_6()
+                .pt_2()
+                .pb_4()
                 .overflow_y_scroll()
                 .child(
                     v_flex()
+                        .mx_auto()
                         .w_full()
-                        .rounded(cx.theme().radius)
+                        .max_w(px(CONTENT_MAX_WIDTH))
+                        .rounded(px(8.0))
                         .border_1()
-                        .border_color(cx.theme().colors.border)
+                        .border_color(colors.border)
+                        .bg(colors.group_box)
                         .overflow_hidden()
                         .children(ids.iter().enumerate().filter_map(|(index, id)| {
                             let plugin = self.installed().iter().find(|plugin| &plugin.id == id)?;
@@ -1264,7 +1548,7 @@ impl Render for PluginsPage {
                                 div()
                                     .w_full()
                                     .when(index > 0, |row| {
-                                        row.border_t_1().border_color(cx.theme().colors.border)
+                                        row.border_t_1().border_color(colors.border)
                                     })
                                     .child(self.render_installed_row(plugin, window, cx)),
                             )
@@ -1274,12 +1558,20 @@ impl Render for PluginsPage {
         };
         v_flex()
             .size_full()
-            .pt_2()
+            .pt_3()
             .pb_3()
             .gap_3()
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .when_some(self.market_feedback(cx), |page, error| {
-                page.child(div().px_6().child(error))
+                page.child(
+                    div().w_full().px_6().child(
+                        div()
+                            .mx_auto()
+                            .w_full()
+                            .max_w(px(CONTENT_MAX_WIDTH))
+                            .child(error),
+                    ),
+                )
             })
             .child(div().w_full().flex_1().min_h_0().child(body))
     }
@@ -1363,17 +1655,89 @@ fn health_severity(status: &str) -> u8 {
     }
 }
 
+fn muted_tag(label: SharedString, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .bg(colors.muted)
+        .text_size(px(11.0))
+        .font_medium()
+        .text_color(colors.muted_foreground)
+        .child(label)
+}
+
+fn status_label(label: SharedString, dot: Hsla, text: Hsla) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .child(div().size(px(6.0)).rounded_full().bg(dot))
+        .child(div().text_xs().font_medium().text_color(text).child(label))
+}
+
+fn installed_indicator(pending: bool, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let (icon, icon_color, label) = if pending {
+        (
+            IconName::LoaderCircle,
+            colors.muted_foreground,
+            tr!("plugins.working"),
+        )
+    } else {
+        (IconName::Check, colors.success, tr!("plugins.installed"))
+    };
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(colors.muted)
+        .child(Icon::new(icon).size(px(12.0)).text_color(icon_color))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_medium()
+                .text_color(colors.muted_foreground)
+                .child(label),
+        )
+}
+
 fn health_badge(status: &str, cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let (label, color) = match status {
-        "healthy" => (tr!("plugins.health_healthy"), colors.success),
-        "degraded" => (tr!("plugins.health_degraded"), colors.warning),
-        "suspected_substitution" => (tr!("plugins.health_substitution"), colors.warning),
-        "rate_limited" => (tr!("plugins.health_rate_limited"), colors.warning),
-        "error" => (tr!("plugins.health_error"), colors.danger),
-        _ => (status.to_owned().into(), colors.muted_foreground),
+    let (label, dot, text) = match status {
+        "healthy" => (
+            tr!("plugins.health_healthy"),
+            colors.success,
+            colors.muted_foreground,
+        ),
+        "degraded" => (
+            tr!("plugins.health_degraded"),
+            colors.warning,
+            colors.warning,
+        ),
+        "suspected_substitution" => (
+            tr!("plugins.health_substitution"),
+            colors.warning,
+            colors.warning,
+        ),
+        "rate_limited" => (
+            tr!("plugins.health_rate_limited"),
+            colors.warning,
+            colors.warning,
+        ),
+        "error" => (tr!("plugins.health_error"), colors.danger, colors.danger),
+        _ => (
+            status.to_owned().into(),
+            colors.muted_foreground,
+            colors.muted_foreground,
+        ),
     };
-    pill(label, color)
+    status_label(label, dot, text)
 }
 
 fn feedback(message: SharedString, color: Hsla, action: Option<Button>) -> impl IntoElement {

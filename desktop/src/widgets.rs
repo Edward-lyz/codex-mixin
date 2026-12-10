@@ -470,25 +470,37 @@ pub fn row_divider(cx: &App) -> impl IntoElement {
     div().mx_4().h_px().bg(cx.theme().colors.border)
 }
 
-/// Plugin market entries supply a name for their tile.
-pub fn letter_logo_tile(name: &str, cx: &App) -> impl IntoElement {
+/// A quiet monochrome tile whose icon reflects a plugin's primary capability.
+pub fn plugin_icon_tile(kinds: &[String], large: bool, cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let letter = name
-        .chars()
-        .find(|letter| letter.is_alphanumeric())
-        .map_or_else(|| "?".to_owned(), |letter| letter.to_uppercase().collect());
+    let icon = if kinds.iter().any(|kind| kind == "probe") {
+        IconName::ScanSearch
+    } else if kinds.iter().any(|kind| kind == "provider") {
+        IconName::Server
+    } else if kinds.iter().any(|kind| kind == "middleware") {
+        IconName::Shield
+    } else if kinds.iter().any(|kind| kind == "observer") {
+        IconName::Activity
+    } else if kinds.iter().any(|kind| kind == "agent") {
+        IconName::Bot
+    } else if kinds.iter().any(|kind| kind == "tools") {
+        IconName::Wrench
+    } else {
+        IconName::Puzzle
+    };
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size_9()
-        .rounded(px(10.0))
-        .bg(colors.primary.opacity(0.11))
+        .when(large, |tile| tile.size_10().rounded(px(9.0)))
+        .when(!large, |tile| tile.size(px(34.0)).rounded(px(7.0)))
+        .bg(colors.muted)
         .border_1()
-        .border_color(colors.primary.opacity(0.16))
-        .text_color(colors.primary)
-        .text_size(px(16.0))
-        .font_semibold()
-        .child(letter)
+        .border_color(colors.border)
+        .child(
+            Icon::new(icon)
+                .size(px(if large { 18.0 } else { 16.0 }))
+                .text_color(colors.foreground.opacity(0.76)),
+        )
 }
