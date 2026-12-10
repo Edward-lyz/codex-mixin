@@ -57,24 +57,18 @@ async fn turn(url: &str, body: &Value) -> Value {
 
 fn native_fixture_config(upstream: String, capability: Option<bool>) -> GatewayConfig {
     let mut config = test_config(upstream);
-    configure_model_protocol(
-        &mut config,
-        "DeepSeek-V4-Flash",
-        ProviderProtocol::OpenAiResponses,
-        "/v1/responses",
-    );
-    config.providers[0]
+    // The generic custom adapter routes by endpoint configuration, unlike
+    // adapters that explicitly support a per-model protocol override.
+    let provider = &mut config.providers[0];
+    provider.protocol = ProviderProtocol::OpenAiResponses;
+    provider.api_path = "/v1/responses".to_owned();
+    let model = provider
         .cached_models
         .iter_mut()
         .find(|m| m.id == "DeepSeek-V4-Flash")
-        .unwrap()
-        .supports_function_tools = Some(true);
-    config.providers[0]
-        .cached_models
-        .iter_mut()
-        .find(|m| m.id == "DeepSeek-V4-Flash")
-        .unwrap()
-        .supports_tool_search = capability;
+        .unwrap();
+    model.supports_function_tools = Some(true);
+    model.supports_tool_search = capability;
     config
 }
 
