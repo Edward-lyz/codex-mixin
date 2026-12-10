@@ -9,9 +9,7 @@ use crate::cli::commands::providers::official_models::{
     available_official_ids, load_official_catalog, load_official_models, refresh_official_models,
     same_account_catalog,
 };
-use crate::cli::commands::providers::{
-    TestProviderOptions, mutate_and_invalidate, normalize_model_ids,
-};
+use crate::cli::commands::providers::{TestProviderOptions, normalize_model_ids};
 use crate::cli::refresh_default_managed_codex_catalog;
 
 /// `official` still names the default ChatGPT account; the canonical provider
@@ -323,7 +321,9 @@ pub(crate) async fn select_models(
             && (!model_contexts.is_empty()
                 || !clear_model_contexts.is_empty()
                 || model_order.is_some());
-        mutate_and_invalidate(|config| {
+        // The native account declares its capabilities and is never a target of
+        // paid search probes. Its selection cannot invalidate other providers.
+        codex_mixin::config::mutate_stored_config(|config| {
             if let Some(order) = model_order {
                 config.official_model_order = order;
             } else if !context_only {

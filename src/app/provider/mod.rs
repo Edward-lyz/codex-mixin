@@ -108,31 +108,17 @@ pub fn commit_discovered_models(
         let (changes, invalidated) = {
             let current = provider_mut(config, id)?;
             ensure_refresh_snapshot(current, snapshot, id)?;
-            let previous_web_search = current
-                .cached_models
-                .iter()
-                .map(|model| (model.id.clone(), model.supports_web_search))
-                .collect::<std::collections::HashMap<_, _>>();
             if let Some(quota) = quota {
                 apply_quota(current, quota);
             }
             let changes = apply_discovered_models(current, models)?;
+            // A metadata-only edit on the same route does not invalidate a
+            // conclusive explicit result; trusted declarations are read fresh.
             let invalidated = changes
                 .added
                 .iter()
                 .chain(&changes.removed)
                 .cloned()
-                .chain(
-                    current
-                        .cached_models
-                        .iter()
-                        .filter(|model| {
-                            previous_web_search
-                                .get(&model.id)
-                                .is_some_and(|old| *old != model.supports_web_search)
-                        })
-                        .map(|model| model.id.clone()),
-                )
                 .collect::<std::collections::HashSet<_>>();
             (changes, invalidated)
         };

@@ -113,6 +113,11 @@ impl WebSearchCapabilities {
                     continue;
                 };
                 let catalog_model = catalog_model_slug(&model.id, &provider.id);
+                if !provider.declares_model_capabilities()
+                    && models.get(&catalog_model).is_some_and(is_explicit_decision)
+                {
+                    continue;
+                }
                 models.insert(
                     catalog_model.clone(),
                     ModelWebSearchCapability {
@@ -148,15 +153,11 @@ impl WebSearchCapabilities {
             .read()
             .expect("web search capability lock poisoned");
         for model in models {
-            if model.supports_web_search.is_some() {
-                continue;
-            }
-            if let Some(supported) = capabilities
-                .get(&model.id)
-                .filter(|capability| capability.error.is_none())
-                .map(|capability| capability.supported)
+            if let Some(known) = capabilities.get(&model.id)
+                && known.error.is_none()
+                && (model.supports_web_search.is_none() || is_explicit_decision(known))
             {
-                model.supports_web_search = Some(supported);
+                model.supports_web_search = Some(known.supported);
             }
         }
     }
@@ -277,6 +278,7 @@ impl WebSearchCapabilities {
                 .collect::<Vec<_>>()
         };
         let attempted = candidates.len();
+        let mut last_attempt = BTreeMap::new();
         if !candidates.is_empty() {
             let probe_results = run_model_probes(candidates, config, now).await?;
 
@@ -303,15 +305,23 @@ impl WebSearchCapabilities {
                     .write()
                     .expect("web search capability lock poisoned");
                 for capability in probe_results {
-                    capabilities.insert(capability.model.clone(), capability);
+                    last_attempt.insert(capability.model.clone(), capability.clone());
+                    keep_best_evidence(&mut capabilities, capability);
                 }
             }
         }
 
         self.annotate_models(models);
-        let results = self
-            .results()
-            .into_iter()
+        // Report what the explicit attempt observed, including errors, even
+        // when the effective catalog retains an earlier conclusive result.
+        let mut reported = self
+            .models
+            .read()
+            .expect("web search capability lock poisoned")
+            .clone();
+        reported.extend(last_attempt);
+        let results = reported
+            .into_values()
             .filter(|capability| current_models.contains(&capability.model))
             .collect::<Vec<_>>();
         Ok(WebSearchProbeSummary {
@@ -343,13 +353,34 @@ impl WebSearchCapabilities {
                 models: BTreeMap::new(),
             });
         for result in results {
-            snapshot.models.insert(result.model.clone(), result.clone());
+            keep_best_evidence(&mut snapshot.models, result.clone());
         }
         write_snapshot(self.path.as_ref(), &snapshot)
     }
 }
 
 type ProbeTarget = (String, Arc<ProviderRuntime>, String);
+
+fn is_explicit_decision(value: &ModelWebSearchCapability) -> bool {
+    value.error.is_none()
+        && !matches!(
+            value.evidence.as_str(),
+            "provider_catalog" | "resolved capability metadata"
+        )
+}
+
+fn keep_best_evidence(
+    models: &mut BTreeMap<String, ModelWebSearchCapability>,
+    result: ModelWebSearchCapability,
+) {
+    if result.error.is_none()
+        || models
+            .get(&result.model)
+            .is_none_or(|known| known.error.is_some())
+    {
+        models.insert(result.model.clone(), result);
+    }
+}
 
 fn probe_model_targets(models: &[ModelInfo], providers: &ProviderRegistry) -> Vec<ProbeTarget> {
     let mut targets = models

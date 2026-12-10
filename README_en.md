@@ -62,7 +62,7 @@ The native GPUI desktop console (macOS, Windows, Linux), built-in web panel, and
 | Community-run public DoH service | Only after enabling [ECH direct connection for official GPT](docs/ech-gpt.md) |
 | Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI |
 
-Startup, hot reload, and model catalog refresh use metadata and cached results, not inference, to discover capabilities. To test explicitly, run `codex-mixin providers probe <id>` or `codex-mixin probe-web-search`. These requests go directly to the upstream, may be billed, and are not included in normal gateway request usage. A running gateway picks up explicit web search results without a restart.
+Startup, hot reload, and model catalog refresh use metadata and cached results, not inference, to discover capabilities. To test explicitly, run `codex-mixin providers probe <id>` or `codex-mixin probe-web-search`. These requests go directly to the upstream, may be billed, and are not included in normal gateway request usage. For custom endpoints, a conclusive web search test overrides self-reported metadata; an inconclusive retry preserves the last known result. Trusted provider catalogs remain authoritative. A running gateway picks up results without a restart.
 
 </details>
 
