@@ -242,8 +242,16 @@ pub fn set_route(route: ModelRoute, replace_model: Option<&str>) -> Result<Strin
         .map_err(|source| OperationError::BeforeCommit { source })?;
     let model = route.model();
     mutate_stored_config(|config| {
-        upsert_route(config, route, replace_model.unwrap_or(&model))?;
-        if let Some(previous) = replace_model.filter(|previous| *previous != model) {
+        let previous = replace_model.unwrap_or(&model);
+        // An explicit rename must never remove one entry and overwrite another,
+        // including a different route kind in the other collection.
+        if previous != model && contains_route(config, previous) && contains_route(config, &model) {
+            anyhow::bail!(
+                "cannot replace model route {previous}: a separate route already uses {model}"
+            );
+        }
+        upsert_route(config, route, previous)?;
+        if previous != model {
             for entry in &mut config.disabled_routes {
                 if entry == previous {
                     entry.clone_from(&model);
@@ -278,15 +286,10 @@ pub fn delete_route(model: &str) -> Result<String, OperationError> {
 /// Enable or disable a saved route without discarding its settings.
 pub fn set_route_enabled(model: &str, enabled: bool) -> Result<(), OperationError> {
     mutate_stored_config(|config| {
-        let exists = config
-            .fusion_profiles
-            .iter()
-            .any(|profile| profile.model_slug() == model)
-            || config
-                .failover_routes
-                .iter()
-                .any(|route| route.entry_model() == model);
-        anyhow::ensure!(exists, "model route not found: {model}");
+        anyhow::ensure!(
+            contains_route(config, model),
+            "model route not found: {model}"
+        );
         config.disabled_routes.retain(|entry| entry != model);
         if !enabled {
             config.disabled_routes.push(model.to_owned());
@@ -329,6 +332,17 @@ fn invalidate_caches() -> Result<(), OperationError> {
             stage: "model route cache invalidation",
             source,
         })
+}
+
+fn contains_route(config: &StoredGatewayConfig, model: &str) -> bool {
+    config
+        .fusion_profiles
+        .iter()
+        .any(|profile| profile.model_slug() == model)
+        || config
+            .failover_routes
+            .iter()
+            .any(|route| route.entry_model() == model)
 }
 
 fn remove_route(config: &mut StoredGatewayConfig, model: &str) -> bool {

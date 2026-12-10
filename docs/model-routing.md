@@ -67,7 +67,7 @@ codex-mixin route delete --model official:gpt-5.5
 `--route-json` 是带 `kind` 标签的对象：`fusion` / `schedule` 的其余字段与
 `FusionProfile` 相同（`mode` 由 `kind` 决定，`fusion` 支持 `effort`、`fast_model` 与可选 `policy`），`failover` 为 `{source, fallbacks}`。
 `list` 与 `get` 的每一项额外带 `model`（入口模型）。`--replace-model` 用于编辑时
-改名或改类型，在一次提交中替换旧路由。保存只写配置；生效需要
+改名或改类型，在一次提交中替换旧路由；若新入口已属于另一条路由，两条都不会改动。保存只写配置；生效需要
 `service restart --managed` 或 `config apply`。
 
 旧的 `fusion get|set|delete|models` 子命令保留兼容。`interface --json` 的

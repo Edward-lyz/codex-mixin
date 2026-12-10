@@ -165,3 +165,59 @@ async fn disabled_edits_validate_against_the_exact_anonymous_route_being_replace
     assert_eq!(stored.failover_routes.len(), 1);
     assert_eq!(stored.failover_routes[0].fallbacks, [C]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_replacement_cannot_overwrite_a_different_existing_route() {
+    let editor = Editor::new().await;
+    success(editor.set(None, A, &[B], None).await);
+    let fusion = json!({
+        "kind":"fusion", "id":"separate", "critic_models":[B], "judge_model":B, "final_model":C
+    })
+    .to_string();
+    success(
+        editor
+            .run(&["--no-tui", "route", "set", "--route-json", &fusion])
+            .await,
+    );
+    editor.delist_a().await;
+    let before = std::fs::read(&editor.config).unwrap();
+    let failover = json!({"kind":"failover", "source":A, "fallbacks":[C]}).to_string();
+
+    for (replace, definition) in [("auto/separate", &failover), (A, &fusion)] {
+        let out = editor
+            .run(&[
+                "--no-tui",
+                "route",
+                "set",
+                "--replace-model",
+                replace,
+                "--route-json",
+                definition,
+            ])
+            .await;
+        assert!(
+            !out.status.success(),
+            "merged two separately configured routes"
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(A) && error.contains("auto/separate"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&editor.config).unwrap(), before);
+    }
+    let unchanged = editor.stored();
+    assert_eq!(unchanged.fusion_profiles[0].model_slug(), "auto/separate");
+    assert_eq!(unchanged.failover_routes[0].fallbacks, [B]);
+
+    // Changing kind is still allowed when the destination entry is free.
+    success(
+        editor
+            .set(Some("new"), B, &[C], Some("auto/separate"))
+            .await,
+    );
+    let updated = editor.stored();
+    assert!(updated.fusion_profiles.is_empty());
+    assert_eq!(updated.failover_routes.len(), 2);
+    assert_eq!(updated.failover_routes[0].fallbacks, [B]);
+}
