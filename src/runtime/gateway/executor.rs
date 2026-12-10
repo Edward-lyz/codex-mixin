@@ -95,16 +95,7 @@ impl GatewayExecutor {
                     .failover_routes
                     .iter()
                     .flat_map(crate::config::FailoverRoute::models)
-                    .all(|model| {
-                        providers
-                            .resolve_known(model)
-                            .zip(old.providers.resolve_known(model))
-                            .is_some_and(|(new, prior)| {
-                                new.provider.id() == prior.provider.id()
-                                    && new.upstream_model_id == prior.upstream_model_id
-                                    && owners.contains(new.provider.id())
-                            })
-                    })
+                    .all(|model| old.keeps_model_binding(&providers, model, owners))
         });
         Self {
             config,
@@ -125,6 +116,23 @@ impl GatewayExecutor {
             catalog,
             plugins,
         }
+    }
+
+    /// A remembered route points at the published model, not just the spelling
+    /// of an alias. Never carry its state to another provider or account.
+    pub(crate) fn keeps_model_binding(
+        &self,
+        next: &ProviderRegistry,
+        model: &str,
+        unchanged: &std::collections::HashSet<String>,
+    ) -> bool {
+        next.resolve_known(model)
+            .zip(self.providers.resolve_known(model))
+            .is_some_and(|(new, old)| {
+                new.provider.id() == old.provider.id()
+                    && new.upstream_model_id == old.upstream_model_id
+                    && unchanged.contains(new.provider.id())
+            })
     }
 
     pub(crate) fn context_engine(&self) -> Option<Arc<ContextEngine>> {
