@@ -77,9 +77,6 @@ plugins.discover:
 plugins.installed:
   en: "Installed"
   zh-CN: "已安装"
-plugins.installed_count:
-  en: "Installed (%{count})"
-  zh-CN: "已安装（%{count}）"
 plugins.install:
   en: "Install"
   zh-CN: "安装"
@@ -884,15 +881,6 @@ connection.presets:
 connection.advanced:
   en: "Advanced Settings"
   zh-CN: "高级设置"
-routing.request:
-  en: "Request"
-  zh-CN: "请求"
-routing.schedule_clock:
-  en: "Local Time"
-  zh-CN: "本地时间"
-routing.choose_critic_models:
-  en: "Choose Critic Models"
-  zh-CN: "选择 Critic 模型"
 routing.none_selected:
   en: "Select at least one model"
   zh-CN: "请选择至少一个模型"
@@ -1145,15 +1133,15 @@ routing.gallery.subtitle:
 routing.gallery.create:
   en: "Create"
   zh-CN: "创建"
-routing.flow.critics:
-  en: "Critics × N"
-  zh-CN: "Critics × N"
-routing.flow.judge:
-  en: "Judge"
-  zh-CN: "Judge"
-routing.flow.final:
-  en: "Root"
-  zh-CN: "Root"
+routing.flow.single:
+  en: "Single"
+  zh-CN: "Single 直通"
+routing.flow.cascade:
+  en: "Cascade"
+  zh-CN: "Cascade 级联"
+routing.flow.critique:
+  en: "Critique"
+  zh-CN: "Critique 评审"
 routing.flow.clock:
   en: "Local time"
   zh-CN: "当前时间"
@@ -1190,6 +1178,9 @@ routing.fallbacks_detail:
 routing.effort:
   en: "Effort level"
   zh-CN: "调度档位"
+routing.effort_detail:
+  en: "Controls when turns stay on Fast, escalate via Cascade, or trigger cross-family Critique."
+  zh-CN: "控制请求何时走快模型直通、何时经裁判级联升级，以及是否开启跨家族评审。"
 routing.effort_standard:
   en: "Standard"
   zh-CN: "Standard"
@@ -1199,42 +1190,192 @@ routing.effort_high:
 routing.effort_max:
   en: "Max"
   zh-CN: "Max"
+routing.effort_recommended:
+  en: "Default"
+  zh-CN: "推荐"
+routing.effort_standard_tag_1:
+  en: "Fast first"
+  zh-CN: "快模型优先"
+routing.effort_standard_tag_2:
+  en: "Cascade ≥3/5"
+  zh-CN: "级联 ≥3/5"
+routing.effort_high_tag_1:
+  en: "Cascade ≥3/5"
+  zh-CN: "级联 ≥3/5"
+routing.effort_high_tag_2:
+  en: "Critique ≤2"
+  zh-CN: "评审 ≤2 位"
+routing.effort_max_tag_1:
+  en: "Cascade ≥4/5"
+  zh-CN: "级联 ≥4/5"
+routing.effort_max_tag_2:
+  en: "Critique ≤3 · xhigh"
+  zh-CN: "评审 ≤3 · 深度推理"
 routing.effort_standard_detail:
-  en: "Everyday edits and questions: favors fast Single turns with lightweight Cascade."
-  zh-CN: "日常编辑与问答：优先快模型 Single，必要时轻量 Cascade。"
+  en: "Everyday edits & Q&A: favors fast Single turns with lightweight Cascade."
+  zh-CN: "日常编辑与问答优先快模型直出，仅高难度或报错时级联升级。"
 routing.effort_high_detail:
-  en: "Feature work and debugging: Single for routine turns, Cascade for verifiable tasks, Critique for complex work."
-  zh-CN: "功能开发与调试：日常走 Single，可验证任务走 Cascade，复杂任务触发跨家族 Critique。"
+  en: "Feature work & debugging: Single for routine, Cascade for verifiable, Critique for hard turns."
+  zh-CN: "日常直通、可验证编码级联把关、复杂攻坚唤起跨家族评审。"
 routing.effort_max_detail:
-  en: "Long refactors and hard terminal tasks: opens up to 3 cross-family critics and max reasoning while keeping easy steps cheap."
-  zh-CN: "长链路重构与高难终端任务：开放至多 3 位跨家族 Critic 与最高推理深度，简单步仍保持低成本。"
+  en: "Deep refactors & hard tasks: opens up to 3 cross-family critics and max reasoning."
+  zh-CN: "长链路重构开放至多 3 位跨家族评审与深度推理，简单步仍保低价。"
+routing.fusion_map_title:
+  en: "Adaptive Routing Map"
+  zh-CN: "自适应调度拓扑"
+routing.fusion_map_zero_llm:
+  en: "0 LLM Router"
+  zh-CN: "零 LLM 路由"
+routing.fusion_preview_single:
+  en: "Single"
+  zh-CN: "日常直通"
+routing.fusion_preview_cascade:
+  en: "Cascade"
+  zh-CN: "级联升级"
+routing.fusion_preview_critique:
+  en: "Critique"
+  zh-CN: "深度评审"
+routing.fusion_preview_sticky:
+  en: "Sticky"
+  zh-CN: "缓存粘性"
+routing.fusion_router_badge:
+  en: "Router"
+  zh-CN: "中央调度"
+routing.fusion_router_title:
+  en: "Adaptive Router"
+  zh-CN: "自适应路由器"
+routing.fusion_router_signals:
+  en: "Complexity · Errors · Cache"
+  zh-CN: "复杂度 · 报错 · 缓存"
+routing.fusion_node_fast:
+  en: "Fast · Draft"
+  zh-CN: "Fast · 日常 / 草稿"
+routing.fusion_node_fast_sub:
+  en: "Routine turns & Cascade drafts"
+  zh-CN: "简单直答 · Cascade 起草"
+routing.fusion_node_fast_auto:
+  en: "Auto (cheapest healthy)"
+  zh-CN: "自动择优（低价健康）"
+routing.fusion_node_root:
+  en: "Root · Strong"
+  zh-CN: "Root · 主力强模型"
+routing.fusion_node_root_sub:
+  en: "Complex turns · Repair · Cache"
+  zh-CN: "复杂作答 · 升级修复 · 保缓存"
+routing.fusion_node_judge:
+  en: "Judge · Gate"
+  zh-CN: "Judge · 裁判把关"
+routing.fusion_node_judge_sub:
+  en: "Accept ≥%{score}/5 or escalate"
+  zh-CN: "≥%{score}/5 放行 · 否则升级"
+routing.fusion_node_critics:
+  en: "Critics · Pool"
+  zh-CN: "Critics · 评审池"
+routing.fusion_node_critics_sub:
+  en: "Up to %{max} cross-family"
+  zh-CN: "最多 %{max} 位跨家族并行"
+routing.fusion_node_critics_off:
+  en: "Inactive in Standard"
+  zh-CN: "Standard 档位不触发"
+routing.fusion_badge_direct:
+  en: "Direct ✓"
+  zh-CN: "直接返回"
+routing.fusion_badge_step_draft:
+  en: "1 · Draft"
+  zh-CN: "① 起草"
+routing.fusion_badge_step_score:
+  en: "2 · Score"
+  zh-CN: "② 评分"
+routing.fusion_badge_step_repair:
+  en: "3 · Repair"
+  zh-CN: "③ 修复"
+routing.fusion_badge_step_review:
+  en: "2 · Review"
+  zh-CN: "② 评审"
+routing.fusion_badge_step_revise:
+  en: "1 / 3 Revise"
+  zh-CN: "①起草 ③修订"
+routing.fusion_badge_cache_hit:
+  en: "Cache Warm"
+  zh-CN: "缓存命中"
+routing.fusion_badge_off:
+  en: "Off"
+  zh-CN: "未开启"
+routing.fusion_edge_score:
+  en: "1–5"
+  zh-CN: "1–5 分"
+routing.fusion_edge_escalate:
+  en: "Escalate"
+  zh-CN: "低分升级"
+routing.fusion_edge_review:
+  en: "Review"
+  zh-CN: "送审"
+routing.fusion_edge_revise:
+  en: "Revise"
+  zh-CN: "修订"
+routing.fusion_caption_single:
+  en: "Routine Q&A and small edits stream directly from Fast with zero extra verification latency."
+  zh-CN: "日常问答与轻改动由 Fast 直接流式作答，零额外校验延迟，响应最快且成本最低。"
+routing.fusion_caption_cascade:
+  en: "Fast drafts first and Judge scores 1–5: scores ≥%{score} return immediately; lower or truncated drafts escalate to Root."
+  zh-CN: "中等可验证任务由 Fast 先起草，Judge 旁路打 1–5 分：≥%{score} 分直接采纳返回，不达标或截断自动升级 Root 修复。"
+routing.fusion_caption_critique:
+  en: "Complex or error-prone work is drafted by Root, reviewed in parallel by up to %{max} cross-family Critics, and revised by Root if needed."
+  zh-CN: "高难度或连续报错任务由 Root 起草，最多 %{max} 位跨家族 Critic 并行只读评审；一致通过直出，有建议则交回 Root 修订。"
+routing.fusion_caption_critique_off:
+  en: "Standard tier prioritizes speed and does not auto-trigger Critique; switch to High or Max to enable cross-family review."
+  zh-CN: "当前为 Standard 档位，默认不触发 Critique；切换至 High 或 Max 档位即可启用跨家族并行评审。"
+routing.fusion_caption_sticky:
+  en: "While Root's prompt cache is warm in an active session, routine follow-ups stay on Root instead of thrashing KV cache."
+  zh-CN: "多轮会话中 Root 的 Prompt Cache 处于温热态时，后续常规轮次粘性留在 Root 上，避免频繁换模型击穿前缀缓存。"
+routing.fusion_roles:
+  en: "Model Roles"
+  zh-CN: "模型角色分配"
+routing.fusion_roles_detail:
+  en: "Fast saves cost on routine turns, Root owns hard work & cache stability, Judge gates Cascade, and Critics review hard work."
+  zh-CN: "Fast 降本提速，Root 兜底强能力与缓存稳定，Judge 仅负责 Cascade 裁判，Critics 仅负责 Critique 跨家族评审。"
+routing.fusion_same_fast_root_warn:
+  en: "Fast and Root point to the same model — Cascade escalation will not switch to a stronger model."
+  zh-CN: "Fast 与 Root 当前为同一模型：Cascade 升级不会切换到更强模型，建议为 Root 指定更强的旗舰模型。"
+routing.fusion_critics_count:
+  en: "%{count} selected"
+  zh-CN: "已选 %{count} 个"
+routing.fusion_critics_root_tag:
+  en: "Root"
+  zh-CN: "当前 Root"
+routing.fusion_critics_need_peer:
+  en: "Selected Critics match Root; pick at least one model from another family for cross-family Critique."
+  zh-CN: "已选 Critic 与当前 Root 相同；建议再勾选至少 1 个不同家族的模型以获得跨家族评审。"
+routing.fusion_options:
+  en: "Execution Options"
+  zh-CN: "执行选项"
 routing.fast_model:
-  en: "Fast / draft model"
-  zh-CN: "Fast 日常 / 草稿模型"
+  en: "Fast · Routine / Draft"
+  zh-CN: "Fast · 日常 / 草稿模型"
 routing.fast_model_detail:
-  en: "Handles routine Single turns and Cascade drafts; leave unset to auto-pick from the critic pool."
-  zh-CN: "处理日常 Single 轮次与 Cascade 草稿；留空时自动从 Critic 模型池择优。"
+  en: "Handles simple Single turns and Cascade drafts; choose a fast, low-cost model or leave Auto to pick from the Critic pool."
+  zh-CN: "处理简单 Single 轮次与 Cascade 起草；建议选低价快速模型，留空自动从 Critic 池按单价择优。"
 routing.fast_auto:
   en: "Auto"
   zh-CN: "自动"
 routing.final:
-  en: "Root / final model"
-  zh-CN: "Root / 主作答模型"
+  en: "Root · Strong Model"
+  zh-CN: "Root · 主力强模型"
 routing.final_detail:
-  en: "Owns complex turns, Cascade repairs, and Critique revisions while preserving prompt cache."
-  zh-CN: "主导复杂轮次、Cascade 修复与 Critique 修订，并保持会话 Prompt Cache 稳定。"
+  en: "Owns complex turns, Cascade escalations, and Critique revisions while keeping session Prompt Cache warm; choose your strongest model."
+  zh-CN: "主导复杂作答、Cascade 升级修复与 Critique 修订，并保持会话 Prompt Cache 稳定；建议选旗舰强模型。"
 routing.intermediate:
   en: "Show intermediate results"
-  zh-CN: "显示中间结果"
+  zh-CN: "显示中间过程"
 routing.intermediate_detail:
   en: "Show Cascade scores and Critique reviews before the final reply."
-  zh-CN: "在最终回答前展示 Cascade 评分与 Critique 评审结果。"
+  zh-CN: "在最终回答前展示 Cascade 评分与 Critique 评审摘要。"
 routing.judge:
-  en: "Judge"
-  zh-CN: "评审模型"
+  en: "Judge · Cascade Gate"
+  zh-CN: "Judge · 裁判模型"
 routing.judge_detail:
-  en: "Scores Cascade drafts 1–5 to decide whether to accept or escalate to Root."
-  zh-CN: "为 Cascade 草稿打 1–5 分，决定直接采纳或升级到 Root 修复。"
+  en: "Read-only sidecar for Cascade only: scores Fast drafts 1–5 to decide whether to accept or escalate to Root."
+  zh-CN: "仅用于 Cascade 旁路：为 Fast 草稿打 1–5 分，决定直接采纳或升级给 Root 修复。"
 routing.kind.failover:
   en: "Failover"
   zh-CN: "故障转移"
@@ -1259,12 +1400,12 @@ routing.load_failed:
 routing.loading:
   en: "Reading routes…"
   zh-CN: "正在读取路由…"
-routing.merge:
-  en: "Merging"
-  zh-CN: "合并方式"
 routing.min_successful:
-  en: "Minimum answers"
-  zh-CN: "最少成功回答"
+  en: "Minimum Critique reviews"
+  zh-CN: "最少有效评审"
+routing.min_successful_detail:
+  en: "Minimum completed Critics required to accept an approved Critique draft without revision."
+  zh-CN: "Critique 模式下直接采纳全部认可草稿所需的最少成功 Critic 数量。"
 routing.missing:
   en: "Missing model"
   zh-CN: "模型缺失"
@@ -1293,11 +1434,11 @@ routing.otherwise:
   en: "Other times"
   zh-CN: "其他时段"
 routing.critics:
-  en: "Critics"
-  zh-CN: "Critic 评审模型"
+  en: "Critics · Cross-Family Pool"
+  zh-CN: "Critics · 跨家族评审池"
 routing.critics_detail:
-  en: "%{count} candidate models available for cross-family Critique review."
-  zh-CN: "共 %{count} 个候选模型，用于跨家族 Critique 并行评审。"
+  en: "Read-only sidecar for Critique only: picks up to %{max} cross-family models in parallel to review Root's draft."
+  zh-CN: "仅用于 Critique 旁路：高难任务由 Root 起草后，并行挑选至多 %{max} 位不同家族模型只读评审。"
 routing.save:
   en: "Save and Restart Gateway"
   zh-CN: "保存并重启网关"
@@ -1589,12 +1730,81 @@ routing.flow_success:
 routing.flow_failure:
   en: "Entry fails"
   zh-CN: "入口失败"
-routing.simulate_failure:
-  en: "Simulate Entry Failure"
-  zh-CN: "模拟入口失败"
-routing.stop_simulation:
-  en: "Stop Preview"
-  zh-CN: "暂停预览"
+routing.failover_map_title:
+  en: "Failover Topology"
+  zh-CN: "故障转移拓扑"
+routing.failover_preview_healthy:
+  en: "Healthy"
+  zh-CN: "正常运行"
+routing.failover_preview_failed:
+  en: "Failover"
+  zh-CN: "模拟故障"
+routing.failover_fallback_count:
+  en: "%{count} fallbacks"
+  zh-CN: "%{count} 个备用"
+routing.failover_badge_active:
+  en: "Active"
+  zh-CN: "当前响应"
+routing.failover_badge_failed:
+  en: "Failed"
+  zh-CN: "首字失败"
+routing.failover_badge_takeover:
+  en: "Takeover"
+  zh-CN: "正在接管"
+routing.failover_caption_healthy:
+  en: "When the entry model responds normally, traffic streams straight through with zero overhead; errors or a 30 s stall before first token switch to Fallback 1."
+  zh-CN: "入口模型正常响应时直接流式返回，零额外转发开销；若首字输出前报错或 30 秒无响应，自动切换至备用 1。"
+routing.failover_caption_failed:
+  en: "Simulated failure: the entry model errored or stalled before first output, so the gateway immediately switches to %{model} while keeping the entry model name."
+  zh-CN: "模拟故障：入口模型在首字输出前报错或超时，网关立即切换至「%{model}」继续响应，客户端看到的模型名保持不变。"
+routing.failover_rules_title:
+  en: "Failover Contract"
+  zh-CN: "切换机制"
+routing.failover_rule_trigger_title:
+  en: "Trigger"
+  zh-CN: "触发条件"
+routing.failover_rule_trigger_detail:
+  en: "Upstream error, stream error event, or 30 s without first output."
+  zh-CN: "首字输出前报错、流内 error 事件，或 30 秒无首字输出。"
+routing.failover_rule_order_title:
+  en: "Sequential"
+  zh-CN: "按序尝试"
+routing.failover_rule_order_detail:
+  en: "Tries up to 4 fallbacks once each without cascading; last model has no timeout."
+  zh-CN: "按序尝试至多 4 个备用且不级联；最后一个模型不设首字超时。"
+routing.failover_rule_visibility_title:
+  en: "Observable"
+  zh-CN: "过程可见"
+routing.failover_rule_visibility_detail:
+  en: "Buffers pre-output events in order and prepends a status note showing the switched model."
+  zh-CN: "缓冲首字前事件按序回放，并在首条状态中注明切换来源。"
+routing.schedule_timeline_title:
+  en: "24-Hour Local Timeline"
+  zh-CN: "24 小时本地时间轴"
+routing.schedule_now:
+  en: "Now %{time}"
+  zh-CN: "现在 %{time}"
+routing.schedule_active_now:
+  en: "Active: %{model}"
+  zh-CN: "当前生效：%{model}"
+routing.schedule_live_badge:
+  en: "Live"
+  zh-CN: "生效中"
+routing.schedule_overnight:
+  en: "Overnight"
+  zh-CN: "跨午夜"
+routing.schedule_overlap_warn:
+  en: "Overlapping time slots detected — the first matching slot in the list wins."
+  zh-CN: "检测到重叠时间段：运行时将按列表顺序优先命中靠前的时段。"
+routing.schedule_slots_count:
+  en: "%{count} slots"
+  zh-CN: "%{count} 个时段"
+routing.schedule_default_detail:
+  en: "Used whenever local time falls outside all configured slots."
+  zh-CN: "本地时间未命中任何时段时，默认使用此模型作答。"
+routing.schedule_limit:
+  en: "%{count} / 24"
+  zh-CN: "%{count} / 24 个时段"
 usage.view_overview:
   en: "Overview"
   zh-CN: "用量概览"

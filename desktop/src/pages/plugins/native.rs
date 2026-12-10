@@ -21,8 +21,8 @@ use rust_i18n::t;
 use serde_json::{Number, Value};
 
 use super::{
-    CardAction, PluginsPage, config_query, feedback, health_badge, is_busy, kind_label,
-    localized_desc, plugin_change, runtime_label,
+    CardAction, PluginsPage, config_query, feedback, health_badge, installed_indicator, is_busy,
+    kind_label, localized_desc, plugin_change, runtime_label,
 };
 use crate::cli::Secret;
 use crate::console::Console;
@@ -33,7 +33,7 @@ use crate::model::{
 use crate::sdui::{plugin_text, render_ui_view};
 use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
-use crate::widgets::{letter_logo_tile, pill, row_divider, section, setting_row};
+use crate::widgets::{plugin_icon_tile, row_divider, section, setting_row};
 
 const NATIVE_SECRETS_ENV: &str = "CODEX_MIXIN_DESKTOP_PLUGIN_SECRETS";
 
@@ -723,7 +723,7 @@ impl PluginDetail {
                 let label = if draft.field.required {
                     tr!("plugins.required_field", field = label)
                 } else {
-                    label.into()
+                    label
                 };
                 v_flex()
                     .gap_1()
@@ -924,9 +924,7 @@ impl PluginDetail {
             .actions
             .iter()
             .filter(|action| !action.requires_target_model);
-        if action_buttons.clone().next().is_none() {
-            return None;
-        }
+        action_buttons.clone().next()?;
         let body = v_flex().children(action_buttons.enumerate().map(|(index, action)| {
             let args = vec![
                 "plugin".into(),
@@ -1155,20 +1153,32 @@ impl Render for PluginDetail {
         let pending = page.running.as_ref().and_then(Option::as_deref) == Some(self.id.as_str());
         let error = page.change_error(Some(self.id.clone()), self.page.downgrade(), cx);
         let show_installed = installed.is_some() && market_action.is_none();
+        let kinds: &[String] = installed
+            .as_ref()
+            .map(|plugin| plugin.kinds.as_slice())
+            .or_else(|| market.as_ref().map(|entry| entry.kinds.as_slice()))
+            .unwrap_or(&[]);
         let header = h_flex()
             .w_full()
-            .min_h(px(76.0))
-            .px_4()
+            .px_5()
+            .py_4()
             .gap_3()
             .border_b_1()
             .border_color(colors.border)
-            .child(letter_logo_tile(&name, cx))
+            .child(plugin_icon_tile(kinds, true, cx))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
-                    .child(div().text_base().font_semibold().truncate().child(name))
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(colors.foreground)
+                            .truncate()
+                            .child(name),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1206,16 +1216,9 @@ impl Render for PluginDetail {
                 )
             })
             .when(show_installed, |header| {
-                header.child(pill(
-                    if pending {
-                        tr!("plugins.working")
-                    } else {
-                        tr!("plugins.installed")
-                    },
-                    colors.muted_foreground,
-                ))
+                header.child(installed_indicator(pending, cx))
             });
-        let mut body = v_flex().w_full().gap_3().p_4();
+        let mut body = v_flex().w_full().gap_4().px_5().py_4();
         if let Some((en, zh, version, kinds, runtime, homepage)) = installed
             .as_ref()
             .map(|plugin| {
@@ -1248,12 +1251,19 @@ impl Render for PluginDetail {
             body = body.child(
                 v_flex()
                     .gap_3()
-                    .child(div().text_sm().child(localized_desc(en, zh)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(px(21.0))
+                            .text_color(colors.foreground.opacity(0.84))
+                            .child(localized_desc(en, zh)),
+                    )
                     .child(
                         h_flex()
-                            .rounded(cx.theme().radius)
+                            .rounded(px(8.0))
                             .border_1()
                             .border_color(colors.border)
+                            .bg(colors.muted)
                             .overflow_hidden()
                             .children(
                                 [
@@ -1280,7 +1290,13 @@ impl Render for PluginDetail {
                                                 .text_color(colors.muted_foreground)
                                                 .child(label),
                                         )
-                                        .child(div().text_sm().child(value))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(colors.foreground)
+                                                .child(value),
+                                        )
                                 }),
                             ),
                     )
