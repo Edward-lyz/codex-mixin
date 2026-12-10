@@ -1,28 +1,28 @@
 class CodexMixin < Formula
   desc "Local gateway that lets Codex, Claude Code and other agents use any model"
   homepage "https://github.com/Edward-lyz/codex-mixin"
-  version "1.0.4"
+  version "1.0.5"
   license "CC-BY-NC-4.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-cli-1.0.4-aarch64-apple-darwin.tar.gz"
-      sha256 "991d2b00fccb524a459294d6af464dee16c46aa09b500eee2012047f460f7cc0"
+      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-cli-1.0.5-aarch64-apple-darwin.tar.gz"
+      sha256 "8fe451823d9fbc7e35eeab6e954dd3f9ade50a61f33e045fd5967a423030ec05"
     end
     on_intel do
-      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-cli-1.0.4-x86_64-apple-darwin.tar.gz"
-      sha256 "91e7dc657b6be224f1aab538217f9e21cfd4c73f96138684ba1fcdc88d89739d"
+      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-cli-1.0.5-x86_64-apple-darwin.tar.gz"
+      sha256 "f5802394518eaf40b288c0bab58501c7d46495310f46104239f3faa7693e6397"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-cli-1.0.4-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "835054ca39e2914c35c6016e890e2f8d76b93b2ff17cb8ebe0f3aee7411314b7"
+      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-cli-1.0.5-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "8783887bcccc7fbc55c287956a2199d537ed3c9f06eae2edfecb7ab57d011537"
     end
     on_intel do
-      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-cli-1.0.4-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "ba217466d75978e1bea740f56c894928d9d3528c93d94299a216bf07a7c33fcf"
+      url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-cli-1.0.5-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "531f8106f10c6416b31af8c8ae5d74901a68142cce8088ca03fd98c67afadce6"
     end
   end
 
