@@ -188,16 +188,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
         }
     };
     if !changes.auto_selected.is_empty() {
-        crate::cli::commands::providers::models::probe_new_models(
-            &prepared.id,
-            &changes.auto_selected,
-            true,
-        )
-        .await
-        .map_err(|source| OperationError::AfterCommit {
-            stage: "model capability probe",
-            source,
-        })?;
+        super::models::sync_model_clients().await?;
     }
     Ok(())
 }

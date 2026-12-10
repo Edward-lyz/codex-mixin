@@ -838,10 +838,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Catalog { template_catalog } => {
             let config = GatewayConfig::from_stored_config()?;
             let state = AppState::new(config.clone())?;
-            let mut models = state.fetch_models().await?;
-            state
-                .probe_web_search_capabilities(&mut models, false)
-                .await?;
+            let models = state.fetch_models().await?;
+            state.refresh_web_search_catalog(&models)?;
             let template = load_template_catalog(template_catalog.as_deref())?;
             let metadata = load_model_metadata_resolver().await?;
             let mut catalog = codex_catalog_from_models_with_metadata(

@@ -192,6 +192,14 @@ impl AppState {
         &self.websocket_proxy_env
     }
 
+    pub fn refresh_web_search_catalog(
+        &self,
+        models: &[crate::anthropic::ModelInfo],
+    ) -> anyhow::Result<()> {
+        self.web_search_capabilities
+            .refresh_catalog(models, &self.providers)
+    }
+
     pub async fn probe_web_search_capabilities(
         &self,
         models: &mut [crate::anthropic::ModelInfo],

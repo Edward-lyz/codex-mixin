@@ -48,26 +48,31 @@ impl WebSearchCapabilities {
         } else {
             BTreeMap::new()
         };
+        // Older probes stored an inconclusive observation as a negative verdict.
+        models.retain(|_, capability| capability.evidence != "no_search_evidence");
         let resolved_at = unix_seconds()?;
         for provider in config.providers.iter().filter(|provider| provider.enabled) {
-            for model_id in &provider.selected_models {
-                let Some(model) = provider
-                    .cached_models
-                    .iter()
-                    .find(|model| model.id == *model_id)
-                else {
+            let selected: HashSet<_> = provider
+                .selected_models
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for model in &provider.cached_models {
+                if provider.model_selection != crate::provider::ModelSelectionMode::All
+                    && !selected.contains(model.id.as_str())
+                {
                     continue;
-                };
+                }
                 let Some(supported) = model.supports_web_search else {
                     continue;
                 };
-                let catalog_model = catalog_model_slug(model_id, &provider.id);
+                let catalog_model = catalog_model_slug(&model.id, &provider.id);
                 models.insert(
                     catalog_model.clone(),
                     ModelWebSearchCapability {
                         model: catalog_model,
                         provider_id: provider.id.clone(),
-                        upstream_model: model_id.clone(),
+                        upstream_model: model.id.clone(),
                         supported,
                         evidence: "resolved capability metadata".to_owned(),
                         error: None,
@@ -102,6 +107,7 @@ impl WebSearchCapabilities {
             }
             if let Some(supported) = capabilities
                 .get(&model.id)
+                .filter(|capability| capability.error.is_none())
                 .map(|capability| capability.supported)
             {
                 model.supports_web_search = Some(supported);
@@ -128,47 +134,35 @@ impl WebSearchCapabilities {
             .collect()
     }
 
-    pub async fn probe_models(
+    /// Reconcile the catalog and prune retired routes without contacting an upstream.
+    pub fn refresh_catalog(
         &self,
-        models: &mut [ModelInfo],
-        config: &GatewayConfig,
+        models: &[ModelInfo],
         providers: &ProviderRegistry,
-        force: bool,
-    ) -> anyhow::Result<WebSearchProbeSummary> {
-        let now = unix_seconds()?;
-        let model_targets = probe_model_targets(models, providers);
-        let declared_models = models
-            .iter()
-            .filter(|model| model.supports_web_search.is_some())
-            .map(|model| model.id.clone())
-            .collect::<HashSet<_>>();
+    ) -> anyhow::Result<()> {
+        self.record_catalog(
+            models,
+            &probe_model_targets(models, providers),
+            unix_seconds()?,
+        )?;
+        Ok(())
+    }
+
+    fn record_catalog(
+        &self,
+        models: &[ModelInfo],
+        model_targets: &[ProbeTarget],
+        now: u64,
+    ) -> anyhow::Result<HashSet<String>> {
         let current_models = model_targets
             .iter()
             .map(|(model, _, _)| model.clone())
             .collect::<HashSet<_>>();
-        let candidates = {
-            let capabilities = self
-                .models
-                .read()
-                .expect("web search capability lock poisoned");
-            model_targets
-                .iter()
-                // Probes are paid completions; providers whose catalog states
-                // real capabilities are never probed, even when forced.
-                .filter(|(_, provider, _)| !provider.definition().declares_model_capabilities())
-                .filter(|(model, _, _)| {
-                    force
-                        || (!declared_models.contains(model.as_str())
-                            && !capabilities.contains_key(model))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
         let declared_support = models
             .iter()
             .filter_map(|model| Some((model.id.as_str(), model.supports_web_search?)))
             .collect::<std::collections::HashMap<_, _>>();
-        let pruned = {
+        let changed = {
             let mut capabilities = self
                 .models
                 .write()
@@ -177,7 +171,7 @@ impl WebSearchCapabilities {
             capabilities.retain(|model, _| current_models.contains(model));
             let mut changed = capabilities.len() != previous_len;
             // A catalog-declared capability is recorded as-is, without a probe.
-            for (model, provider, upstream_model) in &model_targets {
+            for (model, provider, upstream_model) in model_targets {
                 let Some(&supported) = declared_support.get(model.as_str()) else {
                     continue;
                 };
@@ -203,6 +197,45 @@ impl WebSearchCapabilities {
                 changed = true;
             }
             changed
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(current_models)
+    }
+
+    pub async fn probe_models(
+        &self,
+        models: &mut [ModelInfo],
+        config: &GatewayConfig,
+        providers: &ProviderRegistry,
+        force: bool,
+    ) -> anyhow::Result<WebSearchProbeSummary> {
+        let now = unix_seconds()?;
+        let model_targets = probe_model_targets(models, providers);
+        let declared_models = models
+            .iter()
+            .filter(|model| model.supports_web_search.is_some())
+            .map(|model| model.id.clone())
+            .collect::<HashSet<_>>();
+        let current_models = self.record_catalog(models, &model_targets, now)?;
+        let candidates = {
+            let capabilities = self
+                .models
+                .read()
+                .expect("web search capability lock poisoned");
+            model_targets
+                .iter()
+                // Probes are paid completions; providers whose catalog states
+                // real capabilities are never probed, even when forced.
+                .filter(|(_, provider, _)| !provider.definition().declares_model_capabilities())
+                .filter(|(model, _, _)| {
+                    force
+                        || (!declared_models.contains(model.as_str())
+                            && !capabilities.contains_key(model))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let attempted = candidates.len();
         if !candidates.is_empty() {
@@ -233,8 +266,6 @@ impl WebSearchCapabilities {
                     capabilities.insert(capability.model.clone(), capability);
                 }
             }
-            self.save()?;
-        } else if pruned {
             self.save()?;
         }
 

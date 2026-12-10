@@ -355,8 +355,8 @@ pub(super) enum Command {
     },
     #[command(name = "refresh-codex-catalog", hide = true)]
     RefreshCodexCatalog,
+    /// Explicitly check hosted web search support; upstream inference may be billed.
     #[command(name = "probe-web-search")]
-    #[command(hide = true)]
     ProbeWebSearch {
         #[arg(long)]
         force: bool,
@@ -698,9 +698,9 @@ pub(super) enum ProviderCommand {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Refresh the provider model catalog.
+    /// Refresh the provider model catalog without running inference.
     Discover { id: String },
-    /// Re-probe capabilities for models currently added to Codex, replacing cached results.
+    /// Probe selected models and replace cached capabilities. Upstream inference may be billed.
     Probe { id: String },
     /// Test provider authentication and model access.
     Test(crate::cli::commands::providers::TestProviderOptions),

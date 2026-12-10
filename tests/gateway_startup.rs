@@ -122,6 +122,123 @@ async fn wait_for_runtime(
     }
 }
 
+/// The foreground service runs the periodic discovery routine on its first tick.
+/// A changed upstream catalog must become visible after a real gateway reload
+/// without either server instance or the refresh routine spending model tokens.
+#[tokio::test]
+async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
+    use codex_mixin::provider::ProviderProtocol;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let starts = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completions = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get({
+            let starts = starts.clone();
+            let release = release.clone();
+            move || {
+                let (starts, release) = (starts.clone(), release.clone());
+                async move {
+                    starts.notify_one();
+                    release.notified().await;
+                    axum::Json(json!({"data": [
+                        {"id":"old-model","supports_tool_search":true},
+                        {"id":"declared","supports_web_search":true,"supports_tool_search":false}
+                    ]}))
+                }
+            }
+        }))
+        .fallback(post({
+            let completions = completions.clone();
+            move || {
+                completions.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::PAYMENT_REQUIRED }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = ProviderPreset::Custom.create("custom", "fixture-key");
+    provider.protocol = ProviderProtocol::AnthropicMessages;
+    provider.api_path = "/v1/messages".to_owned();
+    provider.base_url = upstream.clone();
+    provider.quota_url = Some(format!("{upstream}/quota"));
+    provider.models_refreshed_at_ms = Some(1);
+    provider.selected_models = vec!["old-model".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "old-model".into(),
+        ..Default::default()
+    }];
+    let directory = tempfile::tempdir().unwrap();
+    save_stored_config_to_path(
+        &directory.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(directory.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&directory.path().join("runtime.json"), &mut gateway.0).await;
+    tokio::time::timeout(STARTUP_TIMEOUT, starts.notified())
+        .await
+        .expect("no scheduled metadata GET");
+    let client = reqwest::Client::new();
+    let list = || {
+        client
+            .get(format!("http://{}/v1/models", runtime.bind))
+            .bearer_auth("fixture-gateway-key")
+            .send()
+    };
+    let initial: Value = list()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["data"][0]["id"], "old-model-custom");
+    assert!(initial["data"][0].get("supports_web_search").is_none());
+    release.notify_one();
+    let models = tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if let Ok(response) = list().await
+                && let Ok(catalog) = response.json::<Value>().await
+                && let Some(models) = catalog["data"].as_array()
+                && models.iter().any(|m| m["id"] == "declared-custom")
+            {
+                break models.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway did not reload the refreshed catalog");
+    let old = models
+        .iter()
+        .find(|m| m["id"] == "old-model-custom")
+        .unwrap();
+    assert_eq!(old["supports_tool_search"], true);
+    assert!(old.get("supports_web_search").is_none());
+    let declared = models
+        .iter()
+        .find(|m| m["id"] == "declared-custom")
+        .unwrap();
+    assert_eq!(declared["supports_web_search"], true);
+    assert_eq!(declared["supports_tool_search"], false);
+    assert_eq!(completions.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn daemon_upgrade_keeps_bind_mode() {
     enum Replacement {
