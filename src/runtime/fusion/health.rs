@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::FusionProfile;
 use crate::gateway::{GatewayExecutor, ResolvedModelRoute};
@@ -204,7 +204,7 @@ pub(super) fn select_critics(
 /// Deterministic single-model fallback ranker weighing health, session cache
 /// affinity, task complexity fit, and list cost when a planned model or
 /// multi-model workflow is unhealthy. Returns `None` when every non-excluded
-/// candidate is `Unhealthy`.
+/// compatible candidate is `Unhealthy`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rank_healthy_single(
     executor: &GatewayExecutor,
@@ -214,12 +214,23 @@ pub(super) fn rank_healthy_single(
     sticky_root: Option<&str>,
     exclude: Option<&str>,
     signals: TurnSignals,
+    image_capabilities: &HashMap<String, bool>,
     skipped: &mut Vec<(String, String)>,
     probes: &mut TurnProbes,
 ) -> Option<(String, ModelHealth)> {
     let candidates = collect_single_candidates(profile, fast_model, exclude);
     let mut ranked = Vec::new();
     for (order, candidate) in candidates.iter().enumerate() {
+        let supports_image = image_capabilities.get(*candidate).copied();
+        if supports_image == Some(false) {
+            if !skipped.iter().any(|(model, _)| model == candidate) {
+                skipped.push((
+                    (*candidate).to_owned(),
+                    "does not accept image input".to_owned(),
+                ));
+            }
+            continue;
+        }
         let check = evaluate_model_health(executor, runtime, candidate, probes);
         if check.health == ModelHealth::Unhealthy {
             if let Some(reason) = check.reason
@@ -229,22 +240,28 @@ pub(super) fn rank_healthy_single(
             }
             continue;
         }
-        let score = score_single_candidate(
-            executor,
-            &check,
-            candidate,
-            profile,
-            fast_model,
-            sticky_root,
-            signals,
-        );
-        ranked.push((score, order, *candidate, check.health));
+        let score =
+            score_single_candidate(&check, candidate, profile, fast_model, sticky_root, signals);
+        ranked.push((
+            check.health,
+            supports_image == Some(true),
+            score,
+            order,
+            *candidate,
+        ));
     }
 
-    ranked.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    ranked.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then(right.1.cmp(&left.1))
+            .then(right.2.cmp(&left.2))
+            .then(left.3.cmp(&right.3))
+    });
     ranked
         .first()
-        .map(|(_, _, model, health)| ((*model).to_owned(), *health))
+        .map(|(health, _, _, _, model)| ((*model).to_owned(), *health))
 }
 
 fn collect_single_candidates<'a>(
@@ -266,23 +283,7 @@ fn collect_single_candidates<'a>(
     candidates
 }
 
-pub(super) fn model_supports_image(executor: &GatewayExecutor, model_ref: &str) -> Option<bool> {
-    let ResolvedModelRoute::Provider {
-        provider_id,
-        upstream_model_id,
-        ..
-    } = executor.resolve_model_reference(model_ref).ok()?
-    else {
-        return None;
-    };
-    executor
-        .providers
-        .provider(&provider_id)?
-        .model_supports_image(&upstream_model_id)
-}
-
 fn score_single_candidate(
-    executor: &GatewayExecutor,
     check: &ModelHealthCheck,
     candidate: &str,
     profile: &FusionProfile,
@@ -297,13 +298,6 @@ fn score_single_candidate(
     };
     if sticky_root == Some(candidate) {
         score += 120;
-    }
-    if signals.has_images {
-        match model_supports_image(executor, candidate) {
-            Some(true) => score += 120,
-            Some(false) => score -= 300,
-            None => {}
-        }
     }
     score += task_fit_bonus(candidate, &profile.final_model, fast_model, signals);
     if signals.complexity < 45

@@ -209,24 +209,29 @@ pub(crate) async fn collect_response_stream(
                 continue;
             }
             let event_name = event.event.as_deref();
-            if let Some(name) = event_name
+            let generic_event = matches!(event_name, None | Some("message"));
+            if !generic_event
                 && !matches!(
-                    name,
-                    "response.completed"
-                        | "response.output_item.done"
-                        | "response.incomplete"
-                        | "response.failed"
+                    event_name,
+                    Some(
+                        "response.completed"
+                            | "response.output_item.done"
+                            | "response.incomplete"
+                            | "response.failed"
+                    )
                 )
             {
                 continue;
             }
             let mut payload: Value = match serde_json::from_str(&event.data) {
                 Ok(payload) => payload,
-                Err(_) if event_name.is_none() => continue,
+                Err(_) if generic_event => continue,
                 Err(error) => return Err(error.into()),
             };
-            let kind = event_name
-                .or_else(|| payload.get("type").and_then(Value::as_str))
+            let kind = payload
+                .get("type")
+                .and_then(Value::as_str)
+                .or(event_name)
                 .unwrap_or_default();
             match kind {
                 "response.completed" => {

@@ -15,7 +15,7 @@ pub(crate) fn flat_model_id(catalog_slug: &str) -> String {
     )
 }
 
-pub(super) fn unflatten_model_id(alias: &str) -> Option<String> {
+pub(crate) fn unflatten_model_id(alias: &str) -> Option<String> {
     let encoded = alias.strip_prefix(FLAT_MODEL_PREFIX)?;
     let slug = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
     (slug.contains('/') && flat_model_id(&slug) == alias).then_some(slug)

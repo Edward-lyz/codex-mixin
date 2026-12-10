@@ -46,6 +46,86 @@ pub(crate) struct ContextRun {
     guidance_only: bool,
 }
 
+/// Session-scoped Context Engine view held across a multi-model Fusion turn
+/// (`Cascade` / `Critique`). Expands checkpoints, `previous_response_id`
+/// chains, and compressed archives once up front so drafts and repaired finals
+/// see the canonical history while read-only sidecars (`Judge`, `Critics`) and
+/// internal feedback prompts stay isolated from `context.db`.
+pub(crate) struct FusionContextTurn {
+    run: ContextRun,
+    lease: crate::context::engine::Lease,
+    pub(crate) view: TurnView,
+}
+
+impl FusionContextTurn {
+    pub(crate) async fn prepare(
+        executor: &GatewayExecutor,
+        body: &Value,
+        headers: &HeaderMap,
+    ) -> Result<Option<Self>, GatewayError> {
+        let Some(run) = ContextRun::prepare(executor, body, headers).await? else {
+            return Ok(None);
+        };
+        let lease = run
+            .engine
+            .acquire_lease(&run.session)
+            .await
+            .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
+        let view =
+            context_input(&run.engine, &run.session, headers, body, run.window_tokens).await?;
+        Ok(Some(Self { run, lease, view }))
+    }
+
+    pub(crate) fn expand(&mut self, body: Value) -> Value {
+        compose_read_only_body(body, std::mem::take(&mut self.view.items))
+    }
+
+    pub(crate) async fn stream(
+        self,
+        executor: GatewayExecutor,
+        plan: RequestPlan,
+        headers: HeaderMap,
+    ) -> Result<ResponseStream, GatewayError> {
+        self.run
+            .stream_with_view(executor, plan, headers, self.view, self.lease)
+            .await
+    }
+
+    pub(crate) fn record_completed(
+        &self,
+        executor: &GatewayExecutor,
+        model_reference: &str,
+        completed: &Value,
+    ) {
+        if !self.run.enabled {
+            return;
+        }
+        let cache_metrics_available = match executor.resolve_model_reference(model_reference) {
+            Ok(super::ResolvedModelRoute::Provider {
+                provider_id,
+                upstream_model_id,
+                native_responses,
+                ..
+            }) => {
+                native_responses.is_some()
+                    || executor
+                        .cache_shapes
+                        .usage()
+                        .cache_metrics_available(&provider_id, &upstream_model_id)
+            }
+            _ => false,
+        };
+        self.run.record_usage(completed, cache_metrics_available);
+        let output = completed
+            .get("output")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.run
+            .record_completed(completed, self.view.revision, output);
+    }
+}
+
 impl ContextRun {
     /// Returns None when context management does not apply, so the caller keeps
     /// its existing request path.
@@ -116,7 +196,7 @@ impl ContextRun {
     pub(crate) async fn stream(
         self,
         executor: GatewayExecutor,
-        mut plan: RequestPlan,
+        plan: RequestPlan,
         headers: HeaderMap,
     ) -> Result<ResponseStream, GatewayError> {
         let lease = self
@@ -132,6 +212,18 @@ impl ContextRun {
             self.window_tokens,
         )
         .await?;
+        self.stream_with_view(executor, plan, headers, view, lease)
+            .await
+    }
+
+    async fn stream_with_view(
+        self,
+        executor: GatewayExecutor,
+        mut plan: RequestPlan,
+        headers: HeaderMap,
+        view: TurnView,
+        lease: crate::context::engine::Lease,
+    ) -> Result<ResponseStream, GatewayError> {
         if !self.enabled {
             return self
                 .stream_read_only(executor, plan, headers, view, lease)

@@ -94,6 +94,7 @@ pub(super) struct MapperState {
 pub(super) struct Usage {
     pub(super) input_tokens: Option<u64>,
     pub(super) cached_tokens: Option<u64>,
+    pub(super) cache_creation_tokens: Option<u64>,
     pub(super) output_tokens: Option<u64>,
     pub(super) reasoning_tokens: Option<u64>,
 }
@@ -292,9 +293,18 @@ impl MapperState {
         let input_tokens = self.usage.input_tokens.unwrap_or(0);
         let output_tokens = self.usage.output_tokens.unwrap_or(0);
         let mut response = self.response_base("completed");
+        let mut input_tokens_details =
+            json!({"cached_tokens": self.usage.cached_tokens.unwrap_or(0)});
+        if let Some(cache_creation) = self
+            .usage
+            .cache_creation_tokens
+            .filter(|tokens| *tokens > 0)
+        {
+            input_tokens_details["cache_creation_tokens"] = json!(cache_creation);
+        }
         response["usage"] = json!({
             "input_tokens": input_tokens,
-            "input_tokens_details": {"cached_tokens": self.usage.cached_tokens.unwrap_or(0)},
+            "input_tokens_details": input_tokens_details,
             "output_tokens": output_tokens,
             "output_tokens_details": {"reasoning_tokens": self.usage.reasoning_tokens.unwrap_or(0)},
             "total_tokens": input_tokens + output_tokens

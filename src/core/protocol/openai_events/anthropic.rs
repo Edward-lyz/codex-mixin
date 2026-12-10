@@ -126,6 +126,7 @@ fn handle_anthropic_event(
                     .map(str::to_owned);
                 state.native_usage = data
                     .pointer("/message/usage")
+                    .filter(|usage| usage.is_object())
                     .cloned()
                     .unwrap_or_else(|| json!({}));
             }
@@ -481,10 +482,18 @@ fn update_anthropic_input_usage(state: &mut MapperState, usage: &Value) {
         return;
     }
 
+    let uncached = state
+        .usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_sub(state.usage.cached_tokens.unwrap_or(0))
+        .saturating_sub(state.usage.cache_creation_tokens.unwrap_or(0));
+    state.usage.cached_tokens = cache_read_tokens.or(state.usage.cached_tokens);
+    state.usage.cache_creation_tokens = cache_creation_tokens.or(state.usage.cache_creation_tokens);
     state.usage.input_tokens = Some(
-        input_tokens.unwrap_or(0)
-            + cache_read_tokens.unwrap_or(0)
-            + cache_creation_tokens.unwrap_or(0),
+        input_tokens
+            .unwrap_or(uncached)
+            .saturating_add(state.usage.cached_tokens.unwrap_or(0))
+            .saturating_add(state.usage.cache_creation_tokens.unwrap_or(0)),
     );
-    state.usage.cached_tokens = cache_read_tokens;
 }

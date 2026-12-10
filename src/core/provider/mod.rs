@@ -32,7 +32,7 @@ pub use oauth_binding::{
 mod model_alias;
 mod model_order;
 mod pricing;
-pub(crate) use model_alias::flat_model_id;
+pub(crate) use model_alias::{flat_model_id, unflatten_model_id};
 pub use model_order::{ModelOrder, compare_model_ids};
 pub(crate) use pricing::{LivePrices, ModelPrices};
 mod models_dev;

@@ -363,6 +363,7 @@ struct AnthropicStreamState {
     completed_keys: HashSet<String>,
     input_tokens: u64,
     cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
     output_tokens: u64,
     used_tool: bool,
     native: bool,
@@ -381,6 +382,7 @@ impl AnthropicStreamState {
             completed_keys: HashSet::new(),
             input_tokens: 0,
             cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             output_tokens: 0,
             used_tool: false,
             native,
@@ -393,14 +395,26 @@ impl AnthropicStreamState {
             self.message_id = id.to_owned();
         }
         if let Some(usage) = response.get("usage") {
-            self.input_tokens = usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.input_tokens);
-            self.cache_read_input_tokens = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(self.cache_read_input_tokens);
+            if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
+                self.input_tokens = input_tokens;
+                self.cache_read_input_tokens = usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                self.cache_creation_input_tokens = usage
+                    .pointer("/input_tokens_details/cache_creation_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            } else {
+                self.cache_read_input_tokens = usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.cache_read_input_tokens);
+                self.cache_creation_input_tokens = usage
+                    .pointer("/input_tokens_details/cache_creation_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.cache_creation_input_tokens);
+            }
             self.output_tokens = usage
                 .get("output_tokens")
                 .and_then(Value::as_u64)
@@ -425,7 +439,7 @@ impl AnthropicStreamState {
                     "model":self.model,
                     "stop_reason":Value::Null,
                     "stop_sequence":Value::Null,
-                    "usage":self.native_usage.clone().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, 0))
+                    "usage":self.native_usage.clone().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, self.cache_creation_input_tokens, 0))
                 }
             }),
         )]
@@ -572,7 +586,7 @@ impl AnthropicStreamState {
             json!({
                 "type":"message_delta",
                 "delta":{"stop_reason":stop_reason,"stop_sequence":native_delta.and_then(|delta| delta.get("stop_sequence")).cloned().unwrap_or(Value::Null)},
-                "usage":response.and_then(|response| response.pointer("/__mixin_native/usage")).cloned().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, self.output_tokens))
+                "usage":response.and_then(|response| response.pointer("/__mixin_native/usage")).filter(|usage| usage.as_object().is_some_and(|map| !map.is_empty())).cloned().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, self.cache_creation_input_tokens, self.output_tokens))
             }),
         ));
         events.push(anthropic_event(
@@ -591,15 +605,21 @@ fn anthropic_event(event: &str, payload: Value) -> Bytes {
 fn responses_usage_to_anthropic(
     input_tokens: u64,
     cached_tokens: u64,
+    cache_creation_tokens: u64,
     output_tokens: u64,
 ) -> Value {
     let cached = cached_tokens.min(input_tokens);
+    let remaining = input_tokens.saturating_sub(cached);
+    let cache_creation = cache_creation_tokens.min(remaining);
     let mut usage = json!({
-        "input_tokens": input_tokens.saturating_sub(cached),
+        "input_tokens": remaining.saturating_sub(cache_creation),
         "output_tokens": output_tokens
     });
     if cached > 0 {
         usage["cache_read_input_tokens"] = json!(cached);
+    }
+    if cache_creation > 0 {
+        usage["cache_creation_input_tokens"] = json!(cache_creation);
     }
     usage
 }
@@ -683,7 +703,10 @@ fn handle_responses_event(
                 if let Some(id) = payload.pointer("/message/id").and_then(Value::as_str) {
                     state.message_id = id.to_owned();
                 }
-                state.native_usage = payload.pointer("/message/usage").cloned();
+                state.native_usage = payload
+                    .pointer("/message/usage")
+                    .filter(|usage| usage.as_object().is_some_and(|map| !map.is_empty()))
+                    .cloned();
             }
             state.ensure_started()
         }
@@ -1031,12 +1054,17 @@ pub(crate) fn collected_to_anthropic_message(
         "content":content,
         "stop_reason":stop_reason,
         "stop_sequence":native.and_then(|native| native.pointer("/delta/stop_sequence")).cloned().unwrap_or(Value::Null),
-        "usage":native.and_then(|native| native.get("usage")).cloned().unwrap_or_else(|| {
-            responses_usage_to_anthropic(
-                collected.response.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                collected.response.pointer("/usage/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0),
-                collected.response.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
-            )
-        })
+        "usage":native
+            .and_then(|native| native.get("usage"))
+            .filter(|usage| usage.as_object().is_some_and(|map| !map.is_empty()))
+            .cloned()
+            .unwrap_or_else(|| {
+                responses_usage_to_anthropic(
+                    collected.response.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    collected.response.pointer("/usage/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    collected.response.pointer("/usage/input_tokens_details/cache_creation_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    collected.response.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                )
+            })
     }))
 }

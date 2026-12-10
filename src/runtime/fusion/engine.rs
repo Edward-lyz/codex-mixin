@@ -3,12 +3,14 @@ use std::sync::Arc;
 use futures_util::future::join_all;
 
 use crate::config::{FusionEffort, FusionWorkflowPattern};
+use crate::gateway::FusionContextTurn;
 
 use super::analysis::*;
 use super::health::{rank_healthy_single, resolve_fast_model};
 use super::policy::{TurnPlan, plan_turn};
 use super::prompts::*;
 use super::render::*;
+use super::scorer::score_turn;
 use super::session::{FusionRuntime, TurnProbes};
 use super::types::*;
 use super::*;
@@ -116,18 +118,34 @@ impl FusionEngine {
         if self.profile.mode == FusionMode::TimeRotation {
             return self.stream_time_rotation(body, routing);
         }
-        let plan = plan_turn(
-            &self.executor,
-            &self.runtime,
-            &self.profile,
-            &body,
-            routing.as_ref(),
-        );
-        match plan.pattern {
-            FusionWorkflowPattern::Single => self.stream_single_workflow(plan, body, routing),
-            FusionWorkflowPattern::Cascade => self.stream_cascade_workflow(plan, body, routing),
-            FusionWorkflowPattern::Critique => self.stream_critique_workflow(plan, body, routing),
-        }
+        let stream = async_stream::stream! {
+            let context = match FusionContextTurn::prepare(&self.executor, &body, &self.headers).await {
+                Ok(context) => context,
+                Err(error) => {
+                    yield Ok(failed_event(&self.profile.model_slug(), &error.to_string()));
+                    return;
+                }
+            };
+            let signals = score_turn(&body, context.as_ref().map(|turn| turn.view.items.as_slice()));
+            let plan = match plan_turn(
+                &self.executor, &self.runtime, &self.profile, signals, routing.as_ref(),
+            ).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    yield Ok(failed_event(&self.profile.model_slug(), &error.to_string()));
+                    return;
+                }
+            };
+            let mut workflow = match plan.pattern {
+                FusionWorkflowPattern::Single => self.stream_single_workflow(plan, body, routing, context),
+                FusionWorkflowPattern::Cascade => self.stream_cascade_workflow(plan, body, routing, context),
+                FusionWorkflowPattern::Critique => self.stream_critique_workflow(plan, body, routing, context),
+            };
+            while let Some(chunk) = workflow.next().await {
+                yield chunk;
+            }
+        };
+        stream.boxed()
     }
 
     fn record_root_success(
@@ -161,6 +179,7 @@ impl FusionEngine {
                 &self.headers,
                 routing.as_ref(),
                 Some(&fusion_model),
+                None,
             )
             .await
             {
@@ -187,6 +206,7 @@ impl FusionEngine {
         plan: TurnPlan,
         body: Value,
         routing: Option<UpstreamRouting>,
+        context: Option<FusionContextTurn>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
@@ -211,6 +231,7 @@ impl FusionEngine {
                 &self.headers,
                 routing.as_ref(),
                 Some(&fusion_model),
+                context,
             )
             .await
             {
@@ -253,6 +274,7 @@ impl FusionEngine {
                             None,
                             Some(&plan.root_model),
                             plan.signals,
+                            &plan.image_capabilities,
                             &mut skipped,
                             &mut probes,
                         )
@@ -293,6 +315,7 @@ impl FusionEngine {
                             &self.headers,
                             routing.as_ref(),
                             Some(&fusion_model),
+                            None,
                         )
                         .await
                         {
@@ -349,6 +372,7 @@ impl FusionEngine {
         plan: TurnPlan,
         body: Value,
         routing: Option<UpstreamRouting>,
+        mut context: Option<FusionContextTurn>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
@@ -360,6 +384,10 @@ impl FusionEngine {
                 .judge_model
                 .clone()
                 .unwrap_or_else(|| self.profile.judge_model.clone());
+            let body = match &mut context {
+                Some(turn) => turn.expand(body),
+                None => body,
+            };
             let task = extract_user_task(&body);
 
             yield Ok::<Bytes, Infallible>(progress_event(
@@ -424,7 +452,7 @@ impl FusionEngine {
                         );
                     }
                     let mut repair_stream =
-                        self.stream_repaired_final(plan, repair_body, routing, Vec::new());
+                        self.stream_repaired_final(plan, repair_body, routing, Vec::new(), context);
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
                     }
@@ -453,6 +481,7 @@ impl FusionEngine {
                         body,
                         routing,
                         Vec::new(),
+                        context,
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
@@ -483,6 +512,7 @@ impl FusionEngine {
                         body,
                         routing,
                         Vec::new(),
+                        context,
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
@@ -510,6 +540,7 @@ impl FusionEngine {
                         body,
                         routing,
                         Vec::new(),
+                        context,
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
@@ -645,10 +676,13 @@ impl FusionEngine {
                     routing.as_ref(),
                 );
                 let replay = replay_collected_response(&collected_draft, &fusion_model, &details);
+                if let Some(turn) = context {
+                    turn.record_completed(&self.executor, &draft_model, &replay.response);
+                }
                 self.runtime.record_turn_owners(
                     &self.profile.id,
                     &draft_model,
-                    Some(&replay.response_id),
+                    replay.response.get("id").and_then(Value::as_str),
                     &replay.call_ids,
                 );
                 let score_note = score
@@ -685,7 +719,7 @@ impl FusionEngine {
                 &guidance,
             );
             let mut repair_stream =
-                self.stream_repaired_final(plan, repair_body, routing, details);
+                self.stream_repaired_final(plan, repair_body, routing, details, context);
             while let Some(chunk) = repair_stream.next().await {
                 yield chunk;
             }
@@ -696,14 +730,18 @@ impl FusionEngine {
     fn stream_critique_workflow(
         self,
         plan: TurnPlan,
-        body: Value,
+        original_body: Value,
         routing: Option<UpstreamRouting>,
+        mut context: Option<FusionContextTurn>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
-            let task = extract_user_task(&body);
-            let authorized_cwd =
-                authorize_workspace_tools(&self.profile, &self.headers, &body, &task);
+            let authorized_cwd = if self.profile.critic_tools.enabled {
+                let current_task = extract_user_task(&original_body);
+                authorize_workspace_tools(&self.profile, &self.headers, &original_body, &current_task)
+            } else {
+                None
+            };
             let tool_executor = authorized_cwd
                 .as_deref()
                 .and_then(|dir| CriticToolExecutor::new(dir).ok());
@@ -718,6 +756,10 @@ impl FusionEngine {
                 ),
             ));
 
+            let body = match &mut context {
+                Some(turn) => turn.expand(original_body),
+                None => original_body.clone(),
+            };
             let mut draft_body = body.clone();
             draft_body["model"] = Value::String(plan.root_model.clone());
             draft_body["stream"] = Value::Bool(true);
@@ -778,6 +820,7 @@ impl FusionEngine {
                             None,
                             Some(&plan.root_model),
                             plan.signals,
+                            &plan.image_capabilities,
                             &mut skipped,
                             &mut probes,
                         )
@@ -810,8 +853,9 @@ impl FusionEngine {
                     fallback_plan.fallback_reason = Some(format!(
                         "critique root failed ({err_msg}); fell back to single"
                     ));
+                    drop(context);
                     let mut single_stream =
-                        self.stream_single_workflow(fallback_plan, body, routing);
+                        self.stream_single_workflow(fallback_plan, body, routing, None);
                     while let Some(chunk) = single_stream.next().await {
                         yield chunk;
                     }
@@ -819,6 +863,7 @@ impl FusionEngine {
                 }
             };
 
+            let task = extract_user_task(&body);
             let draft_summary = summarize_collected_response(&collected_draft);
             let total_critics = plan.critic_models.len();
             yield Ok(progress_event(
@@ -954,10 +999,15 @@ impl FusionEngine {
                     routing.as_ref(),
                 );
                 let replay = replay_collected_response(&collected_draft, &fusion_model, &details);
+                if let Some(turn) = context
+                    && !draft_incomplete
+                {
+                    turn.record_completed(&self.executor, &plan.root_model, &replay.response);
+                }
                 self.runtime.record_turn_owners(
                     &self.profile.id,
                     &plan.root_model,
-                    Some(&replay.response_id),
+                    replay.response.get("id").and_then(Value::as_str),
                     &replay.call_ids,
                 );
                 let note = if met_approval_quorum {
@@ -998,7 +1048,7 @@ impl FusionEngine {
             let mut revised_body = body;
             inject_critique_feedback(&mut revised_body, &draft_summary, &review_pairs);
             let mut revised_stream =
-                self.stream_repaired_final(plan, revised_body, routing, details);
+                self.stream_repaired_final(plan, revised_body, routing, details, context);
             while let Some(chunk) = revised_stream.next().await {
                 yield chunk;
             }
@@ -1012,6 +1062,7 @@ impl FusionEngine {
         mut final_body: Value,
         routing: Option<UpstreamRouting>,
         details: Vec<FusionDetail>,
+        mut context: Option<FusionContextTurn>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
@@ -1056,11 +1107,18 @@ impl FusionEngine {
                                 yield Ok(encode_raw_event(event_name, &event.data));
                                 continue;
                             };
-                            let is_created = event_name == "response.created";
+                            let kind = payload.get("type").and_then(Value::as_str).unwrap_or(event_name);
+                            let is_created = kind == "response.created";
                             if !settled && matches!(
-                                payload.get("type").and_then(Value::as_str).unwrap_or(event_name),
+                                kind,
                                 "response.completed" | "response.incomplete"
                             ) {
+                                if kind == "response.completed"
+                                    && let (Some(turn), Some(response)) =
+                                        (context.take(), payload.get("response"))
+                                {
+                                    turn.record_completed(&self.executor, &plan.root_model, response);
+                                }
                                 self.record_root_success(&plan.root_model, plan.pattern, &plan, routing.as_ref());
                                 settled = true;
                             }
@@ -1604,6 +1662,7 @@ pub(super) async fn stream_fusion_response(
     headers: &HeaderMap,
     routing: Option<&UpstreamRouting>,
     downstream_model: Option<&str>,
+    context: Option<FusionContextTurn>,
 ) -> Result<ResponseStream, GatewayError> {
     let plan = fusion_request_plan(
         executor,
@@ -1612,7 +1671,10 @@ pub(super) async fn stream_fusion_response(
         routing,
         downstream_model.map(str::to_owned),
     )?;
-    executor.stream(plan, headers).await
+    match context {
+        Some(turn) => turn.stream(executor.clone(), plan, headers.clone()).await,
+        None => executor.stream(plan, headers).await,
+    }
 }
 
 fn fusion_request_plan(

@@ -1,18 +1,18 @@
-use tokio::time::Instant;
+use std::collections::HashMap;
 
-use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::config::{
     FusionDecisionRule, FusionEffort, FusionModelRole, FusionPolicy, FusionProfile,
     FusionWorkflowPattern,
 };
+use crate::error::GatewayError;
 use crate::gateway::{GatewayExecutor, UpstreamRouting};
 
 use super::health::{
-    ModelHealth, evaluate_model_health, model_supports_image, rank_healthy_single,
-    resolve_fast_model, select_critics,
+    ModelHealth, evaluate_model_health, rank_healthy_single, resolve_fast_model, select_critics,
 };
-use super::scorer::{TurnSignals, score_turn};
+use super::scorer::TurnSignals;
 use super::session::{FusionRuntime, FusionSessionState, ProbeGuard, TurnProbes};
 
 /// Concrete, observable execution plan produced for a single Fusion turn.
@@ -36,20 +36,20 @@ pub(super) struct TurnPlan {
     pub(super) switched_from: Option<String>,
     pub(super) skipped_models: Vec<(String, String)>,
     pub(super) fallback_reason: Option<String>,
+    pub(super) image_capabilities: HashMap<String, bool>,
     /// Half-open recovery probe reservations held for the lifetime of this turn.
     pub(super) _probe_guards: Vec<ProbeGuard>,
 }
 
 /// Evaluates the turn on the recent conversation, walks the profile's decision
 /// table, applies prompt-cache root stickiness, and verifies live model health.
-pub(super) fn plan_turn(
+pub(super) async fn plan_turn(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
     profile: &FusionProfile,
-    body: &Value,
+    signals: TurnSignals,
     routing: Option<&UpstreamRouting>,
-) -> TurnPlan {
-    let signals = score_turn(body);
+) -> Result<TurnPlan, GatewayError> {
     let policy = profile.effective_policy();
     let rule = match_rule(&policy, signals);
     let mut probes = TurnProbes::default();
@@ -89,37 +89,6 @@ pub(super) fn plan_turn(
         );
     }
 
-    let needs_vision_root = signals.has_images
-        && model_supports_image(executor, &profile.final_model) != Some(false)
-        && ((pattern == FusionWorkflowPattern::Single
-            && root_model != profile.final_model
-            && model_supports_image(executor, &root_model) == Some(false))
-            || (pattern == FusionWorkflowPattern::Cascade
-                && fast_model != profile.final_model
-                && model_supports_image(executor, &fast_model) == Some(false)));
-    if needs_vision_root {
-        pattern = FusionWorkflowPattern::Single;
-        root_model = profile.final_model.clone();
-        if root_effort.is_none() {
-            root_effort = Some("medium".to_owned());
-        }
-        sticky_kept = prior
-            .as_ref()
-            .is_some_and(|state| state.root_model == root_model);
-        if !sticky_kept {
-            switched_from = prior
-                .as_ref()
-                .filter(|state| state.root_model != root_model)
-                .map(|state| state.root_model.clone());
-        }
-        rule_id.push_str("+vision_root");
-    }
-
-    if pattern != FusionWorkflowPattern::Single && executor.has_context_checkpoint(body) {
-        pattern = FusionWorkflowPattern::Single;
-        rule_id.push_str("+context_checkpoint");
-    }
-
     let mut plan = TurnPlan {
         policy_version: policy.version,
         effort: profile.effort,
@@ -140,19 +109,60 @@ pub(super) fn plan_turn(
         switched_from,
         skipped_models: Vec::new(),
         fallback_reason: None,
+        image_capabilities: if signals.has_images {
+            executor
+                .catalog
+                .image_capabilities(profile.referenced_models())
+                .await
+        } else {
+            HashMap::new()
+        },
         _probe_guards: Vec::new(),
     };
 
-    apply_health_checks(
-        executor,
-        runtime,
-        profile,
-        &policy,
-        &fast_model,
-        prior.as_ref().map(|state| state.root_model.as_str()),
-        &mut plan,
-        &mut probes,
-    );
+    let sticky_root = prior.as_ref().map(|state| state.root_model.as_str());
+    if plan.image_capabilities.get(&plan.root_model) == Some(&false)
+        || plan
+            .draft_model
+            .as_ref()
+            .and_then(|model| plan.image_capabilities.get(model))
+            == Some(&false)
+    {
+        let Some((replacement, _)) = rank_healthy_single(
+            executor,
+            runtime,
+            profile,
+            &fast_model,
+            sticky_root,
+            None,
+            signals,
+            &plan.image_capabilities,
+            &mut plan.skipped_models,
+            &mut probes,
+        ) else {
+            return Err(GatewayError::BadRequest(
+                "Fusion has no available model that can accept image input".to_owned(),
+            ));
+        };
+        plan.pattern = FusionWorkflowPattern::Single;
+        plan.draft_model = None;
+        plan.judge_model = None;
+        plan.root_model = replacement;
+        plan.root_effort.get_or_insert_with(|| "medium".to_owned());
+        sync_sticky_flag(&mut plan, sticky_root);
+        plan.rule_id.push_str("+vision_root");
+    } else {
+        apply_health_checks(
+            executor,
+            runtime,
+            profile,
+            &policy,
+            &fast_model,
+            sticky_root,
+            &mut plan,
+            &mut probes,
+        );
+    }
     let selected: Vec<&str> = std::iter::once(plan.root_model.as_str())
         .chain(plan.draft_model.as_deref())
         .chain(plan.judge_model.as_deref())
@@ -190,7 +200,7 @@ pub(super) fn plan_turn(
         "fusion turn plan selected"
     );
 
-    plan
+    Ok(plan)
 }
 
 fn match_rule(policy: &FusionPolicy, signals: TurnSignals) -> FusionDecisionRule {
@@ -447,6 +457,7 @@ fn apply_single_health(
         sticky_root,
         Some(&plan.root_model),
         plan.signals,
+        &plan.image_capabilities,
         &mut plan.skipped_models,
         probes,
     ) else {
@@ -606,6 +617,7 @@ fn degrade_to_single(
         sticky_root,
         None,
         plan.signals,
+        &plan.image_capabilities,
         &mut plan.skipped_models,
         probes,
     );
@@ -636,7 +648,13 @@ fn health_tier_label(health: ModelHealth) -> &'static str {
 }
 
 fn sync_sticky_flag(plan: &mut TurnPlan, sticky_root: Option<&str>) {
-    if sticky_root != Some(plan.root_model.as_str()) {
-        plan.sticky_kept = false;
+    plan.switched_from = sticky_root
+        .filter(|root| *root != plan.root_model)
+        .map(str::to_owned);
+    plan.sticky_kept = sticky_root == Some(plan.root_model.as_str());
+    if !plan.sticky_kept
+        && let Some(rule_id) = plan.rule_id.strip_suffix("+sticky_root")
+    {
+        plan.rule_id.truncate(rule_id.len());
     }
 }

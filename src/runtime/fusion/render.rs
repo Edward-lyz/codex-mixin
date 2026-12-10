@@ -125,15 +125,15 @@ pub(super) fn render_fusion_details(details: &[FusionDetail]) -> Vec<RenderedFus
 
 pub(super) struct ReplayedResponse {
     pub(super) events: Vec<Bytes>,
-    pub(super) response_id: String,
+    pub(super) response: Value,
     pub(super) call_ids: Vec<String>,
 }
 
 /// Replays an already-collected Responses object (for an accepted Cascade draft
 /// or an approved Critique draft) as a complete, valid OpenAI Responses SSE
 /// event stream, including messages, tool calls, reasoning, usage, and any
-/// intermediate Fusion details. Returns the normalized `response_id` and
-/// tool `call_id`s emitted downstream so continuation routing records exact IDs.
+/// intermediate Fusion details. Returns the same normalized response without
+/// display-only detail items for context replay and tool continuation routing.
 pub(super) fn replay_collected_response(
     collected: &crate::protocol::CollectedResponse,
     downstream_model: &str,
@@ -228,14 +228,21 @@ pub(super) fn replay_collected_response(
         terminal_event,
         &json!({
             "type": terminal_event,
-            "response": terminal_response
+            "response": &terminal_response
         }),
     ) {
         events.push(bytes);
     }
+    if detail_count > 0
+        && let Some(output) = terminal_response
+            .get_mut("output")
+            .and_then(Value::as_array_mut)
+    {
+        output.drain(..detail_count);
+    }
     ReplayedResponse {
         events,
-        response_id,
+        response: terminal_response,
         call_ids,
     }
 }

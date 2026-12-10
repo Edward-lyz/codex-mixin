@@ -10,7 +10,9 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::anthropic::ModelInfo;
-use crate::config::GatewayConfig;
+use crate::config::{
+    FusionMode, GatewayConfig, aggregate_all_member_options, aggregate_any_member_options,
+};
 use crate::error::GatewayError;
 use crate::provider::{
     MetadataResolver, ProviderRegistry, catalog_model_slug, provider_model_display_name,
@@ -45,6 +47,7 @@ struct CachedCatalogResponse {
 }
 
 type ContextWindowCache = HashMap<(Box<str>, bool), (Instant, u64)>;
+type ImageCapabilityCache = HashMap<Box<str>, (Instant, Option<bool>)>;
 
 #[derive(Clone)]
 pub(crate) struct CatalogService {
@@ -56,6 +59,7 @@ pub(crate) struct CatalogService {
     /// Recently resolved context windows keyed by upstream model id, so a
     /// repeated query does not reload the catalog resolver.
     context_windows: Arc<tokio::sync::Mutex<ContextWindowCache>>,
+    image_capabilities: Arc<tokio::sync::Mutex<ImageCapabilityCache>>,
 }
 
 impl CatalogService {
@@ -74,30 +78,42 @@ impl CatalogService {
     }
 
     async fn single_model_context_window(&self, model: &str) -> Result<u64, GatewayError> {
-        let lookup = model
-            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
-            .unwrap_or(model);
+        let (upstream_model, resolved) = self.resolve_member(model);
         if model.starts_with(crate::config::OFFICIAL_MODEL_PREFIX)
             && let Some(window) = self
                 .config
                 .default_openai_provider()
-                .and_then(|provider| provider.model_context_overrides.get(lookup).copied())
+                .and_then(|provider| {
+                    provider
+                        .model_context_overrides
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(upstream_model))
+                        .map(|(_, window)| *window)
+                })
                 .filter(|window| *window > 0)
         {
             return Ok(window);
         }
-        let resolved = self.providers.resolve_known(lookup);
-        if let Some(window) = resolved
-            .as_ref()
-            .and_then(|resolved| resolved.model)
-            .and_then(|model| model.context_window)
-            .filter(|window| *window > 0)
-        {
-            return Ok(window);
+        if let Some(resolved) = resolved {
+            if let Some(window) = resolved
+                .provider
+                .definition()
+                .model_context_overrides
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(resolved.upstream_model_id))
+                .map(|(_, window)| *window)
+                .filter(|window| *window > 0)
+            {
+                return Ok(window);
+            }
+            if let Some(window) = resolved
+                .model
+                .and_then(|model| model.context_window)
+                .filter(|window| *window > 0)
+            {
+                return Ok(window);
+            }
         }
-        let upstream_model = resolved
-            .as_ref()
-            .map_or(lookup, |resolved| resolved.upstream_model_id);
         let unresolved = resolved.is_none();
         let cache_key = (Box::from(upstream_model), unresolved);
         {
@@ -147,7 +163,52 @@ impl CatalogService {
             sources_cache: Arc::new(tokio::sync::Mutex::new(None)),
             response_cache: Arc::new(tokio::sync::Mutex::new(None)),
             context_windows: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            image_capabilities: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn image_capabilities(&self, members: Vec<&str>) -> HashMap<String, bool> {
+        let mut known = HashMap::new();
+        let mut unresolved = Vec::new();
+        {
+            let cached = self.image_capabilities.lock().await;
+            for member in members {
+                let (upstream, resolved) = self.resolve_member(member);
+                if let Some(supports) = resolved
+                    .and_then(|resolved| resolved.model)
+                    .and_then(|model| model.supports_image)
+                {
+                    known.insert(member.to_owned(), supports);
+                } else if let Some((at, supports)) = cached.get(upstream)
+                    && at.elapsed() < CONTEXT_WINDOW_CACHE_TTL
+                {
+                    if let Some(supports) = supports {
+                        known.insert(member.to_owned(), *supports);
+                    }
+                } else {
+                    unresolved.push((member, upstream));
+                }
+            }
+        }
+        if !unresolved.is_empty() {
+            match self.catalog_sources().await {
+                Ok(sources) => {
+                    let mut cached = self.image_capabilities.lock().await;
+                    for (member, upstream) in unresolved {
+                        let supports = self.member_metadata_supports_image(member, &sources);
+                        if cached.len() >= CONTEXT_WINDOW_CACHE_CAP {
+                            cached.clear();
+                        }
+                        cached.insert(upstream.into(), (Instant::now(), supports));
+                        if let Some(supports) = supports {
+                            known.insert(member.to_owned(), supports);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "failed to load Fusion vision metadata"),
+            }
+        }
+        known
     }
 
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
@@ -313,6 +374,11 @@ impl CatalogService {
     }
 
     fn enrich_route_models(&self, models: &mut [ModelInfo], sources: &CatalogSources) {
+        let web_search_by_id: HashMap<String, Option<bool>> = models
+            .iter()
+            .filter(|model| model.owned_by.as_deref() != Some("codex-mixin"))
+            .map(|model| (model.id.clone(), model.supports_web_search))
+            .collect();
         for model in models
             .iter_mut()
             .filter(|model| model.owned_by.as_deref() == Some("codex-mixin"))
@@ -320,6 +386,9 @@ impl CatalogService {
             let Some(members) = self.config.route_primary_member_models(&model.id) else {
                 continue;
             };
+            let fusion = self.config.route_fusion_profile(&model.id);
+            let require_all =
+                fusion.is_some_and(|profile| profile.mode == FusionMode::TimeRotation);
             if let Some(window) = members
                 .iter()
                 .filter_map(|member| self.member_metadata_window(member, sources))
@@ -341,17 +410,38 @@ impl CatalogService {
                 });
             }
             if model.supports_image.is_none() {
-                model.supports_image = if self.config.route_vision_requires_all_members(&model.id) {
-                    let mut flags = members
-                        .iter()
-                        .filter_map(|member| self.member_metadata_supports_image(member, sources))
-                        .peekable();
-                    flags.peek().is_some().then(|| flags.all(|flag| flag))
-                } else {
-                    members
+                model.supports_image = match fusion {
+                    Some(profile) if profile.mode == FusionMode::Orchestration => {
+                        aggregate_any_member_options(
+                            profile
+                                .referenced_models()
+                                .into_iter()
+                                .map(|member| self.member_metadata_supports_image(member, sources)),
+                        )
+                    }
+                    Some(_) => aggregate_all_member_options(
+                        members
+                            .iter()
+                            .map(|member| self.member_metadata_supports_image(member, sources)),
+                    ),
+                    None => members
                         .first()
-                        .and_then(|primary| self.member_metadata_supports_image(primary, sources))
+                        .and_then(|primary| self.member_metadata_supports_image(primary, sources)),
                 };
+            }
+            if model.supports_thinking.is_none() {
+                model.supports_thinking = aggregate_any_member_options(
+                    members
+                        .iter()
+                        .map(|member| self.member_metadata_supports_thinking(member, sources)),
+                );
+            }
+            if model.supports_web_search.is_none() && require_all {
+                model.supports_web_search = aggregate_all_member_options(
+                    members
+                        .iter()
+                        .map(|member| self.member_supports_web_search(member, &web_search_by_id)),
+                );
             }
         }
     }
@@ -360,12 +450,30 @@ impl CatalogService {
         &'a self,
         member: &'a str,
     ) -> (&'a str, Option<crate::provider::ResolvedProviderModel<'a>>) {
-        let lookup = member
-            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
-            .unwrap_or(member);
-        match self.providers.resolve_known(lookup) {
+        if let Some(official_model) = member.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
+            if let Some(default_provider) = self.config.default_openai_provider() {
+                let exact_id = self
+                    .providers
+                    .provider(&default_provider.id)
+                    .and_then(|runtime| {
+                        runtime
+                            .definition()
+                            .cached_models
+                            .iter()
+                            .find(|model| model.id.eq_ignore_ascii_case(official_model))
+                            .map(|model| model.id.as_str())
+                    })
+                    .unwrap_or(official_model);
+                let slug = crate::provider::catalog_model_slug(exact_id, &default_provider.id);
+                if let Some(resolved) = self.providers.resolve_known(&slug) {
+                    return (resolved.upstream_model_id, Some(resolved));
+                }
+            }
+            return (official_model, None);
+        }
+        match self.providers.resolve_known(member) {
             Some(resolved) => (resolved.upstream_model_id, Some(resolved)),
-            None => (lookup, None),
+            None => (member, None),
         }
     }
 
@@ -375,7 +483,13 @@ impl CatalogService {
             && let Some(window) = self
                 .config
                 .default_openai_provider()
-                .and_then(|provider| provider.model_context_overrides.get(upstream).copied())
+                .and_then(|provider| {
+                    provider
+                        .model_context_overrides
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(upstream))
+                        .map(|(_, window)| *window)
+                })
                 .filter(|window| *window > 0)
         {
             return Some(window);
@@ -385,8 +499,9 @@ impl CatalogService {
                 .provider
                 .definition()
                 .model_context_overrides
-                .get(resolved.upstream_model_id)
-                .copied()
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(resolved.upstream_model_id))
+                .map(|(_, window)| *window)
                 .filter(|window| *window > 0)
             {
                 return Some(window);
@@ -440,9 +555,49 @@ impl CatalogService {
         let metadata = sources
             .metadata
             .resolve(upstream, self.config.default_context_window);
-        metadata
-            .supports_image
-            .or_else(|| Some(metadata.input_modalities.iter().any(|item| item == "image")))
+        metadata.supports_image.or_else(|| {
+            (!metadata.input_modalities.is_empty())
+                .then(|| metadata.input_modalities.iter().any(|item| item == "image"))
+        })
+    }
+
+    fn member_metadata_supports_thinking(
+        &self,
+        member: &str,
+        sources: &CatalogSources,
+    ) -> Option<bool> {
+        let (upstream, resolved) = self.resolve_member(member);
+        if let Some(supports) = resolved
+            .and_then(|resolved| resolved.model)
+            .and_then(|model| model.supports_thinking)
+        {
+            return Some(supports);
+        }
+        sources
+            .metadata
+            .resolve(upstream, self.config.default_context_window)
+            .supports_thinking
+    }
+
+    fn member_supports_web_search(
+        &self,
+        member: &str,
+        web_search_by_id: &HashMap<String, Option<bool>>,
+    ) -> Option<bool> {
+        let (_, resolved) = self.resolve_member(member);
+        if let Some(resolved) = resolved {
+            if let Some(flag) = web_search_by_id
+                .get(resolved.catalog_slug)
+                .copied()
+                .flatten()
+            {
+                return Some(flag);
+            }
+            if let Some(flag) = resolved.model.and_then(|model| model.supports_web_search) {
+                return Some(flag);
+            }
+        }
+        web_search_by_id.get(member).copied().flatten()
     }
 
     async fn catalog_sources(&self) -> Result<Arc<CatalogSources>, GatewayError> {
@@ -481,9 +636,8 @@ impl CatalogService {
             *cache = None;
         }
 
-        let mut models = self.fetch_models().await?;
+        let models = self.fetch_models().await?;
         let sources = self.catalog_sources().await?;
-        self.enrich_route_models(&mut models, &sources);
         let default_context_window = self.config.default_context_window;
         let auto_review_slug = crate::provider::auxiliary_auto_review_slug(&self.config.providers);
         let body = tokio::task::spawn_blocking(move || {

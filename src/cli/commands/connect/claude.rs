@@ -149,7 +149,7 @@ pub(in crate::cli) fn claude_model_picker(
             continue;
         }
         options.push(json!({
-            "model": route.id,
+            "model": claude_picker_model(&route.id, route.context_window),
             "label": route.id,
             "description": claude_picker_description_text(
                 route.description.as_deref().unwrap_or_default(),
@@ -232,7 +232,7 @@ fn claude_picker_description(provider: &ProviderDefinition, model: &ProviderMode
 }
 
 fn claude_picker_description_text(description: &str, context_window: Option<u64>) -> String {
-    let Some(context_window) = context_window else {
+    let Some(context_window) = context_window.filter(|window| *window > 0) else {
         return description.to_owned();
     };
     let context = if context_window % 1_000_000 == 0 {
@@ -242,7 +242,11 @@ fn claude_picker_description_text(description: &str, context_window: Option<u64>
     } else {
         context_window.to_string()
     };
-    format!("{description} \u{b7} {context} context")
+    if description.is_empty() {
+        format!("{context} context")
+    } else {
+        format!("{description} \u{b7} {context} context")
+    }
 }
 
 pub(in crate::cli) fn sync_installed_claude_client_key() -> anyhow::Result<()> {

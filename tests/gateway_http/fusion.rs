@@ -1600,10 +1600,14 @@ async fn fusion_exposes_derived_vision_and_context_window_and_routes_images_to_v
                 model.context_window = Some(200_000);
                 model.max_output_tokens = Some(16_384);
             }
+            "panel-b" => model.supports_image = Some(true),
             _ => {}
         }
     }
-    config.fusion_profiles = vec![fusion_profile()];
+    let mut text_root = critique_fusion_profile();
+    text_root.id = "text-root".to_owned();
+    text_root.final_model = "panel-a-custom".to_owned();
+    config.fusion_profiles = vec![fusion_profile(), text_root];
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 
@@ -1625,6 +1629,14 @@ async fn fusion_exposes_derived_vision_and_context_window_and_routes_images_to_v
     assert_eq!(v1_fusion["supports_image"], json!(true));
     assert_eq!(v1_fusion["context_window"], json!(128_000));
     assert_eq!(v1_fusion["max_output_tokens"], json!(8_192));
+    assert!(
+        v1_models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| { model["id"] == "auto/text-root" && model["supports_image"] == true }),
+        "the route can use a vision-capable fallback even when the root is text-only"
+    );
 
     let codex_catalog: Value = client
         .get(format!("{gateway_url}/v1/codex-model-catalog"))
@@ -1664,32 +1676,39 @@ async fn fusion_exposes_derived_vision_and_context_window_and_routes_images_to_v
 
     // A routine short prompt with an image must escalate away from text-only
     // `panel-a` (`fast_model`) directly to vision-capable `final`.
-    let response = client
-        .post(format!("{gateway_url}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&json!({
-            "model": "auto/default",
-            "stream": true,
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "what is in this image?"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="}
-                ]
-            }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let _ = response.text().await.unwrap();
-
+    let mut request = json!({
+        "model": "auto/default",
+        "stream": true,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "what is in this image?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="}
+            ]
+        }]
+    });
+    for route in ["auto/default", "auto/text-root"] {
+        request["model"] = json!(route);
+        let response = client
+            .post(format!("{gateway_url}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stream = response.text().await.unwrap();
+        assert!(stream.contains("event: response.completed"), "{stream}");
+    }
     let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 1);
     assert_eq!(
-        captured[0]["model"], "final",
-        "image turn must skip text-only fast model and route to vision-capable root"
+        captured
+            .iter()
+            .map(|request| request["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["final", "panel-b"],
+        "image turns must skip text-only fast and root models"
     );
 }
 
@@ -1698,7 +1717,7 @@ async fn fusion_anthropic_messages_reports_input_and_cached_context_usage() {
     let (upstream_url, _requests) = spawn_scripted_fusion_upstream(|_model, _body, _idx| {
         let sse = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_usage\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":880,\"output_tokens\":0}}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_usage\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":880,\"cache_creation_input_tokens\":42,\"output_tokens\":0}}}\n\n",
             "event: content_block_start\n",
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
             "event: content_block_delta\n",
@@ -1746,6 +1765,10 @@ async fn fusion_anthropic_messages_reports_input_and_cached_context_usage() {
         delta_payload["usage"]["cache_read_input_tokens"],
         json!(880)
     );
+    assert_eq!(
+        delta_payload["usage"]["cache_creation_input_tokens"],
+        json!(42)
+    );
     assert_eq!(delta_payload["usage"]["output_tokens"], json!(25));
 
     // Non-streaming Anthropic Messages preserves the exact same usage split.
@@ -1766,12 +1789,13 @@ async fn fusion_anthropic_messages_reports_input_and_cached_context_usage() {
         .unwrap();
     assert_eq!(json_resp["usage"]["input_tokens"], json!(120));
     assert_eq!(json_resp["usage"]["cache_read_input_tokens"], json!(880));
+    assert_eq!(json_resp["usage"]["cache_creation_input_tokens"], json!(42));
     assert_eq!(json_resp["usage"]["output_tokens"], json!(25));
 }
 
 #[tokio::test]
 async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
-    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _body, _idx| {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _body, idx| {
         if model == "judge" {
             let verdict = json!({
                 "score": 2,
@@ -1783,15 +1807,23 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         }
         if model == "panel-a" || model == "panel-b" {
             let review = json!({
-                "verdict": "revise",
-                "issues": ["check locking"],
-                "suggestions": ["use atomic counter"],
+                "verdict": "approve",
+                "issues": [],
+                "suggestions": [],
                 "evidence": [],
-                "summary": "needs fix"
+                "summary": "approved"
             });
             return (StatusCode::OK, custom_text_sse(&review.to_string()));
         }
-        (StatusCode::OK, custom_text_sse("final repaired answer"))
+        let text = match (model, idx) {
+            ("final", 0) => "final repaired answer",
+            ("final", 1) => "approved critique answer",
+            _ => "draft answer",
+        };
+        (
+            StatusCode::OK,
+            custom_text_sse(text).replace("msg_1", &format!("msg_{model}_{idx}")),
+        )
     })
     .await;
 
@@ -1818,12 +1850,25 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         .await
         .unwrap();
     assert_eq!(cascade_resp.status(), StatusCode::OK);
-    let cascade_body = cascade_resp.text().await.unwrap();
-    assert!(cascade_body.contains("final repaired answer"));
+    let cascade_events = drain_events(&mut cascade_resp.bytes().await.unwrap().to_vec());
+    let cascade_completed: Value = serde_json::from_str(
+        &cascade_events
+            .iter()
+            .find(|event| event.event.as_deref() == Some("response.completed"))
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert!(
+        cascade_completed
+            .to_string()
+            .contains("final repaired answer")
+    );
 
-    // Turn 2: Critique turn (`final` draft -> parallel `panel-a` & `panel-b` critics -> `final` revise).
+    // Turn 2: Critique replays the approved draft after restoring the Cascade turn.
     let mut critique_req = responses_request();
     critique_req["model"] = json!("auto/default");
+    critique_req["previous_response_id"] = cascade_completed["response"]["id"].clone();
     critique_req["input"] = json!([
         {"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test"}]}
     ]);
@@ -1836,8 +1881,43 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         .await
         .unwrap();
     assert_eq!(critique_resp.status(), StatusCode::OK);
-    let critique_body = critique_resp.text().await.unwrap();
-    assert!(critique_body.contains("final repaired answer"));
+    let critique_events = drain_events(&mut critique_resp.bytes().await.unwrap().to_vec());
+    let critique_completed: Value = serde_json::from_str(
+        &critique_events
+            .iter()
+            .find(|event| event.event.as_deref() == Some("response.completed"))
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert!(
+        critique_completed
+            .to_string()
+            .contains("approved critique answer")
+    );
+
+    let mut follow_up = responses_request();
+    follow_up["model"] = json!("auto/default");
+    follow_up["previous_response_id"] = critique_completed["response"]["id"].clone();
+    follow_up["input"] = json!([{
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "Can you clarify the answer?"}]
+    }]);
+    let follow_up_stream = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "fusion-ctx-session")
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        follow_up_stream.contains("event: response.completed"),
+        "{follow_up_stream}"
+    );
 
     let captured = requests.lock().unwrap();
     let judge_req = captured
@@ -1851,7 +1931,23 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
             .is_none_or(Vec::is_empty),
         "judge sidecar must never receive Context Engine tools"
     );
-    for req in captured.iter() {
+    let critique_draft = captured[3].to_string();
+    assert!(
+        critique_draft.contains("fix the bug in src/lib.rs"),
+        "{critique_draft}"
+    );
+    assert!(
+        critique_draft.contains("final repaired answer"),
+        "{critique_draft}"
+    );
+    assert!(
+        !critique_draft.contains("CASCADE_REVIEW"),
+        "{critique_draft}"
+    );
+    let chained = captured[6].to_string();
+    assert!(chained.contains("approved critique answer"), "{chained}");
+    assert!(!chained.contains("Fusion · Critique Review"), "{chained}");
+    for req in &captured[..6] {
         let serialized = req.to_string();
         assert!(
             !serialized.contains("mixin_context_compress"),

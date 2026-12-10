@@ -238,7 +238,7 @@ const CODING_TOOL_HINTS: &[&str] = &[
     "glob", "search", "find", "file", "test", "run", "git",
 ];
 
-pub(super) fn score_turn(body: &Value) -> TurnSignals {
+pub(super) fn score_turn(body: &Value, archived_input: Option<&[Value]>) -> TurnSignals {
     let (has_tools, has_coding_tools) = inspect_tools(body);
     let mut user_messages: Vec<String> = Vec::new();
     let mut tool_outputs: Vec<String> = Vec::new();
@@ -246,13 +246,22 @@ pub(super) fn score_turn(body: &Value) -> TurnSignals {
     let mut has_images = false;
     let mut total_bytes = estimate_header_bytes(body);
 
-    if let Some(input) = body.get("input").and_then(Value::as_str) {
+    if archived_input.is_none()
+        && let Some(input) = body.get("input").and_then(Value::as_str)
+    {
         total_bytes += input.len();
         if !input.trim().is_empty() {
             user_messages.push(input.to_owned());
         }
     } else {
-        for item in input_items(body) {
+        for item in archived_input
+            .or_else(|| {
+                body.get("input")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+            })
+            .unwrap_or_default()
+        {
             total_bytes += estimate_item_bytes(item);
             if !has_images && item_contains_image(item) {
                 has_images = true;

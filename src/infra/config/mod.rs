@@ -318,27 +318,20 @@ impl GatewayConfig {
         Some(fusion_primary_members(profile))
     }
 
-    /// Whether vision advertisement for a virtual route requires every primary
-    /// member to support images (true for `TimeRotation`, false for
-    /// `Orchestration` and `Failover` where the primary/root model governs).
-    pub(crate) fn route_vision_requires_all_members(&self, route_slug: &str) -> bool {
-        let Some(profile_id) = route_slug
+    pub(crate) fn route_fusion_profile(&self, route_slug: &str) -> Option<&FusionProfile> {
+        let profile_id = route_slug
             .strip_prefix(FUSION_MODEL_PREFIX)
-            .or_else(|| route_slug.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
-        else {
-            return false;
-        };
+            .or_else(|| route_slug.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))?;
         if self
             .failover_routes
             .iter()
             .any(|route| route.id.as_deref() == Some(profile_id))
         {
-            return false;
+            return None;
         }
         self.fusion_profiles
             .iter()
             .find(|profile| profile.id == profile_id)
-            .is_some_and(|profile| profile.mode == FusionMode::TimeRotation)
     }
 
     fn fusion_route_capabilities(&self, profile: &FusionProfile) -> RouteCapabilities {
@@ -351,35 +344,25 @@ impl GatewayConfig {
             min_positive(member_caps.iter().filter_map(|caps| caps.context_window));
         let max_output_tokens =
             min_positive(member_caps.iter().filter_map(|caps| caps.max_output_tokens));
-        let supports_thinking = if member_caps
-            .iter()
-            .any(|caps| caps.supports_thinking.is_some())
-            && member_caps
-                .iter()
-                .filter_map(|caps| caps.supports_thinking)
-                .all(|supported| !supported)
-        {
-            Some(false)
-        } else {
-            Some(true)
-        };
+        let supports_thinking =
+            aggregate_any_member_options(member_caps.iter().map(|caps| caps.supports_thinking));
         let (supports_image, supports_web_search) = match profile.mode {
             FusionMode::Orchestration => {
-                // Image-bearing turns route to `final_model` when `fast_model` lacks vision,
-                // so root vision support determines whether the route accepts images.
-                // Leave `None` when `final_model` is unprobed or official so
-                // `CatalogService` enriches it from metadata instead of falling back to `fast_model`.
-                let root_caps = self.member_capabilities(&profile.final_model);
-                (root_caps.supports_image, Some(false))
+                // Any member with vision can answer an image turn directly.
+                let supports_image = aggregate_any_member_options(
+                    profile
+                        .referenced_models()
+                        .into_iter()
+                        .map(|member| self.member_capabilities(member).supports_image),
+                );
+                (supports_image, Some(false))
             }
             FusionMode::TimeRotation => {
-                let supports_image = aggregate_all_member_flag(
-                    member_caps.iter().filter_map(|caps| caps.supports_image),
+                let supports_image = aggregate_all_member_options(
+                    member_caps.iter().map(|caps| caps.supports_image),
                 );
-                let supports_web_search = aggregate_all_member_flag(
-                    member_caps
-                        .iter()
-                        .filter_map(|caps| caps.supports_web_search),
+                let supports_web_search = aggregate_all_member_options(
+                    member_caps.iter().map(|caps| caps.supports_web_search),
                 );
                 (supports_image, supports_web_search)
             }
@@ -427,19 +410,27 @@ impl GatewayConfig {
                 .and_then(|provider| {
                     provider
                         .model_context_overrides
-                        .get(official_model)
-                        .copied()
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(official_model))
+                        .map(|(_, window)| *window)
                 })
                 .filter(|window| *window > 0);
             return RouteCapabilities {
-                context_window: override_window
-                    .or_else(|| cached.and_then(|model| model.context_window)),
-                max_output_tokens: cached.and_then(|model| model.max_output_tokens),
+                context_window: override_window.or_else(|| {
+                    cached
+                        .and_then(|model| model.context_window)
+                        .filter(|window| *window > 0)
+                }),
+                max_output_tokens: cached
+                    .and_then(|model| model.max_output_tokens)
+                    .filter(|tokens| *tokens > 0),
                 supports_image: cached.and_then(|model| model.supports_image),
                 supports_thinking: cached.and_then(|model| model.supports_thinking),
                 supports_web_search: cached.and_then(|model| model.supports_web_search),
             };
         }
+        let unflattened = crate::provider::unflatten_model_id(reference);
+        let lookup = unflattened.as_deref().unwrap_or(reference);
         let found = self
             .providers
             .iter()
@@ -450,7 +441,7 @@ impl GatewayConfig {
                     .cached_models
                     .iter()
                     .find(|model| {
-                        crate::provider::catalog_model_slug(&model.id, &provider.id) == reference
+                        crate::provider::catalog_model_slug(&model.id, &provider.id) == lookup
                     })
                     .map(|model| (provider, model))
             });
@@ -459,8 +450,9 @@ impl GatewayConfig {
         };
         let context_window = provider
             .model_context_overrides
-            .get(&model.id)
-            .copied()
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&model.id))
+            .map(|(_, window)| *window)
             .filter(|window| *window > 0)
             .or_else(|| model.context_window.filter(|window| *window > 0));
         RouteCapabilities {
@@ -528,15 +520,36 @@ fn min_positive(values: impl Iterator<Item = u64>) -> Option<u64> {
     values.filter(|value| *value > 0).min()
 }
 
-fn aggregate_all_member_flag(values: impl Iterator<Item = bool>) -> Option<bool> {
-    let mut saw_true = false;
+pub(crate) fn aggregate_all_member_options(
+    values: impl IntoIterator<Item = Option<bool>>,
+) -> Option<bool> {
+    let mut saw_any = false;
+    let mut saw_none = false;
     for value in values {
-        if !value {
-            return Some(false);
+        saw_any = true;
+        match value {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => saw_none = true,
         }
-        saw_true = true;
     }
-    saw_true.then_some(true)
+    (saw_any && !saw_none).then_some(true)
+}
+
+pub(crate) fn aggregate_any_member_options(
+    values: impl IntoIterator<Item = Option<bool>>,
+) -> Option<bool> {
+    let mut saw_any = false;
+    let mut saw_none = false;
+    for value in values {
+        saw_any = true;
+        match value {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => saw_none = true,
+        }
+    }
+    (saw_any && !saw_none).then_some(false)
 }
 
 fn route_model(
