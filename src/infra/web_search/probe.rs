@@ -79,16 +79,11 @@ pub(super) async fn probe_model_once(
     web_search_tool_type: &str,
     release_reference: Option<&str>,
 ) -> anyhow::Result<ProbeVerdict> {
-    if provider.protocol() == ProviderProtocol::GoogleGemini {
-        anyhow::bail!(
-            "Gemini search requires the provider capability probe and Google grounding evidence"
-        );
-    }
-    if provider.protocol() != ProviderProtocol::AnthropicMessages {
-        return Ok(ProbeVerdict::Unsupported(
-            "provider_protocol_has_no_anthropic_hosted_search",
-        ));
-    }
+    let endpoint = provider.endpoint_for_model(upstream_model);
+    anyhow::ensure!(
+        endpoint.protocol == ProviderProtocol::AnthropicMessages,
+        "this web search probe requires Anthropic Messages"
+    );
     let mut body = json!({
         "model": upstream_model,
         "max_tokens": 512,
@@ -122,11 +117,11 @@ pub(super) async fn probe_model_once(
     }
     let native_headers = provider.native_auth_headers().await?;
     let base = client
-        .post(provider.api_url().clone())
+        .post(endpoint.url.into_owned())
         .header("accept", "text/event-stream");
     let request = match &native_headers {
         Some(headers) => base.headers(headers.clone()),
-        None => provider.apply_auth(base),
+        None => provider.apply_auth_for_protocol(base, endpoint.protocol),
     };
     let request =
         provider.apply_anthropic_beta(request, provider.definition().anthropic_beta.as_deref());
