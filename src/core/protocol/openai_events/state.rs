@@ -601,9 +601,8 @@ impl MapperState {
                 "status": "completed"
             })
         } else if let Some(execution) = self.tool_names.tool_search_execution(name) {
-            let arguments = serde_json::from_str::<Value>(arguments).map_err(|err| {
-                format!("tool_search call {id} arguments are not valid JSON: {err}")
-            })?;
+            let arguments = crate::protocol::convert::client_search_arguments(arguments)
+                .map_err(|err| format!("invalid tool_search call {id} arguments: {err}"))?;
             json!({
                 "type": "tool_search_call",
                 "id": item_id,

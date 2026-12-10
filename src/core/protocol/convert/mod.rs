@@ -24,4 +24,6 @@ pub use request::ConvertedRequest;
 pub(crate) use request::{native_messages_body, responses_to_anthropic};
 pub use tool_map::ToolNameMap;
 pub use tools::sanitize_tool_name;
-pub(crate) use tools::{WebSearchTool, collect_active_tools, custom_tool_description};
+pub(crate) use tools::{
+    WebSearchTool, client_search_arguments, collect_active_tools, custom_tool_description,
+};

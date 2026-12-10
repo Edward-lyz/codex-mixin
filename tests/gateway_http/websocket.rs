@@ -1020,7 +1020,8 @@ async fn websocket_converts_historical_tool_schema_before_oneapi_request() {
     let mut body = responses_request();
     body.as_object_mut().unwrap().remove("stream");
     body["type"] = json!("response.create");
-    body["tools"] = json!([]);
+    body["tools"] =
+        json!([{"type":"tool_search","execution":"client","parameters":{"type":"object"}}]);
     body["input"].as_array_mut().unwrap().push(json!({
         "type":"tool_search_output",
         "call_id":"search_1",
@@ -1043,11 +1044,13 @@ async fn websocket_converts_historical_tool_schema_before_oneapi_request() {
 
     let requests = upstream_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "lookup");
-    assert_eq!(
-        requests[0]["tools"][0]["function"]["parameters"]["type"],
-        "object"
-    );
+    let lookup = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "lookup")
+        .unwrap();
+    assert_eq!(lookup["function"]["parameters"]["type"], "object");
 }
 
 #[tokio::test]
