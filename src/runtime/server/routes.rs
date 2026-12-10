@@ -86,18 +86,18 @@ pub async fn serve(config: GatewayConfig) -> anyhow::Result<()> {
 struct ServerTasks {
     maintenance_shutdown: tokio::sync::watch::Sender<bool>,
     context_maintenance: Option<tokio::task::JoinHandle<()>>,
-    auth_warmup: tokio::task::JoinHandle<()>,
+    auth_warmup: Option<tokio::task::JoinHandle<()>>,
     cache_warmup: tokio::task::JoinHandle<()>,
     quota_warmup: tokio::task::JoinHandle<()>,
     search_catalog: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServerTasks {
-    fn start(state: &AppState) -> Self {
+    fn start(state: &AppState, existing_auth: Option<tokio::task::JoinHandle<()>>) -> Self {
         let (maintenance_shutdown, maintenance_stopped) = tokio::sync::watch::channel(false);
         Self {
             context_maintenance: spawn_context_maintenance(state, maintenance_stopped.clone()),
-            auth_warmup: spawn_auth_warmup(state.clone()),
+            auth_warmup: Some(existing_auth.unwrap_or_else(|| spawn_auth_warmup(state.clone()))),
             cache_warmup: spawn_cache_warmup(state, maintenance_stopped.clone()),
             quota_warmup: spawn_quota_warmup(state, maintenance_stopped),
             search_catalog: spawn_search_catalog_refresh(state),
@@ -110,7 +110,9 @@ impl ServerTasks {
         if let Some(task) = self.search_catalog {
             task.abort();
         }
-        self.auth_warmup.abort();
+        if let Some(auth) = self.auth_warmup {
+            auth.abort();
+        }
         if let Some(task) = self.context_maintenance {
             join_task("context maintenance", task).await;
         }
@@ -146,6 +148,23 @@ fn spawn_context_maintenance(
             }
         }
     }))
+}
+
+fn same_auth_warmup(old: &ProviderRegistry, new: &ProviderRegistry) -> bool {
+    fn managed(registry: &ProviderRegistry) -> impl Iterator<Item = &ProviderRuntime> {
+        registry
+            .providers()
+            .iter()
+            .filter(|provider| provider.definition().enabled && provider.uses_managed_auth_bridge())
+    }
+    managed(old).count() == managed(new).count()
+        && managed(new).all(|provider| {
+            old.provider(provider.id()).is_some_and(|prior| {
+                prior
+                    .definition()
+                    .same_serving_definition(provider.definition())
+            })
+        })
 }
 
 fn spawn_auth_warmup(state: AppState) -> tokio::task::JoinHandle<()> {
@@ -249,11 +268,16 @@ impl LiveGateway {
         let next = tokio::task::spawn_blocking(move || old.reconfigured(config)).await??;
         drop(self.routes.send_replace(router(next.clone())));
         // No lock or request drain: only the superseded maintenance jobs stop.
+        let auth = self.tasks.as_mut().and_then(|tasks| {
+            same_auth_warmup(&self.state.providers, &next.providers)
+                .then(|| tasks.auth_warmup.take())
+                .flatten()
+        });
         self.state = next;
         if let Some(tasks) = self.tasks.take() {
             tasks.shutdown().await;
         }
-        self.tasks = Some(ServerTasks::start(&self.state));
+        self.tasks = Some(ServerTasks::start(&self.state, auth));
         Ok(())
     }
 }
@@ -270,7 +294,7 @@ pub async fn serve_with_reloads(
     let (routes, active) = watch::channel(router(state.clone()));
     let mut live = LiveGateway {
         routes,
-        tasks: Some(ServerTasks::start(&state)),
+        tasks: Some(ServerTasks::start(&state, None)),
         state,
     };
     // Dispatch per request, not per connection: keep-alives also see new policy.

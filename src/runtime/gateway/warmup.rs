@@ -249,8 +249,8 @@ pub(crate) struct WarmupManager {
     providers: Arc<ProviderRegistry>,
     upstream: Arc<UpstreamAccess>,
     cache_shapes: Arc<CacheShapeTracker>,
-    agy_warmup_active: AtomicBool,
-    state: Mutex<WarmupState>,
+    agy_warmup_active: Arc<AtomicBool>,
+    state: Arc<Mutex<WarmupState>>,
 }
 
 pub(crate) struct RealRequestGuard {
@@ -302,8 +302,49 @@ impl WarmupManager {
             providers,
             upstream,
             cache_shapes,
-            agy_warmup_active: AtomicBool::new(false),
-            state: Mutex::new(WarmupState::default()),
+            agy_warmup_active: Arc::default(),
+            state: Arc::default(),
+        }
+    }
+
+    /// An opted-in replay may contain the entire original request. Only keep
+    /// its timer, payload and outstanding real-turn guard when every possible
+    /// replay owner and the global execution policy are unchanged.
+    pub(super) fn inherit_compatible_targets(
+        &mut self,
+        old: &Self,
+        unchanged: &std::collections::HashSet<String>,
+    ) {
+        fn global(config: &crate::config::GatewayConfig) -> crate::config::GatewayConfig {
+            let mut view = config.clone();
+            view.providers.clear();
+            view
+        }
+        let owners_unchanged = self
+            .config
+            .providers
+            .iter()
+            .chain(&old.config.providers)
+            .chain(self.config.default_openai_provider())
+            .chain(old.config.default_openai_provider())
+            .filter(|p| p.enabled && p.cache_warmup_policy().is_some_and(|w| w.enabled))
+            .all(|p| unchanged.contains(&p.id));
+        if owners_unchanged && global(&self.config) == global(&old.config) {
+            self.state = old.state.clone();
+            self.agy_warmup_active = old.agy_warmup_active.clone();
+        } else {
+            let count = old
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .targets
+                .len();
+            if count != 0 {
+                tracing::info!(
+                    targets = count,
+                    "configuration changed; discarded pending cache warmups until the next real request"
+                );
+            }
         }
     }
 
@@ -704,6 +745,14 @@ impl WarmupManager {
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        // Only the outgoing timer owned jobs; its successor starts after this
+        // join. A cancelled replay must not remain in flight or be sent twice.
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for target in state.targets.values_mut().filter(|t| t.in_flight) {
+            target.in_flight = false;
+            target.next_due = now.checked_add(target.interval).unwrap_or(now);
+        }
     }
 
     fn claim_due(self: &Arc<Self>, executor: &Arc<GatewayExecutor>, tasks: &mut JoinSet<()>) {

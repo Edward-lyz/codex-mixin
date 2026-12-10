@@ -135,11 +135,22 @@ impl UpstreamAccess {
                 .filter(|p| p.enabled && p.preset_id.as_deref() == Some("claude-code"))
                 .map(|p| (&p.id, &p.auth, &p.oauth, &p.discovered_credential))
         }
-        self.claude_code = if claude_owners(&self.config).eq(claude_owners(&old.config)) {
-            old.claude_code.clone()
-        } else {
-            Arc::new(old.claude_code.without_idle_sessions())
-        };
+        let known_cli_owners = self
+            .config
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.preset_id.as_deref() == Some("claude-code"))
+            .all(|p| {
+                !p.auth.api_key.trim().is_empty()
+                    && p.oauth.is_none()
+                    && p.discovered_credential.is_none()
+            });
+        self.claude_code =
+            if known_cli_owners && claude_owners(&self.config).eq(claude_owners(&old.config)) {
+                old.claude_code.clone()
+            } else {
+                Arc::new(old.claude_code.without_idle_sessions())
+            };
         // Idle Responses sockets already key endpoint, provider, auth, account,
         // client headers and session. A changed connection policy must reconnect.
         if self.config.official_ech_proxy == old.config.official_ech_proxy

@@ -168,8 +168,28 @@ impl AppState {
             upstream.inherit_sessions(&old.upstream);
         }
         let upstream = Arc::new(upstream);
+        let unchanged: std::collections::HashSet<_> = providers
+            .providers()
+            .iter()
+            .filter(|p| {
+                let def = p.definition();
+                // A file-backed login or sidecar can change accounts without
+                // changing its configured ID. Never infer continuity there.
+                def.enabled
+                    && !def.auth.api_key.trim().is_empty()
+                    && def.oauth.is_none()
+                    && def.discovered_credential.is_none()
+                    && def.native_plugin_id.is_none()
+                    && !p.uses_managed_auth_bridge()
+                    && def.request_policy.custom_headers_from_env.is_empty()
+                    && previous
+                        .and_then(|old| old.providers.provider(p.id()))
+                        .is_some_and(|old| old.definition().same_serving_definition(def))
+            })
+            .map(|p| p.id().to_owned())
+            .collect();
         let image_routes = previous
-            .map(|old| old.image_routes.clone())
+            .map(|old| old.image_routes.for_unchanged_providers(&unchanged))
             .unwrap_or_default();
         let cache_shapes = match previous {
             Some(old) => Arc::new(old.cache_shapes.for_providers(&config.providers)?),
@@ -200,6 +220,7 @@ impl AppState {
             image_routes.clone(),
             context,
             plugins,
+            previous.map(|old| (old.gateway.as_ref(), &unchanged)),
         ));
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {
