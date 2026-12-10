@@ -56,15 +56,15 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
     let search = declared
         .iter()
         .any(|t| t["type"] == "tool_search" && t["execution"] == "client");
-    // A supplied deferred/MCP directory is closed: discovery may activate a
-    // current member, but never change its schema or introduce a removed sibling.
+    // Only explicit deferred entries declare a closed directory. Codex can
+    // offer pinned, direct MCP tools and hide other tools until this turn's
+    // matched search returns them; an ordinary namespace is not an inventory.
     let closed = declared.iter().any(|t| {
         t["defer_loading"] == true
             || (t["type"] == "namespace"
-                && (t["name"].as_str().is_some_and(|n| n.starts_with("mcp__"))
-                    || t["tools"]
-                        .as_array()
-                        .is_some_and(|ts| ts.iter().any(|x| x["defer_loading"] == true))))
+                && t["tools"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().any(|x| x["defer_loading"] == true)))
     });
     let mut found = HashSet::new();
     let mut pending = HashSet::new();
@@ -116,7 +116,11 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
                                 .iter_mut()
                                 .find(|t| t["type"] == "namespace" && t["name"] == ns)
                             {
-                                if let Some(children) = t["tools"].as_array_mut() {
+                                if let Some(children) = t["tools"].as_array_mut()
+                                    && !children
+                                        .iter()
+                                        .any(|current| tool_key(current) == tool_key(sub))
+                                {
                                     children.push(sub.clone());
                                 }
                             } else {

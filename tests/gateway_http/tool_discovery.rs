@@ -161,7 +161,7 @@ async fn run_client(native: bool) {
         c
     };
     let gateway = spawn_gateway_with_config(config).await;
-    let mut request = catalog_request(&gateway).await;
+    let mut request = catalog_request(&gateway, native).await;
     assert!(
         seen.lock().unwrap().is_empty(),
         "reading both directories must not infer"
@@ -176,7 +176,7 @@ async fn run_client(native: bool) {
     assert_eq!(invocations.lock().unwrap().len(), 2);
 }
 
-async fn catalog_request(gateway: &str) -> Value {
+async fn catalog_request(gateway: &str, native: bool) -> Value {
     let projected = projected_catalog(gateway).await;
     assert_eq!(projected["supports_search_tool"], true);
     let raw: Value = reqwest::Client::new()
@@ -198,7 +198,10 @@ async fn catalog_request(gateway: &str) -> Value {
         {"type":"function","name":"lookup","description":"current schema","parameters":{"type":"object","properties":{"isbn":{"type":"string"}}}},
         {"type":"function","name":"sibling","parameters":{"type":"object"}}]});
     if projected["supports_search_tool"] == true {
-        request["tools"] = json!([client_search(), dir]);
+        // Standard Codex can send a pinned MCP namespace while omitting all
+        // deferred MCP tools. The other fixture supplies a closed directory.
+        let pinned = json!({"type":"namespace","name":"mcp__desk","tools":[{"type":"function","name":"clock","parameters":{"type":"object"}}]});
+        request["tools"] = json!([client_search(), if native { dir } else { pinned }]);
     }
     request
 }
@@ -245,7 +248,7 @@ async fn discover_one(
     let listed: Value = mcp_request(mcp, 1, "tools/list", json!({})).await;
     let definition = &listed["result"]["tools"][0];
     let found = json!({"type":"tool_search_output","execution":"client","call_id":discovery["call_id"],"tools":[{
-        "type":"namespace","name":"mcp__shelf","tools":[{"type":"function","name":definition["name"],"defer_loading":true,"description":"stale schema","parameters":definition["inputSchema"]}]
+        "type":"namespace","name":"mcp__shelf","tools":[{"type":"function","name":definition["name"],"defer_loading":true,"description":"from client discovery","parameters":definition["inputSchema"]}]
     }]});
     request["input"]
         .as_array_mut()
@@ -278,7 +281,10 @@ async fn invoke_one(gateway: &str, mcp: &str, request: &mut Value) {
 
 fn assert_wires(native: bool, wires: &[Value]) {
     assert_eq!(wires.len(), 4);
-    assert_eq!(wires[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        wires[0]["tools"].as_array().unwrap().len(),
+        if native { 1 } else { 2 }
+    );
     let schema = |t: &Value| {
         if native {
             t.clone()
@@ -302,14 +308,23 @@ fn assert_wires(native: bool, wires: &[Value]) {
         .collect();
     assert_eq!(
         available.len(),
-        2,
+        if native { 2 } else { 3 },
         "an unreturned sibling must not become callable"
     );
+    let description = if native {
+        "current schema"
+    } else {
+        "from client discovery"
+    };
     assert!(
         available
             .iter()
-            .any(|t| t["name"] == "mcp__shelf__lookup" && t["description"] == "current schema")
+            .any(|t| t["name"] == "mcp__shelf__lookup" && t["description"] == description)
     );
+    if !native {
+        assert_eq!(schema(&wires[0]["tools"][1])["name"], "mcp__desk__clock");
+        assert!(available.iter().any(|t| t["name"] == "mcp__desk__clock"));
+    }
     if native {
         let items = wires[2]["input"].as_array().unwrap();
         assert!(items.iter().any(|i| i["type"] == "function_call_output"

@@ -7,7 +7,7 @@
 | 场景 | Mixin 做什么 |
 | --- | --- |
 | Codex 读取模型目录 | `supports_search_tool` 表示客户端可开启工具发现。对于已知支持普通函数、已知不支持原生发现的非官方 Chat/Responses 路由，网关可提供此能力；`/v1/models` 仍如实保留上游原始声明。未确认的 Responses 路由不靠额外请求学习，也不因此被标为支持。 |
-| 本轮发现并调用 MCP 工具 | 模型请求搜索 → Mixin 还原客户端调用 → 客户端列出匹配工具 → 模型请求调用 → 客户端执行并返回结果。调用 ID、命名空间和当前参数定义一起保留。已给出延迟目录时，只激活匹配到的当前工具，不激活同组其他工具。目录撤销后，保留的工具输出只是历史。 |
+| 本轮发现并调用 MCP 工具 | 模型请求搜索 → Mixin 还原客户端调用 → 客户端列出匹配工具 → 模型请求调用 → 客户端执行并返回结果。调用 ID、命名空间和当前参数定义一起保留。显式给出延迟目录时，只激活匹配到的当前工具，不激活同组其他工具。直接可见的 MCP 工具不代表完整目录；客户端可以同时保留固定工具，再按本轮搜索结果提供其他工具。目录撤销后，保留的工具输出只是历史。 |
 | 原生 Responses 与增量续接 | 官方或能力未知的原生链路保持原样。本地桥无法从不透明的 `previous_response_id` 推出一次客户端搜索；没有对应调用的增量搜索结果须连同匹配的历史重发，网关不会为此再试一次模型。 |
 | 联网搜索 | 有网络搜索能力的上游仍可处理自己的搜索；没有原生能力时，Mixin **没有**代搜服务。本 PR 不选择第二个供应商、不把会话交给插件，更不会把普通文本当作搜索结果。启动、热重载与刷新目录均不因为这两项功能向上游发起推理。 |
 
@@ -15,7 +15,7 @@
 
 ## 设计依据
 
-- [Codex 注册 MCP 工具](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L201-L220)、[工具搜索开关与工具策略](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L1109-L1115)：网关能接受请求还不够，客户端必须在其策略允许时从模型目录看到这项能力。
+- [Codex 注册 MCP 工具](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L201-L220)、[直出与延迟 MCP 工具并存](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L358-L391)、[工具搜索开关与工具策略](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L1109-L1115)：网关能接受请求还不够，客户端必须在其策略允许时从模型目录看到这项能力。
 - [Magpie 如何把发现转成普通函数并恢复调用](https://github.com/yetone/magpie/blob/3726139f003a9de91885ab817cada94d6d54379a/internal/gateway/toolsearch.go#L11-L70)、[命名空间和已发现工具的回归](https://github.com/yetone/magpie/blob/3726139f003a9de91885ab817cada94d6d54379a/internal/gateway/lite_found_tools_test.go#L96-L181)、[整数参数回归](https://github.com/yetone/magpie/blob/3726139f003a9de91885ab817cada94d6d54379a/internal/gateway/toolsearch_integral_test.go#L84-L145)。参考的是执行边界与测试，不照搬其特定上游规则。
 - [Magpie 的真实联网搜索调度](https://github.com/yetone/magpie/blob/3726139f003a9de91885ab817cada94d6d54379a/internal/gateway/search.go#L913-L984)、[指定后备搜索者的回归](https://github.com/yetone/magpie/blob/3726139f003a9de91885ab817cada94d6d54379a/internal/gateway/search_then_test.go#L11-L52)：它有搜索插件开关、模型或搜索 API，以及无搜索结果/无法服务的分支。Mixin 的[能力探测](../src/infra/web_search/probe.rs)只生成能力证据；[插件能力表](../src/core/plugin/manifest.rs)没有「查询 → 搜索结果与来源」契约。通用模型故障转移可能传递整段对话，不能充当代搜。
 
