@@ -316,6 +316,23 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
                 .any(|model| model["id"] == "declared-custom")
         );
     }
+    // A fresh request must actually route, not just see the catalog entry.
+    let new_turn = client
+        .post(format!("http://{}/v1/messages", runtime.bind))
+        .bearer_auth("fixture-gateway-key")
+        .json(
+            &json!({"model":"declared-custom","max_tokens":32,"stream":true,
+            "messages":[{"role":"user","content":"new route"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(new_turn.contains("message_stop"));
     let health: Value = client
         .get(format!("http://{}/healthz", runtime.bind))
         .send()
@@ -331,7 +348,7 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
         .unwrap()
         .unwrap();
     assert!(tail.contains("still here") && tail.contains("message_stop"));
-    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert_eq!(completions.load(Ordering::SeqCst), 2);
     let get_count = gets.load(Ordering::SeqCst);
     let output = common::tokio_cli(directory.path())
         .args(["--no-tui", "probe-web-search", "--json"])
@@ -371,7 +388,7 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     })
     .await
     .expect("running gateway did not adopt the explicit positive result");
-    assert_eq!(completions.load(Ordering::SeqCst), 2);
+    assert_eq!(completions.load(Ordering::SeqCst), 3);
     assert_eq!(gets.load(Ordering::SeqCst), get_count);
     // A connection opened before the capability change is still usable.
     session
