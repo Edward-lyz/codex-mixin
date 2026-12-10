@@ -629,6 +629,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.28.0",
  "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "toml_edit",
  "tower",
  "tower-http",

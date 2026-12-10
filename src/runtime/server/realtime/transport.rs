@@ -5,7 +5,9 @@ use super::routing::{
 };
 use super::{AppState, GatewayError, ProviderRuntime};
 use crate::upstream::FORWARDED_OFFICIAL_HEADERS;
-use crate::upstream::websocket::{connect_official_websocket, connect_upstream_websocket};
+use crate::upstream::websocket::{
+    UpstreamWebSocket, connect_official_websocket, connect_upstream_websocket,
+};
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +15,6 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite_proxy::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite_proxy::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite_proxy::{MaybeTlsStream, WebSocketStream};
 
 pub(super) async fn proxy_realtime_ws(
     state: AppState,
@@ -151,7 +152,7 @@ async fn connect_realtime_ws(
     uri: &Uri,
     route: RealtimeRoute<'_>,
     upstream_call_id: Option<&str>,
-) -> anyhow::Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> {
+) -> anyhow::Result<UpstreamWebSocket> {
     let is_live = uri.path().starts_with("/v1/live");
     let (mut url, auth, provider_id) = match route {
         RealtimeRoute::Native {
@@ -256,10 +257,7 @@ async fn connect_realtime_ws(
     Ok(upstream)
 }
 
-async fn bridge_realtime_websockets(
-    client: WebSocket,
-    upstream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-) {
+async fn bridge_realtime_websockets(client: WebSocket, upstream: UpstreamWebSocket) {
     let (mut client_sender, mut client_receiver) = client.split();
     let (mut upstream_sender, mut upstream_receiver) = upstream.split();
     tokio::select! {
@@ -270,10 +268,7 @@ async fn bridge_realtime_websockets(
 
 async fn forward_realtime_client_messages(
     client_receiver: &mut SplitStream<WebSocket>,
-    upstream_sender: &mut SplitSink<
-        WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-        TungsteniteMessage,
-    >,
+    upstream_sender: &mut SplitSink<UpstreamWebSocket, TungsteniteMessage>,
 ) {
     while let Some(message) = client_receiver.next().await {
         let Some(message) = client_realtime_message(message) else {
@@ -305,10 +300,7 @@ fn client_realtime_message(
 }
 
 async fn close_upstream_realtime(
-    upstream_sender: &mut SplitSink<
-        WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-        TungsteniteMessage,
-    >,
+    upstream_sender: &mut SplitSink<UpstreamWebSocket, TungsteniteMessage>,
 ) {
     if let Err(error) = upstream_sender.send(TungsteniteMessage::Close(None)).await {
         tracing::warn!(%error, "upstream realtime websocket close failed");
@@ -316,7 +308,7 @@ async fn close_upstream_realtime(
 }
 
 async fn forward_realtime_upstream_messages(
-    upstream_receiver: &mut SplitStream<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>,
+    upstream_receiver: &mut SplitStream<UpstreamWebSocket>,
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
 ) {
     while let Some(message) = upstream_receiver.next().await {

@@ -39,6 +39,8 @@ ECH 只覆盖网关自己通过 rustls 建立的上游 TLS 连接。官方 `clau
 
 手动关闭会清除回退原因，并恢复原来的连接设置，包括代理环境变量。如果设置已保存但服务重启失败，界面会分别告诉你这两步的结果。
 
+使用显式 HTTPS 代理时，保持 ECH 关闭，在启动 Mixin 网关的进程环境中设置 `HTTPS_PROXY=https://user:password@proxy.example:443`。账号和密码中的保留字符需要做 URL 百分号编码。Responses 和 Realtime 的 WSS 连接会先验证代理证书，再通过 CONNECT 隧道验证上游证书。`NO_PROXY` 命中的目标仍然直连。
+
 ## CLI
 
 ```bash

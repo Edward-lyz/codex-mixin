@@ -1,5 +1,6 @@
 use super::auth::check_gateway_auth;
 use super::*;
+use crate::upstream::websocket::UpstreamWebSocket as OfficialWebSocket;
 use futures_util::stream::SplitStream;
 use std::collections::VecDeque;
 
@@ -10,7 +11,6 @@ use official::{
     OfficialWebSocketState, official_websocket_request_history, proxy_official_ws_request,
 };
 
-type OfficialWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type ResponsesClientSender = SplitSink<WebSocket, AxumWsMessage>;
 
 const MAX_QUEUED_RESPONSES_WS_REQUESTS: usize = 16;
