@@ -55,6 +55,17 @@ struct PanelWindow {
 
 impl Global for PanelWindow {}
 
+/// Drops the panel global if the status panel window closed outside `close` or
+/// `close_window`, so the retained native `NSWindow` handle is never leaked.
+pub(crate) fn cleanup_closed(cx: &mut App) {
+    let open = cx
+        .try_global::<PanelWindow>()
+        .is_some_and(|panel| cx.windows().contains(&panel.handle));
+    if !open && cx.has_global::<PanelWindow>() {
+        cx.remove_global::<PanelWindow>();
+    }
+}
+
 /// Removes `handle` and clears the panel global when it is the status panel,
 /// so a window closed through a shared shortcut leaves no state behind.
 pub(crate) fn close_window(handle: AnyWindowHandle, cx: &mut App) {
@@ -845,9 +856,10 @@ impl Render for StatusPanel {
                 let [content] = bounds.as_slice() else {
                     return;
                 };
+                let handle = window.window_handle();
                 let Some(native) = cx
                     .try_global::<PanelWindow>()
-                    .filter(|panel| panel.handle == window.window_handle())
+                    .filter(|panel| panel.handle == handle)
                     .and_then(|panel| panel.native.clone())
                 else {
                     return;
@@ -857,14 +869,20 @@ impl Render for StatusPanel {
                     return;
                 }
                 // Resize after painting, preserving the top edge under the menu bar.
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let mut frame = native.frame();
-                        frame.origin.y += frame.size.height - height;
-                        frame.size.height = height;
-                        native.setFrame_display(frame, true);
-                    })
-                    .detach();
+                cx.spawn(async move |cx| {
+                    let live = cx.update(|cx| {
+                        cx.try_global::<PanelWindow>()
+                            .is_some_and(|panel| panel.handle == handle)
+                    });
+                    if !live || !native.isVisible() {
+                        return;
+                    }
+                    let mut frame = native.frame();
+                    frame.origin.y += frame.size.height - height;
+                    frame.size.height = height;
+                    native.setFrame_display(frame, true);
+                })
+                .detach();
             });
         panel.child(content)
     }

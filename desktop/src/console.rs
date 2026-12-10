@@ -162,6 +162,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenSettings, cx| Console::open(Some(Page::Settings), cx));
     cx.on_window_closed(|cx, _| {
+        crate::panel::cleanup_closed(cx);
         let open = cx
             .try_global::<ConsoleWindow>()
             .is_some_and(|console| cx.windows().contains(&console.handle));
@@ -309,6 +310,9 @@ impl Console {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(920.0), px(600.0))),
             app_id: Some("com.edward.codex-mixin".into()),
+            // On macOS, let `Window::new` install the AccessKit subclassing
+            // adapter before the window is shown or observed by AppKit KVO.
+            show: !cfg!(target_os = "macos"),
             // The translucent sidebar shows the desktop through the
             // behind-window blur.
             window_background: if *theme::FROSTED {
@@ -326,6 +330,28 @@ impl Console {
         match opened {
             Ok((handle, _)) => {
                 cx.set_global(ConsoleWindow { handle });
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.refresh();
+                        window.activate_window();
+                    });
+                    // Activate the app after `activate_window` orders the
+                    // console front on the foreground executor, so macOS sees a
+                    // visible regular window when taking focus.
+                    cx.spawn(async move |cx| {
+                        cx.update(|cx| {
+                            if cx
+                                .try_global::<ConsoleWindow>()
+                                .is_some_and(|console| console.handle == handle)
+                            {
+                                cx.activate(true);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                #[cfg(not(target_os = "macos"))]
                 cx.activate(true);
             }
             Err(error) => {
