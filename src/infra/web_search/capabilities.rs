@@ -85,6 +85,7 @@ impl WebSearchCapabilities {
             !matches!(
                 capability.evidence.as_str(),
                 "no_search_evidence"
+                    | "provider_protocol_has_no_anthropic_hosted_search"
                     | "upstream_rejected_tool_http_400"
                     | "upstream_rejected_tool_http_422"
                     | "resolved capability metadata"
@@ -268,7 +269,13 @@ impl WebSearchCapabilities {
                 .iter()
                 // Probes are paid completions; providers whose catalog states
                 // real capabilities are never probed, even when forced.
-                .filter(|(_, provider, _)| !provider.definition().declares_model_capabilities())
+                // The dedicated probe only speaks Anthropic Messages. A route
+                // using another protocol was not tested, even under --force.
+                .filter(|(_, provider, upstream_model)| {
+                    !provider.definition().declares_model_capabilities()
+                        && provider.endpoint_for_model(upstream_model).protocol
+                            == ProviderProtocol::AnthropicMessages
+                })
                 .filter(|(model, _, _)| {
                     force
                         || (!declared_models.contains(model.as_str())

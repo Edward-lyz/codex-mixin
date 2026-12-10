@@ -302,6 +302,91 @@ async fn explicit_probes_respect_all_selection_and_distinguish_tool_rejection() 
 }
 
 #[tokio::test]
+async fn native_protocols_are_not_negative_evidence_even_when_forced() {
+    for (protocol, api_path) in [
+        (ProviderProtocol::OpenAiResponses, "/v1/responses"),
+        (ProviderProtocol::OpenAiChat, "/v1/chat/completions"),
+    ] {
+        let (address, requests) = spawn_paid_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = ProviderPreset::Custom.create("native", "fixture-key");
+        provider.base_url = format!("http://{address}");
+        provider.protocol = protocol;
+        provider.api_path = api_path.into();
+        provider.cached_models = [("declared", Some(true)), ("unknown", None)]
+            .map(|(id, flag)| ProviderModel {
+                id: id.into(),
+                supports_web_search: flag,
+                ..Default::default()
+            })
+            .to_vec();
+        provider.selected_models = vec!["declared".into(), "unknown".into()];
+        // Simulate the negative rows saved by versions that treated a skipped
+        // protocol as measured. Neither can override an actual declaration.
+        let obsolete: serde_json::Map<_, _> = provider.selected_models.iter().map(|id| {
+            let slug = format!("{id}-native");
+            (slug.clone(), json!({"model":slug,"provider_id":"native","upstream_model":id,
+             "supported":false,"evidence":"provider_protocol_has_no_anthropic_hosted_search","probed_at":1}))
+        }).collect();
+        let snapshot = json!({"version":4,"upstream":{"providers":[{"id":"native","enabled":true,
+            "protocol":protocol,"base_url":provider.base_url,"api_path":api_path}],
+            "web_search_tool_type":"web_search_20250305"},"models":obsolete});
+        std::fs::write(
+            dir.path().join("web-search-capabilities.json"),
+            serde_json::to_vec(&snapshot).unwrap(),
+        )
+        .unwrap();
+        save_stored_config_to_path(
+            &dir.path().join("config.json"),
+            &StoredGatewayConfig {
+                providers: vec![provider],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for args in [
+            &["models", "--json"][..],
+            &["probe-web-search", "--force", "--json"][..],
+            &["models", "--json"][..],
+        ] {
+            let out = common::tokio_cli(dir.path())
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if args[0] == "models" {
+                let models = data.as_array().unwrap();
+                assert_eq!(
+                    models
+                        .iter()
+                        .find(|m| m["id"] == "declared-native")
+                        .unwrap()["supports_web_search"],
+                    true
+                );
+                assert!(
+                    models
+                        .iter()
+                        .find(|m| m["id"] == "unknown-native")
+                        .unwrap()
+                        .get("supports_web_search")
+                        .is_none()
+                );
+            } else {
+                assert_eq!(data["attempted"], 0);
+                assert_eq!(data["unsupported"], 0);
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn decisive_custom_probe_beats_metadata_and_survives_inconclusive_retry() {
     for (path, measured) in [
         ("/unsupported-then-unknown", false),
