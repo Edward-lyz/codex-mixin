@@ -9,7 +9,7 @@ use crate::config::{
     FailoverActivity, FailoverRoute, FusionMode, FusionProfile, OFFICIAL_MODEL_PREFIX,
     StoredGatewayConfig, load_failover_activity, load_stored_config, mutate_stored_config,
 };
-use crate::provider::ProviderRegistry;
+use crate::provider::{ProviderDefinition, ProviderRegistry};
 use crate::web_search::WebSearchCapabilities;
 
 use super::error::OperationError;
@@ -159,6 +159,13 @@ fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec
         ModelRoute::Fusion(profile) | ModelRoute::Schedule(profile) => profile.referenced_models(),
         ModelRoute::Failover(route) => route.models().map(String::as_str).collect::<Vec<_>>(),
     };
+    missing_model_references(references, providers)
+}
+
+fn missing_model_references<'a>(
+    references: impl IntoIterator<Item = &'a str>,
+    providers: &ProviderRegistry,
+) -> Vec<String> {
     let mut missing = Vec::new();
     let default = providers
         .providers()
@@ -235,6 +242,7 @@ pub fn set_route(route: ModelRoute, replace_model: Option<&str>) -> Result<Strin
         .map_err(|source| OperationError::BeforeCommit { source })?;
     let model = route.model();
     mutate_stored_config(|config| {
+        upsert_route(config, route, replace_model.unwrap_or(&model))?;
         if let Some(previous) = replace_model.filter(|previous| *previous != model) {
             for entry in &mut config.disabled_routes {
                 if entry == previous {
@@ -247,7 +255,6 @@ pub fn set_route(route: ModelRoute, replace_model: Option<&str>) -> Result<Strin
                 }
             }
         }
-        upsert_route(config, route, replace_model);
         Ok(())
     })
     .map_err(|source| OperationError::BeforeCommit { source })?;
@@ -343,9 +350,11 @@ fn remove_route(config: &mut StoredGatewayConfig, model: &str) -> bool {
 /// Replace in place when the edited route stays in the same collection so the
 /// order of existing routes is preserved; otherwise drop the old entry and
 /// append. A duplicate created by a rename is rejected by config validation.
-fn upsert_route(config: &mut StoredGatewayConfig, route: ModelRoute, replace_model: Option<&str>) {
-    let model = route.model();
-    let previous = replace_model.unwrap_or(&model);
+fn upsert_route(
+    config: &mut StoredGatewayConfig,
+    route: ModelRoute,
+    previous: &str,
+) -> anyhow::Result<()> {
     match route {
         ModelRoute::Fusion(profile) | ModelRoute::Schedule(profile) => {
             config
@@ -362,9 +371,6 @@ fn upsert_route(config: &mut StoredGatewayConfig, route: ModelRoute, replace_mod
             }
         }
         ModelRoute::Failover(route) => {
-            config
-                .fusion_profiles
-                .retain(|profile| profile.model_slug() != previous);
             let routes = &mut config.failover_routes;
             let index = routes
                 .iter()
@@ -374,10 +380,48 @@ fn upsert_route(config: &mut StoredGatewayConfig, route: ModelRoute, replace_mod
                         current.id.is_none() && route.id.is_none() && current.source == route.source
                     })
                 });
+            validate_failover_edit(&route, index.map(|i| &routes[i]), &config.providers)?;
+            config
+                .fusion_profiles
+                .retain(|profile| profile.model_slug() != previous);
             match index {
                 Some(index) => routes[index] = route,
                 None => routes.push(route),
             }
         }
     }
+    Ok(())
+}
+
+/// Directory drift may leave a previously saved member unavailable. Only an
+/// explicit selection (including promoting a backup to source) must resolve
+/// now; the same stored route can still be renamed, reordered or repaired.
+fn validate_failover_edit(
+    route: &FailoverRoute,
+    previous: Option<&FailoverRoute>,
+    providers: &[ProviderDefinition],
+) -> anyhow::Result<()> {
+    let changed_source = previous
+        .is_none_or(|old| old.source != route.source)
+        .then_some(route.source.as_str());
+    let added_backups = route.fallbacks.iter().filter(|&reference| {
+        previous.is_none_or(|old| old.models().all(|saved| saved != reference))
+    });
+    let mut selected = changed_source
+        .into_iter()
+        .chain(added_backups.map(String::as_str))
+        .peekable();
+    if selected.peek().is_none() {
+        return Ok(());
+    }
+
+    let registry = ProviderRegistry::new(providers.to_vec())?;
+    let missing = missing_model_references(selected, &registry);
+    anyhow::ensure!(
+        missing.is_empty(),
+        "failover route {} cannot select unavailable models: {}",
+        route.entry_model(),
+        missing.join(", ")
+    );
+    Ok(())
 }

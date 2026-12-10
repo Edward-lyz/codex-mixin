@@ -16,6 +16,8 @@ use codex_mixin::config::{
 use codex_mixin::provider::{ProviderModel, ProviderPreset};
 use serde_json::{Value, json};
 
+#[path = "route_refresh/authoring.rs"]
+mod authoring;
 mod common;
 
 const ROUTE: &str = "auto/panel-route";
