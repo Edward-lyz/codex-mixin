@@ -122,6 +122,34 @@ fn choose_setup_preset(preset: Option<CliProviderPreset>) -> anyhow::Result<CliP
         })
 }
 
+fn resolve_setup_quota_username(
+    provider_preset: ProviderPreset,
+    quota_username: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let preset_spec = provider_preset.spec();
+    if preset_spec.quota_login != QuotaLogin::Username {
+        return Ok(quota_username);
+    }
+    let label = preset_spec.display_name;
+    match quota_username.or_else(|| std::env::var("CODEX_MIXIN_QUOTA_USERNAME").ok()) {
+        Some(username) if !username.trim().is_empty() => Ok(Some(username)),
+        _ if io::stdin().is_terminal() => {
+            print!("{label} quota username: ");
+            io::stdout().flush()?;
+            let mut username = String::new();
+            io::stdin().read_line(&mut username)?;
+            let username = username.trim().to_owned();
+            if username.is_empty() {
+                anyhow::bail!("{label} quota username cannot be empty")
+            }
+            Ok(Some(username))
+        }
+        _ => anyhow::bail!(
+            "{label} quota username is required; pass --quota-username or set CODEX_MIXIN_QUOTA_USERNAME in non-interactive mode"
+        ),
+    }
+}
+
 pub(in crate::cli) async fn run(
     preset: Option<CliProviderPreset>,
     key: Option<String>,
@@ -163,29 +191,8 @@ pub(in crate::cli) async fn run(
         }
     };
 
-    let preset_spec = ProviderPreset::parse(preset)?.spec();
-    let quota_username = if preset_spec.quota_login == QuotaLogin::Username {
-        let label = preset_spec.display_name;
-        match quota_username.or_else(|| std::env::var("CODEX_MIXIN_QUOTA_USERNAME").ok()) {
-            Some(username) if !username.trim().is_empty() => Some(username),
-            _ if io::stdin().is_terminal() => {
-                print!("{label} quota username: ");
-                io::stdout().flush()?;
-                let mut username = String::new();
-                io::stdin().read_line(&mut username)?;
-                let username = username.trim().to_owned();
-                if username.is_empty() {
-                    anyhow::bail!("{label} quota username cannot be empty")
-                }
-                Some(username)
-            }
-            _ => anyhow::bail!(
-                "{label} quota username is required; pass --quota-username or set CODEX_MIXIN_QUOTA_USERNAME in non-interactive mode"
-            ),
-        }
-    } else {
-        quota_username
-    };
+    let preset_spec = provider_preset.spec();
+    let quota_username = resolve_setup_quota_username(provider_preset, quota_username)?;
 
     let managed_auth_bridge = preset_spec.default_managed_auth_bridge;
     let ducx_executable = if managed_auth_bridge == Some("ducx_loopback") {
