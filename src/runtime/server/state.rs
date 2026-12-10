@@ -222,6 +222,22 @@ impl AppState {
             plugins,
             previous.map(|old| (old.gateway.as_ref(), &unchanged)),
         ));
+        // Fusion also remembers the model that owns a response/tool call.
+        // A matching profile name alone cannot carry that ownership forward.
+        let fusion = previous
+            .filter(|old| {
+                old.config.fusion_profiles == config.fusion_profiles
+                    && config
+                        .fusion_profiles
+                        .iter()
+                        .flat_map(crate::config::FusionProfile::referenced_models)
+                        .all(|model| {
+                            old.gateway
+                                .keeps_model_binding(&providers, model, &unchanged)
+                        })
+            })
+            .map(|old| old.fusion.clone())
+            .unwrap_or_default();
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {
             activity: previous.map(|old| old.activity.clone()).unwrap_or_default(),
@@ -229,7 +245,7 @@ impl AppState {
             providers,
             upstream,
             gateway,
-            fusion: previous.map(|old| old.fusion.clone()).unwrap_or_default(),
+            fusion,
             websocket_proxy_env,
             image_routes,
             realtime_calls: previous
