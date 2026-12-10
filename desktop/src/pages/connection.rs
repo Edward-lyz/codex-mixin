@@ -38,7 +38,6 @@ const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
 const CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS: u64 = 1_200;
 
 struct Inputs {
-    id: Entity<InputState>,
     name: Entity<InputState>,
     base_url: Entity<InputState>,
     website: Entity<InputState>,
@@ -120,12 +119,6 @@ impl ConnectionView {
             "".into()
         };
         let inputs = Inputs {
-            id: input(
-                saved.id.clone(),
-                t!("connection.id_placeholder").into(),
-                false,
-                cx,
-            ),
             name: input(saved.display_name.clone(), "".into(), false, cx),
             base_url: input(
                 text(&saved.base_url),
@@ -241,6 +234,10 @@ impl ConnectionView {
                 "update".to_owned(),
                 self.update_provider_id()?.to_owned(),
             ];
+            let name = Self::value(&self.inputs.name, cx);
+            if !name.is_empty() {
+                args.extend(["--display-name".to_owned(), name]);
+            }
             self.append_warmup_args(&mut args, cx);
             return Some(Change::new(t!("connection.save_label"), args).applied());
         }
@@ -256,19 +253,21 @@ impl ConnectionView {
         ];
         let mut secrets = Vec::new();
         if creating {
-            args.extend(["--preset".to_owned(), preset.id.clone()]);
-            let id = Self::value(&self.inputs.id, cx);
-            if !id.is_empty() && self.shows_id(&preset) {
-                args.extend(["--id".to_owned(), id]);
+            if Self::value(&self.inputs.name, cx).is_empty() {
+                return None;
             }
+            args.extend(["--preset".to_owned(), preset.id.clone()]);
         } else if self.provider.is_some() {
             args.push(self.update_provider_id()?.to_owned());
             self.append_warmup_args(&mut args, cx);
         }
+        let name = Self::value(&self.inputs.name, cx);
+        if !name.is_empty() {
+            args.extend(["--display-name".to_owned(), name]);
+        }
         let oauth = creating && preset.auth_mode == "local_oauth";
         if !oauth {
             for (flag, state) in [
-                ("--display-name", &self.inputs.name),
                 ("--base-url", &self.inputs.base_url),
                 ("--website-url", &self.inputs.website),
             ] {
@@ -427,10 +426,6 @@ impl ConnectionView {
         } else {
             args.push("--clear-quota-warmup-model".to_owned());
         }
-    }
-
-    fn shows_id(&self, preset: &ProviderPreset) -> bool {
-        !(preset.auth_mode == "local_oauth" && !preset.allow_multiple)
     }
 
     /// Saves the form; the draft stays dirty until the CLI confirms it, so a
@@ -635,9 +630,9 @@ impl ConnectionView {
         Form::new()
             .label_layout(Axis::Horizontal)
             .label_width(px(if creating { 124.0 } else { 150.0 }))
+            .child(field(t!("connection.name"), &self.inputs.name))
             .when(!oauth, |form| {
                 form.when(!aws, |form| form.child(field(key_label, &self.inputs.key)))
-                    .child(field(t!("connection.name"), &self.inputs.name))
                     .child(field(t!("connection.base_url"), &self.inputs.base_url))
             })
             .when(preset.custom_endpoint, |form| {
@@ -668,9 +663,6 @@ impl ConnectionView {
                             )),
                     ),
                 )
-            })
-            .when(advanced && creating && self.shows_id(preset), |form| {
-                form.child(field(t!("connection.id"), &self.inputs.id))
             })
             .when(advanced && !oauth, |form| {
                 form.child(field(t!("connection.website"), &self.inputs.website))
@@ -920,8 +912,7 @@ impl ConnectionView {
             .filter(|preset| {
                 preset.browser_oauth && (preset.id == "openai" || !provider.api_key_configured)
             })
-            .map(|preset| {
-                let preset_id = preset.id.clone();
+            .map(|_| {
                 let id = id.clone();
                 Button::new("reauthorize")
                     .secondary()
@@ -929,15 +920,7 @@ impl ConnectionView {
                     .label(tr!("connection.reauthorize"))
                     .disabled(busy)
                     .on_click(move |_, _, cx| {
-                        let args = [
-                            "providers",
-                            "add",
-                            "--preset",
-                            preset_id.as_str(),
-                            "--id",
-                            id.as_str(),
-                            "--reauthorize",
-                        ];
+                        let args = ["providers", "reauthorize", id.as_str()];
                         run_change(
                             Change::new(t!("connection.reauthorize"), args).applied(),
                             cx,
@@ -1025,9 +1008,30 @@ impl ConnectionView {
         let busy = is_busy(cx);
         let body = v_flex()
             .child(setting_row(
+                t!("connection.name"),
+                None,
+                Input::new(&self.inputs.name),
+                cx,
+            ))
+            .child(row_divider(cx))
+            .child(setting_row(
                 t!("connection.official_auth"),
                 Some(t!("connection.official_auth_detail").into()),
-                div(),
+                Button::new("reauthorize-official")
+                    .secondary()
+                    .small()
+                    .label(tr!("connection.reauthorize"))
+                    .disabled(busy)
+                    .on_click(|_, _, cx| {
+                        run_change(
+                            Change::new(
+                                t!("connection.reauthorize"),
+                                ["providers", "reauthorize", "official"],
+                            )
+                            .applied(),
+                            cx,
+                        );
+                    }),
                 cx,
             ))
             .child(row_divider(cx))
@@ -1104,7 +1108,7 @@ impl Render for ConnectionView {
                 .gap_4()
                 .child(self.render_preset_picker(cx))
                 .when_some(preset, |layout, preset| {
-                    let show_advanced = preset.auth_mode != "local_oauth" || self.shows_id(&preset);
+                    let show_advanced = preset.auth_mode != "local_oauth";
                     let busy = Store::global(cx).read(cx).busy();
                     layout.child(
                         v_flex()
@@ -1292,7 +1296,10 @@ pub fn open_add_provider(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let save_view = view.clone();
         let in_flight = submitting.load(Ordering::Acquire);
-        let ready = view.read(cx).preset_definition(cx).is_some() && !is_busy(cx) && !in_flight;
+        let ready = view.read(cx).preset_definition(cx).is_some()
+            && !ConnectionView::value(&view.read(cx).inputs.name, cx).is_empty()
+            && !is_busy(cx)
+            && !in_flight;
         let close_open = dialog_open.clone();
         let cancel_open = dialog_open.clone();
         let save_open = dialog_open.clone();

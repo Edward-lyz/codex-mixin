@@ -62,8 +62,9 @@ use opencode::{
 };
 use pi::{install_pi, sync_installed_pi_client_key, sync_installed_pi_models, uninstall_pi};
 use providers::{
-    add_provider, discover_models, list_providers, probe_selected_models, remove_provider,
-    reorder_providers, select_models, set_provider_enabled, test_provider, update_provider,
+    add_provider, discover_models, list_providers, probe_selected_models, reauthorize_provider,
+    remove_provider, reorder_providers, select_models, set_provider_enabled, test_provider,
+    update_provider,
 };
 use service::{init_tracing, logs, restart, start, stop};
 use status::{
@@ -508,8 +509,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     input.ducx_executable = Some(ensure_managed_ducx().await?);
                 }
                 add_provider(input).await?;
-                report_hook::sync_installation()
+                codex_mixin::application::provider::after_provider_commit(
+                    "report hook sync",
+                    report_hook::sync_installation,
+                )?;
+                Ok(())
             }
+            ProviderCommand::Reauthorize {
+                id,
+                oauth_timeout_seconds,
+                device_code,
+            } => reauthorize_provider(&id, oauth_timeout_seconds, device_code).await,
             ProviderCommand::Update(args) => {
                 let mut input = UpdateProviderInput::from(args);
                 if input.baidu_auth_bridge.as_deref() == Some("ducx_loopback")

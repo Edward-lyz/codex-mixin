@@ -65,7 +65,7 @@ async fn callback(
         (
             StatusCode::OK,
             Html(
-                "<!doctype html><title>Authorization received</title><p>Authorization received. Return to Codex Mixin to finish signing in.</p>",
+                "<!doctype html><title>Authorization received</title><p>Authorization received. Return to Codex Mixin to see whether the account was saved.</p>",
             ),
         )
     } else {

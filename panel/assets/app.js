@@ -2338,19 +2338,31 @@ function clearButton(label, provider, options, okText) {
 
 function connectionTab(provider) {
   if (provider.kind === "official") {
-    return h("div", { class: "notice notice-quiet" }, h("span", { class: "dot notice-mark", "aria-hidden": "true" }), h("div", { text: t("此服务商由 OpenAI 官方 OAuth 登录管理，不能在这里修改连接参数。") }));
+    const form = h("form", { class: "svc-form", autocomplete: "off" }, formGroup(t("连接配置"),
+      formRow(t("服务商名称"), inlineInput("display_name", provider.display_name, { required: true })),
+      formRow(t("重新授权"), actionButton(t("重新授权"), "provider_reauthorize", { id: provider.id }, { ok: t("授权已更新") }, "btn-sm")),
+    ), h("div", { class: "form-actions svc-form-actions" }, submitButton(t("应用更改"))));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const { display_name } = formValues(form);
+      if (display_name === provider.display_name) return;
+      runAction(event.submitter, "provider_update", { id: provider.id, options: { display_name } }, { ok: t("连接设置已应用") });
+    });
+    return form;
   }
   const preset = provider.preset_id || "custom";
   const definition = providerDefinition(preset);
   const aws = definition.auth_mode === "aws_sigv4";
   const form = h("form", { class: "svc-form", autocomplete: "off" });
-  const connection = [formRow(t("服务商 ID"), h("span", { class: "mono muted", text: provider.id }))];
+  const connection = [
+    formRow(t("服务商名称"), inlineInput("display_name", provider.display_name, { required: true })),
+    formRow(t("服务商 ID"), h("span", { class: "mono muted", text: provider.id })),
+  ];
   if (provider.kind === "configured" && definition.browser_oauth && (preset === "openai" || !provider.api_key_configured)) {
-    connection.push(formRow(t("重新授权"), actionButton(t("重新授权"), "provider_add", { preset, options: { id: provider.id, reauthorize: true } }, { ok: t("授权已更新") }, "btn-sm")));
+    connection.push(formRow(t("重新授权"), actionButton(t("重新授权"), "provider_reauthorize", { id: provider.id }, { ok: t("授权已更新") }, "btn-sm")));
   }
   if (definition.custom_endpoint) {
     connection.push(
-      formRow(t("站点名称"), inlineInput("display_name", provider.display_name)),
       formRow(t("API 地址"), inlineInput("base_url", provider.base_url, { placeholder: "https://api.example.com/v1", inputmode: "url" }), t("填写到版本前缀，例如 /v1")),
       formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), provider.protocol || providerCatalog().default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
       formRow(t("官网地址"), inlineInput("website_url", provider.website_url, { inputmode: "url" })),
@@ -2408,12 +2420,12 @@ function connectionChanges(provider, values) {
     if (values[name] === undefined || values[name] === (original || "")) return;
     options[name] = values[name];
   };
+  text("display_name", provider.display_name);
   if ((provider.preset_id || "custom") === "custom") {
     if (!values.display_name || !values.base_url) {
-      toast("bad", t("缺少站点信息"), t("站点名称和 API 地址不能为空。"));
+      toast("bad", t("缺少站点信息"), t("服务商名称和 API 地址不能为空。"));
       return null;
     }
-    text("display_name", provider.display_name);
     text("base_url", provider.base_url);
     text("website_url", provider.website_url);
     if (values.protocol && values.protocol !== provider.protocol) {
@@ -2441,9 +2453,8 @@ function openAddProvider() {
   const preset = selectControl("preset", catalog.presets.map((entry) => [entry.id, entry.display_name]), catalog.default_preset);
   const deviceCodeSwitch = h("input", { class: "switch", type: "checkbox", role: "switch", name: "device_code", "aria-label": t("使用 Device Code 登录") });
   const rows = {
-    id: formRow(t("服务商 ID"), inlineInput("id", "", { placeholder: t("可选，默认按预设生成") })),
+    display: formRow(t("服务商名称"), inlineInput("display_name", "", { pattern: ".*\\S.*" })),
     key: formRow(t("API 密钥"), inlineSecret("key", false)),
-    display: formRow(t("站点名称"), inlineInput("display_name", "")),
     base: formRow(t("API 地址"), inlineInput("base_url", "", { placeholder: "https://api.example.com/v1", inputmode: "url" })),
     protocol: formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), catalog.default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
     website: formRow(t("官网地址"), inlineInput("website_url", "", { inputmode: "url" })),
@@ -2461,21 +2472,21 @@ function openAddProvider() {
   const hint = h("p", { class: "muted", hidden: true, text: t("点击新增后将在浏览器授权。关闭网页不会回传取消，可在此取消等待；超过时限会自动结束。") });
   const sync = () => {
     const definition = providerDefinition(preset.querySelector("select").value);
-    const show = new Set(definition.allow_multiple === false ? [] : ["id"]);
+    const show = new Set(["display"]);
     if (definition.auth_mode === "aws_sigv4") {
       for (const name of ["region", "awsId", "awsSecret", "awsToken"]) show.add(name);
     } else if (definition.auth_mode === "local_oauth") show.add("timeout");
     else show.add("key");
     if (definition.browser_oauth) show.add("timeout");
     if (definition.id === "openai") show.add("deviceCode");
-    if (definition.custom_endpoint) for (const name of ["display", "base", "protocol", "website"]) show.add(name);
+    if (definition.custom_endpoint) for (const name of ["base", "protocol", "website"]) show.add(name);
     if (definition.quota_username_required) show.add("quota");
     if (definition.quota_credentials_required) for (const name of ["workspace", "cookie"]) show.add(name);
     const keyTitle = rows.key.querySelector(".frow-title > span");
     if (keyTitle) keyTitle.textContent = definition.id === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
-    const required = new Set();
+    const required = new Set(["display"]);
     if (definition.api_key_required) required.add("key");
-    if (definition.custom_endpoint) for (const name of ["display", "base"]) required.add(name);
+    if (definition.custom_endpoint) required.add("base");
     if (definition.auth_mode === "aws_sigv4") for (const name of ["awsId", "awsSecret", "region"]) required.add(name);
     if (definition.quota_username_required) required.add("quota");
     if (definition.quota_credentials_required) for (const name of ["workspace", "cookie"]) required.add(name);
@@ -2512,7 +2523,13 @@ function openAddProvider() {
     pending = false;
     if (!result) return;
     closeSheet();
-    svc.selected = options.id || providerDefinition(values.preset).default_id || values.preset;
+    const addedId = /^provider added: ([a-z0-9._-]+)$/m.exec(result.stdout || "")?.[1];
+    if (addedId) {
+      svc.selected = addedId;
+      if (state.snapshot.providers?.some((provider) => provider.id === addedId)) {
+        render({ animate: false });
+      }
+    }
   });
   openSheet(t("新增服务商"), form);
   $("#sheet").addEventListener("close", () => {

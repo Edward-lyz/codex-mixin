@@ -27,7 +27,8 @@ mod models;
 pub(in crate::cli) mod official_models;
 pub(in crate::cli) mod setup;
 pub(in crate::cli) use management::{
-    add_provider, remove_provider, reorder_providers, set_provider_enabled, update_provider,
+    add_provider, reauthorize_provider, remove_provider, reorder_providers, set_provider_enabled,
+    update_provider,
 };
 pub(in crate::cli) use models::{
     discover_models, discover_models_with_output, probe_selected_models, select_models,
@@ -389,7 +390,11 @@ fn official_provider_view(
         "id": "official",
         "kind": "official",
         "icon": "openai",
-        "display_name": "OpenAI",
+        "display_name": if provider.display_name == codex_mixin::provider::ProviderPreset::OpenAi.spec().display_name {
+            "OpenAI"
+        } else {
+            provider.display_name.as_str()
+        },
         "enabled": provider.enabled,
         "auxiliary_model_upstream": false,
         "auto_review_model": null,

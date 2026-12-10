@@ -82,11 +82,14 @@ async fn authorize_openai(
     show_device: impl Fn(&str, &str),
 ) -> anyhow::Result<()> {
     let provider = draft.as_ref().map(|(provider, _)| provider).or(provider);
-    let path = match provider {
-        Some(provider) => provider
+    let default_account = provider.is_none_or(ProviderDefinition::is_default_account_binding);
+    let path = if default_account {
+        crate::platform::oauth::oauth_path("official")
+    } else {
+        provider
+            .context("missing OpenAI provider")?
             .oauth_credential_path()
-            .context("provider has no owned OAuth path")?,
-        None => crate::platform::oauth::oauth_path("official"),
+            .context("provider has no owned OAuth path")?
     };
     anyhow::ensure!(
         path != crate::platform::oauth::codex_auth_path(),
@@ -120,6 +123,7 @@ async fn authorize_openai(
                     draft,
                     &path,
                     account_id.as_deref(),
+                    default_account,
                 )
             },
         )
@@ -142,6 +146,7 @@ fn bind_openai_account(
     draft: Option<(ProviderDefinition, Option<String>)>,
     credential_path: &Path,
     account_id: Option<&str>,
+    default_account: bool,
 ) -> anyhow::Result<String> {
     let index = match requested_id {
         Some(id) => config
@@ -158,9 +163,15 @@ fn bind_openai_account(
     }
     if let Some(index) = index {
         let provider = &config.providers[index];
+        anyhow::ensure!(
+            provider.preset_id.as_deref() == Some(ProviderPreset::OpenAi.as_str())
+                && provider.is_default_account_binding() == default_account,
+            "provider {} changed while authorizing; retry",
+            provider.id
+        );
         // Explicit default sign-in can obtain an independent login for the
         // same account without changing the Codex CLI credential.
-        let replaces_external = requested_id.is_none()
+        let replaces_external = default_account
             && provider
                 .oauth
                 .as_ref()
@@ -198,7 +209,7 @@ fn bind_openai_account(
             // on the instance, so a later login swap is detected as a change
             // instead of being served silently. An explicit default sign-in
             // binds the newly obtained credentials in Mixin's own file.
-            let source = if requested_id.is_none() {
+            let source = if default_account {
                 OAuthCredentialSource::Main
             } else {
                 provider

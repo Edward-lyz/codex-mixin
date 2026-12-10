@@ -68,6 +68,9 @@ pub(super) enum PanelAction {
         #[serde(default)]
         options: BTreeMap<String, OptionValue>,
     },
+    ProviderReauthorize {
+        id: String,
+    },
     BenchmarkStart {
         timeout_seconds: u64,
         #[serde(default)]
@@ -513,6 +516,7 @@ impl PanelAction {
                 invocation.push_options(options, PROVIDER_UPDATE_OPTIONS)?;
                 Ok(invocation)
             }
+            Self::ProviderReauthorize { id } => provider_id_command("reauthorize", id),
             Self::BenchmarkStart {
                 timeout_seconds,
                 target_output_tokens,

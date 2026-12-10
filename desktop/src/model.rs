@@ -257,7 +257,6 @@ pub struct ProviderPreset {
     pub description: String,
     pub icon: String,
     pub auth_mode: String,
-    pub allow_multiple: bool,
     pub api_key_required: bool,
     pub custom_endpoint: bool,
     pub quota_credentials_required: bool,

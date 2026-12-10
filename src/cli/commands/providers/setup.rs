@@ -205,7 +205,20 @@ pub(in crate::cli) async fn run(
             .into_iter()
             .find(|provider| provider.id == preset)
     });
-    if let Some(existing_provider) = existing_provider {
+    let provider_id = if provider_preset == ProviderPreset::OpenAi {
+        anyhow::ensure!(oauth, "the OpenAI preset requires ChatGPT OAuth");
+        codex_mixin::application::provider::login::authorize_add(
+            provider_preset,
+            None,
+            None,
+            codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,
+            false,
+            |url| super::management::show_oauth_url(provider_preset, url),
+            super::management::show_device_code,
+        )
+        .await?;
+        codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID.to_owned()
+    } else if let Some(existing_provider) = existing_provider {
         anyhow::ensure!(
             existing_provider.preset_id.as_deref() == Some(preset),
             "provider {preset} already exists with another preset; choose another provider ID"
@@ -214,7 +227,7 @@ pub(in crate::cli) async fn run(
             if provider_preset.supports_oauth_login() {
                 codex_mixin::application::provider::login::authorize_add(
                     provider_preset,
-                    (provider_preset != ProviderPreset::OpenAi).then_some(&existing_provider),
+                    Some(&existing_provider),
                     None,
                     codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,
                     false,
@@ -236,6 +249,7 @@ pub(in crate::cli) async fn run(
             })
             .await?;
         }
+        existing_provider.id
     } else {
         println!("Adding provider configuration: {preset}");
         add_provider(AddProviderInput {
@@ -244,7 +258,7 @@ pub(in crate::cli) async fn run(
             device_code: false,
             reauthorize: false,
             auxiliary_model_upstream: None,
-            id: None,
+            id: Some(preset.to_owned()),
             key: Some(key),
             aws_access_key_id: None,
             aws_secret_access_key: None,
@@ -269,11 +283,11 @@ pub(in crate::cli) async fn run(
             ducx_executable,
             baidu_code_report: None,
         })
-        .await?;
-    }
+        .await?
+    };
     stage(
         &format!("Refreshing provider models for {preset}"),
-        discover_models_with_output(preset, true),
+        discover_models_with_output(&provider_id, true),
     )
     .await?;
     println!("Provider models refreshed.");

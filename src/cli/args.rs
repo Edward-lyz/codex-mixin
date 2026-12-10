@@ -680,6 +680,16 @@ pub(super) enum ProviderCommand {
     },
     /// Add a provider from a preset.
     Add(AddProviderArgs),
+    /// Sign in again for an existing OAuth provider.
+    Reauthorize {
+        id: String,
+        /// Maximum time to wait for OAuth, including token exchange.
+        #[arg(long, default_value_t = codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..=600))]
+        oauth_timeout_seconds: u64,
+        /// Use device-code sign-in.
+        #[arg(long)]
+        device_code: bool,
+    },
     /// Update an existing provider.
     Update(UpdateProviderArgs),
     /// Inspect session keepalive targets and scheduled OpenAI or AGY allowance requests.
@@ -729,11 +739,12 @@ pub(super) struct AddProviderArgs {
     /// Use device-code sign-in for the OpenAI account.
     #[arg(long)]
     pub device_code: bool,
-    /// Sign in again in the browser even when a usable local login exists.
+    /// Legacy switch for non-OpenAI presets; prefer providers reauthorize.
     #[arg(long)]
     pub(super) reauthorize: bool,
     #[arg(long, value_name = "BOOL")]
     pub(super) auxiliary_model_upstream: Option<bool>,
+    /// Override the generated ID (defaults to a unique ID based on the display name or preset).
     #[arg(long)]
     pub(super) id: Option<String>,
     #[arg(long)]
@@ -746,6 +757,7 @@ pub(super) struct AddProviderArgs {
     pub(super) aws_session_token: Option<String>,
     #[arg(long)]
     pub(super) aws_region: Option<String>,
+    /// Provider name shown in the UI. Later renames do not change the ID.
     #[arg(long)]
     pub(super) display_name: Option<String>,
     #[arg(long)]

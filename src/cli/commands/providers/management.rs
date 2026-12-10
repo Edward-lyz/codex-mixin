@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 
+use anyhow::Context;
 use codex_mixin::application::provider::after_provider_commit;
 use codex_mixin::application::provider::discovery::{
     apply_inferred_custom_endpoint, detect_custom_provider_protocol,
@@ -12,7 +13,7 @@ use codex_mixin::application::provider::build::{AddProviderInput, UpdateProvider
 
 use crate::cli::commands::providers::{discover_models_with_output, sync_imagegen_skill};
 
-pub(crate) async fn add_provider(options: AddProviderInput) -> anyhow::Result<()> {
+pub(crate) async fn add_provider(options: AddProviderInput) -> anyhow::Result<String> {
     let mut shutdown = codex_mixin::platform::ShutdownSignal::install()?;
     tokio::select! {
         result = add_provider_inner(options) => result,
@@ -20,7 +21,7 @@ pub(crate) async fn add_provider(options: AddProviderInput) -> anyhow::Result<()
     }
 }
 
-async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
+async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<String> {
     let preset = codex_mixin::provider::ProviderPreset::parse(&options.preset)?;
     let timeout = options
         .oauth_timeout_seconds
@@ -46,54 +47,21 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                 && options.header_env.is_empty(),
             "the OpenAI OAuth preset uses the official account and endpoint"
         );
-        let names_default_account = match options.id.as_deref() {
-            None | Some(codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID) => true,
-            Some(id) => {
-                // `openai` may also be a real instance the user added; only the
-                // instance that already holds the default account keeps the
-                // default-account form. An absent legacy `openai` keeps the
-                // published meaning, while any other new ID names a fresh
-                // instance that is authorized through the normal path below.
-                let config = codex_mixin::config::load_stored_config()?.unwrap_or_default();
-                config
-                    .providers
-                    .iter()
-                    .find(|provider| provider.id == id)
-                    .map_or(
-                        id == codex_mixin::provider::ProviderPreset::OpenAi.as_str(),
-                        codex_mixin::provider::ProviderDefinition::is_default_account_binding,
-                    )
-            }
-        };
-        if names_default_account {
-            codex_mixin::application::provider::login::authorize_add(
-                preset,
-                None,
-                None,
-                timeout,
-                device_code,
-                |url| show_oauth_url(preset, url),
-                show_device_code,
-            )
-            .await?;
-            discover_models_with_output("official", false)
-                .await
-                .map_err(|source| OperationError::AfterCommit {
-                    stage: "OAuth model discovery",
-                    source,
-                })?;
-            println!("provider added: official");
-            return Ok(());
-        }
+        anyhow::ensure!(
+            !options.reauthorize
+                && options.id.as_deref()
+                    != Some(codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID),
+            "to sign into an existing OpenAI provider, run providers reauthorize <id>"
+        );
     }
     let reauthorize = options.reauthorize;
     let mut prepared = codex_mixin::application::provider::build::create_provider(options)?;
+    let reuse_local_login = has_reusable_local_login(preset, &prepared.provider);
     let browser_oauth = preset.supports_oauth_login()
         && prepared.provider.auth.api_key.trim().is_empty()
-        && (device_code || reauthorize || !has_reusable_local_login(preset, &prepared.provider));
+        && (device_code || reauthorize || !reuse_local_login);
     if browser_oauth {
-        let existing = codex_mixin::config::load_stored_config()?
-            .unwrap_or_default()
+        let existing = codex_mixin::config::effective_stored_config()?
             .providers
             .into_iter()
             .find(|provider| provider.id == prepared.id);
@@ -120,7 +88,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
                     source,
                 })?;
             println!("provider authorized: {}", prepared.id);
-            return Ok(());
+            return Ok(prepared.id);
         }
         anyhow::ensure!(
             !reauthorize || existing.is_some() || prepared.provider.is_legacy_oauth_instance(),
@@ -149,7 +117,7 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     }
     let configured_protocol =
         crate::cli::commands::providers::protocol_name(prepared.provider.protocol);
-    if browser_oauth {
+    let id = if browser_oauth {
         codex_mixin::application::provider::login::authorize_add(
             preset,
             None,
@@ -160,24 +128,28 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
             show_device_code,
         )
         .await?;
+        prepared.id
     } else {
         codex_mixin::application::provider::add_provider(
             prepared.provider,
             prepared.gateway_api_key,
-        )?;
-    }
+            prepared
+                .generated_id_base
+                .as_deref()
+                .filter(|_| !reuse_local_login),
+        )?
+    };
     after_provider_commit("imagegen skill sync", sync_imagegen_skill)?;
-    println!("provider added: {}", prepared.id);
+    println!("provider added: {id}");
     if let Some(protocol) = detected_protocol {
-        println!("provider protocol detected: {} ({protocol})", prepared.id);
+        println!("provider protocol detected: {id} ({protocol})");
     }
     if let Some(error) = protocol_probe_error {
         eprintln!(
-            "provider protocol detection failed for {}; keeping {}: {error:#}",
-            prepared.id, configured_protocol
+            "provider protocol detection failed for {id}; keeping {configured_protocol}: {error:#}",
         );
     }
-    let changes = match discover_models_with_output(&prepared.id, false).await {
+    let changes = match discover_models_with_output(&id, false).await {
         Ok(changes) => changes,
         Err(source) => {
             return Err(OperationError::AfterCommit {
@@ -190,6 +162,69 @@ async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<()> {
     if !changes.auto_selected.is_empty() {
         super::models::sync_model_clients().await?;
     }
+    Ok(id)
+}
+
+pub(crate) async fn reauthorize_provider(
+    id: &str,
+    timeout: u64,
+    device_code: bool,
+) -> anyhow::Result<()> {
+    use codex_mixin::application::provider::{login, resolve_provider_id, runtime_providers};
+
+    let config = codex_mixin::config::effective_stored_config()?;
+    let stored_id = resolve_provider_id(&config, id);
+    let (existing, draft) = if let Some(stored_id) = stored_id {
+        (
+            config
+                .providers
+                .into_iter()
+                .find(|provider| provider.id == stored_id),
+            None,
+        )
+    } else {
+        // A locally discovered provider can appear before its first config
+        // write. Save the new owned login and its provider together.
+        let draft = runtime_providers(config.providers)?
+            .into_iter()
+            .find(|provider| provider.id == id && provider.discovered_credential.is_some())
+            .map(|mut provider| {
+                provider.discovered_credential = None;
+                provider.auth.api_key.clear();
+                (provider, None)
+            });
+        (None, draft)
+    };
+    let provider = existing
+        .as_ref()
+        .or_else(|| draft.as_ref().map(|(provider, _)| provider))
+        .with_context(|| format!("unknown provider: {id}"))?;
+    let preset = ProviderPreset::parse(provider.preset_id.as_deref().unwrap_or("custom"))?;
+    anyhow::ensure!(
+        preset.supports_oauth_login(),
+        "provider {id} does not use OAuth"
+    );
+    anyhow::ensure!(
+        !device_code || matches!(preset, ProviderPreset::OpenAi | ProviderPreset::Copilot),
+        "--device-code is supported by the openai and copilot presets"
+    );
+    login::authorize_add(
+        preset,
+        existing.as_ref(),
+        draft,
+        timeout,
+        device_code,
+        |url| show_oauth_url(preset, url),
+        show_device_code,
+    )
+    .await?;
+    discover_models_with_output(id, false)
+        .await
+        .map_err(|source| OperationError::AfterCommit {
+            stage: "OAuth model discovery",
+            source,
+        })?;
+    println!("provider authorized: {id}");
     Ok(())
 }
 
@@ -286,12 +321,9 @@ pub(crate) fn set_provider_enabled(id: &str, enabled: bool) -> anyhow::Result<()
 }
 
 pub(crate) fn remove_provider(id: &str) -> anyhow::Result<()> {
-    let change = codex_mixin::application::provider::remove_provider(id)?;
+    codex_mixin::application::provider::remove_provider(id)?;
     after_provider_commit("imagegen skill sync", sync_imagegen_skill)?;
     println!("provider removed: {id}");
-    for (old_id, new_id) in change.renames {
-        println!("provider renumbered: {old_id} -> {new_id}");
-    }
     Ok(())
 }
 

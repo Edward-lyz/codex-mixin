@@ -220,12 +220,12 @@ async fn headers_checked(
     }
     let mut document = read_owned_document(&path)
         .await?
-        .context("official OAuth login is missing; run providers add --preset openai")?;
+        .context("OpenAI OAuth login is missing; run providers reauthorize <provider-id>")?;
     ensure_expected_account(document_account(&document).as_deref(), expectation)?;
     if path == crate::platform::oauth::codex_auth_path() {
         ensure!(
             !expires_within(&document, 0),
-            "local Codex OAuth access token expired; refresh the official session or run providers add --preset openai for independent renewal"
+            "local Codex OAuth access token expired; refresh the official session or run providers reauthorize official"
         );
     } else if expires_within(&document, REFRESH_WINDOW_SECONDS) {
         document = refresh_owned(

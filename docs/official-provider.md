@@ -13,15 +13,18 @@ record when file storage is absent. Other platforms support file discovery and
 independent browser login; native credential-store import there is not yet
 implemented. Credential-store errors are explicit, and no store is enumerated.
 
-Choose OpenAI (ChatGPT OAuth) in Add Provider, or run
-`codex-mixin --no-tui providers add --preset openai`.
-Add another ChatGPT account with `codex-mixin --no-tui providers add --preset openai --id work --name Work`.
-Its models use the `-work` suffix, for example `gpt-5.5-work`. Sign in to a
-different account or workspace; a private browser window can help select it.
+To add an independent ChatGPT account, choose OpenAI (ChatGPT OAuth) in
+Add Provider and enter a name, or run
+`codex-mixin --no-tui provider add --preset openai --display-name Work`.
+If available, the generated ID is `work`; its models use the `-work` suffix,
+for example `gpt-5.5-work`. Use `--id` to specify the ID explicitly.
+Sign in to a different account or workspace; a private browser window can help select it.
 The virtual `official` entry remains the default account; named providers are
 independent routes selected by their model suffix.
-To sign in again, repeat the command with `--reauthorize`.
-There is no separate login command or toolbar entry.
+To sign into an existing account again, use **Re-authorize** on that provider
+or run `codex-mixin --no-tui provider reauthorize work`. Use `official` to
+reauthorize the default provider, or `setup --preset openai` to set up the
+default account when it does not exist.
 The CLI opens the authorization page and waits on the official loopback
 callback at `localhost:1455/auth/callback`. It validates state and uses PKCE.
 Failure to bind the port is explicit. The attempt uses the configured timeout;

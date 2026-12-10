@@ -1,8 +1,8 @@
 # Personal Antigravity provider
 
 Choose AGY in Add Provider or run `codex-mixin --no-tui providers add --preset agy`.
-Mixin reuses a local personal login when available. Pass `--reauthorize` to sign
-in again, or add `--id agy-2` to configure another account. Each account has its
+Mixin reuses a local personal login when available. Use `providers reauthorize agy`
+to sign in again, or add `--id agy-2` to configure another account. Each account has its
 own credentials and its model slugs end in its provider ID.
 
 ## Conversation resume

@@ -228,7 +228,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套原生 GPUI 控制台，Web
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS SigV4 访问密钥 |
 | `custom` | 任意兼容端点 | OpenAI Responses（默认，四协议可选） | 自定义 Header 与 Key |
 
-- **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui provider add --preset openai --id work`），凭据与用量隔离，模型名自动附带后缀（如 `gpt-5.5-work`）。
+- **多账号**：按名称新增独立账号（如 `codex-mixin --no-tui provider add --preset openai --display-name Work`）。ID 根据名称生成并自动去重，也可用 `--id` 指定；改名不改变已有 ID 或模型后缀。重新登录现有账号用 `provider reauthorize <id>`。
 - **插件供应商**：通过 [原生插件](#原生插件) 扩展更多服务商，同步后的模型无缝参与路由、用量统计与所有已接入 Agent。
 
 ### 支持 52 款 Coding Agent 与 CrommaCode 编排客户端

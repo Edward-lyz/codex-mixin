@@ -9,7 +9,7 @@ use crate::provider::{
 
 use super::super::error::OperationError;
 use super::discovery::{InferredCustomProviderEndpoint, infer_custom_provider_endpoint};
-use super::{normalize_base_url, provider_for_refresh, required, update_provider};
+use super::{normalize_base_url, required, resolve_provider_id, update_provider};
 
 #[derive(Clone, Debug, Default)]
 pub struct AddProviderInput {
@@ -98,19 +98,47 @@ pub struct PreparedProvider {
     pub id: String,
     pub provider: ProviderDefinition,
     pub gateway_api_key: Option<String>,
+    pub generated_id_base: Option<String>,
     pub should_probe_protocol: bool,
     pub should_refresh_capabilities: bool,
 }
 
 pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvider> {
     let preset = ProviderPreset::parse(input.preset.trim())?;
-    let id = input.id.unwrap_or_else(|| preset.default_id().to_owned());
-    // Only the published `official` alias is reserved: a user instance may take
-    // the ID `openai`, and the default account then allocates `openai-codex`.
-    anyhow::ensure!(
-        preset != ProviderPreset::OpenAi || id != super::DEFAULT_ACCOUNT_PROVIDER_ID,
-        "the main official OAuth account must be added through its authorization workflow"
-    );
+    let config = crate::config::effective_stored_config()?;
+    let generated_id_base = (input.id.is_none() && preset != ProviderPreset::Kiro).then(|| {
+        let name = input.display_name.as_deref().unwrap_or_default();
+        let slug = name
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase();
+        let slug = slug[..slug.len().min(64)].trim_end_matches('-');
+        match slug {
+            "" | "official" | "mixin" => preset.as_str().to_owned(),
+            slug if crate::provider::local_oauth::is_auto_preset(preset)
+                && ProviderPreset::parse(slug).is_ok_and(|named| named == preset) =>
+            {
+                preset.as_str().to_owned()
+            }
+            slug if ProviderPreset::ALL.iter().any(|other| {
+                *other != preset
+                    && other.default_id() == slug
+                    && crate::provider::local_oauth::is_auto_preset(*other)
+            }) =>
+            {
+                preset.as_str().to_owned()
+            }
+            _ => slug.to_owned(),
+        }
+    });
+    let id = input.id.unwrap_or_else(|| {
+        generated_id_base.as_deref().map_or_else(
+            || preset.as_str().to_owned(),
+            |base| allocate_provider_id(&config, base),
+        )
+    });
     anyhow::ensure!(
         preset != ProviderPreset::Kiro || id == preset.as_str(),
         "additional Kiro accounts are not supported yet; Kiro reuses the local Kiro IDE or kiro-cli login under provider ID kiro"
@@ -294,15 +322,39 @@ pub fn create_provider(input: AddProviderInput) -> anyhow::Result<PreparedProvid
         id,
         provider,
         gateway_api_key,
+        generated_id_base,
         should_probe_protocol,
         should_refresh_capabilities: true,
     })
 }
 
+pub(super) fn allocate_provider_id(
+    config: &crate::config::StoredGatewayConfig,
+    base: &str,
+) -> String {
+    let used = |id: &str| config.providers.iter().any(|provider| provider.id == id);
+    if !used(base) {
+        return base.to_owned();
+    }
+    let mut ordinal = 2;
+    loop {
+        let suffix = format!("-{ordinal}");
+        // The generated base is ASCII. Keep the full candidate within the ID limit.
+        let prefix = &base[..base.len().min(64 - suffix.len())];
+        let candidate = format!("{}{suffix}", prefix.trim_end_matches('-'));
+        if !used(&candidate) {
+            return candidate;
+        }
+        ordinal += 1;
+    }
+}
+
 pub fn update_provider_from_input(
     input: UpdateProviderInput,
 ) -> Result<PreparedProvider, OperationError> {
-    let id = input.id.clone();
+    let config = crate::config::effective_stored_config().map_err(before_commit)?;
+    let id = resolve_provider_id(&config, &input.id)
+        .ok_or_else(|| before_commit(anyhow::anyhow!("unknown provider: {}", input.id)))?;
     let refresh = input.key.is_some()
         || input.base_url.is_some()
         || input.protocol.is_some()
@@ -314,7 +366,11 @@ pub fn update_provider_from_input(
     let explicit_api_path = input.api_path.is_some();
     let explicit_models_path = input.models_path.is_some();
     let base_url_updated = input.base_url.is_some();
-    let snapshot = provider_for_refresh(&id).map_err(before_commit)?;
+    let snapshot = config
+        .providers
+        .into_iter()
+        .find(|provider| provider.id == id)
+        .ok_or_else(|| before_commit(anyhow::anyhow!("unknown provider: {id}")))?;
     let mut provider = snapshot.clone();
     if input.clear_key {
         provider.auth.api_key.clear();
@@ -443,6 +499,7 @@ pub fn update_provider_from_input(
         id,
         provider,
         gateway_api_key: None,
+        generated_id_base: None,
         should_probe_protocol,
         should_refresh_capabilities: refresh,
     })

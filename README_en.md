@@ -228,7 +228,7 @@ macOS, Windows, and Linux desktop apps share a unified native GPUI console with 
 | `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS SigV4 credentials |
 | `custom` | Any compatible endpoint | OpenAI Responses (default; all 4 supported) | Custom headers and key |
 
-- **Multiple accounts**: Specify `--id` for independent accounts (e.g. `codex-mixin --no-tui provider add --preset openai --id work`), keeping credentials and usage isolated with suffixed model slugs like `gpt-5.5-work`.
+- **Multiple accounts**: Add an independent account by name (e.g. `codex-mixin --no-tui provider add --preset openai --display-name Work`). IDs are generated uniquely from the name unless overridden with `--id`. Renaming leaves the ID and model suffix unchanged. To sign into an existing account again, use `provider reauthorize <id>`.
 - **Plugin providers**: Add more providers through [Native Plugins](#native-plugins); synced models integrate directly with routing, usage tracking, and connected agents.
 
 ### 52 Supported Coding Agents & CrommaCode

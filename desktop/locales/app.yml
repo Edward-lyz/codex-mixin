@@ -572,15 +572,9 @@ connection.new_hint:
 connection.edit_hint:
   en: "Leave secrets empty to keep the saved ones."
   zh-CN: "密钥留空即保留已保存的值。"
-connection.id:
-  en: "Provider ID"
-  zh-CN: "服务商 ID"
-connection.id_placeholder:
-  en: "Optional, defaults to the preset ID"
-  zh-CN: "可选，默认使用预设 ID"
 connection.name:
-  en: "Display name"
-  zh-CN: "显示名称"
+  en: "Provider name"
+  zh-CN: "服务商名称"
 connection.base_url:
   en: "Base URL"
   zh-CN: "Base URL"

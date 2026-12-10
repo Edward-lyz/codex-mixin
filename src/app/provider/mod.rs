@@ -7,7 +7,7 @@ use crate::config::{
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
     DefaultOpenAiAccount, ModelDiscoveryChanges, ProviderDefinition, ProviderModel, ProviderPreset,
-    ProviderProtocol, ProviderQuotaParser, apply_discovered_models, catalog_model_slug,
+    ProviderProtocol, ProviderQuotaParser, apply_discovered_models,
 };
 use crate::web_search::WebSearchCapabilities;
 
@@ -57,11 +57,6 @@ pub async fn after_provider_commit_async<T>(
     action
         .await
         .map_err(|source| OperationError::AfterCommit { stage, source })
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct RemovedProvider {
-    pub renames: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -212,13 +207,21 @@ pub fn set_provider_enabled(id: &str, enabled: bool) -> Result<(), OperationErro
 }
 
 pub fn add_provider(
-    provider: ProviderDefinition,
+    mut provider: ProviderDefinition,
     gateway_api_key: Option<String>,
-) -> Result<(), OperationError> {
+    generated_id_base: Option<&str>,
+) -> Result<String, OperationError> {
     let preset_id = provider.preset_id.clone();
-    mutate_stored_config_and_then(
-        |config| add_provider_config(config, provider, gateway_api_key),
-        |()| {
+    let id = mutate_stored_config_and_then(
+        |config| {
+            if let Some(base) = generated_id_base {
+                provider.id = build::allocate_provider_id(config, base);
+            }
+            let id = provider.id.clone();
+            add_provider_config(config, provider, gateway_api_key)?;
+            Ok(id)
+        },
+        |_| {
             if let Some(preset_id) = preset_id.as_deref() {
                 // An explicit add overrides an earlier removal of the discovered login
                 // while still serialized under the configuration write lock.
@@ -234,7 +237,8 @@ pub fn add_provider(
             source,
         },
     })?;
-    invalidate_provider_caches()
+    invalidate_provider_caches()?;
+    Ok(id)
 }
 
 /// The providers the gateway would serve: stored ones minus auto-discovered
@@ -358,15 +362,15 @@ pub fn reorder_providers(ids: &[String]) -> Result<(), OperationError> {
     invalidate_web_search_cache()
 }
 
-pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
+pub fn remove_provider(id: &str) -> Result<(), OperationError> {
     let mut owned_oauth_path = None;
     let mut owned_claude_profile_path = None;
-    let (renames, _) = mutate_stored_config_and_then(
+    mutate_stored_config_and_then(
         |config| {
             let resolved = resolved_provider_id(config, id).ok();
             let Some(id) = resolved else {
                 if let Some(preset_id) = unsaved_discovered_preset(id) {
-                    return Ok((Vec::new(), Some(preset_id)));
+                    return Ok(Some(preset_id));
                 }
                 require_providers(config)?;
                 return Err(anyhow::anyhow!("unknown provider: {id}"));
@@ -414,10 +418,10 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
                                 }))
                 })
                 .and_then(|provider| provider.preset_id.clone());
-            let renames = remove_provider_config(config, &id)?;
-            Ok((renames, discovered_preset))
+            remove_provider_config(config, &id)?;
+            Ok(discovered_preset)
         },
-        |(_, discovered_preset)| {
+        |discovered_preset| {
             if let Some(preset_id) = discovered_preset.as_deref() {
                 // Persist the ignore marker only after validation and save
                 // succeed, while still holding the configuration write lock so
@@ -456,8 +460,7 @@ pub fn remove_provider(id: &str) -> Result<RemovedProvider, OperationError> {
             },
         )?;
     }
-    invalidate_provider_caches()?;
-    Ok(RemovedProvider { renames })
+    invalidate_provider_caches()
 }
 
 fn unsaved_discovered_preset(id: &str) -> Option<String> {
@@ -628,10 +631,7 @@ pub fn reorder_provider_config(
     Ok(())
 }
 
-pub fn remove_provider_config(
-    config: &mut StoredGatewayConfig,
-    id: &str,
-) -> anyhow::Result<Vec<(String, String)>> {
+pub fn remove_provider_config(config: &mut StoredGatewayConfig, id: &str) -> anyhow::Result<()> {
     let index = config
         .providers
         .iter()
@@ -647,117 +647,5 @@ pub fn remove_provider_config(
         mapping.suppress();
         config.default_openai_account = Some(mapping);
     }
-    let Some(preset_id) = removed.preset_id else {
-        return Ok(Vec::new());
-    };
-    let preset = ProviderPreset::parse(&preset_id)?;
-    if matches!(
-        preset,
-        ProviderPreset::OpenAi
-            | ProviderPreset::ChatGptApi
-            | ProviderPreset::Agy
-            | ProviderPreset::Kiro
-            | ProviderPreset::ClaudeCode
-            | ProviderPreset::GeminiCli
-            | ProviderPreset::Copilot
-    ) {
-        return Ok(Vec::new());
-    }
-    compact_generated_provider_ids(config, preset)
-}
-
-fn compact_generated_provider_ids(
-    config: &mut StoredGatewayConfig,
-    preset: ProviderPreset,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let base_id = preset.default_id();
-    let mut generated = config
-        .providers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, provider)| {
-            (provider.preset_id.as_deref() == Some(preset.as_str()))
-                .then(|| generated_provider_ordinal(&provider.id, base_id))
-                .flatten()
-                .map(|ordinal| (ordinal, index))
-        })
-        .collect::<Vec<_>>();
-    generated.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-    let renames = generated
-        .into_iter()
-        .enumerate()
-        .filter_map(|(position, (_, provider_index))| {
-            let new_id = if position == 0 {
-                base_id.to_owned()
-            } else {
-                format!("{base_id}-{}", position + 1)
-            };
-            let old_id = config.providers[provider_index].id.clone();
-            (old_id != new_id).then_some((provider_index, old_id, new_id))
-        })
-        .collect::<Vec<_>>();
-    let mut model_renames = HashMap::new();
-    for (provider_index, old_id, new_id) in &renames {
-        let provider = &config.providers[*provider_index];
-        for model_id in provider
-            .selected_models
-            .iter()
-            .chain(provider.cached_models.iter().map(|model| &model.id))
-        {
-            model_renames.insert(
-                catalog_model_slug(model_id, old_id),
-                catalog_model_slug(model_id, new_id),
-            );
-        }
-    }
-    let ech_settings: Vec<_> = renames
-        .iter()
-        .map(|(_, old_id, _)| config.provider_ech.remove(old_id))
-        .collect();
-    for ((provider_index, _, new_id), settings) in renames.iter().zip(ech_settings) {
-        config.providers[*provider_index].id.clone_from(new_id);
-        if let Some(settings) = settings {
-            config.provider_ech.insert(new_id.clone(), settings);
-        }
-    }
-    for profile in &mut config.fusion_profiles {
-        for reference in profile
-            .critic_models
-            .iter_mut()
-            .chain(profile.fast_model.iter_mut())
-            .chain(profile.critic_tools.allowed_models.iter_mut())
-            .chain([&mut profile.judge_model, &mut profile.final_model])
-        {
-            if let Some(new_reference) = model_renames.get(reference) {
-                reference.clone_from(new_reference);
-            }
-        }
-        for route in &mut profile.time_routes {
-            if let Some(new_reference) = model_renames.get(&route.model) {
-                route.model.clone_from(new_reference);
-            }
-        }
-    }
-    for route in &mut config.failover_routes {
-        for reference in std::iter::once(&mut route.source).chain(route.fallbacks.iter_mut()) {
-            if let Some(new_reference) = model_renames.get(reference) {
-                reference.clone_from(new_reference);
-            }
-        }
-    }
-    Ok(renames
-        .into_iter()
-        .map(|(_, old_id, new_id)| (old_id, new_id))
-        .collect())
-}
-
-fn generated_provider_ordinal(id: &str, base_id: &str) -> Option<usize> {
-    if id == base_id {
-        return Some(1);
-    }
-    id.strip_prefix(base_id)?
-        .strip_prefix('-')?
-        .parse::<usize>()
-        .ok()
-        .filter(|ordinal| *ordinal >= 2)
+    Ok(())
 }
