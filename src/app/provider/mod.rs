@@ -95,9 +95,7 @@ pub fn record_refresh_failure(
             apply_quota(current, quota);
         }
         Ok(())
-    })?;
-    WebSearchCapabilities::clear_default_cache()?;
-    Ok(())
+    })
 }
 
 pub fn commit_discovered_models(
@@ -106,8 +104,8 @@ pub fn commit_discovered_models(
     models: Vec<ProviderModel>,
     quota: Option<&DiscoveredQuota>,
 ) -> anyhow::Result<ModelDiscoveryChanges> {
-    let (changes, search_capabilities_changed) = mutate_stored_config(|config| {
-        let (changes, search_capabilities_changed) = {
+    let (changes, invalidated) = mutate_stored_config(|config| {
+        let (changes, invalidated) = {
             let current = provider_mut(config, id)?;
             ensure_refresh_snapshot(current, snapshot, id)?;
             let previous_web_search = current
@@ -119,21 +117,31 @@ pub fn commit_discovered_models(
                 apply_quota(current, quota);
             }
             let changes = apply_discovered_models(current, models)?;
-            let search_capabilities_changed = !changes.added.is_empty()
-                || !changes.removed.is_empty()
-                || current.cached_models.iter().any(|model| {
-                    previous_web_search.get(&model.id) != Some(&model.supports_web_search)
-                });
-            (changes, search_capabilities_changed)
+            let invalidated = changes
+                .added
+                .iter()
+                .chain(&changes.removed)
+                .cloned()
+                .chain(
+                    current
+                        .cached_models
+                        .iter()
+                        .filter(|model| {
+                            previous_web_search
+                                .get(&model.id)
+                                .is_some_and(|old| *old != model.supports_web_search)
+                        })
+                        .map(|model| model.id.clone()),
+                )
+                .collect::<std::collections::HashSet<_>>();
+            (changes, invalidated)
         };
         // Commit the provider catalog and disable affected routes in the same
         // write, so a successful discovery never leaves an unsavable config.
         super::routing::disable_unavailable_routes(config)?;
-        Ok((changes, search_capabilities_changed))
+        Ok((changes, invalidated))
     })?;
-    if search_capabilities_changed {
-        WebSearchCapabilities::clear_default_cache()?;
-    }
+    WebSearchCapabilities::invalidate_models(id, &invalidated)?;
     Ok(changes)
 }
 

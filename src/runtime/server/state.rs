@@ -30,7 +30,7 @@ pub struct AppState {
     /// Per-session provider prompt-prefix shapes, used to report where the
     /// upstream prefix cache was lost.
     pub(crate) cache_shapes: Arc<CacheShapeTracker>,
-    web_search_capabilities: WebSearchCapabilities,
+    pub(super) web_search_capabilities: WebSearchCapabilities,
     /// Catalog generation, sources, and cached catalog responses.
     pub(crate) catalog: Arc<CatalogService>,
 }

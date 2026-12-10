@@ -130,7 +130,11 @@ impl CatalogService {
         Ok(models)
     }
 
-    fn provider_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
+    pub(crate) async fn invalidate_response_cache(&self) {
+        *self.response_cache.lock().await = None;
+    }
+
+    pub(crate) fn provider_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
         let mut models = Vec::new();
         for provider in self.providers.providers() {
             let selected = if provider.definition().is_default_account_binding() {

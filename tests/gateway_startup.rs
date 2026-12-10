@@ -128,15 +128,20 @@ async fn wait_for_runtime(
 #[tokio::test]
 async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     use codex_mixin::provider::ProviderProtocol;
+    use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let starts = Arc::new(Notify::new());
+    let gets = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
     let completions = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route("/v1/models", axum::routing::get({
             let starts = starts.clone();
+            let gets = gets.clone();
             let release = release.clone();
             move || {
+                gets.fetch_add(1, Ordering::SeqCst);
                 let (starts, release) = (starts.clone(), release.clone());
                 async move {
                     starts.notify_one();
@@ -152,7 +157,7 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
             let completions = completions.clone();
             move || {
                 completions.fetch_add(1, Ordering::SeqCst);
-                async { StatusCode::PAYMENT_REQUIRED }
+                async { ([(header::CONTENT_TYPE,"text/event-stream")], common::web_search_sse()) }
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -237,6 +242,70 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     assert_eq!(declared["supports_web_search"], true);
     assert_eq!(declared["supports_tool_search"], false);
     assert_eq!(completions.load(Ordering::SeqCst), 0);
+    let get_count = gets.load(Ordering::SeqCst);
+    let mut handshake = format!("ws://{}/v1/responses", runtime.bind)
+        .into_client_request()
+        .unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer fixture-gateway-key".parse().unwrap(),
+    );
+    let (mut session, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
+    let output = common::tokio_cli(directory.path())
+        .args(["--no-tui", "probe-web-search", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["attempted"], 1);
+    assert_eq!(summary["supported"], 2);
+    let evidence = directory.path().join("web-search-capabilities.json");
+    let committed = fs::metadata(&evidence).unwrap().modified().unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let catalog: Value = list()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "old-model-custom" && m["supports_web_search"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("running gateway did not adopt the explicit positive result");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert_eq!(gets.load(Ordering::SeqCst), get_count);
+    // A connection opened before the capability change is still usable.
+    session
+        .send(Message::Ping(b"same-connection".as_slice().into()))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(STARTUP_TIMEOUT, session.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(pong, Message::Pong(payload) if payload.as_ref() == b"same-connection"));
+    assert_eq!(
+        fs::metadata(evidence).unwrap().modified().unwrap(),
+        committed
+    );
 }
 
 #[tokio::test]

@@ -8,7 +8,8 @@ use axum::Router;
 use axum::routing::{get, post};
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
 use codex_mixin::provider::{
-    CONFIG_VERSION, ProviderDefinition, ProviderModel, ProviderPreset, ProviderProtocol,
+    CONFIG_VERSION, ModelSelectionMode, ProviderDefinition, ProviderModel, ProviderPreset,
+    ProviderProtocol,
 };
 use serde_json::json;
 
@@ -114,11 +115,25 @@ async fn spawn_paid_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
                 ]}))
             }),
         )
-        .fallback(post(move || {
+        .fallback(post(move |uri: axum::http::Uri| {
             let counted = Arc::clone(&counted);
             async move {
                 counted.fetch_add(1, Ordering::SeqCst);
-                (axum::http::StatusCode::PAYMENT_REQUIRED, "billed")
+                match uri.path() {
+                    "/unknown-400" => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"error":{"code":"invalid_model","param":"model"}}"#,
+                    ),
+                    "/unknown-422" => (
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        r#"{"error":{"code":"invalid_parameter","param":"max_tokens"}}"#,
+                    ),
+                    "/unsupported-400" => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"error":{"code":"unsupported_tool","param":"tools[0].type"}}"#,
+                    ),
+                    _ => (axum::http::StatusCode::PAYMENT_REQUIRED, "billed"),
+                }
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -142,7 +157,9 @@ async fn provider_commands(
         id: "old-model".to_owned(),
         ..ProviderModel::default()
     }];
-    provider.selected_models = vec!["old-model".to_owned()];
+    if provider.model_selection != ModelSelectionMode::All {
+        provider.selected_models = vec!["old-model".to_owned()];
+    }
     save_stored_config_to_path(
         &config_path,
         &StoredGatewayConfig {
@@ -230,6 +247,185 @@ async fn enabled_custom_provider_sends_inference_only_for_explicit_probes() {
     assert!(
         models[0].get("supports_web_search").is_none(),
         "a failed explicit probe is not a declaration of no support"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_probes_respect_all_selection_and_distinguish_tool_rejection() {
+    let mut provider = ProviderPreset::Custom.create("custom", "fixture-key");
+    provider.protocol = ProviderProtocol::AnthropicMessages;
+    provider.model_selection = ModelSelectionMode::All;
+    provider.api_path = "/unknown-400".into();
+    let (requests, _) =
+        provider_commands(provider.clone(), &[&["providers", "probe", "custom"]]).await;
+    assert_eq!(requests, 1);
+    for (path, unsupported) in [
+        ("/unknown-400", false),
+        ("/unknown-422", false),
+        ("/unsupported-400", true),
+    ] {
+        provider.api_path = path.into();
+        let (requests, outputs) = provider_commands(
+            provider.clone(),
+            &[&["probe-web-search", "--json"], &["models", "--json"]],
+        )
+        .await;
+        assert_eq!(requests, 1, "a rejected request must not be retried");
+        let result: serde_json::Value = serde_json::from_slice(&outputs[0]).unwrap();
+        assert_eq!(result["unsupported"], u64::from(unsupported));
+        let models: serde_json::Value = serde_json::from_slice(&outputs[1]).unwrap();
+        assert_eq!(
+            models[0]["supports_web_search"].as_bool(),
+            unsupported.then_some(false)
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_all_without_cached_models_does_not_send_inference() {
+    let (address, requests) = spawn_paid_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = ProviderPreset::Custom.create("custom", "fixture-key");
+    provider.base_url = format!("http://{address}");
+    provider.model_selection = ModelSelectionMode::All;
+    provider.cached_models.clear();
+    provider.selected_models.clear();
+    save_stored_config_to_path(
+        &dir.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let output = common::tokio_cli(dir.path())
+        .args(["--no-tui", "providers", "probe", "custom"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no requested cached models to probe")
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn catalog_failures_and_changed_models_preserve_other_explicit_evidence() {
+    use axum::http::{StatusCode, header};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get({
+                let refreshes = refreshes.clone();
+                move || {
+                    let attempt = refreshes.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})))
+                        } else {
+                            (StatusCode::OK, axum::Json(json!({"data":[{"id":"new"}]})))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post({
+                let requests = requests.clone();
+                move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            common::web_search_sse(),
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ["saved", "changing"].map(|id| {
+        let mut p = ProviderPreset::Custom.create(id, "fixture-key");
+        p.base_url = base.clone();
+        p.api_path = "/v1/messages".into();
+        p.protocol = ProviderProtocol::AnthropicMessages;
+        p.quota_url = Some(format!("{base}/quota"));
+        p.models_refreshed_at_ms = Some(1);
+        p.cached_models = vec![ProviderModel {
+            id: "same".into(),
+            ..Default::default()
+        }];
+        p.selected_models = vec!["same".into()];
+        p
+    });
+    save_stored_config_to_path(
+        &dir.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: providers.to_vec(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = common::tokio_cli(dir.path());
+        cmd.arg("--no-tui").args(args);
+        async move { cmd.output().await.unwrap() }
+    };
+    let explicit = run(&["probe-web-search", "--json"]).await;
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    for (args, success) in [
+        (
+            &["providers", "select", "saved", "--model", "same"][..],
+            true,
+        ),
+        (&["providers", "discover", "changing"][..], false),
+        (&["providers", "discover", "changing"][..], true),
+    ] {
+        let output = run(args).await;
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = run(&["models", "--json"]).await;
+        assert!(output.status.success());
+        let models: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            models.iter().find(|m| m["id"] == "same-saved").unwrap()["supports_web_search"],
+            true
+        );
+    }
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "refresh or reselection sent inference"
+    );
+    let cached = run(&["probe-web-search", "--json"]).await;
+    let report: serde_json::Value = serde_json::from_slice(&cached.stdout).unwrap();
+    assert_eq!(
+        report["attempted"], 1,
+        "only the newly discovered model is unknown"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert!(
+        !report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["model"] == "same-changing")
     );
 }
 
