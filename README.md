@@ -62,7 +62,7 @@ macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立
 | 社区公益 DoH 服务 | 仅在手动开启 [官方 GPT 的 ECH 直连](docs/ech-gpt.md) 后 |
 | 百度 BOS | 仅在 Baidu OneAPI 配置 DUCX 登录时下载登录组件 |
 
-启动、热重载和刷新模型目录只读取元数据及已有探测结果，不会为了补全未知能力而发起推理。需要实测时，运行 `codex-mixin providers probe <id>` 或 `codex-mixin probe-web-search`；这些命令会直接请求上游，可能计费，不会计入普通网关请求的用量记录。运行中的网关会自动读取显式检测得到的联网搜索结果，不必重启。
+启动、热重载和刷新模型目录只读取元数据及已有探测结果，不会为了补全未知能力而发起推理。需要实测时，运行 `codex-mixin providers probe <id>` 或 `codex-mixin probe-web-search`；这些命令会直接请求上游，可能计费，不会计入普通网关请求的用量记录。自定义端点的联网搜索以明确的实测结果为准；检测失败不会抹掉先前的结论。可信供应商仍以目录声明为准。运行中的网关会自动读取结果，不必重启。
 
 </details>
 
