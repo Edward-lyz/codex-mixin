@@ -18,7 +18,7 @@ name = "codex-mixin-desktop"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.10.0"
+gpui-kit = "0.12.0"
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }

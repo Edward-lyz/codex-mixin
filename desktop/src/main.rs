@@ -97,11 +97,9 @@ fn main() {
     });
 }
 
-/// AppKit's Touch Bar finder keeps key-value observers on window views and
-/// removes them one display cycle after a window closes. GPUI frees the view
-/// in the same turn, so closing the status panel aborts the app with
-/// `NSRangeException` (zed-industries/zed#64819). The app has no Touch Bar
-/// items; turning the API off removes the finder and its observers.
+/// The app has no Touch Bar items; turning the legacy Touch Bar API off avoids
+/// unnecessary AppKit Touch Bar finder work as defense in depth alongside the
+/// `accesskit_macos` >= 0.27.2 KVO teardown fix in GPUI.
 #[cfg(target_os = "macos")]
 fn disable_touch_bar() {
     objc2_foundation::NSUserDefaults::standardUserDefaults().setBool_forKey(

@@ -3635,7 +3635,7 @@ enum PathCacheKey {
 struct CachedPathLayer {
     bounds: Bounds<Pixels>,
     key: PathCacheKey,
-    paths: Vec<(Path<Pixels>, Hsla)>,
+    paths: Vec<(Path, Hsla)>,
 }
 
 type PathCache = Rc<RefCell<Option<CachedPathLayer>>>;
@@ -3696,7 +3696,7 @@ impl Curve {
         )
     }
 
-    fn build_stroke(&self, width: f32, dashed: bool) -> Option<Path<Pixels>> {
+    fn build_stroke(&self, width: f32, dashed: bool) -> Option<Path> {
         let mut path = PathBuilder::stroke(px(width));
         if dashed {
             path = path.dash_array(&[px(3.5), px(4.0)]);
@@ -3707,7 +3707,7 @@ impl Curve {
     }
 }
 
-fn build_arrow(tip: Point<Pixels>, dir_x: f32, dir_y: f32) -> Option<Path<Pixels>> {
+fn build_arrow(tip: Point<Pixels>, dir_x: f32, dir_y: f32) -> Option<Path> {
     let len = 5.5;
     let wing = 3.5;
     let bx = f32::from(tip.x) - dir_x * len;
