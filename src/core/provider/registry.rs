@@ -286,6 +286,20 @@ impl ProviderRuntime {
         }
     }
 
+    /// True only if the concrete non-official route has a local client-search
+    /// translator and a known working ordinary-function channel. This is a
+    /// gateway feature, never evidence that the upstream has native discovery.
+    pub(crate) fn bridges_client_search(&self, model: &ProviderModel) -> bool {
+        self.definition.preset_id.as_deref() != Some("openai")
+            && !self.definition.is_default_account_binding()
+            && model.supports_function_tools == Some(true)
+            && model.supports_tool_search == Some(false)
+            && matches!(
+                self.protocol_for_model(&model.id),
+                ProviderProtocol::OpenAiResponses | ProviderProtocol::OpenAiChat
+            )
+    }
+
     pub fn models_url(&self) -> Option<&Url> {
         self.models_url.as_ref()
     }

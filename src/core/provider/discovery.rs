@@ -49,13 +49,24 @@ pub fn official_models_from_catalog(
                 .get("supported_reasoning_levels")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|levels| !levels.is_empty());
+            let lists_tool = |name: &str| {
+                model
+                    .get("experimental_supported_tools")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|tools| tools.iter().any(|t| t.as_str() == Some(name)))
+            };
+            // Codex uses this flag to register its *client* search handler.
+            // web_search_tool_type describes a result modality whose default
+            // is text; it is not evidence that hosted web search is available.
             let supports_tool_search = model
-                .get("experimental_supported_tools")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool.as_str() == Some("tool_search"))
+                .get("supports_search_tool")
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| lists_tool("tool_search").then_some(true));
+            let supports_web_search = model
+                .get("supports_web_search")
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| {
+                    (lists_tool("web_search") || lists_tool("web_search_preview")).then_some(true)
                 });
             Ok(ProviderModel {
                 id: id.to_owned(),
@@ -79,13 +90,8 @@ pub fn official_models_from_catalog(
                 api_path: Some("/responses".to_owned()),
                 supports_image: Some(supports_image),
                 supports_thinking: Some(supports_thinking),
-                supports_web_search: Some(
-                    model
-                        .get("supports_search_tool")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true),
-                ),
-                supports_tool_search: Some(supports_tool_search),
+                supports_web_search,
+                supports_tool_search,
                 supports_function_tools: Some(true),
                 ..ProviderModel::default()
             })

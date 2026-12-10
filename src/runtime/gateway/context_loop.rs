@@ -145,6 +145,15 @@ impl ContextRun {
             "prepared context view"
         );
         let mut template = std::mem::take(&mut plan.body);
+        // Derive the client snapshot before throwing away the input or adding
+        // context tools. The latter must not replace a Lite user's current
+        // developer declaration, nor authorize tools found only in the archive.
+        if template.get("tools").is_none() {
+            let declared = crate::protocol::convert::current_tool_declarations(&template)?;
+            if !declared.is_empty() {
+                template["tools"] = Value::Array(declared.to_owned());
+            }
+        }
         // Every round rebuilds input from the view; templates must not retain
         // another full history for the lifetime of the upstream stream.
         if let Some(fields) = template.as_object_mut() {
@@ -728,6 +737,9 @@ fn internal_tool_name(item: &Value) -> Option<&str> {
 }
 
 fn is_client_action(item: &Value) -> bool {
+    if item["type"] == "tool_search_call" {
+        return item["execution"] == "client";
+    }
     if internal_tool_name(item).is_some() {
         return false;
     }

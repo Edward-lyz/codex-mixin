@@ -170,6 +170,7 @@ fn build_codex_catalog(
                     true
                 } else {
                     model.supports_tool_search.unwrap_or(false)
+                        || model.gateway_client_search_bridge
                 };
             item["supports_search_tool"] = json!(supports_search_tool);
             item["use_responses_lite"] = json!(false);

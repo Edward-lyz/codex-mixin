@@ -10,6 +10,8 @@ const SEARCH: &str = "mixin_client_tool_search";
 #[derive(Default)]
 pub(crate) struct ResponsesSearch {
     search_offered: bool,
+    original_tools: Option<Value>,
+    original_choice: Option<Value>,
     namespaces: HashMap<String, (String, String)>,
     search_items: HashSet<String>,
     pending: HashSet<String>,
@@ -27,12 +29,38 @@ fn bad(msg: &str) -> GatewayError {
     GatewayError::BadRequest(msg.to_owned())
 }
 
+fn validate_continuation(previous: bool, history: &[Value]) -> Result<(), GatewayError> {
+    // A previous_response_id belongs to the upstream and is opaque here.
+    // Do not trust a returned schema without its actual client search.
+    if previous {
+        let mut calls = HashSet::new();
+        for item in history {
+            if let Some(id) = item["call_id"].as_str().filter(|i| !i.is_empty()) {
+                if is_client(item, "tool_search_call") && item["arguments"].is_object() {
+                    calls.insert(id);
+                }
+                if is_client(item, "tool_search_output") && !calls.remove(id) {
+                    return Err(bad(
+                        "client tool discovery on this route requires full history with the matching tool_search_call, not only previous_response_id",
+                    ));
+                }
+            } else if is_client(item, "tool_search_output") {
+                return Err(bad(
+                    "client tool discovery needs the matching tool_search_call and call_id in full history",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ResponsesSearch {
     pub(crate) fn prepare(body: &Value) -> Result<Option<(Value, Self)>, GatewayError> {
         let history = body["input"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        validate_continuation(body["previous_response_id"].is_string(), history)?;
         let has_history = history
             .iter()
             .any(|i| is_client(i, "tool_search_call") || is_client(i, "tool_search_output"));
@@ -56,7 +84,11 @@ impl ResponsesSearch {
         {
             return Ok(None);
         }
-        let mut state = Self::default();
+        let mut state = Self {
+            original_tools: body.get("tools").cloned(),
+            original_choice: body.get("tool_choice").cloned(),
+            ..Self::default()
+        };
         let mut tools = Vec::new();
         for mut tool in active
             .as_array()
@@ -220,6 +252,20 @@ impl ResponsesSearch {
             .is_some_and(|id| self.search_items.contains(id))
         {
             return Ok(false);
+        }
+        if let Some(response) = event.get_mut("response").and_then(Value::as_object_mut) {
+            for (key, original) in [
+                ("tools", &self.original_tools),
+                ("tool_choice", &self.original_choice),
+            ] {
+                if response.contains_key(key) {
+                    if let Some(value) = original {
+                        response.insert(key.into(), value.clone());
+                    } else {
+                        response.remove(key);
+                    }
+                }
+            }
         }
         let added = event["type"] == "response.output_item.added";
         if let Some(item) = event.get_mut("item") {

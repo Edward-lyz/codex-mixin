@@ -119,7 +119,7 @@ pub(super) fn restore_client_search(
             for event in decoder.push(&bytes) {
                 let name=event.event.as_deref().unwrap_or("message");
                 if name=="response.failed" {yield Ok(encode_raw_event(name,&event.data));return;}
-                if !matches!(name,"response.output_item.added"|"response.output_item.done"|"response.function_call_arguments.delta"|"response.function_call_arguments.done"|"response.completed"|"response.incomplete"|"message") || event.data=="[DONE]" {
+                if !matches!(name,"response.output_item.added"|"response.output_item.done"|"response.function_call_arguments.delta"|"response.function_call_arguments.done"|"response.created"|"response.in_progress"|"response.completed"|"response.incomplete"|"message") || event.data=="[DONE]" {
                     yield Ok(encode_raw_event(name,&event.data));continue;
                 }
                 let result=serde_json::from_str::<Value>(&event.data).map_err(|e|e.to_string()).and_then(|mut payload|

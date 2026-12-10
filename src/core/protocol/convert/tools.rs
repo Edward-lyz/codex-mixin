@@ -4,10 +4,11 @@ use super::*;
 /// A Lite declaration is a developer-owned snapshot, not an accumulation of
 /// every additional_tools item in replay. A new user turn after assistant/tool
 /// activity ends the previous snapshot, unless the client supplies a new one.
-fn current_tool_declarations<'a>(
-    body: &'a Value,
-    input: &'a [Value],
-) -> Result<&'a [Value], GatewayError> {
+pub(crate) fn current_tool_declarations(body: &Value) -> Result<&[Value], GatewayError> {
+    let input = body["input"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if let Some(t) = body.get("tools") {
         return t
             .as_array()
@@ -47,7 +48,7 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let declared = current_tool_declarations(body, input)?;
+    let declared = current_tool_declarations(body)?;
     if body["tool_choice"] == "none" {
         return Ok(Value::Array(Vec::new()));
     }

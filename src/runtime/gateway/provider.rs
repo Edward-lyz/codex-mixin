@@ -760,16 +760,17 @@ async fn stream_openai_responses(
     // Preserve native behavior for known-capable or unknown upstreams; never
     // learn by retrying a user turn. An explicit native limitation can be
     // bridged locally if the client actually uses its own discovery protocol.
-    let bridge =
-        if official_native.is_none()
-            && provider.definition().cached_models.iter().any(|model| {
-                model.id == upstream_model_id && model.supports_tool_search == Some(false)
-            })
-        {
-            crate::protocol::convert::client_search::ResponsesSearch::prepare(&request_body)?
-        } else {
-            None
-        };
+    let bridge = if official_native.is_none()
+        && provider
+            .definition()
+            .cached_models
+            .iter()
+            .any(|model| model.id == upstream_model_id && provider.bridges_client_search(model))
+    {
+        crate::protocol::convert::client_search::ResponsesSearch::prepare(&request_body)?
+    } else {
+        None
+    };
     let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
         (Some(request_body), wire, Some(bridge))
     } else if official_native.is_some() {
