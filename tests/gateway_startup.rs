@@ -135,6 +135,7 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     let gets = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
     let completions = Arc::new(AtomicUsize::new(0));
+    let finish_message = Arc::new(Notify::new());
     let app = Router::new()
         .route("/v1/models", axum::routing::get({
             let starts = starts.clone();
@@ -155,9 +156,24 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
         }))
         .fallback(post({
             let completions = completions.clone();
-            move || {
+            let finish_message = finish_message.clone();
+            move |axum::Json(body): axum::Json<Value>| {
                 completions.fetch_add(1, Ordering::SeqCst);
-                async { ([(header::CONTENT_TYPE,"text/event-stream")], common::web_search_sse()) }
+                let finish = finish_message.clone();
+                async move {
+                    let body = if body["messages"].to_string().contains("hold this stream") {
+                        axum::body::Body::from_stream(async_stream::stream! {
+                            yield Ok::<_, std::convert::Infallible>(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"role\":\"assistant\",\"model\":\"old-model\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n"
+                            );
+                            finish.notified().await;
+                            yield Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                        })
+                    } else {
+                        common::web_search_sse().into()
+                    };
+                    ([(header::CONTENT_TYPE,"text/event-stream")], body)
+                }
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,7 +213,10 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     tokio::time::timeout(STARTUP_TIMEOUT, starts.notified())
         .await
         .expect("no scheduled metadata GET");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
     let list = || {
         client
             .get(format!("http://{}/v1/models", runtime.bind))
@@ -214,11 +233,36 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
         .unwrap();
     assert_eq!(initial["data"][0]["id"], "old-model-custom");
     assert!(initial["data"][0].get("supports_web_search").is_none());
+    assert_eq!(completions.load(Ordering::SeqCst), 0);
+    let mut stream = client
+        .post(format!("http://{}/v1/messages", runtime.bind))
+        .bearer_auth("fixture-gateway-key")
+        .json(
+            &json!({"model":"old-model-custom","max_tokens":32,"stream":true,
+            "messages":[{"role":"user","content":"hold this stream"}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first = tokio::time::timeout(STARTUP_TIMEOUT, stream.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("message_start")
+    );
     release.notify_one();
     let models = tokio::time::timeout(STARTUP_TIMEOUT, async {
         loop {
-            if let Ok(response) = list().await
-                && let Ok(catalog) = response.json::<Value>().await
+            let response = list()
+                .await
+                .expect("catalog reload interrupted the listener during a live Messages stream");
+            if let Ok(catalog) = response.json::<Value>().await
                 && let Some(models) = catalog["data"].as_array()
                 && models.iter().any(|m| m["id"] == "declared-custom")
             {
@@ -241,7 +285,39 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
         .unwrap();
     assert_eq!(declared["supports_web_search"], true);
     assert_eq!(declared["supports_tool_search"], false);
-    assert_eq!(completions.load(Ordering::SeqCst), 0);
+    for _ in 0..3 {
+        let catalog: Value = list()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "declared-custom")
+        );
+    }
+    let health: Value = client
+        .get(format!("http://{}/healthz", runtime.bind))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["activity"]["active_requests"], 1);
+    finish_message.notify_one();
+    let tail = tokio::time::timeout(STARTUP_TIMEOUT, stream.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tail.contains("message_stop"));
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
     let get_count = gets.load(Ordering::SeqCst);
     let mut handshake = format!("ws://{}/v1/responses", runtime.bind)
         .into_client_request()
@@ -289,7 +365,7 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     })
     .await
     .expect("running gateway did not adopt the explicit positive result");
-    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert_eq!(completions.load(Ordering::SeqCst), 2);
     assert_eq!(gets.load(Ordering::SeqCst), get_count);
     // A connection opened before the capability change is still usable.
     session
