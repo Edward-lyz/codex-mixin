@@ -362,6 +362,7 @@ struct AnthropicStreamState {
     blocks: Vec<ActiveBlock>,
     completed_keys: HashSet<String>,
     input_tokens: u64,
+    cache_read_input_tokens: u64,
     output_tokens: u64,
     used_tool: bool,
     native: bool,
@@ -379,6 +380,7 @@ impl AnthropicStreamState {
             blocks: Vec::new(),
             completed_keys: HashSet::new(),
             input_tokens: 0,
+            cache_read_input_tokens: 0,
             output_tokens: 0,
             used_tool: false,
             native,
@@ -395,6 +397,10 @@ impl AnthropicStreamState {
                 .get("input_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(self.input_tokens);
+            self.cache_read_input_tokens = usage
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.cache_read_input_tokens);
             self.output_tokens = usage
                 .get("output_tokens")
                 .and_then(Value::as_u64)
@@ -419,7 +425,7 @@ impl AnthropicStreamState {
                     "model":self.model,
                     "stop_reason":Value::Null,
                     "stop_sequence":Value::Null,
-                    "usage":self.native_usage.clone().unwrap_or_else(|| json!({"input_tokens":self.input_tokens,"output_tokens":0}))
+                    "usage":self.native_usage.clone().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, 0))
                 }
             }),
         )]
@@ -566,7 +572,7 @@ impl AnthropicStreamState {
             json!({
                 "type":"message_delta",
                 "delta":{"stop_reason":stop_reason,"stop_sequence":native_delta.and_then(|delta| delta.get("stop_sequence")).cloned().unwrap_or(Value::Null)},
-                "usage":response.and_then(|response| response.pointer("/__mixin_native/usage")).cloned().unwrap_or_else(|| json!({"output_tokens":self.output_tokens}))
+                "usage":response.and_then(|response| response.pointer("/__mixin_native/usage")).cloned().unwrap_or_else(|| responses_usage_to_anthropic(self.input_tokens, self.cache_read_input_tokens, self.output_tokens))
             }),
         ));
         events.push(anthropic_event(
@@ -580,6 +586,22 @@ impl AnthropicStreamState {
 
 fn anthropic_event(event: &str, payload: Value) -> Bytes {
     encode_raw_event(event, &payload.to_string())
+}
+
+fn responses_usage_to_anthropic(
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+) -> Value {
+    let cached = cached_tokens.min(input_tokens);
+    let mut usage = json!({
+        "input_tokens": input_tokens.saturating_sub(cached),
+        "output_tokens": output_tokens
+    });
+    if cached > 0 {
+        usage["cache_read_input_tokens"] = json!(cached);
+    }
+    usage
 }
 
 pub(crate) fn responses_to_anthropic_stream(
@@ -1009,9 +1031,12 @@ pub(crate) fn collected_to_anthropic_message(
         "content":content,
         "stop_reason":stop_reason,
         "stop_sequence":native.and_then(|native| native.pointer("/delta/stop_sequence")).cloned().unwrap_or(Value::Null),
-        "usage":native.and_then(|native| native.get("usage")).cloned().unwrap_or_else(|| json!({
-            "input_tokens":collected.response.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
-            "output_tokens":collected.response.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
-        }))
+        "usage":native.and_then(|native| native.get("usage")).cloned().unwrap_or_else(|| {
+            responses_usage_to_anthropic(
+                collected.response.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                collected.response.pointer("/usage/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0),
+                collected.response.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            )
+        })
     }))
 }

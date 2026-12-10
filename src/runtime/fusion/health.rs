@@ -229,8 +229,15 @@ pub(super) fn rank_healthy_single(
             }
             continue;
         }
-        let score =
-            score_single_candidate(&check, candidate, profile, fast_model, sticky_root, signals);
+        let score = score_single_candidate(
+            executor,
+            &check,
+            candidate,
+            profile,
+            fast_model,
+            sticky_root,
+            signals,
+        );
         ranked.push((score, order, *candidate, check.health));
     }
 
@@ -259,7 +266,23 @@ fn collect_single_candidates<'a>(
     candidates
 }
 
+pub(super) fn model_supports_image(executor: &GatewayExecutor, model_ref: &str) -> Option<bool> {
+    let ResolvedModelRoute::Provider {
+        provider_id,
+        upstream_model_id,
+        ..
+    } = executor.resolve_model_reference(model_ref).ok()?
+    else {
+        return None;
+    };
+    executor
+        .providers
+        .provider(&provider_id)?
+        .model_supports_image(&upstream_model_id)
+}
+
 fn score_single_candidate(
+    executor: &GatewayExecutor,
     check: &ModelHealthCheck,
     candidate: &str,
     profile: &FusionProfile,
@@ -274,6 +297,13 @@ fn score_single_candidate(
     };
     if sticky_root == Some(candidate) {
         score += 120;
+    }
+    if signals.has_images {
+        match model_supports_image(executor, candidate) {
+            Some(true) => score += 120,
+            Some(false) => score -= 300,
+            None => {}
+        }
     }
     score += task_fit_bonus(candidate, &profile.final_model, fast_model, signals);
     if signals.complexity < 45

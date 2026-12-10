@@ -1025,7 +1025,7 @@ impl FusionEngine {
                 true,
             );
 
-            match stream_fusion_response(
+            match stream_fusion_round(
                 &self.executor,
                 &plan.root_model,
                 final_body,
@@ -1549,7 +1549,7 @@ pub(super) async fn collect_fusion_response(
     routing: Option<&UpstreamRouting>,
 ) -> Result<crate::protocol::CollectedResponse, GatewayError> {
     let stream =
-        stream_fusion_response(executor, model_reference, body, headers, routing, None).await?;
+        stream_fusion_round(executor, model_reference, body, headers, routing, None).await?;
     collect_response_stream(stream).await
 }
 
@@ -1563,13 +1563,38 @@ async fn collect_fusion_response_preserving_body(
     let original_model = body.get("model").cloned();
     let original_store = body.get("store").cloned();
     let original_max_output_tokens = body.get("max_output_tokens").cloned();
-    let plan = fusion_request_plan(executor, model_reference, body, routing, None)?;
-    let (stream, mut body) = executor.stream_and_return_body(plan, headers).await?;
+    let mut plan = fusion_request_plan(executor, model_reference, body, routing, None)?;
+    // Bypass ContextRun for read-only critic sidecars so they never contend on
+    // the session lease, receive context tools, or write into context.db.
+    let (stream, mut body) = executor.send_round(&mut plan, headers).await?;
     restore_request_field(&mut body, "model", original_model);
     restore_request_field(&mut body, "store", original_store);
     restore_request_field(&mut body, "max_output_tokens", original_max_output_tokens);
     let collected = collect_response_stream(stream).await?;
     Ok((collected, body))
+}
+
+async fn stream_fusion_round(
+    executor: &GatewayExecutor,
+    model_reference: &str,
+    body: Value,
+    headers: &HeaderMap,
+    routing: Option<&UpstreamRouting>,
+    downstream_model: Option<&str>,
+) -> Result<ResponseStream, GatewayError> {
+    let mut plan = fusion_request_plan(
+        executor,
+        model_reference,
+        body,
+        routing,
+        downstream_model.map(str::to_owned),
+    )?;
+    // Bypass ContextRun for sidecar judges, intermediate drafts, and internal
+    // repair/revision turns so internal prompts never pollute context.db.
+    executor
+        .send_round(&mut plan, headers)
+        .await
+        .map(|(stream, _)| stream)
 }
 
 pub(super) async fn stream_fusion_response(

@@ -272,7 +272,8 @@ impl GatewayConfig {
                     profile.final_model
                 ),
             };
-            route_model(profile.model_slug(), description, true)
+            let caps = self.fusion_route_capabilities(profile);
+            route_model(profile.model_slug(), description, caps)
         });
         let failover = self
             .failover_routes
@@ -284,9 +285,191 @@ impl GatewayConfig {
                     route.source,
                     route.fallbacks.join(", ")
                 );
-                route_model(route.entry_model(), description, false)
+                let caps = self.failover_route_capabilities(route);
+                route_model(route.entry_model(), description, caps)
             });
         fusion.chain(failover).collect()
+    }
+
+    /// Member model references that handle main conversation turns for a
+    /// virtual route slug (`auto/<id>` or legacy `mixin/fusion/<id>`).
+    pub(crate) fn route_primary_member_models(&self, route_slug: &str) -> Option<Vec<String>> {
+        let profile_id = route_slug
+            .strip_prefix(FUSION_MODEL_PREFIX)
+            .or_else(|| route_slug.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))?;
+        if let Some(route) = self
+            .failover_routes
+            .iter()
+            .find(|route| route.id.as_deref() == Some(profile_id))
+        {
+            let mut members = Vec::with_capacity(1 + route.fallbacks.len());
+            members.push(route.source.clone());
+            for fallback in &route.fallbacks {
+                if !members.iter().any(|existing| existing == fallback) {
+                    members.push(fallback.clone());
+                }
+            }
+            return Some(members);
+        }
+        let profile = self
+            .fusion_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)?;
+        Some(fusion_primary_members(profile))
+    }
+
+    /// Whether vision advertisement for a virtual route requires every primary
+    /// member to support images (true for `TimeRotation`, false for
+    /// `Orchestration` and `Failover` where the primary/root model governs).
+    pub(crate) fn route_vision_requires_all_members(&self, route_slug: &str) -> bool {
+        let Some(profile_id) = route_slug
+            .strip_prefix(FUSION_MODEL_PREFIX)
+            .or_else(|| route_slug.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
+        else {
+            return false;
+        };
+        if self
+            .failover_routes
+            .iter()
+            .any(|route| route.id.as_deref() == Some(profile_id))
+        {
+            return false;
+        }
+        self.fusion_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .is_some_and(|profile| profile.mode == FusionMode::TimeRotation)
+    }
+
+    fn fusion_route_capabilities(&self, profile: &FusionProfile) -> RouteCapabilities {
+        let members = fusion_primary_members(profile);
+        let member_caps: Vec<RouteCapabilities> = members
+            .iter()
+            .map(|reference| self.member_capabilities(reference))
+            .collect();
+        let context_window =
+            min_positive(member_caps.iter().filter_map(|caps| caps.context_window));
+        let max_output_tokens =
+            min_positive(member_caps.iter().filter_map(|caps| caps.max_output_tokens));
+        let supports_thinking = if member_caps
+            .iter()
+            .any(|caps| caps.supports_thinking.is_some())
+            && member_caps
+                .iter()
+                .filter_map(|caps| caps.supports_thinking)
+                .all(|supported| !supported)
+        {
+            Some(false)
+        } else {
+            Some(true)
+        };
+        let (supports_image, supports_web_search) = match profile.mode {
+            FusionMode::Orchestration => {
+                // Image-bearing turns route to `final_model` when `fast_model` lacks vision,
+                // so root vision support determines whether the route accepts images.
+                // Leave `None` when `final_model` is unprobed or official so
+                // `CatalogService` enriches it from metadata instead of falling back to `fast_model`.
+                let root_caps = self.member_capabilities(&profile.final_model);
+                (root_caps.supports_image, Some(false))
+            }
+            FusionMode::TimeRotation => {
+                let supports_image = aggregate_all_member_flag(
+                    member_caps.iter().filter_map(|caps| caps.supports_image),
+                );
+                let supports_web_search = aggregate_all_member_flag(
+                    member_caps
+                        .iter()
+                        .filter_map(|caps| caps.supports_web_search),
+                );
+                (supports_image, supports_web_search)
+            }
+        };
+        RouteCapabilities {
+            context_window,
+            max_output_tokens,
+            supports_image,
+            supports_thinking,
+            supports_web_search,
+        }
+    }
+
+    fn failover_route_capabilities(&self, route: &FailoverRoute) -> RouteCapabilities {
+        let source_caps = self.member_capabilities(&route.source);
+        let all_caps = std::iter::once(source_caps)
+            .chain(
+                route
+                    .fallbacks
+                    .iter()
+                    .map(|reference| self.member_capabilities(reference)),
+            )
+            .collect::<Vec<_>>();
+        RouteCapabilities {
+            context_window: min_positive(all_caps.iter().filter_map(|caps| caps.context_window)),
+            max_output_tokens: min_positive(
+                all_caps.iter().filter_map(|caps| caps.max_output_tokens),
+            ),
+            supports_image: source_caps.supports_image,
+            supports_thinking: source_caps.supports_thinking.or(Some(true)),
+            supports_web_search: source_caps.supports_web_search,
+        }
+    }
+
+    fn member_capabilities(&self, reference: &str) -> RouteCapabilities {
+        if let Some(official_model) = reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+            let default_provider = self.default_openai_provider();
+            let cached = default_provider.and_then(|provider| {
+                provider
+                    .cached_models
+                    .iter()
+                    .find(|model| model.id.eq_ignore_ascii_case(official_model))
+            });
+            let override_window = default_provider
+                .and_then(|provider| {
+                    provider
+                        .model_context_overrides
+                        .get(official_model)
+                        .copied()
+                })
+                .filter(|window| *window > 0);
+            return RouteCapabilities {
+                context_window: override_window
+                    .or_else(|| cached.and_then(|model| model.context_window)),
+                max_output_tokens: cached.and_then(|model| model.max_output_tokens),
+                supports_image: cached.and_then(|model| model.supports_image),
+                supports_thinking: cached.and_then(|model| model.supports_thinking),
+                supports_web_search: cached.and_then(|model| model.supports_web_search),
+            };
+        }
+        let found = self
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+            .chain(self.providers.iter().filter(|provider| !provider.enabled))
+            .find_map(|provider| {
+                provider
+                    .cached_models
+                    .iter()
+                    .find(|model| {
+                        crate::provider::catalog_model_slug(&model.id, &provider.id) == reference
+                    })
+                    .map(|model| (provider, model))
+            });
+        let Some((provider, model)) = found else {
+            return RouteCapabilities::default();
+        };
+        let context_window = provider
+            .model_context_overrides
+            .get(&model.id)
+            .copied()
+            .filter(|window| *window > 0)
+            .or_else(|| model.context_window.filter(|window| *window > 0));
+        RouteCapabilities {
+            context_window,
+            max_output_tokens: model.max_output_tokens.filter(|tokens| *tokens > 0),
+            supports_image: model.supports_image,
+            supports_thinking: model.supports_thinking,
+            supports_web_search: model.supports_web_search,
+        }
     }
 
     pub fn official_image_generation_url(&self) -> anyhow::Result<String> {
@@ -311,21 +494,66 @@ impl GatewayConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RouteCapabilities {
+    context_window: Option<u64>,
+    max_output_tokens: Option<u64>,
+    supports_image: Option<bool>,
+    supports_thinking: Option<bool>,
+    supports_web_search: Option<bool>,
+}
+
+fn fusion_primary_members(profile: &FusionProfile) -> Vec<String> {
+    let mut members = Vec::new();
+    let mut push_unique = |model: &str| {
+        if !model.trim().is_empty() && !members.iter().any(|existing| existing == model) {
+            members.push(model.to_owned());
+        }
+    };
+    push_unique(&profile.final_model);
+    match profile.mode {
+        FusionMode::Orchestration => {
+            push_unique(profile.fallback_fast_model());
+        }
+        FusionMode::TimeRotation => {
+            for slot in &profile.time_routes {
+                push_unique(&slot.model);
+            }
+        }
+    }
+    members
+}
+
+fn min_positive(values: impl Iterator<Item = u64>) -> Option<u64> {
+    values.filter(|value| *value > 0).min()
+}
+
+fn aggregate_all_member_flag(values: impl Iterator<Item = bool>) -> Option<bool> {
+    let mut saw_true = false;
+    for value in values {
+        if !value {
+            return Some(false);
+        }
+        saw_true = true;
+    }
+    saw_true.then_some(true)
+}
+
 fn route_model(
     id: String,
     description: String,
-    orchestrated: bool,
+    caps: RouteCapabilities,
 ) -> crate::provider::ProviderModel {
-    // Fusion pipelines run text-only panels; failover inherits its members.
-    let unsupported = orchestrated.then_some(false);
     crate::provider::ProviderModel {
         display_name: Some(id.clone()),
         id,
         description: Some(description),
+        context_window: caps.context_window,
+        max_output_tokens: caps.max_output_tokens,
         protocol: Some(crate::provider::ProviderProtocol::OpenAiResponses),
-        supports_image: unsupported,
-        supports_thinking: Some(true),
-        supports_web_search: unsupported,
+        supports_image: caps.supports_image,
+        supports_thinking: caps.supports_thinking,
+        supports_web_search: caps.supports_web_search,
         ..Default::default()
     }
 }

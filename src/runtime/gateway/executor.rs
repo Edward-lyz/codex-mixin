@@ -130,16 +130,19 @@ impl GatewayExecutor {
     }
 
     pub(crate) fn context_required(&self, body: &serde_json::Value) -> bool {
-        self.context_enabled()
-            || self.context.is_some()
-                && body
-                    .get("input")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(crate::context::checkpoint::is_checkpoint_item)
-                    })
+        self.context_enabled() || self.has_context_checkpoint(body)
+    }
+
+    pub(crate) fn has_context_checkpoint(&self, body: &serde_json::Value) -> bool {
+        self.context.is_some()
+            && body
+                .get("input")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(crate::context::checkpoint::is_checkpoint_item)
+                })
     }
 
     /// Authenticated client display name, or a stable placeholder when the

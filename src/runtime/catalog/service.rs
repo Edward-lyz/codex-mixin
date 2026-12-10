@@ -60,17 +60,44 @@ pub(crate) struct CatalogService {
 
 impl CatalogService {
     pub(crate) async fn context_window(&self, model: &str) -> Result<u64, GatewayError> {
-        let resolved = self.providers.resolve_known(model);
+        if let Some(members) = self.config.route_primary_member_models(model) {
+            let mut smallest: Option<u64> = None;
+            for member in members {
+                let window = self.single_model_context_window(&member).await?;
+                smallest = Some(smallest.map_or(window, |current| current.min(window)));
+            }
+            if let Some(window) = smallest {
+                return Ok(window);
+            }
+        }
+        self.single_model_context_window(model).await
+    }
+
+    async fn single_model_context_window(&self, model: &str) -> Result<u64, GatewayError> {
+        let lookup = model
+            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
+            .unwrap_or(model);
+        if model.starts_with(crate::config::OFFICIAL_MODEL_PREFIX)
+            && let Some(window) = self
+                .config
+                .default_openai_provider()
+                .and_then(|provider| provider.model_context_overrides.get(lookup).copied())
+                .filter(|window| *window > 0)
+        {
+            return Ok(window);
+        }
+        let resolved = self.providers.resolve_known(lookup);
         if let Some(window) = resolved
             .as_ref()
             .and_then(|resolved| resolved.model)
             .and_then(|model| model.context_window)
+            .filter(|window| *window > 0)
         {
             return Ok(window);
         }
         let upstream_model = resolved
             .as_ref()
-            .map_or(model, |resolved| resolved.upstream_model_id);
+            .map_or(lookup, |resolved| resolved.upstream_model_id);
         let unresolved = resolved.is_none();
         let cache_key = (Box::from(upstream_model), unresolved);
         {
@@ -127,6 +154,13 @@ impl CatalogService {
         let mut models = self.provider_models()?;
         self.web_search_capabilities.annotate_models(&mut models);
         self.append_fusion_models(&mut models);
+        if models
+            .iter()
+            .any(|model| model.owned_by.as_deref() == Some("codex-mixin"))
+        {
+            let sources = self.catalog_sources().await?;
+            self.enrich_route_models(&mut models, &sources);
+        }
         Ok(models)
     }
 
@@ -221,6 +255,13 @@ impl CatalogService {
             );
         }
         self.append_fusion_models(&mut models);
+        if models
+            .iter()
+            .any(|model| model.owned_by.as_deref() == Some("codex-mixin"))
+        {
+            let sources = self.catalog_sources().await?;
+            self.enrich_route_models(&mut models, &sources);
+        }
         let mut seen = HashSet::new();
         let mut catalog = Vec::new();
         for model in models
@@ -260,6 +301,8 @@ impl CatalogService {
                     object: Some("model".to_owned()),
                     owned_by: Some("codex-mixin".to_owned()),
                     description: route.description,
+                    context_window: route.context_window,
+                    max_output_tokens: route.max_output_tokens,
                     supports_image: route.supports_image,
                     supports_thinking: route.supports_thinking,
                     supports_web_search: route.supports_web_search,
@@ -267,6 +310,139 @@ impl CatalogService {
                     ..ModelInfo::default()
                 }),
         );
+    }
+
+    fn enrich_route_models(&self, models: &mut [ModelInfo], sources: &CatalogSources) {
+        for model in models
+            .iter_mut()
+            .filter(|model| model.owned_by.as_deref() == Some("codex-mixin"))
+        {
+            let Some(members) = self.config.route_primary_member_models(&model.id) else {
+                continue;
+            };
+            if let Some(window) = members
+                .iter()
+                .filter_map(|member| self.member_metadata_window(member, sources))
+                .min()
+            {
+                model.context_window = Some(match model.context_window {
+                    Some(existing) if existing > 0 => existing.min(window),
+                    _ => window,
+                });
+            }
+            if let Some(output) = members
+                .iter()
+                .filter_map(|member| self.member_metadata_max_output(member, sources))
+                .min()
+            {
+                model.max_output_tokens = Some(match model.max_output_tokens {
+                    Some(existing) if existing > 0 => existing.min(output),
+                    _ => output,
+                });
+            }
+            if model.supports_image.is_none() {
+                model.supports_image = if self.config.route_vision_requires_all_members(&model.id) {
+                    let mut flags = members
+                        .iter()
+                        .filter_map(|member| self.member_metadata_supports_image(member, sources))
+                        .peekable();
+                    flags.peek().is_some().then(|| flags.all(|flag| flag))
+                } else {
+                    members
+                        .first()
+                        .and_then(|primary| self.member_metadata_supports_image(primary, sources))
+                };
+            }
+        }
+    }
+
+    fn resolve_member<'a>(
+        &'a self,
+        member: &'a str,
+    ) -> (&'a str, Option<crate::provider::ResolvedProviderModel<'a>>) {
+        let lookup = member
+            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
+            .unwrap_or(member);
+        match self.providers.resolve_known(lookup) {
+            Some(resolved) => (resolved.upstream_model_id, Some(resolved)),
+            None => (lookup, None),
+        }
+    }
+
+    fn member_metadata_window(&self, member: &str, sources: &CatalogSources) -> Option<u64> {
+        let (upstream, resolved) = self.resolve_member(member);
+        if member.starts_with(crate::config::OFFICIAL_MODEL_PREFIX)
+            && let Some(window) = self
+                .config
+                .default_openai_provider()
+                .and_then(|provider| provider.model_context_overrides.get(upstream).copied())
+                .filter(|window| *window > 0)
+        {
+            return Some(window);
+        }
+        if let Some(resolved) = resolved {
+            if let Some(window) = resolved
+                .provider
+                .definition()
+                .model_context_overrides
+                .get(resolved.upstream_model_id)
+                .copied()
+                .filter(|window| *window > 0)
+            {
+                return Some(window);
+            }
+            if let Some(window) = resolved
+                .model
+                .and_then(|model| model.context_window)
+                .filter(|window| *window > 0)
+            {
+                return Some(window);
+            }
+        } else if let Some(window) =
+            super::template::template_model_context_window(sources.template.as_ref(), upstream)
+        {
+            return Some(window);
+        }
+        let resolved = sources
+            .metadata
+            .resolve(upstream, self.config.default_context_window);
+        (resolved.context_window > 0).then_some(resolved.context_window)
+    }
+
+    fn member_metadata_max_output(&self, member: &str, sources: &CatalogSources) -> Option<u64> {
+        let (upstream, resolved) = self.resolve_member(member);
+        if let Some(output) = resolved
+            .and_then(|resolved| resolved.model)
+            .and_then(|model| model.max_output_tokens)
+            .filter(|tokens| *tokens > 0)
+        {
+            return Some(output);
+        }
+        sources
+            .metadata
+            .resolve(upstream, self.config.default_context_window)
+            .max_output_tokens
+            .filter(|tokens| *tokens > 0)
+    }
+
+    fn member_metadata_supports_image(
+        &self,
+        member: &str,
+        sources: &CatalogSources,
+    ) -> Option<bool> {
+        let (upstream, resolved) = self.resolve_member(member);
+        if let Some(supports) = resolved
+            .and_then(|resolved| resolved.model)
+            .and_then(|model| model.supports_image)
+        {
+            return Some(supports);
+        }
+        let metadata = sources
+            .metadata
+            .resolve(upstream, self.config.default_context_window);
+        metadata
+            .supports_image
+            .or_else(|| Some(metadata.input_modalities.iter().any(|item| item == "image")))
     }
 
     async fn catalog_sources(&self) -> Result<Arc<CatalogSources>, GatewayError> {
@@ -305,8 +481,9 @@ impl CatalogService {
             *cache = None;
         }
 
-        let models = self.fetch_models().await?;
+        let mut models = self.fetch_models().await?;
         let sources = self.catalog_sources().await?;
+        self.enrich_route_models(&mut models, &sources);
         let default_context_window = self.config.default_context_window;
         let auto_review_slug = crate::provider::auxiliary_auto_review_slug(&self.config.providers);
         let body = tokio::task::spawn_blocking(move || {

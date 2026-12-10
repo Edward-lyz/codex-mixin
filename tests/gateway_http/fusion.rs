@@ -1583,3 +1583,279 @@ async fn fusion_recovered_model_receives_half_open_probe_after_cooldown() {
         "recovered model must receive a half-open probe after cooldown elapses"
     );
 }
+
+#[tokio::test]
+async fn fusion_exposes_derived_vision_and_context_window_and_routes_images_to_vision_root() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    for model in &mut config.providers[0].cached_models {
+        match model.id.as_str() {
+            "panel-a" => {
+                model.supports_image = Some(false);
+                model.context_window = Some(128_000);
+                model.max_output_tokens = Some(8_192);
+            }
+            "final" => {
+                model.supports_image = Some(true);
+                model.context_window = Some(200_000);
+                model.max_output_tokens = Some(16_384);
+            }
+            _ => {}
+        }
+    }
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let v1_models: Value = client
+        .get(format!("{gateway_url}/v1/models"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v1_fusion = v1_models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "auto/default")
+        .unwrap();
+    assert_eq!(v1_fusion["supports_image"], json!(true));
+    assert_eq!(v1_fusion["context_window"], json!(128_000));
+    assert_eq!(v1_fusion["max_output_tokens"], json!(8_192));
+
+    let codex_catalog: Value = client
+        .get(format!("{gateway_url}/v1/codex-model-catalog"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_fusion = codex_catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["slug"] == "auto/default")
+        .unwrap();
+    assert_eq!(codex_fusion["context_window"], json!(128_000));
+    assert_eq!(codex_fusion["input_modalities"], json!(["text", "image"]));
+
+    let agy_models: Value = client
+        .get(format!("{gateway_url}/v1/models?format=antigravity"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_fusion = agy_models["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["modelId"] == "auto/default")
+        .unwrap();
+    assert_eq!(agy_fusion["supportsImages"], json!(true));
+    assert_eq!(agy_fusion["maxTokens"], json!(128_000));
+
+    // A routine short prompt with an image must escalate away from text-only
+    // `panel-a` (`fast_model`) directly to vision-capable `final`.
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "auto/default",
+            "stream": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "what is in this image?"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="}
+                ]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0]["model"], "final",
+        "image turn must skip text-only fast model and route to vision-capable root"
+    );
+}
+
+#[tokio::test]
+async fn fusion_anthropic_messages_reports_input_and_cached_context_usage() {
+    let (upstream_url, _requests) = spawn_scripted_fusion_upstream(|_model, _body, _idx| {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_usage\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":880,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":25}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        (StatusCode::OK, sse.to_owned())
+    })
+    .await;
+
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // Streaming Anthropic Messages (Claude Code path) must report input and
+    // cache-read tokens on `message_delta.usage` so harnesses track context.
+    let stream_resp = client
+        .post(format!("{gateway_url}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "auto/default",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let mut raw = stream_resp.text().await.unwrap().into_bytes();
+    let events = drain_events(&mut raw);
+    let delta_payload = events
+        .iter()
+        .find(|event| event.event.as_deref() == Some("message_delta"))
+        .map(|event| serde_json::from_str::<Value>(&event.data).unwrap())
+        .expect("message_delta event");
+    assert_eq!(delta_payload["usage"]["input_tokens"], json!(120));
+    assert_eq!(
+        delta_payload["usage"]["cache_read_input_tokens"],
+        json!(880)
+    );
+    assert_eq!(delta_payload["usage"]["output_tokens"], json!(25));
+
+    // Non-streaming Anthropic Messages preserves the exact same usage split.
+    let json_resp: Value = client
+        .post(format!("{gateway_url}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "auto/default",
+            "max_tokens": 128,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_resp["usage"]["input_tokens"], json!(120));
+    assert_eq!(json_resp["usage"]["cache_read_input_tokens"], json!(880));
+    assert_eq!(json_resp["usage"]["output_tokens"], json!(25));
+}
+
+#[tokio::test]
+async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _body, _idx| {
+        if model == "judge" {
+            let verdict = json!({
+                "score": 2,
+                "verdict": "repair",
+                "issues": ["missing edge case"],
+                "repair_guidance": "handle empty input"
+            });
+            return (StatusCode::OK, custom_text_sse(&verdict.to_string()));
+        }
+        if model == "panel-a" || model == "panel-b" {
+            let review = json!({
+                "verdict": "revise",
+                "issues": ["check locking"],
+                "suggestions": ["use atomic counter"],
+                "evidence": [],
+                "summary": "needs fix"
+            });
+            return (StatusCode::OK, custom_text_sse(&review.to_string()));
+        }
+        (StatusCode::OK, custom_text_sse("final repaired answer"))
+    })
+    .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("context.db");
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_context(config, &db_path).await;
+    let client = reqwest::Client::new();
+
+    // Turn 1: Cascade repair turn (`panel-a` draft -> `judge` -> `final` repair).
+    let mut cascade_req = responses_request();
+    cascade_req["model"] = json!("auto/default");
+    cascade_req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug in src/lib.rs and verify with cargo test"}]}
+    ]);
+    let cascade_resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "fusion-ctx-session")
+        .json(&cascade_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cascade_resp.status(), StatusCode::OK);
+    let cascade_body = cascade_resp.text().await.unwrap();
+    assert!(cascade_body.contains("final repaired answer"));
+
+    // Turn 2: Critique turn (`final` draft -> parallel `panel-a` & `panel-b` critics -> `final` revise).
+    let mut critique_req = responses_request();
+    critique_req["model"] = json!("auto/default");
+    critique_req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test"}]}
+    ]);
+    let critique_resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "fusion-ctx-session")
+        .json(&critique_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(critique_resp.status(), StatusCode::OK);
+    let critique_body = critique_resp.text().await.unwrap();
+    assert!(critique_body.contains("final repaired answer"));
+
+    let captured = requests.lock().unwrap();
+    let judge_req = captured
+        .iter()
+        .find(|req| req["model"] == "judge")
+        .expect("judge request captured");
+    assert!(
+        judge_req
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "judge sidecar must never receive Context Engine tools"
+    );
+    for req in captured.iter() {
+        let serialized = req.to_string();
+        assert!(
+            !serialized.contains("mixin_context_compress"),
+            "fusion multi-stage requests must bypass Context Engine tool injection: {serialized}"
+        );
+    }
+}

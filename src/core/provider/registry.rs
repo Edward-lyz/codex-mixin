@@ -459,6 +459,14 @@ impl ProviderRuntime {
             .and_then(|candidate| candidate.supports_thinking)
     }
 
+    pub fn model_supports_image(&self, model: &str) -> Option<bool> {
+        self.definition
+            .cached_models
+            .iter()
+            .find(|candidate| candidate.id.eq_ignore_ascii_case(model))
+            .and_then(|candidate| candidate.supports_image)
+    }
+
     pub fn model_max_output_tokens(&self, model: &str) -> Option<u64> {
         self.definition
             .cached_models

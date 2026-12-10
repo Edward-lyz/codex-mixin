@@ -151,7 +151,10 @@ pub(in crate::cli) fn claude_model_picker(
         options.push(json!({
             "model": route.id,
             "label": route.id,
-            "description": route.description.unwrap_or_default(),
+            "description": claude_picker_description_text(
+                route.description.as_deref().unwrap_or_default(),
+                route.context_window,
+            ),
         }));
     }
     options.sort_by(|left, right| {

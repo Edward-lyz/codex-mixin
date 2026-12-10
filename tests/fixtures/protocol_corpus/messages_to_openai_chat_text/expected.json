@@ -51,6 +51,7 @@
       },
       "type": "message_delta",
       "usage": {
+        "input_tokens": 5,
         "output_tokens": 2
       }
     },

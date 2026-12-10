@@ -205,19 +205,39 @@ pub(crate) async fn collect_response_stream(
             Err(never) => match never {},
         };
         for event in decoder.push(&bytes) {
-            match event.event.as_deref() {
-                Some("response.completed") => {
-                    let mut payload: Value = serde_json::from_str(&event.data)?;
+            if event.data == "[DONE]" {
+                continue;
+            }
+            let event_name = event.event.as_deref();
+            if let Some(name) = event_name
+                && !matches!(
+                    name,
+                    "response.completed"
+                        | "response.output_item.done"
+                        | "response.incomplete"
+                        | "response.failed"
+                )
+            {
+                continue;
+            }
+            let mut payload: Value = match serde_json::from_str(&event.data) {
+                Ok(payload) => payload,
+                Err(_) if event_name.is_none() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let kind = event_name
+                .or_else(|| payload.get("type").and_then(Value::as_str))
+                .unwrap_or_default();
+            match kind {
+                "response.completed" => {
                     completed = payload.get_mut("response").map(Value::take);
                 }
-                Some("response.output_item.done") => {
-                    let mut payload: Value = serde_json::from_str(&event.data)?;
+                "response.output_item.done" => {
                     if let Some(item) = payload.get_mut("item").map(Value::take) {
                         observed_output.push(item);
                     }
                 }
-                Some("response.incomplete") => {
-                    let mut payload: Value = serde_json::from_str(&event.data)?;
+                "response.incomplete" => {
                     if payload
                         .pointer("/response/incomplete_details/reason")
                         .and_then(Value::as_str)
@@ -235,8 +255,7 @@ pub(crate) async fn collect_response_stream(
                             .to_owned(),
                     );
                 }
-                Some("response.failed") => {
-                    let payload: Value = serde_json::from_str(&event.data)?;
+                "response.failed" => {
                     terminal_error = Some(
                         payload
                             .pointer("/error/message")

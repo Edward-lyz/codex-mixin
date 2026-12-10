@@ -19,6 +19,7 @@ pub(super) struct TurnSignals {
     pub(super) failure_pressure: u8,
     pub(super) has_tools: bool,
     pub(super) has_coding_tools: bool,
+    pub(super) has_images: bool,
     pub(super) context_tokens_est: usize,
     pub(super) user_turn_count: usize,
     pub(super) recent_tool_calls: usize,
@@ -242,6 +243,7 @@ pub(super) fn score_turn(body: &Value) -> TurnSignals {
     let mut user_messages: Vec<String> = Vec::new();
     let mut tool_outputs: Vec<String> = Vec::new();
     let mut recent_tool_calls = 0usize;
+    let mut has_images = false;
     let mut total_bytes = estimate_header_bytes(body);
 
     if let Some(input) = body.get("input").and_then(Value::as_str) {
@@ -252,6 +254,9 @@ pub(super) fn score_turn(body: &Value) -> TurnSignals {
     } else {
         for item in input_items(body) {
             total_bytes += estimate_item_bytes(item);
+            if !has_images && item_contains_image(item) {
+                has_images = true;
+            }
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     if item.get("role").and_then(Value::as_str) == Some("user") {
@@ -307,10 +312,33 @@ pub(super) fn score_turn(body: &Value) -> TurnSignals {
         failure_pressure,
         has_tools,
         has_coding_tools,
+        has_images,
         context_tokens_est: total_bytes / BYTES_PER_TOKEN_ESTIMATE,
         user_turn_count,
         recent_tool_calls,
     }
+}
+
+fn item_contains_image(item: &Value) -> bool {
+    if matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("input_image" | "image_url" | "image")
+    ) {
+        return true;
+    }
+    for field in ["content", "output"] {
+        if let Some(parts) = item.get(field).and_then(Value::as_array)
+            && parts.iter().any(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("input_image" | "image_url" | "image")
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_workspace_context(trimmed: &str) -> bool {

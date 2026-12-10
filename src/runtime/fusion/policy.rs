@@ -9,7 +9,8 @@ use crate::config::{
 use crate::gateway::{GatewayExecutor, UpstreamRouting};
 
 use super::health::{
-    ModelHealth, evaluate_model_health, rank_healthy_single, resolve_fast_model, select_critics,
+    ModelHealth, evaluate_model_health, model_supports_image, rank_healthy_single,
+    resolve_fast_model, select_critics,
 };
 use super::scorer::{TurnSignals, score_turn};
 use super::session::{FusionRuntime, FusionSessionState, ProbeGuard, TurnProbes};
@@ -86,6 +87,37 @@ pub(super) fn plan_turn(
             &mut switched_from,
             &mut probes,
         );
+    }
+
+    let needs_vision_root = signals.has_images
+        && model_supports_image(executor, &profile.final_model) != Some(false)
+        && ((pattern == FusionWorkflowPattern::Single
+            && root_model != profile.final_model
+            && model_supports_image(executor, &root_model) == Some(false))
+            || (pattern == FusionWorkflowPattern::Cascade
+                && fast_model != profile.final_model
+                && model_supports_image(executor, &fast_model) == Some(false)));
+    if needs_vision_root {
+        pattern = FusionWorkflowPattern::Single;
+        root_model = profile.final_model.clone();
+        if root_effort.is_none() {
+            root_effort = Some("medium".to_owned());
+        }
+        sticky_kept = prior
+            .as_ref()
+            .is_some_and(|state| state.root_model == root_model);
+        if !sticky_kept {
+            switched_from = prior
+                .as_ref()
+                .filter(|state| state.root_model != root_model)
+                .map(|state| state.root_model.clone());
+        }
+        rule_id.push_str("+vision_root");
+    }
+
+    if pattern != FusionWorkflowPattern::Single && executor.has_context_checkpoint(body) {
+        pattern = FusionWorkflowPattern::Single;
+        rule_id.push_str("+context_checkpoint");
     }
 
     let mut plan = TurnPlan {
