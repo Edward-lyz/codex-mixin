@@ -13,7 +13,23 @@ fn upstream_chat_call(name: &str, id: &str, args: &str) -> String {
     format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
 }
 
-async fn turn(url: &str, body: &Value) -> Value {
+fn native_reply(item: Option<Value>) -> String {
+    let mut events = Vec::new();
+    if let Some(mut added) = item.clone() {
+        added["status"] = json!("in_progress");
+        added["arguments"] = json!("");
+        events.push(json!({"type":"response.output_item.added","output_index":0,"item":added}));
+        events.push(json!({"type":"response.function_call_arguments.delta","item_id":added["id"],"output_index":0,"delta":"{"}));
+        events.push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+    }
+    events.push(json!({"type":"response.completed","response":{"id":"res_fixture","object":"response","status":"completed","model":"DeepSeek-V4-Flash","output":item.into_iter().collect::<Vec<_>>()}}));
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+async fn events(url: &str, body: &Value) -> Vec<Value> {
     let res = reqwest::Client::new()
         .post(format!("{url}/v1/responses"))
         .bearer_auth("gateway-key")
@@ -24,37 +40,74 @@ async fn turn(url: &str, body: &Value) -> Value {
     let status = res.status();
     let data = res.text().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{data}");
-    serde_json::from_str(&data).unwrap()
+    data.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|l| serde_json::from_str(l.trim()).ok())
+        .collect()
 }
 
-// This is a protocol-speaking client, not the gateway executing a tool. The
-// local MCP endpoint receives exactly tools/list and tools/call from this client.
-#[tokio::test]
-async fn client_discovers_then_calls_mcp_tool_through_chat_without_reauthorizing_history() {
-    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let upstream = spawn_router(Router::new().route(
-        "/chat/completions",
-        post({
-            let seen = seen.clone();
-            move |Json(v): Json<Value>| {
-                let mut log = seen.lock().unwrap();
-                log.push(v);
-                let body = match log.len() {
-                    1 => upstream_chat_call(
-                        "tool_search",
-                        "discovery-id",
-                        r#"{"query":"book","limit":8.0}"#,
-                    ),
-                    2 => upstream_chat_call("mcp__shelf__lookup", "lookup-id", r#"{"isbn":"12"}"#),
-                    _ => openai_chat_sse(),
-                };
-                async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
-            }
-        }),
-    ))
-    .await;
+async fn turn(url: &str, body: &Value) -> Value {
+    let events = events(url, body).await;
+    events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("missing completion: {events:?}"))["response"]
+        .clone()
+}
+
+fn native_fixture_config(upstream: String, capability: Option<bool>) -> GatewayConfig {
     let mut config = test_config(upstream);
-    configure_openai_chat(&mut config, "/chat/completions");
+    configure_model_protocol(
+        &mut config,
+        "DeepSeek-V4-Flash",
+        ProviderProtocol::OpenAiResponses,
+        "/v1/responses",
+    );
+    config.providers[0]
+        .cached_models
+        .iter_mut()
+        .find(|m| m.id == "DeepSeek-V4-Flash")
+        .unwrap()
+        .supports_tool_search = capability;
+    config
+}
+
+// A protocol-speaking client owns local MCP discovery and invocation, not
+// the gateway or the model. Each request reaches one loopback upstream only.
+#[tokio::test]
+async fn chat_deferred_client_discovers_invokes_and_revokes_mcp() {
+    run_client(false).await;
+}
+
+#[tokio::test]
+async fn responses_without_native_discovery_client_discovers_invokes_and_revokes_mcp() {
+    run_client(true).await;
+}
+
+async fn run_client(native: bool) {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let upstream=spawn_router(Router::new().route(if native {"/v1/responses"} else {"/chat/completions"},post({
+        let seen=seen.clone();
+        move |Json(v):Json<Value>|{
+            let mut log=seen.lock().unwrap();
+            log.push(v);
+            let call=match log.len(){
+                1=>Some((if native{"mixin_client_tool_search"}else{"tool_search"},"discovery-id",r#"{"query":"book","limit":8.0}"#)),
+                2=>Some(("mcp__shelf__lookup","lookup-id",r#"{"isbn":"12"}"#)),
+                _=>None,
+            };
+            let resp=if native{native_reply(call.map(|(name,id,args)|json!({"type":"function_call","id":format!("fc_{id}"),"status":"completed","call_id":id,"name":name,"arguments":args})))}
+                else{call.map_or_else(openai_chat_sse,|(n,i,a)|upstream_chat_call(n,i,a))};
+            async move {([(header::CONTENT_TYPE,"text/event-stream")],resp)}
+        }
+    }))).await;
+    let config = if native {
+        native_fixture_config(upstream, Some(false))
+    } else {
+        let mut c = test_config(upstream);
+        configure_openai_chat(&mut c, "/chat/completions");
+        c
+    };
     let gateway = spawn_gateway_with_config(config).await;
     let invocations = Arc::new(Mutex::new(Vec::new()));
     let mcp=spawn_router(Router::new().route("/mcp",post({
@@ -72,17 +125,28 @@ async fn client_discovers_then_calls_mcp_tool_through_chat_without_reauthorizing
             }
         }
     }))).await;
-    let call_mcp = |id, method, params| {
+    let call_mcp = |id: i32, method: &str, params: Value| {
         reqwest::Client::new()
             .post(format!("{mcp}/mcp"))
             .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .send()
     };
     let mut request = responses_request();
-    request["stream"] = false.into();
-    request["tools"] = json!([client_search()]);
-    let first = turn(&gateway, &request).await;
-    let discovery = first["output"]
+    let dir = json!({"type":"namespace","name":"mcp__shelf","defer_loading":true,"tools":[
+        {"type":"function","name":"lookup","description":"current schema","parameters":{"type":"object","properties":{"isbn":{"type":"string"}}}},
+        {"type":"function","name":"sibling","parameters":{"type":"object"}}]});
+    request["tools"] = json!([client_search(), dir]);
+    let first_events = events(&gateway, &request).await;
+    assert!(
+        !first_events
+            .iter()
+            .any(|e| e["type"] == "response.function_call_arguments.delta")
+    );
+    let first = first_events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("{first_events:?}"));
+    let discovery = first["response"]["output"]
         .as_array()
         .unwrap()
         .iter()
@@ -101,7 +165,7 @@ async fn client_discovers_then_calls_mcp_tool_through_chat_without_reauthorizing
         .unwrap();
     let definition = &listed["result"]["tools"][0];
     let found = json!({"type":"tool_search_output","execution":"client","call_id":discovery["call_id"],"tools":[{
-        "type":"namespace","name":"mcp__shelf","tools":[{"type":"function","name":definition["name"],"defer_loading":true,"parameters":definition["inputSchema"]}]
+        "type":"namespace","name":"mcp__shelf","tools":[{"type":"function","name":definition["name"],"defer_loading":true,"description":"stale schema","parameters":definition["inputSchema"]}]
     }]});
     request["input"]
         .as_array_mut()
@@ -136,23 +200,58 @@ async fn client_discovers_then_calls_mcp_tool_through_chat_without_reauthorizing
     let wires = seen.lock().unwrap();
     assert_eq!(wires.len(), 4);
     assert_eq!(wires[0]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(wires[0]["tools"][0]["function"]["name"], "tool_search");
-    assert!(
-        wires[1]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["function"]["name"] == "mcp__shelf__lookup")
+    let schema = |t: &Value| {
+        if native {
+            t.clone()
+        } else {
+            t["function"].clone()
+        }
+    };
+    assert_eq!(
+        schema(&wires[0]["tools"][0])["name"],
+        if native {
+            "mixin_client_tool_search"
+        } else {
+            "tool_search"
+        }
+    );
+    let available: Vec<_> = wires[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(schema)
+        .collect();
+    assert_eq!(
+        available.len(),
+        2,
+        "an unreturned sibling must not become callable"
     );
     assert!(
-        wires[2]["messages"]
-            .as_array()
-            .unwrap()
+        available
             .iter()
-            .any(|m| m["role"] == "tool"
-                && m["tool_call_id"] == "lookup-id"
-                && m["content"] == "shelf-result-12")
+            .any(|t| t["name"] == "mcp__shelf__lookup" && t["description"] == "current schema")
     );
+    if native {
+        let items = wires[2]["input"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["type"] == "function_call_output"
+            && i["call_id"] == "lookup-id"
+            && i["output"] == "shelf-result-12"));
+        assert!(
+            items
+                .iter()
+                .all(|i| i["type"] != "tool_search_call" && i["type"] != "tool_search_output")
+        );
+    } else {
+        assert!(
+            wires[2]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool"
+                    && m["tool_call_id"] == "lookup-id"
+                    && m["content"] == "shelf-result-12")
+        );
+    }
     assert!(
         wires[3]
             .get("tools")
@@ -161,4 +260,37 @@ async fn client_discovers_then_calls_mcp_tool_through_chat_without_reauthorizing
         "a previous result is not authority on a no-tools turn"
     );
     assert_eq!(invocations.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn native_discovery_remains_native_for_known_supported_and_unknown_models() {
+    for capability in [Some(true), None] {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let upstream = spawn_router(Router::new().route(
+            "/v1/responses",
+            post({
+                let seen = seen.clone();
+                move |Json(v): Json<Value>| {
+                    seen.lock().unwrap().push(v);
+                    async {
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            native_reply(None),
+                        )
+                    }
+                }
+            }),
+        ))
+        .await;
+        let gateway = spawn_gateway_with_config(native_fixture_config(upstream, capability)).await;
+        let mut body = responses_request();
+        body["tools"] = json!([client_search()]);
+        let opaque = json!({"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque-fixture","summary":[]});
+        body["input"].as_array_mut().unwrap().push(opaque.clone());
+        assert_eq!(turn(&gateway, &body).await["status"], "completed");
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["tools"], body["tools"]);
+        assert!(log[0]["input"].as_array().unwrap().contains(&opaque));
+    }
 }
