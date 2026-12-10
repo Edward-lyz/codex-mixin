@@ -32,6 +32,7 @@ mod providers;
 mod websocket;
 
 use chat_and_gemini::spawn_mock_gemini;
+use common::web_search_sse;
 use websocket::websocket_response_frames;
 
 use axum::body::Body;
@@ -957,10 +958,10 @@ async fn mock_messages(
         }
         MockMode::WebSearchRetry if !has_hosted_web_search => text_sse(),
         MockMode::WebSearchRetry if is_capability_probe && hosted_web_search_forced => {
-            common::web_search_sse()
+            web_search_sse()
         }
         MockMode::WebSearchRetry if hosted_web_search_forced && request_index >= 1 => {
-            common::web_search_sse()
+            web_search_sse()
         }
         MockMode::WebSearchRetry => tool_sse("web_search", json!({})),
         MockMode::ContextStatusThenText if has_tool_result => text_sse(),
