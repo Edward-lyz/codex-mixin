@@ -34,17 +34,33 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
                 }
             }
         } else {
-            exact_tools.insert(tool.to_string());
+            exact_tools.insert(tool_key(tool));
         }
     }
     let Some(Value::Array(input)) = body.get("input") else {
         return Ok(Value::Array(active_tools));
     };
+    // A retained search result is history, not a fresh grant. A standard
+    // Responses turn offers its client search; Lite may instead offer its
+    // current tools in a developer additional_tools item without a tools field.
+    let grant_search_results = body.get("tool_choice").and_then(Value::as_str) != Some("none")
+        && (active_tools
+            .iter()
+            .any(|t| t["type"] == "tool_search" && t["execution"] == "client")
+            || (body.get("tools").is_none()
+                && input.iter().any(|i| {
+                    i["type"] == "additional_tools"
+                        && i["role"] == "developer"
+                        && i.get("tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|t| !t.is_empty())
+                })));
     for item in input {
         let item_type = item.get("type").and_then(Value::as_str);
         let discovered_tools = match item_type {
             Some("tool_search_output")
-                if item.get("execution").and_then(Value::as_str) == Some("client") =>
+                if grant_search_results
+                    && item.get("execution").and_then(Value::as_str) == Some("client") =>
             {
                 item.get("tools").and_then(Value::as_array).ok_or_else(|| {
                     GatewayError::BadRequest("tool_search_output missing tools".to_owned())
@@ -108,12 +124,38 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
                 active_tools.push(tool.clone());
                 continue;
             }
-            if exact_tools.insert(tool.to_string()) {
+            if exact_tools.insert(tool_key(tool)) {
                 active_tools.push(tool.clone());
             }
         }
     }
     Ok(Value::Array(active_tools))
+}
+
+fn tool_key(tool: &Value) -> String {
+    match (tool["type"].as_str(), tool["name"].as_str()) {
+        (Some(kind), Some(name)) => format!("{kind}:{name}"),
+        _ => tool.to_string(),
+    }
+}
+
+/// Codex decodes an integer search limit, although its schema permits JSON
+/// numbers. Only rewrite exactly representable whole-number limits; preserve
+/// all other arguments rather than rounding a model's request.
+pub(crate) fn client_search_arguments(raw: &str) -> Result<Value, String> {
+    let mut args: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let fields = args
+        .as_object_mut()
+        .ok_or_else(|| "tool search arguments must be an object".to_owned())?;
+    if let Some(limit) = fields.get_mut("limit")
+        && limit.is_f64()
+        && let Some(value) = limit.as_f64()
+        && (0.0..=9_007_199_254_740_991.0).contains(&value)
+        && value.fract() == 0.0
+    {
+        *limit = Value::from(value as u64);
+    }
+    Ok(args)
 }
 
 /// Anthropic hosted web search settings; `None` at call sites means disabled.
