@@ -7,10 +7,9 @@ use super::responses_ws::responses_ws;
 use super::*;
 use axum::extract::Query;
 use serde::Deserialize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
+use tokio::sync::watch;
+use tower::ServiceExt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServeExit {
@@ -108,13 +107,13 @@ impl ServerTasks {
 
     async fn shutdown(self) {
         let _ = self.maintenance_shutdown.send(true);
-        if let Some(task) = self.context_maintenance {
-            join_task("context maintenance", task).await;
-        }
         if let Some(task) = self.search_catalog {
             task.abort();
         }
         self.auth_warmup.abort();
+        if let Some(task) = self.context_maintenance {
+            join_task("context maintenance", task).await;
+        }
         join_task("cache warmup", self.cache_warmup).await;
         join_task("quota warmup", self.quota_warmup).await;
     }
@@ -232,55 +231,100 @@ async fn join_task(name: &'static str, task: tokio::task::JoinHandle<()>) {
     }
 }
 
-async fn wait_for_shutdown(
-    mut shutdown: crate::platform::ShutdownSignal,
-    mut reload: tokio::sync::watch::Receiver<u64>,
-    reload_requested: Arc<AtomicBool>,
-    maintenance_shutdown: tokio::sync::watch::Sender<bool>,
-) {
-    tokio::select! {
-        () = shutdown.recv() => {}
-        result = reload.changed() => {
-            if result.is_ok() {
-                reload_requested.store(true, Ordering::Release);
-            }
-        }
-    }
-    let _ = maintenance_shutdown.send(true);
+/// The service supervisor owns this handle. A request (including a WS upgrade)
+/// selects one immutable router before authentication or body processing.
+pub struct LiveGateway {
+    state: AppState,
+    routes: watch::Sender<Router>,
+    tasks: Option<ServerTasks>,
 }
 
-pub async fn serve_on_listener(
+impl LiveGateway {
+    pub async fn apply(&mut self, config: GatewayConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config.bind == self.state.config.bind,
+            "reload cannot move the listener"
+        );
+        let old = self.state.clone();
+        let next = tokio::task::spawn_blocking(move || old.reconfigured(config)).await??;
+        self.routes.send_replace(router(next.clone()));
+        // No lock or request drain: only the superseded maintenance jobs stop.
+        self.state = next;
+        if let Some(tasks) = self.tasks.take() {
+            tasks.shutdown().await;
+        }
+        self.tasks = Some(ServerTasks::start(&self.state));
+        Ok(())
+    }
+}
+
+pub async fn serve_with_reloads(
     mut config: GatewayConfig,
     listener: tokio::net::TcpListener,
-    reload: tokio::sync::watch::Receiver<u64>,
+    control: impl AsyncFnOnce(&mut LiveGateway) -> ServeExit,
 ) -> anyhow::Result<ServeExit> {
     let bind = listener.local_addr()?;
     config.bind = bind;
     let state = AppState::new(config)?;
-    let tasks = ServerTasks::start(&state);
-    let shutdown = crate::platform::ShutdownSignal::install()?;
-    let reload_requested = Arc::new(AtomicBool::new(false));
-    let shutdown_reload_requested = Arc::clone(&reload_requested);
-    let shutdown_signal = tasks.maintenance_shutdown.clone();
-    tracing::info!(%bind, "codex-mixin listening");
-    let result = axum::serve(
+    let mut shutdown = crate::platform::ShutdownSignal::install()?;
+    let (routes, active) = watch::channel(router(state.clone()));
+    let mut live = LiveGateway {
+        routes,
+        tasks: Some(ServerTasks::start(&state)),
+        state,
+    };
+    // Dispatch per request, not per connection: keep-alives also see new policy.
+    let app = Router::new().fallback_service(tower::service_fn(move |request| {
+        active.borrow().clone().oneshot(request)
+    }));
+    let (drain, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = axum::serve(
         listener,
-        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(wait_for_shutdown(
-        shutdown,
-        reload,
-        shutdown_reload_requested,
-        shutdown_signal,
-    ))
-    .await;
-    tasks.shutdown().await;
-    result?;
-    Ok(if reload_requested.load(Ordering::Acquire) {
-        ServeExit::Reload
-    } else {
-        ServeExit::Shutdown
+    .with_graceful_shutdown(async {
+        let _ = stopped.await;
     })
+    .into_future();
+    tokio::pin!(serving);
+    tracing::info!(%bind, "codex-mixin listening");
+    let exit = tokio::select! {
+        () = shutdown.recv() => ServeExit::Shutdown,
+        exit = control(&mut live) => exit,
+        result = &mut serving => {
+            if let Some(tasks) = live.tasks.take() { tasks.shutdown().await; }
+            result?;
+            return Ok(ServeExit::Shutdown);
+        }
+    };
+    let _ = drain.send(());
+    let (_, result) = tokio::join!(
+        async {
+            if let Some(tasks) = live.tasks.take() {
+                tasks.shutdown().await;
+            }
+        },
+        serving
+    );
+    result?;
+    Ok(exit)
+}
+
+/// Single-generation embedding API: an explicit reload still returns control
+/// to callers that own their own listener replacement policy.
+pub async fn serve_on_listener(
+    config: GatewayConfig,
+    listener: tokio::net::TcpListener,
+    mut reload: watch::Receiver<u64>,
+) -> anyhow::Result<ServeExit> {
+    serve_with_reloads(config, listener, async move |_| {
+        if reload.changed().await.is_ok() {
+            ServeExit::Reload
+        } else {
+            ServeExit::Shutdown
+        }
+    })
+    .await
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {

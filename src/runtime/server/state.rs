@@ -41,30 +41,45 @@ impl AppState {
     }
 
     pub fn with_env_lookup(
+        config: GatewayConfig,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::from_config(config, env_lookup, None)
+    }
+
+    pub(super) fn reconfigured(&self, config: GatewayConfig) -> anyhow::Result<Self> {
+        Self::from_config(config, |name| std::env::var(name).ok(), Some(self))
+    }
+
+    fn from_config(
         mut config: GatewayConfig,
         env_lookup: impl Fn(&str) -> Option<String>,
+        previous: Option<&Self>,
     ) -> anyhow::Result<Self> {
         ProviderCapabilities::from_default_path(&config.providers)?
             .annotate_providers(&mut config.providers);
         let web_search_capabilities = WebSearchCapabilities::from_default_path(&config)?;
-        Self::build(config, web_search_capabilities, env_lookup)
+        Self::build(config, web_search_capabilities, env_lookup, previous)
     }
 
     pub fn with_web_search_capabilities(
         config: GatewayConfig,
         web_search_capabilities: WebSearchCapabilities,
     ) -> anyhow::Result<Self> {
-        Self::build(config, web_search_capabilities, |name| {
-            std::env::var(name).ok()
-        })
+        Self::build(
+            config,
+            web_search_capabilities,
+            |name| std::env::var(name).ok(),
+            None,
+        )
     }
 
     fn build(
         config: GatewayConfig,
         web_search_capabilities: WebSearchCapabilities,
         env_lookup: impl Fn(&str) -> Option<String>,
+        previous: Option<&Self>,
     ) -> anyhow::Result<Self> {
-        let usage = crate::gateway::TokenUsageAggregator::try_from_default_path()?;
         crate::config::validate_cors_origins(&config.cors_allowed_origins)?;
         validate_fusion_profiles(&config.fusion_profiles)?;
         crate::config::validate_failover_routes(&config.failover_routes)?;
@@ -143,21 +158,37 @@ impl AppState {
             Some(root) => crate::plugin_pipeline::PluginPipeline::load_from_root(root)?,
             None => crate::plugin_pipeline::PluginPipeline::load_default()?,
         });
-        let upstream = Arc::new(UpstreamAccess::new(
+        let mut upstream = UpstreamAccess::new(
             Arc::clone(&config),
             client,
             websocket_proxy_env.clone(),
             Arc::clone(&plugins),
-        )?);
-        let image_routes = ImageRouteRegistry::default();
-        let cache_shapes = Arc::new(CacheShapeTracker::with_usage(
-            usage.with_providers(&config.providers)?,
-        ));
+        )?;
+        if let Some(old) = previous {
+            upstream.inherit_sessions(&old.upstream);
+        }
+        let upstream = Arc::new(upstream);
+        let image_routes = previous
+            .map(|old| old.image_routes.clone())
+            .unwrap_or_default();
+        let cache_shapes = match previous {
+            Some(old) => Arc::new(old.cache_shapes.for_providers(&config.providers)?),
+            None => Arc::new(CacheShapeTracker::with_usage(
+                crate::gateway::TokenUsageAggregator::try_from_default_path()?
+                    .with_providers(&config.providers)?,
+            )),
+        };
         let context = match context_database {
-            Some(path) => Some(Arc::new(crate::context::ContextEngine::open(
-                config.context.clone(),
-                &path,
-            )?)),
+            Some(path) => match previous
+                .and_then(|old| old.gateway.context_engine())
+                .filter(|engine| engine.settings() == &config.context)
+            {
+                Some(engine) => Some(engine),
+                None => Some(Arc::new(crate::context::ContextEngine::open(
+                    config.context.clone(),
+                    &path,
+                )?)),
+            },
             None => None,
         };
         let gateway = Arc::new(GatewayExecutor::new(
@@ -172,16 +203,20 @@ impl AppState {
         ));
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {
-            activity: Arc::default(),
+            activity: previous.map(|old| old.activity.clone()).unwrap_or_default(),
             config,
             providers,
             upstream,
             gateway,
-            fusion: Arc::default(),
+            fusion: previous.map(|old| old.fusion.clone()).unwrap_or_default(),
             websocket_proxy_env,
             image_routes,
-            realtime_calls: Arc::default(),
-            benchmarks: ModelBenchmarkManager::from_default_path(),
+            realtime_calls: previous
+                .map(|old| old.realtime_calls.clone())
+                .unwrap_or_default(),
+            benchmarks: previous
+                .map(|old| old.benchmarks.clone())
+                .unwrap_or_else(ModelBenchmarkManager::from_default_path),
             cache_shapes,
             web_search_capabilities,
             catalog,

@@ -39,7 +39,7 @@ pub(super) struct TrackedSessions {
 /// across turns on both the HTTP and WebSocket paths.
 #[derive(Default)]
 pub(crate) struct CacheShapeTracker {
-    pub(super) sessions: Mutex<TrackedSessions>,
+    pub(super) sessions: Arc<Mutex<TrackedSessions>>,
     pub(super) usage: Arc<TokenUsageAggregator>,
 }
 
@@ -108,9 +108,19 @@ impl CacheShapeTracker {
 
     pub(crate) fn with_usage(usage: TokenUsageAggregator) -> Self {
         Self {
-            sessions: Mutex::new(TrackedSessions::default()),
+            sessions: Arc::default(),
             usage: Arc::new(usage),
         }
+    }
+
+    pub(crate) fn for_providers(
+        &self,
+        providers: &[crate::provider::ProviderDefinition],
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            sessions: self.sessions.clone(),
+            usage: Arc::new(self.usage.reconfigured(providers)?),
+        })
     }
 
     pub(crate) fn usage(&self) -> Arc<TokenUsageAggregator> {

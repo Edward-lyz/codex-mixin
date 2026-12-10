@@ -8,17 +8,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use codex_mixin::application::lifecycle::{
-    GatewayLifecycleAction, GatewayObservation, gateway_lifecycle_action, managed_plugin_providers,
+    GatewayLifecycleAction, GatewayObservation, gateway_lifecycle_action,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config, save_stored_config};
-use codex_mixin::gateway_access::GatewayClientKeys;
 use codex_mixin::platform::{
     DesktopNotification, StartupServiceSpec, StartupServiceStatus, install_startup_service,
     remove_startup_service, show_notification, start_startup_service, startup_service_status,
     stop_startup_service,
 };
-use codex_mixin::provider::{ProviderDefinition, ProviderModelSource};
-use codex_mixin::server::{ServeExit, serve_on_listener};
+use codex_mixin::provider::ProviderModelSource;
+use codex_mixin::server::{LiveGateway, ServeExit, serve_with_reloads};
 use codex_mixin::web_search::WebSearchCapabilities;
 
 use crate::cli::commands::connect::codex::{
@@ -420,45 +419,20 @@ struct ProviderModelRefreshTarget {
     is_agy: bool,
 }
 
-/// Credential material a serving gateway authenticates requests against.
-///
-/// `connect remove <client>` revokes a client key and the next `connect` mints a
-/// fresh one, but a running gateway keeps the credentials it was started with.
-/// Without a reload it keeps rejecting the key it just handed the client, and
-/// every request from that client fails `401 unauthorized` until the gateway is
-/// restarted.
-type ClientCredentials = (
-    Option<String>,
-    Vec<codex_mixin::gateway_access::GatewayApiKey>,
-    GatewayClientKeys,
-);
-
-#[derive(PartialEq)]
-struct WatchedRuntimeConfig {
-    credentials: ClientCredentials,
-    plugin_providers: Vec<ProviderDefinition>,
+/// Discovery freshness is persisted for scheduling and diagnostics. Only the
+/// comparison copy omits it: downstream policy and the published model list
+/// still include all effective provider fields.
+fn serving_view(mut config: GatewayConfig) -> GatewayConfig {
+    for provider in config
+        .providers
+        .iter_mut()
+        .chain(config.default_openai_provider.as_mut())
+    {
+        provider.models_refreshed_at_ms = None;
+    }
+    config
 }
 
-fn stored_watched_runtime_config() -> anyhow::Result<WatchedRuntimeConfig> {
-    let stored = load_stored_config()?.unwrap_or_default();
-    Ok(WatchedRuntimeConfig {
-        credentials: (
-            stored.gateway_api_key,
-            stored.gateway_api_keys,
-            stored.gateway_client_keys,
-        ),
-        plugin_providers: managed_plugin_providers(&stored.providers),
-    })
-}
-
-/// Reload after client credentials or a plugin-managed provider change.
-///
-/// A `connect` command runs in its own process, so it can only report the key it
-/// wrote; the serving gateway has to notice the change itself. Reading the
-/// document is gated on the config file's timestamp, so a file nobody rewrote
-/// costs one `stat` per tick while a rotation reaches the gateway within a
-/// couple of seconds. Runs on the shared runtime so it does not own a thread
-/// and stack just to sleep.
 async fn async_config_fingerprint() -> anyhow::Result<Option<u64>> {
     let path = codex_mixin::config::stored_config_path();
     let metadata = match tokio::fs::metadata(&path).await {
@@ -473,54 +447,60 @@ async fn async_config_fingerprint() -> anyhow::Result<Option<u64>> {
     Ok(Some(nanos))
 }
 
-fn spawn_runtime_config_watch(
-    served: WatchedRuntimeConfig,
-    stop: Arc<AtomicBool>,
-    reload: tokio::sync::watch::Sender<u64>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut served = served;
-        // Also check once after startup, in case a save raced with the
-        // snapshot used to construct the initial gateway state.
-        let mut fingerprint = None;
-        let mut interval = tokio::time::interval(RUNTIME_CONFIG_WATCH_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // The first tick resolves immediately; keep the original startup delay.
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let current = async_config_fingerprint().await.ok().flatten();
-            if fingerprint.is_some_and(|fingerprint| current == fingerprint) {
-                continue;
-            }
-            // Only a changed config pays for a full read; an unchanged file
-            // costs a single metadata stat.
-            let next = tokio::task::spawn_blocking(stored_watched_runtime_config).await;
-            match next {
-                Ok(Ok(next)) => {
-                    fingerprint = Some(current);
-                    if next != served {
-                        served = next;
-                        tracing::info!(
-                            "stored client keys or plugin models changed; reloading gateway"
-                        );
-                        reload.send_modify(|revision| *revision = (*revision).wrapping_add(1));
-                    }
+async fn watch_runtime_config(
+    live: &mut LiveGateway,
+    config: GatewayConfig,
+    mut metadata: RuntimeMetadata,
+    mut official_changes: tokio::sync::watch::Receiver<u64>,
+) -> ServeExit {
+    let mut served = serving_view(config);
+    // An initial read catches a save that raced with startup.
+    let mut observed = None;
+    let mut pending_official = false;
+    let mut catalog_task_running = true;
+    let mut interval = tokio::time::interval(RUNTIME_CONFIG_WATCH_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            changed = official_changes.changed(), if catalog_task_running => {
+                if changed.is_err() {
+                    catalog_task_running = false;
+                    continue;
                 }
-                Ok(Err(error)) => tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "failed to read watched gateway configuration"
-                ),
-                Err(error) => tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "failed to join watched gateway configuration task"
-                ),
+                // The account catalog is stored separately from config.json.
+                pending_official = true;
             }
         }
-    })
+        let applied = async {
+            let stamp = async_config_fingerprint().await?;
+            if observed == Some(stamp) && !pending_official {
+                return Ok(());
+            }
+            let bind = metadata.bind;
+            let next =
+                blocking(move || codex_mixin::application::lifecycle::reload_for_listener(bind))
+                    .await?;
+            let effective = serving_view(next.clone());
+            if effective != served || pending_official {
+                live.apply(next).await?;
+                served = effective;
+                pending_official = false;
+                tracing::info!(%bind, "gateway state reloaded from stored configuration");
+            }
+            // Record the revision we actually read. A concurrent write gets
+            // another pass; a rejected candidate never claims to be applied.
+            metadata.config_fingerprint = stamp;
+            let saved = metadata.clone();
+            blocking(move || save_runtime_metadata(&saved)).await?;
+            observed = Some(stamp);
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = applied {
+            tracing::warn!(error = %format!("{error:#}"), "could not apply gateway configuration; keeping live state");
+        }
+    }
 }
 
 async fn sync_all_provider_models_once(
@@ -534,6 +514,7 @@ async fn sync_all_provider_models_once(
         return false;
     };
     let mut changed = false;
+    let mut official_catalog_changed = false;
     retries.retain(|id, _| providers.iter().any(|provider| provider.id == *id));
     for provider in providers {
         let id = provider.id.clone();
@@ -547,6 +528,8 @@ async fn sync_all_provider_models_once(
         match sync_provider_models(provider).await {
             Some(updated) => {
                 changed |= updated;
+                official_catalog_changed |= updated
+                    && id == crate::cli::commands::providers::official_models::OFFICIAL_PROVIDER_ID;
                 retries.remove(&id);
             }
             None => {
@@ -573,7 +556,7 @@ async fn sync_all_provider_models_once(
         }
     }
     refresh_client_models_after_change(changed).await;
-    changed
+    official_catalog_changed
 }
 
 /// Disabled providers do not take part in scheduled metadata refresh.
@@ -900,21 +883,7 @@ pub(in crate::cli) async fn start(
         .map(|provider| provider.id.clone());
     let stop_provider_model_refresh = Arc::new(AtomicBool::new(false));
     let refresh_stop = Arc::clone(&stop_provider_model_refresh);
-    let (reload_sender, mut reload_receiver) = tokio::sync::watch::channel(0_u64);
-    let served = WatchedRuntimeConfig {
-        credentials: (
-            config.gateway_api_key.clone(),
-            config.gateway_api_keys.clone(),
-            config.gateway_client_keys.clone(),
-        ),
-        plugin_providers: managed_plugin_providers(&config.providers),
-    };
-    let stop_runtime_config_watch = Arc::new(AtomicBool::new(false));
-    let runtime_config_watch_task = spawn_runtime_config_watch(
-        served,
-        Arc::clone(&stop_runtime_config_watch),
-        reload_sender.clone(),
-    );
+    let (reload_sender, reload_receiver) = tokio::sync::watch::channel(0_u64);
     let provider_model_refresh_task = tokio::spawn(async move {
         let mut retries = std::collections::HashMap::new();
         if sync_all_provider_models_once(&mut retries).await {
@@ -1019,13 +988,14 @@ pub(in crate::cli) async fn start(
         }
     });
     let pid = std::process::id();
-    save_runtime_metadata(&RuntimeMetadata {
+    let runtime = RuntimeMetadata {
         pid,
         bind: actual_bind,
         started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         config_fingerprint: config_fingerprint()?,
-    })?;
+    };
+    save_runtime_metadata(&runtime)?;
     let _runtime_guard = RuntimeMetadataGuard { pid };
     let startup_config_path = config_path.clone();
     // Catalog sync reads configuration repeatedly. On Windows each protected
@@ -1082,54 +1052,16 @@ pub(in crate::cli) async fn start(
             tracing::error!(error = %error, "startup model catalog task failed");
         }
     });
-    let mut serve_config = config;
-    let mut serve_listener = listener;
-    let result = loop {
-        match serve_on_listener(
-            serve_config.clone(),
-            serve_listener,
-            reload_receiver.clone(),
-        )
-        .await
-        {
-            Ok(ServeExit::Shutdown) => break Ok(()),
-            Ok(ServeExit::Reload) => {
-                reload_receiver.borrow_and_update();
-                // An invalid saved config keeps the previous runtime state
-                // instead of stopping the gateway.
-                let reloaded = GatewayConfig::from_stored_config();
-                serve_listener = bind_gateway_listener(actual_bind, false).await?;
-                let mut reloaded = match reloaded {
-                    Ok(reloaded) => reloaded,
-                    Err(error) => {
-                        tracing::error!(
-                            error = %format!("{error:#}"),
-                            "failed to reload stored configuration; keeping previous state"
-                        );
-                        continue;
-                    }
-                };
-                reloaded.bind = actual_bind;
-                serve_config = reloaded;
-                save_runtime_metadata(&RuntimeMetadata {
-                    pid,
-                    bind: actual_bind,
-                    started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                    config_fingerprint: config_fingerprint()?,
-                })?;
-                tracing::info!(%actual_bind, "gateway state reloaded from stored configuration");
-            }
-            Err(error) => break Err(error),
-        }
-    };
+    let result = serve_with_reloads(config.clone(), listener, async move |live| {
+        watch_runtime_config(live, config, runtime, reload_receiver).await
+    })
+    .await
+    .map(|_| ());
     refresh_task.abort();
     official_refresh_task.abort();
     startup_catalog_task.abort();
     provider_model_refresh_task.abort();
-    runtime_config_watch_task.abort();
     stop_provider_model_refresh.store(true, Ordering::Release);
-    stop_runtime_config_watch.store(true, Ordering::Release);
     match &result {
         Ok(()) => tracing::info!(pid, "gateway stopped"),
         Err(error) => tracing::error!(

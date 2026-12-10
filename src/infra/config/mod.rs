@@ -86,7 +86,7 @@ pub fn client_address(bind: SocketAddr) -> SocketAddr {
 
 pub use crate::protocol::ThinkingMode;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GatewayConfig {
     pub bind: SocketAddr,
     pub providers: Vec<ProviderDefinition>,
