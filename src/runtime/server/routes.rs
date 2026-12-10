@@ -247,7 +247,7 @@ impl LiveGateway {
         );
         let old = self.state.clone();
         let next = tokio::task::spawn_blocking(move || old.reconfigured(config)).await??;
-        self.routes.send_replace(router(next.clone()));
+        drop(self.routes.send_replace(router(next.clone())));
         // No lock or request drain: only the superseded maintenance jobs stop.
         self.state = next;
         if let Some(tasks) = self.tasks.take() {
