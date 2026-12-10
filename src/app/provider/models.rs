@@ -136,6 +136,7 @@ pub fn select_provider_models(
         } else if !context_only {
             provider.model_order = crate::provider::ModelOrder::Manual;
         }
+        let previous = provider.effective_selected_models();
         let selection = if context_only {
             provider.selected_models.clone()
         } else {
@@ -145,13 +146,20 @@ pub fn select_provider_models(
         let default_account = provider.is_default_account_binding();
         let models_to_probe =
             apply_model_selection(provider, selection, &model_contexts, &clear_model_contexts)?;
+        let retained: HashSet<_> = provider.effective_selected_models().into_iter().collect();
+        let retired = previous
+            .into_iter()
+            .filter(|model| !retained.contains(model))
+            .collect();
         if default_account && !context_only {
             crate::app::routing::disable_unavailable_routes(config)?;
         }
-        Ok(models_to_probe)
+        Ok((id, models_to_probe, retired))
     })
-    .and_then(|models_to_probe| {
-        super::invalidate_web_search_cache()?;
+    .and_then(|(id, models_to_probe, retired)| {
+        super::after_provider_commit("web search capability cache invalidation", || {
+            crate::web_search::WebSearchCapabilities::invalidate_models(&id, &retired)
+        })?;
         Ok(models_to_probe)
     })
 }
@@ -178,10 +186,8 @@ pub async fn probe_provider_models(
         .filter(|model| {
             requested_models.map_or_else(
                 || {
-                    provider
-                        .selected_models
-                        .iter()
-                        .any(|selected| selected == &model.id)
+                    provider.model_selection == ModelSelectionMode::All
+                        || provider.selects_model(&model.id)
                 },
                 |requested| requested.iter().any(|requested| requested == &model.id),
             )
@@ -235,7 +241,7 @@ pub async fn probe_provider_models(
         capabilities.annotate_provider(current);
         current.validate()
     })?;
-    super::invalidate_web_search_cache()?;
+    // A general probe does not supersede verified hosted-search evidence.
     Ok(summary)
 }
 

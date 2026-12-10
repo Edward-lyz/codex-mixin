@@ -957,10 +957,10 @@ async fn mock_messages(
         }
         MockMode::WebSearchRetry if !has_hosted_web_search => text_sse(),
         MockMode::WebSearchRetry if is_capability_probe && hosted_web_search_forced => {
-            web_search_sse()
+            common::web_search_sse()
         }
         MockMode::WebSearchRetry if hosted_web_search_forced && request_index >= 1 => {
-            web_search_sse()
+            common::web_search_sse()
         }
         MockMode::WebSearchRetry => tool_sse("web_search", json!({})),
         MockMode::ContextStatusThenText if has_tool_result => text_sse(),
@@ -1932,21 +1932,6 @@ fn text_then_tool_sse(name: &str, arguments: Value) -> String {
         json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":arguments.to_string()}}),
         json!({"type":"content_block_stop","index":1}),
         json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
-        json!({"type":"message_stop"}),
-    ]
-    .into_iter()
-    .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
-    .collect()
-}
-
-fn web_search_sse() -> String {
-    [
-        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"Claude Sonnet 5","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_123","name":"web_search","input":{}}}),
-        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"OpenAI Codex\"}"}}),
-        json!({"type":"content_block_stop","index":1}),
-        json!({"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_123","content":[{"type":"web_search_result","title":"Codex","url":"https://openai.com/codex"}]}}),
-        json!({"type":"content_block_stop","index":2}),
         json!({"type":"message_stop"}),
     ]
     .into_iter()

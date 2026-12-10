@@ -2067,7 +2067,7 @@ function modelRows(provider) {
   };
   for (const model of provider.cached_models || []) push(typeof model === "string" ? { id: model } : model, {});
   for (const id of unavailable) push({ id, description: t("该已选模型不在当前模型列表中") }, { unavailable: true });
-  for (const id of draft.manual) push({ id, manually_added: true, description: t("用户手动指定；能力将由后台自动补齐") }, { manual: true });
+  for (const id of draft.manual) push({ id, manually_added: true, description: t("用户手动指定；未声明的能力需手动探测，可能计费") }, { manual: true });
   return rows;
 }
 
@@ -2203,7 +2203,7 @@ function modelsTab(provider) {
           render({ animate: false });
         };
         input.addEventListener("keydown", (event) => event.key === "Enter" && add());
-        return h("div", { class: "svc-manual" }, input, h("button", { class: "btn btn-sm", type: "button", text: t("添加并选中"), onclick: add }), h("span", { class: "card-note", text: t("能力将由后台自动补齐") }), h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": t("收起手动添加"), text: "\u00d7", onclick: () => { svc.manualOpen = false; render({ animate: false }); } }));
+        return h("div", { class: "svc-manual" }, input, h("button", { class: "btn btn-sm", type: "button", text: t("添加并选中"), onclick: add }), h("span", { class: "card-note", text: t("未声明的能力需手动探测，可能计费") }), h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": t("收起手动添加"), text: "\u00d7", onclick: () => { svc.manualOpen = false; render({ animate: false }); } }));
       })()
     : null;
 

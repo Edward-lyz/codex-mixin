@@ -184,20 +184,42 @@ fn spawn_search_catalog_refresh(state: &AppState) -> Option<tokio::task::JoinHan
     let state = state.clone();
     state.config.enable_web_search_tool.then(|| {
         tokio::spawn(async move {
-            match state.fetch_models().await {
-                Ok(models) => {
-                    if let Err(error) = state.refresh_web_search_catalog(&models) {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "web search catalog refresh failed"
-                        );
+            let mut observed = None;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let stamp = match state.web_search_capabilities.disk_stamp().await {
+                    Ok(stamp) => stamp,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not stat web search evidence");
+                        continue;
                     }
+                };
+                if observed.as_ref() == Some(&stamp) {
+                    continue;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "failed to load models for web search catalog"
-                    );
+                let current = state.clone();
+                // Replace only shared evidence; do not restart the server, reopen
+                // sessions, rerun discovery or write the file being watched.
+                let result = tokio::task::spawn_blocking(move || {
+                    let models = current.catalog.provider_models()?;
+                    current.web_search_capabilities.reload_catalog(
+                        &current.config,
+                        &models,
+                        &current.providers,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {
+                        state.catalog.invalidate_response_cache().await;
+                        observed = Some(stamp);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not reload web search evidence")
+                    }
+                    Err(error) => tracing::warn!(%error, "web search evidence task failed"),
                 }
             }
         })

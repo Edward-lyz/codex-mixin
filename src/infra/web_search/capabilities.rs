@@ -1,5 +1,7 @@
 use super::probe::{fetch_release_reference, probe_model};
-use super::storage::{default_capability_path, unix_seconds};
+use super::storage::{
+    cache_lock, default_capability_path, read_snapshot, unix_seconds, write_snapshot,
+};
 use super::types::*;
 use super::*;
 
@@ -9,8 +11,63 @@ impl WebSearchCapabilities {
         if !path.exists() {
             return Ok(false);
         }
-        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-        Ok(true)
+        let _lock = cache_lock(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+
+    pub(crate) fn invalidate_models(
+        provider: &str,
+        upstream_models: &HashSet<String>,
+    ) -> anyhow::Result<()> {
+        let path = default_capability_path();
+        if upstream_models.is_empty() || !path.exists() {
+            return Ok(());
+        }
+        let _lock = cache_lock(&path)?;
+        let Some(mut snapshot) = read_snapshot(&path)? else {
+            return Ok(());
+        };
+        let before = snapshot.models.len();
+        snapshot.models.retain(|_, model| {
+            model.provider_id != provider || !upstream_models.contains(&model.upstream_model)
+        });
+        if snapshot.models.len() != before {
+            write_snapshot(&path, &snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn disk_stamp(&self) -> anyhow::Result<Option<(SystemTime, u64)>> {
+        match tokio::fs::metadata(self.path.as_ref()).await {
+            Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn reload_catalog(
+        &self,
+        config: &GatewayConfig,
+        raw_models: &[ModelInfo],
+        providers: &ProviderRegistry,
+    ) -> anyhow::Result<()> {
+        let fresh = Self::load(self.path.as_ref().clone(), config)?;
+        fresh.refresh_catalog(raw_models, providers)?;
+        let next = std::mem::take(
+            &mut *fresh
+                .models
+                .write()
+                .map_err(|_| anyhow::anyhow!("web search cache poisoned"))?,
+        );
+        *self
+            .models
+            .write()
+            .map_err(|_| anyhow::anyhow!("web search cache poisoned"))? = next;
+        Ok(())
     }
 
     pub fn from_default_path(config: &GatewayConfig) -> anyhow::Result<Self> {
@@ -19,39 +76,28 @@ impl WebSearchCapabilities {
 
     pub fn load(path: PathBuf, config: &GatewayConfig) -> anyhow::Result<Self> {
         let upstream = UpstreamIdentity::from_config(config);
-        let mut models = if path.exists() {
-            let raw =
-                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let raw_value: Value =
-                serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-            let cached_version = raw_value
-                .get("version")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            if cached_version != CAPABILITY_FILE_VERSION {
-                tracing::info!(
-                    path = %path.display(),
-                    cached_version,
-                    current_version = CAPABILITY_FILE_VERSION,
-                    "discarding incompatible web search capability cache"
-                );
-                BTreeMap::new()
-            } else {
-                let snapshot: CapabilitySnapshot = serde_json::from_value(raw_value)
-                    .with_context(|| format!("parse {}", path.display()))?;
-                if snapshot.upstream == upstream {
-                    snapshot.models
-                } else {
-                    BTreeMap::new()
-                }
-            }
-        } else {
-            BTreeMap::new()
-        };
+        let mut models = read_snapshot(&path)?
+            .filter(|snapshot| snapshot.upstream == upstream)
+            .map(|snapshot| snapshot.models)
+            .unwrap_or_default();
         // Older probes stored an inconclusive observation as a negative verdict.
-        models.retain(|_, capability| capability.evidence != "no_search_evidence");
+        models.retain(|_, capability| {
+            !matches!(
+                capability.evidence.as_str(),
+                "no_search_evidence"
+                    | "upstream_rejected_tool_http_400"
+                    | "upstream_rejected_tool_http_422"
+                    | "resolved capability metadata"
+                    | "provider_catalog"
+            )
+        });
         let resolved_at = unix_seconds()?;
-        for provider in config.providers.iter().filter(|provider| provider.enabled) {
+        for provider in config
+            .providers
+            .iter()
+            .chain(config.default_openai_provider())
+            .filter(|provider| provider.enabled)
+        {
             let selected: HashSet<_> = provider
                 .selected_models
                 .iter()
@@ -162,14 +208,12 @@ impl WebSearchCapabilities {
             .iter()
             .filter_map(|model| Some((model.id.as_str(), model.supports_web_search?)))
             .collect::<std::collections::HashMap<_, _>>();
-        let changed = {
+        {
             let mut capabilities = self
                 .models
                 .write()
                 .expect("web search capability lock poisoned");
-            let previous_len = capabilities.len();
             capabilities.retain(|model, _| current_models.contains(model));
-            let mut changed = capabilities.len() != previous_len;
             // A catalog-declared capability is recorded as-is, without a probe.
             for (model, provider, upstream_model) in model_targets {
                 let Some(&supported) = declared_support.get(model.as_str()) else {
@@ -194,12 +238,7 @@ impl WebSearchCapabilities {
                         probed_at: now,
                     },
                 );
-                changed = true;
             }
-            changed
-        };
-        if changed {
-            self.save()?;
         }
         Ok(current_models)
     }
@@ -257,6 +296,7 @@ impl WebSearchCapabilities {
                     );
                 }
             }
+            self.save_results(&probe_results)?;
             {
                 let mut capabilities = self
                     .models
@@ -266,7 +306,6 @@ impl WebSearchCapabilities {
                     capabilities.insert(capability.model.clone(), capability);
                 }
             }
-            self.save()?;
         }
 
         self.annotate_models(models);
@@ -294,39 +333,19 @@ impl WebSearchCapabilities {
         })
     }
 
-    pub(super) fn save(&self) -> anyhow::Result<()> {
-        let snapshot = CapabilitySnapshot {
-            version: CAPABILITY_FILE_VERSION,
-            upstream: self.upstream.clone(),
-            models: self
-                .models
-                .read()
-                .expect("web search capability lock poisoned")
-                .clone(),
-        };
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    fn save_results(&self, results: &[ModelWebSearchCapability]) -> anyhow::Result<()> {
+        let _lock = cache_lock(self.path.as_ref())?;
+        let mut snapshot = read_snapshot(self.path.as_ref())?
+            .filter(|snapshot| snapshot.upstream == self.upstream)
+            .unwrap_or_else(|| CapabilitySnapshot {
+                version: CAPABILITY_FILE_VERSION,
+                upstream: self.upstream.clone(),
+                models: BTreeMap::new(),
+            });
+        for result in results {
+            snapshot.models.insert(result.model.clone(), result.clone());
         }
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("web-search-capabilities.json");
-        let temporary_path = self
-            .path
-            .with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .with_context(|| format!("open {}", temporary_path.display()))?;
-        crate::platform::set_owner_only_mode_on(&file)?;
-        file.write_all(&serde_json::to_vec_pretty(&snapshot)?)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary_path, self.path.as_ref())
-            .with_context(|| format!("replace {}", self.path.display()))
+        write_snapshot(self.path.as_ref(), &snapshot)
     }
 }
 
