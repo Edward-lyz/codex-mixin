@@ -2004,6 +2004,103 @@ async fn custom_image_tool_calls_configured_upstream_generation_endpoint() {
     assert_eq!(requests[1]["prompt"], "draw a blue square");
 }
 
+/// A request can produce its tool continuation *after* publication. It is
+/// usable against the same owner but never forwarded to a reassigned endpoint.
+#[tokio::test]
+async fn late_image_continuation_keeps_only_its_unchanged_owner() {
+    use codex_mixin::server::{ServeExit, serve_with_reloads};
+    use tokio::sync::{Notify, mpsc, oneshot};
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let owner = MockState {
+        mode: MockMode::ImageTool,
+        requests: Default::default(),
+    };
+    let upstream = Router::new()
+        .route(
+            "/v1/messages",
+            post({
+                let (arrived, release) = (arrived.clone(), release.clone());
+                move |state, headers, body| {
+                    let (arrived, release) = (arrived.clone(), release.clone());
+                    async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        mock_messages(state, headers, body).await
+                    }
+                }
+            }),
+        )
+        .route("/v1/images/generations", post(mock_image_generations))
+        .with_state(owner);
+    let mut config = test_config(spawn_router(upstream).await);
+    config.providers[0].preset_id = Some("baidu-oneapi".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.bind = listener.local_addr().unwrap();
+    let base = format!("http://{}", config.bind);
+    let (changes, mut rx) = mpsc::channel::<(GatewayConfig, oneshot::Sender<()>)>(1);
+    let initial = config.clone();
+    let server = tokio::spawn(async move {
+        serve_with_reloads(initial, listener, async move |live| {
+            while let Some((revision, done)) = rx.recv().await {
+                live.apply(revision).await.unwrap();
+                done.send(()).unwrap();
+            }
+            ServeExit::Shutdown
+        })
+        .await
+        .unwrap();
+    });
+    let publish = |revision| {
+        let tx = changes.clone();
+        async move {
+            let (done, ack) = oneshot::channel();
+            tx.send((revision, done)).await.unwrap();
+            ack.await.unwrap();
+        }
+    };
+    let client = reqwest::Client::new();
+    let request = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&image_tool_request());
+    let old = tokio::spawn(async move {
+        request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+        .await
+        .unwrap();
+    config.default_max_tokens += 1;
+    publish(config.clone()).await;
+    release.notify_one();
+    let args = image_tool_arguments(&old.await.unwrap());
+    let image = || {
+        client
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"prompt":args["prompt"],"model":"gpt-image-2"}))
+            .send()
+    };
+    assert_eq!(image().await.unwrap().status(), StatusCode::OK);
+    let (replacement, records) = spawn_mock_upstream(MockMode::ImageTool).await;
+    config.providers[0].base_url = replacement;
+    publish(config).await;
+    let expired = image().await.unwrap();
+    assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+    assert!(expired.text().await.unwrap().contains("unknown or expired"));
+    assert!(records.lock().unwrap().is_empty());
+    drop(changes);
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn openai_chat_image_tool_calls_configured_upstream_generation_endpoint() {
     let (upstream_url, requests) = spawn_mock_openai_image_chat().await;

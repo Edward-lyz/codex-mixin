@@ -332,6 +332,21 @@ pub struct QuotaWarmupPolicy {
 pub const MIN_MODEL_REFRESH_INTERVAL_SECONDS: u64 = 30;
 
 impl ProviderDefinition {
+    /// Discovery scheduling and the standalone report hook read these from
+    /// storage. Neither changes how the gateway executes a request.
+    pub fn clear_non_serving_metadata(&mut self) {
+        self.models_refreshed_at_ms = None;
+        self.request_policy.data_report_client_token = None;
+    }
+
+    pub(crate) fn same_serving_definition(&self, other: &Self) -> bool {
+        let mut first = self.clone();
+        let mut second = other.clone();
+        first.clear_non_serving_metadata();
+        second.clear_non_serving_metadata();
+        first == second
+    }
+
     /// OAuth credential file Mixin owns and may delete with this instance.
     ///
     /// A bound main or external Codex login always returns `None`: removing the

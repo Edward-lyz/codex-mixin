@@ -460,14 +460,33 @@ async fn daemon_upgrade_keeps_bind_mode() {
         let mut stored = load_stored_config_from_path(&config_path).unwrap().unwrap();
         stored.gateway_bind = Some(old_bind.clone());
         save_stored_config_to_path(&config_path, &stored).unwrap();
+        // An unspecified bind does not itself replace a healthy explicitly
+        // chosen out-of-range port (including a pending same-bind file write).
+        let kept = daemon_control(root, &["start", "--daemon"]).await;
+        assert!(
+            kept.status.success(),
+            "{}",
+            String::from_utf8_lossy(&kept.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&runtime_path).unwrap()).unwrap()["pid"],
+            runtime["pid"]
+        );
         match reason {
             Replacement::Outdated => {
                 runtime["version"] = serde_json::json!("0.0.0");
                 fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
             }
-            Replacement::ConfigChanged => {}
+            Replacement::ConfigChanged | Replacement::ForegroundChanged => {
+                // A real endpoint change still requires listener replacement.
+                // An automatic start must allocate, not pin this sentinel.
+                stored.gateway_bind = Some("127.0.0.1:0".into());
+                save_stored_config_to_path(&config_path, &stored).unwrap();
+                if matches!(reason, Replacement::ForegroundChanged) {
+                    fs::remove_file(root.join("daemon.json")).unwrap();
+                }
+            }
             Replacement::MissingRuntime => fs::remove_file(&runtime_path).unwrap(),
-            Replacement::ForegroundChanged => fs::remove_file(root.join("daemon.json")).unwrap(),
         }
         let codex_config = codex_home.join("config.toml");
         fs::write(&codex_config, format!(
@@ -840,10 +859,26 @@ async fn only_effective_same_bind_edits_publish_a_new_gateway() {
         id: "before".into(),
         ..Default::default()
     }];
+    let (warm_url, sends) = spawn_quota_warmup_upstream().await;
+    let mut warm = ProviderPreset::Custom.create("warm", "fixture-key");
+    warm.base_url = warm_url;
+    warm.protocol = codex_mixin::provider::ProviderProtocol::OpenAiResponses;
+    warm.api_path = "/v1/responses".into();
+    warm.model_source = ProviderModelSource::Static;
+    warm.selected_models = vec!["keep".into()];
+    warm.cached_models = vec![ProviderModel {
+        id: "keep".into(),
+        ..Default::default()
+    }];
+    warm.cache_warmup = Some(codex_mixin::provider::CacheWarmupPolicy {
+        enabled: true,
+        interval_seconds: 240,
+        max_duration_seconds: 1200,
+    });
     save_stored_config_to_path(
         &path,
         &StoredGatewayConfig {
-            providers: vec![provider],
+            providers: vec![provider, warm],
             gateway_api_key: Some("fixture-gateway-key".into()),
             ..Default::default()
         },
@@ -881,6 +916,44 @@ async fn only_effective_same_bind_edits_publish_a_new_gateway() {
             .map(|v| v["id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
+    let warm_target = || async {
+        let status: Value = client
+            .get(format!("http://{address}/v1/warmup"))
+            .bearer_auth("fixture-gateway-key")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        status["cache"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["provider_id"] == "warm")
+            .cloned()
+    };
+    let requested = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth("fixture-gateway-key")
+        .header("session-id", "warm-fixture")
+        .json(&json!({"model":"keep-warm","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(requested.contains("response.completed"), "{requested}");
+    let armed = warm_target()
+        .await
+        .expect("explicit real request arms its configured timer");
+    assert!(armed["stored_bytes"].as_u64().unwrap() > 0);
+    assert!(armed["next_due_at_ms"].is_number());
     let applied = || async {
         let stamp = fs::metadata(&path)
             .unwrap()
@@ -940,7 +1013,19 @@ async fn only_effective_same_bind_edits_publish_a_new_gateway() {
         stored.providers[0].cached_models[0].id = id.into();
         save_stored_config_to_path(&path, &stored).unwrap();
         applied().await;
-        assert_eq!(models().await, vec![format!("{id}-fixture")]);
+        let ids = models().await;
+        assert!(
+            ids.contains(&format!("{id}-fixture")) && !ids.contains(&"before-fixture".to_owned())
+        );
+        let pending = warm_target()
+            .await
+            .expect("unrelated provider edit lost the opt-in cache timer");
+        assert_eq!(
+            pending["last_real_request_at_ms"],
+            armed["last_real_request_at_ms"]
+        );
+        assert_eq!(pending["stored_bytes"], armed["stored_bytes"]);
+        assert!(pending["next_due_at_ms"].is_number());
     }
     assert_eq!(
         fs::read_to_string(log)
@@ -948,6 +1033,18 @@ async fn only_effective_same_bind_edits_publish_a_new_gateway() {
             .matches("gateway state reloaded")
             .count(),
         2
+    );
+    stored.providers[1].cache_warmup = None;
+    save_stored_config_to_path(&path, &stored).unwrap();
+    applied().await;
+    assert!(
+        warm_target().await.is_none(),
+        "obsolete replay must not survive a policy change"
+    );
+    assert_eq!(
+        sends.lock().unwrap().len(),
+        1,
+        "only the explicit request reached the upstream"
     );
 }
 

@@ -419,16 +419,15 @@ struct ProviderModelRefreshTarget {
     is_agy: bool,
 }
 
-/// Discovery freshness is persisted for scheduling and diagnostics. Only the
-/// comparison copy omits it: downstream policy and the published model list
-/// still include all effective provider fields.
+/// Only the comparison copy excludes metadata used by the discovery scheduler
+/// or standalone report hook. The stored revision retains those fields.
 fn serving_view(mut config: GatewayConfig) -> GatewayConfig {
     for provider in config
         .providers
         .iter_mut()
         .chain(config.default_openai_provider.as_mut())
     {
-        provider.models_refreshed_at_ms = None;
+        provider.clear_non_serving_metadata();
     }
     config
 }

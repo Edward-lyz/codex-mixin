@@ -49,7 +49,6 @@ pub(crate) fn start_daemon(
             runtime.as_ref().expect("live runtime metadata").pid
         );
     }
-    let initial_config_fingerprint = config_fingerprint()?;
     let requested_log_file = log_file.clone().unwrap_or_else(default_log_file_path);
     if runtime_running {
         let runtime = runtime.as_ref().expect("live runtime metadata");
@@ -72,7 +71,6 @@ pub(crate) fn start_daemon(
                 daemon,
                 requested_bind,
                 &requested_log_file,
-                initial_config_fingerprint,
             ) {
                 if !quiet {
                     println!(
@@ -94,9 +92,8 @@ pub(crate) fn start_daemon(
             let requested_bind = bind.unwrap_or(config.bind);
             let needs_replacement =
                 replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION")).is_some()
-                    || requested_bind != runtime.bind
-                    || log_file.is_some()
-                    || runtime.config_fingerprint != initial_config_fingerprint;
+                    || runtime.bind != requested_bind
+                    || log_file.is_some();
             if needs_replacement {
                 if !quiet {
                     println!(
@@ -193,12 +190,10 @@ pub(crate) fn running_daemon_needs_replacement(
     daemon: &DaemonMetadata,
     requested_bind: SocketAddr,
     requested_log_file: &Path,
-    config_fingerprint: Option<u64>,
 ) -> bool {
     replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION")).is_some()
         || requested_bind != runtime.bind
         || requested_log_file != daemon.log_file
-        || runtime.config_fingerprint != config_fingerprint
 }
 
 pub(crate) fn stop(force: bool) -> anyhow::Result<()> {

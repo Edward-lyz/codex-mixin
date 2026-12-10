@@ -19,6 +19,23 @@ pub(crate) struct OutputLimitMemory {
 }
 
 impl OutputLimitMemory {
+    pub(super) fn for_unchanged_providers(
+        &self,
+        unchanged: &std::collections::HashSet<String>,
+    ) -> Self {
+        let limits = self
+            .limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((provider, _), _)| unchanged.contains(provider))
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        Self {
+            limits: Mutex::new(limits),
+        }
+    }
+
     /// Default `max_tokens` for a provider model: the learned ceiling when it
     /// is lower than the resolved model capability or unknown-model default.
     pub(crate) fn default_for(&self, provider_id: &str, model: &str, configured: u64) -> u64 {

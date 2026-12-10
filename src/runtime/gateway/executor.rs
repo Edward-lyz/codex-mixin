@@ -73,26 +73,52 @@ impl GatewayExecutor {
         image_routes: ImageRouteRegistry,
         context: Option<Arc<ContextEngine>>,
         plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
+        previous: Option<(&Self, &std::collections::HashSet<String>)>,
     ) -> Self {
-        let warmup = Arc::new(super::warmup::WarmupManager::new(
+        let mut warmup = super::warmup::WarmupManager::new(
             Arc::clone(&config),
             Arc::clone(&providers),
             Arc::clone(&upstream),
             Arc::clone(&cache_shapes),
-        ));
+        );
+        if let Some((old, owners)) = previous {
+            warmup.inherit_compatible_targets(&old.warmup, owners);
+        }
         let catalog = Arc::new(crate::catalog::CatalogService::new(
             Arc::clone(&config),
             Arc::clone(&providers),
             web_search_capabilities.clone(),
         ));
+        let preserve_routes = previous.is_some_and(|(old, owners)| {
+            old.config.failover_routes == config.failover_routes
+                && config
+                    .failover_routes
+                    .iter()
+                    .flat_map(crate::config::FailoverRoute::models)
+                    .all(|model| {
+                        providers
+                            .resolve_known(model)
+                            .zip(old.providers.resolve_known(model))
+                            .is_some_and(|(new, prior)| {
+                                new.provider.id() == prior.provider.id()
+                                    && new.upstream_model_id == prior.upstream_model_id
+                                    && owners.contains(new.provider.id())
+                            })
+                    })
+        });
         Self {
             config,
             providers,
             upstream,
             cache_shapes,
-            warmup,
-            output_limits: Arc::default(),
-            recent_fallbacks: Arc::default(),
+            warmup: Arc::new(warmup),
+            output_limits: previous
+                .map(|(old, owners)| Arc::new(old.output_limits.for_unchanged_providers(owners)))
+                .unwrap_or_default(),
+            recent_fallbacks: previous
+                .filter(|_| preserve_routes)
+                .map(|(old, _)| old.recent_fallbacks.clone())
+                .unwrap_or_default(),
             web_search_capabilities,
             image_routes,
             context,
