@@ -17,7 +17,6 @@ use codex_mixin::platform::{
     remove_startup_service, show_notification, start_startup_service, startup_service_status,
     stop_startup_service,
 };
-use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{ProviderDefinition, ProviderModelSource};
 use codex_mixin::server::{ServeExit, serve_on_listener};
 use codex_mixin::web_search::WebSearchCapabilities;
@@ -573,26 +572,11 @@ async fn sync_all_provider_models_once(
             }
         }
     }
-    probe_all_missing_selected_models().await;
     refresh_client_models_after_change(changed).await;
     changed
 }
 
-async fn probe_all_missing_selected_models() {
-    let Ok(Ok(config)) = tokio::task::spawn_blocking(GatewayConfig::from_stored_config).await
-    else {
-        return;
-    };
-    // Probes send real completions, so a disabled provider never spends the
-    // user's balance in the background.
-    for provider in config.providers.iter().filter(|provider| provider.enabled) {
-        probe_missing_selected_models(&provider.id).await;
-    }
-}
-
-/// Providers the background loop refreshes. Disabled providers are skipped
-/// entirely: refreshing would auto-select new models and probe them with
-/// paid requests against an account the user switched off.
+/// Disabled providers do not take part in scheduled metadata refresh.
 fn model_refresh_targets(
     providers: &[codex_mixin::provider::ProviderDefinition],
 ) -> Vec<ProviderModelRefreshTarget> {
@@ -720,9 +704,6 @@ async fn sync_provider_models(provider: ProviderModelRefreshTarget) -> Option<bo
             return None;
         }
     };
-    if provider_id != crate::cli::commands::providers::official_models::OFFICIAL_PROVIDER_ID {
-        probe_auto_selected_models(&provider_id, &changes).await;
-    }
     Some(finish_model_refresh(provider, provider_id, changes).await)
 }
 
@@ -752,93 +733,6 @@ async fn finish_model_refresh(
         notify_model_changes(provider_id, provider.display_name, changes).await;
     }
     true
-}
-
-#[allow(clippy::cognitive_complexity)]
-async fn probe_missing_selected_models(provider_id: &str) {
-    let owned_provider_id = provider_id.to_owned();
-    let model_ids = match tokio::task::spawn_blocking(move || -> Option<Vec<String>> {
-        let config = match GatewayConfig::from_stored_config() {
-            Ok(config) => config,
-            Err(error) => {
-                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not load config");
-                return None;
-            }
-        };
-        let provider = config
-            .providers
-            .iter()
-            .find(|provider| provider.id == owned_provider_id)?;
-        // AGY discovery is read-only; capability checks require an explicit command.
-        if provider.preset_id.as_deref() == Some("agy") {
-            return None;
-        }
-        let capabilities = match ProviderCapabilities::from_default_path(&config.providers) {
-            Ok(capabilities) => capabilities,
-            Err(error) => {
-                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not load cache");
-                return None;
-            }
-        };
-        let models = provider
-            .cached_models
-            .iter()
-            .filter(|model| {
-                provider
-                    .selected_models
-                    .iter()
-                    .any(|selected| selected == &model.id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        match capabilities.models_needing_probe(provider, &models) {
-            Ok(model_ids) => Some(model_ids),
-            Err(error) => {
-                tracing::warn!(provider_id = %owned_provider_id, error = %format!("{error:#}"), "automatic capability probe could not inspect cache");
-                None
-            }
-        }
-    })
-    .await
-    {
-        Ok(Some(model_ids)) => model_ids,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(provider_id, error = %error, "automatic capability probe lookup task failed");
-            return;
-        }
-    };
-    if model_ids.is_empty() {
-        return;
-    }
-    if let Err(error) =
-        crate::cli::commands::providers::probe_new_models(provider_id, &model_ids, false).await
-    {
-        tracing::warn!(provider_id, models = model_ids.join(","), error = %format!("{error:#}"), "automatic capability probe failed");
-    }
-}
-
-async fn probe_auto_selected_models(
-    provider_id: &str,
-    changes: &codex_mixin::provider::ModelDiscoveryChanges,
-) {
-    if changes.auto_selected.is_empty() {
-        return;
-    }
-    if let Err(error) = crate::cli::commands::providers::probe_new_models(
-        provider_id,
-        &changes.auto_selected,
-        false,
-    )
-    .await
-    {
-        tracing::warn!(
-            provider_id,
-            models = changes.auto_selected.join(","),
-            error = %format!("{error:#}"),
-            "automatic capability probe failed"
-        );
-    }
 }
 
 async fn notify_model_changes(

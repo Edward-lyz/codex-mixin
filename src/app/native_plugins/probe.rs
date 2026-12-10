@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -75,11 +75,18 @@ pub async fn run_probe(
             )
         })?;
     let plugin_root = root()?;
-    let (used_today, max_daily) = consume_probe_budget(
-        &plugin_root,
-        &plugin.manifest.id,
-        probe_cap.max_daily_probes,
-    )?;
+    let v2 = plugin.manifest.schema_version == 2;
+    let (used_today, max_daily) = {
+        let _active = plugin.effect_guard(&plugin_root)?;
+        if v2 {
+            plugin.activation()?.permits("probe.active@1")?;
+        }
+        consume_probe_budget(
+            &plugin_root,
+            &plugin.manifest.id,
+            probe_cap.max_daily_probes,
+        )?
+    };
 
     let stored = load_stored_config()?.unwrap_or_default();
     let registry = ProviderRegistry::new(crate::application::provider::runtime_providers(
@@ -94,12 +101,12 @@ pub async fn run_probe(
             &plugin_root,
             plugin,
             "probe.plan",
-            json!({
+            if v2{json!({"target":{"provider_id":provider_id,"model_id":model_id},"budget":{"used":used_today,"limit":max_daily}})}else{json!({
                 "provider_id": provider_id,
                 "model_id": model_id,
                 "budget_used": used_today,
                 "budget_limit": max_daily,
-            }),
+            })},
         )
         .await?;
     let plan: ProbePlanResponse =
@@ -110,10 +117,12 @@ pub async fn run_probe(
     );
 
     let client = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(PROBE_HTTP_TIMEOUT)
         .build()?;
     let mut observations = Vec::with_capacity(plan.challenges.len());
     for challenge in plan.challenges {
+        plugin.check_current(&plugin_root)?;
         let obs = execute_challenge(&plugin_root, &client, provider, model_id, &challenge).await;
         observations.push(obs);
     }
@@ -124,7 +133,9 @@ pub async fn run_probe(
             &plugin_root,
             plugin,
             "probe.analyze",
-            json!({
+            if v2{let scoped=existing_health.iter().filter(|h|h.plugin_id==plugin.manifest.id && h.provider_id==provider_id && h.model_id==model_id).collect::<Vec<_>>();
+                json!({"target":{"provider_id":provider_id,"model_id":model_id},"observations":observations,"scoped_health":scoped})}
+            else{json!({
                 "provider_id": provider_id,
                 "model_id": model_id,
                 "timestamp_ms": now_ms(),
@@ -132,9 +143,39 @@ pub async fn run_probe(
                 "budget_limit": max_daily,
                 "observations": observations,
                 "existing_health": existing_health,
-            }),
+            })},
         )
         .await?;
+    if v2 {
+        let summary = analyze_raw["summary"]
+            .as_str()
+            .filter(|s| s.len() <= 4096)
+            .context("invalid probe summary")?
+            .to_owned();
+        let mut updates = vec![];
+        if let Some(value) = analyze_raw
+            .get("health_suggestion")
+            .filter(|v| !v.is_null())
+        {
+            let s: crate::plugin::negotiation::HealthSuggestion =
+                serde_json::from_value(value.clone())?;
+            let record = s
+                .bind(&plugin.manifest.id, provider_id, model_id, now_ms())
+                .context("invalid probe health suggestion")?;
+            let _active = plugin.effect_guard(&plugin_root)?;
+            updates.push(record);
+            upsert_health_records(&plugin_root, &updates)?;
+        }
+        return Ok(ActionExecutionResult {
+            plugin_id: plugin.manifest.id.clone(),
+            action_id: "probe".into(),
+            message: summary,
+            ok: true,
+            view: None,
+            data: None,
+            health_updates: updates,
+        });
+    }
     let mut result: ActionExecutionResult =
         serde_json::from_value(analyze_raw).context("parse probe.analyze response")?;
     result.plugin_id = plugin.manifest.id.clone();
@@ -164,22 +205,14 @@ async fn execute_challenge(
         let next_path = format!("{stripped}:generateContent");
         url.set_path(&next_path);
     }
-    let (url, custom_headers, body_patch) =
-        match prepare_probe_auth(plugin_root, provider, model_id, url).await {
+    let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
+    let (url, custom_headers) =
+        match prepare_probe_auth(plugin_root, provider, model_id, url, &mut body).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 return failed_observation(&challenge.id, started, None, error.to_string());
             }
         };
-
-    let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
-    if let Some(patch) = body_patch.as_ref().and_then(Value::as_object)
-        && let Some(target) = body.as_object_mut()
-    {
-        for (k, v) in patch {
-            target.insert(k.clone(), v.clone());
-        }
-    }
 
     let mut request = client.post(url).json(&body);
     request = match custom_headers {
@@ -230,13 +263,10 @@ async fn prepare_probe_auth(
     provider: &ProviderRuntime,
     model_id: &str,
     default_url: reqwest::Url,
-) -> anyhow::Result<(
-    reqwest::Url,
-    Option<reqwest::header::HeaderMap>,
-    Option<Value>,
-)> {
+    body: &mut Value,
+) -> anyhow::Result<(reqwest::Url, Option<reqwest::header::HeaderMap>)> {
     if !is_native_plugin_provider(provider.definition()) {
-        return Ok((default_url, None, None));
+        return Ok((default_url, None));
     }
     let plugin_id = provider
         .definition()
@@ -259,19 +289,13 @@ async fn prepare_probe_auth(
         .await?;
     let prepared: crate::plugin::PreparedUpstreamRequest =
         serde_json::from_value(raw).context("parse provider.prepare_request")?;
-    let target_url = match prepared.url.as_deref() {
-        Some(url_str) if !url_str.trim().is_empty() => reqwest::Url::parse(url_str.trim())?,
-        _ => default_url,
-    };
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (k, v) in prepared.headers {
-        let name = reqwest::header::HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|_| anyhow!("invalid plugin header name: {k}"))?;
-        let val = reqwest::header::HeaderValue::from_str(&v)
-            .map_err(|_| anyhow!("invalid plugin header value for {k}"))?;
-        headers.insert(name, val);
-    }
-    Ok((target_url, Some(headers), prepared.body_patch))
+    let (url, headers) = crate::upstream::resolve_native_plugin_request(
+        &default_url,
+        &prepared,
+        &provider.definition().request_policy,
+        body,
+    )?;
+    Ok((url, Some(headers)))
 }
 
 fn build_probe_body(

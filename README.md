@@ -5,8 +5,8 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>让官方 Codex 和 52 款 Coding Agent 用上任何模型，并接入 CrommaCode 编排客户端</b><br>
-  Rust 编写的本地模型网关 · 多协议转换 · 智能路由 · 极低开销 · 零遥测
+  <b>轻量全能的高颜值本地 AI 网关 —— 让官方 Codex 与 52 款 Coding Agent 用上任何模型，原生支持插件扩展</b><br>
+  Rust 单核驱动 · 6.6 MiB 空闲内存 · 四协议互转 · 可视化路由与融合 · 原生插件 · 零遥测
 </p>
 
 <p align="center">
@@ -15,37 +15,39 @@
 
 <p align="center">
   <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Edward-lyz/codex-mixin?color=blue&label=version"></a>
-  <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey"></a>
+  <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-lightgrey"></a>
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#界面">界面</a> ·
+  <a href="#快速安装">快速安装</a> ·
+  <a href="#原生插件">原生插件</a> ·
+  <a href="#界面预览">界面预览</a> ·
   <a href="#供应商与-agent">供应商与 Agent</a> ·
   <a href="#资源占用">资源占用</a> ·
   <a href="#文档与许可">文档与许可</a>
 </p>
 
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin 路由页的故障转移配置，显示入口模型与备用顺序"></a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin 路由页的故障转移流程图，展示入口模型与备用顺序"></a>
 </p>
 
 ---
 
 ## 核心亮点
 
-- **官方 Codex 无损共存**：以「官方账号模式」接入后，自定义模型直接并入官方模型选择器，与 GPT 并列；ChatGPT 登录、历史会话、移动端远程任务和语音照常可用，断开即恢复官方默认配置。
-- **Claude Code 与 AGY 原生会话桥接**：反代 Claude Code 与 Google Antigravity（AGY）时，先构造完整的真实会话历史（含消息、系统指令与工具调用记录），再通过官方 CLI `--resume` 恢复会话并直接模拟终端交互（PTY／ConPTY）获取输出，与原生客户端行为一致，避免计费异常与风控异常。
-- **四协议本地互转**：在 OpenAI Responses、Chat Completions、Anthropic Messages 与 Gemini 之间转换请求和流式响应（含思考内容与工具调用）。macOS、Windows、Linux 桌面端（GPUI）、Web 面板与 CLI 共用同一套 Rust 网关核心。
-- **可视化模型路由与融合**：每条路由对外暴露为 `auto/<名称>` 模型，支持三端流程图编辑与 `codex-mixin route`：
-  - **故障转移**：原模型输出前报错（含额度用尽）或 30 秒无输出时，按顺序切换 1–4 个备用模型；
-  - **多模型融合**：1–8 个模型并行作答，裁判模型评审，最终模型修改并回复；
-  - **定时路由**：按本地时间分 1–24 个时段路由到不同模型。[详见模型路由 →](docs/model-routing.md)
-- **Mixin 插件扩展模型供应商**：在控制台「插件」页从官方市场安装 Mixin 原生插件（如 `workbuddy-proxy`），即可接入新服务商，并附带额度卡片、模型健康观测与流式脱敏守护。声明式插件与被动的模型指纹遥测均在进程内原生运行；Node.js 插件优先复用系统 Node.js 18+，本机未安装时在首次安装或运行插件时自动按需下载经 SHA-256 校验的 Node.js LTS 单文件，安装包本身保持轻量。同步后的模型可加入路由、计入用量并分发给已接入的 Agent。
-- **上下文引擎与逐次用量**：可选的三级分层压缩始终保留最近 10,000 tokens 原文，更早历史由模型按需检索或恢复原消息；本地记录最近 100,000 次回复的 Token、缓存命中、首字延迟和输出速度，并在菜单栏／托盘展示额度。[详见上下文引擎 →](docs/context-engine.md)
-- **极低开销，本地零遥测**：关闭窗口后后台网关空闲仅占 **6.6 MiB** 内存（40 路 1M-token 并发 **24.8 MiB**）；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报，凭据与归档只留在本机，插件子进程关闭厂商遥测环境变量。
+macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立 CLI 共用同一套 Rust 网关核心。轻量模式退出桌面界面、仅保留后台网关时，实测空闲内存为 **6.6 MiB**；多协议转换、全客户端接入、可视化路由、长上下文压缩、原生插件与用量观测集于一个本地应用。
+
+| 能力 | 一站式开箱体验 |
+| --- | --- |
+| **四协议本地互转** | OpenAI Responses、Chat Completions、Anthropic Messages 与 Gemini 之间互转请求与流式响应，完整保留思考内容、工具调用与图片；自动标注 Anthropic 缓存断点并稳定前缀缓存。 |
+| **官方 Codex 无损共存 & 52 款 Agent** | 一键接入 **49 款 Coding Agent 与 CrommaCode**（断开自动恢复原配置），另支持 Cursor CLI、Copilot CLI、Devin 原生模型管理；Codex「官方账号模式」把自定义模型并入官方选择器，ChatGPT 登录、历史会话、语音与移动端远程任务照常可用。 |
+| **13 预设与原生 CLI 桥接** | 内置 OpenAI、Claude Code、Google Antigravity、Gemini CLI、GitHub Copilot、Kiro、DeepSeek、OpenRouter、Amazon Bedrock 等 13 个预设，支持多账号独立凭据与模型后缀；接入 Claude Code 与 AGY 时自动维护完整会话上下文，分别经官方 `claude`（PTY／ConPTY 终端桥接）与 `agy --resume` 复用原生会话能力。 |
+| **可视化路由与融合** | 融合、定时与具名故障转移路由对外暴露为 `auto/<名称>`，桌面端与 Web 面板支持流程图编辑，命令行使用 `codex-mixin route`：**故障转移**（报错或 30s 无输出顺切 1–4 备选并有序恢复主线）、**多模型融合**（按每轮对话在单模型作答、草稿评估和多模型评审间自适应切换）、**定时路由**（1–24 本地时段分流）。[模型路由 →](docs/model-routing.md) |
+| **原生支持插件** | 纯 Rust 声明式热路径 + 按需 Node.js 双运行时，自由扩展供应商、流式脱敏与守护、健康观测、主动探测、Agent 接入与工具；自带 Coding Agent Skill，用自然语言就能辅助写插件和排障。[详见原生插件 →](#原生插件) |
+| **长上下文与逐次用量** | 可选三级分层压缩，始终保留最近 10,000 tokens 原文，历史归档在本地 SQLite 供模型按需检索恢复；记录最近 100,000 次回复的 Token、费用、缓存命中、首字延迟与速度并按密钥分客户端统计，菜单栏／托盘直看额度。[上下文引擎 →](docs/context-engine.md) |
+| **开箱即用，本地零遥测** | 内置模型测速与能力探测（`benchmark`）、多把 `sk-` 访问密钥与 [CORS 白名单](docs/cors.md)、Base64 备份恢复、`doctor` 一键诊断、桌面端 Ed25519 签名静默更新；默认仅监听 `127.0.0.1`，无任何统计、埋点或崩溃上报。 |
 
 <details>
 <summary>查看网关全部外发请求（均服务于具体功能，不携带使用数据）</summary>
@@ -60,37 +62,66 @@
 | 社区公益 DoH 服务 | 仅在手动开启 [官方 GPT 的 ECH 直连](docs/ech-gpt.md) 后 |
 | 百度 BOS | 仅在 Baidu OneAPI 配置 DUCX 登录时下载登录组件 |
 
+启动、热重载和刷新模型目录只读取元数据及已有探测结果，不会为了补全未知能力而发起推理。需要实测时，运行 `codex-mixin providers probe <id>` 或 `codex-mixin probe-web-search`；这些命令会直接请求上游，可能计费，不会计入普通网关请求的用量记录。自定义端点的联网搜索以明确的实测结果为准；检测失败不会抹掉先前的结论。可信供应商仍以目录声明为准。运行中的网关会自动读取结果，不必重启。
+
 </details>
 
 ---
 
-## 快速开始
+## 快速安装
 
-### 桌面端（推荐）
+### 一键下载桌面端（推荐）
 
-从 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) 下载对应安装包（macOS `.dmg`、Windows `setup.exe` 或便携 ZIP、Linux 桌面 `codex-mixin-app-*-linux-gnu.tar.gz` 运行 `./install.sh`），或通过 Homebrew 安装：
+点击对应平台与架构图标即可直接下载最新安装包（`v1.0.4`，完整文件与校验和见 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)）：
+
+<table>
+  <tr>
+    <th align="center" width="33%">macOS</th>
+    <th align="center" width="33%">Windows</th>
+    <th align="center" width="34%">Linux（桌面版）</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-apple-darwin.dmg"><img alt="下载 macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-apple-darwin.dmg"><img alt="下载 macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <sub>Apple Silicon / Intel 安装镜像（<code>.dmg</code>）</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64-setup.exe"><img alt="下载 Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64-setup.exe"><img alt="下载 Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <sub>安装包（<code>.exe</code>）· 便携版：<a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64.zip">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64.zip">ARM64</a></sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-x86_64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux x64 桌面版" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-aarch64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux ARM64 桌面版" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <sub>解压运行 <code>./install.sh</code> · DEB：<a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-unknown-linux-musl.deb">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-unknown-linux-musl.deb">ARM64</a></sub>
+    </td>
+  </tr>
+</table>
+
+macOS 也可通过 Homebrew 安装桌面端：
 
 ```bash
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
 brew install --cask edward-lyz/codex-mixin/codex-mixin
 ```
 
-打开控制台（菜单栏／系统托盘图标 → 打开控制台）：
-1. 在 **服务商** 添加供应商并完成 API Key 或 OAuth 授权，勾选要启用的模型；
+安装后打开控制台（菜单栏／系统托盘图标 → 打开控制台），三步即可使用：
+1. 在 **服务商** 添加供应商并完成 API Key 或 OAuth 授权，勾选要启用的模型（也可在 **插件 → 发现** 安装扩展插件）；
 2. 在 **Agent** 一键接入已安装的客户端（Codex 选择「官方账号模式」）；
-3. 重启客户端或新建会话，在模型选择器中挑选模型即可（断开即恢复客户端原配置）。
+3. 重启客户端或新建会话，在模型选择器中挑选模型即可（断开即恢复原配置）。
 
 ### 命令行与容器（Linux 服务器 / 无桌面环境）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts/install.sh | sh
 codex-mixin provider add --preset deepseek --key sk-...   # 自动发现模型
-codex-mixin connect codex
+codex-mixin connect codex --custom-only                   # 官方账号模式改用 --codex-oauth-proxy
 codex-mixin service start
 curl http://127.0.0.1:8317/v1/models                      # 返回模型列表即成功
 ```
 
-- **Homebrew 独立 CLI**（macOS / Linux）：`brew install --formula edward-lyz/codex-mixin/codex-mixin`；远程管理可运行 `codex-mixin panel` 打开 Web 面板。
+- **Homebrew 独立 CLI**（macOS / Linux）：`brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin && brew install --formula edward-lyz/codex-mixin/codex-mixin`；远程管理可运行 `codex-mixin panel` 打开 Web 面板。
 - **Docker**：`docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin`（面板地址和 Token 通过 `docker logs codex-mixin` 查看）。
 
 <details>
@@ -104,29 +135,73 @@ curl http://127.0.0.1:8317/v1/models                      # 返回模型列表�
 
 ---
 
-## 界面
+## 原生插件
 
-macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、Web 面板与 CLI 保持一致的能力边界。
+无需等待宿主发版，通过原生插件即可扩展新服务商、流式脱敏与内容守护、模型健康观测、主动指纹探测、自定义 Agent 接入或专属工具。声明式插件在 Rust 进程内直接运行（零子进程、零开销）；Node.js 插件优先复用本机 Node 18+，缺失时首次按需下载经 SHA-256 校验的 Node.js LTS 并空闲回收，安装时按最小权限显式授权。
+
+### 各层能力如何被插件复用
+
+```mermaid
+flowchart LR
+    P["原生插件 (声明式 / Node.js)"] --> H
+
+    subgraph H["Codex Mixin 分层能力面"]
+        L5["L5 桌面与 Web 界面"] --> C5["零前端代码：返回 7 种语义卡片自动渲染页面、表单与额度墙"]
+        L4["L4 命令行层"] --> C4["自动融入 plugin 命令与 provider / agent / quota 主命令"]
+        L3["L3 应用编排层"] --> C3["模型同步、额度拉取、预算受控探测、浏览器登录与自动续期"]
+        L2["L2 网关运行层"] --> C2["Rust 接管 HTTP/SSE 转发与四协议转换；健康观测直接联动故障转移"]
+        L1["L1 基础设施层"] --> C1["按插件隔离加密凭据库、包校验、Agent 多格式配置写入与一键回滚"]
+        L0["L0 核心规则层"] --> C0["权限校验与纯 Rust 声明式脱敏（不破缓存）、参数覆盖、流过滤"]
+    end
+```
+
+- **官方插件市场**：在控制台 **插件 → 发现** 或 `codex-mixin plugin install <ID>` 一键安装。[codex-mixin-plugins](https://github.com/Edward-lyz/codex-mixin-plugins) 已提供 4 款插件：`workbuddy-proxy`（WorkBuddy 国内／国际版服务商）、`model-fingerprint`（ModelTrace v6 主动指纹探测）、`stream-redaction`（纯 Rust 可逆流式脱敏）、`model-health-observer`（纯 Rust 延迟／报错观测与故障转移联动）。
+- **自带 Skill 简化开发**：安装包随附 [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md)（含可运行模板与契约速查）和 [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md)。把 Skill 交给 Codex、Claude Code 等 Coding Agent，用自然语言描述想要接入的服务商、Agent 或流式规则，Agent 会自动核对本机宿主能力、生成插件并在隔离环境中跑通校验与测试。更多细节见 [插件契约说明](docs/plugin-api.md) 与 [本地开发指南](docs/extension.md#在本地开发和安装原生插件)。
+
+<details>
+<summary>查看内置 Skill 存放路径与本地校验命令</summary>
+
+将技能目录复制到 Agent 的技能目录，或直接把 `SKILL.md` 路径交给 Agent：
+- **macOS App**：`Codex Mixin.app/Contents/Resources/skills/`
+- **Windows / Linux 桌面包与独立 CLI 压缩包**：解压目录下的 `skills/`
+- **Debian 包与 Docker 镜像**：`/usr/share/codex-mixin/skills/`
+- **Homebrew Formula**：`pkgshare/skills/`
+
+本地开发三步验证：
+
+```sh
+codex-mixin plugin validate ./my-plugin --json                              # 静态校验清单，不执行代码
+codex-mixin plugin install ./my-plugin --grant ui.view@1 --grant ui.action@1 # 显式授权安装
+codex-mixin plugin status --json                                            # 查看生效能力与状态
+```
+
+</details>
+
+---
+
+## 界面预览
+
+macOS、Windows 与 Linux 桌面应用共用同一套原生 GPUI 控制台，Web 面板与 CLI 保持完全一致的能力边界（顶部已展示路由流程图）：
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Models.png"><img src="docs/assets/APP-Console-Models.png" alt="服务商页的模型列表、勾选状态和上下文窗口"></a><br>
-      <sub><b>服务商</b> · 模型选择、上下文窗口与能力探测</sub>
+      <a href="docs/assets/APP-Console-Models.png"><img src="docs/assets/APP-Console-Models.png" alt="服务商页的模型列表、勾选状态、上下文窗口与测速入口"></a><br>
+      <sub><b>服务商</b> · 模型选择、上下文窗口、能力探测与一键测速</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agent 页的客户端版本与接入开关"></a><br>
-      <sub><b>Agent</b> · 客户端版本检查与一键接入／断开</sub>
+      <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agent 页的客户端版本检测与一键接入开关"></a><br>
+      <sub><b>Agent</b> · 本机版本发现与一键无损接入／断开</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="用量页的每日 Token 趋势与按模型统计"></a><br>
-      <sub><b>用量</b> · 请求趋势、缓存命中与首字延迟</sub>
+      <sub><b>用量</b> · 每日 Token 趋势、缓存命中率、TTFT 与吐字速度</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="桌面控制台中的上下文引擎设置与会话统计"></a><br>
-      <sub><b>上下文</b> · 分层压缩规则与会话节省统计</sub>
+      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="上下文引擎页的分层压缩规则与会话节省统计"></a><br>
+      <sub><b>上下文</b> · 三级分层压缩配置与会话 Token 节省统计</sub>
     </td>
   </tr>
 </table>
@@ -135,37 +210,33 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 
 ## 供应商与 Agent
 
-### 内置供应商预设与 Mixin 插件
+### 内置 13 个供应商预设与插件扩展
 
 | 预设 | 供应商 | 上游协议 | 鉴权方式 |
 | --- | --- | --- | --- |
 | `openai` | OpenAI 官方 | OpenAI Responses | ChatGPT OAuth |
+| `chatgpt-api` | ChatGPT API | OpenAI Responses | OpenAI OAuth |
 | `claude-code` | Claude Code | Anthropic Messages | 复用本机登录，经内置 PTY／ConPTY 桥接官方 `claude`（或 `setup-token`） |
-| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API Key |
-| `openrouter` | OpenRouter | OpenAI Chat Completions | API Key |
-| `deepseek` | DeepSeek | OpenAI Responses | API Key |
-| `agy` | Google Antigravity 个人版 | Gemini | 个人 Google OAuth，经官方 `agy` 恢复会话 |
+| `agy` | Google Antigravity 个人版 | Gemini | 个人 Google OAuth，经官方 `agy --resume` 恢复会话 |
+| `gemini-cli` | Gemini CLI (Code Assist) | Gemini | Google OAuth |
+| `copilot` | GitHub Copilot | OpenAI Chat Completions | GitHub Device Code OAuth |
 | `kiro` | Kiro | Anthropic Messages | 复用本机 Kiro / `kiro-cli` 登录 |
 | `opencode-go` | OpenCode Go | OpenAI Responses | API Key（自动附加会话亲和 Header） |
-| `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS 访问密钥 |
-| `custom` | 任意兼容端点 | OpenAI Responses（默认） | 自定义 Header 与 Key |
+| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API Key 或托管 DUCX 登录 |
+| `openrouter` | OpenRouter | OpenAI Chat Completions | API Key |
+| `deepseek` | DeepSeek | OpenAI Responses | API Key |
+| `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API Key 或 AWS SigV4 访问密钥 |
+| `custom` | 任意兼容端点 | OpenAI Responses（默认，四协议可选） | 自定义 Header 与 Key |
 
-- **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui providers add --preset openai --id work`），模型名自动附带后缀（如 `gpt-5.5-work`）。
-- **Mixin 插件扩展**：在控制台「插件 → 发现」安装插件（如 `workbuddy-proxy`），到「已安装」里打开详情连接账号。插件供应商可参与路由和用量统计，额度卡片与健康信号显示在插件详情中。开发者可用 `codex-mixin plugin install --source ./my-plugin` 直接安装本地目录。[本地插件开发示例](docs/extension.md#在本地开发和安装原生插件)
-
-### 给 Coding Agent 使用的技能
-
-- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) 指导 Agent 沿客户端、网关、模型路由、上游请求和流式响应逐层排障，也覆盖用量、桌面端、Web 面板和插件。
-- [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) 指导 Agent 创建、安装和验证本地插件，并附带可运行的示例。
-
-可以把整个技能目录复制到 Agent 的技能目录，也可以直接把安装包里的 `SKILL.md` 路径交给 Agent。macOS App 中的位置是 `Contents/Resources/skills/`，Windows 和 Linux 桌面包及独立 CLI 压缩包中的位置是 `skills/`。Debian 包和容器使用 `/usr/share/codex-mixin/skills/`，Homebrew 使用公式 `pkgshare` 下的 `skills/`。
+- **多账号**：通过 `--id` 添加独立账号（如 `codex-mixin --no-tui provider add --preset openai --id work`），凭据与用量隔离，模型名自动附带后缀（如 `gpt-5.5-work`）。
+- **插件供应商**：通过 [原生插件](#原生插件) 扩展更多服务商，同步后的模型无缝参与路由、用量统计与所有已接入 Agent。
 
 ### 支持 52 款 Coding Agent 与 CrommaCode 编排客户端
 
-其中 **49 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 本身不是 Agent 引擎，而是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
+其中 **49 款 Coding Agent 与 CrommaCode 编排客户端** 经网关使用自定义模型（断开时恢复托管字段并保留无关配置）；**Cursor CLI、Copilot CLI、Devin** 通过厂商账号管理原生模型。CrommaCode 是选择本地 Agent 的前端与编排客户端，Codex Mixin 在其中作为模型提供商出现。未内置的客户端也可通过原生插件扩展。各客户端前提与隔离细节见 [接入契约](docs/agent-integration-contracts.md)。
 
 <details>
-<summary>展开完整接入列表</summary>
+<summary>展开完整接入列表（52 款 Agent + CrommaCode）</summary>
 
 <table>
   <tr>
@@ -343,12 +414,12 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
       <img src="desktop/assets/agents/gemini.svg" width="36" height="36" alt="Gemini CLI logo"><br>
       <sub>Gemini CLI</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/agy.svg" width="36" height="36" alt="agy logo"><br>
       <sub>agy</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cursor-light.svg#gh-light-mode-only" width="36" height="36" alt="Cursor CLI logo"><img src="docs/assets/agents/cursor-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Cursor CLI logo"><br>
       <sub>Cursor CLI · 原生模型</sub>
@@ -365,12 +436,12 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
       <img src="docs/assets/agents/devin-light.svg#gh-light-mode-only" width="36" height="36" alt="Devin logo"><img src="docs/assets/agents/devin-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Devin logo"><br>
       <sub>Devin · 原生模型</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/zed-light.svg#gh-light-mode-only" width="36" height="36" alt="Zed logo"><img src="docs/assets/agents/zed-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Zed logo"><br>
       <sub>Zed</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/aside.svg" width="36" height="36" alt="Aside logo"><br>
       <sub>Aside</sub>
@@ -387,12 +458,12 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
       <img src="docs/assets/agents/alma.svg" width="36" height="36" alt="Alma logo"><br>
       <sub>Alma</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cindy.svg" width="36" height="36" alt="Cindy logo"><br>
       <sub>Cindy</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/agy.svg" width="36" height="36" alt="Antigravity logo"><br>
       <sub>Antigravity</sub>
@@ -401,6 +472,8 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
       <img src="desktop/assets/agents/crommacode.png" width="36" height="36" alt="CrommaCode logo"><br>
       <sub>CrommaCode · 编排客户端</sub>
     </td>
+    <td width="20%"></td>
+    <td width="20%"></td>
   </tr>
 </table>
 
@@ -431,6 +504,7 @@ macOS、Windows 与 Linux 桌面应用共用同一套 GPUI 界面，控制台、
 ## 文档与许可
 
 - **使用教程（[GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki)）**：[安装](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) · [快速上手](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start) · [供应商与模型](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models) · [客户端接入](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations) · [用量与额度](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota) · [备份与恢复](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [CLI 参考](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference) · [数据与安全](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
-- **设计与机制**：[架构边界](docs/architecture.md) · [模型路由](docs/model-routing.md) · [长上下文引擎](docs/context-engine.md) · [Agent 接入契约](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [官方 GPT 的 ECH 直连](docs/ech-gpt.md) · [CORS 白名单](docs/cors.md) · [版本变更](RELEASE_NOTES.md)
+- **插件与架构**：[插件契约](docs/plugin-api.md) · [扩展指南](docs/extension.md) · [官方插件市场](https://github.com/Edward-lyz/codex-mixin-plugins) · [架构边界](docs/architecture.md) · [插件开发 Skill](skills/mixin-plugin-development/SKILL.md) · [排障 Skill](skills/mixin-troubleshooting/SKILL.md)
+- **特性与协议**：[模型路由](docs/model-routing.md) · [长上下文引擎](docs/context-engine.md) · [Agent 接入契约](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [官方 GPT 的 ECH 直连](docs/ech-gpt.md) · [CORS 白名单](docs/cors.md) · [版本变更](RELEASE_NOTES.md)
 - **许可证**：本项目以 [CC BY-NC 4.0](LICENSE) 授权（非商业使用，商业授权请联系作者），第三方声明见 [NOTICE](NOTICE)。
 - **Links**：[Linux Do](https://linux.do/)

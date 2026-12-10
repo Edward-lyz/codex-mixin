@@ -5,8 +5,8 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <b>Use any model in official Codex and 52 coding agents</b><br>
-  A local model gateway written in Rust · Multi-protocol translation · Smart routing · Minimal overhead · Zero telemetry
+  <b>A lightweight, all-in-one, high-craft local AI gateway — use any model in official Codex and 52 coding agents, with native plugins</b><br>
+  Pure Rust core · 6.6 MiB idle RAM · 4-protocol translation · Visual routing & fusion · Native plugins · Zero telemetry
 </p>
 
 <p align="center">
@@ -15,13 +15,14 @@
 
 <p align="center">
   <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Edward-lyz/codex-mixin?color=blue&label=version"></a>
-  <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey"></a>
+  <a href="https://github.com/Edward-lyz/codex-mixin/releases"><img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-lightgrey"></a>
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Wiki-blueviolet"></a>
 </p>
 
 <p align="center">
   <a href="#highlights">Highlights</a> ·
-  <a href="#quick-start">Quick Start</a> ·
+  <a href="#quick-install">Quick Install</a> ·
+  <a href="#native-plugins">Native Plugins</a> ·
   <a href="#interface">Interface</a> ·
   <a href="#providers-and-agents">Providers & Agents</a> ·
   <a href="#resource-usage">Resource Usage</a> ·
@@ -29,23 +30,24 @@
 </p>
 
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin failover routing with a primary model and ordered fallbacks"></a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin failover routing flowchart with a primary model and ordered fallbacks"></a>
 </p>
 
 ---
 
 ## Highlights
 
-- **Official Codex stays intact**: Connect Codex in Official Account mode and your custom models join the official model picker alongside GPT. ChatGPT sign-in, session history, mobile remote tasks, and voice keep working, and disconnecting restores the official OpenAI defaults.
-- **Native CLI resume for Claude Code & AGY**: When proxying Claude Code and Google Antigravity (AGY), Codex Mixin constructs a real local conversation history (messages, system instructions, and tool round trips), restores it via official CLI `--resume`, and simulates terminal I/O (PTY/ConPTY) to stream output—matching genuine client behavior to avoid billing anomalies and risk-control flags.
-- **Four-protocol local translation**: Translates requests and streaming responses—including reasoning content and tool calls—across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini. The macOS, Windows, and Linux desktop apps (GPUI), web panel, and CLI share one Rust gateway core.
-- **Visual routing and fusion (`auto/<name>`)**: Edit routes directly on a flow chart or with `codex-mixin route`:
-  - **Failover**: Automatically switches across 1–4 fallback models when the source model errors before output (including exhausted quota) or produces nothing for 30 seconds;
-  - **Fusion**: Runs 1–8 models in parallel, lets a judge model review, and produces a revised final reply;
-  - **Schedule**: Routes requests by local time across 1–24 time slots. [Model routing details →](docs/model-routing.md)
-- **Extend providers with Mixin plugins**: Install native Mixin plugins such as `workbuddy-proxy` from the official marketplace on the console's **Plugins** page to add providers, quota cards, model health signals, and stream redaction. Declarative plugins and passive model-fingerprint telemetry run natively in-process; Node.js plugins reuse system Node.js 18+ when available or automatically download a SHA-256 verified Node.js LTS binary on demand on first use, keeping the installer small. Synced models are available to routing, usage tracking, and connected agents.
-- **Context engine and per-reply usage**: Optional 3-tier context compression keeps the latest 10,000 tokens verbatim while letting the model search and restore earlier archived messages on demand; tracks tokens, cache hits, TTFT, and throughput for the latest 100,000 replies with menu bar / tray quota display. [Context engine details →](docs/context-engine.md)
-- **Minimal overhead, zero telemetry**: The background gateway uses **6.6 MiB** idle and **24.8 MiB** under 40 concurrent 1M-token requests. Listens on `127.0.0.1` by default with no analytics, tracking, or crash reporting; credentials and archives stay local, and plugin subprocesses start from a cleared environment with only a non-secret allowlist.
+The native GPUI desktop console (macOS, Windows, Linux), built-in web panel, and standalone CLI share a single Rust gateway core. Lightweight Mode exits the desktop UI and leaves only the background gateway running, with a measured idle memory footprint of **6.6 MiB**. The app brings together multi-protocol translation, client integrations, visual routing, tiered context compression, native plugins, and usage analytics.
+
+| Area | Built-in Capabilities |
+| --- | --- |
+| **4-Protocol Local Translation** | Translates requests and streaming responses across OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini—preserving reasoning content, tool calls, and images, with automatic Anthropic prompt-cache breakpoints and stable prefix caching. |
+| **Official Codex Intact & 52 Agents** | One-click setup for **49 coding agents + CrommaCode** (restores original configs cleanly on disconnect), plus native model management for Cursor CLI, Copilot CLI, and Devin. Codex Official Account mode merges custom models into the official picker while keeping ChatGPT sign-in, history, voice, and mobile remote tasks working. |
+| **13 Presets & Native CLI Bridge** | Built-in presets for OpenAI, Claude Code, Google Antigravity, Gemini CLI, GitHub Copilot, Kiro, DeepSeek, OpenRouter, Amazon Bedrock, and more, with multi-account suffix isolation. Integrations for Claude Code and AGY preserve full conversation context and bridge through official `claude` (PTY/ConPTY) and `agy --resume` to reuse native session workflows. |
+| **Visual Routing & Fusion** | Fusion, Schedule, and named Failover routes are exposed as `auto/<name>`. Edit routes visually on Desktop and Web, or manage them with `codex-mixin route`: **Failover** (switches across 1–4 fallbacks on pre-output error or 30s silence with ordered primary recovery), **Fusion** (chooses between single-model answering, draft scoring, and multi-model review for each turn), and **Schedule** (1–24 local time slots). [Model routing →](docs/model-routing.md) |
+| **Native Plugins** | Dual runtime (pure-Rust declarative hot path + on-demand Node.js) to extend providers, redaction and stream guards, health observers, active probes, custom agent patches, and tools—shipped with built-in Coding Agent skills to accelerate plugin authoring and troubleshooting. [Native plugins →](#native-plugins) |
+| **Context Engine & Per-Reply Usage** | Optional 3-tier context compression keeps the latest 10,000 tokens verbatim and archives earlier turns losslessly in SQLite for on-demand retrieval; tracks tokens, cost, cache hits, TTFT, and speed for the latest 100,000 replies with per-key client attribution and menu bar / tray quota display. [Context engine →](docs/context-engine.md) |
+| **Batteries Included, Zero Telemetry** | Built-in model benchmarking and capability probing (`benchmark`), multi-key `sk-` auth and [CORS allowlist](docs/cors.md), Base64 backup/restore, `doctor` diagnostics, and Ed25519-signed silent updates. Listens on `127.0.0.1` by default with zero analytics, tracking, or crash reporting. |
 
 <details>
 <summary>View all outbound requests made by the gateway (zero usage data sent)</summary>
@@ -60,37 +62,66 @@
 | Community-run public DoH service | Only after enabling [ECH direct connection for official GPT](docs/ech-gpt.md) |
 | Baidu BOS | Only when setting up DUCX sign-in for Baidu OneAPI |
 
+Startup, hot reload, and model catalog refresh use metadata and cached results, not inference, to discover capabilities. To test explicitly, run `codex-mixin providers probe <id>` or `codex-mixin probe-web-search`. These requests go directly to the upstream, may be billed, and are not included in normal gateway request usage. For custom endpoints, a conclusive web search test overrides self-reported metadata; an inconclusive retry preserves the last known result. Trusted provider catalogs remain authoritative. A running gateway picks up results without a restart.
+
 </details>
 
 ---
 
-## Quick Start
+## Quick Install
 
-### Desktop App (Recommended)
+### One-Click Desktop Download (Recommended)
 
-Download the package for your platform from [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest) (macOS `.dmg`, Windows `setup.exe` or portable ZIP, Linux desktop `codex-mixin-app-*-linux-gnu.tar.gz` via `./install.sh`), or install on macOS with Homebrew:
+Click your OS and architecture badge to download the latest package directly (`v1.0.4`; all files and checksums on [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)):
+
+<table>
+  <tr>
+    <th align="center" width="33%">macOS</th>
+    <th align="center" width="33%">Windows</th>
+    <th align="center" width="34%">Linux (Desktop)</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-apple-darwin.dmg"><img alt="Download macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-apple-darwin.dmg"><img alt="Download macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <sub>Apple Silicon / Intel installer (<code>.dmg</code>)</sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64-setup.exe"><img alt="Download Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64-setup.exe"><img alt="Download Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <sub>Installer (<code>.exe</code>) · Portable ZIP: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64.zip">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64.zip">ARM64</a></sub>
+    </td>
+    <td align="center">
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-x86_64-unknown-linux-gnu.tar.gz"><img alt="Download Linux x64 Desktop" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-aarch64-unknown-linux-gnu.tar.gz"><img alt="Download Linux ARM64 Desktop" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <sub>Extract & run <code>./install.sh</code> · DEB: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-unknown-linux-musl.deb">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-unknown-linux-musl.deb">ARM64</a></sub>
+    </td>
+  </tr>
+</table>
+
+Or install the desktop app on macOS via Homebrew:
 
 ```bash
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
 brew install --cask edward-lyz/codex-mixin/codex-mixin
 ```
 
-Open the console (menu bar / system tray → Open Console):
-1. Add a provider in **Providers** (API key or OAuth) and select the models you want;
+Open the console (menu bar / system tray → Open Console) and get started in 3 steps:
+1. Add a provider in **Providers** (API key or OAuth) and select models (or install plugins in **Plugins → Discover**);
 2. Connect installed clients in **Agents** (choose Official Account mode for Codex);
-3. Restart the client or open a new session and pick your model (disconnecting restores original configs).
+3. Restart the client or start a new session and pick your model (disconnecting restores original configs).
 
 ### CLI & Docker (Servers / Headless Linux)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts/install.sh | sh
 codex-mixin provider add --preset deepseek --key sk-...   # discovers models automatically
-codex-mixin connect codex
+codex-mixin connect codex --custom-only                   # use --codex-oauth-proxy for Official Account mode
 codex-mixin service start
 curl http://127.0.0.1:8317/v1/models                      # a model list means it works
 ```
 
-- **Standalone CLI via Homebrew** (macOS / Linux): `brew install --formula edward-lyz/codex-mixin/codex-mixin`; run `codex-mixin panel` to manage via browser.
+- **Standalone CLI via Homebrew** (macOS / Linux): `brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin && brew install --formula edward-lyz/codex-mixin/codex-mixin`; run `codex-mixin panel` to manage via browser.
 - **Docker**: `docker run -d --name codex-mixin -p 127.0.0.1:8317:8317 -p 127.0.0.1:8318:8318 -v codex-mixin:/data ghcr.io/edward-lyz/codex-mixin` (view the panel URL and token via `docker logs codex-mixin`).
 
 <details>
@@ -104,29 +135,73 @@ To expose the gateway beyond localhost, run `codex-mixin service start --bind 0.
 
 ---
 
+## Native Plugins
+
+Extend Mixin with new providers, streaming redaction and response guards, model health observers, active fingerprint probes, custom agent connectors, and tools—without waiting for a host release. Declarative plugins execute directly inside Rust with zero child processes; Node.js plugins reuse system Node.js 18+ or download a SHA-256 verified Node.js LTS binary on demand and reclaim idle workers, with explicit least-privilege grants on install.
+
+### How Plugins Reuse Each Layer
+
+```mermaid
+flowchart LR
+    P["Native Plugin (Declarative / Node.js)"] --> H
+
+    subgraph H["Codex Mixin Host Layers"]
+        L5["L5 Desktop / Web UI"] --> C5["Zero frontend code: return 7 semantic blocks for native views, forms, and quota wall"]
+        L4["L4 CLI"] --> C4["Integrates into plugin commands plus core provider / agent / quota flows"]
+        L3["L3 App Orchestration"] --> C3["Model sync, quota fetch, budgeted probes, browser login, and token refresh"]
+        L2["L2 Gateway Runtime"] --> C2["Rust owns HTTP/SSE streaming and 4-protocol translation; health drives failover"]
+        L1["L1 Infrastructure"] --> C1["Encrypted per-plugin secrets, bundle verify, atomic agent patches, and rollback"]
+        L0["L0 Core Rules"] --> C0["Permission checks plus pure-Rust cache-safe redaction, param, and stream rules"]
+    end
+```
+
+- **Official Plugin Market**: Install from **Plugins → Discover** or via `codex-mixin plugin install <ID>`. [codex-mixin-plugins](https://github.com/Edward-lyz/codex-mixin-plugins) ships 4 plugins out of the box: `workbuddy-proxy` (WorkBuddy China & Global provider), `model-fingerprint` (ModelTrace v6 active attribution), `stream-redaction` (pure-Rust reversible redaction), and `model-health-observer` (pure-Rust latency/error observer linked to failover).
+- **Built-in Skills for Faster Development**: Every package bundles [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) (with runnable template and contract reference) and [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md). Hand the skill to Codex, Claude Code, or any coding agent and describe what you want—the agent checks live host capabilities, scaffolds the plugin, and verifies it in an isolated profile. See [Plugin Contract](docs/plugin-api.md) and [Local Plugin Guide](docs/extension.md#在本地开发和安装原生插件) for details.
+
+<details>
+<summary>Bundled skill locations & local validation commands</summary>
+
+Copy a skill folder into your agent's skills directory or pass the bundled `SKILL.md` path directly:
+- **macOS App**: `Codex Mixin.app/Contents/Resources/skills/`
+- **Windows / Linux desktop packages & standalone CLI archives**: `skills/` inside the extracted folder
+- **Debian packages & Docker image**: `/usr/share/codex-mixin/skills/`
+- **Homebrew formula**: `pkgshare/skills/`
+
+Validate and install a local plugin in three steps:
+
+```sh
+codex-mixin plugin validate ./my-plugin --json                              # static check without running code
+codex-mixin plugin install ./my-plugin --grant ui.view@1 --grant ui.action@1 # explicit grants + install
+codex-mixin plugin status --json                                            # inspect active capabilities
+```
+
+</details>
+
+---
+
 ## Interface
 
-The macOS, Windows, and Linux desktop apps share one GPUI interface with feature parity across the web panel and CLI.
+macOS, Windows, and Linux desktop apps share a unified native GPUI console with feature parity across the web panel and CLI (the routing flowchart is shown at the top):
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Models.png"><img src="docs/assets/APP-Console-Models.png" alt="Providers page showing selected models and their context windows"></a><br>
-      <sub><b>Providers</b> · Model selection, context windows, and capabilities</sub>
+      <a href="docs/assets/APP-Console-Models.png"><img src="docs/assets/APP-Console-Models.png" alt="Providers page showing selected models, context windows, and benchmark controls"></a><br>
+      <sub><b>Providers</b> · Model selection, context windows, capability checks, and benchmarking</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agents page showing installed client versions and connection toggles"></a><br>
-      <sub><b>Agents</b> · Installed versions and one-click integration</sub>
+      <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agents page showing installed client versions and one-click integration toggles"></a><br>
+      <sub><b>Agents</b> · Installed version discovery and one-click lossless integration</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="Usage page showing daily token trends and per-model statistics"></a><br>
-      <sub><b>Usage</b> · Token trends, cache hits, and TTFT</sub>
+      <sub><b>Usage</b> · Daily token trends, cache hit rate, TTFT, and throughput</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="Context engine settings and session statistics in the desktop console"></a><br>
-      <sub><b>Context</b> · Tiered compression and token savings</sub>
+      <sub><b>Context</b> · 3-tier compression rules and per-session token savings</sub>
     </td>
   </tr>
 </table>
@@ -135,37 +210,33 @@ The macOS, Windows, and Linux desktop apps share one GPUI interface with feature
 
 ## Providers and Agents
 
-### Built-in Presets & Mixin Plugins
+### 13 Built-in Provider Presets & Plugin Extensions
 
 | Preset | Provider | Upstream protocol | Authentication |
 | --- | --- | --- | --- |
 | `openai` | OpenAI | OpenAI Responses | ChatGPT OAuth |
+| `chatgpt-api` | ChatGPT API | OpenAI Responses | OpenAI OAuth |
 | `claude-code` | Claude Code | Anthropic Messages | Local login via built-in PTY/ConPTY bridge to `claude` (or `setup-token`) |
-| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API key |
+| `agy` | Google Antigravity Personal | Gemini | Personal Google OAuth with conversation resume through `agy --resume` |
+| `gemini-cli` | Gemini CLI (Code Assist) | Gemini | Google OAuth |
+| `copilot` | GitHub Copilot | OpenAI Chat Completions | GitHub device-code OAuth |
+| `kiro` | Kiro | Anthropic Messages | Reuses local Kiro / `kiro-cli` login |
+| `opencode-go` | OpenCode Go | OpenAI Responses | API key (with automatic session affinity header) |
+| `baidu-oneapi` | Baidu OneAPI | Anthropic Messages / OpenAI Responses | API key or managed DUCX login |
 | `openrouter` | OpenRouter | OpenAI Chat Completions | API key |
 | `deepseek` | DeepSeek | OpenAI Responses | API key |
-| `agy` | Google Antigravity Personal | Gemini | Personal Google OAuth with conversation resume through `agy` |
-| `kiro` | Kiro | Anthropic Messages | Reuses local Kiro / `kiro-cli` login |
-| `opencode-go` | OpenCode Go | OpenAI Responses | API key (with session affinity header) |
-| `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS access key |
-| `custom` | Any compatible endpoint | OpenAI Responses (default) | Custom headers and key |
+| `aws-bedrock` | Amazon Bedrock (Mantle) | Anthropic Messages | Bedrock API key or AWS SigV4 credentials |
+| `custom` | Any compatible endpoint | OpenAI Responses (default; all 4 supported) | Custom headers and key |
 
-- **Multiple accounts**: Specify `--id` for extra accounts (e.g. `codex-mixin --no-tui providers add --preset openai --id work`), producing suffixed slugs like `gpt-5.5-work`.
-- **Mixin plugins**: Install a provider plugin such as `workbuddy-proxy` from **Plugins → Discover** and connect its account under **Installed**. Plugin models work with routing and usage tracking, and the details page shows quota and health signals. Developers can install a local folder with `codex-mixin plugin install --source ./my-plugin`. [Runnable local plugin example](docs/extension.md#在本地开发和安装原生插件)
+- **Multiple accounts**: Specify `--id` for independent accounts (e.g. `codex-mixin --no-tui provider add --preset openai --id work`), keeping credentials and usage isolated with suffixed model slugs like `gpt-5.5-work`.
+- **Plugin providers**: Add more providers through [Native Plugins](#native-plugins); synced models integrate directly with routing, usage tracking, and connected agents.
 
-### Skills for coding agents
+### 52 Supported Coding Agents & CrommaCode
 
-- [`mixin-troubleshooting`](skills/mixin-troubleshooting/SKILL.md) traces failures from the client through the gateway and model routing to the upstream and streamed response. It also covers usage, Desktop, the Web panel, and plugins.
-- [`mixin-plugin-development`](skills/mixin-plugin-development/SKILL.md) shows how to build, install, and verify a local plugin and includes a runnable example.
-
-Copy the whole folder into your agent's skills directory or give the agent the bundled `SKILL.md` path. The skills are under `Contents/Resources/skills/` in the macOS app and `skills/` in Windows and Linux desktop packages and standalone CLI archives. Debian and container packages use `/usr/share/codex-mixin/skills/`. Homebrew installs them under the formula's `pkgshare/skills/`.
-
-### 52 Supported Agents
-
-**49 agents** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites.
+**49 coding agents + the CrommaCode orchestration client** use custom gateway models and restore managed fields cleanly on disconnect; **Cursor CLI, Copilot CLI, and Devin** manage vendor-native models via vendor accounts. Unlisted clients can also be connected via native plugins. See [Agent contracts](docs/agent-integration-contracts.md) for prerequisites and isolation details.
 
 <details>
-<summary>Show all 52 agents</summary>
+<summary>Show all 52 agents + CrommaCode</summary>
 
 <table>
   <tr>
@@ -343,12 +414,12 @@ Copy the whole folder into your agent's skills directory or give the agent the b
       <img src="desktop/assets/agents/gemini.svg" width="36" height="36" alt="Gemini CLI logo"><br>
       <sub>Gemini CLI</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/agy.svg" width="36" height="36" alt="agy logo"><br>
       <sub>agy</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cursor-light.svg#gh-light-mode-only" width="36" height="36" alt="Cursor CLI logo"><img src="docs/assets/agents/cursor-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Cursor CLI logo"><br>
       <sub>Cursor CLI · native models</sub>
@@ -365,12 +436,12 @@ Copy the whole folder into your agent's skills directory or give the agent the b
       <img src="docs/assets/agents/devin-light.svg#gh-light-mode-only" width="36" height="36" alt="Devin logo"><img src="docs/assets/agents/devin-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Devin logo"><br>
       <sub>Devin · native models</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/zed-light.svg#gh-light-mode-only" width="36" height="36" alt="Zed logo"><img src="docs/assets/agents/zed-dark.svg#gh-dark-mode-only" width="36" height="36" alt="Zed logo"><br>
       <sub>Zed</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/aside.svg" width="36" height="36" alt="Aside logo"><br>
       <sub>Aside</sub>
@@ -387,16 +458,22 @@ Copy the whole folder into your agent's skills directory or give the agent the b
       <img src="docs/assets/agents/alma.svg" width="36" height="36" alt="Alma logo"><br>
       <sub>Alma</sub>
     </td>
+  </tr>
+  <tr>
     <td width="20%" align="center">
       <img src="docs/assets/agents/cindy.svg" width="36" height="36" alt="Cindy logo"><br>
       <sub>Cindy</sub>
     </td>
-  </tr>
-  <tr>
     <td width="20%" align="center">
       <img src="desktop/assets/agents/agy.svg" width="36" height="36" alt="Antigravity logo"><br>
       <sub>Antigravity</sub>
     </td>
+    <td width="20%" align="center">
+      <img src="desktop/assets/agents/crommacode.png" width="36" height="36" alt="CrommaCode logo"><br>
+      <sub>CrommaCode · Orchestrator</sub>
+    </td>
+    <td width="20%"></td>
+    <td width="20%"></td>
   </tr>
 </table>
 
@@ -427,5 +504,6 @@ Full 0/10/20/40-concurrency data, standard-mode charts, methodology, and validat
 ## Documentation and License
 
 - **Guides ([GitHub Wiki](https://github.com/Edward-lyz/codex-mixin/wiki))**: [Installation](https://github.com/Edward-lyz/codex-mixin/wiki/Installation) · [Quick Start](https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start) · [Providers & Models](https://github.com/Edward-lyz/codex-mixin/wiki/Providers-and-Models) · [Client Integrations](https://github.com/Edward-lyz/codex-mixin/wiki/Client-Integrations) · [Usage & Quota](https://github.com/Edward-lyz/codex-mixin/wiki/Usage-and-Quota) · [Backup & Restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [CLI Reference](https://github.com/Edward-lyz/codex-mixin/wiki/CLI-Reference) · [Data & Security](https://github.com/Edward-lyz/codex-mixin/wiki/Data-and-Security) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ)
-- **Design & specs**: [Architecture](docs/architecture.md) · [Model routing](docs/model-routing.md) · [Context engine](docs/context-engine.md) · [Agent contracts](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [ECH for official GPT](docs/ech-gpt.md) · [CORS allowlist](docs/cors.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
+- **Plugins & Architecture**: [Plugin Contract](docs/plugin-api.md) · [Extension Guide](docs/extension.md) · [Official Plugin Market](https://github.com/Edward-lyz/codex-mixin-plugins) · [Architecture](docs/architecture.md) · [Plugin Development Skill](skills/mixin-plugin-development/SKILL.md) · [Troubleshooting Skill](skills/mixin-troubleshooting/SKILL.md)
+- **Features & Specs**: [Model routing](docs/model-routing.md) · [Context engine](docs/context-engine.md) · [Agent contracts](docs/agent-integration-contracts.md) · [Google Antigravity](docs/antigravity.md) · [ECH for official GPT](docs/ech-gpt.md) · [CORS allowlist](docs/cors.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 - **License**: [CC BY-NC 4.0](LICENSE) (non-commercial use; contact the author for commercial licensing). Third-party notices are in [NOTICE](NOTICE).

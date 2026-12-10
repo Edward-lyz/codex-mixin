@@ -4,14 +4,12 @@ use std::time::UNIX_EPOCH;
 
 use codex_mixin::config::{
     GatewayConfig, StoredGatewayConfig, effective_stored_config, load_stored_config,
-    mutate_stored_config,
 };
 use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{
     ModelSelectionMode, OAuthBindingState, ProviderDefinition, ProviderModel, ProviderProtocol,
     spec_for,
 };
-use codex_mixin::web_search::WebSearchCapabilities;
 use console::style;
 use serde_json::json;
 
@@ -32,8 +30,8 @@ pub(in crate::cli) use management::{
     add_provider, remove_provider, reorder_providers, set_provider_enabled, update_provider,
 };
 pub(in crate::cli) use models::{
-    discover_models, discover_models_with_output, probe_new_models, probe_selected_models,
-    select_models, test_provider,
+    discover_models, discover_models_with_output, probe_selected_models, select_models,
+    test_provider,
 };
 
 #[derive(Debug, clap::Args)]
@@ -468,18 +466,6 @@ fn official_models_refreshed_at_ms() -> Option<u64> {
 
 fn required_config() -> anyhow::Result<StoredGatewayConfig> {
     load_stored_config()?.ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))
-}
-
-fn mutate_and_invalidate<T>(
-    mutation: impl FnOnce(&mut StoredGatewayConfig) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let result = mutate_stored_config(mutation)?;
-    invalidate_web_search_cache()?;
-    Ok(result)
-}
-
-fn invalidate_web_search_cache() -> anyhow::Result<()> {
-    WebSearchCapabilities::clear_default_cache().map(|_| ())
 }
 
 fn sync_imagegen_skill() -> anyhow::Result<()> {

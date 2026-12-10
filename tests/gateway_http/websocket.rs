@@ -630,8 +630,12 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-session-id", "ws-fusion-session".parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    let mut body = fusion_request();
+    let mut body = responses_request();
+    body["model"] = json!("auto/default");
     body.as_object_mut().unwrap().remove("stream");
     body["type"] = json!("response.create");
     socket
@@ -651,6 +655,8 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         .find(|event: &Value| event["type"] == "response.completed")
         .unwrap();
     assert_eq!(completed["response"]["model"], "auto/default");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap()[0]["model"], "panel-a");
 
     let follow_up = json!({
         "type":"response.create",
@@ -660,7 +666,7 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         "input":[{
             "type":"message",
             "role":"user",
-            "content":[{"type":"input_text","text":"follow up"}]
+            "content":[{"type":"input_text","text":"thanks, explain briefly"}]
         }]
     });
     socket
@@ -671,10 +677,10 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
     assert!(
         follow_up_frames
             .iter()
-            .any(|frame| frame.contains("response.reasoning_summary_text.delta"))
+            .any(|frame| frame.contains("sticky cache"))
     );
-    assert_eq!(requests.lock().unwrap().len(), 8);
-    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
     let follow_up_completed: Value = follow_up_frames
         .iter()
         .filter_map(|frame| serde_json::from_str(frame).ok())
@@ -700,8 +706,8 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
             .iter()
             .all(|frame| !frame.contains("response.reasoning_summary_text.delta"))
     );
-    assert_eq!(requests.lock().unwrap().len(), 9);
-    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
 }
 
 #[tokio::test]
@@ -1014,7 +1020,9 @@ async fn websocket_converts_historical_tool_schema_before_oneapi_request() {
     let mut body = responses_request();
     body.as_object_mut().unwrap().remove("stream");
     body["type"] = json!("response.create");
-    body["tools"] = json!([]);
+    body["tools"] =
+        json!([{"type":"tool_search","execution":"client","parameters":{"type":"object"}}]);
+    body["input"].as_array_mut().unwrap().push(json!({"type":"tool_search_call","execution":"client","call_id":"search_1","arguments":{"query":"lookup"}}));
     body["input"].as_array_mut().unwrap().push(json!({
         "type":"tool_search_output",
         "call_id":"search_1",
@@ -1037,11 +1045,13 @@ async fn websocket_converts_historical_tool_schema_before_oneapi_request() {
 
     let requests = upstream_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["tools"][0]["function"]["name"], "lookup");
-    assert_eq!(
-        requests[0]["tools"][0]["function"]["parameters"]["type"],
-        "object"
-    );
+    let lookup = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "lookup")
+        .unwrap();
+    assert_eq!(lookup["function"]["parameters"]["type"], "object");
 }
 
 #[tokio::test]

@@ -1,4 +1,8 @@
 mod common;
+#[path = "native_plugins/selected_credential.rs"]
+mod selected_credential;
+#[path = "native_plugins/v2.rs"]
+mod v2;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -1915,6 +1919,7 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
     initial.plugins.insert(
         "plugin-alpha".to_owned(),
         codex_mixin::plugin_host::InstalledPluginRecord {
+            activation: None,
             enabled: true,
             source: "local:a".to_owned(),
             installed_at_ms: 1,
@@ -1933,6 +1938,7 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
         state.plugins.insert(
             "plugin-beta".to_owned(),
             codex_mixin::plugin_host::InstalledPluginRecord {
+                activation: None,
                 enabled: true,
                 source: "local:b".to_owned(),
                 installed_at_ms: 2,

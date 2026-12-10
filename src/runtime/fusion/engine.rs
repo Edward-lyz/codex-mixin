@@ -1,30 +1,24 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::future::join_all;
-use tokio::sync::Semaphore;
+
+use crate::config::{FusionEffort, FusionWorkflowPattern};
 
 use super::analysis::*;
-use super::cli_runner::{
-    HeadlessCli, HeadlessCliKind, LoopbackTarget, MAX_CONCURRENT_HEADLESS_PANELS,
-    cli_model_for_panel, detect_available_clis, resolve_loopback_target, run_headless_panel,
-    should_try_secondary_cli,
-};
+use super::health::{rank_healthy_single, resolve_fast_model};
+use super::policy::{TurnPlan, plan_turn};
 use super::prompts::*;
 use super::render::*;
+use super::session::{FusionRuntime, TurnProbes};
 use super::types::*;
 use super::*;
-
-struct PanelOutcome {
-    text: String,
-    runner: &'static str,
-}
 
 #[derive(Clone)]
 pub struct FusionEngine {
     executor: GatewayExecutor,
     profile: FusionProfile,
     headers: HeaderMap,
+    runtime: Arc<FusionRuntime>,
 }
 
 impl FusionEngine {
@@ -33,11 +27,17 @@ impl FusionEngine {
             executor: executor.clone(),
             profile: profile.clone(),
             headers: HeaderMap::new(),
+            runtime: Arc::default(),
         }
     }
 
     pub(crate) fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers = headers;
+        self
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: Arc<FusionRuntime>) -> Self {
+        self.runtime = runtime;
         self
     }
 
@@ -51,23 +51,61 @@ impl FusionEngine {
             .map(|(stream, _)| stream)
     }
 
+    /// Routes tool continuations within an active turn to the exact model that
+    /// emitted the referenced tool call or response (handling interleaved or
+    /// sessionless turns cleanly), falling back to the session's sticky root
+    /// model and then the profile's active model.
     pub(crate) async fn stream_final_continuation_and_body(
         &self,
         body: Value,
         routing: Option<&UpstreamRouting>,
     ) -> Result<(ResponseStream, Value), GatewayError> {
         let fusion_model = self.profile.model_slug();
-        let active_model = self.profile.active_model_now();
+        let active_model = self.continuation_model(&body, routing);
         let plan = fusion_request_plan(
             &self.executor,
-            active_model,
+            &active_model,
             body,
             routing,
             Some(fusion_model),
         )?;
-        self.executor
+        let (stream, returned_body) = self
+            .executor
             .stream_and_return_body(plan, &self.headers)
-            .await
+            .await?;
+        let observed = observe_response_owners(
+            stream,
+            Arc::clone(&self.runtime),
+            self.profile.id.clone(),
+            active_model,
+            || {},
+        );
+        Ok((observed, returned_body))
+    }
+
+    fn continuation_model(&self, body: &Value, routing: Option<&UpstreamRouting>) -> String {
+        if self.profile.mode == FusionMode::Orchestration {
+            let referenced = self.profile.referenced_models();
+            let previous_response_id = body.get("previous_response_id").and_then(Value::as_str);
+            let call_ids = extract_continuation_call_ids(body);
+            if let Some(owner) = self.runtime.owner_for_continuation(
+                &self.profile.id,
+                previous_response_id,
+                &call_ids,
+            ) && referenced.iter().any(|model| *model == owner)
+            {
+                return owner;
+            }
+            if let Some(routing) = routing
+                && let Some(sticky_root) = self
+                    .runtime
+                    .active_root_model(&self.profile.id, &routing.session_id)
+                && referenced.iter().any(|model| *model == sticky_root)
+            {
+                return sticky_root;
+            }
+        }
+        self.profile.active_model_now().to_owned()
     }
 
     pub(crate) fn stream_with_routing(
@@ -75,251 +113,921 @@ impl FusionEngine {
         body: Value,
         routing: Option<UpstreamRouting>,
     ) -> ResponseStream {
+        if self.profile.mode == FusionMode::TimeRotation {
+            return self.stream_time_rotation(body, routing);
+        }
+        let plan = plan_turn(
+            &self.executor,
+            &self.runtime,
+            &self.profile,
+            &body,
+            routing.as_ref(),
+        );
+        match plan.pattern {
+            FusionWorkflowPattern::Single => self.stream_single_workflow(plan, body, routing),
+            FusionWorkflowPattern::Cascade => self.stream_cascade_workflow(plan, body, routing),
+            FusionWorkflowPattern::Critique => self.stream_critique_workflow(plan, body, routing),
+        }
+    }
+
+    fn record_root_success(
+        &self,
+        model: &str,
+        pattern: FusionWorkflowPattern,
+        plan: &TurnPlan,
+        routing: Option<&UpstreamRouting>,
+    ) {
+        self.runtime.record_model_success(model);
+        if let Some(routing) = routing {
+            self.runtime.record_session_turn(
+                &self.profile.id,
+                &routing.session_id,
+                model,
+                pattern,
+                plan.signals.complexity,
+                plan.signals.context_tokens_est,
+            );
+        }
+    }
+
+    fn stream_time_rotation(self, body: Value, routing: Option<UpstreamRouting>) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
-            if self.profile.mode == FusionMode::TimeRotation {
-                let active_model = self.profile.active_model_now().to_owned();
-                match stream_fusion_response(
-                    &self.executor,
-                    &active_model,
-                    body,
-                    &self.headers,
-                    routing.as_ref(),
-                    Some(&fusion_model),
-                )
-                .await
-                {
-                    Ok(mut active_stream) => {
-                        while let Some(chunk) = active_stream.next().await {
-                            yield chunk;
+            let active_model = self.profile.active_model_now().to_owned();
+            match stream_fusion_response(
+                &self.executor,
+                &active_model,
+                body,
+                &self.headers,
+                routing.as_ref(),
+                Some(&fusion_model),
+            )
+            .await
+            {
+                Ok(mut active_stream) => {
+                    while let Some(chunk) = active_stream.next().await {
+                        yield chunk;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        model = active_model,
+                        error = %error,
+                        "fusion time route failed"
+                    );
+                    yield Ok(failed_event(&fusion_model, &error.to_string()));
+                }
+            }
+        };
+        stream.boxed()
+    }
+
+    fn stream_single_workflow(
+        self,
+        plan: TurnPlan,
+        body: Value,
+        routing: Option<UpstreamRouting>,
+    ) -> ResponseStream {
+        let stream = async_stream::stream! {
+            let fusion_model = self.profile.model_slug();
+            if let Some(note) = single_progress_note(&plan, self.profile.show_intermediate_results) {
+                yield Ok::<Bytes, Infallible>(progress_event(&fusion_model, &note));
+            }
+            let mut single_body = body.clone();
+            single_body["model"] = Value::String(plan.root_model.clone());
+            single_body["stream"] = Value::Bool(true);
+            apply_planned_effort(
+                &self.executor,
+                &plan.root_model,
+                &mut single_body,
+                plan.root_effort.as_deref(),
+                true,
+            );
+
+            match stream_fusion_response(
+                &self.executor,
+                &plan.root_model,
+                single_body,
+                &self.headers,
+                routing.as_ref(),
+                Some(&fusion_model),
+            )
+            .await
+            {
+                Ok(active_stream) => {
+                    let engine = self.clone();
+                    let success_plan = plan.clone();
+                    let success_routing = routing.clone();
+                    let mut observed = observe_response_owners(
+                        active_stream,
+                        Arc::clone(&self.runtime),
+                        self.profile.id.clone(),
+                        plan.root_model.clone(),
+                        move || engine.record_root_success(
+                            &success_plan.root_model,
+                            FusionWorkflowPattern::Single,
+                            &success_plan,
+                            success_routing.as_ref(),
+                        ),
+                    );
+                    while let Some(chunk) = observed.next().await {
+                        yield chunk;
+                    }
+                }
+                Err(primary_error) => {
+                    if is_transient_gateway_error(&primary_error) {
+                        self.runtime
+                            .record_transient_failure(&plan.root_model, primary_error.to_string());
+                    }
+                    let mut probes = TurnProbes::default();
+                    let fallback = if is_recoverable_upstream_error(&primary_error) {
+                        let fast_model = resolve_fast_model(
+                            &self.executor, &self.runtime, &self.profile, &mut probes,
+                        );
+                        let mut skipped = plan.skipped_models.clone();
+                        rank_healthy_single(
+                            &self.executor,
+                            &self.runtime,
+                            &self.profile,
+                            &fast_model,
+                            None,
+                            Some(&plan.root_model),
+                            plan.signals,
+                            &mut skipped,
+                            &mut probes,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some((fallback, _)) = fallback {
+                        probes.retain_models(&[&fallback]);
+                        self.runtime.metrics().record_runtime_fallback();
+                        tracing::warn!(
+                            profile_id = %self.profile.id,
+                            failed_model = %plan.root_model,
+                            fallback_model = %fallback,
+                            error = %primary_error,
+                            "fusion single model failed; falling back to healthy single"
+                        );
+                        yield Ok(progress_event(
+                            &fusion_model,
+                            &format!(
+                                "Fusion fallback: {} failed; switching to {}...",
+                                plan.root_model, fallback
+                            ),
+                        ));
+                        let mut fallback_body = body;
+                        fallback_body["model"] = Value::String(fallback.clone());
+                        fallback_body["stream"] = Value::Bool(true);
+                        apply_planned_effort(
+                            &self.executor,
+                            &fallback,
+                            &mut fallback_body,
+                            plan.root_effort.as_deref(),
+                            true,
+                        );
+                        match stream_fusion_response(
+                            &self.executor,
+                            &fallback,
+                            fallback_body,
+                            &self.headers,
+                            routing.as_ref(),
+                            Some(&fusion_model),
+                        )
+                        .await
+                        {
+                            Ok(fallback_stream) => {
+                                let success_model = fallback.clone();
+                                let mut observed = observe_response_owners(
+                                    fallback_stream,
+                                    Arc::clone(&self.runtime),
+                                    self.profile.id.clone(),
+                                    fallback,
+                                    move || self.record_root_success(
+                                        &success_model,
+                                        FusionWorkflowPattern::Single,
+                                        &plan,
+                                        routing.as_ref(),
+                                    ),
+                                );
+                                while let Some(chunk) = observed.next().await {
+                                    yield chunk;
+                                }
+                                return;
+                            }
+                            Err(fallback_error) => {
+                                if is_transient_gateway_error(&fallback_error) {
+                                    self.runtime.record_transient_failure(
+                                        &fallback,
+                                        fallback_error.to_string(),
+                                    );
+                                }
+                                tracing::warn!(
+                                    model = %fallback,
+                                    error = %fallback_error,
+                                    "fusion fallback single model failed"
+                                );
+                                yield Ok(failed_event(&fusion_model, &fallback_error.to_string()));
+                                return;
+                            }
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            model = active_model,
-                            error = %error,
-                            "fusion time route failed"
+                    tracing::warn!(
+                        model = %plan.root_model,
+                        error = %primary_error,
+                        "fusion single model request failed"
+                    );
+                    yield Ok(failed_event(&fusion_model, &primary_error.to_string()));
+                }
+            }
+        };
+        stream.boxed()
+    }
+
+    fn stream_cascade_workflow(
+        self,
+        plan: TurnPlan,
+        body: Value,
+        routing: Option<UpstreamRouting>,
+    ) -> ResponseStream {
+        let stream = async_stream::stream! {
+            let fusion_model = self.profile.model_slug();
+            let Some(draft_model) = plan.draft_model.clone() else {
+                yield Ok(failed_event(&fusion_model, "Cascade plan has no draft model"));
+                return;
+            };
+            let judge_model = plan
+                .judge_model
+                .clone()
+                .unwrap_or_else(|| self.profile.judge_model.clone());
+            let task = extract_user_task(&body);
+
+            yield Ok::<Bytes, Infallible>(progress_event(
+                &fusion_model,
+                &format!(
+                    "Fusion [{} \u{00b7} {}]: Cascade drafting with {}...",
+                    plan.effort.as_str(),
+                    plan.rule_id,
+                    draft_model
+                ),
+            ));
+
+            let mut draft_body = body.clone();
+            draft_body["model"] = Value::String(draft_model.clone());
+            draft_body["stream"] = Value::Bool(true);
+            apply_planned_effort(
+                &self.executor,
+                &draft_model,
+                &mut draft_body,
+                plan.draft_effort.as_deref(),
+                false,
+            );
+
+            let draft_result = tokio::time::timeout(
+                Duration::from_millis(self.profile.timeout_ms),
+                collect_fusion_response(
+                    &self.executor,
+                    &draft_model,
+                    draft_body,
+                    &self.headers,
+                    routing.as_ref(),
+                ),
+            )
+            .await;
+
+            let collected_draft = match draft_result {
+                Ok(Ok(collected)) if is_incomplete_response(&collected) => {
+                    self.runtime.record_model_success(&draft_model);
+                    self.runtime.metrics().record_cascade_repaired();
+                    let draft_summary = summarize_collected_response(&collected);
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        draft_model = %draft_model,
+                        "fusion cascade draft was truncated (incomplete); escalating to strong model"
+                    );
+                    yield Ok(progress_event(
+                        &fusion_model,
+                        &format!(
+                            "Cascade draft from {} was truncated; escalating to {}...",
+                            draft_model, plan.root_model
+                        ),
+                    ));
+                    let mut repair_body = body;
+                    if !draft_summary.trim().is_empty() {
+                        inject_cascade_repair_context(
+                            &mut repair_body,
+                            &draft_model,
+                            &draft_summary,
+                            None,
+                            &["initial draft was truncated (max_output_tokens)".to_owned()],
+                            "Complete the answer cleanly without truncation.",
                         );
-                        yield Ok(failed_event(&fusion_model, &error.to_string()));
                     }
+                    let mut repair_stream =
+                        self.stream_repaired_final(plan, repair_body, routing, Vec::new());
+                    while let Some(chunk) = repair_stream.next().await {
+                        yield chunk;
+                    }
+                    return;
+                }
+                Ok(Ok(collected)) if !summarize_collected_response(&collected).trim().is_empty() => {
+                    self.runtime.record_model_success(&draft_model);
+                    collected
+                }
+                Ok(Ok(_)) => {
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        draft_model = %draft_model,
+                        "fusion cascade draft was empty; escalating to strong model"
+                    );
+                    yield Ok(progress_event(
+                        &fusion_model,
+                        &format!(
+                            "Cascade draft from {} was empty; escalating to {}...",
+                            draft_model, plan.root_model
+                        ),
+                    ));
+                    let mut repair_stream = self.stream_repaired_final(
+                        plan,
+                        body,
+                        routing,
+                        Vec::new(),
+                    );
+                    while let Some(chunk) = repair_stream.next().await {
+                        yield chunk;
+                    }
+                    return;
+                }
+                Ok(Err(error)) => {
+                    if is_transient_gateway_error(&error) {
+                        self.runtime
+                            .record_transient_failure(&draft_model, error.to_string());
+                    }
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        draft_model = %draft_model,
+                        error = %error,
+                        "fusion cascade draft failed; escalating to strong model"
+                    );
+                    yield Ok(progress_event(
+                        &fusion_model,
+                        &format!(
+                            "Cascade draft {} failed; escalating to {}...",
+                            draft_model, plan.root_model
+                        ),
+                    ));
+                    let mut repair_stream = self.stream_repaired_final(
+                        plan,
+                        body,
+                        routing,
+                        Vec::new(),
+                    );
+                    while let Some(chunk) = repair_stream.next().await {
+                        yield chunk;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    self.runtime
+                        .record_transient_failure(&draft_model, "cascade draft timeout".to_owned());
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        draft_model = %draft_model,
+                        "fusion cascade draft timed out; escalating to strong model"
+                    );
+                    yield Ok(progress_event(
+                        &fusion_model,
+                        &format!(
+                            "Cascade draft {} timed out; escalating to {}...",
+                            draft_model, plan.root_model
+                        ),
+                    ));
+                    let mut repair_stream = self.stream_repaired_final(
+                        plan,
+                        body,
+                        routing,
+                        Vec::new(),
+                    );
+                    while let Some(chunk) = repair_stream.next().await {
+                        yield chunk;
+                    }
+                    return;
+                }
+            };
+
+            let draft_summary = summarize_collected_response(&collected_draft);
+            yield Ok(progress_event(
+                &fusion_model,
+                &format!("Cascade judging draft with {}...", judge_model),
+            ));
+
+            let judge_body = cascade_judge_request(
+                &self.profile,
+                &judge_model,
+                &task,
+                &draft_summary,
+                plan.judge_effort.as_deref(),
+            );
+            let judge_result = tokio::time::timeout(
+                Duration::from_millis(self.profile.timeout_ms),
+                collect_fusion_response(
+                    &self.executor,
+                    &judge_model,
+                    judge_body,
+                    &self.headers,
+                    routing.as_ref(),
+                ),
+            )
+            .await;
+
+            let (accepted, score, issues, guidance, summary) = match judge_result {
+                Ok(Ok(judge_collected)) => {
+                    self.runtime.record_model_success(&judge_model);
+                    let raw = judge_collected.output_text();
+                    if let Some(parsed) = parse_cascade_judge(&raw) {
+                        let accepted = parsed.should_accept(plan.cascade_accept_score);
+                        let summary = if parsed.issues.is_empty() {
+                            if parsed.repair_guidance.is_empty() {
+                                "Draft met quality threshold.".to_owned()
+                            } else {
+                                parsed.repair_guidance.clone()
+                            }
+                        } else {
+                            parsed
+                                .issues
+                                .iter()
+                                .map(|issue| format!("- {issue}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        (
+                            accepted,
+                            Some(parsed.score),
+                            parsed.issues,
+                            parsed.repair_guidance,
+                            summary,
+                        )
+                    } else {
+                        let accept_on_unparsed = self.profile.effort == FusionEffort::Standard;
+                        (
+                            accept_on_unparsed,
+                            None,
+                            Vec::new(),
+                            raw.trim().to_owned(),
+                            "Judge returned unstructured output.".to_owned(),
+                        )
+                    }
+                }
+                Ok(Err(error)) => {
+                    if is_transient_gateway_error(&error) {
+                        self.runtime
+                            .record_transient_failure(&judge_model, error.to_string());
+                    }
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        judge_model = %judge_model,
+                        error = %error,
+                        "fusion cascade judge failed"
+                    );
+                    let accept = self.profile.effort == FusionEffort::Standard;
+                    (
+                        accept,
+                        None,
+                        Vec::new(),
+                        String::new(),
+                        format!("Judge failed ({error})."),
+                    )
+                }
+                Err(_) => {
+                    self.runtime
+                        .record_transient_failure(&judge_model, "cascade judge timeout".to_owned());
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        judge_model = %judge_model,
+                        "fusion cascade judge timed out"
+                    );
+                    let accept = self.profile.effort == FusionEffort::Standard;
+                    (
+                        accept,
+                        None,
+                        Vec::new(),
+                        String::new(),
+                        format!("Judge timed out after {} ms.", self.profile.timeout_ms),
+                    )
+                }
+            };
+
+            let mut details = Vec::new();
+            if self.profile.show_intermediate_results {
+                details.push(cascade_result_detail(&FusionCascadeDetail {
+                    rule_id: plan.rule_id.clone(),
+                    draft_model: draft_model.clone(),
+                    judge_model: judge_model.clone(),
+                    repair_model: (!accepted).then(|| plan.root_model.clone()),
+                    score,
+                    threshold: plan.cascade_accept_score,
+                    accepted,
+                    summary,
+                }));
+            }
+
+            if accepted {
+                self.runtime.metrics().record_cascade_accepted();
+                self.record_root_success(
+                    &draft_model,
+                    FusionWorkflowPattern::Cascade,
+                    &plan,
+                    routing.as_ref(),
+                );
+                let replay = replay_collected_response(&collected_draft, &fusion_model, &details);
+                self.runtime.record_turn_owners(
+                    &self.profile.id,
+                    &draft_model,
+                    Some(&replay.response_id),
+                    &replay.call_ids,
+                );
+                let score_note = score
+                    .map(|s| format!("{s}/5"))
+                    .unwrap_or_else(|| "fallback".to_owned());
+                yield Ok(progress_event(
+                    &fusion_model,
+                    &format!("Cascade accepted {draft_model} draft (score {score_note})."),
+                ));
+                for event in replay.events {
+                    yield Ok(event);
                 }
                 return;
             }
+
+            self.runtime.metrics().record_cascade_repaired();
+            let score_note = score
+                .map(|s| format!("{s}/5"))
+                .unwrap_or_else(|| "unavailable".to_owned());
+            yield Ok(progress_event(
+                &fusion_model,
+                &format!(
+                    "Cascade score {score_note} < {}; repairing with {}...",
+                    plan.cascade_accept_score, plan.root_model
+                ),
+            ));
+            let mut repair_body = body;
+            inject_cascade_repair_context(
+                &mut repair_body,
+                &draft_model,
+                &draft_summary,
+                score,
+                &issues,
+                &guidance,
+            );
+            let mut repair_stream =
+                self.stream_repaired_final(plan, repair_body, routing, details);
+            while let Some(chunk) = repair_stream.next().await {
+                yield chunk;
+            }
+        };
+        stream.boxed()
+    }
+
+    fn stream_critique_workflow(
+        self,
+        plan: TurnPlan,
+        body: Value,
+        routing: Option<UpstreamRouting>,
+    ) -> ResponseStream {
+        let stream = async_stream::stream! {
+            let fusion_model = self.profile.model_slug();
             let task = extract_user_task(&body);
-            let cwd = extract_environment_cwd(&body, &task);
-            let panel_cwd = cwd.as_deref().filter(|dir| dir.is_dir()).map(Path::to_path_buf);
-            let executor = if self.profile.panel_tools.enabled {
-                cwd.as_deref()
-                    .and_then(|cwd| match PanelToolExecutor::new(cwd) {
-                        Ok(executor) => Some(executor),
-                        Err(error) => {
-                            tracing::warn!(error = %error, "fusion panel tools disabled: invalid cwd");
-                            None
+            let authorized_cwd =
+                authorize_workspace_tools(&self.profile, &self.headers, &body, &task);
+            let tool_executor = authorized_cwd
+                .as_deref()
+                .and_then(|dir| CriticToolExecutor::new(dir).ok());
+
+            yield Ok::<Bytes, Infallible>(progress_event(
+                &fusion_model,
+                &format!(
+                    "Fusion [{} \u{00b7} {}]: Critique drafting with root {}...",
+                    plan.effort.as_str(),
+                    plan.rule_id,
+                    plan.root_model
+                ),
+            ));
+
+            let mut draft_body = body.clone();
+            draft_body["model"] = Value::String(plan.root_model.clone());
+            draft_body["stream"] = Value::Bool(true);
+            apply_planned_effort(
+                &self.executor,
+                &plan.root_model,
+                &mut draft_body,
+                plan.root_effort.as_deref(),
+                true,
+            );
+
+            let draft_result = tokio::time::timeout(
+                Duration::from_millis(self.profile.timeout_ms),
+                collect_fusion_response(
+                    &self.executor,
+                    &plan.root_model,
+                    draft_body,
+                    &self.headers,
+                    routing.as_ref(),
+                ),
+            )
+            .await;
+
+            let collected_draft = match draft_result {
+                Ok(Ok(collected)) if !summarize_collected_response(&collected).trim().is_empty() => {
+                    self.runtime.record_model_success(&plan.root_model);
+                    collected
+                }
+                other => {
+                    let (recoverable, err_msg) = match other {
+                        Ok(Ok(_)) => (true, "root draft returned empty output".to_owned()),
+                        Ok(Err(err)) => {
+                            if is_transient_gateway_error(&err) {
+                                self.runtime
+                                    .record_transient_failure(&plan.root_model, err.to_string());
+                            }
+                            (is_recoverable_upstream_error(&err), err.to_string())
                         }
-                    })
-            } else {
-                None
+                        Err(_) => {
+                            self.runtime.record_transient_failure(
+                                &plan.root_model,
+                                "critique root draft timeout".to_owned(),
+                            );
+                            (true, format!("root {} timed out", plan.root_model))
+                        }
+                    };
+                    let mut probes = TurnProbes::default();
+                    let fallback_model = if recoverable {
+                        let fast_model = resolve_fast_model(
+                            &self.executor, &self.runtime, &self.profile, &mut probes,
+                        );
+                        let mut skipped = plan.skipped_models.clone();
+                        rank_healthy_single(
+                            &self.executor,
+                            &self.runtime,
+                            &self.profile,
+                            &fast_model,
+                            None,
+                            Some(&plan.root_model),
+                            plan.signals,
+                            &mut skipped,
+                            &mut probes,
+                        )
+                    } else {
+                        None
+                    };
+                    let Some((fallback_model, _)) = fallback_model else {
+                        tracing::warn!(
+                            profile_id = %self.profile.id,
+                            root_model = %plan.root_model,
+                            error = %err_msg,
+                            "fusion critique root draft failed with no healthy fallback"
+                        );
+                        yield Ok(failed_event(&fusion_model, &err_msg));
+                        return;
+                    };
+                    self.runtime.metrics().record_runtime_fallback();
+                    tracing::warn!(
+                        profile_id = %self.profile.id,
+                        root_model = %plan.root_model,
+                        fallback_model = %fallback_model,
+                        error = %err_msg,
+                        "fusion critique root draft failed; falling back to single"
+                    );
+                    let mut fallback_plan = plan;
+                    probes.retain_models(&[&fallback_model]);
+                    fallback_plan._probe_guards = probes.into_guards();
+                    fallback_plan.pattern = FusionWorkflowPattern::Single;
+                    fallback_plan.root_model = fallback_model;
+                    fallback_plan.fallback_reason = Some(format!(
+                        "critique root failed ({err_msg}); fell back to single"
+                    ));
+                    let mut single_stream =
+                        self.stream_single_workflow(fallback_plan, body, routing);
+                    while let Some(chunk) = single_stream.next().await {
+                        yield chunk;
+                    }
+                    return;
+                }
             };
-            let loopback_target = if self.profile.panel_tools.enabled && panel_cwd.is_some() {
-                resolve_loopback_target(&self.executor.config)
-            } else {
-                None
-            };
-            let available_clis = if loopback_target.is_some() {
-                let headers = self.headers.clone();
-                tokio::task::spawn_blocking(move || detect_available_clis(&headers))
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let headless_prompt = (!available_clis.is_empty()).then(|| headless_panel_prompt(&task));
-            let headless_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HEADLESS_PANELS));
+
+            let draft_summary = summarize_collected_response(&collected_draft);
+            let total_critics = plan.critic_models.len();
+            yield Ok(progress_event(
+                &fusion_model,
+                &format!(
+                    "Critique reviewing draft with {total_critics} cross-family critic(s)..."
+                ),
+            ));
 
             let mut pending = FuturesUnordered::new();
-            for (index, model) in self.profile.panel_models.iter().enumerate() {
-                let model = model.as_str();
-                let executor = executor.as_ref();
-                let routing = routing.as_ref();
+            for (index, critic_model) in plan.critic_models.iter().enumerate() {
+                let model = critic_model.as_str();
                 let gateway = &self.executor;
                 let profile = &self.profile;
                 let headers = &self.headers;
-                let task = &task;
-                let available_clis = available_clis.as_slice();
-                let loopback_target = loopback_target.as_ref();
-                let panel_cwd = panel_cwd.as_deref();
-                let headless_prompt = headless_prompt.as_deref();
-                let headless_semaphore = Arc::clone(&headless_semaphore);
+                let routing_ref = routing.as_ref();
+                let task_ref = &task;
+                let draft_ref = &draft_summary;
+                let tool_exec = profile
+                    .critic_tools
+                    .allows_model(model)
+                    .then_some(tool_executor.as_ref())
+                    .flatten();
+                let critic_effort = plan.critic_effort.as_deref();
+                let runtime_ref = self.runtime.as_ref();
                 pending.push(async move {
                     let timeout = Duration::from_millis(profile.timeout_ms);
                     let result = tokio::time::timeout(
                         timeout,
-                        run_panel_with_fallback(
+                        run_critic_model(
                             gateway,
+                            runtime_ref,
                             profile,
                             model,
-                            task,
-                            executor,
+                            task_ref,
+                            draft_ref,
+                            tool_exec,
+                            critic_effort,
                             headers,
-                            routing,
-                            available_clis,
-                            loopback_target,
-                            panel_cwd,
-                            headless_prompt,
-                            headless_semaphore,
+                            routing_ref,
                         ),
                     )
                     .map_err(|_| {
-                        format!("panel {model} timed out after {} ms", profile.timeout_ms)
+                        format!("critic {model} timed out after {} ms", profile.timeout_ms)
                     })
-                    .and_then(|result| async move { result })
+                    .and_then(|res| async move { res })
                     .await;
                     (index, model, result)
                 });
             }
 
-            let total = self.profile.panel_models.len();
-            let mut finished = 0;
-            let mut successful = Vec::new();
-            let mut panel_details = Vec::new();
+            let mut finished = 0usize;
+            let mut reviews: Vec<(usize, String, CritiqueReview)> = Vec::new();
+            let mut critic_details: Vec<FusionCritiqueMember> = Vec::new();
             while let Some((index, model, result)) = pending.next().await {
                 finished += 1;
                 match result {
-                    Ok(outcome) => {
-                        panel_details.push(FusionPanelDetail {
-                            index,
-                            model: model.to_owned(),
-                            runner: Some(outcome.runner),
-                            status: FusionPanelStatus::Completed,
-                            text: outcome.text.clone(),
-                        });
-                        successful.push(PanelResult {
-                            index,
-                            model: model.to_owned(),
-                            text: outcome.text,
-                        });
-                        let progress_label = if outcome.runner == "builtin" {
-                            format!("panel {model} 完成 ({finished}/{total})…")
-                        } else {
-                            format!("panel {model} ({}) 完成 ({finished}/{total})…", outcome.runner)
+                    Ok(review) => {
+                        self.runtime.record_model_success(model);
+                        let verdict = review.verdict;
+                        let verdict_label = match verdict {
+                            CritiqueVerdict::Approve => "approved",
+                            CritiqueVerdict::Revise => "requested revision",
                         };
-                        yield Ok::<Bytes, Infallible>(progress_event(
+                        critic_details.push(FusionCritiqueMember {
+                            index,
+                            model: model.to_owned(),
+                            status: FusionCriticStatus::Completed,
+                            verdict: Some(verdict),
+                            text: format_critique_review(&review),
+                        });
+                        reviews.push((index, model.to_owned(), review));
+                        yield Ok(progress_event(
                             &fusion_model,
-                            &progress_label,
+                            &format!(
+                                "Critic {model} {verdict_label} ({finished}/{total_critics})..."
+                            ),
                         ));
                     }
                     Err(error) => {
-                        tracing::warn!(model, error = %error, "fusion panel failed");
-                        panel_details.push(FusionPanelDetail {
+                        if error.contains("timed out") {
+                            self.runtime
+                                .record_transient_failure(model, "critic timeout".to_owned());
+                        }
+                        tracing::warn!(model, error = %error, "fusion critic failed");
+                        critic_details.push(FusionCritiqueMember {
                             index,
                             model: model.to_owned(),
-                            runner: None,
-                            status: FusionPanelStatus::Failed,
+                            status: FusionCriticStatus::Failed,
+                            verdict: None,
                             text: error,
                         });
                         yield Ok(progress_event(
                             &fusion_model,
-                            &format!("panel {model} 失败 ({finished}/{total})…"),
+                            &format!("Critic {model} failed ({finished}/{total_critics})..."),
                         ));
                     }
                 }
             }
-            successful.sort_by_key(|result| result.index);
-            panel_details.sort_by_key(|result| result.index);
+            drop(pending);
+            reviews.sort_by_key(|(index, _, _)| *index);
+            critic_details.sort_by_key(|member| member.index);
 
-            let (judge_detail, judge_analysis) = if successful.len() >= self.profile.min_successful {
-                yield Ok(progress_event(&fusion_model, "judge 分析中…"));
-                let panel_bundle = format_panel_bundle(&successful);
-                let judge_body = judge_request(&self.profile, &panel_bundle, &task);
-                let judge_result = tokio::time::timeout(
-                    Duration::from_millis(self.profile.timeout_ms),
-                    collect_fusion_response(
-                        &self.executor,
-                        &self.profile.judge_model,
-                        judge_body,
-                        &self.headers,
-                        routing.as_ref(),
-                    ),
-                )
-                .await;
-                match judge_result {
-                    Ok(Ok(collected)) => {
-                        let analysis = normalize_judge_analysis(&collected.output_text());
-                        let detail = FusionJudgeDetail {
-                            model: self.profile.judge_model.clone(),
-                            status: FusionJudgeStatus::Completed,
-                            text: analysis.clone(),
-                        };
-                        (detail, Some(analysis))
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(error = %error, "fusion judge failed; using panel outputs");
-                        (
-                            FusionJudgeDetail {
-                                model: self.profile.judge_model.clone(),
-                                status: FusionJudgeStatus::Failed,
-                                text: format!(
-                                    "{error}\n\nFalling back to the successful panel outputs."
-                                ),
-                            },
-                            Some(panel_bundle),
-                        )
-                    }
-                    Err(_) => {
-                        tracing::warn!("fusion judge timed out; using panel outputs");
-                        (
-                            FusionJudgeDetail {
-                                model: self.profile.judge_model.clone(),
-                                status: FusionJudgeStatus::TimedOut,
-                                text: format!(
-                                    "Timed out after {} ms. Falling back to the successful panel outputs.",
-                                    self.profile.timeout_ms
-                                ),
-                            },
-                            Some(panel_bundle),
-                        )
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    successful = successful.len(),
-                    required = self.profile.min_successful,
-                    "fusion panels below minimum; falling back to final model"
-                );
-                yield Ok(progress_event(
-                    &fusion_model,
-                    "panel 成功数不足，回退 final 模型…",
-                ));
-                (
-                    FusionJudgeDetail {
-                        model: self.profile.judge_model.clone(),
-                        status: FusionJudgeStatus::Skipped,
-                        text: format!(
-                            "Only {} panel(s) succeeded; {} required. The final model ran without judge analysis.",
-                            successful.len(),
-                            self.profile.min_successful
-                        ),
-                    },
-                    None,
-                )
-            };
+            let draft_incomplete = is_incomplete_response(&collected_draft);
+            let required_critics = self.profile.min_successful.min(total_critics).max(1);
+            let any_revise = reviews
+                .iter()
+                .any(|(_, _, review)| !review.is_clean_approval());
+            let met_approval_quorum =
+                !draft_incomplete && reviews.len() >= required_critics && !any_revise;
+            // Always honor actionable revision feedback from any completed critic
+            // even when another critic failed, and revise truncated drafts when
+            // critics ran. If a truncated draft must be replayed directly,
+            // `replay_collected_response` preserves `response.incomplete`.
+            let should_revise = any_revise || (draft_incomplete && !reviews.is_empty());
 
             let mut details = Vec::new();
             if self.profile.show_intermediate_results {
-                details.push(panel_results_detail(&panel_details));
-                details.push(judge_result_detail(&judge_detail));
+                details.push(critique_results_detail(
+                    &plan.rule_id,
+                    &plan.root_model,
+                    should_revise,
+                    &critic_details,
+                ));
             }
 
-            let mut final_body = body;
-            final_body["model"] = Value::String(self.profile.final_model.clone());
-            final_body["stream"] = Value::Bool(true);
-            if let Some(analysis) = judge_analysis {
-                inject_fusion_analysis(&mut final_body, &analysis, &successful);
+            if !should_revise {
+                self.runtime.metrics().record_critique_short_circuited();
+                self.record_root_success(
+                    &plan.root_model,
+                    FusionWorkflowPattern::Critique,
+                    &plan,
+                    routing.as_ref(),
+                );
+                let replay = replay_collected_response(&collected_draft, &fusion_model, &details);
+                self.runtime.record_turn_owners(
+                    &self.profile.id,
+                    &plan.root_model,
+                    Some(&replay.response_id),
+                    &replay.call_ids,
+                );
+                let note = if met_approval_quorum {
+                    format!(
+                        "Critique approved by {}/{} critic(s); returning root draft directly.",
+                        reviews.len(),
+                        total_critics
+                    )
+                } else if draft_incomplete {
+                    "Critique root draft was truncated and no critic completed; preserving incomplete status."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Critique below minimum ({}/{required_critics}); returning root draft directly.",
+                        reviews.len()
+                    )
+                };
+                yield Ok(progress_event(&fusion_model, &note));
+                for event in replay.events {
+                    yield Ok(event);
+                }
+                return;
             }
+
+            self.runtime.metrics().record_critique_revised();
+            yield Ok(progress_event(
+                &fusion_model,
+                &format!(
+                    "Revising with root {} using {} critic review(s)...",
+                    plan.root_model,
+                    reviews.len()
+                ),
+            ));
+            let review_pairs = reviews
+                .into_iter()
+                .map(|(_, model, review)| (model, review))
+                .collect::<Vec<_>>();
+            let mut revised_body = body;
+            inject_critique_feedback(&mut revised_body, &draft_summary, &review_pairs);
+            let mut revised_stream =
+                self.stream_repaired_final(plan, revised_body, routing, details);
+            while let Some(chunk) = revised_stream.next().await {
+                yield chunk;
+            }
+        };
+        stream.boxed()
+    }
+
+    fn stream_repaired_final(
+        self,
+        plan: TurnPlan,
+        mut final_body: Value,
+        routing: Option<UpstreamRouting>,
+        details: Vec<FusionDetail>,
+    ) -> ResponseStream {
+        let stream = async_stream::stream! {
+            let fusion_model = self.profile.model_slug();
+            final_body["model"] = Value::String(plan.root_model.clone());
+            final_body["stream"] = Value::Bool(true);
+            apply_planned_effort(
+                &self.executor,
+                &plan.root_model,
+                &mut final_body,
+                plan.root_effort.as_deref(),
+                true,
+            );
 
             match stream_fusion_response(
                 &self.executor,
-                &self.profile.final_model,
+                &plan.root_model,
                 final_body,
                 &self.headers,
                 routing.as_ref(),
@@ -336,6 +1044,7 @@ impl FusionEngine {
                         .collect::<Vec<_>>();
                     let mut decoder = SseDecoder::default();
                     let mut details_emitted = false;
+                    let mut settled = false;
                     while let Some(chunk) = final_stream.next().await {
                         let bytes = match chunk {
                             Ok(bytes) => bytes,
@@ -348,14 +1057,29 @@ impl FusionEngine {
                                 continue;
                             };
                             let is_created = event_name == "response.created";
+                            if !settled && matches!(
+                                payload.get("type").and_then(Value::as_str).unwrap_or(event_name),
+                                "response.completed" | "response.incomplete"
+                            ) {
+                                self.record_root_success(&plan.root_model, plan.pattern, &plan, routing.as_ref());
+                                settled = true;
+                            }
+                            record_event_owners(
+                                &self.runtime,
+                                &self.profile.id,
+                                &plan.root_model,
+                                event_name,
+                                &payload,
+                            );
                             patch_final_event(
                                 &mut payload,
                                 detail_count,
                                 &detail_items,
                                 &fusion_model,
                             );
-                            yield Ok(encode_event(event_name, &payload)
-                                .expect("fusion final event is serializable"));
+                            if let Ok(encoded) = encode_event(event_name, &payload) {
+                                yield Ok(encoded);
+                            }
                             if is_created && !details_emitted {
                                 for detail in &rendered_details {
                                     for event in &detail.events {
@@ -371,7 +1095,15 @@ impl FusionEngine {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %error, "fusion final model request failed");
+                    if is_transient_gateway_error(&error) {
+                        self.runtime
+                            .record_transient_failure(&plan.root_model, error.to_string());
+                    }
+                    tracing::warn!(
+                        model = %plan.root_model,
+                        error = %error,
+                        "fusion final model request failed"
+                    );
                     yield Ok(failed_event(&fusion_model, &error.to_string()));
                 }
             }
@@ -380,202 +1112,433 @@ impl FusionEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_panel_with_fallback(
-    executor: &GatewayExecutor,
+const WORKSPACE_ROOT_HEADER: &str = "x-codex-mixin-workspace";
+
+/// Authorizes host read-only workspace tools for Critique review.
+///
+/// Never exposes host filesystem tools based solely on untrusted prompt text:
+/// tools require `critic_tools.enabled == true` AND either:
+/// 1. a trusted loopback host header (`x-codex-mixin-workspace` with
+///    `LOOPBACK_PEER_HEADER`), or
+/// 2. an explicit `critic_tools.allowed_roots` allowlist containing the
+///    canonicalized candidate workspace directory.
+fn authorize_workspace_tools(
     profile: &FusionProfile,
-    model: &str,
-    task: &str,
-    panel_tool_executor: Option<&PanelToolExecutor>,
     headers: &HeaderMap,
-    routing: Option<&UpstreamRouting>,
-    available_clis: &[HeadlessCli],
-    loopback_target: Option<&LoopbackTarget>,
-    panel_cwd: Option<&Path>,
-    headless_prompt: Option<&str>,
-    headless_semaphore: Arc<Semaphore>,
-) -> Result<PanelOutcome, String> {
-    if let (Some(primary), Some(target), Some(cwd), Some(prompt), Some(cli_model)) = (
-        available_clis.first(),
-        loopback_target,
-        panel_cwd,
-        headless_prompt,
-        cli_model_for_panel(executor, model),
-    ) {
-        let permit = headless_semaphore
-            .acquire_owned()
-            .await
-            .map_err(|_| "headless panel semaphore closed".to_owned())?;
-        match run_headless_panel(primary, target, cwd, &cli_model, prompt).await {
-            Ok(text) => {
-                return Ok(PanelOutcome {
-                    text,
-                    runner: primary.kind.label(),
-                });
+    body: &Value,
+    task: &str,
+) -> Option<PathBuf> {
+    if !profile.critic_tools.enabled {
+        return None;
+    }
+    let candidate = candidate_workspace_root(profile, headers, body, task)?;
+    let canonical = canonicalize_workspace_dir(&profile.id, &candidate)?;
+    if !within_allowed_roots(profile, &canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn candidate_workspace_root(
+    profile: &FusionProfile,
+    headers: &HeaderMap,
+    body: &Value,
+    task: &str,
+) -> Option<PathBuf> {
+    if headers.contains_key(crate::gateway_access::LOOPBACK_PEER_HEADER)
+        && let Some(cwd) = headers
+            .get(WORKSPACE_ROOT_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(cwd));
+    }
+    if !profile.critic_tools.allowed_roots.is_empty() {
+        return extract_environment_cwd(body, task);
+    }
+    tracing::debug!(
+        profile_id = %profile.id,
+        "fusion host workspace tools withheld: no allowed_roots or trusted loopback workspace header"
+    );
+    None
+}
+
+fn canonicalize_workspace_dir(profile_id: &str, candidate: &std::path::Path) -> Option<PathBuf> {
+    match std::fs::canonicalize(candidate) {
+        Ok(path) if path.is_dir() => Some(path),
+        Ok(_) => {
+            tracing::warn!(profile_id, "fusion workspace tool root is not a directory");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                profile_id,
+                error = %error,
+                "fusion workspace tool root could not be canonicalized"
+            );
+            None
+        }
+    }
+}
+
+fn within_allowed_roots(profile: &FusionProfile, canonical: &std::path::Path) -> bool {
+    if profile.critic_tools.allowed_roots.is_empty() {
+        return true;
+    }
+    let authorized = profile.critic_tools.allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|allowed| canonical.starts_with(&allowed))
+    });
+    if !authorized {
+        tracing::warn!(
+            profile_id = %profile.id,
+            "fusion workspace tool root rejected: outside critic_tools.allowed_roots"
+        );
+    }
+    authorized
+}
+
+/// Observes a streamed Responses SSE response in pass-through fashion, recording
+/// emitted `response.id` and `function_call`/`custom_tool_call` `call_id`s under
+/// `model` so subsequent continuations route back to the originating model.
+fn observe_response_owners(
+    mut stream: ResponseStream,
+    runtime: Arc<FusionRuntime>,
+    profile_id: String,
+    model: String,
+    on_success: impl FnOnce() + Send + 'static,
+) -> ResponseStream {
+    let observed = async_stream::stream! {
+        let mut decoder = SseDecoder::default();
+        let mut on_success = Some(on_success);
+        while let Some(chunk) = stream.next().await {
+            if let Ok(bytes) = &chunk
+                && decoder.remaining().len().saturating_add(bytes.len()) <= 1024 * 1024
+            {
+                for event in decoder.push(bytes) {
+                    let event_name = event.event.as_deref().unwrap_or("message");
+                    if matches!(
+                        event_name,
+                        "response.created"
+                            | "response.output_item.done"
+                            | "response.completed"
+                            | "response.incomplete"
+                            | "message"
+                    ) && let Ok(payload) = serde_json::from_str::<Value>(&event.data)
+                    {
+                        if matches!(
+                            payload.get("type").and_then(Value::as_str).unwrap_or(event_name),
+                            "response.completed" | "response.incomplete"
+                        ) && let Some(on_success) = on_success.take() {
+                            on_success();
+                        }
+                        record_event_owners(
+                            &runtime,
+                            &profile_id,
+                            &model,
+                            event_name,
+                            &payload,
+                        );
+                    }
+                }
             }
-            Err(primary_error) => {
-                tracing::warn!(
-                    model,
-                    cli = primary.kind.label(),
-                    error = %primary_error,
-                    "headless fusion panel failed; checking fallback"
-                );
-                if should_try_secondary_cli(&primary_error)
-                    && let Some(secondary) = select_secondary_cli(&available_clis[1..])
-                {
-                    match run_headless_panel(secondary, target, cwd, &cli_model, prompt).await {
-                        Ok(text) => {
-                            return Ok(PanelOutcome {
-                                text,
-                                runner: secondary.kind.label(),
-                            });
-                        }
-                        Err(secondary_error) => {
-                            tracing::warn!(
-                                model,
-                                cli = secondary.kind.label(),
-                                error = %secondary_error,
-                                "secondary headless fusion panel failed; falling back to builtin tools"
-                            );
-                        }
+            yield chunk;
+        }
+    };
+    observed.boxed()
+}
+
+fn record_event_owners(
+    runtime: &FusionRuntime,
+    profile_id: &str,
+    model: &str,
+    event_name: &str,
+    payload: &Value,
+) {
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(event_name);
+    let mut response_id: Option<&str> = None;
+    let mut call_ids: Vec<String> = Vec::new();
+    match kind {
+        "response.created" => {
+            response_id = payload.pointer("/response/id").and_then(Value::as_str);
+        }
+        "response.output_item.done" => {
+            if let Some(item) = payload.get("item")
+                && matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("function_call" | "custom_tool_call" | "tool_search_call")
+                )
+                && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+            {
+                call_ids.push(call_id.to_owned());
+            }
+        }
+        "response.completed" | "response.incomplete" => {
+            response_id = payload.pointer("/response/id").and_then(Value::as_str);
+            if let Some(items) = payload
+                .pointer("/response/output")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("function_call" | "custom_tool_call" | "tool_search_call")
+                    ) && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                    {
+                        call_ids.push(call_id.to_owned());
                     }
                 }
             }
         }
-        drop(permit);
+        _ => return,
     }
-
-    let text = run_panel_model(
-        executor,
-        profile,
-        model,
-        task,
-        panel_tool_executor,
-        headers,
-        routing,
-    )
-    .await?;
-    Ok(PanelOutcome {
-        text,
-        runner: "builtin",
-    })
+    runtime.record_turn_owners(profile_id, model, response_id, &call_ids);
 }
 
-fn select_secondary_cli(candidates: &[HeadlessCli]) -> Option<&HeadlessCli> {
-    candidates
-        .iter()
-        .find(|cli| cli.kind == HeadlessCliKind::Pi)
-        .or_else(|| candidates.first())
+fn single_progress_note(plan: &TurnPlan, show_intermediate: bool) -> Option<String> {
+    if let Some(fallback) = &plan.fallback_reason {
+        return Some(format!(
+            "Fusion [{} \u{00b7} {}]: {fallback}",
+            plan.effort.as_str(),
+            plan.rule_id
+        ));
+    }
+    if !show_intermediate {
+        return None;
+    }
+    let sticky = if plan.sticky_kept {
+        " (sticky cache)"
+    } else if let Some(prev) = &plan.switched_from {
+        return Some(format!(
+            "Fusion [{} \u{00b7} {}]: Single -> {} (switched from {prev})",
+            plan.effort.as_str(),
+            plan.rule_id,
+            plan.root_model
+        ));
+    } else {
+        ""
+    };
+    Some(format!(
+        "Fusion [{} \u{00b7} {}]: Single -> {}{sticky}",
+        plan.effort.as_str(),
+        plan.rule_id,
+        plan.root_model
+    ))
 }
 
-pub(super) async fn run_panel_model(
+fn apply_planned_effort(
     executor: &GatewayExecutor,
+    model_reference: &str,
+    body: &mut Value,
+    planned_effort: Option<&str>,
+    preserve_client_effort: bool,
+) {
+    let Some(planned_effort) = planned_effort else {
+        return;
+    };
+    if preserve_client_effort
+        && body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| !effort.trim().is_empty())
+    {
+        return;
+    }
+    if let Ok(crate::gateway::ResolvedModelRoute::Provider {
+        provider_id,
+        upstream_model_id,
+        ..
+    }) = executor.resolve_model_reference(model_reference)
+        && let Some(provider) = executor.providers.provider(&provider_id)
+        && provider.model_supports_thinking(&upstream_model_id) == Some(false)
+    {
+        return;
+    }
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.insert(
+            "effort".to_owned(),
+            Value::String(planned_effort.to_owned()),
+        );
+    } else if let Some(object) = body.as_object_mut() {
+        object.insert("reasoning".to_owned(), json!({"effort": planned_effort}));
+    }
+}
+
+fn is_transient_gateway_error(error: &GatewayError) -> bool {
+    match error {
+        GatewayError::UpstreamStatus { status, .. } => {
+            status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+        }
+        GatewayError::Http(err) => err.is_timeout() || err.is_connect() || err.is_body(),
+        _ => false,
+    }
+}
+
+fn is_recoverable_upstream_error(error: &GatewayError) -> bool {
+    matches!(
+        error,
+        GatewayError::UpstreamStatus { .. } | GatewayError::Upstream(_) | GatewayError::Http(_)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_critic_model(
+    executor: &GatewayExecutor,
+    runtime: &FusionRuntime,
     profile: &FusionProfile,
     model: &str,
     task: &str,
-    panel_tool_executor: Option<&PanelToolExecutor>,
+    draft_summary: &str,
+    critic_tool_executor: Option<&CriticToolExecutor>,
+    critic_effort: Option<&str>,
     headers: &HeaderMap,
     routing: Option<&UpstreamRouting>,
-) -> Result<String, String> {
-    let mut body = panel_request(profile, model, task, panel_tool_executor.is_some());
-    let mut rounds = 0;
-    let mut calls = 0;
+) -> Result<CritiqueReview, String> {
+    let mut body = critique_review_request(
+        profile,
+        model,
+        task,
+        draft_summary,
+        critic_tool_executor.is_some(),
+        critic_effort,
+    );
+    let mut rounds = 0usize;
+    let mut calls = 0usize;
     let mut tool_evidence = Vec::new();
     let mut conclusion_attempted = false;
     loop {
         let (mut collected, returned_body) =
             collect_fusion_response_preserving_body(executor, model, body, headers, routing)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    if is_transient_gateway_error(&error) {
+                        runtime.record_transient_failure(model, error.to_string());
+                    }
+                    error.to_string()
+                })?;
         body = returned_body;
-        let tool_calls = collected
-            .output_items()
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
-            .map(|call| {
-                (
-                    call.get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("missing-call-id")
-                        .to_owned(),
-                    call.get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    call.get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}")
-                        .to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let tool_calls = extract_function_calls(&collected);
         if tool_calls.is_empty() {
             let output_text = collected.output_text();
-            if output_text.trim().is_empty() {
-                return Err(format!("panel {model} returned no text"));
-            }
-            return normalize_panel_analysis(&output_text)
-                .map_err(|error| format!("panel {model} {error}"));
+            return parse_critique_review(&output_text)
+                .map_err(|error| format!("critic {model} {error}"));
         }
         if conclusion_attempted {
             return Err(format!(
-                "panel {model} requested tools during its forced conclusion"
+                "critic {model} requested tools during its forced conclusion"
             ));
         }
-
-        let Some(panel_tool_executor) = panel_tool_executor else {
-            return Err(format!("panel {model} requested unavailable tools"));
+        let Some(critic_tool_executor) = critic_tool_executor else {
+            return Err(format!("critic {model} requested unavailable tools"));
         };
-        let input = body
-            .get_mut("input")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| "panel request input is not an array".to_owned())?;
-        let output_items = collected
-            .response
-            .get_mut("output")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        input.extend(output_items);
-        let mut tasks = Vec::with_capacity(tool_calls.len());
-        for (call_id, name, arguments) in tool_calls {
-            let allowed = calls < profile.panel_tools.max_calls_per_model;
-            if allowed {
-                calls += 1;
-            }
-            let panel_tool_executor = panel_tool_executor.clone();
-            tasks.push(async move {
-                let evidence_prefix = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
-                let output = if allowed {
-                    tokio::task::spawn_blocking(move || {
-                        panel_tool_executor.execute(&name, &arguments)
-                    })
-                    .await
-                    .map_err(|error| format!("panel tool task failed: {error}"))?
-                    .unwrap_or_else(|error| format!("tool error: {error}"))
-                } else {
-                    "tool error: per-model call limit reached".to_owned()
-                };
-                Ok::<_, String>((call_id, evidence_prefix, output))
-            });
-        }
-        for result in join_all(tasks).await {
-            let (call_id, evidence_prefix, output) = result?;
-            tool_evidence.push(format!("{evidence_prefix}{output}"));
-            input.push(json!({
-                "type":"function_call_output",
-                "call_id":call_id,
-                "output":output
-            }));
-        }
+        execute_critic_tool_round(
+            &mut body,
+            &mut collected,
+            tool_calls,
+            critic_tool_executor,
+            profile.critic_tools.max_calls_per_model,
+            &mut calls,
+            &mut tool_evidence,
+        )
+        .await?;
         rounds += 1;
-        if rounds >= profile.panel_tools.max_rounds
-            || calls >= profile.panel_tools.max_calls_per_model
+        if rounds >= profile.critic_tools.max_rounds
+            || calls >= profile.critic_tools.max_calls_per_model
         {
-            body = panel_conclusion_request(profile, model, task, &tool_evidence);
+            body = critique_conclusion_request(
+                profile,
+                model,
+                task,
+                draft_summary,
+                &tool_evidence,
+                critic_effort,
+            );
             conclusion_attempted = true;
         }
     }
+}
+
+fn extract_function_calls(
+    collected: &crate::protocol::CollectedResponse,
+) -> Vec<(String, String, String)> {
+    collected
+        .output_items()
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        .map(|call| {
+            (
+                call.get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing-call-id")
+                    .to_owned(),
+                call.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                call.get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+async fn execute_critic_tool_round(
+    body: &mut Value,
+    collected: &mut crate::protocol::CollectedResponse,
+    tool_calls: Vec<(String, String, String)>,
+    critic_tool_executor: &CriticToolExecutor,
+    max_calls_per_model: usize,
+    calls: &mut usize,
+    tool_evidence: &mut Vec<String>,
+) -> Result<(), String> {
+    let input = body
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "critic request input is not an array".to_owned())?;
+    let output_items = collected
+        .response
+        .get_mut("output")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    input.extend(output_items);
+    let mut tasks = Vec::with_capacity(tool_calls.len());
+    for (call_id, name, arguments) in tool_calls {
+        let allowed = *calls < max_calls_per_model;
+        if allowed {
+            *calls += 1;
+        }
+        let critic_tool_executor = critic_tool_executor.clone();
+        tasks.push(async move {
+            let evidence_prefix = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
+            let output = if allowed {
+                tokio::task::spawn_blocking(move || critic_tool_executor.execute(&name, &arguments))
+                    .await
+                    .map_err(|error| format!("critic tool task failed: {error}"))?
+                    .unwrap_or_else(|error| format!("tool error: {error}"))
+            } else {
+                "tool error: per-model call limit reached".to_owned()
+            };
+            Ok::<_, String>((call_id, evidence_prefix, output))
+        });
+    }
+    for result in join_all(tasks).await {
+        let (call_id, evidence_prefix, output) = result?;
+        tool_evidence.push(format!("{evidence_prefix}{output}"));
+        input.push(json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output
+        }));
+    }
+    Ok(())
 }
 
 pub(super) async fn collect_fusion_response(
@@ -647,9 +1610,9 @@ fn fusion_request_plan(
 }
 
 fn restore_request_field(body: &mut Value, field: &str, original: Option<Value>) {
-    let object = body
-        .as_object_mut()
-        .expect("responses request must be an object");
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
     match original {
         Some(value) => {
             object.insert(field.to_owned(), value);

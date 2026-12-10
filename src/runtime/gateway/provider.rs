@@ -330,10 +330,17 @@ pub(crate) async fn stream_provider_response(
     let session_id = routing
         .map(|routing| routing.session_id.as_str())
         .unwrap_or("default");
-    let redaction =
-        executor
-            .plugins
-            .before_request(provider.id(), upstream_model_id, session_id, body)?;
+    // Native replay uses more than canonical input (system, tools and additional wire
+    // fields). Both views must be redacted under ONE session before conversion restores them.
+    let (redaction, replay) = protect_native_replay(
+        executor,
+        provider.id(),
+        upstream_model_id,
+        session_id,
+        body,
+        native_messages,
+    )?;
+    let native_messages = replay.as_ref().or(native_messages);
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -384,6 +391,42 @@ pub(crate) async fn stream_provider_response(
             redaction,
         )
     })
+}
+
+type NativeReplay = (crate::anthropic::MessageRequest, Value);
+type ProtectedReplay = (
+    Option<std::sync::Arc<crate::plugin::RedactionSession>>,
+    Option<NativeReplay>,
+);
+fn protect_native_replay(
+    executor: &GatewayExecutor,
+    provider: &str,
+    model: &str,
+    session: &str,
+    body: &mut Value,
+    native_messages: Option<&NativeReplay>,
+) -> Result<ProtectedReplay, GatewayError> {
+    let mut replay = None;
+    let redaction = if let Some((native, original)) = native_messages
+        && executor.plugins.redacts(provider)
+    {
+        let mut typed = serde_json::to_value(native)?;
+        let mut original = original.clone();
+        let session = executor.plugins.before_request_with_replay(
+            provider,
+            model,
+            session,
+            body,
+            &mut [&mut typed, &mut original],
+        )?;
+        replay = Some((serde_json::from_value(typed)?, original));
+        session
+    } else {
+        executor
+            .plugins
+            .before_request(provider, model, session, body)?
+    };
+    Ok((redaction, replay))
 }
 
 async fn stream_anthropic_messages(
@@ -447,17 +490,6 @@ async fn stream_anthropic_messages(
             });
             tools.extend(converted.request.tools);
             converted.request.tools = tools;
-        }
-        if native_messages.is_none()
-            && wire_policy.uses_session_affinity()
-            && let Some(routing) = routing
-        {
-            // Upstreams that convert Anthropic Messages to OpenAI accept only
-            // an optional string `metadata.user_id`. `session_id` is a 400
-            // ("Anthropic feature at \"metadata\" ... is not supported")
-            // on models behind that conversion, such as GLM-5.3.
-            // Session affinity still travels in the configured header.
-            converted.request.metadata = Some(json!({"user_id": routing.hash_key}));
         }
         Ok::<_, GatewayError>(converted)
     };
@@ -725,11 +757,27 @@ async fn stream_openai_responses(
         CacheShape::from_openai_responses(body),
     );
     let request_body = std::mem::take(body);
-    let (mut request_body, wire_body) = if official_native.is_some() {
-        let normalized = crate::upstream::normalize_official_responses_body(request_body.clone())?;
-        (Some(request_body), normalized)
+    // Preserve native behavior for known-capable or unknown upstreams; never
+    // learn by retrying a user turn. An explicit native limitation can be
+    // bridged locally if the client actually uses its own discovery protocol.
+    let bridge = if official_native.is_none()
+        && provider
+            .definition()
+            .cached_models
+            .iter()
+            .any(|model| model.id == upstream_model_id && provider.bridges_client_search(model))
+    {
+        crate::protocol::convert::client_search::ResponsesSearch::prepare(&request_body)?
     } else {
-        (None, request_body)
+        None
+    };
+    let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
+        (Some(request_body), wire, Some(bridge))
+    } else if official_native.is_some() {
+        let normalized = crate::upstream::normalize_official_responses_body(request_body.clone())?;
+        (Some(request_body), normalized, None)
+    } else {
+        (None, request_body, None)
     };
     let (upstream, returned_wire_body) = executor
         .upstream
@@ -827,12 +875,18 @@ async fn stream_openai_responses(
         )
         .await?);
     }
-    Ok(map_openai_responses_sse(
+    let stream = map_openai_responses_sse(
         observe_upstream_cache_usage(upstream.bytes_stream(), observation),
         upstream_model_id.to_owned(),
         downstream_model.to_owned(),
         plaintext_collaboration,
-    ))
+    );
+    Ok(match search {
+        Some(search) => {
+            super::responses::restore_client_search(stream, search, downstream_model.to_owned())
+        }
+        None => stream,
+    })
 }
 
 const INVALID_ENCRYPTED_CONTENT: &str = "invalid_encrypted_content";

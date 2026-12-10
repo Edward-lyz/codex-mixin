@@ -10,11 +10,10 @@ use serde_json::{Value, json};
 use tokio_tungstenite_proxy::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite_proxy::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite_proxy::tungstenite::{Error as WebSocketError, Message};
-use tokio_tungstenite_proxy::{MaybeTlsStream, WebSocketStream};
 
 use super::UpstreamAccess;
 use super::official::FORWARDED_OFFICIAL_HEADERS;
-use super::websocket::connect_official_websocket;
+use super::websocket::{UpstreamWebSocket, connect_official_websocket};
 use crate::error::GatewayError;
 use crate::protocol::sse::{
     encode_raw_event, response_failed_payload, response_failed_payload_with_error,
@@ -40,8 +39,6 @@ const TURN_METADATA_HEADERS: [(&str, &str); 5] = [
     ),
 ];
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
 #[derive(Default)]
 pub(super) struct ResponsesWebSockets {
     idle: VecDeque<IdleSocket>,
@@ -50,7 +47,7 @@ pub(super) struct ResponsesWebSockets {
 
 struct IdleSocket {
     key: Digest,
-    socket: Socket,
+    socket: UpstreamWebSocket,
     idle_since: Instant,
     fields: Digest,
     prefix: Vec<[u8; 32]>,
@@ -258,7 +255,7 @@ impl UpstreamAccess {
         incoming: &HeaderMap,
         authorization: &HeaderValue,
         account_id: Option<&HeaderValue>,
-    ) -> Result<Option<Socket>, GatewayError> {
+    ) -> Result<Option<UpstreamWebSocket>, GatewayError> {
         let (provider_id, url) = &endpoint;
         let mut request = url
             .as_str()
@@ -460,7 +457,10 @@ async fn live_idle_socket(entry: Option<IdleSocket>) -> Option<IdleSocket> {
 
 // A 1009 close explicitly rejects the message. Other transport failures
 // cannot establish that the turn is safe to send again over HTTP.
-async fn read_event(socket: &mut Socket, timeout: Duration) -> anyhow::Result<Option<Value>> {
+async fn read_event(
+    socket: &mut UpstreamWebSocket,
+    timeout: Duration,
+) -> anyhow::Result<Option<Value>> {
     tokio::time::timeout(timeout, async {
         while let Some(message) = socket.next().await {
             let bytes = match message.context("reading official Responses WebSocket")? {

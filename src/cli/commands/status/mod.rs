@@ -428,6 +428,7 @@ pub(in crate::cli) async fn probe_web_search(force: bool, json_output: bool) -> 
     let config = GatewayConfig::from_stored_config()?;
     let state = AppState::new(config)?;
     let mut models = state.fetch_models().await?;
+    crate::cli::progress_step("Explicit web search probe: upstream inference may be billed");
     let summary = state
         .probe_web_search_capabilities(&mut models, force)
         .await?;

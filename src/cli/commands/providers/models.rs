@@ -9,9 +9,7 @@ use crate::cli::commands::providers::official_models::{
     available_official_ids, load_official_catalog, load_official_models, refresh_official_models,
     same_account_catalog,
 };
-use crate::cli::commands::providers::{
-    TestProviderOptions, mutate_and_invalidate, normalize_model_ids,
-};
+use crate::cli::commands::providers::{TestProviderOptions, normalize_model_ids};
 use crate::cli::refresh_default_managed_codex_catalog;
 
 /// `official` still names the default ChatGPT account; the canonical provider
@@ -36,9 +34,6 @@ pub(crate) async fn discover_models(id: &str) -> anyhow::Result<()> {
         refresh_default_managed_codex_catalog().await?;
         crate::cli::sync_installed_client_models()?;
         return Ok(());
-    }
-    if !changes.auto_selected.is_empty() {
-        probe_new_models(id, &changes.auto_selected, false).await?;
     }
     if !changes.added.is_empty() || !changes.removed.is_empty() || !changes.updated.is_empty() {
         sync_model_clients().await?;
@@ -204,74 +199,26 @@ pub(in crate::cli) fn apply_official_model_refresh(
 }
 
 pub(crate) async fn probe_selected_models(id: &str) -> anyhow::Result<()> {
-    probe_models(id, None, false, false, true).await
-}
-
-/// Probe newly added or selected models automatically. Probes are paid
-/// completions, so a disabled provider is skipped; its selected models are
-/// probed by the gateway once the provider is enabled again.
-pub(crate) async fn probe_new_models(
-    id: &str,
-    model_ids: &[String],
-    refresh_clients: bool,
-) -> anyhow::Result<()> {
-    let config = crate::cli::commands::providers::required_config()?;
-    let id = codex_mixin::application::provider::resolve_provider_id(&config, id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
-    let provider = config
-        .providers
-        .iter()
-        .find(|provider| provider.id == id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
-    if matches!(provider.preset_id.as_deref(), Some("agy" | "kiro")) {
-        return Ok(());
-    }
-    if !provider.enabled {
-        tracing::info!(
-            provider_id = %id,
-            models = model_ids.join(","),
-            "skipping automatic capability probe for a disabled provider"
-        );
-        crate::cli::progress_step(&format!(
-            "Skipping capability probing for disabled provider {id}"
-        ));
-        return Ok(());
-    }
-    probe_models(&id, Some(model_ids), true, true, refresh_clients).await
-}
-
-async fn probe_models(
-    id: &str,
-    model_ids: Option<&[String]>,
-    quiet: bool,
-    fallback_only: bool,
-    refresh_clients: bool,
-) -> anyhow::Result<()> {
     let id = resolve_provider(id)?;
-    let summary = codex_mixin::application::provider::models::probe_provider_models(
-        &id,
-        model_ids,
-        fallback_only,
-        refresh_clients,
-    )
-    .await?;
-    if refresh_clients {
-        sync_model_clients().await?;
-    }
+    crate::cli::progress_step(&format!(
+        "Explicit capability probe for {id}: upstream inference may be billed"
+    ));
+    let summary =
+        codex_mixin::application::provider::models::probe_provider_models(&id, None, false, true)
+            .await?;
+    sync_model_clients().await?;
     crate::cli::progress_step(&format!(
         "Capability probing complete for {id}: {} models checked",
         summary.attempted
     ));
-    if !quiet {
-        println!(
-            "provider capabilities probed: {id} ({} models checked, {} reachable, {} indeterminate)",
-            summary.attempted, summary.supported, summary.indeterminate
-        );
-    }
+    println!(
+        "provider capabilities probed: {id} ({} models checked, {} reachable, {} indeterminate)",
+        summary.attempted, summary.supported, summary.indeterminate
+    );
     Ok(())
 }
 
-async fn sync_model_clients() -> anyhow::Result<()> {
+pub(super) async fn sync_model_clients() -> anyhow::Result<()> {
     crate::cli::progress_step("Refreshing connected client model catalogs");
     codex_mixin::application::provider::after_provider_commit_async(
         "Codex model catalog synchronization",
@@ -374,7 +321,9 @@ pub(crate) async fn select_models(
             && (!model_contexts.is_empty()
                 || !clear_model_contexts.is_empty()
                 || model_order.is_some());
-        mutate_and_invalidate(|config| {
+        // The native account declares its capabilities and is never a target of
+        // paid search probes. Its selection cannot invalidate other providers.
+        codex_mixin::config::mutate_stored_config(|config| {
             if let Some(order) = model_order {
                 config.official_model_order = order;
             } else if !context_only {
@@ -438,16 +387,13 @@ pub(crate) async fn select_models(
         && (!model_contexts.is_empty()
             || !clear_model_contexts.is_empty()
             || model_order.is_some());
-    let models_to_probe = codex_mixin::application::provider::models::select_provider_models(
+    codex_mixin::application::provider::models::select_provider_models(
         id,
         models,
         model_contexts,
         clear_model_contexts,
         model_order,
     )?;
-    if !models_to_probe.is_empty() {
-        probe_new_models(id, &models_to_probe, false).await?;
-    }
     sync_model_clients().await?;
     if context_only && model_order.is_some() {
         println!("provider model order and settings updated: {id}");

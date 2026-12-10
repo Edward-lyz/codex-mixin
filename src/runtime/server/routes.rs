@@ -90,7 +90,7 @@ struct ServerTasks {
     auth_warmup: tokio::task::JoinHandle<()>,
     cache_warmup: tokio::task::JoinHandle<()>,
     quota_warmup: tokio::task::JoinHandle<()>,
-    probe: Option<tokio::task::JoinHandle<()>>,
+    search_catalog: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServerTasks {
@@ -101,7 +101,7 @@ impl ServerTasks {
             auth_warmup: spawn_auth_warmup(state.clone()),
             cache_warmup: spawn_cache_warmup(state, maintenance_stopped.clone()),
             quota_warmup: spawn_quota_warmup(state, maintenance_stopped),
-            probe: spawn_probe(state),
+            search_catalog: spawn_search_catalog_refresh(state),
             maintenance_shutdown,
         }
     }
@@ -111,7 +111,7 @@ impl ServerTasks {
         if let Some(task) = self.context_maintenance {
             join_task("context maintenance", task).await;
         }
-        if let Some(task) = self.probe {
+        if let Some(task) = self.search_catalog {
             task.abort();
         }
         self.auth_warmup.abort();
@@ -180,27 +180,46 @@ fn spawn_quota_warmup(
     })
 }
 
-fn spawn_probe(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_search_catalog_refresh(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let state = state.clone();
     state.config.enable_web_search_tool.then(|| {
         tokio::spawn(async move {
-            match state.fetch_models().await {
-                Ok(mut models) => {
-                    if let Err(error) = state
-                        .probe_web_search_capabilities(&mut models, false)
-                        .await
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "web search capability discovery failed"
-                        );
+            let mut observed = None;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let stamp = match state.web_search_capabilities.disk_stamp().await {
+                    Ok(stamp) => stamp,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not stat web search evidence");
+                        continue;
                     }
+                };
+                if observed.as_ref() == Some(&stamp) {
+                    continue;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "failed to load models for web search discovery"
-                    );
+                let current = state.clone();
+                // Replace only shared evidence; do not restart the server, reopen
+                // sessions, rerun discovery or write the file being watched.
+                let result = tokio::task::spawn_blocking(move || {
+                    let models = current.catalog.provider_models()?;
+                    current.web_search_capabilities.reload_catalog(
+                        &current.config,
+                        &models,
+                        &current.providers,
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {
+                        state.catalog.invalidate_response_cache().await;
+                        observed = Some(stamp);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not reload web search evidence")
+                    }
+                    Err(error) => tracing::warn!(%error, "web search evidence task failed"),
                 }
             }
         })

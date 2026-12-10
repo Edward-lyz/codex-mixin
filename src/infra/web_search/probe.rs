@@ -60,13 +60,16 @@ pub(super) async fn probe_model(
                 return Ok((true, evidence.to_owned()));
             }
             ProbeVerdict::Unsupported(evidence) => return Ok((false, evidence.to_owned())),
+            ProbeVerdict::RejectedRequest(status) => {
+                anyhow::bail!("web search probe request returned {status}; capability is unknown")
+            }
             ProbeVerdict::NoEvidence => {}
         }
     }
     if let Some(error) = last_error {
         return Err(error);
     }
-    Ok((false, "no_search_evidence".to_owned()))
+    anyhow::bail!("web search probe returned no conclusive evidence")
 }
 
 pub(super) async fn probe_model_once(
@@ -76,16 +79,11 @@ pub(super) async fn probe_model_once(
     web_search_tool_type: &str,
     release_reference: Option<&str>,
 ) -> anyhow::Result<ProbeVerdict> {
-    if provider.protocol() == ProviderProtocol::GoogleGemini {
-        anyhow::bail!(
-            "Gemini search requires the provider capability probe and Google grounding evidence"
-        );
-    }
-    if provider.protocol() != ProviderProtocol::AnthropicMessages {
-        return Ok(ProbeVerdict::Unsupported(
-            "provider_protocol_has_no_anthropic_hosted_search",
-        ));
-    }
+    let endpoint = provider.endpoint_for_model(upstream_model);
+    anyhow::ensure!(
+        endpoint.protocol == ProviderProtocol::AnthropicMessages,
+        "this web search probe requires Anthropic Messages"
+    );
     let mut body = json!({
         "model": upstream_model,
         "max_tokens": 512,
@@ -119,11 +117,11 @@ pub(super) async fn probe_model_once(
     }
     let native_headers = provider.native_auth_headers().await?;
     let base = client
-        .post(provider.api_url().clone())
+        .post(endpoint.url.into_owned())
         .header("accept", "text/event-stream");
     let request = match &native_headers {
         Some(headers) => base.headers(headers.clone()),
-        None => provider.apply_auth(base),
+        None => provider.apply_auth_for_protocol(base, endpoint.protocol),
     };
     let request =
         provider.apply_anthropic_beta(request, provider.definition().anthropic_beta.as_deref());
@@ -134,11 +132,13 @@ pub(super) async fn probe_model_once(
             status,
             reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
         ) {
-            return Ok(ProbeVerdict::Unsupported(match status.as_u16() {
-                400 => "upstream_rejected_tool_http_400",
-                422 => "upstream_rejected_tool_http_422",
-                _ => unreachable!("matched only HTTP 400 and 422"),
-            }));
+            // Validation can fail for the envelope, authorization or model ID,
+            // not necessarily the hosted tool. Do not retry a rejected request.
+            return Ok(if explicitly_rejects_hosted_tool(response).await {
+                ProbeVerdict::Unsupported("explicit_unsupported_web_search_tool")
+            } else {
+                ProbeVerdict::RejectedRequest(status)
+            });
         }
         anyhow::bail!("web search probe endpoint returned {status}");
     }
@@ -220,7 +220,34 @@ pub(super) async fn probe_model_once(
     Ok(ProbeVerdict::NoEvidence)
 }
 
+// The first tool in our fixed probe envelope is hosted search. A rejection
+// of that exact tool is stronger evidence than an unrelated 4xx or free text.
+async fn explicitly_rejects_hosted_tool(mut response: reqwest::Response) -> bool {
+    const MAX_ERROR_BYTES: usize = 4096;
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_ERROR_BYTES - body.len() => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    matches!(
+        value.pointer("/error/code").and_then(Value::as_str),
+        Some("unsupported_tool" | "unsupported_tool_type")
+    ) && matches!(
+        value.pointer("/error/param").and_then(Value::as_str),
+        Some("tools[0].type" | "tools.0.type")
+    )
+}
+
 pub(super) enum ProbeVerdict {
+    RejectedRequest(reqwest::StatusCode),
     Supported(&'static str),
     Unsupported(&'static str),
     NoEvidence,

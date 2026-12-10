@@ -28,10 +28,13 @@ mod official;
 mod payload_and_failover;
 #[path = "gateway_http/providers.rs"]
 mod providers;
+#[path = "gateway_http/tool_discovery.rs"]
+mod tool_discovery;
 #[path = "gateway_http/websocket.rs"]
 mod websocket;
 
 use chat_and_gemini::spawn_mock_gemini;
+use common::web_search_sse;
 use websocket::websocket_response_frames;
 
 use axum::body::Body;
@@ -44,7 +47,8 @@ use axum::{Json, Router};
 use base64::Engine;
 use codex_mixin::anthropic::ModelInfo;
 use codex_mixin::config::{
-    FailoverRoute, FusionMode, FusionProfile, FusionTimeRoute, PanelToolsConfig,
+    CriticToolsConfig, FailoverRoute, FusionDecisionRule, FusionEffort, FusionMode,
+    FusionModelRole, FusionPolicy, FusionProfile, FusionTimeRoute, FusionWorkflowPattern,
 };
 use codex_mixin::config::{GatewayConfig, ThinkingMode};
 use codex_mixin::protocol::sse::drain_events;
@@ -191,6 +195,7 @@ enum OfficialWebSocketBehavior {
     Silent,
     SlowHandshake,
     RateLimitedHttp,
+    RejectSystemMessages,
 }
 
 fn has_native_agent_envelope(body: &Value) -> bool {
@@ -1326,6 +1331,19 @@ async fn mock_official_responses(
     }
     if matches!(
         state.websocket_behavior,
+        OfficialWebSocketBehavior::RejectSystemMessages
+    ) && body["input"]
+        .as_array()
+        .is_some_and(|input| input.iter().any(|item| item["role"] == "system"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"System messages are not allowed"})),
+        )
+            .into_response();
+    }
+    if matches!(
+        state.websocket_behavior,
         OfficialWebSocketBehavior::CloseAfterCompletedWithCollaborationTool
     ) && body["tools"][0]["tools"][0]["name"].is_string()
     {
@@ -1924,21 +1942,6 @@ fn text_then_tool_sse(name: &str, arguments: Value) -> String {
     .collect()
 }
 
-fn web_search_sse() -> String {
-    [
-        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"Claude Sonnet 5","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_123","name":"web_search","input":{}}}),
-        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"OpenAI Codex\"}"}}),
-        json!({"type":"content_block_stop","index":1}),
-        json!({"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_123","content":[{"type":"web_search_result","title":"Codex","url":"https://openai.com/codex"}]}}),
-        json!({"type":"content_block_stop","index":2}),
-        json!({"type":"message_stop"}),
-    ]
-    .into_iter()
-    .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
-    .collect()
-}
-
 async fn spawn_gateway(upstream_base_url: String) -> String {
     spawn_gateway_with_config(test_config(upstream_base_url)).await
 }
@@ -2099,17 +2102,20 @@ fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "default".to_owned(),
         mode: Default::default(),
+        effort: FusionEffort::High,
+        fast_model: Some("panel-a-custom".to_owned()),
         time_routes: Vec::new(),
-        panel_models: vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()],
+        critic_models: vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()],
         judge_model: "judge-custom".to_owned(),
         final_model: "final-custom".to_owned(),
+        policy: None,
         min_successful: 2,
         max_completion_tokens: 2048,
         timeout_ms: 5_000,
         show_intermediate_results: true,
-        panel_tools: PanelToolsConfig {
+        critic_tools: CriticToolsConfig {
             enabled: false,
-            ..PanelToolsConfig::default()
+            ..CriticToolsConfig::default()
         },
     }
 }

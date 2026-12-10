@@ -53,25 +53,27 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
     if model.is_empty() {
         return Err(bad("missing model"));
     }
-    let mut input = Vec::new();
-    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut converted = json!({"model":model,"stream":true,"store":false});
     if let Some(system) = body.get("systemInstruction") {
         fields(system, &["role", "parts"], "systemInstruction")?;
         let parts = system
             .get("parts")
             .and_then(Value::as_array)
             .ok_or_else(|| bad("systemInstruction.parts must be an array"))?;
-        let mut content = Vec::new();
+        let mut texts = Vec::with_capacity(parts.len());
         for part in parts {
             fields(part, &["text"], "systemInstruction part")?;
             let text = part
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("systemInstruction requires text"))?;
-            content.push(json!({"type":"input_text", "text":text}));
+            texts.push(text);
         }
-        input.push(json!({"type":"message", "role":"system", "content":content}));
+        // The Codex backend expects the system prompt in `instructions`.
+        converted["instructions"] = Value::String(texts.join("\n\n"));
     }
+    let mut input = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
     let contents = body
         .get("contents")
         .and_then(Value::as_array)
@@ -234,7 +236,7 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
             }
         }
     }
-    let mut converted = json!({"model":model,"input":input,"stream":true,"store":false});
+    converted["input"] = Value::Array(input);
     options(body, &mut converted)?;
     Ok(converted)
 }

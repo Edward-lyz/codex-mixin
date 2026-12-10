@@ -3,6 +3,7 @@
 
 pub mod contract;
 pub mod manifest;
+pub mod negotiation;
 pub mod redaction;
 
 pub use contract::{

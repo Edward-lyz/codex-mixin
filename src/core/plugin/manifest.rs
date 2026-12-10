@@ -46,6 +46,8 @@ pub struct RuntimeSpec {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ProviderCapability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_purpose: Option<String>,
     pub provider_id: String,
     pub display_name: String,
     #[serde(
@@ -172,6 +174,12 @@ pub enum SecretAccess {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct PluginPermissions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net_hosts: Vec<String>,
     #[serde(default)]
     pub secrets: SecretAccess,
@@ -228,6 +236,11 @@ pub enum UiSlot {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct UiActionSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Value>,
+    /// First stable API: a closed, flat JSON Schema object (not arbitrary JSON Schema).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<super::negotiation::ActionSchema>,
     pub id: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +318,9 @@ pub struct HealthObserverSpec {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct DeclarativeSpec {
+    /// V2 maps a known rule control (e.g. "rule_email") to a declared public setting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setting_bindings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redaction_rules: Vec<RedactionRuleSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +333,12 @@ pub struct DeclarativeSpec {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct PluginManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_api: Option<super::negotiation::ApiRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional: Vec<String>,
     pub schema_version: u32,
     pub id: String,
     pub name: String,
@@ -346,10 +368,13 @@ pub struct PluginManifest {
 impl PluginManifest {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            self.schema_version == MANIFEST_SCHEMA_VERSION,
+            matches!(self.schema_version, MANIFEST_SCHEMA_VERSION | 2),
             "unsupported plugin manifest schema_version: {}",
             self.schema_version
         );
+        if self.schema_version == 2 {
+            super::negotiation::validate(self)?;
+        }
         validate_plugin_id(&self.id)?;
         ensure!(
             !self.name.trim().is_empty() && self.name.len() <= MAX_DISPLAY_NAME_LEN,
@@ -769,7 +794,9 @@ fn default_openai_chat() -> ProviderProtocol {
     ProviderProtocol::OpenAiChat
 }
 
-fn deserialize_plugin_protocol<'de, D>(deserializer: D) -> Result<ProviderProtocol, D::Error>
+pub(super) fn deserialize_plugin_protocol<'de, D>(
+    deserializer: D,
+) -> Result<ProviderProtocol, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

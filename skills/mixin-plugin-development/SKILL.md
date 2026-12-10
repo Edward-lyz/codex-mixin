@@ -1,32 +1,35 @@
 ---
 name: mixin-plugin-development
-description: Build, install, and validate a local native Codex Mixin plugin. Use to create a plugin manifest, implement a Node stdio action, provider or probe, configure declarative rules, or iterate on a local plugin without publishing it. 开发、安装和验证本地 Mixin 插件。
+description: Author, migrate, install and test local native Codex Mixin plugins. Use for manifests, Node stdio handlers, providers, probes, declarative rules, and compatibility between the experimental schema 1 and stable plugin API 1.0. 开发、迁移和验证本地 Mixin 插件。
 ---
 
-# Develop a local Codex Mixin plugin
+# Develop a Codex Mixin plugin
 
-Choose the runtime from the requested behavior. Use `declarative` for Mixin's built-in redaction, stream guard, and model health rules. Use `node_stdio` for JavaScript handling, upstream provider or quota discovery, and active probes. Node.js plugins reuse `CODEX_MIXIN_NODE` or system Node.js 18+ on `PATH`, and automatically download a SHA-256 verified Node.js LTS binary into `<plugin_root>/runtime/node/` on demand when none is installed locally.
+Check the **target host**, not its application version number or a draft RFC: run `codex-mixin --no-tui interface --json`. Look for `plugin_platform.stable_api`, `manifest_schemas` and `implemented_capabilities`.
 
-## Build and run a local plugin
+- **New plugin on a supporting host:** use manifest `schema_version: 2` and `plugin_api: {"major":1,"min_minor":0,"max_minor":0}` for the first stable plugin API, **1.0**. The package's own `version` is an independent SemVer. Start from the [stable manifest](assets/hello-mixin-stable/mixin-plugin.json) and [Node handler](assets/hello-mixin-stable/index.mjs).
+- **Maintaining an older integration:** [hello-mixin](assets/hello-mixin/mixin-plugin.json) and its [handler](assets/hello-mixin/index.mjs) are the unchanged **experimental schema 1** example: no handshake; calls use `params.payload`, `params.settings` and the legacy `params.secrets` envelope. An old host cannot load schema 2. Keep a separate compatible artifact if supporting both; do not just change the schema number.
 
-1. Create a source directory with `mixin-plugin.json` at its root. Use `schema_version: 1`, a unique lowercase plugin ID, a version, at least one `kind`, and the intended runtime. For `node_stdio`, set `runtime.entry` to a relative source file. Start from [the bundled hello example](assets/hello-mixin/mixin-plugin.json) and its [Node entry point](assets/hello-mixin/index.mjs) when a CLI action and detail card are enough to verify the integration.
-2. Implement only the methods your manifest uses. Each stdin line is a JSON-RPC 2.0 request with `id`, `method`, and `params`. `params` carries the plugin settings and its authorized secrets separately from `params.payload`. Return one JSON-RPC response with the same ID. Send diagnostics to stderr and keep stdout for replies. Bundle production dependencies into the distributable source, since the installer skips `node_modules` and rejects symlinks.
-3. Use a temporary `CODEX_GATEWAY_CONFIG` when testing outside an explicitly requested live install. The plugin registry and its secret store are relative to that file. For a gateway test, also isolate `HOME` (or `USERPROFILE` on Windows), `CODEX_HOME` and client-specific profile overrides, and set separate `CODEX_GATEWAY_RUNTIME_FILE`, `CODEX_GATEWAY_DAEMON_FILE` and `CODEX_GATEWAY_SERVICE_ID` values. Bind to an unused loopback port and use a local fixture when testing quota, request shape or credentials handling.
+Choose `declarative` for host-executed rules: no executable entry or RPC handshake. Choose trusted `node_stdio` for application code: relative `runtime.entry`, one JSON-RPC 2.0 request/response per line, matching `id`; stdout is protocol only. Stable Node receives `plugin.handshake` first during staged install **and on each new process**. Negotiate without side effects, accept only implemented offered capabilities, and use `params.input` for subsequent calls. See the [contract reference](references/stable-api.md) for grants, wire shapes, auth, and unsupported features.
 
-From the parent directory of the bundled example, these commands install and exercise the two implemented methods. Replace the path and ID with the new plugin's values when adapting it.
+## Run the example through the host
+
+From this skill's directory, run in a disposable profile with a local Node.js 18+ available. The sample requires no origin, account or secret.
 
 ```sh
-codex-mixin --no-tui plugin install --source ./hello-mixin --json
-codex-mixin --no-tui plugin action --id hello-mixin --action hello --json
-codex-mixin --no-tui plugin view --id hello-mixin --slot plugin_detail --json
+(
+  sandbox=$(mktemp -d) || exit 1
+  export HOME="$sandbox" CODEX_HOME="$sandbox/codex" CODEX_GATEWAY_CONFIG="$sandbox/config.json"
+  source_dir="$PWD/assets/hello-mixin-stable"
+  codex-mixin --no-tui plugin validate "$source_dir" --json &&
+  codex-mixin --no-tui plugin install "$source_dir" --grant ui.view@1 --grant ui.action@1 --json &&
+  codex-mixin --no-tui plugin view hello-mixin-stable --slot plugin_detail --json &&
+  codex-mixin --no-tui plugin action --id hello-mixin-stable --action hello --json
+)
 ```
 
-Expect an enabled plugin, `ok: true` for the action, and the configured greeting in the view. The installer copies the source. Reinstall the same ID after changes to update the copy while preserving configuration. For a user-driven install, paste the absolute directory path in Desktop under **Plugins → Install from source**. Local directory installs do not need a market entry.
+Validation checks the manifest without executing the plugin. Install stages and negotiates it. The view should contain a text block and the action should return `ok: true` and `Hello, Mixin!`. Repeat in a fresh profile with only `--grant ui.view@1`: viewing still works, running the ungranted action does not. Use `plugin status --json` to inspect each installation's accepted capabilities and `unavailable_optional` reasons.
 
-## Verify the contracts you use
+The installer copies the package; bundle runtime dependencies (not `node_modules` or symlinks). After editing, run `plugin update ID --json` to reread its recorded source with its previous grants; review changed permissions explicitly rather than silently broadening them. `plugin logs ID --json` shows bounded host lifecycle events, not plugin stderr. A negotiated installation does not silently downgrade to schema 1. Local testing does not require publishing, changing the market, or installing into the user's live profile.
 
-- Plugin UI uses `ui.render` for declared `ui.slots` and `action.run` for declared `ui.actions`; the action ID is `params.payload.action_id`. Keep configurable credentials in `secret` settings, and request `permissions.secrets: own_namespace` only for plugins that consume them.
-- Provider plugins use `provider.list_models` for discovery and `provider.prepare_request` for the upstream URL and headers. With the native fast path, Mixin handles HTTP and streaming. Advertise context lengths from provider metadata. Add `provider.fetch_quota` only when the plugin can return account quota.
-- Active probes implement `probe.plan` and `probe.analyze`. Test the contract without burning provider credits by routing to a local fixture. Use Mixin's installed CLI and `plugin probe --help` to confirm entry points.
-
-The latest upstream sources include [manifest types](https://github.com/Edward-lyz/codex-mixin/blob/main/src/core/plugin/manifest.rs), [RPC data types](https://github.com/Edward-lyz/codex-mixin/blob/main/src/core/plugin/contract.rs) and [working plugins](https://github.com/Edward-lyz/codex-mixin-plugins/tree/main/plugins). To check a specific version, read the source at the matching release tag or the checkout you are building. If the requested workflow includes publication, validate and package it separately after local install succeeds.
+For gateway or client tests, also isolate runtime/daemon files, service ID, XDG/profile overrides and use loopback with synthetic credentials. Check the source at the host's exact commit/tag for version-specific behavior; [the host's native-plugin integration tests](https://github.com/Edward-lyz/codex-mixin/blob/main/tests/native_plugins/v2.rs) exercise both wire formats.

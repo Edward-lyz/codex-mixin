@@ -241,12 +241,14 @@ async fn proxy_custom_responses_ws(
                 );
                 let stream = FusionEngine::new(state.gateway.as_ref(), &profile)
                     .with_headers(headers.clone())
+                    .with_runtime(std::sync::Arc::clone(&state.fusion))
                     .stream_with_routing(body, provider_routing);
                 (stream, None)
             } else {
                 body["stream"] = Value::Bool(true);
                 let (stream, body) = FusionEngine::new(state.gateway.as_ref(), &profile)
                     .with_headers(headers.clone())
+                    .with_runtime(std::sync::Arc::clone(&state.fusion))
                     .stream_final_continuation_and_body(body, provider_routing.as_ref())
                     .await?;
                 (stream, Some(body))

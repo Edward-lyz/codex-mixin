@@ -24,9 +24,10 @@ pub use failover::{
 };
 pub(crate) use failover::{load_failover_activity, save_failover_activity};
 pub use fusion::{
-    FUSION_MODEL_PREFIX, FusionMode, FusionProfile, FusionTimeRoute, LEGACY_FUSION_MODEL_PREFIX,
-    OFFICIAL_MODEL_PREFIX, PanelToolsConfig, validate_fusion_model_references,
-    validate_fusion_profiles,
+    CriticToolsConfig, FUSION_MODEL_PREFIX, FUSION_POLICY_VERSION, FusionDecisionRule,
+    FusionEffort, FusionMode, FusionModelRole, FusionPolicy, FusionProfile, FusionTimeRoute,
+    FusionWorkflowPattern, LEGACY_FUSION_MODEL_PREFIX, OFFICIAL_MODEL_PREFIX,
+    VALID_FUSION_REASONING_EFFORTS, validate_fusion_model_references, validate_fusion_profiles,
 };
 mod migration;
 mod storage;
@@ -210,7 +211,7 @@ impl GatewayConfig {
             .parse()
             .context("invalid stored gateway bind")?;
         let mut fusion_profiles = stored_config.fusion_profiles;
-        migrate_legacy_fusion_panel_tool_limits(&mut fusion_profiles);
+        migrate_legacy_fusion_critic_tool_limits(&mut fusion_profiles);
         fusion_profiles.retain(|profile| {
             !stored_config
                 .disabled_routes
@@ -258,8 +259,10 @@ impl GatewayConfig {
         let fusion = self.fusion_profiles.iter().map(|profile| {
             let description = match profile.mode {
                 FusionMode::Orchestration => format!(
-                    "Fusion pipeline: {} panel models in parallel, judged by {}, finalized by {}",
-                    profile.panel_models.len(),
+                    "Adaptive Fusion ({}): fast {}, {} critic models, judged by {}, root {}",
+                    profile.effort.as_str(),
+                    profile.fallback_fast_model(),
+                    profile.critic_models.len(),
                     profile.judge_model,
                     profile.final_model
                 ),
@@ -327,11 +330,11 @@ fn route_model(
     }
 }
 
-fn migrate_legacy_fusion_panel_tool_limits(profiles: &mut [FusionProfile]) {
+fn migrate_legacy_fusion_critic_tool_limits(profiles: &mut [FusionProfile]) {
     for profile in profiles {
-        if profile.panel_tools.max_rounds == 4 && profile.panel_tools.max_calls_per_model == 8 {
-            profile.panel_tools.max_rounds = 16;
-            profile.panel_tools.max_calls_per_model = 64;
+        if profile.critic_tools.max_rounds == 4 && profile.critic_tools.max_calls_per_model == 8 {
+            profile.critic_tools.max_rounds = 16;
+            profile.critic_tools.max_calls_per_model = 64;
         }
     }
 }

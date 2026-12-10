@@ -143,6 +143,10 @@ pub struct ModelInfo {
     pub supports_web_search: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tool_search: Option<bool>,
+    /// Route-local capability for the downstream Codex catalog. Never import
+    /// this from upstream JSON or overwrite the upstream's native capability.
+    #[serde(skip)]
+    pub gateway_client_search_bridge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_function_tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -9,8 +9,46 @@
       "items": {
         "type": "object",
         "properties": {
+          "critic_models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "critic_tools": {
+            "type": "object",
+            "properties": {
+              "allowed_models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "allowed_roots": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "max_calls_per_model": {
+                "type": "integer"
+              },
+              "max_rounds": {
+                "type": "integer"
+              }
+            }
+          },
+          "effort": {
+            "type": "string"
+          },
           "enabled": {
             "type": "boolean"
+          },
+          "fast_model": {
+            "type": "string"
           },
           "final_model": {
             "type": "string"
@@ -36,25 +74,8 @@
           "model": {
             "type": "string"
           },
-          "panel_models": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "panel_tools": {
-            "type": "object",
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              },
-              "max_calls_per_model": {
-                "type": "integer"
-              },
-              "max_rounds": {
-                "type": "integer"
-              }
-            }
+          "policy": {
+            "type": "object"
           },
           "show_intermediate_results": {
             "type": "boolean"

@@ -1,10 +1,581 @@
 use super::*;
 
+fn critique_policy() -> FusionPolicy {
+    FusionPolicy {
+        version: codex_mixin::config::FUSION_POLICY_VERSION,
+        cost_weight_pct: 100,
+        cascade_accept_score: 3,
+        max_critics: 3,
+        sticky_cache_min_tokens: 3_000,
+        sticky_switch_margin: 22,
+        rules: vec![FusionDecisionRule {
+            id: "test.force_critique".to_owned(),
+            min_complexity: None,
+            max_complexity: None,
+            min_verifiability: None,
+            max_verifiability: None,
+            min_failure_pressure: None,
+            require_tools: None,
+            min_context_tokens: None,
+            pattern: FusionWorkflowPattern::Critique,
+            root_role: FusionModelRole::Strong,
+            root_effort: None,
+            draft_effort: None,
+            critic_effort: None,
+            judge_effort: None,
+        }],
+    }
+}
+
+fn critique_fusion_profile() -> FusionProfile {
+    let mut profile = fusion_profile();
+    profile.policy = Some(critique_policy());
+    profile
+}
+
+fn coding_tools() -> Value {
+    json!([{
+        "type": "function",
+        "name": "exec_command",
+        "description": "Run a terminal command",
+        "parameters": {
+            "type": "object",
+            "properties": {"cmd": {"type": "string"}},
+            "required": ["cmd"]
+        }
+    }])
+}
+
+fn custom_text_sse(text: &str) -> String {
+    let delta = json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": text}
+    });
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":10,\"output_tokens\":0}}}}}}\n\n\
+event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+event: content_block_delta\ndata: {delta}\n\n\
+event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":12}}}}\n\n\
+event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+async fn spawn_scripted_fusion_upstream(
+    responder: impl Fn(&str, &Value, usize) -> (StatusCode, String) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let responder = Arc::new(responder);
+    let app = Router::new().route(
+        "/v1/messages",
+        post({
+            let requests = Arc::clone(&requests);
+            let responder = Arc::clone(&responder);
+            move |Json(body): Json<Value>| {
+                let requests = Arc::clone(&requests);
+                let responder = Arc::clone(&responder);
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    let index = {
+                        let mut guard = requests.lock().unwrap();
+                        let count = guard.iter().filter(|r| r["model"] == model).count();
+                        guard.push(body.clone());
+                        count
+                    };
+                    let (status, payload) = responder(&model, &body, index);
+                    if !status.is_success() {
+                        return (status, payload).into_response();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let url = spawn_router(app).await;
+    (url, requests)
+}
+
 #[tokio::test]
-async fn fusion_runs_on_every_user_turn_then_routes_tool_continuations_to_final() {
+async fn fusion_adaptive_single_cascade_accept_and_repair() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, body, _idx| {
+        let prompt = body.to_string();
+        match model {
+            "panel-a" => (StatusCode::OK, custom_text_sse("fast draft answer")),
+            "judge" if prompt.contains("REJECT_ME") => (
+                StatusCode::OK,
+                custom_text_sse(
+                    r#"{"score":2,"verdict":"repair","issues":["missed boundary check"],"repair_guidance":"add explicit empty check"}"#,
+                ),
+            ),
+            "judge" => (
+                StatusCode::OK,
+                custom_text_sse(
+                    r#"{"score":4,"verdict":"accept","issues":[],"repair_guidance":""}"#,
+                ),
+            ),
+            "final" => (StatusCode::OK, custom_text_sse("repaired final answer")),
+            _ => (StatusCode::OK, custom_text_sse("other")),
+        }
+    })
+    .await;
+
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // 1. Routine turn -> Single on fast_model (only 1 upstream call).
+    let mut routine = responses_request();
+    routine["model"] = json!("auto/default");
+    routine["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"explain what a mutex is"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-routine")
+        .json(&routine)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("fast draft answer"), "{body}");
+    assert!(body.contains("Single -> panel-a-custom"), "{body}");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap()[0]["model"], "panel-a");
+
+    // 2. Medium verifiable coding turn -> Cascade accept (score 4 >= 3: 2 calls, no final call).
+    let mut cascade_ok = responses_request();
+    cascade_ok["model"] = json!("auto/default");
+    cascade_ok["tools"] = coding_tools();
+    cascade_ok["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug in src/parser.rs and run cargo test"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-cascade-accept")
+        .json(&cascade_ok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("fast draft answer"), "{body}");
+    assert!(body.contains("Fusion · Cascade Review"), "{body}");
+    assert!(body.contains("Accepted draft"), "{body}");
+    {
+        let captured = requests.lock().unwrap();
+        let models: Vec<&str> = captured[1..]
+            .iter()
+            .map(|r| r["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["panel-a", "judge"]);
+    }
+
+    // 3. Verifiable coding turn with low judge score (2 < 3) -> Cascade repair on final_model.
+    let mut cascade_repair = cascade_ok;
+    cascade_repair["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug in src/parser.rs and run cargo test REJECT_ME"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-cascade-repair")
+        .json(&cascade_repair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("repaired final answer"), "{body}");
+    assert!(body.contains("Escalated to"), "{body}");
+    {
+        let captured = requests.lock().unwrap();
+        let repair_turn = &captured[3..];
+        let models: Vec<&str> = repair_turn
+            .iter()
+            .map(|r| r["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["panel-a", "judge", "final"]);
+        let final_req = repair_turn.last().unwrap();
+        assert!(
+            !final_req["system"].to_string().contains("CASCADE_REVIEW"),
+            "repair context must stay out of system prompt"
+        );
+        assert!(
+            final_req["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("missed boundary check")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedback() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, body, call_idx| {
+        let prompt = body.to_string();
+        match model {
+            "final" if call_idx == 0 => (StatusCode::OK, custom_text_sse("initial root draft")),
+            "final" => (StatusCode::OK, custom_text_sse("revised root answer")),
+            "panel-a" | "panel-b" if prompt.contains("NEEDS_REVISION") => (
+                StatusCode::OK,
+                custom_text_sse(
+                    r#"{"verdict":"revise","issues":["lock held across await"],"suggestions":["drop guard before await"],"evidence":["src/runtime/fusion/session.rs"],"summary":"fix lock scope"}"#,
+                ),
+            ),
+            "panel-a" | "panel-b" => (
+                StatusCode::OK,
+                custom_text_sse(
+                    r#"{"verdict":"approve","issues":[],"suggestions":[],"evidence":[],"summary":"solid draft"}"#,
+                ),
+            ),
+            _ => (StatusCode::OK, custom_text_sse("ok")),
+        }
+    })
+    .await;
+
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // Case A: All critics approve -> short-circuit without calling final a second time.
+    let mut hard_request = responses_request();
+    hard_request["model"] = json!("auto/default");
+    hard_request["tools"] = coding_tools();
+    hard_request["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-critique-approve")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("initial root draft"), "{body}");
+    assert!(body.contains("Fusion · Critique Review"), "{body}");
+    assert!(
+        body.contains("Draft accepted without extra revision"),
+        "{body}"
+    );
+    {
+        let captured = requests.lock().unwrap();
+        let final_calls = captured.iter().filter(|r| r["model"] == "final").count();
+        assert_eq!(
+            final_calls, 1,
+            "unanimous approval must short-circuit revision"
+        );
+        assert_eq!(captured.len(), 3, "expected root draft + 2 critics");
+    }
+
+    // Case B: Critics request revision -> root revises with CRITIQUE_FEEDBACK at tail.
+    hard_request["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test NEEDS_REVISION"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-critique-revise")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("revised root answer"), "{body}");
+    assert!(body.contains("Revised by root model"), "{body}");
+    {
+        let captured = requests.lock().unwrap();
+        let turn_b = &captured[3..];
+        assert_eq!(
+            turn_b.len(),
+            4,
+            "expected root draft + 2 critics + root revision"
+        );
+        assert_eq!(turn_b[0]["model"], "final");
+        assert_eq!(turn_b[3]["model"], "final");
+        assert!(
+            !turn_b[3]["system"]
+                .to_string()
+                .contains("CRITIQUE_FEEDBACK"),
+            "critique feedback must stay out of system prompt"
+        );
+        assert!(
+            turn_b[3]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("lock held across await")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fusion_sticky_root_preserves_cache_and_keeps_tool_continuations_on_active_root() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(upstream_url);
     config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // Session A: Turn 1 starts on fast_model (routine). Tool continuation MUST stay on fast_model!
+    let mut routine = responses_request();
+    routine["model"] = json!("auto/default");
+    routine["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"explain this error"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-fast-sticky")
+        .json(&routine)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
+
+    let mut continuation = responses_request();
+    continuation["model"] = json!("auto/default");
+    continuation["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"explain this error"}]},
+        {"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"},
+        {"type":"function_call_output","call_id":"call_1","output":"/tmp"}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-fast-sticky")
+        .json(&continuation)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap()["model"],
+        "panel-a",
+        "tool continuation must stay on the session's active root model to preserve prompt cache"
+    );
+
+    // Session B: Turn 1 runs on strong final_model (complex conversational prompt).
+    let mut complex = responses_request();
+    complex["model"] = json!("auto/default");
+    complex["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Design a distributed architecture migration plan to eliminate deadlock and race condition bottlenecks across our protocol state machine."}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-strong-sticky")
+        .json(&complex)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+
+    // Turn 2 on Session B: routine follow-up MUST keep warm final_model instead of cold-switching.
+    let mut followup = responses_request();
+    followup["model"] = json!("auto/default");
+    followup["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Design a distributed architecture migration plan..."}]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Here is the plan."}]},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"thanks, summarize the first bullet"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-strong-sticky")
+        .json(&followup)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("sticky cache"), "{body}");
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+}
+
+#[tokio::test]
+async fn fusion_health_aware_fallback_skips_unhealthy_models() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+
+    // Write a real plugin HealthRecord under an isolated config dir so AppState
+    // loads it through the production HealthStore pipeline.
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let plugin_root = dir.path().join("native-plugins");
+    codex_mixin::plugin_host::upsert_health_records(
+        &plugin_root,
+        &[codex_mixin::plugin::HealthRecord {
+            plugin_id: "model-health-observer".to_owned(),
+            provider_id: "custom".to_owned(),
+            model_id: "panel-a".to_owned(),
+            status: codex_mixin::plugin::HealthStatus::RateLimited,
+            confidence: 1.0,
+            summary: "429 rate limited".to_owned(),
+            fingerprint_score: None,
+            signals: vec!["http_429".to_owned()],
+            updated_at_ms: 1,
+            expires_at_ms: 0,
+        }],
+    )
+    .unwrap();
+    let config_str = config_path.to_string_lossy().into_owned();
+    let state = AppState::with_env_lookup(config, move |name| {
+        if name == "CODEX_GATEWAY_CONFIG" {
+            Some(config_str.clone())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    let gateway_url = spawn_router(router(state)).await;
+    let client = reqwest::Client::new();
+
+    // Verifiable coding turn would normally choose Cascade(panel-a -> judge -> final),
+    // but panel-a is unhealthy, so Fusion degrades directly to healthy Single(final).
+    let mut request = responses_request();
+    request["model"] = json!("auto/default");
+    request["tools"] = coding_tools();
+    request["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug in src/parser.rs and run cargo test"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("fell back to healthy single final-custom"),
+        "{body}"
+    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["model"], "final");
+    assert!(
+        !captured.iter().any(|r| r["model"] == "panel-a"),
+        "unhealthy fast model must be skipped before sending upstream"
+    );
+}
+
+#[tokio::test]
+async fn fusion_policy_validation_and_legacy_config_auto_upgrade() {
+    // Reject invalid policy fields at validation time.
+    let mut bad_score = critique_fusion_profile();
+    bad_score.policy.as_mut().unwrap().cascade_accept_score = 6;
+    assert!(bad_score.validate().is_err());
+
+    let mut bad_effort = critique_fusion_profile();
+    bad_effort.policy.as_mut().unwrap().rules[0].root_effort = Some("turbo".to_owned());
+    assert!(bad_effort.validate().is_err());
+
+    let mut bad_version = critique_fusion_profile();
+    bad_version.policy.as_mut().unwrap().version = 99;
+    assert!(bad_version.validate().is_err());
+
+    let mut missing_catchall = critique_fusion_profile();
+    missing_catchall.policy.as_mut().unwrap().rules[0].min_complexity = Some(80);
+    assert!(
+        missing_catchall.validate().is_err(),
+        "custom policy without an unconditional final fallback rule must be rejected"
+    );
+
+    // Legacy config JSON using `panel_models` / `panel_tools` and lacking `effort` auto-upgrades cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let providers = test_config("http://127.0.0.1:19999".to_owned()).providers;
+    let legacy_json = json!({
+        "config_version": 2,
+        "gateway_bind": "127.0.0.1:18080",
+        "providers": providers,
+        "fusion_profiles": [
+            {
+                "id": "legacy",
+                "mode": "orchestration",
+                "panel_models": ["panel-a-custom", "panel-b-custom"],
+                "judge_model": "judge-custom",
+                "final_model": "final-custom",
+                "min_successful": 2,
+                "max_completion_tokens": 2048,
+                "timeout_ms": 120000,
+                "show_intermediate_results": true,
+                "panel_tools": {
+                    "enabled": false,
+                    "max_rounds": 8,
+                    "max_calls_per_model": 32
+                }
+            },
+            {
+                "id": "v2-auto-fast",
+                "mode": "orchestration",
+                "effort": "standard",
+                "critic_models": ["panel-a-custom", "panel-b-custom"],
+                "judge_model": "judge-custom",
+                "final_model": "final-custom",
+                "min_successful": 1,
+                "max_completion_tokens": 2048,
+                "timeout_ms": 120000,
+                "show_intermediate_results": true
+            }
+        ]
+    });
+    std::fs::write(&config_path, legacy_json.to_string()).unwrap();
+    let loaded = codex_mixin::config::load_stored_config_from_path(&config_path)
+        .unwrap()
+        .expect("legacy config must load");
+    assert_eq!(loaded.fusion_profiles.len(), 2);
+    let upgraded = &loaded.fusion_profiles[0];
+    assert_eq!(upgraded.effort, FusionEffort::High);
+    assert_eq!(upgraded.fast_model.as_deref(), Some("panel-a-custom"));
+    assert_eq!(
+        upgraded.critic_models,
+        vec!["panel-a-custom".to_owned(), "panel-b-custom".to_owned()]
+    );
+    assert_eq!(upgraded.critic_tools.max_rounds, 8);
+    assert_eq!(upgraded.critic_tools.max_calls_per_model, 32);
+    assert!(upgraded.validate().is_ok());
+
+    let auto_fast = &loaded.fusion_profiles[1];
+    assert_eq!(auto_fast.effort, FusionEffort::Standard);
+    assert_eq!(
+        auto_fast.fast_model, None,
+        "explicit v2 profile with Auto fast_model must stay None across reloads"
+    );
+    assert!(auto_fast.validate().is_ok());
+}
+
+#[tokio::test]
+async fn fusion_critique_policy_runs_on_every_user_turn_then_routes_tool_continuations_to_final() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![critique_fusion_profile()];
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 
@@ -49,45 +620,15 @@ async fn fusion_runs_on_every_user_turn_then_routes_tool_continuations_to_final(
                     .is_some_and(|text| text.starts_with("## Fusion · "))
         })
         .collect::<Vec<_>>();
-    assert_eq!(detail_items.len(), 2);
-    assert!(detail_items.iter().all(|event| {
-        event["item"]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("msg_"))
-            && event["item"]["role"] == "assistant"
-    }));
-    let panel_results = detail_items
-        .iter()
-        .find(|event| {
-            event["item"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.starts_with("## Fusion · Panel Results"))
-        })
-        .unwrap();
-    let panel_results = panel_results["item"]["content"][0]["text"]
+    assert_eq!(detail_items.len(), 1);
+    let critique_results = detail_items[0]["item"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(panel_results.contains("| # | Panel Model | Status | Result |"));
-    assert!(panel_results.contains("<code>panel-a-custom</code>"));
-    assert!(panel_results.contains("<code>panel-b-custom</code>"));
-    assert_eq!(panel_results.matches("<details>").count(), 2);
-    assert!(detail_items.iter().any(|event| {
-        event["item"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("## Fusion · Judge Synthesis"))
-    }));
-    let final_message = events
-        .iter()
-        .filter(|event| event.event.as_deref() == Some("response.output_item.done"))
-        .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
-        .find(|event| {
-            event["item"]["type"] == "message"
-                && !event["item"]["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.starts_with("## Fusion · "))
-        })
-        .unwrap();
-    assert_eq!(final_message["output_index"], 2);
+    assert!(critique_results.starts_with("## Fusion · Critique Review"));
+    assert!(critique_results.contains("| # | Critic Model | Verdict | Review |"));
+    assert!(critique_results.contains("<code>panel-a-custom</code>"));
+    assert!(critique_results.contains("<code>panel-b-custom</code>"));
+    assert_eq!(critique_results.matches("<details>").count(), 2);
     let completed = events
         .into_iter()
         .find(|event| event.event.as_deref() == Some("response.completed"))
@@ -96,7 +637,6 @@ async fn fusion_runs_on_every_user_turn_then_routes_tool_continuations_to_final(
     assert_eq!(completed["response"]["model"], "auto/default");
     assert_eq!(completed["response"]["output"][0]["type"], "message");
     assert_eq!(completed["response"]["output"][1]["type"], "message");
-    assert_eq!(completed["response"]["output"][2]["type"], "message");
 
     let first_turn_requests = requests.lock().unwrap().clone();
     assert_eq!(first_turn_requests.len(), 4);
@@ -105,74 +645,15 @@ async fn fusion_runs_on_every_user_turn_then_routes_tool_continuations_to_final(
         .map(|request| request["model"].as_str().unwrap())
         .collect::<Vec<_>>();
     models.sort_unstable();
-    assert_eq!(models, ["final", "judge", "panel-a", "panel-b"]);
-    let final_request = first_turn_requests
-        .iter()
-        .find(|request| request["model"] == "final")
-        .unwrap();
-    // The advisory analysis is generated fresh every turn and is explicitly
-    // labelled untrusted, so it belongs at the tail of the transcript rather than
-    // in the system prompt. Putting it in `system` would also rewrite the cached
-    // prefix of the final model on every single turn.
+    assert_eq!(models, ["final", "final", "panel-a", "panel-b"]);
+    let final_revision = first_turn_requests.last().unwrap();
+    assert_eq!(final_revision["model"], "final");
     assert!(
-        !final_request["system"]
+        !final_revision["system"]
             .to_string()
-            .contains("JUDGE_ANALYSIS"),
-        "advisory analysis must stay out of the system prompt"
+            .contains("CRITIQUE_FEEDBACK"),
+        "critique feedback must stay out of the system prompt"
     );
-    let last_message = final_request["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap();
-    assert_eq!(last_message["role"], "user");
-    assert!(
-        last_message.to_string().contains("JUDGE_ANALYSIS"),
-        "advisory analysis must reach the final model: {last_message}"
-    );
-    assert!(
-        last_message.to_string().contains("hello codex"),
-        "panel summaries must reach the final model: {last_message}"
-    );
-    for panel_request in first_turn_requests
-        .iter()
-        .filter(|request| request["model"].as_str().unwrap().starts_with("panel-"))
-    {
-        assert!(
-            !panel_request["system"]
-                .to_string()
-                .contains("You are Codex")
-        );
-    }
-
-    request["input"] = json!([
-        {"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]},
-        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
-        {"type":"message","role":"user","content":[{"type":"input_text","text":"implement the plan"}]}
-    ]);
-    request["instructions"] = json!(
-        "You are Codex.\n<collaboration_mode># Collaboration Mode: Default\nExecute the requested work.</collaboration_mode>"
-    );
-    let response = client
-        .post(format!("{gateway_url}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&request)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let later_body = response.text().await.unwrap();
-    assert!(later_body.contains("response.reasoning_summary_text.delta"));
-    let later_turn_requests = requests.lock().unwrap()[4..].to_vec();
-    assert_eq!(later_turn_requests.len(), 4);
-    let panel_task = later_turn_requests
-        .iter()
-        .find(|request| request["model"] == "panel-a")
-        .unwrap()
-        .to_string();
-    assert!(panel_task.contains("EARLIER_CONVERSATION"), "{panel_task}");
-    assert!(panel_task.contains("answer"), "{panel_task}");
-    assert!(panel_task.contains("implement the plan"), "{panel_task}");
 
     request["input"] = json!([
         {"type":"message","role":"user","content":[{"type":"input_text","text":"run a tool"}]},
@@ -190,7 +671,7 @@ async fn fusion_runs_on_every_user_turn_then_routes_tool_continuations_to_final(
     let continuation_body = response.text().await.unwrap();
     assert!(!continuation_body.contains("response.reasoning_summary_text.delta"));
     let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 9);
+    assert_eq!(captured.len(), 5);
     assert_eq!(captured.last().unwrap()["model"], "final");
 }
 
@@ -225,7 +706,7 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let response_body = response.text().await.unwrap();
-    assert!(!response_body.contains("Fusion · Panel Results"));
+    assert!(!response_body.contains("Fusion · Critique Review"));
 
     let captured = requests.lock().unwrap();
     assert_eq!(captured.len(), 1);
@@ -235,7 +716,7 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
 #[tokio::test]
 async fn fusion_can_hide_intermediate_results() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
-    let mut profile = fusion_profile();
+    let mut profile = critique_fusion_profile();
     profile.show_intermediate_results = false;
     let mut config = test_config(upstream_url);
     config.fusion_profiles = vec![profile];
@@ -279,12 +760,11 @@ async fn fusion_can_hide_intermediate_results() {
 }
 
 #[tokio::test]
-async fn fusion_panels_run_concurrently() {
-    // Hold both requests until they meet instead of racing the runner's scheduling.
+async fn fusion_critics_run_concurrently() {
     let (upstream_url, requests, max_active) =
         spawn_fusion_mock_upstream(Some(Arc::new(tokio::sync::Barrier::new(2))), Vec::new()).await;
     let mut config = test_config(upstream_url);
-    config.fusion_profiles = vec![fusion_profile()];
+    config.fusion_profiles = vec![critique_fusion_profile()];
     let gateway_url = spawn_gateway_with_config(config).await;
     let request = fusion_request();
 
@@ -298,17 +778,19 @@ async fn fusion_panels_run_concurrently() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = tokio::time::timeout(Duration::from_secs(15), response.text())
         .await
-        .expect("Fusion panel requests must overlap")
+        .expect("Fusion critic requests must overlap")
         .unwrap();
     assert!(body.contains("response.completed"), "{body}");
     assert_eq!(max_active.load(Ordering::SeqCst), 2);
-    assert!(
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|request| request["model"] == "judge"),
-        "both panels must succeed before the judge runs"
+    let final_calls = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["model"] == "final")
+        .count();
+    assert_eq!(
+        final_calls, 2,
+        "root draft and revision must run around concurrent critics"
     );
 }
 
@@ -324,16 +806,7 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
             async move {
                 captured.lock().unwrap().push(body.clone());
                 let model = body["model"].as_str().unwrap_or("gpt-5.6-sol");
-                let output = if body["instructions"]
-                    .as_str()
-                    .is_some_and(|instructions| {
-                        instructions.contains("substantive, concise report")
-                    })
-                {
-                    r#"{"findings":["Official panel finding."],"risks":[],"recommendations":["Official recommendation."],"evidence":["official evidence"]}"#
-                } else {
-                    "official result"
-                };
+                let output = "official result";
                 let item = json!({
                     "id":"msg_official",
                     "type":"message",
@@ -383,20 +856,23 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
     config.fusion_profiles = vec![FusionProfile {
         id: "mixed".to_owned(),
         mode: Default::default(),
+        effort: FusionEffort::High,
+        fast_model: Some("panel-a-custom".to_owned()),
         time_routes: Vec::new(),
-        panel_models: vec![
+        critic_models: vec![
             "official:gpt-5.6-sol".to_owned(),
             "panel-a-custom".to_owned(),
         ],
         judge_model: "judge-custom".to_owned(),
         final_model: "official:gpt-5.6-sol".to_owned(),
-        min_successful: 2,
+        policy: Some(critique_policy()),
+        min_successful: 1,
         max_completion_tokens: 2048,
         timeout_ms: 300_000,
         show_intermediate_results: true,
-        panel_tools: PanelToolsConfig {
+        critic_tools: CriticToolsConfig {
             enabled: false,
-            ..PanelToolsConfig::default()
+            ..CriticToolsConfig::default()
         },
     }];
     let gateway_url = spawn_gateway_with_config(config).await;
@@ -418,8 +894,7 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
         .iter()
         .map(|request| request["model"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert!(upstream_models.contains(&"panel-a".to_owned()));
-    assert!(upstream_models.contains(&"judge".to_owned()));
+    assert_eq!(upstream_models, ["panel-a"]);
     {
         let official = official_requests.lock().unwrap();
         assert_eq!(official.len(), 2);
@@ -435,7 +910,7 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
                 .all(|request| request.get("max_output_tokens").is_none())
         );
         assert!(official[0].get("text").is_none());
-        assert!(official[1].to_string().contains("JUDGE_ANALYSIS"));
+        assert!(official[1].to_string().contains("CRITIQUE_FEEDBACK"));
     }
 
     request["input"] = json!([
@@ -452,13 +927,13 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
     assert_eq!(continuation.status(), StatusCode::OK);
     assert!(continuation.text().await.unwrap().contains("auto/mixed"));
     assert_eq!(official_requests.lock().unwrap().len(), 3);
-    assert_eq!(upstream_requests.lock().unwrap().len(), 2);
+    assert_eq!(upstream_requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn fusion_degrades_on_partial_and_total_panel_failure() {
+async fn fusion_degrades_on_partial_and_total_critic_failure() {
     let (upstream_url, requests, _) = spawn_fusion_mock_upstream(None, vec!["panel-b"]).await;
-    let mut partial_profile = fusion_profile();
+    let mut partial_profile = critique_fusion_profile();
     partial_profile.min_successful = 1;
     let mut config = test_config(upstream_url);
     config.fusion_profiles = vec![partial_profile];
@@ -474,18 +949,21 @@ async fn fusion_degrades_on_partial_and_total_panel_failure() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
     assert!(body.contains("response.completed"));
-    assert!(
+    assert!(body.contains("Revised by root model"), "{body}");
+    assert_eq!(
         requests
             .lock()
             .unwrap()
             .iter()
-            .any(|body| body["model"] == "judge")
+            .filter(|body| body["model"] == "final")
+            .count(),
+        2
     );
 
     let (upstream_url, requests, _) =
         spawn_fusion_mock_upstream(None, vec!["panel-a", "panel-b"]).await;
     let mut config = test_config(upstream_url);
-    config.fusion_profiles = vec![fusion_profile()];
+    config.fusion_profiles = vec![critique_fusion_profile()];
     let gateway_url = spawn_gateway_with_config(config).await;
     let response = reqwest::Client::new()
         .post(format!("{gateway_url}/v1/responses"))
@@ -496,16 +974,21 @@ async fn fusion_degrades_on_partial_and_total_panel_failure() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
-    assert!(body.contains("panel 成功数不足"));
+    assert!(body.contains("Critique below minimum"), "{body}");
     assert!(body.contains("response.completed"));
     let captured = requests.lock().unwrap();
     assert_eq!(captured.len(), 3);
-    assert!(!captured.iter().any(|body| body["model"] == "judge"));
-    assert!(captured.iter().any(|body| body["model"] == "final"));
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|body| body["model"] == "final")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
-async fn fusion_panel_tool_loop_stops_at_round_limit() {
+async fn fusion_critic_tool_loop_stops_at_round_limit() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let app = Router::new()
         .route(
@@ -531,11 +1014,12 @@ async fn fusion_panel_tool_loop_stops_at_round_limit() {
     let upstream_url = spawn_router(app).await;
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("input.txt"), "tool input").unwrap();
-    let mut profile = fusion_profile();
-    profile.panel_models = vec!["panel-a-custom".to_owned()];
+    let mut profile = critique_fusion_profile();
+    profile.critic_models = vec!["panel-a-custom".to_owned()];
     profile.min_successful = 1;
-    profile.panel_tools.enabled = true;
-    profile.panel_tools.max_rounds = 1;
+    profile.critic_tools.enabled = true;
+    profile.critic_tools.max_rounds = 1;
+    profile.critic_tools.allowed_roots = vec![workspace.path().display().to_string()];
     let mut config = test_config(upstream_url);
     config.fusion_profiles = vec![profile];
     let gateway_url = spawn_gateway_with_config(config).await;
@@ -560,15 +1044,542 @@ async fn fusion_panel_tool_loop_stops_at_round_limit() {
             .contains("response.completed")
     );
     let captured = requests.lock().unwrap();
-    let panel_requests = captured
+    assert_eq!(captured[0]["model"], "final");
+    let critic_requests = captured
         .iter()
         .filter(|request| request["model"] == "panel-a")
         .collect::<Vec<_>>();
-    assert_eq!(panel_requests.len(), 2);
+    assert_eq!(critic_requests.len(), 2);
     assert!(
-        panel_requests[1]
+        critic_requests[1]
             .to_string()
             .contains("tool budget is exhausted")
     );
-    assert_eq!(captured.last().unwrap()["model"], "final");
+}
+
+fn custom_tool_call_sse(call_id: &str, name: &str, args: &Value) -> String {
+    let args_json = serde_json::to_string(&args.to_string()).unwrap();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{call_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":10,\"output_tokens\":0}}}}}}\n\n\
+event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{call_id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n\
+event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{args_json}}}}}\n\n\
+event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":12}}}}\n\n\
+event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn openai_chat_length_sse(text: &str) -> String {
+    let chunk = json!({
+        "id": "chatcmpl_trunc",
+        "object": "chat.completion.chunk",
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": text},
+            "finish_reason": null
+        }]
+    });
+    let done = json!({
+        "id": "chatcmpl_trunc",
+        "object": "chat.completion.chunk",
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "length"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+}
+
+fn openai_chat_text_sse(text: &str) -> String {
+    let chunk = json!({
+        "id": "chatcmpl_ok",
+        "object": "chat.completion.chunk",
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": text},
+            "finish_reason": null
+        }]
+    });
+    let done = json!({
+        "id": "chatcmpl_ok",
+        "object": "chat.completion.chunk",
+        "model": "mock",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+}
+
+#[tokio::test]
+async fn fusion_interleaved_and_sessionless_tool_continuations_return_to_originating_model() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, body, _idx| {
+        let prompt = body.to_string();
+        if prompt.contains("tool_result") {
+            return (StatusCode::OK, custom_text_sse("continuation done"));
+        }
+        match model {
+            "panel-a" => (
+                StatusCode::OK,
+                custom_tool_call_sse("call_from_fast", "exec_command", &json!({"cmd": "ls"})),
+            ),
+            "final" => (
+                StatusCode::OK,
+                custom_tool_call_sse("call_from_strong", "exec_command", &json!({"cmd": "pwd"})),
+            ),
+            _ => (StatusCode::OK, custom_text_sse("ok")),
+        }
+    })
+    .await;
+
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // Turn A in shared session runs on fast model (`panel-a`) and emits `call_from_fast`.
+    let mut turn_a = responses_request();
+    turn_a["model"] = json!("auto/default");
+    turn_a["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"explain ls output"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-interleaved")
+        .json(&turn_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
+
+    // Turn B in the SAME session escalates to strong model (`final`) and emits `call_from_strong`,
+    // overwriting the session's latest sticky root to `final`.
+    let mut turn_b = responses_request();
+    turn_b["model"] = json!("auto/default");
+    turn_b["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Design a distributed architecture migration plan to eliminate deadlock and race condition bottlenecks across our protocol state machine."}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-interleaved")
+        .json(&turn_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "final");
+
+    // Interleaved continuation for Turn A's `call_from_fast` MUST still route back to `panel-a`.
+    let cont_a = json!({
+        "model": "auto/default",
+        "stream": true,
+        "input": [
+            {"type":"function_call","call_id":"call_from_fast","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"},
+            {"type":"function_call_output","call_id":"call_from_fast","output":"file.rs"}
+        ]
+    });
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-interleaved")
+        .json(&cont_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap()["model"],
+        "panel-a",
+        "interleaved continuation must route back to the model that emitted call_from_fast"
+    );
+
+    // Sessionless delta continuation (no x-session-id, only tool output) MUST still resolve `call_from_fast` -> `panel-a` and `call_from_strong` -> `final`.
+    let cont_a_no_session = json!({
+        "model": "auto/default",
+        "stream": true,
+        "input": [
+            {"type":"function_call_output","call_id":"call_from_fast","output":"file.rs"}
+        ]
+    });
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&cont_a_no_session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap()["model"],
+        "panel-a",
+        "sessionless tool continuation must route by call_id owner"
+    );
+
+    let cont_b_no_session = json!({
+        "model": "auto/default",
+        "stream": true,
+        "input": [
+            {"type":"function_call_output","call_id":"call_from_strong","output":"/work"}
+        ]
+    });
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&cont_b_no_session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap()["model"],
+        "final",
+        "sessionless tool continuation must route back to final for call_from_strong"
+    );
+}
+
+#[tokio::test]
+async fn fusion_truncated_draft_escalates_in_cascade_and_preserves_incomplete_on_replay() {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_ref = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let captured_ref = Arc::clone(&captured_ref);
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_owned();
+                let prompt = body.to_string();
+                captured_ref.lock().unwrap().push(body);
+                let (status, payload) = match model.as_str() {
+                    "panel-a" | "panel-b" if prompt.contains("CRITIQUE_TRUNC") => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "critic unavailable".to_owned(),
+                    ),
+                    "panel-a" => (
+                        StatusCode::OK,
+                        openai_chat_length_sse("partial truncated draft"),
+                    ),
+                    "final" if prompt.contains("CRITIQUE_TRUNC") => (
+                        StatusCode::OK,
+                        openai_chat_length_sse("truncated root draft"),
+                    ),
+                    "final" => (
+                        StatusCode::OK,
+                        openai_chat_text_sse("complete repaired answer"),
+                    ),
+                    _ => (StatusCode::OK, openai_chat_text_sse("unexpected")),
+                };
+                if !status.is_success() {
+                    return (status, payload).into_response();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }
+        }),
+    );
+    let upstream_url = spawn_router(app).await;
+
+    let mut config = test_config(upstream_url);
+    config.providers[0].protocol = ProviderProtocol::OpenAiChat;
+    config.providers[0].api_path = "/v1/chat/completions".to_owned();
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    // 1. Cascade: fast draft ends with `finish_reason: "length"` (response.incomplete) -> MUST escalate to final without accepting or calling judge.
+    let mut cascade_req = responses_request();
+    cascade_req["model"] = json!("auto/default");
+    cascade_req["tools"] = coding_tools();
+    cascade_req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug in src/parser.rs and run cargo test"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-trunc-cascade")
+        .json(&cascade_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("was truncated; escalating"), "{body}");
+    assert!(body.contains("complete repaired answer"), "{body}");
+    assert!(body.contains("event: response.completed"), "{body}");
+    {
+        let captured = requests.lock().unwrap();
+        let models: Vec<&str> = captured
+            .iter()
+            .map(|r| r["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["panel-a", "final"]);
+    }
+
+    // 2. Critique: root draft is truncated and all critics fail -> replayed stream MUST preserve `response.incomplete` and `max_output_tokens`.
+    let mut critique_req = responses_request();
+    critique_req["model"] = json!("auto/default");
+    critique_req["tools"] = coding_tools();
+    critique_req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test CRITIQUE_TRUNC"}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-trunc-critique")
+        .json(&critique_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("truncated root draft"), "{body}");
+    assert!(
+        body.contains("event: response.incomplete"),
+        "replayed truncated draft must emit response.incomplete, not response.completed: {body}"
+    );
+    assert!(
+        !body.contains("event: response.completed"),
+        "truncated draft must never be rewritten to response.completed: {body}"
+    );
+    assert!(body.contains("\"status\":\"incomplete\""), "{body}");
+    assert!(body.contains("\"reason\":\"max_output_tokens\""), "{body}");
+}
+
+#[tokio::test]
+async fn fusion_workspace_tools_require_authorization_and_separate_untrusted_reviews() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _body, call_idx| {
+        match model {
+            "final" if call_idx == 0 => (StatusCode::OK, custom_text_sse("root draft")),
+            "final" => (StatusCode::OK, custom_text_sse("revised final")),
+            "panel-a" | "panel-b" => (
+                StatusCode::OK,
+                custom_text_sse(
+                    r#"{"verdict":"revise","issues":["check boundary"],"suggestions":[],"evidence":[],"summary":"review"}"#,
+                ),
+            ),
+            _ => (StatusCode::OK, custom_text_sse("ok")),
+        }
+    })
+    .await;
+
+    let authorized_dir = tempfile::tempdir().unwrap();
+    let unauthorized_dir = tempfile::tempdir().unwrap();
+
+    // Case 1: critic_tools enabled WITHOUT allowed_roots -> untrusted <cwd> in prompt MUST NOT expose host file tools.
+    let mut unauth_profile = fusion_profile();
+    unauth_profile.critic_tools.enabled = true;
+    unauth_profile.critic_tools.allowed_roots.clear();
+    let mut config = test_config(upstream_url.clone());
+    config.fusion_profiles = vec![unauth_profile];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let mut req = responses_request();
+    req["model"] = json!("auto/default");
+    req["tools"] = coding_tools();
+    req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text": format!(
+            "Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test\n<environment_context><cwd>{}</cwd></environment_context>",
+            unauthorized_dir.path().display()
+        )}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    {
+        let captured = requests.lock().unwrap();
+        for critic_req in captured
+            .iter()
+            .filter(|r| matches!(r["model"].as_str(), Some("panel-a" | "panel-b")))
+        {
+            assert!(
+                critic_req
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                "critics must not receive host file tools without explicit allowed_roots: {critic_req}"
+            );
+        }
+        // Privilege separation: final revision must keep untrusted <CRITIQUE_FEEDBACK> out of system prompt.
+        let final_rev = captured.last().unwrap();
+        assert_eq!(final_rev["model"], "final");
+        assert!(
+            !final_rev["system"]
+                .to_string()
+                .contains("CRITIQUE_FEEDBACK")
+        );
+        assert!(!final_rev["system"].to_string().contains("check boundary"));
+    }
+
+    // Case 2: critic_tools enabled WITH allowed_roots + allowed_models -> only authorized model inside allowed root gets host tools.
+    requests.lock().unwrap().clear();
+    let mut auth_profile = fusion_profile();
+    auth_profile.critic_tools.enabled = true;
+    auth_profile.critic_tools.allowed_roots = vec![authorized_dir.path().display().to_string()];
+    auth_profile.critic_tools.allowed_models = vec!["panel-a-custom".to_owned()];
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![auth_profile];
+    let gateway_url = spawn_gateway_with_config(config).await;
+
+    // Outside allowed_roots -> rejected for all critics.
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    {
+        let captured = requests.lock().unwrap();
+        for critic_req in captured
+            .iter()
+            .filter(|r| matches!(r["model"].as_str(), Some("panel-a" | "panel-b")))
+        {
+            assert!(
+                critic_req
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                "directory outside allowed_roots must never grant host file tools"
+            );
+        }
+    }
+
+    // Inside allowed_roots -> ONLY panel-a (in allowed_models) receives host tools; panel-b receives none.
+    requests.lock().unwrap().clear();
+    req["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text": format!(
+            "Refactor the concurrency scheduler and distributed state machine across src/runtime/scheduler.rs to eliminate deadlock and race conditions, then verify with cargo test\n<environment_context><cwd>{}</cwd></environment_context>",
+            authorized_dir.path().display()
+        )}]}
+    ]);
+    let resp = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+    let captured = requests.lock().unwrap();
+    let panel_a = captured.iter().find(|r| r["model"] == "panel-a").unwrap();
+    let panel_b = captured.iter().find(|r| r["model"] == "panel-b").unwrap();
+    assert!(
+        panel_a
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
+        "authorized model inside allowed_roots must receive read-only workspace tools"
+    );
+    assert!(
+        panel_b
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "model outside critic_tools.allowed_models must not receive workspace tools"
+    );
+}
+
+#[tokio::test]
+async fn fusion_recovered_model_receives_half_open_probe_after_cooldown() {
+    use std::sync::atomic::AtomicBool;
+    let fast_healthy = Arc::new(AtomicBool::new(false));
+    let healthy_flag = Arc::clone(&fast_healthy);
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(move |model, _body, _idx| {
+        if model == "panel-a" && !healthy_flag.load(Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream temporarily unavailable".to_owned(),
+            );
+        }
+        (StatusCode::OK, custom_text_sse("ok"))
+    })
+    .await;
+
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let send_routine = |session: &str| {
+        let client = client.clone();
+        let url = format!("{gateway_url}/v1/responses");
+        let session = session.to_owned();
+        async move {
+            let mut req = responses_request();
+            req["model"] = json!("auto/default");
+            req["input"] = json!([
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"explain what a mutex is"}]}
+            ]);
+            let resp = client
+                .post(url)
+                .bearer_auth("gateway-key")
+                .header("x-session-id", session)
+                .json(&req)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.text().await.unwrap()
+        }
+    };
+
+    // Turn 1: `panel-a` returns 503 -> enters cooldown and reactively falls back to healthy single.
+    let _ = send_routine("sess-recover-1").await;
+    {
+        let mut guard = requests.lock().unwrap();
+        let models: Vec<&str> = guard.iter().map(|r| r["model"].as_str().unwrap()).collect();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0], "panel-a");
+        assert_ne!(models[1], "panel-a");
+        guard.clear();
+    }
+
+    // Turn 2 during cooldown: `panel-a` is skipped immediately without hitting upstream.
+    let _ = send_routine("sess-recover-2").await;
+    {
+        let mut guard = requests.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_ne!(guard[0]["model"], "panel-a");
+        guard.clear();
+    }
+
+    // Upstream recovers and cooldown window elapses -> next turn sends a half-open recovery probe to `panel-a` and succeeds.
+    fast_healthy.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+
+    let _ = send_routine("sess-recover-3").await;
+    let guard = requests.lock().unwrap();
+    assert_eq!(guard.len(), 1);
+    assert_eq!(
+        guard[0]["model"], "panel-a",
+        "recovered model must receive a half-open probe after cooldown elapses"
+    );
 }

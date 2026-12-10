@@ -102,11 +102,13 @@ async fn stream_fusion_responses(
     if should_fuse_turn(&body) {
         Ok(FusionEngine::new(state.gateway.as_ref(), &profile)
             .with_headers(headers.clone())
+            .with_runtime(std::sync::Arc::clone(&state.fusion))
             .stream_with_routing(body, provider_routing))
     } else {
         body["stream"] = Value::Bool(true);
         FusionEngine::new(state.gateway.as_ref(), &profile)
             .with_headers(headers.clone())
+            .with_runtime(std::sync::Arc::clone(&state.fusion))
             .stream_final_continuation(body, provider_routing.as_ref())
             .await
     }

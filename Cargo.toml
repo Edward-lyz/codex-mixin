@@ -2,7 +2,7 @@
 members = ["crates/platform"]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 license = "CC-BY-NC-4.0"
 
@@ -65,7 +65,7 @@ webpki-roots = "1"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }
 semver = "1.0"
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 serde_yaml = "0.9"
 subtle = "2.6"
 tar = "0.4"
@@ -73,6 +73,7 @@ tempfile = "3.23"
 thiserror = "2.0"
 zstd = "0.13"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
 tokio-tungstenite-proxy = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", features = ["proxy", "rustls-tls-webpki-roots"] }
 toml_edit = "0.22"
 tower-http = { version = "0.6", features = ["decompression-full", "compression-full"] }

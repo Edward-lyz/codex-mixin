@@ -6,6 +6,9 @@
 //! evicted automatically after a short `IDLE_TTL` so on-demand Node.js
 //! sidecars do not linger in the background.
 
+mod negotiated;
+mod observer_ledger;
+pub use negotiated::preflight;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
@@ -63,6 +66,8 @@ impl Drop for SidecarLease {
 }
 
 struct SidecarHandle {
+    v2: bool,
+    permits: tokio::sync::Semaphore,
     fingerprint: String,
     stdin: Mutex<ChildStdin>,
     pending: PendingMap,
@@ -125,9 +130,12 @@ impl SidecarHandle {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let stderr_tail = Arc::new(StdMutex::new(Vec::<u8>::new()));
         spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
-        spawn_stdout_router(stdout, Arc::clone(&pending));
+        let v2 = plugin.manifest.schema_version == 2;
+        spawn_stdout_router(stdout, Arc::clone(&pending), v2);
 
         Ok(Arc::new(Self {
+            v2,
+            permits: tokio::sync::Semaphore::new(negotiated::MAX_IN_FLIGHT),
             fingerprint,
             stdin: Mutex::new(stdin),
             pending,
@@ -158,18 +166,28 @@ impl SidecarHandle {
     }
 
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
+        let _permit = if self.v2 {
+            Some(
+                tokio::time::timeout(timeout, self.permits.acquire())
+                    .await
+                    .context("plugin call capacity timeout")??,
+            )
+        } else {
+            None
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().await;
-            map.insert(id, tx);
-        }
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         }))?;
+        ensure!(
+            !self.v2 || line.len() < MAX_LINE_BYTES,
+            "plugin request exceeds frame budget"
+        );
+        self.pending.lock().await.insert(id, tx);
         {
             let mut stdin = self.stdin.lock().await;
             if let Err(error) = write_rpc_line(&mut stdin, &line).await {
@@ -183,9 +201,18 @@ impl SidecarHandle {
                 self.last_used_ms.store(now_ms(), Ordering::Relaxed);
                 Ok(value)
             }
+            Ok(Ok(Err(message))) if self.v2 => Err(serde_json::from_str::<
+                crate::plugin::negotiation::RpcFault,
+            >(&message)
+            .map(anyhow::Error::new)
+            .unwrap_or_else(|_| anyhow!("invalid plugin RPC error"))),
             Ok(Ok(Err(message))) => Err(anyhow!("{message}")),
             Ok(Err(_)) => {
-                let detail = self.stderr_snapshot();
+                let detail = if self.v2 {
+                    String::new()
+                } else {
+                    self.stderr_snapshot()
+                };
                 if detail.is_empty() {
                     Err(anyhow!(
                         "native plugin closed pipe while handling `{method}`"
@@ -242,7 +269,7 @@ fn spawn_stderr_drain(mut stderr: tokio::process::ChildStderr, tail: Arc<StdMute
     });
 }
 
-fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap) {
+fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap, v2: bool) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
@@ -257,12 +284,23 @@ fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap)
             let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
+            if v2
+                && (message.get("method").is_some()
+                    || message["jsonrpc"] != "2.0"
+                    || message.get("result").is_some() == message.get("error").is_some())
+            {
+                continue;
+            }
             let Some(id) = message.get("id").and_then(Value::as_u64) else {
                 continue;
             };
             let tx = pending.lock().await.remove(&id);
             if let Some(tx) = tx {
-                let outcome = parse_rpc_outcome(message);
+                let outcome = if v2 && let Some(error) = message.get("error") {
+                    Err(negotiated::safe_error(error))
+                } else {
+                    parse_rpc_outcome(message)
+                };
                 let _ = tx.send(outcome);
             }
         }
@@ -379,6 +417,12 @@ impl SidecarPool {
         payload: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
+        let _ledger = observer_ledger::guard(root, plugin, method).await?;
+        if plugin.manifest.schema_version == 2 {
+            return self
+                .call_v2_with_refresh(root, plugin, method, payload, timeout)
+                .await;
+        }
         let lease = self.acquire(root, plugin).await?;
         let handle = lease.handle();
         let settings = effective_settings(&plugin.manifest, &plugin.record.settings);
@@ -420,6 +464,255 @@ impl SidecarPool {
         handle.call(method, params, timeout).await
     }
 
+    async fn call_v2_with_refresh(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        method: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        plugin.check_current(root)?;
+        negotiated::authorize(plugin, method)?;
+        let purpose = plugin
+            .manifest
+            .capabilities
+            .provider
+            .as_ref()
+            .and_then(|p| p.credential_purpose.as_deref())
+            .filter(|_| method == "provider.prepare_request" && plugin.allows("auth.refresh@1"));
+        let Some(purpose) = purpose else {
+            return self
+                .negotiated_call(root, plugin, method, payload, timeout)
+                .await;
+        };
+        if plugin.allows("provider.selected_credential@1") {
+            return self
+                .prepare_with_selected_credential(root, plugin, purpose, payload, timeout)
+                .await;
+        }
+        let key = plugin.credential_key(purpose)?;
+        let s = super::store::credential_snapshot(root, &plugin.manifest.id, &key)?;
+        let rejected = payload["force_refresh"].as_bool().unwrap_or(false);
+        let expiring = s
+            .expires_at_ms
+            .is_some_and(|e| e <= now_ms().saturating_add(60_000));
+        // A manually configured API key has no refresh token; leave it on the normal retry path.
+        if (rejected || expiring)
+            && load_plugin_secrets(root, &plugin.manifest.id)?.contains_key(&key)
+        {
+            self.refresh_credential(
+                root,
+                plugin,
+                purpose,
+                if rejected {
+                    "auth_rejected"
+                } else {
+                    "expiring"
+                },
+            )
+            .await?;
+            return self
+                .negotiated_call(root, plugin, method, payload, timeout)
+                .await;
+        }
+        let result = self
+            .negotiated_call(root, plugin, method, payload.clone(), timeout)
+            .await;
+        if result
+            .as_ref()
+            .err()
+            .and_then(|err| err.downcast_ref::<crate::plugin::negotiation::RpcFault>())
+            .is_some_and(|f| f.code == "credential_expired")
+        {
+            self.refresh_credential(root, plugin, purpose, "expiring")
+                .await?;
+            return self
+                .negotiated_call(root, plugin, method, payload, timeout)
+                .await;
+        }
+        result
+    }
+    /// Only the provider knows which credential signed this particular request. A
+    /// static-key request stays independent of an unrelated, possibly expired session.
+    async fn prepare_with_selected_credential(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        purpose: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        const METHOD: &str = "provider.prepare_request";
+        let key = plugin.credential_key(purpose)?;
+        let snapshot = plugin
+            .credential_keys(METHOD)?
+            .contains(&key)
+            .then(|| super::store::credential_snapshot(root, &plugin.manifest.id, &key))
+            .transpose()?;
+        let response = self
+            .negotiated_call(root, plugin, METHOD, payload.clone(), timeout)
+            .await;
+        let expired = match &response {
+            Ok(result) if result["uses_refresh_credential"] != true => return response,
+            Ok(_) => snapshot
+                .as_ref()
+                .and_then(|s| s.expires_at_ms)
+                .is_some_and(|t| t <= now_ms().saturating_add(60_000)),
+            Err(e)
+                if e.downcast_ref::<crate::plugin::negotiation::RpcFault>()
+                    .is_some_and(|f| f.code == "credential_expired") =>
+            {
+                true
+            }
+            Err(_) => return response,
+        };
+        let reason = if payload["force_refresh"] == true {
+            "auth_rejected"
+        } else if expired {
+            "expiring"
+        } else {
+            return response;
+        };
+        let observed = snapshot.context(
+            "permission_denied: refresh credential is not granted to request preparation",
+        )?;
+        ensure!(
+            load_plugin_secrets(root, &plugin.manifest.id)?.contains_key(&key),
+            "missing selected refresh credential"
+        );
+        self.refresh_credential_at(root, plugin, purpose, reason, Some(observed))
+            .await?;
+        // Reprepare once, even if another host rotated the credential while this call was in flight.
+        self.negotiated_call(root, plugin, METHOD, payload, timeout)
+            .await
+    }
+    async fn negotiated_call(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        method: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        // Authorize before starting a process, reading credentials or emitting an RPC.
+        plugin.check_current(root)?;
+        negotiated::authorize(plugin, method)?;
+        let lease = self.acquire(root, plugin).await?;
+        let params = negotiated::envelope(root, plugin, method, payload)?;
+        let default_url = if method == "provider.prepare_request" {
+            Some(
+                params["input"]["default_url"]
+                    .as_str()
+                    .context("missing provider URL")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let result = lease.handle().call(method, params, timeout).await?;
+        if default_url.is_some() && plugin.allows("provider.selected_credential@1") {
+            let selected = result
+                .get("uses_refresh_credential")
+                .and_then(Value::as_bool)
+                .context("invalid provider credential selection")?;
+            if selected {
+                let purpose = plugin
+                    .manifest
+                    .capabilities
+                    .provider
+                    .as_ref()
+                    .and_then(|p| p.credential_purpose.as_deref())
+                    .context("missing refresh purpose")?;
+                ensure!(
+                    plugin
+                        .credential_keys(method)?
+                        .contains(&plugin.credential_key(purpose)?),
+                    "permission_denied: refresh credential is not granted to request preparation"
+                );
+            }
+        }
+        if let Some(default) = default_url {
+            let target = result
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(&default);
+            ensure!(
+                plugin
+                    .activation()?
+                    .upstream_origins
+                    .contains(&crate::plugin::negotiation::origin(target, false)?),
+                "permission_denied: upstream origin not granted"
+            );
+        }
+        plugin.check_current(root)?;
+        Ok(result)
+    }
+    pub async fn refresh_credential(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        purpose: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        self.refresh_credential_at(root, plugin, purpose, reason, None)
+            .await
+    }
+    async fn refresh_credential_at(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+        purpose: &str,
+        reason: &str,
+        observed: Option<super::store::CredentialSnapshot>,
+    ) -> anyhow::Result<()> {
+        let a = plugin.activation()?;
+        a.permits("auth.refresh@1")?;
+        let key = plugin.credential_key(purpose)?;
+        let purpose = key.as_str();
+        ensure!(
+            plugin.credential_keys("auth.refresh")?.contains(purpose),
+            "permission_denied: refresh purpose"
+        );
+        let snapshot = match observed {
+            Some(s) => s,
+            None => super::store::credential_snapshot(root, &plugin.manifest.id, purpose)?,
+        };
+        // Avoid redundant rotations across host processes. Do not hold the registry lock over RPC.
+        let lock_path = root
+            .join("auth-transactions")
+            .join(format!("{}.{purpose}", plugin.manifest.id));
+        let _lock =
+            tokio::task::spawn_blocking(move || crate::platform::oauth::lock_oauth(&lock_path))
+                .await??;
+        plugin.check_current(root)?;
+        if super::store::credential_snapshot(root, &plugin.manifest.id, purpose)?.revision
+            != snapshot.revision
+        {
+            return Ok(());
+        }
+        let deadline = now_ms().saturating_add(DEFAULT_RPC_TIMEOUT.as_millis() as u64);
+        let result = self
+            .negotiated_call(
+                root,
+                plugin,
+                "auth.refresh",
+                json!({"purpose":purpose,"reason":reason,"credential_revision":snapshot.revision}),
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?;
+        super::store::commit_credential(
+            root,
+            plugin,
+            purpose,
+            "auth.refresh",
+            &snapshot,
+            result,
+            deadline,
+        )
+    }
+
     pub async fn evict(&self, plugin_id: &str) {
         let removed = self.handles.lock().await.remove(plugin_id);
         if let Some(handle) = removed {
@@ -452,6 +745,12 @@ impl SidecarPool {
             "{}:{}",
             plugin.manifest.version, plugin.record.installed_at_ms
         );
+        let fingerprint = if plugin.manifest.schema_version == 2 {
+            let a = plugin.activation()?;
+            format!("{}:{}", a.install_revision, a.grant_revision)
+        } else {
+            fingerprint
+        };
         let mut expired = Vec::new();
         let existing = {
             let mut map = self.handles.lock().await;
@@ -477,12 +776,44 @@ impl SidecarPool {
             if lease.handle().is_alive().await {
                 return Ok(lease);
             }
+            let mut map = self.handles.lock().await;
+            if map
+                .get(&plugin.manifest.id)
+                .is_some_and(|old| Arc::ptr_eq(old, &lease.0))
+            {
+                map.remove(&plugin.manifest.id);
+            }
+            drop(map);
             drop(lease);
         }
         let spawned = SidecarHandle::spawn(root, plugin, fingerprint).await?;
+        if plugin.manifest.schema_version == 2 {
+            let result = negotiated::handshake(&spawned, plugin)
+                .await
+                .and_then(|accepted| {
+                    ensure!(
+                        accepted == plugin.activation()?.accepted,
+                        "handshake changed since staging"
+                    );
+                    plugin.check_current(root)
+                });
+            if let Err(error) = result {
+                spawned.shutdown().await;
+                return Err(error);
+            }
+        }
         let lease = SidecarLease::acquire(Arc::clone(&spawned));
         let replaced = {
             let mut map = self.handles.lock().await;
+            if let Some(winner) = map
+                .get(&plugin.manifest.id)
+                .filter(|h| h.fingerprint == spawned.fingerprint && !Arc::ptr_eq(h, &spawned))
+            {
+                let winner = SidecarLease::acquire(Arc::clone(winner));
+                drop(map);
+                spawned.shutdown().await;
+                return Ok(winner);
+            }
             map.insert(plugin.manifest.id.clone(), spawned)
         };
         if let Some(previous) = replaced {
