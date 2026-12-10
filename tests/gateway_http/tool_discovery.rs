@@ -161,7 +161,23 @@ async fn run_client(native: bool) {
         c
     };
     let gateway = spawn_gateway_with_config(config).await;
-    let projected = projected_catalog(&gateway).await;
+    let mut request = catalog_request(&gateway).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "reading both directories must not infer"
+    );
+    let (mcp, invocations) = local_mcp().await;
+    discover_one(&gateway, &mcp, &mut request, &invocations).await;
+    invoke_one(&gateway, &mcp, &mut request).await;
+    assert_eq!(turn(&gateway, &request).await["status"], "completed");
+    request["tools"] = json!([]);
+    assert_eq!(turn(&gateway, &request).await["status"], "completed");
+    assert_wires(native, &seen.lock().unwrap());
+    assert_eq!(invocations.lock().unwrap().len(), 2);
+}
+
+async fn catalog_request(gateway: &str) -> Value {
+    let projected = projected_catalog(gateway).await;
     assert_eq!(projected["supports_search_tool"], true);
     let raw: Value = reqwest::Client::new()
         .get(format!("{gateway}/v1/models"))
@@ -176,17 +192,7 @@ async fn run_client(native: bool) {
         raw["data"][0]["supports_tool_search"], false,
         "bridge is not native upstream support"
     );
-    assert!(
-        seen.lock().unwrap().is_empty(),
-        "reading both directories must not infer"
-    );
-    let (mcp, invocations) = local_mcp().await;
-    let call_mcp = |id: i32, method: &str, params: Value| {
-        reqwest::Client::new()
-            .post(format!("{mcp}/mcp"))
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .send()
-    };
+
     let mut request = responses_request();
     let dir = json!({"type":"namespace","name":"mcp__shelf","defer_loading":true,"tools":[
         {"type":"function","name":"lookup","description":"current schema","parameters":{"type":"object","properties":{"isbn":{"type":"string"}}}},
@@ -194,7 +200,28 @@ async fn run_client(native: bool) {
     if projected["supports_search_tool"] == true {
         request["tools"] = json!([client_search(), dir]);
     }
-    let first_events = events(&gateway, &request).await;
+    request
+}
+
+async fn mcp_request(mcp: &str, id: i32, method: &str, params: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("{mcp}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn discover_one(
+    gateway: &str,
+    mcp: &str,
+    request: &mut Value,
+    invocations: &Mutex<Vec<Value>>,
+) {
+    let first_events = events(gateway, request).await;
     assert!(
         !first_events
             .iter()
@@ -215,12 +242,7 @@ async fn run_client(native: bool) {
     assert_eq!(discovery["call_id"], "discovery-id");
     assert_eq!(discovery["arguments"]["limit"].as_u64(), Some(8));
     assert!(invocations.lock().unwrap().is_empty());
-    let listed: Value = call_mcp(1, "tools/list", json!({}))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let listed: Value = mcp_request(mcp, 1, "tools/list", json!({})).await;
     let definition = &listed["result"]["tools"][0];
     let found = json!({"type":"tool_search_output","execution":"client","call_id":discovery["call_id"],"tools":[{
         "type":"namespace","name":"mcp__shelf","tools":[{"type":"function","name":definition["name"],"defer_loading":true,"description":"stale schema","parameters":definition["inputSchema"]}]
@@ -229,7 +251,10 @@ async fn run_client(native: bool) {
         .as_array_mut()
         .unwrap()
         .extend([discovery, found]);
-    let second = turn(&gateway, &request).await;
+}
+
+async fn invoke_one(gateway: &str, mcp: &str, request: &mut Value) {
+    let second = turn(gateway, request).await;
     let call = second["output"]
         .as_array()
         .unwrap()
@@ -241,22 +266,14 @@ async fn run_client(native: bool) {
     assert_eq!(call["name"], "lookup");
     assert_eq!(call["call_id"], "lookup-id");
     let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
-    let invoked: Value = call_mcp(
+    let invoked: Value = mcp_request(
+        mcp,
         2,
         "tools/call",
         json!({"name":call["name"],"arguments":args}),
     )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     request["input"].as_array_mut().unwrap().extend([call,json!({"type":"function_call_output","call_id":"lookup-id","output":invoked["result"]["content"][0]["text"]})]);
-    assert_eq!(turn(&gateway, &request).await["status"], "completed");
-    request["tools"] = json!([]);
-    assert_eq!(turn(&gateway, &request).await["status"], "completed");
-    assert_wires(native, &seen.lock().unwrap());
-    assert_eq!(invocations.lock().unwrap().len(), 2);
 }
 
 fn assert_wires(native: bool, wires: &[Value]) {

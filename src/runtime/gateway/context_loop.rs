@@ -148,7 +148,7 @@ impl ContextRun {
         // Derive the client snapshot before throwing away the input or adding
         // context tools. The latter must not replace a Lite user's current
         // developer declaration, nor authorize tools found only in the archive.
-        if template.get("tools").is_none() {
+        if template.get("tools").is_none() && local_tool_conversion(&executor, &plan) {
             let declared = crate::protocol::convert::current_tool_declarations(&template)?;
             if !declared.is_empty() {
                 template["tools"] = Value::Array(declared.to_owned());
@@ -643,6 +643,21 @@ fn encode_sse(event: Option<&str>, data: &str) -> Bytes {
             Bytes::from(encoded)
         }
     }
+}
+
+fn local_tool_conversion(executor: &GatewayExecutor, plan: &RequestPlan) -> bool {
+    plan.target.native_responses.is_none()
+        && executor
+            .providers
+            .provider(&plan.target.provider_id)
+            .is_some_and(|p| {
+                let id = &plan.target.upstream_model_id;
+                p.protocol_for_model(id) != crate::provider::ProviderProtocol::OpenAiResponses
+                    || p.definition()
+                        .cached_models
+                        .iter()
+                        .any(|m| m.id == *id && p.bridges_client_search(m))
+            })
 }
 
 fn compose_body(
