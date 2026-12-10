@@ -123,6 +123,33 @@ impl UpstreamAccess {
         })
     }
 
+    /// Physical sessions keep their existing owner. An account rebind gets a
+    /// fresh CLI pool, but the process-local tool bridge and worker limit do
+    /// not multiply with the number of still-streaming generations.
+    pub(crate) fn inherit_sessions(&mut self, old: &Self) {
+        self.agy_workers = old.agy_workers.clone();
+        fn claude_owners(config: &GatewayConfig) -> impl Iterator<Item = impl PartialEq + '_> {
+            config
+                .providers
+                .iter()
+                .filter(|p| p.enabled && p.preset_id.as_deref() == Some("claude-code"))
+                .map(|p| (&p.id, &p.auth, &p.oauth, &p.discovered_credential))
+        }
+        self.claude_code = if claude_owners(&self.config).eq(claude_owners(&old.config)) {
+            old.claude_code.clone()
+        } else {
+            Arc::new(old.claude_code.without_idle_sessions())
+        };
+        // Idle Responses sockets already key endpoint, provider, auth, account,
+        // client headers and session. A changed connection policy must reconnect.
+        if self.config.official_ech_proxy == old.config.official_ech_proxy
+            && self.config.provider_ech == old.config.provider_ech
+            && self.config.request_timeout == old.config.request_timeout
+        {
+            self.responses_websockets = old.responses_websockets.clone();
+        }
+    }
+
     pub(crate) async fn send_provider_json(
         &self,
         provider: &ProviderRuntime,

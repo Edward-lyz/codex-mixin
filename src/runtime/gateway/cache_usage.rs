@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
@@ -316,15 +316,15 @@ fn price_legacy_rows(
 /// In-memory aggregate of the counters seen on streamed provider responses.
 #[derive(Debug, Default)]
 pub(crate) struct TokenUsageAggregator {
-    state: Mutex<TokenUsageState>,
+    state: Arc<Mutex<TokenUsageState>>,
     persist_path: Option<PathBuf>,
-    turns: TurnLedger,
+    turns: Arc<TurnLedger>,
     provider_adapters: HashMap<String, &'static dyn crate::provider::ProviderAdapter>,
     configured_providers: Option<HashSet<String>>,
     /// Antigravity instances, whose unlisted agent models use published
     /// Gemini standard rates as a provider-scoped fallback.
     agy_providers: HashSet<String>,
-    prices: crate::provider::LivePrices,
+    prices: Arc<crate::provider::LivePrices>,
 }
 
 impl TokenUsageAggregator {
@@ -338,14 +338,28 @@ impl TokenUsageAggregator {
             _ => TokenUsageState::default(),
         };
         Ok(Self {
-            state: Mutex::new(state),
-            turns: TurnLedger::load(path.clone())?,
+            state: Arc::new(Mutex::new(state)),
+            turns: Arc::new(TurnLedger::load(path.clone())?),
             persist_path: path,
             provider_adapters: HashMap::new(),
             configured_providers: None,
             agy_providers: HashSet::new(),
-            prices,
+            prices: Arc::new(prices),
         })
+    }
+
+    pub(super) fn reconfigured(
+        &self,
+        providers: &[crate::provider::ProviderDefinition],
+    ) -> anyhow::Result<Self> {
+        Self {
+            state: self.state.clone(),
+            turns: self.turns.clone(),
+            prices: self.prices.clone(),
+            persist_path: self.persist_path.clone(),
+            ..Default::default()
+        }
+        .with_providers(providers)
     }
 
     pub(crate) fn with_providers(
@@ -375,7 +389,7 @@ impl TokenUsageAggregator {
             .map(|provider| provider.id.clone())
             .collect();
         let active_models: Vec<String> = {
-            let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             providers
                 .iter()
                 .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
@@ -390,10 +404,10 @@ impl TokenUsageAggregator {
                 let connection = Connection::open(path)?;
                 connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
                 configure_usage_connection(&connection)?;
-                let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 price_legacy_rows(
                     &connection,
-                    state,
+                    &mut state,
                     &prices,
                     &configured_providers,
                     &self.agy_providers,

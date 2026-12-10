@@ -198,7 +198,7 @@ pub(crate) fn running_daemon_needs_replacement(
     replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION")).is_some()
         || requested_bind != runtime.bind
         || requested_log_file != daemon.log_file
-        || daemon.config_fingerprint != config_fingerprint
+        || runtime.config_fingerprint != config_fingerprint
 }
 
 pub(crate) fn stop(force: bool) -> anyhow::Result<()> {

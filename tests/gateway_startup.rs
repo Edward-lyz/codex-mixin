@@ -124,7 +124,7 @@ async fn wait_for_runtime(
 
 /// The foreground service runs the periodic discovery routine on its first tick.
 /// A changed upstream catalog must become visible after a real gateway reload
-/// without either server instance or the refresh routine spending model tokens.
+/// on the same listener before an existing Messages stream is allowed to end.
 #[tokio::test]
 async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
     use codex_mixin::provider::ProviderProtocol;
@@ -167,7 +167,13 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
                                 "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"role\":\"assistant\",\"model\":\"old-model\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n"
                             );
                             finish.notified().await;
-                            yield Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                            yield Ok(concat!(
+                                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"still here\"}}\n\n",
+                                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                            ));
                         })
                     } else {
                         common::web_search_sse().into()
@@ -256,6 +262,14 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
             .unwrap()
             .contains("message_start")
     );
+    let mut handshake = format!("ws://{}/v1/responses", runtime.bind)
+        .into_client_request()
+        .unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        "Bearer fixture-gateway-key".parse().unwrap(),
+    );
+    let (mut session, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
     release.notify_one();
     let models = tokio::time::timeout(STARTUP_TIMEOUT, async {
         loop {
@@ -316,17 +330,9 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
         .await
         .unwrap()
         .unwrap();
-    assert!(tail.contains("message_stop"));
+    assert!(tail.contains("still here") && tail.contains("message_stop"));
     assert_eq!(completions.load(Ordering::SeqCst), 1);
     let get_count = gets.load(Ordering::SeqCst);
-    let mut handshake = format!("ws://{}/v1/responses", runtime.bind)
-        .into_client_request()
-        .unwrap();
-    handshake.headers_mut().insert(
-        header::AUTHORIZATION,
-        "Bearer fixture-gateway-key".parse().unwrap(),
-    );
-    let (mut session, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
     let output = common::tokio_cli(directory.path())
         .args(["--no-tui", "probe-web-search", "--json"])
         .output()
@@ -803,6 +809,131 @@ async fn first_start_accepts_client_key_created_during_client_sync() {
     child.wait().await.unwrap();
 }
 
+#[tokio::test]
+async fn only_effective_same_bind_edits_publish_a_new_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("config.json");
+    let log = root.join("reload.log");
+    let mut provider = ProviderPreset::Custom.create("fixture", "fixture-key");
+    provider.model_source = ProviderModelSource::Static;
+    provider.base_url = "http://127.0.0.1:9".into();
+    provider.selected_models = vec!["before".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "before".into(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &path,
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0", "--log-file"])
+            .arg(&log)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = root.join("runtime.json");
+    let address = wait_for_runtime(&runtime, &mut gateway.0).await.bind;
+    let client = reqwest::Client::new();
+    let models = || async {
+        let doc: Value = client
+            .get(format!("http://{address}/v1/models"))
+            .bearer_auth("fixture-gateway-key")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        doc["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let applied = || async {
+        let stamp = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
+            loop {
+                if fs::read(&runtime)
+                    .ok()
+                    .and_then(|s| serde_json::from_slice::<Value>(&s).ok())
+                    .is_some_and(|r| r["config_fingerprint"].as_u64() == Some(stamp))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("saved revision was not consumed");
+    };
+    assert!(models().await.contains(&"before-fixture".to_owned()));
+    let mut stored = load_stored_config_from_path(&path).unwrap().unwrap();
+    stored.providers[0].models_refreshed_at_ms = Some(42);
+    save_stored_config_to_path(&path, &stored).unwrap();
+    applied().await;
+    assert_eq!(
+        load_stored_config_from_path(&path)
+            .unwrap()
+            .unwrap()
+            .providers[0]
+            .models_refreshed_at_ms,
+        Some(42)
+    );
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap()
+            .contains("gateway state reloaded")
+    );
+    // A malformed file does not take the last valid router down.
+    fs::write(&path, "{").unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while !fs::read_to_string(&log)
+            .unwrap()
+            .contains("could not apply gateway configuration")
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(models().await.contains(&"before-fixture".to_owned()));
+    for id in ["second", "third"] {
+        stored.providers[0].selected_models = vec![id.into()];
+        stored.providers[0].cached_models[0].id = id.into();
+        save_stored_config_to_path(&path, &stored).unwrap();
+        applied().await;
+        assert_eq!(models().await, vec![format!("{id}-fixture")]);
+    }
+    assert_eq!(
+        fs::read_to_string(log)
+            .unwrap()
+            .matches("gateway state reloaded")
+            .count(),
+        2
+    );
+}
+
 /// A `connect` command runs in its own process, so a key it mints or revokes
 /// only reaches a running gateway by reload. Without that reload a client the
 /// user just installed authenticates with the fresh key and gets
@@ -888,7 +1019,7 @@ async fn running_gateway_serves_a_rotated_client_key() {
     save_stored_config_to_path(&gateway_config_path, &stored_config("rotation-after")).unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        // Reloading the listener can interrupt an in-flight request.
+        // The file watcher applies the newly committed key asynchronously.
         while !status("rotation-after")
             .await
             .is_ok_and(|code| code == reqwest::StatusCode::OK)

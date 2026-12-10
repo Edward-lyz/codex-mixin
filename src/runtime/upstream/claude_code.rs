@@ -56,7 +56,7 @@ type Desks = Arc<Mutex<HashMap<String, Arc<ToolDesk>>>>;
 #[derive(Default)]
 pub(crate) struct ClaudeCodeSessions {
     idle: tokio::sync::Mutex<HashMap<(String, String), Session>>,
-    bridge: tokio::sync::OnceCell<Bridge>,
+    bridge: Arc<tokio::sync::OnceCell<Bridge>>,
 }
 
 #[derive(Clone)]
@@ -286,6 +286,13 @@ impl UpstreamAccess {
 }
 
 impl ClaudeCodeSessions {
+    pub(super) fn without_idle_sessions(&self) -> Self {
+        Self {
+            bridge: self.bridge.clone(),
+            ..Default::default()
+        }
+    }
+
     pub(super) async fn bridge(&self) -> Result<Bridge, GatewayError> {
         let bridge = self
             .bridge

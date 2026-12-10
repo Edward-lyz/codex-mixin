@@ -46,5 +46,5 @@ mod responses_ws;
 mod routes;
 mod state;
 
-pub use routes::{ServeExit, router, serve, serve_on_listener};
+pub use routes::{LiveGateway, ServeExit, router, serve, serve_on_listener, serve_with_reloads};
 pub use state::{AnthropicByteStream, AppState};
