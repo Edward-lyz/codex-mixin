@@ -1,135 +1,171 @@
 use super::tool_map::ToolNameMap;
 use super::*;
 
-pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> {
-    let mut active_tools = match body.get("tools") {
-        Some(Value::Array(tools)) => tools.clone(),
-        Some(_) => {
-            return Err(GatewayError::BadRequest(
-                "tools must be an array".to_owned(),
-            ));
-        }
-        None => Vec::new(),
-    };
-    let mut exact_tools = HashSet::new();
-    let mut namespace_indexes = HashMap::new();
-    let mut namespace_tool_indexes = HashMap::<String, HashMap<String, usize>>::new();
-    for (index, tool) in active_tools.iter().enumerate() {
-        if tool.get("type").and_then(Value::as_str) == Some("namespace")
-            && let Some(namespace) = tool.get("name").and_then(Value::as_str)
-        {
-            namespace_indexes
-                .entry(namespace.to_owned())
-                .or_insert(index);
-            let nested_indexes = namespace_tool_indexes
-                .entry(namespace.to_owned())
-                .or_default();
-            if let Some(nested_tools) = tool.get("tools").and_then(Value::as_array) {
-                for (nested_index, nested) in nested_tools.iter().enumerate() {
-                    if let Some(name) = nested.get("name").and_then(Value::as_str) {
-                        nested_indexes
-                            .entry(name.to_owned())
-                            .or_insert(nested_index);
-                    }
-                }
+/// A Lite declaration is a developer-owned snapshot, not an accumulation of
+/// every additional_tools item in replay. A new user turn after assistant/tool
+/// activity ends the previous snapshot, unless the client supplies a new one.
+fn current_tool_declarations<'a>(
+    body: &'a Value,
+    input: &'a [Value],
+) -> Result<&'a [Value], GatewayError> {
+    if let Some(t) = body.get("tools") {
+        return t
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| GatewayError::BadRequest("tools must be an array".into()));
+    }
+    let mut current = &[][..];
+    let mut work_since_snapshot = false;
+    for item in input {
+        match (item["type"].as_str(), item["role"].as_str()) {
+            (Some("additional_tools"), Some("developer")) => {
+                current = item["tools"].as_array().map(Vec::as_slice).ok_or_else(|| {
+                    GatewayError::BadRequest("additional_tools missing tools".into())
+                })?;
+                work_since_snapshot = false;
             }
-        } else {
-            exact_tools.insert(tool_key(tool));
+            (Some("message") | None, Some("user")) if work_since_snapshot => current = &[],
+            (_, Some("assistant"))
+            | (
+                Some(
+                    "tool_search_call"
+                    | "tool_search_output"
+                    | "function_call"
+                    | "function_call_output"
+                    | "compaction_trigger",
+                ),
+                _,
+            ) => work_since_snapshot = true,
+            _ => {}
         }
     }
-    let Some(Value::Array(input)) = body.get("input") else {
-        return Ok(Value::Array(active_tools));
-    };
-    // A retained search result is history, not a fresh grant. A standard
-    // Responses turn offers its client search; Lite may instead offer its
-    // current tools in a developer additional_tools item without a tools field.
-    let grant_search_results = body.get("tool_choice").and_then(Value::as_str) != Some("none")
-        && (active_tools
+    Ok(current)
+}
+
+pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> {
+    let input = body["input"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let declared = current_tool_declarations(body, input)?;
+    if body["tool_choice"] == "none" {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let mut tools = declared.to_vec();
+    let search = declared
+        .iter()
+        .any(|t| t["type"] == "tool_search" && t["execution"] == "client");
+    // A supplied deferred/MCP directory is closed: discovery may activate a
+    // current member, but never change its schema or introduce a removed sibling.
+    let closed = declared.iter().any(|t| {
+        t["defer_loading"] == true
+            || (t["type"] == "namespace"
+                && (t["name"].as_str().is_some_and(|n| n.starts_with("mcp__"))
+                    || t["tools"]
+                        .as_array()
+                        .is_some_and(|ts| ts.iter().any(|x| x["defer_loading"] == true))))
+    });
+    let mut found = HashSet::new();
+    let mut pending = HashSet::new();
+    // Without a directory the client can supply a new definition in its
+    // reply to this turn's call. Do not carry such a grant into a new user turn.
+    let start = if closed {
+        0
+    } else {
+        input
             .iter()
-            .any(|t| t["type"] == "tool_search" && t["execution"] == "client")
-            || (body.get("tools").is_none()
-                && input.iter().any(|i| {
-                    i["type"] == "additional_tools"
-                        && i["role"] == "developer"
-                        && i.get("tools")
-                            .and_then(Value::as_array)
-                            .is_some_and(|t| !t.is_empty())
-                })));
-    for item in input {
-        let item_type = item.get("type").and_then(Value::as_str);
-        let discovered_tools = match item_type {
-            Some("tool_search_output")
-                if grant_search_results
-                    && item.get("execution").and_then(Value::as_str) == Some("client") =>
-            {
-                item.get("tools").and_then(Value::as_array).ok_or_else(|| {
-                    GatewayError::BadRequest("tool_search_output missing tools".to_owned())
-                })?
-            }
-            Some("additional_tools") => {
-                item.get("tools").and_then(Value::as_array).ok_or_else(|| {
-                    GatewayError::BadRequest("additional_tools missing tools".to_owned())
-                })?
-            }
-            _ => continue,
-        };
-        // Codex retains every tool search result, and overlapping searches can
-        // return the same definition again in later turns.
-        for tool in discovered_tools {
-            if tool.get("type").and_then(Value::as_str) == Some("namespace") {
-                let namespace = tool.get("name").and_then(Value::as_str).ok_or_else(|| {
-                    GatewayError::BadRequest("namespace tool missing name".to_owned())
-                })?;
-                if let Some(&existing_index) = namespace_indexes.get(namespace) {
-                    let discovered_nested =
-                        tool.get("tools").and_then(Value::as_array).ok_or_else(|| {
-                            GatewayError::BadRequest("namespace tool missing tools".to_owned())
-                        })?;
-                    let nested_indexes = namespace_tool_indexes
-                        .entry(namespace.to_owned())
-                        .or_default();
-                    let existing_nested = active_tools[existing_index]
-                        .get_mut("tools")
-                        .and_then(Value::as_array_mut)
-                        .ok_or_else(|| {
-                            GatewayError::BadRequest("namespace tool missing tools".to_owned())
-                        })?;
-                    for nested in discovered_nested {
-                        let nested_name =
-                            nested.get("name").and_then(Value::as_str).ok_or_else(|| {
-                                GatewayError::BadRequest(
-                                    "namespace function tool missing name".to_owned(),
-                                )
-                            })?;
-                        if !nested_indexes.contains_key(nested_name) {
-                            nested_indexes.insert(nested_name.to_owned(), existing_nested.len());
-                            existing_nested.push(nested.clone());
-                        }
-                    }
-                    continue;
-                }
-                namespace_indexes.insert(namespace.to_owned(), active_tools.len());
-                let nested_indexes = namespace_tool_indexes
-                    .entry(namespace.to_owned())
-                    .or_default();
-                if let Some(nested_tools) = tool.get("tools").and_then(Value::as_array) {
-                    for (nested_index, nested) in nested_tools.iter().enumerate() {
-                        if let Some(name) = nested.get("name").and_then(Value::as_str) {
-                            nested_indexes
-                                .entry(name.to_owned())
-                                .or_insert(nested_index);
-                        }
-                    }
-                }
-                active_tools.push(tool.clone());
+            .rposition(|i| i["role"] == "user")
+            .map_or(0, |i| i + 1)
+    };
+    if search {
+        for item in &input[start..] {
+            if item["execution"] != "client" {
                 continue;
             }
-            if exact_tools.insert(tool_key(tool)) {
-                active_tools.push(tool.clone());
+            let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if item["type"] == "tool_search_call" && item["arguments"].is_object() {
+                pending.insert(id);
+                continue;
+            }
+            if item["type"] != "tool_search_output"
+                || !pending.remove(id)
+                || item["status"].as_str().is_some_and(|s| s != "completed")
+            {
+                continue;
+            }
+            let discovered = item["tools"].as_array().ok_or_else(|| {
+                GatewayError::BadRequest("tool_search_output missing tools".into())
+            })?;
+            for tool in discovered {
+                if tool["type"] == "namespace" {
+                    let (Some(ns), Some(children)) =
+                        (tool["name"].as_str(), tool["tools"].as_array())
+                    else {
+                        continue;
+                    };
+                    for sub in children {
+                        if matches!(sub["type"].as_str(), Some("function" | "custom"))
+                            && sub["name"].is_string()
+                            && found.insert(qualified_tool_key(Some(ns), sub))
+                            && !closed
+                        {
+                            if let Some(t) = tools
+                                .iter_mut()
+                                .find(|t| t["type"] == "namespace" && t["name"] == ns)
+                            {
+                                if let Some(children) = t["tools"].as_array_mut() {
+                                    children.push(sub.clone());
+                                }
+                            } else {
+                                let mut namespace = tool.clone();
+                                namespace["tools"] = json!([sub]);
+                                tools.push(namespace);
+                            }
+                        }
+                    }
+                } else if matches!(tool["type"].as_str(), Some("function" | "custom"))
+                    && tool["name"].is_string()
+                    && found.insert(qualified_tool_key(None, tool))
+                    && !closed
+                    && !declared.iter().any(|t| tool_key(t) == tool_key(tool))
+                {
+                    tools.push(tool.clone());
+                }
             }
         }
     }
-    Ok(Value::Array(active_tools))
+    tools.retain_mut(|tool| {
+        let deferred = tool["defer_loading"] == true;
+        if tool["type"] == "namespace" {
+            let ns = tool["name"].as_str().map(str::to_owned);
+            if let Some(nested) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                nested.retain_mut(|sub| {
+                    let keep = (!deferred && sub["defer_loading"] != true)
+                        || found.contains(&qualified_tool_key(ns.as_deref(), sub));
+                    if keep && let Some(obj) = sub.as_object_mut() {
+                        obj.remove("defer_loading");
+                    }
+                    keep
+                });
+                if nested.is_empty() {
+                    return false;
+                }
+            }
+        } else if deferred && !found.contains(&qualified_tool_key(None, tool)) {
+            return false;
+        }
+        if let Some(obj) = tool.as_object_mut() {
+            obj.remove("defer_loading");
+        }
+        true
+    });
+    Ok(Value::Array(tools))
+}
+
+fn qualified_tool_key(namespace: Option<&str>, tool: &Value) -> (String, String) {
+    (namespace.unwrap_or_default().to_owned(), tool_key(tool))
 }
 
 fn tool_key(tool: &Value) -> String {
@@ -149,11 +185,23 @@ pub(crate) fn client_search_arguments(raw: &str) -> Result<Value, String> {
         .ok_or_else(|| "tool search arguments must be an object".to_owned())?;
     if let Some(limit) = fields.get_mut("limit")
         && limit.is_f64()
-        && let Some(value) = limit.as_f64()
-        && (0.0..=9_007_199_254_740_991.0).contains(&value)
-        && value.fract() == 0.0
     {
-        *limit = Value::from(value as u64);
+        // Never decide integrality from rounded f64: 8.0000000000000001
+        // parses to the same float as 8.0. Only rewrite a provable .0 token.
+        #[derive(serde::Deserialize)]
+        struct RawLimit<'a> {
+            #[serde(borrow)]
+            limit: &'a serde_json::value::RawValue,
+        }
+        if let Ok(parsed) = serde_json::from_str::<RawLimit>(raw)
+            && let Some((digits, zeros)) = parsed.limit.get().split_once('.')
+            && !zeros.is_empty()
+            && zeros.bytes().all(|b| b == b'0')
+            && let Ok(value) = digits.parse::<u64>()
+            && value <= 9_007_199_254_740_991
+        {
+            *limit = Value::from(value);
+        }
     }
     Ok(args)
 }

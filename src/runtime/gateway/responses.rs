@@ -107,6 +107,40 @@ where
     .boxed()
 }
 
+pub(super) fn restore_client_search(
+    mut input: ResponseStream,
+    mut bridge: crate::protocol::convert::client_search::ResponsesSearch,
+    model: String,
+) -> ResponseStream {
+    async_stream::stream!{
+        let mut decoder=SseDecoder::default();
+        while let Some(chunk)=input.next().await {
+            let bytes=match chunk {Ok(bytes)=>bytes,Err(never)=>match never{}};
+            for event in decoder.push(&bytes) {
+                let name=event.event.as_deref().unwrap_or("message");
+                if name=="response.failed" {yield Ok(encode_raw_event(name,&event.data));return;}
+                if !matches!(name,"response.output_item.added"|"response.output_item.done"|"response.function_call_arguments.delta"|"response.function_call_arguments.done"|"response.completed"|"response.incomplete"|"message") || event.data=="[DONE]" {
+                    yield Ok(encode_raw_event(name,&event.data));continue;
+                }
+                let result=serde_json::from_str::<Value>(&event.data).map_err(|e|e.to_string()).and_then(|mut payload|
+                    bridge.restore(&mut payload).map(|keep|keep.then_some(payload)));
+                match result {
+                    Ok(Some(value))=>{
+                        let terminal=matches!(value["type"].as_str(),Some("response.completed"|"response.failed"|"response.incomplete"));
+                        yield Ok(encode_raw_event(name,&value.to_string()));
+                        if terminal {return;}
+                    },
+                    Ok(None)=>{},
+                    Err(reason)=>{yield Ok(encode_raw_event("response.failed",&response_failed_payload(None,Some(&model),reason,"server_error").to_string()));return;}
+                }
+            }
+        }
+        if !decoder.remaining().is_empty() || bridge.unfinished() {
+            yield Ok(encode_raw_event("response.failed",&response_failed_payload(None,Some(&model),"upstream ended during client tool discovery".to_string(),"server_error").to_string()));
+        }
+    }.boxed()
+}
+
 fn collaboration_failure(error: &GatewayError, model: &str) -> Bytes {
     tracing::error!(error = %crate::error::format_error_chain(error), "invalid provider collaboration response");
     encode_raw_event(

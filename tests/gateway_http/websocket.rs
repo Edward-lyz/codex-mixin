@@ -1022,6 +1022,7 @@ async fn websocket_converts_historical_tool_schema_before_oneapi_request() {
     body["type"] = json!("response.create");
     body["tools"] =
         json!([{"type":"tool_search","execution":"client","parameters":{"type":"object"}}]);
+    body["input"].as_array_mut().unwrap().push(json!({"type":"tool_search_call","execution":"client","call_id":"search_1","arguments":{"query":"lookup"}}));
     body["input"].as_array_mut().unwrap().push(json!({
         "type":"tool_search_output",
         "call_id":"search_1",

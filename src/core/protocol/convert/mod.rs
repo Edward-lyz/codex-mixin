@@ -7,6 +7,7 @@ use crate::error::GatewayError;
 use crate::protocol::ThinkingMode;
 
 mod cache;
+pub(crate) mod client_search;
 pub(crate) mod collaboration;
 mod content;
 mod request;
