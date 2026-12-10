@@ -428,3 +428,28 @@ fn catalog_enables_search_tool_for_gemini_models() {
     assert_eq!(gemini["supports_search_tool"], true);
     assert_eq!(claude["supports_search_tool"], false);
 }
+
+#[test]
+fn official_discovery_reads_client_tool_search_independently_of_web_search_style() {
+    let models = codex_mixin::provider::official_models_from_catalog(&json!({"models":[
+        {"slug":"client","supports_search_tool":true,"web_search_tool_type":"text"},
+        {"slug":"web","supports_search_tool":false,"supports_web_search":true},
+        {"slug":"legacy","experimental_supported_tools":["tool_search","web_search"]},
+        {"slug":"unknown","web_search_tool_type":"text_and_image"},
+        {"slug":"off","supports_search_tool":false,"supports_web_search":false,"experimental_supported_tools":["tool_search","web_search"]}
+    ]})).unwrap();
+    let capabilities: Vec<_> = models
+        .iter()
+        .map(|m| (m.supports_tool_search, m.supports_web_search))
+        .collect();
+    assert_eq!(
+        capabilities,
+        [
+            (Some(true), None),
+            (Some(false), Some(true)),
+            (Some(true), Some(true)),
+            (None, None),
+            (Some(false), Some(false))
+        ]
+    );
+}

@@ -178,6 +178,7 @@ impl CatalogService {
                     supports_thinking: model.supports_thinking,
                     supports_web_search: model.supports_web_search,
                     supports_tool_search: model.supports_tool_search,
+                    gateway_client_search_bridge: provider.bridges_client_search(model),
                     supports_function_tools: model.supports_function_tools,
                     capability_probe_error: model.capability_probe_error.clone(),
                     capabilities_probed_at_ms: model.capabilities_probed_at_ms,

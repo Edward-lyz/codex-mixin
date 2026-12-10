@@ -68,23 +68,17 @@ fn native_fixture_config(upstream: String, capability: Option<bool>) -> GatewayC
         .iter_mut()
         .find(|m| m.id == "DeepSeek-V4-Flash")
         .unwrap()
+        .supports_function_tools = Some(true);
+    config.providers[0]
+        .cached_models
+        .iter_mut()
+        .find(|m| m.id == "DeepSeek-V4-Flash")
+        .unwrap()
         .supports_tool_search = capability;
     config
 }
 
-// A protocol-speaking client owns local MCP discovery and invocation, not
-// the gateway or the model. Each request reaches one loopback upstream only.
-#[tokio::test]
-async fn chat_deferred_client_discovers_invokes_and_revokes_mcp() {
-    run_client(false).await;
-}
-
-#[tokio::test]
-async fn responses_without_native_discovery_client_discovers_invokes_and_revokes_mcp() {
-    run_client(true).await;
-}
-
-async fn run_client(native: bool) {
+async fn discovery_upstream(native: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let upstream=spawn_router(Router::new().route(if native {"/v1/responses"} else {"/chat/completions"},post({
         let seen=seen.clone();
@@ -101,14 +95,10 @@ async fn run_client(native: bool) {
             async move {([(header::CONTENT_TYPE,"text/event-stream")],resp)}
         }
     }))).await;
-    let config = if native {
-        native_fixture_config(upstream, Some(false))
-    } else {
-        let mut c = test_config(upstream);
-        configure_openai_chat(&mut c, "/chat/completions");
-        c
-    };
-    let gateway = spawn_gateway_with_config(config).await;
+    (upstream, seen)
+}
+
+async fn local_mcp() -> (String, Arc<Mutex<Vec<Value>>>) {
     let invocations = Arc::new(Mutex::new(Vec::new()));
     let mcp=spawn_router(Router::new().route("/mcp",post({
         let invocations=invocations.clone();
@@ -125,6 +115,72 @@ async fn run_client(native: bool) {
             }
         }
     }))).await;
+    (mcp, invocations)
+}
+
+async fn projected_catalog(gateway: &str) -> Value {
+    let catalog: Value = reqwest::Client::new()
+        .get(format!("{gateway}/v1/codex-model-catalog"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "DeepSeek-V4-Flash-custom")
+        .unwrap()
+        .clone()
+}
+
+// A protocol-speaking client owns local MCP discovery and invocation, not
+// the gateway or the model. Each request reaches one loopback upstream only.
+#[tokio::test]
+async fn chat_deferred_client_discovers_invokes_and_revokes_mcp() {
+    run_client(false).await;
+}
+
+#[tokio::test]
+async fn responses_without_native_discovery_client_discovers_invokes_and_revokes_mcp() {
+    run_client(true).await;
+}
+
+async fn run_client(native: bool) {
+    let (upstream, seen) = discovery_upstream(native).await;
+    let config = if native {
+        native_fixture_config(upstream, Some(false))
+    } else {
+        let mut c = test_config(upstream);
+        configure_openai_chat(&mut c, "/chat/completions");
+        c.providers[0].cached_models[0].supports_function_tools = Some(true);
+        c.providers[0].cached_models[0].supports_tool_search = Some(false);
+        c
+    };
+    let gateway = spawn_gateway_with_config(config).await;
+    let projected = projected_catalog(&gateway).await;
+    assert_eq!(projected["supports_search_tool"], true);
+    let raw: Value = reqwest::Client::new()
+        .get(format!("{gateway}/v1/models"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        raw["data"][0]["supports_tool_search"], false,
+        "bridge is not native upstream support"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "reading both directories must not infer"
+    );
+    let (mcp, invocations) = local_mcp().await;
     let call_mcp = |id: i32, method: &str, params: Value| {
         reqwest::Client::new()
             .post(format!("{mcp}/mcp"))
@@ -135,7 +191,9 @@ async fn run_client(native: bool) {
     let dir = json!({"type":"namespace","name":"mcp__shelf","defer_loading":true,"tools":[
         {"type":"function","name":"lookup","description":"current schema","parameters":{"type":"object","properties":{"isbn":{"type":"string"}}}},
         {"type":"function","name":"sibling","parameters":{"type":"object"}}]});
-    request["tools"] = json!([client_search(), dir]);
+    if projected["supports_search_tool"] == true {
+        request["tools"] = json!([client_search(), dir]);
+    }
     let first_events = events(&gateway, &request).await;
     assert!(
         !first_events
@@ -197,7 +255,11 @@ async fn run_client(native: bool) {
     assert_eq!(turn(&gateway, &request).await["status"], "completed");
     request["tools"] = json!([]);
     assert_eq!(turn(&gateway, &request).await["status"], "completed");
-    let wires = seen.lock().unwrap();
+    assert_wires(native, &seen.lock().unwrap());
+    assert_eq!(invocations.lock().unwrap().len(), 2);
+}
+
+fn assert_wires(native: bool, wires: &[Value]) {
     assert_eq!(wires.len(), 4);
     assert_eq!(wires[0]["tools"].as_array().unwrap().len(), 1);
     let schema = |t: &Value| {
@@ -259,7 +321,6 @@ async fn run_client(native: bool) {
             .is_none_or(Vec::is_empty),
         "a previous result is not authority on a no-tools turn"
     );
-    assert_eq!(invocations.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -283,7 +344,12 @@ async fn native_discovery_remains_native_for_known_supported_and_unknown_models(
         ))
         .await;
         let gateway = spawn_gateway_with_config(native_fixture_config(upstream, capability)).await;
+        assert_eq!(
+            projected_catalog(&gateway).await["supports_search_tool"],
+            capability.unwrap_or(false)
+        );
         let mut body = responses_request();
+        body["previous_response_id"] = json!("resp_opaque-fixture");
         body["tools"] = json!([client_search()]);
         let opaque = json!({"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque-fixture","summary":[]});
         body["input"].as_array_mut().unwrap().push(opaque.clone());
@@ -291,6 +357,87 @@ async fn native_discovery_remains_native_for_known_supported_and_unknown_models(
         let log = seen.lock().unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0]["tools"], body["tools"]);
+        assert_eq!(log[0]["previous_response_id"], body["previous_response_id"]);
         assert!(log[0]["input"].as_array().unwrap().contains(&opaque));
+    }
+}
+
+#[tokio::test]
+async fn unresolved_discovery_on_opaque_custom_responses_requires_history_without_a_post() {
+    let (upstream, seen) = discovery_upstream(true).await;
+    let gateway = spawn_gateway_with_config(native_fixture_config(upstream, Some(false))).await;
+    let mut q = responses_request();
+    q["previous_response_id"] = json!("resp_opaque");
+    q["tools"] = json!([client_search()]);
+    q["input"] =
+        json!([{"type":"tool_search_output","execution":"client","call_id":"d","tools":[]}]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&q)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.text().await.unwrap().contains("full history"));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_keeps_current_lite_search_and_waits_for_client_when_internal_tool_is_also_requested()
+ {
+    for guidance_only in [false, true] {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let upstream=spawn_router(Router::new().route("/v1/responses",post({
+            let seen=seen.clone();
+            move |Json(v):Json<Value>| {let mut log=seen.lock().unwrap();log.push(v);
+                let first=log.len()==1;
+                async move{
+                    let mut output=vec![json!({"id":"fc_d","status":"completed","type":"function_call","name":"mixin_client_tool_search","arguments":"{\"query\":\"books\"}","call_id":"d"})];
+                    if !guidance_only{output.push(json!({"id":"fc_ctx","status":"completed","type":"function_call","name":"mixin_context_status","arguments":"{}","call_id":"ctx"}));}
+                    if !first{output.clear();}
+                    let event=json!({"type":"response.completed","response":{"status":"completed","id":"resp_ctx","output":output}});
+                    ([(header::CONTENT_TYPE,"text/event-stream")],format!("event: response.completed\ndata: {event}\n\n"))
+                }
+            }
+        }))).await;
+        let mut config = native_fixture_config(upstream, Some(false));
+        config.context.enabled = true;
+        config.context.guidance_only = guidance_only;
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body.as_object_mut().unwrap().remove("tools");
+        body["input"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"additional_tools","role":"developer","tools":[client_search()]}),
+        );
+        let reply = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "fixture-context-tool-discovery")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let data = reply.text().await.unwrap();
+        assert!(
+            data.contains("tool_search_call") && data.contains("response.completed"),
+            "{data}"
+        );
+        assert!(!data.contains("mixin_context_status"), "{data}");
+        let log = seen.lock().unwrap();
+        assert_eq!(
+            log.len(),
+            1,
+            "client discovery must not run another model turn"
+        );
+        assert!(
+            log[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "mixin_client_tool_search")
+        );
     }
 }
