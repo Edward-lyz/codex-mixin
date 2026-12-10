@@ -90,7 +90,7 @@ struct ServerTasks {
     auth_warmup: tokio::task::JoinHandle<()>,
     cache_warmup: tokio::task::JoinHandle<()>,
     quota_warmup: tokio::task::JoinHandle<()>,
-    probe: Option<tokio::task::JoinHandle<()>>,
+    search_catalog: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServerTasks {
@@ -101,7 +101,7 @@ impl ServerTasks {
             auth_warmup: spawn_auth_warmup(state.clone()),
             cache_warmup: spawn_cache_warmup(state, maintenance_stopped.clone()),
             quota_warmup: spawn_quota_warmup(state, maintenance_stopped),
-            probe: spawn_probe(state),
+            search_catalog: spawn_search_catalog_refresh(state),
             maintenance_shutdown,
         }
     }
@@ -111,7 +111,7 @@ impl ServerTasks {
         if let Some(task) = self.context_maintenance {
             join_task("context maintenance", task).await;
         }
-        if let Some(task) = self.probe {
+        if let Some(task) = self.search_catalog {
             task.abort();
         }
         self.auth_warmup.abort();
@@ -180,26 +180,23 @@ fn spawn_quota_warmup(
     })
 }
 
-fn spawn_probe(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_search_catalog_refresh(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let state = state.clone();
     state.config.enable_web_search_tool.then(|| {
         tokio::spawn(async move {
             match state.fetch_models().await {
-                Ok(mut models) => {
-                    if let Err(error) = state
-                        .probe_web_search_capabilities(&mut models, false)
-                        .await
-                    {
+                Ok(models) => {
+                    if let Err(error) = state.refresh_web_search_catalog(&models) {
                         tracing::warn!(
                             error = %format!("{error:#}"),
-                            "web search capability discovery failed"
+                            "web search catalog refresh failed"
                         );
                     }
                 }
                 Err(error) => {
                     tracing::warn!(
                         error = %format!("{error:#}"),
-                        "failed to load models for web search discovery"
+                        "failed to load models for web search catalog"
                     );
                 }
             }

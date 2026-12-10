@@ -1,5 +1,4 @@
-//! A disabled provider must never receive paid requests: selecting or
-//! discovering its models may not trigger automatic capability probes.
+//! Managing providers and reading catalogs do not authorize paid inference.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -8,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::routing::{get, post};
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
-use codex_mixin::provider::{CONFIG_VERSION, ProviderDefinition, ProviderModel, ProviderPreset};
+use codex_mixin::provider::{
+    CONFIG_VERSION, ProviderDefinition, ProviderModel, ProviderPreset, ProviderProtocol,
+};
 use serde_json::json;
 
 mod common;
@@ -127,8 +128,11 @@ async fn spawn_paid_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 /// Run CLI commands against a config holding only `provider`, and return how
-/// many paid completion requests reached its upstream.
-async fn paid_requests_after(mut provider: ProviderDefinition, commands: &[&[&str]]) -> usize {
+/// many paid completion requests reached its upstream, plus the command output.
+async fn provider_commands(
+    mut provider: ProviderDefinition,
+    commands: &[&[&str]],
+) -> (usize, Vec<Vec<u8>>) {
     let (address, completions) = spawn_paid_upstream().await;
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("gateway.json");
@@ -148,6 +152,7 @@ async fn paid_requests_after(mut provider: ProviderDefinition, commands: &[&[&st
         },
     )
     .unwrap();
+    let mut outputs = Vec::new();
     for args in commands {
         let mut command = common::cli(directory.path());
         command
@@ -162,15 +167,16 @@ async fn paid_requests_after(mut provider: ProviderDefinition, commands: &[&[&st
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        outputs.push(output.stdout);
     }
-    completions.load(Ordering::SeqCst)
+    (completions.load(Ordering::SeqCst), outputs)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn providers_that_declare_capabilities_are_never_probed() {
     let mut provider = ProviderPreset::OpenRouter.create("openrouter", "upstream-key");
     provider.enabled = true;
-    let requests = paid_requests_after(
+    let (requests, _) = provider_commands(
         provider,
         &[
             &["providers", "discover", "openrouter"],
@@ -189,23 +195,41 @@ async fn providers_that_declare_capabilities_are_never_probed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn other_enabled_providers_still_probe_new_models() {
+async fn enabled_custom_provider_sends_inference_only_for_explicit_probes() {
     let mut provider = ProviderPreset::Custom.create("custom", "upstream-key");
     provider.enabled = true;
-    let requests = paid_requests_after(
-        provider,
-        &[&[
-            "providers",
-            "select",
-            "custom",
-            "--model",
-            "new-expensive-model",
-        ]],
+    provider.protocol = ProviderProtocol::AnthropicMessages;
+    provider.api_path = "/v1/messages".to_owned();
+    let (requests, _) = provider_commands(
+        provider.clone(),
+        &[
+            &["catalog"],
+            &["providers", "discover", "custom"],
+            &["providers", "select", "custom", "--model", "manually-added"],
+            &["catalog"],
+        ],
     )
     .await;
+    assert_eq!(requests, 0, "ordinary catalog operations sent inference");
     assert!(
-        requests > 0,
-        "probing must still cover providers without a capability catalog"
+        provider_commands(provider.clone(), &[&["providers", "probe", "custom"]])
+            .await
+            .0
+            > 0
+    );
+    let (requests, outputs) = provider_commands(
+        provider,
+        &[&["probe-web-search", "--json"], &["models", "--json"]],
+    )
+    .await;
+    assert!(requests > 0);
+    let summary: serde_json::Value = serde_json::from_slice(&outputs[0]).unwrap();
+    assert_eq!(summary["failed"], 1);
+    let models: serde_json::Value = serde_json::from_slice(&outputs[1]).unwrap();
+    assert_eq!(models[0]["id"], "old-model-custom");
+    assert!(
+        models[0].get("supports_web_search").is_none(),
+        "a failed explicit probe is not a declaration of no support"
     );
 }
 

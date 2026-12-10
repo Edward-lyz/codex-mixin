@@ -32,8 +32,8 @@ pub(in crate::cli) use management::{
     add_provider, remove_provider, reorder_providers, set_provider_enabled, update_provider,
 };
 pub(in crate::cli) use models::{
-    discover_models, discover_models_with_output, probe_new_models, probe_selected_models,
-    select_models, test_provider,
+    discover_models, discover_models_with_output, probe_selected_models, select_models,
+    test_provider,
 };
 
 #[derive(Debug, clap::Args)]

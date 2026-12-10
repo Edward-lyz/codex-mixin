@@ -66,7 +66,7 @@ pub(super) async fn probe_model(
     if let Some(error) = last_error {
         return Err(error);
     }
-    Ok((false, "no_search_evidence".to_owned()))
+    anyhow::bail!("web search probe returned no conclusive evidence")
 }
 
 pub(super) async fn probe_model_once(
