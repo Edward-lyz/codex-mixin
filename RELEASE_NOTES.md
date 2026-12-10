@@ -1,4 +1,29 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.5
+
+刷新模型目录不再打断新连接，也不会在后台发起能力测试。新版还带来按轮选择策略的 Fusion 路由，以及重新设计的路由和插件页面。
+
+### 特性新增
+
+- **模型融合：采用 GitHub Copilot 最新公开的 Fusion 编排思路。** Mixin 按每轮任务选择策略：简单请求由单模型直接处理；需要时先让快模型起草，再决定是否升级，或由主模型起草、其他模型审查。可按路由选择标准、高、最高三档，不用在同一个会话里手动切模型。[GitHub 原博客：Copilot Fusion](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/) · [Mixin 实现 #212](https://github.com/Edward-lyz/codex-mixin/pull/212)
+- **新版路由和插件页面**：桌面端与 Web 面板统一浅色、深色主题；Fusion、故障转移和定时路由可视化，插件管理入口也重新整理。（[#215](https://github.com/Edward-lyz/codex-mixin/pull/215)）
+- **更多自定义模型可按需发现 MCP 工具**：支持普通函数但不支持原生工具搜索的兼容路由，可由网关转换请求，仍由 Codex 客户端发现和执行工具。（[#214](https://github.com/Edward-lyz/codex-mixin/pull/214)）
+
+### 体验优化
+
+- **刷新目录不消耗推理额度**：启动、刷新目录和勾选模型只读元数据及已有结果。需要实测时仍可手动发起，界面会提示可能计费。（[#214](https://github.com/Edward-lyz/codex-mixin/pull/214)）
+- **关窗仍能回收内存**：macOS 继续在关闭菜单面板和控制台时释放窗口资源，不用把窗口常驻来规避崩溃。（[#218](https://github.com/Edward-lyz/codex-mixin/pull/218)）
+
+### BUG 修复
+
+- 修复热重载期间新请求被拒绝的问题。监听地址不变时，旧流继续返回，新请求立即使用已验证的新配置；无效配置不会替换正在运行的版本。（[#219](https://github.com/Edward-lyz/codex-mixin/pull/219)）
+- 升级 macOS 桌面依赖，修复关窗后菜单栏进程可能退出的问题。后台网关仍独立运行。（[#213](https://github.com/Edward-lyz/codex-mixin/issues/213)、[#218](https://github.com/Edward-lyz/codex-mixin/pull/218)）
+- 修复上游 WebSocket 无法通过带认证的 HTTPS 代理连接的问题；已支持通过加密代理隧道连接。（[#216](https://github.com/Edward-lyz/codex-mixin/issues/216)、[#217](https://github.com/Edward-lyz/codex-mixin/pull/217)）
+
+### 致谢
+
+- 感谢 @erhuosy-jpg 提供 macOS 菜单栏崩溃栈和复现记录，@Primer-Fan 修复带认证的 HTTPS 代理接入。也感谢帮忙提供日志和验证长流断连的用户。
+
 ## v1.0.4
 
 这是 Mixin 的首个稳定插件 API 版本。服务商和 Agent 接入现在可以通过插件分发，无需随宿主一起发版。
@@ -541,6 +566,31 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.5
+
+重新整理模型目錄不再打斷新連線，也不會在背景執行能力測試。新版還帶來可逐輪選擇策略的 Fusion 路由，以及重新設計的路由和外掛頁面。
+
+### 特性新增
+
+- **模型融合：採用 GitHub Copilot 最新公開的 Fusion 編排思路。** Mixin 依每輪任務選擇策略：簡單請求由單一模型直接處理；需要時先讓快模型起草，再決定是否升級，或由主模型起草、其他模型審查。可為每條路由選擇標準、高、最高三檔，不必在同一個工作階段手動切換模型。[GitHub 原文：Copilot Fusion](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/) · [Mixin 實作 #212](https://github.com/Edward-lyz/codex-mixin/pull/212)
+- **新版路由和外掛頁面**：桌面端與 Web 面板統一淺色、深色主題；可從圖中查看 Fusion、故障轉移和定時路由，外掛管理入口也重新整理。（[#215](https://github.com/Edward-lyz/codex-mixin/pull/215)）
+- **更多自訂模型可按需探索 MCP 工具**：支援一般函式呼叫但不支援原生工具搜尋的相容路由，可由閘道轉換請求，工具仍由 Codex 用戶端探索並執行。（[#214](https://github.com/Edward-lyz/codex-mixin/pull/214)）
+
+### 體驗最佳化
+
+- **重新整理目錄不消耗推論額度**：啟動、重新整理目錄與勾選模型只讀取中繼資料和既有結果。需要實測時仍可手動執行，介面會提示可能計費。（[#214](https://github.com/Edward-lyz/codex-mixin/pull/214)）
+- **關閉視窗仍能回收記憶體**：macOS 會在關閉選單面板和控制台時釋放視窗資源，不必讓視窗常駐來避開當機。（[#218](https://github.com/Edward-lyz/codex-mixin/pull/218)）
+
+### BUG 修復
+
+- 修復熱重載期間新請求遭到拒絕的問題。監聽位址不變時，既有串流繼續傳送，新請求立即使用已驗證的新設定；無效設定不會取代運作中的版本。（[#219](https://github.com/Edward-lyz/codex-mixin/pull/219)）
+- 升級 macOS 桌面相依套件，修復關閉視窗後選單列行程可能退出的問題。背景閘道仍獨立運作。（[#213](https://github.com/Edward-lyz/codex-mixin/issues/213)、[#218](https://github.com/Edward-lyz/codex-mixin/pull/218)）
+- 修復上游 WebSocket 無法透過需要驗證的 HTTPS 代理伺服器連線的問題；現可透過加密代理通道連線。（[#216](https://github.com/Edward-lyz/codex-mixin/issues/216)、[#217](https://github.com/Edward-lyz/codex-mixin/pull/217)）
+
+### 致謝
+
+- 感謝 @erhuosy-jpg 提供 macOS 選單列當機堆疊與重現紀錄，@Primer-Fan 修好需要驗證的 HTTPS 代理連線。也感謝提供日誌並協助驗證長串流斷線問題的使用者。
+
 ## v1.0.4
 
 這是 Mixin 首個穩定的外掛 API 版本。服務商與 Agent 的串接現在可透過外掛分發，不必和宿主一起發版。
@@ -1083,6 +1133,31 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.5
+
+Refreshing the model catalog no longer interrupts new connections or starts capability tests in the background. This version also adds per-turn Fusion routing and redesigned Routing and Plugins pages.
+
+### New features
+
+- **Model fusion: Mixin adopts the orchestration approach recently published for GitHub Copilot Fusion.** Mixin chooses a strategy for each turn. A single model can handle a simple request directly. When needed, a fast model drafts a response before Mixin decides whether to escalate, or the main model drafts and other models review. Choose Standard, High, or Max per route without switching models manually in the same session. [GitHub’s Copilot Fusion post](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/) · [Mixin implementation #212](https://github.com/Edward-lyz/codex-mixin/pull/212)
+- **Redesigned Routing and Plugins pages.** Desktop and the Web panel share light and dark themes. You can see how Fusion, failover, and scheduled routes work, and plugin management is easier to find. ([#215](https://github.com/Edward-lyz/codex-mixin/pull/215))
+- **On-demand MCP tool discovery for more custom models.** On compatible routes that support function calling but not native tool search, the gateway translates the request. The Codex client still discovers and runs the tools. ([#214](https://github.com/Edward-lyz/codex-mixin/pull/214))
+
+### Improvements
+
+- **Refreshing the catalog uses no inference quota.** Startup, catalog refreshes, and model selection read only metadata and existing results. You can still run a capability test explicitly; the interface warns that it may incur charges. ([#214](https://github.com/Edward-lyz/codex-mixin/pull/214))
+- **Closing a macOS window still frees its resources.** The menu panel and console do not need to stay in memory to avoid the crash. ([#218](https://github.com/Edward-lyz/codex-mixin/pull/218))
+
+### Bug fixes
+
+- New connections are no longer refused during a hot reload. When the listen address is unchanged, existing streams continue and new requests immediately use the validated configuration. An invalid configuration leaves the last good one in place. ([#219](https://github.com/Edward-lyz/codex-mixin/pull/219))
+- Updated the macOS desktop dependencies to fix a crash that could make the menu bar process quit after closing a window. The background gateway still runs independently. ([#213](https://github.com/Edward-lyz/codex-mixin/issues/213), [#218](https://github.com/Edward-lyz/codex-mixin/pull/218))
+- Upstream WebSocket connections now work through authenticated HTTPS proxies over an encrypted proxy tunnel. ([#216](https://github.com/Edward-lyz/codex-mixin/issues/216), [#217](https://github.com/Edward-lyz/codex-mixin/pull/217))
+
+### Thanks
+
+- Thanks to @erhuosy-jpg for the macOS menu bar crash stack and reproduction steps, to @Primer-Fan for fixing authenticated HTTPS proxy support, and to everyone who shared logs or helped verify long-stream disconnects.
+
 ## v1.0.4
 
 Mixin now has its first stable plugin API. Providers and agent integrations can ship as plugins without waiting for a new host release.
