@@ -31,22 +31,34 @@ async fn maps_fast_service_tier_to_anthropic_request_and_beta() {
 /// A host that caps output at 262144 tokens rejects larger budgets with a
 /// message naming its ceiling, as Baidu OneAPI does for GLM-5.3.
 async fn spawn_output_limited_upstream() -> (String, Arc<Mutex<Vec<u64>>>) {
+    spawn_budget_upstream(|body| {
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        (max_tokens > 262_144).then(|| {
+            budget_refusal(
+                400,
+                format!("Range of max_tokens should be [1, 262144], got {max_tokens}"),
+            )
+        })
+    })
+    .await
+}
+
+async fn spawn_budget_upstream(
+    reject: impl Fn(&Value) -> Option<Response> + Clone + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<u64>>>) {
     let budgets = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&budgets);
     let app = Router::new().route(
         "/v1/messages",
         post(move |Json(body): Json<Value>| {
             let seen = Arc::clone(&seen);
+            let reject = reject.clone();
             async move {
-                let max_tokens = body["max_tokens"].as_u64().unwrap();
-                seen.lock().unwrap().push(max_tokens);
-                if max_tokens > 262_144 {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error":{"type":"invalid_request_error",
-                            "message": format!("Range of max_tokens should be [1, 262144], got {max_tokens}")}})),
-                    )
-                        .into_response();
+                seen.lock()
+                    .unwrap()
+                    .push(body["max_tokens"].as_u64().unwrap());
+                if let Some(response) = reject(&body) {
+                    return response;
                 }
                 Response::builder()
                     .status(StatusCode::OK)
@@ -113,6 +125,204 @@ async fn uses_provider_model_output_limit_before_sending() {
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(*budgets.lock().unwrap(), [131_072]);
+}
+
+const DECLARED_OUTPUT: u64 = 524_288;
+
+fn output_budget_config(url: String) -> GatewayConfig {
+    let mut config = test_config(url);
+    configure_baidu_policy(&mut config);
+    config.thinking_mode = ThinkingMode::Auto;
+    for id in ["MiniMax-M4", "sibling"] {
+        config.providers[0].cached_models.push(ProviderModel {
+            id: id.to_owned(),
+            context_window: Some(1_000_000),
+            max_output_tokens: Some(DECLARED_OUTPUT),
+            supports_thinking: Some(true),
+            ..Default::default()
+        });
+        config.providers[0].selected_models.push(id.to_owned());
+    }
+    config
+}
+
+async fn ask_output_budget(gateway: &str, model: &str, limit: Option<u64>) -> (u16, String) {
+    let mut request =
+        json!({"model":model,"input":"hello","reasoning":{"effort":"high"},"stream":true});
+    if let Some(n) = limit {
+        request["max_output_tokens"] = json!(n);
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+fn budget_refusal(status: u16, message: String) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap(),
+        Json(json!({"error":{"message": message}})),
+    )
+        .into_response()
+}
+
+fn thinking_refusal(budget: u64, ceiling: u64) -> Response {
+    budget_refusal(
+        529,
+        format!(
+            "thinking.budget_tokens ({budget}) exceeds the maximum model output limit ({ceiling})"
+        ),
+    )
+}
+
+#[tokio::test]
+async fn resolves_nested_output_limits_without_changing_effort_or_other_models() {
+    let (url, totals) = spawn_budget_upstream(|body| {
+        let total = body["max_tokens"].as_u64().unwrap();
+        if body["model"] != "MiniMax-M4" {
+            return None;
+        }
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body["thinking"].get("budget_tokens").is_none());
+        assert_eq!(body["output_config"]["effort"], "high");
+        // Only the relay fixture derives this value; it is not a Mixin wire field.
+        if total > 262_144 {
+            return Some(budget_refusal(
+                400,
+                format!("Range of max_tokens should be [1, 262144], got {total}"),
+            ));
+        }
+        let derived = 1024 + (total - 1024) * 4 / 5;
+        (derived > 128_000).then(|| thinking_refusal(derived, 128_000))
+    })
+    .await;
+    let mut config = output_budget_config(url);
+    let (peer_url, peer_totals) = spawn_budget_upstream(|_| None).await;
+    let mut peer = config.providers[0].clone();
+    peer.id = "peer".into();
+    peer.base_url = peer_url;
+    config.providers.push(peer);
+    let gateway = spawn_gateway_with_config(config).await;
+    for model in [
+        "MiniMax-M4-custom",
+        "MiniMax-M4-custom",
+        "sibling-custom",
+        "MiniMax-M4-peer",
+    ] {
+        let (status, body) = ask_output_budget(&gateway, model, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("response.completed"), "{body}");
+    }
+    assert_eq!(
+        *totals.lock().unwrap(),
+        [DECLARED_OUTPUT, 262_144, 128_000, 128_000, DECLARED_OUTPUT]
+    );
+    assert_eq!(*peer_totals.lock().unwrap(), [DECLARED_OUTPUT]);
+    let catalog: Value = reqwest::Client::new()
+        .get(format!("{gateway}/v1/models"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "MiniMax-M4-custom")
+        .unwrap();
+    assert_eq!(model["context_window"], 1_000_000);
+    let (status, body) = ask_output_budget(&gateway, "MiniMax-M4-custom", Some(200_000)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("128000"), "{body}");
+    assert_eq!(
+        *totals.lock().unwrap(),
+        [
+            DECLARED_OUTPUT,
+            262_144,
+            128_000,
+            128_000,
+            DECLARED_OUTPUT,
+            200_000
+        ]
+    );
+}
+
+#[tokio::test]
+async fn output_budget_retries_are_bounded_and_failed_attempts_are_not_learned() {
+    for (plain_overload, expected_status, expected) in [
+        (true, 529, vec![DECLARED_OUTPUT, DECLARED_OUTPUT]),
+        (
+            false,
+            400,
+            vec![
+                DECLARED_OUTPUT,
+                262_144,
+                131_072,
+                DECLARED_OUTPUT,
+                262_144,
+                131_072,
+            ],
+        ),
+    ] {
+        let (url, totals) = spawn_budget_upstream(move |body| {
+            let n = body["max_tokens"].as_u64().unwrap();
+            Some(if plain_overload {
+                budget_refusal(529, "temporarily overloaded; retry later".to_owned())
+            } else {
+                thinking_refusal(n - 1, n / 2)
+            })
+        })
+        .await;
+        let gateway = spawn_gateway_with_config(output_budget_config(url)).await;
+        for _ in 0..2 {
+            let (status, body) = ask_output_budget(&gateway, "MiniMax-M4-custom", None).await;
+            assert_eq!(status, expected_status, "{body}");
+        }
+        assert_eq!(*totals.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_stream_or_unrelated_thinking_error_never_teaches_an_output_budget() {
+    for failed_stream in [false, true] {
+        let (url, totals) = spawn_budget_upstream(move |body| {
+            let n = body["max_tokens"].as_u64().unwrap();
+            Some(if !failed_stream {
+                // A thinking-only limit is not a total-output ceiling.
+                budget_refusal(529, "thinking.budget_tokens (209920) exceeds the maximum thinking limit (128000)".to_owned())
+            } else if n == DECLARED_OUTPUT {
+                thinking_refusal(419_635, 128_000)
+            } else {
+                ([(header::CONTENT_TYPE, "text/event-stream")],
+                 "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"unavailable\"}}\n\n").into_response()
+            })
+        }).await;
+        let gateway = spawn_gateway_with_config(output_budget_config(url)).await;
+        for _ in 0..2 {
+            let (status, body) = ask_output_budget(&gateway, "MiniMax-M4-custom", None).await;
+            if failed_stream {
+                assert_eq!(status, 200);
+                assert!(body.contains("response.failed"), "{body}");
+            } else {
+                assert_eq!(status, 529);
+            }
+        }
+        let each = if failed_stream {
+            vec![DECLARED_OUTPUT, 128_000]
+        } else {
+            vec![DECLARED_OUTPUT]
+        };
+        assert_eq!(*totals.lock().unwrap(), each.repeat(2));
+    }
 }
 
 #[tokio::test]
