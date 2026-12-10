@@ -68,27 +68,18 @@ macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立
 
 ### Fusion 如何处理一轮对话
 
-在客户端选中已配置的融合模型 `auto/<id>`（如 `auto/coding`）。每逢新一轮对话，Mixin 会从近期消息判断任务有多难、结果是否容易验证，再按配置的档位选择处理方式。选路用本地规则，无需额外调用模型。
+<p align="center">
+  <a href="https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/#one-workflow-per-turn"><img src="https://blog.github.com/media/blog/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/diagram.png" width="760" alt="Copilot Fusion 流程图：每一轮在 Single、Cascade 和 Critique 三条路径中选择一条"></a><br>
+  <sub>图 1 来自 GitHub 官方博客，展示的是 Copilot Fusion 的架构。点击图片可查看原文。</sub>
+</p>
 
-```mermaid
-flowchart TD
-    accTitle: Mixin 的三条融合路径
-    accDescr: 单模型直接作答；快速模型的草稿由裁判评分；主模型的草稿可交给评审模型并行检查，再由原主模型修订。
-    T{"本地规则选路"}
-    T -->|Single| S["一个模型直接作答"]
-    T -->|Cascade| D["快速模型起草"]
-    T -->|Critique| R["主模型起草"]
-    D --> J{"只读裁判评分"}
-    J -->|达标| A["返回草稿"]
-    J -->|未达标| F["主模型修复后返回"]
-    R --> C{"并行只读评审"}
-    C -->|一致通过| B["返回原稿"]
-    C -->|有修改意见| E["原主模型修订后返回"]
-```
+在 Mixin 中，客户端选中已配置的融合模型 `auto/<id>`（如 `auto/coding`）。每逢新一轮对话，网关根据任务难度、结果是否容易验证和配置的档位，在本地选路，不额外调用模型：
 
-后续轮次优先沿用主模型，尽量复用对话前缀缓存。工具结果则优先按调用记录交回发起调用的模型，不重新选路。
+- **Single**：一个模型直接作答。
+- **Cascade**：快速模型起草，只读裁判给完整草稿评分。达标就返回草稿；不达标或草稿被截断，就交给主模型修订。
+- **Critique**：主模型起草，评审模型并行检查，只提意见不改稿。评审通过可直接返回原稿；有修改意见时，由起草的主模型修订。
 
-上图参考 [GitHub 的 Copilot Fusion 流程图](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/)，按 Mixin 的实现绘制。配置示例见[模型路由](docs/model-routing.md)。
+后续轮次优先沿用主模型，尽量复用对话前缀缓存；工具结果优先交回发起调用的模型，不重新选路。配置示例见[模型路由](docs/model-routing.md)。
 
 ---
 
