@@ -35,7 +35,7 @@ use super::{is_busy, placeholder, run_change, run_change_then};
 use crate::store::{Change, Store, query};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{Segmented, pill, row_divider, section, setting_row, status_dot};
+use crate::widgets::{Segmented, help_tip, pill, row_divider, section, setting_row, status_dot};
 
 /// Virtual models created by fusion and schedule routes; they cannot be the
 /// target of another route.
@@ -189,29 +189,34 @@ impl Draft {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum FusionPreview {
-    Single,
     #[default]
+    Single,
     Cascade,
     Critique,
-    Sticky,
 }
 
 impl FusionPreview {
+    fn for_effort(effort: &str) -> Self {
+        match effort {
+            "standard" => Self::Single,
+            "max" => Self::Critique,
+            _ => Self::Cascade,
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::Single => 0,
             Self::Cascade => 1,
             Self::Critique => 2,
-            Self::Sticky => 3,
         }
     }
 
     fn from_index(index: usize) -> Self {
         match index {
-            0 => Self::Single,
+            1 => Self::Cascade,
             2 => Self::Critique,
-            3 => Self::Sticky,
-            _ => Self::Cascade,
+            _ => Self::Single,
         }
     }
 
@@ -220,7 +225,6 @@ impl FusionPreview {
             Self::Single => "single",
             Self::Cascade => "cascade",
             Self::Critique => "critique",
-            Self::Sticky => "sticky",
         }
     }
 }
@@ -366,6 +370,7 @@ impl RoutingPage {
             dirty: false,
         });
         self.selected = Some(model);
+        self.fusion_preview = FusionPreview::Single;
         cx.notify();
     }
 
@@ -412,6 +417,7 @@ impl RoutingPage {
             dirty: true,
         });
         self.selected = None;
+        self.fusion_preview = FusionPreview::Single;
         cx.notify();
     }
 
@@ -1554,17 +1560,36 @@ impl RoutingPage {
                         }])
                     })
                     .on_click(move |_, _, cx| {
-                        Self::update_draft(&pick_view, cx, move |draft| {
-                            draft.set("effort", json!(tier_id));
-                        });
+                        let next_preview = FusionPreview::for_effort(tier_id);
+                        pick_view
+                            .update(cx, |page, cx| {
+                                page.fusion_preview = next_preview;
+                                if let Some(draft) = &mut page.draft
+                                    && draft.text("effort").as_deref().unwrap_or("high") != tier_id
+                                {
+                                    draft.set("effort", json!(tier_id));
+                                }
+                                cx.notify();
+                            })
+                            .ok();
                     })
                     .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
                         if key_focus.is_focused(window)
                             && matches!(event.keystroke.key.as_str(), "enter" | "space")
                         {
-                            Self::update_draft(&key_view, cx, move |draft| {
-                                draft.set("effort", json!(tier_id));
-                            });
+                            let next_preview = FusionPreview::for_effort(tier_id);
+                            key_view
+                                .update(cx, |page, cx| {
+                                    page.fusion_preview = next_preview;
+                                    if let Some(draft) = &mut page.draft
+                                        && draft.text("effort").as_deref().unwrap_or("high")
+                                            != tier_id
+                                    {
+                                        draft.set("effort", json!(tier_id));
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
                             cx.stop_propagation();
                         }
                     })
@@ -1668,10 +1693,7 @@ impl RoutingPage {
         };
 
         let fast_active = matches!(preview, FusionPreview::Single | FusionPreview::Cascade);
-        let root_active = matches!(
-            preview,
-            FusionPreview::Cascade | FusionPreview::Critique | FusionPreview::Sticky
-        );
+        let root_active = matches!(preview, FusionPreview::Cascade | FusionPreview::Critique);
         let judge_active = preview == FusionPreview::Cascade;
         let critics_active = preview == FusionPreview::Critique && critique_enabled;
 
@@ -1798,8 +1820,7 @@ impl RoutingPage {
             page.fusion_preview = match page.fusion_preview {
                 FusionPreview::Single => FusionPreview::Cascade,
                 FusionPreview::Cascade => FusionPreview::Critique,
-                FusionPreview::Critique => FusionPreview::Sticky,
-                FusionPreview::Sticky => FusionPreview::Single,
+                FusionPreview::Critique => FusionPreview::Single,
             };
             cx.notify();
         }))
@@ -1811,8 +1832,7 @@ impl RoutingPage {
                     page.fusion_preview = match page.fusion_preview {
                         FusionPreview::Single => FusionPreview::Cascade,
                         FusionPreview::Cascade => FusionPreview::Critique,
-                        FusionPreview::Critique => FusionPreview::Sticky,
-                        FusionPreview::Sticky => FusionPreview::Single,
+                        FusionPreview::Critique => FusionPreview::Single,
                     };
                     cx.notify();
                     cx.stop_propagation();
@@ -1958,7 +1978,6 @@ impl RoutingPage {
             FusionPreview::Critique if critique_enabled => {
                 Some(tr!("routing.fusion_badge_step_revise"))
             }
-            FusionPreview::Sticky => Some(tr!("routing.fusion_badge_cache_hit")),
             _ => None,
         };
         let root_key_focus = root_focus.clone();
@@ -1973,10 +1992,10 @@ impl RoutingPage {
             !root_active,
         )
         .on_click(cx.listener(|page, _, _, cx| {
-            page.fusion_preview = if page.fusion_preview == FusionPreview::Sticky {
-                FusionPreview::Critique
+            page.fusion_preview = if page.fusion_preview == FusionPreview::Critique {
+                FusionPreview::Cascade
             } else {
-                FusionPreview::Sticky
+                FusionPreview::Critique
             };
             cx.notify();
         }))
@@ -1985,10 +2004,10 @@ impl RoutingPage {
                 if root_key_focus.is_focused(window)
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
-                    page.fusion_preview = if page.fusion_preview == FusionPreview::Sticky {
-                        FusionPreview::Critique
+                    page.fusion_preview = if page.fusion_preview == FusionPreview::Critique {
+                        FusionPreview::Cascade
                     } else {
-                        FusionPreview::Sticky
+                        FusionPreview::Critique
                     };
                     cx.notify();
                     cx.stop_propagation();
@@ -2323,7 +2342,6 @@ impl RoutingPage {
                 tr!("routing.fusion_caption_critique", max = max_critics),
             ),
             FusionPreview::Critique => (colors.warning, tr!("routing.fusion_caption_critique_off")),
-            FusionPreview::Sticky => (colors.primary, tr!("routing.fusion_caption_sticky")),
         };
 
         let preview_view = view;
@@ -2367,11 +2385,11 @@ impl RoutingPage {
                     )
                     .child(
                         Segmented::new("fusion-preview-mode")
+                            .segment_width(px(112.0))
                             .items([
                                 tr!("routing.fusion_preview_single"),
                                 tr!("routing.fusion_preview_cascade"),
                                 tr!("routing.fusion_preview_critique"),
-                                tr!("routing.fusion_preview_sticky"),
                             ])
                             .selected(preview.index())
                             .on_change(move |index, _, cx| {
@@ -2439,10 +2457,13 @@ impl RoutingPage {
     ) -> AnyElement {
         let colors = cx.theme().colors;
         let view = cx.entity().downgrade();
-        let role_row = |icon: IconName,
+        let role_row = |help_id: &'static str,
+                        icon: IconName,
                         title: SharedString,
                         subtitle: SharedString,
-                        control: AnyElement| {
+                        help: SharedString,
+                        control: AnyElement,
+                        cx: &App| {
             h_flex()
                 .gap_4()
                 .px_4()
@@ -2473,7 +2494,16 @@ impl RoutingPage {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_medium().child(title))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(
+                                            div().text_sm().font_medium().truncate().child(title),
+                                        )
+                                        .child(help_tip(help_id, help, cx)),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -2638,27 +2668,36 @@ impl RoutingPage {
 
         v_flex()
             .child(role_row(
+                "fusion-role-fast",
                 IconName::Zap,
                 tr!("routing.fast_model"),
                 tr!("routing.fast_model_detail"),
+                tr!("routing.fast_model_help"),
                 fast_control,
+                cx,
             ))
             .child(row_divider(cx))
             .child(role_row(
+                "fusion-role-root",
                 IconName::Brain,
                 tr!("routing.final"),
                 tr!("routing.final_detail"),
+                tr!("routing.final_help"),
                 root_control,
+                cx,
             ))
             .when(same_fast_root, |body| {
                 body.child(warn_banner(tr!("routing.fusion_same_fast_root_warn")))
             })
             .child(row_divider(cx))
             .child(role_row(
+                "fusion-role-judge",
                 IconName::Gauge,
                 tr!("routing.judge"),
                 tr!("routing.judge_detail"),
+                tr!("routing.judge_help"),
                 judge_control,
+                cx,
             ))
             .child(row_divider(cx))
             .child(
@@ -2700,10 +2739,22 @@ impl RoutingPage {
                                             .min_w_0()
                                             .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .child(t!("routing.critics")),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .truncate()
+                                                            .child(t!("routing.critics")),
+                                                    )
+                                                    .child(help_tip(
+                                                        "fusion-role-critics",
+                                                        tr!("routing.critics_help"),
+                                                        cx,
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -4091,7 +4142,7 @@ fn fusion_map_curves(
                                 end: 0.96,
                             }),
                         ],
-                        FusionPreview::Critique | FusionPreview::Sticky => [
+                        FusionPreview::Critique => [
                             Some(ActiveHop {
                                 curve: c_router_root,
                                 dir: (1.0, 0.0),

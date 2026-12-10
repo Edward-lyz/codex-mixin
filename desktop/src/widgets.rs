@@ -9,7 +9,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, div, img,
+    Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled, Window, div, img,
     prelude::FluentBuilder as _, px, relative, svg,
 };
 
@@ -24,6 +24,7 @@ pub struct Segmented {
     id: ElementId,
     items: Vec<SharedString>,
     selected: usize,
+    segment_width: Pixels,
     on_change: Option<ChangeHandler>,
 }
 
@@ -33,6 +34,7 @@ impl Segmented {
             id: id.into(),
             items: Vec::new(),
             selected: 0,
+            segment_width: px(80.0),
             on_change: None,
         }
     }
@@ -44,6 +46,11 @@ impl Segmented {
 
     pub fn selected(mut self, selected: usize) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub fn segment_width(mut self, width: Pixels) -> Self {
+        self.segment_width = width;
         self
     }
 
@@ -86,8 +93,11 @@ impl RenderOnce for Segmented {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w_20()
+                .w(self.segment_width)
+                .px_1p5()
                 .h_6()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
                 .font_medium()
                 .cursor_pointer()
@@ -99,7 +109,7 @@ impl RenderOnce for Segmented {
                 .when(!selected, |segment| {
                     segment.hover(|style| style.text_color(colors.foreground))
                 })
-                .child(label)
+                .child(div().truncate().child(label))
                 .when_some(handler, |segment, handler| {
                     segment.on_click(move |_, window, cx| handler(&index, window, cx))
                 })

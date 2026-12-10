@@ -1128,14 +1128,14 @@ routing.gallery.create:
   en: "Create"
   zh-CN: "创建"
 routing.flow.single:
-  en: "Single"
-  zh-CN: "Single 直通"
+  en: "Flash Only"
+  zh-CN: "仅 Flash 模型"
 routing.flow.cascade:
-  en: "Cascade"
-  zh-CN: "Cascade 级联"
+  en: "Chained Answer"
+  zh-CN: "串联回答"
 routing.flow.critique:
-  en: "Critique"
-  zh-CN: "Critique 评审"
+  en: "Expert Review"
+  zh-CN: "专家复审"
 routing.flow.clock:
   en: "Local time"
   zh-CN: "当前时间"
@@ -1173,14 +1173,14 @@ routing.effort:
   en: "Effort level"
   zh-CN: "调度档位"
 routing.effort_detail:
-  en: "Controls when turns stay on Fast, escalate via Cascade, or trigger cross-family Critique."
-  zh-CN: "控制请求何时走快模型直通、何时经裁判级联升级，以及是否开启跨家族评审。"
+  en: "Controls when turns stay on Flash Only, use Chained Answer, or trigger cross-family Expert Review."
+  zh-CN: "控制请求何时仅用 Flash 模型直答、何时走串联回答，以及是否开启跨厂商专家复审。"
 routing.effort_standard:
-  en: "Standard"
-  zh-CN: "Standard"
+  en: "Flash"
+  zh-CN: "Flash"
 routing.effort_high:
-  en: "High"
-  zh-CN: "High"
+  en: "Plus"
+  zh-CN: "Plus"
 routing.effort_max:
   en: "Max"
   zh-CN: "Max"
@@ -1188,50 +1188,47 @@ routing.effort_recommended:
   en: "Default"
   zh-CN: "推荐"
 routing.effort_standard_tag_1:
-  en: "Fast first"
-  zh-CN: "快模型优先"
+  en: "Flash first"
+  zh-CN: "仅 Flash 优先"
 routing.effort_standard_tag_2:
-  en: "Cascade ≥3/5"
-  zh-CN: "级联 ≥3/5"
+  en: "Chained ≥3/5"
+  zh-CN: "串联 ≥3/5"
 routing.effort_high_tag_1:
-  en: "Cascade ≥3/5"
-  zh-CN: "级联 ≥3/5"
+  en: "Chained ≥3/5"
+  zh-CN: "串联 ≥3/5"
 routing.effort_high_tag_2:
-  en: "Critique ≤2"
-  zh-CN: "评审 ≤2 位"
+  en: "Review ≤2"
+  zh-CN: "专家复审 ≤2 位"
 routing.effort_max_tag_1:
-  en: "Cascade ≥4/5"
-  zh-CN: "级联 ≥4/5"
+  en: "Chained ≥4/5"
+  zh-CN: "串联 ≥4/5"
 routing.effort_max_tag_2:
-  en: "Critique ≤3 · xhigh"
-  zh-CN: "评审 ≤3 · 深度推理"
+  en: "Review ≤3 · xhigh"
+  zh-CN: "专家复审 ≤3 · 深度推理"
 routing.effort_standard_detail:
-  en: "Everyday edits & Q&A: favors fast Single turns with lightweight Cascade."
-  zh-CN: "日常编辑与问答优先快模型直出，仅高难度或报错时级联升级。"
+  en: "Everyday Q&A and small edits stay on Flash Only; uses Chained Answer only for harder or failing turns."
+  zh-CN: "日常问答与小改动优先仅用 Flash 模型直出，仅高难或报错时触发串联回答。"
 routing.effort_high_detail:
-  en: "Feature work & debugging: Single for routine, Cascade for verifiable, Critique for hard turns."
-  zh-CN: "日常直通、可验证编码级联把关、复杂攻坚唤起跨家族评审。"
+  en: "Feature work and debugging: Flash Only for routine turns, Chained Answer for verifiable edits, Expert Review for hard tasks."
+  zh-CN: "常规开发与调试：日常仅 Flash 模型，可验证任务走串联回答，复杂攻坚开启专家复审。"
 routing.effort_max_detail:
-  en: "Deep refactors & hard tasks: opens up to 3 cross-family critics and max reasoning."
-  zh-CN: "长链路重构开放至多 3 位跨家族评审与深度推理，简单步仍保低价。"
+  en: "Deep refactors and hard tasks: up to 3 cross-family expert reviewers and max reasoning while keeping trivial turns on Flash."
+  zh-CN: "长链路重构与高难任务：开放至多 3 位跨厂商专家复审与深度推理，简单轮次仍走 Flash 模型。"
 routing.fusion_map_title:
   en: "Adaptive Routing Map"
   zh-CN: "自适应调度拓扑"
 routing.fusion_map_zero_llm:
-  en: "0 LLM Router"
-  zh-CN: "零 LLM 路由"
+  en: "Zero-LLM Router"
+  zh-CN: "零模型开销路由"
 routing.fusion_preview_single:
-  en: "Single"
-  zh-CN: "日常直通"
+  en: "Flash Only"
+  zh-CN: "仅 Flash 模型"
 routing.fusion_preview_cascade:
-  en: "Cascade"
-  zh-CN: "级联升级"
+  en: "Chained Answer"
+  zh-CN: "串联回答"
 routing.fusion_preview_critique:
-  en: "Critique"
-  zh-CN: "深度评审"
-routing.fusion_preview_sticky:
-  en: "Sticky"
-  zh-CN: "缓存粘性"
+  en: "Expert Review"
+  zh-CN: "专家复审"
 routing.fusion_router_badge:
   en: "Router"
   zh-CN: "中央调度"
@@ -1239,38 +1236,38 @@ routing.fusion_router_title:
   en: "Adaptive Router"
   zh-CN: "自适应路由器"
 routing.fusion_router_signals:
-  en: "Complexity · Errors · Cache"
-  zh-CN: "复杂度 · 报错 · 缓存"
+  en: "Complexity · Errors · Context"
+  zh-CN: "复杂度 · 报错 · 上下文"
 routing.fusion_node_fast:
-  en: "Fast · Draft"
-  zh-CN: "Fast · 日常 / 草稿"
+  en: "Flash Model"
+  zh-CN: "Flash 模型"
 routing.fusion_node_fast_sub:
-  en: "Routine turns & Cascade drafts"
-  zh-CN: "简单直答 · Cascade 起草"
+  en: "Routine replies · Chained drafts"
+  zh-CN: "日常直答 · 串联初稿"
 routing.fusion_node_fast_auto:
   en: "Auto (cheapest healthy)"
   zh-CN: "自动择优（低价健康）"
 routing.fusion_node_root:
-  en: "Root · Strong"
-  zh-CN: "Root · 主力强模型"
+  en: "Primary Model"
+  zh-CN: "主力模型"
 routing.fusion_node_root_sub:
-  en: "Complex turns · Repair · Cache"
-  zh-CN: "复杂作答 · 升级修复 · 保缓存"
+  en: "Hard turns · Repair · Revise"
+  zh-CN: "难题作答 · 升级修复 · 终审"
 routing.fusion_node_judge:
-  en: "Judge · Gate"
-  zh-CN: "Judge · 裁判把关"
+  en: "Judge Model"
+  zh-CN: "裁判模型"
 routing.fusion_node_judge_sub:
   en: "Accept ≥%{score}/5 or escalate"
   zh-CN: "≥%{score}/5 放行 · 否则升级"
 routing.fusion_node_critics:
-  en: "Critics · Pool"
-  zh-CN: "Critics · 评审池"
+  en: "Expert Reviewers"
+  zh-CN: "复审专家"
 routing.fusion_node_critics_sub:
   en: "Up to %{max} cross-family"
-  zh-CN: "最多 %{max} 位跨家族并行"
+  zh-CN: "最多 %{max} 位跨厂商并行"
 routing.fusion_node_critics_off:
-  en: "Inactive in Standard"
-  zh-CN: "Standard 档位不触发"
+  en: "Inactive in Flash"
+  zh-CN: "Flash 档位不触发"
 routing.fusion_badge_direct:
   en: "Direct ✓"
   zh-CN: "直接返回"
@@ -1285,13 +1282,10 @@ routing.fusion_badge_step_repair:
   zh-CN: "③ 修复"
 routing.fusion_badge_step_review:
   en: "2 · Review"
-  zh-CN: "② 评审"
+  zh-CN: "② 复审"
 routing.fusion_badge_step_revise:
   en: "1 / 3 Revise"
   zh-CN: "①起草 ③修订"
-routing.fusion_badge_cache_hit:
-  en: "Cache Warm"
-  zh-CN: "缓存命中"
 routing.fusion_badge_off:
   en: "Off"
   zh-CN: "未开启"
@@ -1308,68 +1302,74 @@ routing.fusion_edge_revise:
   en: "Revise"
   zh-CN: "修订"
 routing.fusion_caption_single:
-  en: "Routine Q&A and small edits stream directly from Fast with zero extra verification latency."
-  zh-CN: "日常问答与轻改动由 Fast 直接流式作答，零额外校验延迟，响应最快且成本最低。"
+  en: "Routine Q&A and small edits stream directly from the Flash model with zero extra verification latency."
+  zh-CN: "日常问答与轻改动仅由 Flash 模型直接流式作答，零额外校验延迟，响应最快且成本最低。"
 routing.fusion_caption_cascade:
-  en: "Fast drafts first and Judge scores 1–5: scores ≥%{score} return immediately; lower or truncated drafts escalate to Root."
-  zh-CN: "中等可验证任务由 Fast 先起草，Judge 旁路打 1–5 分：≥%{score} 分直接采纳返回，不达标或截断自动升级 Root 修复。"
+  en: "Verifiable tasks draft on the Flash model and the Judge scores 1–5: scores ≥%{score} return immediately; lower or truncated drafts escalate to the Primary model."
+  zh-CN: "中等可验证任务由 Flash 模型先起草，裁判模型旁路打 1–5 分：≥%{score} 分直接采纳返回，不达标或截断自动交由主力模型修复。"
 routing.fusion_caption_critique:
-  en: "Complex or error-prone work is drafted by Root, reviewed in parallel by up to %{max} cross-family Critics, and revised by Root if needed."
-  zh-CN: "高难度或连续报错任务由 Root 起草，最多 %{max} 位跨家族 Critic 并行只读评审；一致通过直出，有建议则交回 Root 修订。"
+  en: "Complex or error-prone work drafts on the Primary model, gets up to %{max} parallel cross-family expert reviews, and revises on the Primary model if needed."
+  zh-CN: "高难度或连续报错任务由主力模型起草，最多 %{max} 位跨厂商复审专家并行只读审查；一致通过直出，有意见则交回主力模型修订。"
 routing.fusion_caption_critique_off:
-  en: "Standard tier prioritizes speed and does not auto-trigger Critique; switch to High or Max to enable cross-family review."
-  zh-CN: "当前为 Standard 档位，默认不触发 Critique；切换至 High 或 Max 档位即可启用跨家族并行评审。"
-routing.fusion_caption_sticky:
-  en: "While Root's prompt cache is warm in an active session, routine follow-ups stay on Root instead of thrashing KV cache."
-  zh-CN: "多轮会话中 Root 的 Prompt Cache 处于温热态时，后续常规轮次粘性留在 Root 上，避免频繁换模型击穿前缀缓存。"
+  en: "Flash tier prioritizes speed and does not auto-trigger Expert Review; switch to Plus or Max to enable cross-family review."
+  zh-CN: "当前为 Flash 档位，默认不触发专家复审；切换至 Plus 或 Max 档位即可启用跨厂商并行复审。"
 routing.fusion_roles:
   en: "Model Roles"
   zh-CN: "模型角色分配"
 routing.fusion_roles_detail:
-  en: "Fast saves cost on routine turns, Root owns hard work & cache stability, Judge gates Cascade, and Critics review hard work."
-  zh-CN: "Fast 降本提速，Root 兜底强能力与缓存稳定，Judge 仅负责 Cascade 裁判，Critics 仅负责 Critique 跨家族评审。"
+  en: "Click the ? icon beside each role for its responsibility and model tier recommendation."
+  zh-CN: "点击各角色旁的小问号可展开职责说明与模型选型建议。"
 routing.fusion_same_fast_root_warn:
-  en: "Fast and Root point to the same model — Cascade escalation will not switch to a stronger model."
-  zh-CN: "Fast 与 Root 当前为同一模型：Cascade 升级不会切换到更强模型，建议为 Root 指定更强的旗舰模型。"
+  en: "Flash Model and Primary Model point to the same model — Chained Answer escalation will not switch to a stronger model."
+  zh-CN: "Flash 模型与主力模型当前为同一模型：串联回答升级不会切换到更强模型，建议为主力指定更强的旗舰模型。"
 routing.fusion_critics_count:
   en: "%{count} selected"
   zh-CN: "已选 %{count} 个"
 routing.fusion_critics_root_tag:
-  en: "Root"
-  zh-CN: "当前 Root"
+  en: "Primary"
+  zh-CN: "当前主力"
 routing.fusion_critics_need_peer:
-  en: "Selected Critics match Root; pick at least one model from another family for cross-family Critique."
-  zh-CN: "已选 Critic 与当前 Root 相同；建议再勾选至少 1 个不同家族的模型以获得跨家族评审。"
+  en: "Selected reviewers match the Primary model; pick at least one model from another family for cross-family Expert Review."
+  zh-CN: "已选复审专家与当前主力相同；建议再勾选至少 1 个不同厂商的强模型以实现跨厂商复审。"
 routing.fusion_options:
   en: "Execution Options"
   zh-CN: "执行选项"
 routing.fast_model:
-  en: "Fast · Routine / Draft"
-  zh-CN: "Fast · 日常 / 草稿模型"
+  en: "Flash Model"
+  zh-CN: "Flash 模型"
 routing.fast_model_detail:
-  en: "Handles simple Single turns and Cascade drafts; choose a fast, low-cost model or leave Auto to pick from the Critic pool."
-  zh-CN: "处理简单 Single 轮次与 Cascade 起草；建议选低价快速模型，留空自动从 Critic 池按单价择优。"
+  en: "Routine replies and Chained Answer drafts; leave Auto to pick from the reviewer pool."
+  zh-CN: "日常直答与串联初稿；留空自动从复审池按低价择优。"
+routing.fast_model_help:
+  en: "Handles Flash Only turns and drafts Chained Answer turns (including tool calls); accepted drafts return directly. Recommended: a fast model with reliable tool calling (Flash / Mini / Haiku tier). Leave Auto to pick the cheapest healthy model from the reviewer pool."
+  zh-CN: "负责「仅 Flash 模型」直答与「串联回答」初稿（含工具调用），过关后直接返回。建议选响应快、工具调用稳的轻量模型（如 Flash / Mini / Haiku 档）；太弱会频繁返工，留空则自动从复审池按低价择优。"
 routing.fast_auto:
   en: "Auto"
   zh-CN: "自动"
 routing.final:
-  en: "Root · Strong Model"
-  zh-CN: "Root · 主力强模型"
+  en: "Primary Model"
+  zh-CN: "主力模型"
 routing.final_detail:
-  en: "Owns complex turns, Cascade escalations, and Critique revisions while keeping session Prompt Cache warm; choose your strongest model."
-  zh-CN: "主导复杂作答、Cascade 升级修复与 Critique 修订，并保持会话 Prompt Cache 稳定；建议选旗舰强模型。"
+  en: "Complex turns, Chained Answer repairs, and Expert Review revisions."
+  zh-CN: "复杂任务作答、串联回答兜底修复与专家复审终审。"
+routing.final_help:
+  en: "Owns hard turns, Chained Answer repairs, and Expert Review revisions, and stays active while the session prompt cache is warm. Recommended: your strongest flagship model (Opus / top coding tier); let the Flash model handle cost savings."
+  zh-CN: "负责复杂任务起草、「串联回答」低分兜底与「专家复审」最终修订，长会话缓存温热时也会持续由它作答。建议选最强的旗舰模型（如 Opus / 旗舰编码档），省钱交给 Flash 模型负责。"
 routing.intermediate:
   en: "Show intermediate results"
   zh-CN: "显示中间过程"
 routing.intermediate_detail:
-  en: "Show Cascade scores and Critique reviews before the final reply."
-  zh-CN: "在最终回答前展示 Cascade 评分与 Critique 评审摘要。"
+  en: "Show Chained Answer scores and Expert Review summaries before the final reply."
+  zh-CN: "在最终回答前展示串联回答评分与专家复审摘要。"
 routing.judge:
-  en: "Judge · Cascade Gate"
-  zh-CN: "Judge · 裁判模型"
+  en: "Judge Model"
+  zh-CN: "裁判模型"
 routing.judge_detail:
-  en: "Read-only sidecar for Cascade only: scores Fast drafts 1–5 to decide whether to accept or escalate to Root."
-  zh-CN: "仅用于 Cascade 旁路：为 Fast 草稿打 1–5 分，决定直接采纳或升级给 Root 修复。"
+  en: "Chained Answer only: scores drafts 1–5 to decide accept or escalate."
+  zh-CN: "仅用于串联回答：为初稿打 1–5 分，决定放行或升级。"
+routing.judge_help:
+  en: "Read-only sidecar for Chained Answer only (not used in Expert Review); runs with no tools and outputs a 1–5 JSON score. Recommended: a fast model with reliable JSON output (Flash / Mini / Sonnet tier), at least as capable as your Flash model. Avoid slow flagship models here."
+  zh-CN: "仅用于「串联回答」（不参与专家复审），无工具调用，只看初稿输出 1–5 分 JSON。建议选速度快、JSON 输出稳定的轻量或中档模型（如 Flash / Mini / Sonnet 档），能力不弱于 Flash 模型即可；避免用慢速重推理旗舰拖慢首字等待。"
 routing.kind.failover:
   en: "Failover"
   zh-CN: "故障转移"
@@ -1380,8 +1380,8 @@ routing.kind.fusion:
   en: "Fusion"
   zh-CN: "多模型融合"
 routing.kind.fusion_detail:
-  en: "Turn-by-turn adaptive routing (Single / Cascade / Critique) with cache stickiness"
-  zh-CN: "按轮次自适应调度（Single / Cascade / Critique）并保持缓存粘性"
+  en: "Adapts per turn across Flash Only, Chained Answer, and Expert Review"
+  zh-CN: "按任务难度自动切换仅 Flash 模型、串联回答与专家复审"
 routing.kind.schedule:
   en: "Schedule"
   zh-CN: "定时切换"
@@ -1395,11 +1395,11 @@ routing.loading:
   en: "Reading routes…"
   zh-CN: "正在读取路由…"
 routing.min_successful:
-  en: "Minimum Critique reviews"
-  zh-CN: "最少有效评审"
+  en: "Minimum expert reviews"
+  zh-CN: "最少有效复审"
 routing.min_successful_detail:
-  en: "Minimum completed Critics required to accept an approved Critique draft without revision."
-  zh-CN: "Critique 模式下直接采纳全部认可草稿所需的最少成功 Critic 数量。"
+  en: "Minimum completed expert reviewers required to accept an approved draft without revision."
+  zh-CN: "专家复审模式下直接采纳一致通过草稿所需的最少成功复审数量。"
 routing.missing:
   en: "Missing model"
   zh-CN: "模型缺失"
@@ -1428,11 +1428,14 @@ routing.otherwise:
   en: "Other times"
   zh-CN: "其他时段"
 routing.critics:
-  en: "Critics · Cross-Family Pool"
-  zh-CN: "Critics · 跨家族评审池"
+  en: "Expert Reviewers"
+  zh-CN: "复审专家"
 routing.critics_detail:
-  en: "Read-only sidecar for Critique only: picks up to %{max} cross-family models in parallel to review Root's draft."
-  zh-CN: "仅用于 Critique 旁路：高难任务由 Root 起草后，并行挑选至多 %{max} 位不同家族模型只读评审。"
+  en: "Expert Review only: picks up to %{max} cross-family models in parallel to review the Primary draft."
+  zh-CN: "仅用于专家复审：并行挑选至多 %{max} 位跨厂商模型只读审查主力草稿。"
+routing.critics_help:
+  en: "Runs only in Plus (up to 2) or Max (up to 3) on complex or failing turns; skips the Primary model and prefers other families in parallel. Recommended: 1–3 strong models from different families (Sonnet / Pro or flagship tier). Avoid adding weak Flash models once Flash Model is set."
+  zh-CN: "仅在 Plus（≤2 位）/ Max（≤3 位）处理难题或连续报错时触发，自动跳过主力自身并优先挑选不同厂商并行审查。建议选 1–3 个与主力不同厂商的强模型（至少 Sonnet / Pro 起步，最好旗舰同级）；指定 Flash 模型后别把弱模型勾进来，避免误报。"
 routing.save:
   en: "Save and Restart Gateway"
   zh-CN: "保存并重启网关"

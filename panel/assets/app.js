@@ -2635,24 +2635,24 @@ const MAX_CRITICS = 8;
 const MAX_FALLBACKS = 4;
 const MAX_SLOTS = 24;
 const ROUTE_KINDS = {
-  fusion: { title: t("融合"), description: t("按每轮对话复杂度、可验证性与 Prompt Cache 热度自适应调度（Single / Cascade / Critique），支持 Standard / High / Max 档位与健康感知降级；同一轮工具续调直达当前 Root 模型。") },
+  fusion: { title: t("融合"), description: t("按每轮任务难度与报错信号自适应调度（仅 Flash 模型 / 串联回答 / 专家复审），支持 Flash / Plus / Max 三档与健康感知降级。") },
   schedule: { title: t("定时"), description: t("按本机当前时间选择模型。开始时间包含、结束时间不包含；结束早于开始表示跨午夜，时段不能重叠。") },
   failover: { title: t("故障转移"), description: t("原模型在输出内容前报任何错误，或 30 秒内没有输出时，按顺序改用备用模型；最后一个模型不设超时，它的错误会直接返回。") },
 };
 const FUSION_EFFORTS = [
-  { id: "standard", label: t("Standard"), cascadeScore: 3, maxCritics: 0, tags: [t("快模型优先"), t("级联 ≥3/5")], hint: t("日常编辑、问答与小改动：优先快模型 Single，必要时轻量 Cascade。") },
-  { id: "high", label: t("High"), recommended: true, cascadeScore: 3, maxCritics: 2, tags: [t("级联 ≥3/5"), t("评审 ≤2 位")], hint: t("常规功能开发与调试：日常走 Single，可验证任务走 Cascade，复杂任务触发跨家族 Critique。") },
-  { id: "max", label: t("Max"), cascadeScore: 4, maxCritics: 3, tags: [t("级联 ≥4/5"), t("评审 ≤3 · 深度推理")], hint: t("长链路重构、迁移与高难终端任务：开放至多 3 位跨家族 Critic 与最高推理档位，简单步仍保持低成本。") },
+  { id: "standard", label: t("Flash"), cascadeScore: 3, maxCritics: 0, tags: [t("仅 Flash 优先"), t("串联 ≥3/5")], hint: t("日常问答与小改动优先仅用 Flash 模型直出，仅高难或报错时触发串联回答。") },
+  { id: "high", label: t("Plus"), recommended: true, cascadeScore: 3, maxCritics: 2, tags: [t("串联 ≥3/5"), t("专家复审 ≤2 位")], hint: t("常规开发与调试：日常仅 Flash 模型，可验证任务走串联回答，复杂攻坚开启专家复审。") },
+  { id: "max", label: t("Max"), cascadeScore: 4, maxCritics: 3, tags: [t("串联 ≥4/5"), t("专家复审 ≤3 · 深度推理")], hint: t("长链路重构与高难任务：开放至多 3 位跨厂商专家复审与深度推理，简单轮次仍走 Flash 模型。") },
 ];
 const FUSION_PREVIEWS = [
-  { id: "single", label: t("日常直通") },
-  { id: "cascade", label: t("级联升级") },
-  { id: "critique", label: t("深度评审") },
-  { id: "sticky", label: t("缓存粘性") },
+  { id: "single", label: t("仅 Flash 模型") },
+  { id: "cascade", label: t("串联回答") },
+  { id: "critique", label: t("专家复审") },
 ];
 const fusionEffortMeta = (effort) => FUSION_EFFORTS.find((item) => item.id === effort) || FUSION_EFFORTS[1];
+const fusionPreviewForEffort = (effortId) => (effortId === "standard" ? "single" : effortId === "max" ? "critique" : "cascade");
 // `enter` plays the diagram's entrance once after the selection changes.
-const routing = { data: null, loading: false, error: null, selected: null, draft: null, enter: true, fusionPreview: "cascade", failoverSim: false };
+const routing = { data: null, loading: false, error: null, selected: null, draft: null, enter: true, fusionPreview: "single", failoverSim: false };
 let routingRequest = 0;
 
 async function loadRoutes() {
@@ -2695,7 +2695,7 @@ function routeSummary(route) {
   if (route.kind === "fusion") {
     const effort = fusionEffortMeta(route.effort).label;
     const fast = route.fast_model ? routeModelName(route.fast_model) : t("自动");
-    return t("{0} · Fast {1} / Root {2} · Judge {3} · {4} Critic", effort, fast, routeModelName(route.final_model), routeModelName(route.judge_model), routeCritics(route).length);
+    return t("{0} · Flash {1} / 主力 {2} · 裁判 {3} · {4} 位复审", effort, fast, routeModelName(route.final_model), routeModelName(route.judge_model), routeCritics(route).length);
   }
   if (route.kind === "schedule") return t("当前 {0} · {1} 个时段", routeModelName(activeScheduleModel(route)), (route.time_routes || []).length);
   return [route.source, ...(route.fallbacks || [])].map(routeModelName).join(" → ");
@@ -2791,6 +2791,7 @@ async function openRoute(model) {
   const route = (routing.data?.routes || []).find((row) => row.model === model);
   routing.selected = model;
   routing.draft = route ? { kind: route.kind, route: structuredClone(route), oldModel: route.model, dirty: false } : null;
+  routing.fusionPreview = "single";
   routing.enter = true;
   render({ animate: false });
 }
@@ -2802,6 +2803,7 @@ async function startDraft(kind, template) {
   try {
     routing.draft = newDraft(kind, template, ids, models);
     routing.selected = null;
+    routing.fusionPreview = "single";
     routing.enter = true;
     render({ animate: false });
   } catch (error) {
@@ -2869,7 +2871,9 @@ function modelNode(id, title, onPick, label, primary = false) {
 
 const addNode = (label, onclick, disabled = false) => h("button", { class: "route-add", type: "button", onclick, disabled },
   h("span", { class: "icon icon-plus", "aria-hidden": "true" }), h("span", { text: label }));
-const stageHead = (text, action = null) => h("div", { class: "route-stage" }, h("span", { text }), action);
+const stageHead = (text, action = null, help = null) => h("div", { class: "route-stage" },
+  h("span", { class: "frow-title" }, h("span", { text }), help ? helpTip(help) : null),
+  action);
 // A connector whose highlight travels toward the model that answers.
 const flowLink = (active = true, vertical = false) => h("span", { class: `route-link${vertical ? " is-vertical" : ""}${active ? " is-active" : ""}`, "aria-hidden": "true" },
   h("span", { class: "route-link-line" }));
@@ -2880,12 +2884,12 @@ function fusionFlow(route) {
   const critics = routeCritics(route);
   const effort = fusionEffortMeta(route.effort);
   const critiqueEnabled = effort.maxCritics > 0;
-  const preview = routing.fusionPreview || "cascade";
-  const editCritics = () => pickModels(t("Critic 模型"), critics, true, (next) => changeDraft((draft) => {
+  const preview = FUSION_PREVIEWS.some((item) => item.id === routing.fusionPreview) ? routing.fusionPreview : "single";
+  const editCritics = () => pickModels(t("复审专家模型"), critics, true, (next) => changeDraft((draft) => {
     draft.critic_models = next;
     delete draft.panel_models;
   }));
-  const pickFast = () => pickModels(t("Fast 日常 / 草稿模型"), route.fast_model ? [route.fast_model] : [], false, ([next]) => changeDraft((draft) => { draft.fast_model = next; }));
+  const pickFast = () => pickModels(t("Flash 模型"), route.fast_model ? [route.fast_model] : [], false, ([next]) => changeDraft((draft) => { draft.fast_model = next; }));
 
   const effortCards = h("div", { class: "fusion-effort-grid", role: "radiogroup", "aria-label": t("推理与调度档位") },
     FUSION_EFFORTS.map((item) => h("button", {
@@ -2893,7 +2897,11 @@ function fusionFlow(route) {
       type: "button",
       role: "radio",
       "aria-checked": String(effort.id === item.id),
-      onclick: () => changeDraft((draft) => { draft.effort = item.id; }),
+      onclick: () => {
+        routing.fusionPreview = fusionPreviewForEffort(item.id);
+        if (effort.id !== item.id) changeDraft((draft) => { draft.effort = item.id; });
+        else render({ animate: false });
+      },
     },
     h("div", { class: "fusion-effort-head" },
       h("span", { class: "fusion-effort-name", text: item.label }),
@@ -2904,7 +2912,7 @@ function fusionFlow(route) {
   const previewHeader = h("div", { class: "fusion-topo-header" },
     h("div", { class: "fusion-topo-title" },
       h("span", { text: t("自适应调度拓扑") }),
-      h("span", { class: "fusion-chip is-accent", text: t("零 LLM 路由") })),
+      h("span", { class: "fusion-chip is-accent", text: t("零模型开销路由") })),
     h("div", { class: "fusion-effort-pills", role: "tablist" },
       FUSION_PREVIEWS.map((item) => h("button", {
         class: `fusion-effort-pill${preview === item.id ? " is-active" : ""}`,
@@ -2916,40 +2924,45 @@ function fusionFlow(route) {
       }))));
 
   const fastActive = preview === "single" || preview === "cascade";
-  const rootActive = preview === "cascade" || preview === "critique" || preview === "sticky";
+  const rootActive = preview === "cascade" || preview === "critique";
   const judgeActive = preview === "cascade";
   const criticsActive = preview === "critique" && critiqueEnabled;
 
   const routerCard = h("div", { class: "fusion-router-hub" },
     h("span", { class: "fusion-chip is-accent", text: t("中央调度") }),
     h("strong", { class: "fusion-router-title", text: t("自适应路由器") }),
-    h("span", { class: "row-sub", text: t("复杂度 · 报错 · 缓存") }),
+    h("span", { class: "row-sub", text: t("复杂度 · 报错 · 上下文") }),
     h("span", { class: "fusion-chip", text: critiqueEnabled ? `${effort.label} · ≥${effort.cascadeScore}/5 · ≤${effort.maxCritics}` : `${effort.label} · ≥${effort.cascadeScore}/5` }));
 
+  const fastHelp = t("负责「仅 Flash 模型」直答与「串联回答」初稿（含工具调用），过关后直接返回。建议选响应快、工具调用稳的轻量模型（如 Flash / Mini / Haiku 档）；太弱会频繁返工，留空则自动从复审池按低价择优。");
+  const rootHelp = t("负责复杂任务起草、「串联回答」低分兜底与「专家复审」最终修订，长会话缓存温热时也会持续由它作答。建议选最强的旗舰模型（如 Opus / 旗舰编码档），省钱交给 Flash 模型负责。");
+  const judgeHelp = t("仅用于「串联回答」（不参与专家复审），无工具调用，只看初稿输出 1–5 分 JSON。建议选速度快、JSON 输出稳定的轻量或中档模型（如 Flash / Mini / Sonnet 档），能力不弱于 Flash 模型即可；避免用慢速重推理旗舰拖慢首字等待。");
+  const criticsHelp = t("仅在 Plus（≤2 位）/ Max（≤3 位）处理难题或连续报错时触发，自动跳过主力自身并优先挑选不同厂商并行审查。建议选 1–3 个与主力不同厂商的强模型（至少 Sonnet / Pro 起步，最好旗舰同级）；指定 Flash 模型后别把弱模型勾进来，避免误报。");
+
   const fastSlot = h("div", { class: `fusion-role-card${fastActive ? " is-active is-accent" : " is-dim"}` },
-    stageHead(t("Fast · 日常 / 草稿"), route.fast_model
-      ? h("button", { class: "route-stage-action", type: "button", text: t("自动"), "aria-label": t("恢复自动选择 Fast 模型"), onclick: () => changeDraft((draft) => { delete draft.fast_model; }) })
-      : null),
+    stageHead(t("Flash 模型"), route.fast_model
+      ? h("button", { class: "route-stage-action", type: "button", text: t("自动"), "aria-label": t("恢复自动选择 Flash 模型"), onclick: () => changeDraft((draft) => { delete draft.fast_model; }) })
+      : null, fastHelp),
     route.fast_model
-      ? modelNode(route.fast_model, t("Fast 日常 / 草稿模型"), (next) => changeDraft((draft) => { draft.fast_model = next; }))
-      : addNode(t("自动从 Critic 池择优（点击指定）"), pickFast));
+      ? modelNode(route.fast_model, t("Flash 模型"), (next) => changeDraft((draft) => { draft.fast_model = next; }))
+      : addNode(t("自动从复审池择优（点击指定）"), pickFast));
 
   const judgeSlot = h("div", { class: `fusion-role-card${judgeActive ? " is-active is-accent" : " is-dim"}` },
-    stageHead(t("Judge · 裁判把关（≥{0}/5）", effort.cascadeScore)),
-    modelNode(route.judge_model, t("Judge 裁判模型"), (next) => changeDraft((draft) => { draft.judge_model = next; })),
-    h("div", { class: `fusion-edge-badge${judgeActive ? " is-active" : ""}`, text: `↙ ${t("低分升级 Root")}` }));
+    stageHead(t("裁判模型（≥{0}/5）", effort.cascadeScore), null, judgeHelp),
+    modelNode(route.judge_model, t("裁判模型"), (next) => changeDraft((draft) => { draft.judge_model = next; })),
+    h("div", { class: `fusion-edge-badge${judgeActive ? " is-active" : ""}`, text: `↙ ${t("低分升级主力")}` }));
 
   const rootSlot = h("div", { class: `fusion-role-card${rootActive ? " is-active is-accent" : " is-dim"}` },
-    stageHead(t("Root · 主力强模型")),
-    modelNode(route.final_model, t("Root 主力强模型"), (next) => changeDraft((draft) => { draft.final_model = next; }), null, true));
+    stageHead(t("主力模型"), null, rootHelp),
+    modelNode(route.final_model, t("主力模型"), (next) => changeDraft((draft) => { draft.final_model = next; }), null, true));
 
   const criticsSlot = h("div", { class: `fusion-role-card${criticsActive ? " is-active is-accent" : " is-dim"}` },
-    stageHead(t("Critics · 跨家族评审（{0}）", critics.length), critics.length ? h("button", { class: "route-stage-action", type: "button", text: t("编辑"), "aria-label": t("编辑 Critic 模型"), onclick: editCritics }) : null),
-    critics.length ? h("div", { class: "fusion-critics-list" }, critics.map((id, index) => modelNode(id, t("Critic 模型 {0}", index + 1), (next) => changeDraft((draft) => {
+    stageHead(t("复审专家（{0}）", critics.length), critics.length ? h("button", { class: "route-stage-action", type: "button", text: t("编辑"), "aria-label": t("编辑复审专家模型"), onclick: editCritics }) : null, criticsHelp),
+    critics.length ? h("div", { class: "fusion-critics-list" }, critics.map((id, index) => modelNode(id, t("复审专家 {0}", index + 1), (next) => changeDraft((draft) => {
       draft.critic_models = routeCritics(draft).map((model, position) => (position === index ? next : model)).filter((model, position, all) => all.indexOf(model) === position);
       delete draft.panel_models;
-    })))) : addNode(t("选择 Critic 模型"), editCritics),
-    h("div", { class: `fusion-edge-badge${criticsActive ? " is-active" : ""}`, text: critiqueEnabled ? t("送审 ⇄ 修订") : t("Standard 档位不自动触发") }));
+    })))) : addNode(t("选择复审专家模型"), editCritics),
+    h("div", { class: `fusion-edge-badge${criticsActive ? " is-active" : ""}`, text: critiqueEnabled ? t("送审 ⇄ 修订") : t("Flash 档位不自动触发") }));
 
   const flow = h("div", { class: `fusion-topo-grid preview-${preview}${critiqueEnabled ? "" : " is-standard"}` },
     h("div", { class: "fusion-topo-router" }, routerCard),
@@ -2958,21 +2971,19 @@ function fusionFlow(route) {
       h("div", { class: "fusion-lane" }, rootSlot, flowLink(criticsActive), criticsSlot)));
 
   const captionText = preview === "single"
-    ? t("日常问答与轻改动由 Fast 直接流式作答，零额外校验延迟，成本最低。")
+    ? t("日常问答与轻改动仅由 Flash 模型直接流式作答，零额外校验延迟，成本最低。")
     : preview === "cascade"
-      ? t("中等可验证任务由 Fast 先起草，Judge 旁路打 1–5 分：≥{0} 分直接返回，不达标或截断自动升级 Root 修复。", effort.cascadeScore)
-      : preview === "critique"
-        ? (critiqueEnabled
-          ? t("高难度或连续报错任务由 Root 起草，最多 {0} 位跨家族 Critic 并行只读评审；一致通过直出，有建议则回到 Root 修订。", effort.maxCritics)
-          : t("当前为 Standard 档位，默认不触发 Critique；切换至 High 或 Max 即可启用跨家族并行评审。"))
-        : t("多轮会话中 Root 的 Prompt Cache 处于温热态时，后续常规轮次粘性留在 Root 上，避免频繁换模型击穿前缀缓存。");
+      ? t("中等可验证任务由 Flash 模型先起草，裁判模型旁路打 1–5 分：≥{0} 分直接返回，不达标或截断自动交由主力模型修复。", effort.cascadeScore)
+      : critiqueEnabled
+        ? t("高难度或连续报错任务由主力模型起草，最多 {0} 位跨厂商复审专家并行只读审查；一致通过直出，有意见则交回主力模型修订。", effort.maxCritics)
+        : t("当前为 Flash 档位，默认不触发专家复审；切换至 Plus 或 Max 即可启用跨厂商并行复审。");
 
   const warnings = [];
   if (route.fast_model && route.fast_model === route.final_model) {
-    warnings.push(h("div", { class: "fusion-warn", text: t("Fast 与 Root 当前为同一模型：Cascade 升级不会切换到更强模型，建议为 Root 指定更强的旗舰模型。") }));
+    warnings.push(h("div", { class: "fusion-warn", text: t("Flash 模型与主力模型当前为同一模型：串联回答升级不会切换到更强模型，建议为主力指定更强的旗舰模型。") }));
   }
   if (critiqueEnabled && critics.length > 0 && route.final_model && critics.every((id) => id === route.final_model)) {
-    warnings.push(h("div", { class: "fusion-warn", text: t("已选 Critic 与当前 Root 相同；建议再勾选至少 1 个不同家族的模型以获得跨家族评审。") }));
+    warnings.push(h("div", { class: "fusion-warn", text: t("已选复审专家与当前主力相同；建议再勾选至少 1 个不同厂商的强模型以实现跨厂商复审。") }));
   }
 
   return h("div", { class: "fusion-stage" },
@@ -3163,13 +3174,13 @@ function fusionAdvanced(route) {
   const criticTools = routeCriticTools(route);
   return h("details", { class: "route-advanced" }, h("summary", { text: t("高级选项") }),
     h("div", { class: "form-row" },
-      number("min_successful", t("最少成功 Critic"), route.min_successful ?? 1, { min: "1", max: String(MAX_CRITICS), step: "1" }, (value) => { route.min_successful = Number(value); }),
+      number("min_successful", t("最少有效复审"), route.min_successful ?? 1, { min: "1", max: String(MAX_CRITICS), step: "1" }, (value) => { route.min_successful = Number(value); }),
       number("timeout", t("单模型超时（秒）"), (route.timeout_ms ?? 300000) / 1000, { min: "1", step: "1" }, (value) => { route.timeout_ms = Math.round(Number(value) * 1000); })),
-    h("div", { class: "frow-title" }, check(t("在回答中显示 Cascade / Critique 中间结果"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }), helpTip(t("关闭后仅输出最终回复与必要降级提示，日常 Single 轮次始终保持精简输出。"))),
-    h("div", { class: "frow-title" }, check(t("允许 Critic 使用进程内只读工具"), criticTools?.enabled === true, (value) => {
+    h("div", { class: "frow-title" }, check(t("在回答中显示串联评分与专家复审摘要"), route.show_intermediate_results !== false, (value) => { route.show_intermediate_results = value; }), helpTip(t("关闭后仅输出最终回复与必要降级提示，日常仅 Flash 轮次始终保持精简输出。"))),
+    h("div", { class: "frow-title" }, check(t("允许复审专家使用只读工作区工具"), criticTools?.enabled === true, (value) => {
       route.critic_tools = { max_rounds: 16, max_calls_per_model: 64, ...criticTools, enabled: value };
       delete route.panel_tools;
-    }), helpTip(t("默认关闭；仅在配置了授权工作区根目录（allowed_roots）或本机受信工作区头时提供只读文件工具。"))));
+    }), helpTip(t("默认关闭；仅在配置了授权工作区根目录或本机受信工作区头时，向复审专家提供只读文件工具。"))));
 }
 
 // Same checks as the native shells; the CLI validates again on save.
@@ -3184,9 +3195,9 @@ function routePayload(draft, models) {
   if (name) route.id = name; else delete route.id;
   if (draft.kind === "fusion") {
     const critics = routeCritics(route);
-    if (critics.length < 1 || critics.length > MAX_CRITICS) throw new Error(t("请选择 1–8 个 Critic 模型。"));
+    if (critics.length < 1 || critics.length > MAX_CRITICS) throw new Error(t("请选择 1–8 个复审专家模型。"));
     const minimum = route.min_successful ?? 1;
-    if (!Number.isInteger(minimum) || minimum < 1 || minimum > critics.length) throw new Error(t("最少成功 Critic 必须是 1 到模型数量之间的整数。"));
+    if (!Number.isInteger(minimum) || minimum < 1 || minimum > critics.length) throw new Error(t("最少有效复审必须是 1 到复审模型数量之间的整数。"));
     if (!(route.timeout_ms > 0)) route.timeout_ms = 300000;
     route.mode = "orchestration";
     route.effort = FUSION_EFFORTS.some((item) => item.id === route.effort) ? route.effort : "high";
@@ -3306,6 +3317,7 @@ RENDERERS.routing = () => {
     const initial = routes.find((route) => route.model === routing.selected) || routes[0];
     routing.selected = initial.model;
     routing.draft = { kind: initial.kind, route: structuredClone(initial), oldModel: initial.model, dirty: false };
+    routing.fusionPreview = "single";
   }
   const list = h("div", { class: "svc-list-rows", role: "listbox", "aria-label": t("模型路由") }, routes.map((route) => {
     const selected = routing.draft?.oldModel === route.model;

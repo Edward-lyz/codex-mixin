@@ -1465,6 +1465,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   letter-spacing: 0.02em;
 }
 .route-stage-action {
+  flex: none;
   padding: 1px 4px;
   border: 0;
   border-radius: 4px;
@@ -1473,6 +1474,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   font: inherit;
   font-weight: 500;
   letter-spacing: 0;
+  white-space: nowrap;
   cursor: default;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
@@ -1480,7 +1482,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .route-stage-action:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 /* Fusion: Effort tier cards and interactive adaptive topology (Router -> Fast/Judge -> Root/Critics). */
-.fusion-stage { display: grid; gap: 16px; }
+.fusion-stage { --stage-head: 20px; display: grid; gap: 16px; }
 .fusion-effort-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .fusion-effort-card {
   display: flex;
@@ -1607,6 +1609,8 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 }
 .fusion-role-card.is-dim { opacity: 0.62; }
 .fusion-role-card.is-active.is-accent { border-color: color-mix(in srgb, var(--c-accent) 55%, transparent); }
+.fusion-role-card .frow-title { min-width: 0; }
+.fusion-role-card .frow-title > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fusion-critics-list { display: grid; gap: 6px; }
 .fusion-edge-badge {
   align-self: flex-start;
@@ -1863,6 +1867,11 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .route-fallback.is-takeover .route-index { background: var(--c-accent); color: var(--on-accent); box-shadow: none; }
 .route-fallback.is-failed .route-index { background: var(--c-warn); color: var(--c-base); box-shadow: none; }
 .route-fallback.is-failed .route-index.is-source::after { background: var(--c-base); }
+@container (max-width: 640px) {
+  .fusion-topo-grid { grid-template-columns: minmax(0, 1fr); }
+  .fusion-lane { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .fusion-lane > .route-link { display: none; }
+}
 @media (max-width: 960px) {
   .failover-rules { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1982,6 +1991,11 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
 .picker-item:focus-visible, .picker-item:has(input:focus-visible) { outline: none; box-shadow: var(--focus-ring); }
 .picker-item .row-sub { grid-column: -2; }
 .picker-name { overflow: hidden; font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 640px) {
+  .fusion-topo-grid { grid-template-columns: minmax(0, 1fr); }
+  .fusion-lane { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .fusion-lane > .route-link { display: none; }
+}
 @media (max-width: 960px) {
   .fusion-effort-grid { grid-template-columns: minmax(0, 1fr); }
   .fusion-topo-grid { grid-template-columns: minmax(0, 1fr); }
@@ -1997,6 +2011,11 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
   .grid-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
+@container (max-width: 640px) {
+  .fusion-topo-grid { grid-template-columns: minmax(0, 1fr); }
+  .fusion-lane { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .fusion-lane > .route-link { display: none; }
+}
 @media (max-width: 960px) {
   .grid-4, .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2279,7 +2298,8 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
     position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
   }
 }
-.frow-title { display: inline-flex; align-items: center; gap: 2px; }
+.frow-title { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.frow-title .help-tip { flex: none; margin-left: 0; }
 .th-wrap { display: inline-flex; align-items: center; gap: 2px; }
 
 /* Grouped forms, as in macOS settings */
