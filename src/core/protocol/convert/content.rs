@@ -573,15 +573,19 @@ pub(crate) fn tool_output_for_anthropic(output: Option<&Value>) -> Result<Value,
     }
 }
 
-/// Move media out of `tool_result.content` and into the enclosing user turn.
+/// Move media out of `tool_result.content` and into the enclosing user turn,
+/// after the last tool result.
 ///
 /// Anthropic-compatible upstreams disagree about what `tool_result.content`
 /// may carry. The Messages API accepts image and document blocks there, while
 /// stricter proxies model the content as text only and reject the rest with a
 /// validation error such as `content.0.tool_result.content.1.image.source:
 /// Extra inputs are not permitted`. Raising the media to the surrounding user
-/// message is valid for every one of them, so a tool result keeps its text and
-/// the media follows the block that produced it.
+/// message is valid for every one of them, but the media must follow *all*
+/// `tool_result` blocks. Anthropic requires those blocks to be a contiguous
+/// prefix of the user content; inserting media after the block that produced it
+/// splits the prefix when a turn has parallel tool results, and the later
+/// `tool_use` then looks unanswered.
 pub(crate) fn hoist_tool_result_media(body: &mut Value) {
     const PLACEHOLDER: &str = "(the tool attached media; it follows in this turn)";
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -595,11 +599,12 @@ pub(crate) fn hoist_tool_result_media(body: &mut Value) {
             continue;
         };
         let mut hoisted: Vec<Value> = Vec::new();
-        let mut insert_at = None;
+        let mut last_tool_result = None;
         for (index, block) in blocks.iter_mut().enumerate() {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
+            last_tool_result = Some(index);
             let Some(content) = block.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -619,15 +624,18 @@ pub(crate) fn hoist_tool_result_media(body: &mut Value) {
             if hoisted.len() == before {
                 continue;
             }
-            insert_at = Some(index);
             if content.is_empty() {
                 content.push(json!({"type": "text", "text": PLACEHOLDER}));
             }
         }
-        if let Some(index) = insert_at {
-            let tail = blocks.split_off(index + 1);
-            blocks.extend(hoisted);
-            blocks.extend(tail);
+        if hoisted.is_empty() {
+            continue;
         }
+        let Some(index) = last_tool_result else {
+            continue;
+        };
+        let tail = blocks.split_off(index + 1);
+        blocks.extend(hoisted);
+        blocks.extend(tail);
     }
 }

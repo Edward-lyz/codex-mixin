@@ -28,6 +28,65 @@ async fn maps_fast_service_tier_to_anthropic_request_and_beta() {
     );
 }
 
+#[tokio::test]
+async fn responses_parallel_tool_results_keep_media_after_all_results() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let config = test_config(upstream_url);
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let image = png_data_url(16, 16);
+    let mut request = responses_request();
+    request["tools"] = json!([
+        {"type":"function","name":"view_image","description":"view an image","parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+        {"type":"function","name":"exec_command","description":"run shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}
+    ]);
+    request["input"] = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"take a screenshot and read the notes"}]},
+        {"type":"function_call","call_id":"toolu_a","name":"view_image","arguments":"{\"path\":\"clipboard.png\"}"},
+        {"type":"function_call","call_id":"toolu_b","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"},
+        {"type":"function_call_output","call_id":"toolu_a","output":[
+            {"type":"input_image","image_url":image}
+        ]},
+        {"type":"function_call_output","call_id":"toolu_b","output":"/tmp"}
+    ]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    let upstream = requests.lock().unwrap();
+    let messages = upstream[0]["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        assistant["content"].as_array().map(Vec::len),
+        Some(2),
+        "{assistant}"
+    );
+    let turn = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_array()
+                    .and_then(|content| content.first())
+                    .is_some_and(|block| block["type"] == "tool_result")
+        })
+        .unwrap();
+    let parts = turn["content"].as_array().unwrap();
+    assert_eq!(parts[0]["type"], "tool_result", "{turn}");
+    assert_eq!(parts[0]["tool_use_id"], "toolu_a", "{turn}");
+    assert_eq!(parts[1]["type"], "tool_result", "{turn}");
+    assert_eq!(parts[1]["tool_use_id"], "toolu_b", "{turn}");
+    assert_eq!(parts[2]["type"], "image", "{turn}");
+    assert_eq!(parts.len(), 3, "{turn}");
+}
+
 /// A host that caps output at 262144 tokens rejects larger budgets with a
 /// message naming its ceiling, as Baidu OneAPI does for GLM-5.3.
 async fn spawn_output_limited_upstream() -> (String, Arc<Mutex<Vec<u64>>>) {
