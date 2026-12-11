@@ -283,6 +283,9 @@ impl UpstreamAccess {
 
 struct OfficialResponsesBody(Value);
 
+// ChatGPT's Codex backend requires stateless Responses requests.
+const OFFICIAL_RESPONSES_STORE: bool = false;
+
 impl OfficialResponsesBody {
     fn new(mut body: Value) -> Result<Self, GatewayError> {
         if let Some(object) = body.as_object_mut() {
@@ -311,10 +314,11 @@ impl Serialize for OfficialResponsesBody {
             return self.0.serialize(serializer);
         };
         let mut output = serializer.serialize_map(None)?;
+        output.serialize_entry("store", &OFFICIAL_RESPONSES_STORE)?;
         for (key, value) in object {
             if matches!(
                 key.as_str(),
-                "__mixin_gemini_generation_config" | "max_output_tokens"
+                "__mixin_gemini_generation_config" | "max_output_tokens" | "store"
             ) {
                 continue;
             }
@@ -347,19 +351,14 @@ impl Serialize for OfficialResponsesInput<'_> {
     }
 }
 
-pub(crate) fn normalize_official_responses_body(mut body: Value) -> Result<Value, GatewayError> {
-    if let Some(body) = body.as_object_mut() {
-        if body.contains_key("top_k") {
-            return Err(GatewayError::BadRequest("the official Responses API does not support topK; disable topK or choose a provider that supports it".to_owned()));
-        }
-        body.remove("__mixin_gemini_generation_config");
-        body.remove("max_output_tokens");
-        if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+pub(crate) fn normalize_official_responses_body(body: Value) -> Result<Value, GatewayError> {
+    let OfficialResponsesBody(mut body) = OfficialResponsesBody::new(body)?;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("store".to_owned(), Value::Bool(OFFICIAL_RESPONSES_STORE));
+        object.remove("__mixin_gemini_generation_config");
+        object.remove("max_output_tokens");
+        if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
             input.retain(|item| !is_foreign_reasoning(item));
-            for item in input {
-                validate_agent_message_content(item)?;
-                restore_custom_tool_call_id(item);
-            }
         }
     }
     Ok(body)

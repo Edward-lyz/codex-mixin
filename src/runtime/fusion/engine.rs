@@ -1619,14 +1619,12 @@ async fn collect_fusion_response_preserving_body(
     routing: Option<&UpstreamRouting>,
 ) -> Result<(crate::protocol::CollectedResponse, Value), GatewayError> {
     let original_model = body.get("model").cloned();
-    let original_store = body.get("store").cloned();
     let original_max_output_tokens = body.get("max_output_tokens").cloned();
     let mut plan = fusion_request_plan(executor, model_reference, body, routing, None)?;
     // Bypass ContextRun for read-only critic sidecars so they never contend on
     // the session lease, receive context tools, or write into context.db.
     let (stream, mut body) = executor.send_round(&mut plan, headers).await?;
     restore_request_field(&mut body, "model", original_model);
-    restore_request_field(&mut body, "store", original_store);
     restore_request_field(&mut body, "max_output_tokens", original_max_output_tokens);
     let collected = collect_response_stream(stream).await?;
     Ok((collected, body))
@@ -1688,7 +1686,6 @@ fn fusion_request_plan(
     body["model"] = Value::String(model_reference.to_owned());
     if let Some((_, model)) = route.native_responses() {
         body["model"] = Value::String(model.to_owned());
-        body["store"] = Value::Bool(false);
         if let Some(fields) = body.as_object_mut() {
             fields.remove("max_output_tokens");
         }

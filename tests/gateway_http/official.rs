@@ -224,6 +224,7 @@ async fn routes_auto_review_to_official_http_backend() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    request["store"] = json!(false);
     assert_eq!(official_requests.lock().unwrap().as_slice(), &[request]);
 }
 

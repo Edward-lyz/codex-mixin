@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -192,13 +194,70 @@ fn rewrite_response_model_field(payload: &mut Value, upstream_model: &str, downs
     }
 }
 
+// Some Responses streams deliver the real output only in output_item.done.
+// Keep one round's items, not the event stream or its argument deltas.
+#[derive(Default)]
+pub(crate) struct StreamedResponseOutput {
+    items: BTreeMap<u64, Value>,
+    bytes: usize,
+}
+
+impl StreamedResponseOutput {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_ITEMS: usize = 16_384;
+
+    pub(crate) fn observe(&mut self, payload: &Value, event_bytes: usize) {
+        let Some(item) = payload.get("item").filter(|item| item.is_object()) else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_add(event_bytes);
+        if self.bytes > Self::MAX_BYTES || self.items.len() == Self::MAX_ITEMS {
+            // A full terminal output is still usable. If it is empty, fail
+            // instead of accepting partial history and replaying orphan results.
+            self.bytes = usize::MAX;
+            self.items.clear();
+            return;
+        }
+        let index = payload["output_index"].as_u64().unwrap_or_else(|| {
+            self.items
+                .last_key_value()
+                .map_or(0, |(index, _)| index.saturating_add(1))
+        });
+        self.items.insert(index, item.clone());
+    }
+
+    pub(crate) fn fill(self, response: &mut Value) -> Result<(), GatewayError> {
+        if response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Ok(());
+        }
+        if self.bytes == usize::MAX {
+            return Err(GatewayError::Upstream(
+                "streamed Responses output exceeds the replay limit".to_owned(),
+            ));
+        }
+        if let Some(response) = response.as_object_mut()
+            && !self.items.is_empty()
+        {
+            response.insert(
+                "output".to_owned(),
+                Value::Array(self.items.into_values().collect()),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn collect_response_stream(
     mut stream: ResponseStream,
 ) -> Result<CollectedResponse, GatewayError> {
     let mut decoder = SseDecoder::default();
     let mut completed = None;
     let mut terminal_error = None;
-    let mut observed_output = Vec::new();
+    let mut observed_output = StreamedResponseOutput::default();
     while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(bytes) => bytes,
@@ -238,9 +297,7 @@ pub(crate) async fn collect_response_stream(
                     completed = payload.get_mut("response").map(Value::take);
                 }
                 "response.output_item.done" => {
-                    if let Some(item) = payload.get_mut("item").map(Value::take) {
-                        observed_output.push(item);
-                    }
+                    observed_output.observe(&payload, event.data.len());
                 }
                 "response.incomplete" => {
                     if payload
@@ -280,13 +337,7 @@ pub(crate) async fn collect_response_stream(
     let mut response = completed.ok_or_else(|| {
         GatewayError::Upstream("upstream ended without response.completed".to_owned())
     })?;
-    let output_is_empty = response
-        .get("output")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    if output_is_empty && !observed_output.is_empty() {
-        response["output"] = Value::Array(observed_output);
-    }
+    observed_output.fill(&mut response)?;
     Ok(CollectedResponse { response })
 }
 

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::GatewayExecutor;
 use super::plan::RequestPlan;
+use super::responses::StreamedResponseOutput;
 use crate::context::ContextEngine;
 use crate::context::TurnSample;
 use crate::context::TurnView;
@@ -320,17 +321,18 @@ impl ContextRun {
                     for mut event in decoder.push(&bytes) {
                         // Responses providers may send data-only SSE carrying
                         // the event type in JSON instead of an event line.
-                        if event.event.is_none() {
-                            event.event = serde_json::from_str::<Value>(&event.data).ok()
-                                .and_then(|payload| payload.get("type").and_then(Value::as_str).map(str::to_owned));
+                        if event.data == "[DONE]" { continue; }
+                        let Ok(mut payload) = serde_json::from_str::<Value>(&event.data) else { continue; };
+                        if matches!(event.event.as_deref(), None | Some("message"))
+                            && let Some(kind) = payload["type"].as_str()
+                        {
+                            event.event = Some(kind.to_owned());
                         }
                         if event.event.as_deref() == Some("response.completed") {
-                            completed = serde_json::from_str::<Value>(&event.data).ok()
-                                .and_then(|payload| payload.get("response").cloned());
+                            completed = payload.get_mut("response").map(Value::take);
                             break;
                         }
-                        if event.data == "[DONE]" { continue; }
-                        match client.render(&event, &template) {
+                        match client.render(&event, payload, &template) {
                             Ok(Some(bytes)) => yield Ok::<Bytes, Infallible>(bytes),
                             Ok(None) => {},
                             Err(error) => {
@@ -347,6 +349,10 @@ impl ContextRun {
                     yield Ok(client.failure(&template, "context upstream ended without a completed response".to_owned()));
                     return;
                 };
+                if let Err(error) = std::mem::take(&mut client.round_output).fill(&mut completed) {
+                    yield Ok(client.failure(&template, error.to_string()));
+                    return;
+                }
                 let output = completed
                     .get("output")
                     .and_then(Value::as_array)
@@ -540,6 +546,7 @@ struct ContextEvents {
     action_calls: HashSet<String>,
     pending_actions: Vec<(Option<String>, Value)>,
     pending_bytes: usize,
+    round_output: StreamedResponseOutput,
     output: Vec<Value>,
 }
 
@@ -569,10 +576,16 @@ impl ContextEvents {
     fn render(
         &mut self,
         event: &crate::protocol::sse::SseEvent,
+        payload: Value,
         template: &Value,
     ) -> Result<Option<Bytes>, GatewayError> {
+        if event.event.as_deref() == Some("response.output_item.done") {
+            // Capture before filtering: internal context tools also need
+            // their real calls when the upstream completion is empty.
+            self.round_output.observe(&payload, event.data.len());
+        }
         let Some(mut payload) = visible_payload(
-            event,
+            payload,
             template,
             &mut self.hidden_items,
             &mut self.hidden_calls,
@@ -673,12 +686,11 @@ impl ContextEvents {
 }
 
 fn visible_payload(
-    event: &crate::protocol::sse::SseEvent,
+    mut payload: Value,
     template: &Value,
     hidden_items: &mut HashSet<String>,
     hidden_calls: &mut HashSet<String>,
 ) -> Option<Value> {
-    let mut payload = serde_json::from_str::<Value>(&event.data).ok()?;
     if let Some(item) = payload.get("item")
         && internal_tool_name(item).is_some()
     {

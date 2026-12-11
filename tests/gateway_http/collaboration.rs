@@ -241,6 +241,101 @@ async fn start_account_gateway(
 }
 
 #[tokio::test]
+async fn replays_streamed_tool_calls_when_the_completion_has_no_output() {
+    let calls = [
+        json!({"type":"function_call","id":"fc_probe","call_id":"call_function","name":"probe","arguments":"{}"}),
+        json!({"type":"custom_tool_call","id":"ctc_probe","call_id":"call_custom","name":"probe_text","input":"test"}),
+        json!({"type":"tool_search_call","id":"tsc_probe","call_id":"call_search","execution":"client","arguments":"{}"}),
+    ];
+    let outputs = json!([
+        {"type":"function_call_output","call_id":"call_function","output":"ok"},
+        {"type":"custom_tool_call_output","call_id":"call_custom","output":"ok"},
+        {"type":"tool_search_output","call_id":"call_search","execution":"client","tools":[]}
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post({
+            let requests = requests.clone();
+            let calls = calls.clone();
+            move |Json(body): Json<Value>| {
+                let requests = requests.clone();
+                let calls = calls.clone();
+                async move {
+                    requests.lock().unwrap().push(body.clone());
+                    let input = body["input"].as_array().unwrap();
+                    let follow_up = input.iter().any(|item| item["type"] == "function_call_output");
+                    if follow_up && !input.windows(calls.len()).any(|items| items == calls) {
+                        return (StatusCode::BAD_REQUEST, "No tool call found for tool output")
+                            .into_response();
+                    }
+                    let mut stream = String::new();
+                    if !follow_up {
+                        for (index, item) in calls.iter().enumerate().rev() {
+                            let payload = json!({"type":"response.output_item.done","output_index":index,"item":item});
+                            stream.push_str(&format!("event: response.output_item.done\ndata: {payload}\n\n"));
+                        }
+                    }
+                    let id = if follow_up { "resp_second" } else { "resp_first" };
+                    let payload = json!({"type":"response.completed","response":{"id":id,"status":"completed","output":[]}});
+                    stream.push_str(&format!("event: response.completed\ndata: {payload}\n\n"));
+                    ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let client = reqwest::Client::new();
+    for context_enabled in [true, false] {
+        let root = official_account_fixture(upstream.clone(), context_enabled);
+        let (mut gateway, url) = start_account_gateway(root.path(), &client).await;
+        let mut request = format!("{}/v1/responses", url.replacen("http://", "ws://", 1))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-session-id", "streamed_tool_replay".parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        let mut body = responses_request();
+        body["type"] = json!("response.create");
+        body["model"] = json!("gpt-5.5-official-fixture");
+        for turn in 0..2 {
+            socket
+                .send(WsMessage::Text(body.to_string().into()))
+                .await
+                .unwrap();
+            let frames =
+                tokio::time::timeout(WS_RESPONSE_TIMEOUT, websocket_response_frames(&mut socket))
+                    .await
+                    .unwrap();
+            let expected_id = if turn == 0 {
+                "resp_first"
+            } else {
+                "resp_second"
+            };
+            let terminal: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+            assert_eq!(
+                terminal["response"]["id"], expected_id,
+                "context enabled={context_enabled}, terminal: {terminal}"
+            );
+            assert_eq!(terminal["type"], "response.completed");
+            body["previous_response_id"] = terminal["response"]["id"].clone();
+            body["input"] = outputs.clone();
+            // Omit store on the first turn, and overwrite an explicit true on the second.
+            body["store"] = json!(true);
+        }
+        socket.close(None).await.unwrap();
+        gateway.kill().await.unwrap();
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "each turn must be sent only once");
+    assert!(requests.iter().all(|body| body["store"] == false));
+}
+
+#[tokio::test]
 async fn official_account_collaboration_replays_after_gateway_restart() {
     let (official_url, requests, _, _, _, _) =
         spawn_mock_official(OfficialWebSocketBehavior::CloseAfterCompletedWithCollaborationTool)

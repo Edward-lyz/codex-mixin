@@ -382,7 +382,6 @@ pub(super) fn fallback_plan(
     let routing = super::stable_session_routing(headers, &body)?;
     let native = if let Some((_, model)) = route.native_responses() {
         body["model"] = Value::String(model.to_owned());
-        body["store"] = Value::Bool(false);
         if let Some(fields) = body.as_object_mut() {
             fields.remove("max_output_tokens");
         }

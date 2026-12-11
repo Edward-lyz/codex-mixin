@@ -10,7 +10,7 @@ use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
 use crate::fusion::{FusionEngine, should_fuse_turn};
-use crate::gateway::{RequestPlan, ResolvedModelRoute};
+use crate::gateway::{RequestPlan, ResolvedModelRoute, StreamedResponseOutput};
 use crate::protocol::convert::collaboration;
 use crate::protocol::sse::SseDecoder;
 use crate::provider::ProviderPreset;
@@ -258,6 +258,7 @@ async fn proxy_custom_responses_ws(
     tokio::pin!(stream);
     let mut decoder = SseDecoder::default();
     let mut completed_response = None;
+    let mut observed_output = StreamedResponseOutput::default();
     let mut failed = false;
     while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
@@ -265,17 +266,44 @@ async fn proxy_custom_responses_ws(
             Err(never) => match never {},
         };
         for event in decoder.push(&bytes) {
-            match event.event.as_deref() {
-                Some("response.completed") => {
-                    let mut payload: Value = serde_json::from_str(&event.data)?;
-                    completed_response = payload.get_mut("response").map(Value::take);
+            let mut kind = event.event;
+            let mut payload = match kind.as_deref() {
+                Some("response.completed") => Some(serde_json::from_str::<Value>(&event.data)?),
+                None | Some("message" | "response.output_item.done") => {
+                    serde_json::from_str::<Value>(&event.data).ok()
+                }
+                _ => None,
+            };
+            if matches!(kind.as_deref(), None | Some("message"))
+                && let Some(payload_kind) = payload
+                    .as_ref()
+                    .and_then(|payload| payload["type"].as_str())
+            {
+                kind = Some(payload_kind.to_owned());
+            }
+            if kind.as_deref() == Some("response.completed") && completed_response.is_none() {
+                let mut response = payload
+                    .as_mut()
+                    .and_then(|value| value.get_mut("response"))
+                    .map(Value::take)
+                    .ok_or_else(|| anyhow::anyhow!("custom completion is missing its response"))?;
+                // Fail before emitting completion if this response cannot be replayed.
+                std::mem::take(&mut observed_output).fill(&mut response)?;
+                completed_response = Some(response);
+            }
+            let event_bytes = event.data.len();
+            client_sender
+                .send(AxumWsMessage::Text(event.data.into()))
+                .await?;
+            match kind.as_deref() {
+                Some("response.output_item.done") => {
+                    if let Some(payload) = payload {
+                        observed_output.observe(&payload, event_bytes);
+                    }
                 }
                 Some("response.failed" | "response.incomplete") => failed = true,
                 _ => {}
             }
-            client_sender
-                .send(AxumWsMessage::Text(event.data.into()))
-                .await?;
         }
     }
     if failed {
