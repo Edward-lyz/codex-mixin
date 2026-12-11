@@ -805,7 +805,9 @@ const fn default_min_successful() -> usize {
 }
 
 const fn default_max_completion_tokens() -> u64 {
-    2048
+    // The high manual-thinking tier consumes up to 8192 tokens before a
+    // visible verdict. Keep a further 2048 for the review itself.
+    8192 + 2048
 }
 
 const fn default_timeout_ms() -> u64 {

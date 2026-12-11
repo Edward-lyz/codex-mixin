@@ -226,6 +226,14 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, body, call_idx| {
         let prompt = body.to_string();
         match model {
+            "final" if prompt.contains("PROBE_ONLY") => (
+                StatusCode::OK,
+                custom_tool_call_sse("probe", "exec_command", &json!({"cmd":"rtk git status --short --branch; rtk proxy git remote -v; rtk proxy git log -5 --oneline; rtk proxy sed -n '1,195p' desktop/macos/build_app.sh; rtk proxy ls -ld '/Applications/Codex Mixin.app'; rtk proxy pgrep -fl 'codex-mixin' | cut -c1-200; rtk proxy rg --files desktop/macos -g 'AGENTS.md'"})),
+            ),
+            "panel-a" | "panel-b" if prompt.contains("CUT_SHORT") => (
+                StatusCode::OK,
+                custom_text_sse(r#"{"verdict":"approve"}"#).replace("end_turn", "max_tokens"),
+            ),
             "final" if call_idx == 0 => (StatusCode::OK, custom_text_sse("initial root draft")),
             "final" => (StatusCode::OK, custom_text_sse("revised root answer")),
             "panel-a" | "panel-b" if prompt.contains("NEEDS_REVISION") => (
@@ -298,7 +306,10 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.text().await.unwrap();
     assert!(body.contains("revised root answer"), "{body}");
-    assert!(body.contains("Revised by root model"), "{body}");
+    assert!(
+        body.contains("Revision requested from root model"),
+        "{body}"
+    );
     {
         let captured = requests.lock().unwrap();
         let turn_b = &captured[3..];
@@ -323,6 +334,73 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
                 .unwrap()
                 .to_string()
                 .contains("lock held across await")
+        );
+    }
+
+    let task = hard_request.pointer_mut("/input/0/content/0/text").unwrap();
+    *task = json!(format!("{} PROBE_ONLY", task.as_str().unwrap()));
+    let body = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("Read-only probe; skipping critics."),
+        "{body}"
+    );
+    assert!(
+        !body.contains("Critique Review"),
+        "probe should not wait for critics"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 8);
+
+    let task = hard_request.pointer_mut("/input/0/content/0/text").unwrap();
+    *task = json!(task.as_str().unwrap().replace("PROBE_ONLY", "CUT_SHORT"));
+    let body = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("No valid reviews (0/2)"), "{body}");
+    assert!(body.contains("max_output_tokens"), "{body}");
+    assert!(!body.contains("Draft accepted"), "{body}");
+
+    hard_request["input"] = json!([
+        {"type":"message","role":"user","content":"Fix parser"},
+        {"type":"custom_tool_call","name":"apply_patch","call_id":"edit","input":"*** Begin Patch\n*** Update File: parser.rs\n@@\n-old\n+patched_parser\n*** End Patch"},
+        {"type":"custom_tool_call_output","call_id":"edit","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM parser.rs"},
+        {"type":"function_call","name":"exec_command","call_id":"test","arguments":"{\"cmd\":\"rtk cargo test\"}"},
+        {"type":"function_call_output","call_id":"test","output":"Process exited with code 101\nOutput:\nassertion failed: empty_parser"}
+    ]);
+    let body = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("Critique Review"), "{body}");
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 14);
+    for req in &captured[12..14] {
+        let messages = req["messages"].to_string();
+        assert!(
+            messages.contains("+patched_parser")
+                && messages.contains("assertion failed: empty_parser"),
+            "{messages}"
         );
     }
 }
@@ -814,16 +892,21 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
                     "role":"assistant",
                     "content":[{"type":"output_text","text":output,"annotations":[]}]
                 });
+                // Native Responses can mix an unphased answer with a probe.
+                // The substantive message must still reach the critic.
+                let probe = json!({"id":"fc_probe","type":"function_call","status":"completed",
+                    "name":"exec_command","arguments":"{\"cmd\":\"pwd\"}","call_id":"call_1"});
                 Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/event-stream")
                     .body(Body::from(format!(
-                        "event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+                        "event: response.output_item.done\ndata: {}\n\nevent: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
                         json!({
                             "type":"response.output_item.done",
                             "output_index":0,
                             "item":item
                         }),
+                        json!({"type":"response.output_item.done","output_index":1,"item":probe}),
                         json!({
                             "type":"response.completed",
                             "response":{
@@ -888,6 +971,7 @@ async fn fusion_routes_models_across_official_and_upstream_providers() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
     assert!(body.contains("official result"));
+    assert!(body.contains("Critique Review"), "{body}");
     let upstream_models = upstream_requests
         .lock()
         .unwrap()
@@ -949,7 +1033,10 @@ async fn fusion_degrades_on_partial_and_total_critic_failure() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
     assert!(body.contains("response.completed"));
-    assert!(body.contains("Revised by root model"), "{body}");
+    assert!(
+        body.contains("Revision requested from root model"),
+        "{body}"
+    );
     assert_eq!(
         requests
             .lock()
@@ -975,6 +1062,8 @@ async fn fusion_degrades_on_partial_and_total_critic_failure() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.unwrap();
     assert!(body.contains("Critique below minimum"), "{body}");
+    assert!(body.contains("No valid reviews (0/2)"), "{body}");
+    assert!(!body.contains("Draft accepted"), "{body}");
     assert!(body.contains("response.completed"));
     let captured = requests.lock().unwrap();
     assert_eq!(captured.len(), 3);
@@ -1123,6 +1212,9 @@ async fn fusion_interleaved_and_sessionless_tool_continuations_return_to_origina
         let prompt = body.to_string();
         if prompt.contains("tool_result") {
             return (StatusCode::OK, custom_text_sse("continuation done"));
+        }
+        if model == "panel-a" && prompt.contains("distributed architecture") {
+            return (StatusCode::OK, custom_text_sse("architecture draft"));
         }
         match model {
             "panel-a" => (
@@ -1947,11 +2039,19 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
     let chained = captured[6].to_string();
     assert!(chained.contains("approved critique answer"), "{chained}");
     assert!(!chained.contains("Fusion · Critique Review"), "{chained}");
-    for req in &captured[..6] {
-        let serialized = req.to_string();
+    for idx in [1, 4, 5] {
         assert!(
-            !serialized.contains("mixin_context_compress"),
-            "fusion multi-stage requests must bypass Context Engine tool injection: {serialized}"
+            !captured[idx].to_string().contains("mixin_context_compress"),
+            "judge and critic sidecars must not receive context tools"
         );
+    }
+    assert!(
+        captured[3]["tools"]
+            .to_string()
+            .contains("mixin_context_compress")
+    );
+    for idx in [0, 2, 6] {
+        assert_eq!(captured[idx]["tools"], captured[3]["tools"]);
+        assert_eq!(captured[idx]["system"], captured[3]["system"]);
     }
 }

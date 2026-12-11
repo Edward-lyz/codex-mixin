@@ -238,7 +238,7 @@ pub(super) async fn context_checkpoint(
     // though no upstream call produced it. Recording it lets a reconnect or a
     // new WebSocket connection resolve the id and replay its checkpoint.
     engine
-        .record_response(&session, &response_id, view.revision, &output)
+        .record_response(&session, &response_id, Some(view.revision), &output)
         .map_err(GatewayError::Other)?;
     let response = json!({
         "id": response_id,

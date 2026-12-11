@@ -37,6 +37,7 @@ const CLIENT_ACTION_TYPES: [&str; 7] = [
 /// internal continuation rounds. It replaces the client input with the
 /// compressed view, injects the internal tools and keeps the whole exchange
 /// hidden from the client.
+#[derive(Clone)]
 pub(crate) struct ContextRun {
     engine: Arc<ContextEngine>,
     session: String,
@@ -54,8 +55,9 @@ pub(crate) struct ContextRun {
 /// internal feedback prompts stay isolated from `context.db`.
 pub(crate) struct FusionContextTurn {
     run: ContextRun,
-    lease: crate::context::engine::Lease,
+    lease: Arc<crate::context::engine::Lease>,
     pub(crate) view: TurnView,
+    client_input_len: usize,
 }
 
 impl FusionContextTurn {
@@ -74,56 +76,60 @@ impl FusionContextTurn {
             .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
         let view =
             context_input(&run.engine, &run.session, headers, body, run.window_tokens).await?;
-        Ok(Some(Self { run, lease, view }))
-    }
-
-    pub(crate) fn expand(&mut self, body: Value) -> Value {
-        compose_read_only_body(body, std::mem::take(&mut self.view.items))
+        let client_input_len = match &body["input"] {
+            Value::Array(items) => items.len(),
+            Value::String(_) => 1,
+            _ => 0,
+        };
+        Ok(Some(Self {
+            run,
+            lease: Arc::new(lease),
+            view,
+            client_input_len,
+        }))
     }
 
     pub(crate) async fn stream(
-        self,
+        &mut self,
         executor: GatewayExecutor,
-        plan: RequestPlan,
+        mut plan: RequestPlan,
         headers: HeaderMap,
+        provisional: bool,
     ) -> Result<ResponseStream, GatewayError> {
+        // Fusion appends feedback after the original client input. Keep it
+        // ephemeral across hidden rounds and derive tool declarations only
+        // from the original request, never from the expanded archive.
+        let advisory = provisional.then(|| {
+            plan.body["input"]
+                .as_array_mut()
+                .map(|items| items.split_off(self.client_input_len.min(items.len())))
+                .unwrap_or_default()
+        });
+        let view = if self.view.items.is_empty() {
+            current_view_off_runtime(&self.run.engine, &self.run.session, self.run.window_tokens)
+                .await?
+        } else {
+            TurnView {
+                items: std::mem::take(&mut self.view.items),
+                ..self.view.clone()
+            }
+        };
         self.run
-            .stream_with_view(executor, plan, headers, self.view, self.lease)
+            .clone()
+            .stream_with_view(executor, plan, headers, view, self.lease.clone(), advisory)
             .await
     }
 
-    pub(crate) fn record_completed(
-        &self,
-        executor: &GatewayExecutor,
-        model_reference: &str,
-        completed: &Value,
-    ) {
+    pub(crate) fn record_completed(&self, completed: &Value) {
         if !self.run.enabled {
             return;
         }
-        let cache_metrics_available = match executor.resolve_model_reference(model_reference) {
-            Ok(super::ResolvedModelRoute::Provider {
-                provider_id,
-                upstream_model_id,
-                native_responses,
-                ..
-            }) => {
-                native_responses.is_some()
-                    || executor
-                        .cache_shapes
-                        .usage()
-                        .cache_metrics_available(&provider_id, &upstream_model_id)
-            }
-            _ => false,
-        };
-        self.run.record_usage(completed, cache_metrics_available);
         let output = completed
             .get("output")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        self.run
-            .record_completed(completed, self.view.revision, output);
+        self.run.record_completed(completed, None, output);
     }
 }
 
@@ -213,7 +219,7 @@ impl ContextRun {
             self.window_tokens,
         )
         .await?;
-        self.stream_with_view(executor, plan, headers, view, lease)
+        self.stream_with_view(executor, plan, headers, view, Arc::new(lease), None)
             .await
     }
 
@@ -223,9 +229,14 @@ impl ContextRun {
         mut plan: RequestPlan,
         headers: HeaderMap,
         view: TurnView,
-        lease: crate::context::engine::Lease,
+        lease: Arc<crate::context::engine::Lease>,
+        stage_advisory: Option<Vec<Value>>,
     ) -> Result<ResponseStream, GatewayError> {
+        let provisional = stage_advisory.is_some();
+        let appended = stage_advisory.unwrap_or_default();
         if !self.enabled {
+            let mut view = view;
+            view.items.extend(appended);
             return self
                 .stream_read_only(executor, plan, headers, view, lease)
                 .await;
@@ -261,7 +272,7 @@ impl ContextRun {
         plan.body = compose_body(
             &template,
             view.items,
-            &[],
+            &appended,
             &self.engine,
             !self.guidance_only,
             &note,
@@ -280,7 +291,7 @@ impl ContextRun {
             // The lease lives exactly as long as the client consumes this turn.
             let _lease = lease;
             let mut base = Vec::new();
-            let mut appended: Vec<Value> = Vec::new();
+            let mut appended = appended;
             let mut revision = view.revision;
             let mut internal_rounds = 0usize;
             let mut failed_signatures = HashSet::new();
@@ -421,7 +432,7 @@ impl ContextRun {
                 if finish_turn || limit_reached || failure_loop {
                     // Client actions become visible only after internal commits.
                     client.complete(&mut completed, &template);
-                    self.record_completed(&completed, revision, &client.output);
+                    if !provisional { self.record_completed(&completed, Some(revision), &client.output); }
                     for chunk in client.drain_actions() { yield Ok(chunk); }
                     yield Ok(client.encode(Some("response.completed"), json!({"type":"response.completed", "response":completed})));
                     return;
@@ -457,7 +468,7 @@ impl ContextRun {
         plan: RequestPlan,
         headers: HeaderMap,
         view: crate::context::TurnView,
-        lease: crate::context::engine::Lease,
+        lease: Arc<crate::context::engine::Lease>,
     ) -> Result<ResponseStream, GatewayError> {
         tracing::info!(
             session = %crate::context::types::session_display_name(&self.session),
@@ -506,7 +517,7 @@ impl ContextRun {
 
     /// Stores the mapping a chained follow-up request depends on. The client
     /// only ever saw the visible items, so internal calls are left out.
-    fn record_completed(&self, completed: &Value, revision: i64, output: &[Value]) {
+    fn record_completed(&self, completed: &Value, revision: Option<i64>, output: &[Value]) {
         let Some(response_id) = completed.get("id").and_then(Value::as_str) else {
             return;
         };

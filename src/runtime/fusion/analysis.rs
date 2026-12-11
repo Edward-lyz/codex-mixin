@@ -152,6 +152,185 @@ pub(super) fn is_incomplete_response(collected: &crate::protocol::CollectedRespo
             .is_some_and(|details| !details.is_null())
 }
 
+/// Only bypass review for a closed set of literal probes. Do not interpret a
+/// shell program, infer intent from prose, or accept arbitrary git options.
+pub(super) fn is_probe_draft(collected: &crate::protocol::CollectedResponse) -> bool {
+    if is_incomplete_response(collected) {
+        return false;
+    }
+    let mut saw_probe = false;
+    for item in collected.output_items() {
+        match item["type"].as_str() {
+            Some("reasoning") => continue,
+            // Native Responses need not label final text. Only explicitly
+            // transitional commentary can accompany an unreviewed probe.
+            Some("message") if item["phase"] == "commentary" => continue,
+            Some("function_call") => {}
+            _ => return false,
+        }
+        let name = item["name"].as_str().unwrap_or_default();
+        if matches!(
+            name,
+            "update_running_summary" | "mcp__codex_app__update_running_summary"
+        ) {
+            continue;
+        }
+        if !matches!(name, "exec_command" | "functions.exec_command") {
+            return false;
+        }
+        let Some(args) = item["arguments"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return false;
+        };
+        // A caller-selected shell can be an arbitrary executable.
+        if args.get("shell").is_some() || args["sandbox_permissions"] == "require_escalated" {
+            return false;
+        }
+        let Some(command) = args["cmd"].as_str() else {
+            return false;
+        };
+        // Accept only literal command/argument shapes, not substitutions,
+        // redirections or arbitrary programs. Common read-only compound
+        // probes in Codex use ';' and a pgrep | cut display filter.
+        static READ: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(concat!(
+                    r"\A(?:git log -[0-9]+ --oneline|",
+                    r"sed -n '[0-9]+,[0-9]+p' [a-zA-Z0-9_./-]+|",
+                    r"ls -ld (?:[a-zA-Z0-9_./-]+|'[a-zA-Z0-9_./ -]+')|",
+                    r"pgrep -fl '[a-zA-Z0-9_.-]+' \| cut -c[0-9]+-[0-9]+|",
+                    r"rg --files [a-zA-Z0-9_./-]+ -g '[a-zA-Z0-9_.-]+')\z"
+                ))
+            });
+        if command.contains(['\n', '\r']) {
+            return false;
+        }
+        for part in command.split(';') {
+            let part = part.trim();
+            let part = part
+                .strip_prefix("rtk proxy ")
+                .or_else(|| part.strip_prefix("rtk "))
+                .unwrap_or(part);
+            match part.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
+                ["pwd"] | ["ls"] | ["git", "remote", "-v"] => {}
+                ["git", "status", flags @ ..]
+                    if flags
+                        .iter()
+                        .all(|s| matches!(*s, "--short" | "--branch" | "--porcelain" | "-sb")) => {}
+                ["git", "diff", "--check" | "--stat"] => {}
+                _ if READ.as_ref().is_ok_and(|re| re.is_match(part)) => {}
+                _ => return false,
+            }
+            saw_probe = true;
+        }
+    }
+    saw_probe
+}
+
+/// The exit status in the exec envelope precedes stdout. Human-readable
+/// failures inside otherwise successful output must not trigger extra calls.
+pub(super) fn failed_execution(output: &Value) -> bool {
+    output.as_str().is_some_and(|s| {
+        s.lines()
+            .take_while(|line| !matches!(*line, "Output:" | "Final output:"))
+            .find_map(|line| {
+                line.strip_prefix("Process exited with code ")
+                    .or_else(|| line.strip_prefix("Exit code: "))?
+                    .parse::<i32>()
+                    .ok()
+            })
+            .is_some_and(|code| code != 0)
+    })
+}
+
+/// Pair outputs with calls in *this user turn*, in temporal order. Use the
+/// applied patch, not a fresh filesystem read (the gateway may be remote).
+pub(super) fn recovery_evidence(items: &[Value], failed: &Value) -> Option<String> {
+    let call_id = failed["call_id"].as_str()?;
+    let start = items
+        .iter()
+        .rposition(|item| item["role"] == "user")
+        .map_or(0, |i| i + 1);
+    let items = &items[start..];
+    let test = items.iter().rposition(|i| {
+        i["type"] == "function_call"
+            && i["call_id"] == call_id
+            && matches!(
+                i["name"].as_str(),
+                Some("exec_command" | "functions.exec_command")
+            )
+    })?;
+    let args = serde_json::from_str::<Value>(items[test]["arguments"].as_str()?).ok()?;
+    let command = args["cmd"].as_str()?;
+    let command = command
+        .strip_prefix("rtk proxy ")
+        .or_else(|| command.strip_prefix("rtk "))
+        .unwrap_or(command);
+    if !command
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b" _./:=-".contains(&c))
+        || !matches!(
+            command
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["cargo" | "go" | "npm" | "pnpm", "test", ..]
+                | ["pytest", ..]
+                | ["python" | "python3", "-m", "pytest", ..]
+        )
+    {
+        return None;
+    }
+    let patch = items[..test].iter().rposition(|i| {
+        matches!(
+            i["type"].as_str(),
+            Some("custom_tool_call" | "function_call")
+        ) && matches!(
+            i["name"].as_str(),
+            Some("apply_patch" | "functions.apply_patch")
+        )
+    })?;
+    let edit = &items[patch];
+    let id = edit["call_id"].as_str()?;
+    let success = items[patch + 1..test].iter().find(|i| {
+        i["call_id"] == id
+            && matches!(
+                i["type"].as_str(),
+                Some("custom_tool_call_output" | "function_call_output")
+            )
+    })?;
+    let output = success["output"].as_str()?;
+    let wrapped = serde_json::from_str::<Value>(output).ok();
+    let output = wrapped
+        .as_ref()
+        .and_then(|v| v["output"].as_str())
+        .unwrap_or(output);
+    let stdout = output
+        .split_once("\nOutput:\n")
+        .map_or(output, |(_, text)| text);
+    if failed_execution(&success["output"])
+        || !stdout.starts_with("Success. Updated the following files:")
+    {
+        return None;
+    }
+    let args = edit["arguments"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let diff = edit["input"]
+        .as_str()
+        .or_else(|| args.as_ref()?["patch"].as_str())?;
+    if !diff.starts_with("*** Begin Patch") {
+        return None;
+    }
+    Some(format!(
+        "Applied patch (tail):\n{}\nFailed command: {command}\nTest output (tail):\n{}",
+        tail_chars(diff, EARLIER_MESSAGE_MAX_CHARS),
+        tail_chars(failed["output"].as_str()?, EARLIER_MESSAGE_MAX_CHARS)
+    ))
+}
+
 /// Extracts tool `call_id`s from the trailing continuation suffix of `input`
 /// (items after the last `message`, matching `should_fuse_turn`) in input order
 /// so callers match the most recent continuation tool output first without
@@ -272,13 +451,18 @@ pub(super) const WORKSPACE_CONTEXT_PREFIXES: [&str; 2] =
 
 /// Builds the review task for one session turn: pinned workspace context, a
 /// bounded tail of the earlier conversation, and the current user request.
-pub(super) fn extract_user_task(body: &Value) -> String {
+pub(super) fn extract_user_task(body: &Value, history: Option<&[Value]>) -> String {
     if let Some(input) = body.get("input").and_then(Value::as_str) {
         return input.to_owned();
     }
     let mut workspace: [Option<String>; WORKSPACE_CONTEXT_PREFIXES.len()] = Default::default();
     let mut conversation = Vec::new();
-    for item in input_items(body) {
+    for item in history.unwrap_or_else(|| {
+        body["input"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }) {
         if item.get("type").and_then(Value::as_str) != Some("message") {
             continue;
         }

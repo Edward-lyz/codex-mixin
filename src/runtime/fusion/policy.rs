@@ -49,6 +49,7 @@ pub(super) async fn plan_turn(
     profile: &FusionProfile,
     signals: TurnSignals,
     routing: Option<&UpstreamRouting>,
+    continuation_owner: Option<&str>,
 ) -> Result<TurnPlan, GatewayError> {
     let policy = profile.effective_policy();
     let rule = match_rule(&policy, signals);
@@ -70,7 +71,11 @@ pub(super) async fn plan_turn(
     let mut sticky_kept = false;
     let mut switched_from = None;
 
-    if let Some(prior) = prior.as_ref() {
+    if let Some(owner) = continuation_owner {
+        // Review may advise a recovery step, never transfer a live call.
+        root_model = owner.to_owned();
+        rule_id.push_str("+post_edit_test_failure");
+    } else if let Some(prior) = prior.as_ref() {
         apply_cache_stickiness(
             executor,
             runtime,

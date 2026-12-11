@@ -455,6 +455,11 @@ fn handle_anthropic_event(
                 state.usage.output_tokens = Some(output_tokens);
             }
             match stop_reason {
+                // Native Messages exposes the provider stop reason verbatim.
+                // Responses consumers instead need a non-success terminal.
+                Some("max_tokens") if !state.native_messages => {
+                    Ok(state.finalize_chat_incomplete("max_output_tokens"))
+                }
                 Some("tool_use") => Ok(state.finish_text(AssistantMessagePhase::Commentary)),
                 Some(_) => Ok(state.finish_text(AssistantMessagePhase::FinalAnswer)),
                 None => Ok(Vec::new()),

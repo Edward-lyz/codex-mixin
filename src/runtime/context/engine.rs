@@ -617,10 +617,14 @@ impl ContextEngine {
         &self,
         session: &str,
         response_id: &str,
-        revision: i64,
+        revision: Option<i64>,
         output: &[Value],
     ) -> Result<()> {
         let mut store = self.lock()?;
+        let revision = match revision {
+            Some(revision) => revision,
+            None => store.ensure_session(session)?.revision,
+        };
         store.record_response(session, response_id, revision, output)
     }
 

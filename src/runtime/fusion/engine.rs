@@ -64,6 +64,105 @@ impl FusionEngine {
     ) -> Result<(ResponseStream, Value), GatewayError> {
         let fusion_model = self.profile.model_slug();
         let active_model = self.continuation_model(&body, routing);
+        // Only a fresh failed execution merits expanding the session. A full
+        // replay may include old failures: inspect just the trailing outputs.
+        if self.profile.mode == FusionMode::Orchestration
+            && self.profile.effort != FusionEffort::Standard
+        {
+            let input = body["input"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let failures = input
+                .iter()
+                .rev()
+                .take_while(|i| {
+                    matches!(
+                        i["type"].as_str(),
+                        Some(
+                            "function_call_output"
+                                | "custom_tool_call_output"
+                                | "tool_search_output"
+                        )
+                    )
+                })
+                .filter(|i| i["type"] == "function_call_output" && failed_execution(&i["output"]));
+            let mut context = None;
+            for failed in failures {
+                // With a complete user-turn suffix the client already supplied
+                // the evidence. A delta/checkpoint may need the archive.
+                let evidence = if let Some(start) = input.iter().rposition(|i| i["role"] == "user")
+                    && !input[start..].iter().any(|i| i["type"] == "compaction")
+                {
+                    let Some(evidence) = recovery_evidence(&input[start..], failed) else {
+                        continue;
+                    };
+                    Some(evidence)
+                } else {
+                    None
+                };
+                if context.is_none() {
+                    context =
+                        FusionContextTurn::prepare(&self.executor, &body, &self.headers).await?;
+                }
+                let history = context
+                    .as_ref()
+                    .map(|turn| turn.view.items.as_slice())
+                    .unwrap_or(input);
+                if let Some(evidence) = evidence.or_else(|| recovery_evidence(history, failed)) {
+                    let mut signals = score_turn(&body, Some(history));
+                    // An actual post-edit test failure is direct evidence for
+                    // both signals, unlike the normal keyword estimates.
+                    signals.failure_pressure = 100;
+                    signals.verifiability = 100;
+                    let plan = plan_turn(
+                        &self.executor,
+                        &self.runtime,
+                        &self.profile,
+                        signals,
+                        routing,
+                        Some(&active_model),
+                    )
+                    .await?;
+                    if plan.pattern == FusionWorkflowPattern::Critique
+                        && plan.root_model == active_model
+                    {
+                        let returned_body = body.clone();
+                        let stream = self.clone().stream_critique_workflow(
+                            plan,
+                            body,
+                            routing.cloned(),
+                            context,
+                            Some(evidence),
+                        );
+                        return Ok((stream, returned_body));
+                    }
+                    break;
+                }
+            }
+            if let Some(mut turn) = context {
+                let plan = fusion_request_plan(
+                    &self.executor,
+                    &active_model,
+                    body.clone(),
+                    routing,
+                    Some(fusion_model),
+                )?;
+                let stream = turn
+                    .stream(self.executor.clone(), plan, self.headers.clone(), false)
+                    .await?;
+                return Ok((
+                    observe_response_owners(
+                        stream,
+                        self.runtime.clone(),
+                        self.profile.id.clone(),
+                        active_model,
+                        || {},
+                    ),
+                    body,
+                ));
+            }
+        }
         let plan = fusion_request_plan(
             &self.executor,
             &active_model,
@@ -128,7 +227,7 @@ impl FusionEngine {
             };
             let signals = score_turn(&body, context.as_ref().map(|turn| turn.view.items.as_slice()));
             let plan = match plan_turn(
-                &self.executor, &self.runtime, &self.profile, signals, routing.as_ref(),
+                &self.executor, &self.runtime, &self.profile, signals, routing.as_ref(), None,
             ).await {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -139,7 +238,7 @@ impl FusionEngine {
             let mut workflow = match plan.pattern {
                 FusionWorkflowPattern::Single => self.stream_single_workflow(plan, body, routing, context),
                 FusionWorkflowPattern::Cascade => self.stream_cascade_workflow(plan, body, routing, context),
-                FusionWorkflowPattern::Critique => self.stream_critique_workflow(plan, body, routing, context),
+                FusionWorkflowPattern::Critique => self.stream_critique_workflow(plan, body, routing, context, None),
             };
             while let Some(chunk) = workflow.next().await {
                 yield chunk;
@@ -384,11 +483,7 @@ impl FusionEngine {
                 .judge_model
                 .clone()
                 .unwrap_or_else(|| self.profile.judge_model.clone());
-            let body = match &mut context {
-                Some(turn) => turn.expand(body),
-                None => body,
-            };
-            let task = extract_user_task(&body);
+            let task = extract_user_task(&body, context.as_ref().map(|turn| turn.view.items.as_slice()));
 
             yield Ok::<Bytes, Infallible>(progress_event(
                 &fusion_model,
@@ -419,6 +514,7 @@ impl FusionEngine {
                     draft_body,
                     &self.headers,
                     routing.as_ref(),
+                    context.as_mut(),
                 ),
             )
             .await;
@@ -549,6 +645,17 @@ impl FusionEngine {
                 }
             };
 
+            if is_probe_draft(&collected_draft) {
+                if self.profile.show_intermediate_results {
+                    yield Ok(progress_event(&fusion_model, "Read-only probe; skipping judge."));
+                }
+                let replay = replay_collected_response(&collected_draft, &fusion_model, &[]);
+                if let Some(turn) = context { turn.record_completed(&replay.response); }
+                self.record_root_success(&draft_model, FusionWorkflowPattern::Cascade, &plan, routing.as_ref());
+                self.runtime.record_turn_owners(&self.profile.id, &draft_model, replay.response["id"].as_str(), &replay.call_ids);
+                for event in replay.events { yield Ok(event); }
+                return;
+            }
             let draft_summary = summarize_collected_response(&collected_draft);
             yield Ok(progress_event(
                 &fusion_model,
@@ -570,6 +677,7 @@ impl FusionEngine {
                     judge_body,
                     &self.headers,
                     routing.as_ref(),
+                    None,
                 ),
             )
             .await;
@@ -677,7 +785,7 @@ impl FusionEngine {
                 );
                 let replay = replay_collected_response(&collected_draft, &fusion_model, &details);
                 if let Some(turn) = context {
-                    turn.record_completed(&self.executor, &draft_model, &replay.response);
+                    turn.record_completed(&replay.response);
                 }
                 self.runtime.record_turn_owners(
                     &self.profile.id,
@@ -733,11 +841,12 @@ impl FusionEngine {
         original_body: Value,
         routing: Option<UpstreamRouting>,
         mut context: Option<FusionContextTurn>,
+        recovery: Option<String>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
             let authorized_cwd = if self.profile.critic_tools.enabled {
-                let current_task = extract_user_task(&original_body);
+                let current_task = extract_user_task(&original_body, None);
                 authorize_workspace_tools(&self.profile, &self.headers, &original_body, &current_task)
             } else {
                 None
@@ -756,10 +865,12 @@ impl FusionEngine {
                 ),
             ));
 
-            let body = match &mut context {
-                Some(turn) => turn.expand(original_body),
-                None => original_body.clone(),
-            };
+            let body = original_body;
+            let mut task = extract_user_task(&body, context.as_ref().map(|turn| turn.view.items.as_slice()));
+            if let Some(evidence) = &recovery {
+                task.push_str("\n\n");
+                task.push_str(evidence);
+            }
             let mut draft_body = body.clone();
             draft_body["model"] = Value::String(plan.root_model.clone());
             draft_body["stream"] = Value::Bool(true);
@@ -779,6 +890,7 @@ impl FusionEngine {
                     draft_body,
                     &self.headers,
                     routing.as_ref(),
+                    context.as_mut(),
                 ),
             )
             .await;
@@ -807,7 +919,7 @@ impl FusionEngine {
                         }
                     };
                     let mut probes = TurnProbes::default();
-                    let fallback_model = if recoverable {
+                    let fallback_model = if recoverable && recovery.is_none() {
                         let fast_model = resolve_fast_model(
                             &self.executor, &self.runtime, &self.profile, &mut probes,
                         );
@@ -853,9 +965,8 @@ impl FusionEngine {
                     fallback_plan.fallback_reason = Some(format!(
                         "critique root failed ({err_msg}); fell back to single"
                     ));
-                    drop(context);
                     let mut single_stream =
-                        self.stream_single_workflow(fallback_plan, body, routing, None);
+                        self.stream_single_workflow(fallback_plan, body, routing, context);
                     while let Some(chunk) = single_stream.next().await {
                         yield chunk;
                     }
@@ -863,7 +974,17 @@ impl FusionEngine {
                 }
             };
 
-            let task = extract_user_task(&body);
+            if recovery.is_none() && is_probe_draft(&collected_draft) {
+                if self.profile.show_intermediate_results {
+                    yield Ok(progress_event(&fusion_model, "Read-only probe; skipping critics."));
+                }
+                let replay = replay_collected_response(&collected_draft, &fusion_model, &[]);
+                if let Some(turn) = context { turn.record_completed(&replay.response); }
+                self.record_root_success(&plan.root_model, FusionWorkflowPattern::Critique, &plan, routing.as_ref());
+                self.runtime.record_turn_owners(&self.profile.id, &plan.root_model, replay.response["id"].as_str(), &replay.call_ids);
+                for event in replay.events { yield Ok(event); }
+                return;
+            }
             let draft_summary = summarize_collected_response(&collected_draft);
             let total_critics = plan.critic_models.len();
             yield Ok(progress_event(
@@ -982,10 +1103,16 @@ impl FusionEngine {
 
             let mut details = Vec::new();
             if self.profile.show_intermediate_results {
+                let outcome = match (should_revise, met_approval_quorum, reviews.len()) {
+                    (true, _, _) => "Revision requested from root model".to_owned(),
+                    (_, true, _) => "Draft accepted without extra revision".to_owned(),
+                    (_, _, 0) => "No valid reviews".to_owned(),
+                    _ => "Approval quorum not met; returning root draft".to_owned(),
+                };
                 details.push(critique_results_detail(
                     &plan.rule_id,
                     &plan.root_model,
-                    should_revise,
+                    &format!("{outcome} ({}/{total_critics})", reviews.len()),
                     &critic_details,
                 ));
             }
@@ -1002,7 +1129,7 @@ impl FusionEngine {
                 if let Some(turn) = context
                     && !draft_incomplete
                 {
-                    turn.record_completed(&self.executor, &plan.root_model, &replay.response);
+                    turn.record_completed(&replay.response);
                 }
                 self.runtime.record_turn_owners(
                     &self.profile.id,
@@ -1083,6 +1210,7 @@ impl FusionEngine {
                 &self.headers,
                 routing.as_ref(),
                 Some(&fusion_model),
+                context.as_mut(),
             )
             .await
             {
@@ -1117,7 +1245,7 @@ impl FusionEngine {
                                     && let (Some(turn), Some(response)) =
                                         (context.take(), payload.get("response"))
                                 {
-                                    turn.record_completed(&self.executor, &plan.root_model, response);
+                                    turn.record_completed(response);
                                 }
                                 self.record_root_success(&plan.root_model, plan.pattern, &plan, routing.as_ref());
                                 settled = true;
@@ -1480,6 +1608,14 @@ async fn run_critic_model(
                     error.to_string()
                 })?;
         body = returned_body;
+        if is_incomplete_response(&collected) {
+            let reason = collected
+                .response
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("incomplete");
+            return Err(format!("critic {model} review truncated ({reason})"));
+        }
         let tool_calls = extract_function_calls(&collected);
         if tool_calls.is_empty() {
             let output_text = collected.output_text();
@@ -1605,9 +1741,18 @@ pub(super) async fn collect_fusion_response(
     body: Value,
     headers: &HeaderMap,
     routing: Option<&UpstreamRouting>,
+    context: Option<&mut FusionContextTurn>,
 ) -> Result<crate::protocol::CollectedResponse, GatewayError> {
-    let stream =
-        stream_fusion_round(executor, model_reference, body, headers, routing, None).await?;
+    let stream = stream_fusion_round(
+        executor,
+        model_reference,
+        body,
+        headers,
+        routing,
+        None,
+        context,
+    )
+    .await?;
     collect_response_stream(stream).await
 }
 
@@ -1637,6 +1782,7 @@ async fn stream_fusion_round(
     headers: &HeaderMap,
     routing: Option<&UpstreamRouting>,
     downstream_model: Option<&str>,
+    context: Option<&mut FusionContextTurn>,
 ) -> Result<ResponseStream, GatewayError> {
     let mut plan = fusion_request_plan(
         executor,
@@ -1645,8 +1791,11 @@ async fn stream_fusion_round(
         routing,
         downstream_model.map(str::to_owned),
     )?;
-    // Bypass ContextRun for sidecar judges, intermediate drafts, and internal
-    // repair/revision turns so internal prompts never pollute context.db.
+    if let Some(turn) = context {
+        return turn
+            .stream(executor.clone(), plan, headers.clone(), true)
+            .await;
+    }
     executor
         .send_round(&mut plan, headers)
         .await
@@ -1670,7 +1819,10 @@ pub(super) async fn stream_fusion_response(
         downstream_model.map(str::to_owned),
     )?;
     match context {
-        Some(turn) => turn.stream(executor.clone(), plan, headers.clone()).await,
+        Some(mut turn) => {
+            turn.stream(executor.clone(), plan, headers.clone(), false)
+                .await
+        }
         None => executor.stream(plan, headers).await,
     }
 }

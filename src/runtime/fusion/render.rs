@@ -517,7 +517,7 @@ pub(super) fn cascade_result_detail(cascade: &FusionCascadeDetail) -> FusionDeta
 pub(super) fn critique_results_detail(
     rule_id: &str,
     root_model: &str,
-    revised: bool,
+    outcome: &str,
     critics: &[FusionCritiqueMember],
 ) -> FusionDetail {
     let rows = critics
@@ -542,11 +542,6 @@ pub(super) fn critique_results_detail(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let outcome = if revised {
-        "Revised by root model"
-    } else {
-        "Draft accepted without extra revision"
-    };
     FusionDetail {
         title: CRITIQUE_RESULTS_TITLE.to_owned(),
         text: format!(
