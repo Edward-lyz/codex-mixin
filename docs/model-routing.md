@@ -39,7 +39,9 @@
 - 触发：在向客户端输出任何内容之前，出现以下任一情况就改用下一个模型：
   请求返回任何错误（包括 4xx）；流里先出现 `error` 或 `response.failed`
   事件（例如订阅额度用尽时在 HTTP 200 流内报 429）；30 秒内没有任何输出。
-- 最后一个模型：不设首字超时，一直等待；报错时把错误原样返回给客户端。
+- 新建路由、添加备用或改选主模型时，普通 provider 的新选模型必须在当前可路由目录中，否则不会保存。编辑已有路由时，可以保留下架成员、调整备用顺序，或把可用备用换成主模型；停用状态不会绕过对新选模型的检查。
+- 模型下架或不再可路由时，跳过该成员，不发上游请求。只要还有可用成员，刷新模型目录不会停用故障转移路由；缺失成员仍显示在 `codex-mixin route list --json` 的 `missing_models` 中。已停用的路由不会自动开启。
+- 最后一个仍可路由的模型：不设首字超时，一直等待；报错时把错误原样返回给客户端。
 - 等待首个输出期间缓冲的事件按原顺序回放，成功的流到达客户端时内容不变。
 - 上限：按顺序尝试备用列表，每个备用模型最多一次，备用模型自身的故障转移不级联。
 - 可见：每次切换写 `warn` 日志 `model failover`；成功后流的第一个事件是一条
@@ -65,7 +67,7 @@ codex-mixin route delete --model official:gpt-5.5
 `--route-json` 是带 `kind` 标签的对象：`fusion` / `schedule` 的其余字段与
 `FusionProfile` 相同（`mode` 由 `kind` 决定，`fusion` 支持 `effort`、`fast_model` 与可选 `policy`），`failover` 为 `{source, fallbacks}`。
 `list` 与 `get` 的每一项额外带 `model`（入口模型）。`--replace-model` 用于编辑时
-改名或改类型，在一次提交中替换旧路由。保存只写配置；生效需要
+改名或改类型，在一次提交中替换旧路由；若新入口已属于另一条路由，两条都不会改动。保存只写配置；生效需要
 `service restart --managed` 或 `config apply`。
 
 旧的 `fusion get|set|delete|models` 子命令保留兼容。`interface --json` 的

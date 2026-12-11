@@ -212,22 +212,42 @@ pub(super) fn temporary_error(error: &GatewayError) -> bool {
     }
 }
 
+pub(super) fn route_by_entry<'a>(
+    routes: &'a [FailoverRoute],
+    model: &str,
+) -> Option<&'a FailoverRoute> {
+    if let Some(id) = model
+        .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
+        .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+    {
+        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+    }
+    routes
+        .iter()
+        .find(|route| route.id.is_none() && route.source == model)
+}
+
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
     executor: &GatewayExecutor,
     provider_id: &str,
     upstream_model_id: &str,
+    selected_entry: Option<&str>,
     requested: Option<&str>,
 ) -> Option<&'a FailoverRoute> {
     if routes.is_empty() {
         return None;
     }
-    if let Some(id) = requested.and_then(|model| {
-        model
-            .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
-            .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+    // Only the planner may attach an explicit failover entry. A display
+    // name can also be present on an explicitly redirected title request.
+    if let Some(entry) = selected_entry {
+        return route_by_entry(routes, entry);
+    }
+    if requested.is_some_and(|model| {
+        model.starts_with(crate::config::FUSION_MODEL_PREFIX)
+            || model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
     }) {
-        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+        return None;
     }
     routes.iter().find(|route| {
         route.id.is_none()
@@ -237,6 +257,50 @@ pub(super) fn route_for<'a>(
                     if source == provider_id && model == upstream_model_id
             )
     })
+}
+
+/// Keep configured slot identities stable for the recent-fallback tracker.
+pub(super) struct Candidate<'a> {
+    pub slot: usize,
+    pub model: &'a String,
+    pub target: ResolvedModelRoute,
+}
+
+pub(super) struct AttemptOrder<'a> {
+    pub candidates: Vec<Candidate<'a>>,
+    pub skipped_first: Option<(&'a String, GatewayError)>,
+}
+
+pub(super) fn attempt_order<'a>(
+    executor: &GatewayExecutor,
+    route: &'a FailoverRoute,
+    preferred: usize,
+) -> AttemptOrder<'a> {
+    let mut candidates = Vec::with_capacity(route.fallbacks.len() + 1);
+    let mut skipped_first = None;
+    for (slot, model) in route.models().enumerate() {
+        match executor.resolve_model_reference(model) {
+            Ok(target) => candidates.push(Candidate {
+                slot,
+                model,
+                target,
+            }),
+            Err(error) if slot == preferred => skipped_first = Some((model, error)),
+            Err(_) => {}
+        }
+    }
+    // Move only the preferred member. Every remaining *routable* member
+    // retains its configured order; the last of them gets no first-token deadline.
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| candidate.slot == preferred)
+    {
+        candidates[..=index].rotate_right(1);
+    }
+    AttemptOrder {
+        candidates,
+        skipped_first,
+    }
 }
 
 /// Settle one attempt. The last model passes through as is; earlier models
@@ -370,6 +434,7 @@ fn reason(error: &GatewayError) -> String {
 pub(super) fn fallback_plan(
     executor: &GatewayExecutor,
     fallback: &str,
+    route: ResolvedModelRoute,
     mut body: Value,
     primary: &RequestPlan,
     headers: &HeaderMap,
@@ -378,7 +443,6 @@ pub(super) fn fallback_plan(
         .downstream_model
         .clone()
         .or_else(|| body.get("model").and_then(Value::as_str).map(str::to_owned));
-    let route = executor.resolve_model_reference(fallback)?;
     let routing = super::stable_session_routing(headers, &body)?;
     let native = if let Some((_, model)) = route.native_responses() {
         body["model"] = Value::String(model.to_owned());

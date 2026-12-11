@@ -491,8 +491,8 @@ fn save_stored_config_to_path_unlocked(
     let providers = ProviderRegistry::new(config.providers.clone())?;
     validate_fusion_profiles(&config.fusion_profiles)?;
     // A disabled route keeps its configuration even when an upstream model
-    // disappears. Model discovery disables affected routes before saving;
-    // re-enabling one re-validates its references.
+    // disappears. Model discovery disables routes that cannot run; a failover
+    // route with any available member can remain enabled.
     let enabled_fusion_profiles = config
         .fusion_profiles
         .iter()

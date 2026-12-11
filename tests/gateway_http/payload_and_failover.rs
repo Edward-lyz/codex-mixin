@@ -304,9 +304,14 @@ async fn spawn_failover_upstream(primary_status: StatusCode) -> (String, Arc<Mut
                 let primary = body["model"] == "DeepSeek-V4-Flash";
                 requests.lock().unwrap().push(body);
                 if primary {
+                    let error = if primary_status == StatusCode::NOT_FOUND {
+                        r#"{"error":{"code":"model_not_found","message":"model no longer offered"}}"#
+                    } else {
+                        "primary unavailable"
+                    };
                     return Response::builder()
                         .status(primary_status)
-                        .body(Body::from("primary unavailable"))
+                        .body(Body::from(error))
                         .unwrap();
                 }
                 Response::builder()
@@ -332,8 +337,24 @@ fn failover_config(upstream_url: String) -> GatewayConfig {
 
 #[tokio::test]
 async fn fails_over_to_the_next_model_after_an_upstream_server_error() {
-    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
-    let gateway_url = spawn_gateway_with_config(failover_config(upstream_url)).await;
+    assert_fallback_after_upstream_error(StatusCode::SERVICE_UNAVAILABLE).await;
+}
+
+#[tokio::test]
+async fn fails_over_on_upstream_model_not_found_before_catalog_refresh() {
+    assert_fallback_after_upstream_error(StatusCode::NOT_FOUND).await;
+}
+
+async fn assert_fallback_after_upstream_error(status: StatusCode) {
+    let (upstream_url, requests) = spawn_failover_upstream(status).await;
+    let mut config = failover_config(upstream_url);
+    // The working backup stays in configured slot 2 after catalog gaps are filtered.
+    config.failover_routes[0].fallbacks = vec![
+        "missing-before-custom".to_owned(),
+        "panel-a-custom".to_owned(),
+        "missing-after-custom".to_owned(),
+    ];
+    let gateway_url = spawn_gateway_with_config(config).await;
 
     let response = reqwest::Client::new()
         .post(format!("{gateway_url}/v1/responses"))
@@ -348,12 +369,21 @@ async fn fails_over_to_the_next_model_after_an_upstream_server_error() {
     assert!(body.contains("failover_status"));
     assert!(body.contains("answering with panel-a-custom"));
     assert!(body.contains("response.completed"));
+    let next = failover_request(&gateway_url, "DeepSeek-V4-Flash-custom").await;
+    assert!(next.contains("response.completed"), "{next}");
     let recorded = requests.lock().unwrap();
     let models: Vec<_> = recorded
         .iter()
         .map(|request| request["model"].clone())
         .collect();
-    assert_eq!(models, vec![json!("DeepSeek-V4-Flash"), json!("panel-a")]);
+    let primary = json!("DeepSeek-V4-Flash");
+    let backup = json!("panel-a");
+    let expected = if status == StatusCode::SERVICE_UNAVAILABLE {
+        vec![primary, backup.clone(), backup]
+    } else {
+        vec![primary.clone(), backup.clone(), primary, backup]
+    };
+    assert_eq!(models, expected);
 }
 
 async fn failover_request(gateway: &str, model: &str) -> String {
@@ -719,6 +749,180 @@ async fn failover_late_backup_does_not_override_a_newer_primary_answer() {
             "DeepSeek-V4-Flash",
             "DeepSeek-V4-Flash"
         ]
+    );
+}
+
+#[tokio::test]
+async fn skips_removed_primary_and_fallback_models_for_named_and_legacy_routes() {
+    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::NOT_FOUND).await;
+    let mut config = failover_config(upstream_url);
+    config.providers[0]
+        .cached_models
+        .retain(|model| model.id != "DeepSeek-V4-Flash");
+    config.providers[0]
+        .selected_models
+        .retain(|model| model != "DeepSeek-V4-Flash");
+    config.failover_routes[0]
+        .fallbacks
+        .insert(0, "removed-custom".to_owned());
+    let mut named = config.failover_routes[0].clone();
+    named.id = Some("resilient".to_owned());
+    config.failover_routes.push(named);
+    let gateway_url = spawn_gateway_with_config(config).await;
+
+    for model in [
+        "auto/resilient",
+        "mixin/fusion/resilient",
+        "DeepSeek-V4-Flash-custom",
+    ] {
+        let mut request = responses_request();
+        request["model"] = json!(model);
+        let response = reqwest::Client::new()
+            .post(format!("{gateway_url}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("answering with panel-a-custom"), "{body}");
+        assert!(body.contains("response.completed"), "{body}");
+    }
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "DeepSeek-V4-Flash-custom",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["model"], "DeepSeek-V4-Flash-custom");
+
+    let recorded = requests.lock().unwrap();
+    let models: Vec<_> = recorded
+        .iter()
+        .map(|request| request["model"].clone())
+        .collect();
+    assert_eq!(models, vec![json!("panel-a"); 4]);
+}
+
+#[tokio::test]
+async fn missing_primary_does_not_train_a_sticky_preference_from_a_backup_failure() {
+    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
+    let mut config = failover_config(upstream_url);
+    config.failover_routes[0] = FailoverRoute {
+        source: "removed-custom".to_owned(),
+        fallbacks: vec![
+            "DeepSeek-V4-Flash-custom".to_owned(),
+            "panel-a-custom".to_owned(),
+        ],
+        ..Default::default()
+    };
+    let gateway = spawn_gateway_with_config(config).await;
+    for _ in 0..2 {
+        assert!(
+            failover_request(&gateway, "removed-custom")
+                .await
+                .contains("response.completed")
+        );
+    }
+    let recorded = requests.lock().unwrap();
+    let models: Vec<_> = recorded
+        .iter()
+        .map(|request| request["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        models,
+        [
+            "DeepSeek-V4-Flash",
+            "panel-a",
+            "DeepSeek-V4-Flash",
+            "panel-a"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn explicit_title_model_is_not_replaced_by_a_delisted_route_backup() {
+    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
+    let mut config = failover_config(upstream_url);
+    config.failover_routes[0].source = "removed-custom".to_owned();
+    config.providers[0].codex_thread_title_model = Some("judge".to_owned());
+    let gateway = spawn_gateway_with_config(config).await;
+    assert!(
+        failover_request(&gateway, "removed-custom")
+            .await
+            .contains("answering with panel-a-custom")
+    );
+    let mut request = responses_request();
+    request["model"] = json!("removed-custom");
+    let title = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header(
+            "x-codex-turn-metadata",
+            r#"{"turn_trigger":"thread_title"}"#,
+        )
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = title.status();
+    let body = title.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("failover_status"), "{body}");
+    let recorded = requests.lock().unwrap();
+    let models: Vec<_> = recorded
+        .iter()
+        .map(|request| request["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["panel-a", "judge"]);
+}
+
+#[tokio::test]
+async fn last_routable_model_keeps_its_error_when_trailing_members_are_gone() {
+    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
+    let mut config = failover_config(upstream_url);
+    let primary = config.failover_routes[0].source.clone();
+    config.failover_routes[0].fallbacks = vec!["removed-custom".to_owned()];
+    config.failover_routes.push(FailoverRoute {
+        id: Some("missing-ends".to_owned()),
+        source: "gone-custom".to_owned(),
+        fallbacks: vec![primary.clone(), "gone-too-custom".to_owned()],
+    });
+    let gateway_url = spawn_gateway_with_config(config).await;
+
+    for entry in [primary.as_str(), "auto/missing-ends"] {
+        let mut request = responses_request();
+        request["model"] = json!(entry);
+        let response = reqwest::Client::new()
+            .post(format!("{gateway_url}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body, "primary unavailable");
+    }
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .iter()
+            .all(|request| request["model"] == "DeepSeek-V4-Flash")
     );
 }
 

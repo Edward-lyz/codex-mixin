@@ -491,3 +491,43 @@ async fn native_plugin_panel_routes_enforce_auth_and_trust_boundaries() {
         .unwrap();
     assert_eq!(bad_view.status(), 400);
 }
+
+/// The Docker panel must report the rejected edit as uncommitted rather than
+/// silently saving a typo because another member is available.
+#[tokio::test]
+async fn panel_route_set_rejects_a_new_unknown_source_before_commit() {
+    use codex_mixin::provider::ProviderModel;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.json");
+    let mut provider = ProviderPreset::OpenRouter.create("openrouter", "fixture-key");
+    provider.cached_models = vec![ProviderModel {
+        id: "backup".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["backup".to_owned()];
+    save_stored_config_to_path(
+        &config,
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = std::fs::read(&config).unwrap();
+    let panel = Panel::start(root.path()).await;
+    let response = panel.post("/api/actions").json(&json!({
+        "action": "route_set",
+        "params": {"route": {"kind":"failover","source":"typo-openrouter","fallbacks":["backup-openrouter"]}}
+    })).send().await.unwrap();
+    assert!(!response.status().is_success());
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["error"]["code"], "before_commit", "{result}");
+    assert_eq!(result["error"]["committed"], false);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("typo-openrouter")
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}

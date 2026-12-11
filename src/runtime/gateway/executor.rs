@@ -154,12 +154,13 @@ impl GatewayExecutor {
         route: &super::ResolvedModelRoute,
     ) -> bool {
         self.context_required(body)
-            || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, .. }
+            || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, failover_entry, .. }
                 if super::failover::route_for(
                     &self.config.failover_routes,
                     self,
                     provider_id,
                     upstream_model_id,
+                    failover_entry.as_deref(),
                     body["model"].as_str(),
                 ).is_some())
     }
@@ -191,18 +192,18 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        let model = self
-            .config
-            .failover_routes
-            .iter()
-            .find(|route| {
-                route.entry_model() == model
-                    || route.id.as_ref().is_some_and(|id| {
-                        model == format!("{}{id}", crate::config::LEGACY_FUSION_MODEL_PREFIX)
-                    })
-            })
-            .map(|route| route.source.as_str())
-            .unwrap_or(model);
+        if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
+            let target = self
+                .resolve_model_reference(&route.source)
+                .or_else(|error| {
+                    route
+                        .fallbacks
+                        .iter()
+                        .find_map(|fallback| self.resolve_model_reference(fallback).ok())
+                        .ok_or(error)
+                })?;
+            return Ok(target.with_failover_entry(route.entry_model()));
+        }
         if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(model, upstream_model);
         }
@@ -250,6 +251,7 @@ impl GatewayExecutor {
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
                 native_responses: None,
+                failover_entry: None,
             });
         }
         custom_result
@@ -289,6 +291,7 @@ impl GatewayExecutor {
             provider_id: endpoint.provider_id.clone(),
             upstream_model_id: upstream_model_id.to_owned(),
             native_responses: Some(Box::new(endpoint)),
+            failover_entry: None,
         })
     }
 
@@ -299,12 +302,17 @@ impl GatewayExecutor {
         if let Some(model) = reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(reference, model);
         }
-        let resolved = self.resolved_provider_model(reference)?;
+        // Explicit route references must be present in the routable catalog.
+        // Auxiliary lookups can address cached but unselected models.
+        let resolved = self.providers.resolve(reference).ok_or_else(|| {
+            GatewayError::BadRequest(format!("model is not routable: {reference}"))
+        })?;
         self.bind_model_route(super::ResolvedModelRoute::Provider {
             catalog_slug: resolved.catalog_slug.to_owned(),
             provider_id: resolved.provider.id().to_owned(),
             upstream_model_id: resolved.upstream_model_id.to_owned(),
             native_responses: None,
+            failover_entry: None,
         })
     }
 
@@ -336,6 +344,7 @@ impl GatewayExecutor {
         }
         let resolved = self.resolve_model_route(model).await;
         if resolved.is_err()
+            && super::failover::route_by_entry(&self.config.failover_routes, model).is_none()
             && crate::provider::is_official_model_slug(model)
             && self.providers.resolve_known(model).is_none()
             && headers
@@ -495,14 +504,25 @@ impl GatewayExecutor {
             self,
             &plan.target.provider_id,
             &plan.target.upstream_model_id,
+            plan.target.failover_entry.as_deref(),
             plan.downstream_model
                 .as_deref()
                 .or_else(|| plan.body["model"].as_str()),
         );
-        let mut body = std::mem::take(&mut plan.body);
-        let Some(route) = route else {
-            return self.dispatch_round(plan, body, headers).await;
-        };
+        let body = std::mem::take(&mut plan.body);
+        match route {
+            Some(route) => self.send_failover_round(route, plan, body, headers).await,
+            None => self.dispatch_round(plan, body, headers).await,
+        }
+    }
+
+    async fn send_failover_round(
+        &self,
+        route: &crate::config::FailoverRoute,
+        plan: &mut RequestPlan,
+        mut body: serde_json::Value,
+        headers: &HeaderMap,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let original = body.clone();
         if let Some(model) = route
             .source
@@ -518,22 +538,30 @@ impl GatewayExecutor {
         let entry = route.entry_model();
         let turn = self.recent_fallbacks.begin(&entry);
         let first = turn.first;
-        let mut remaining = (0..=route.fallbacks.len())
-            .filter(|slot| *slot != first)
-            .peekable();
-        let name = |slot: usize| {
-            if slot == 0 {
-                &route.source
-            } else {
-                &route.fallbacks[slot - 1]
-            }
+        let order = super::failover::attempt_order(self, route, first);
+        let mut remaining = order.candidates.into_iter().peekable();
+        let Some(mut candidate) = remaining.next() else {
+            return Err(order.skipped_first.map_or_else(
+                || GatewayError::BadRequest(format!("no routable model for {entry}")),
+                |(_, error)| error,
+            ));
         };
-        let mut slot = first;
-        let mut changed: Option<crate::config::FailoverSwitch> = None;
-        let mut last_error = None;
+        let (mut changed, mut last_error) = if let Some((missing, error)) = order.skipped_first {
+            if first != 0 {
+                self.recent_fallbacks.withdraw(&entry, &turn);
+            }
+            tracing::warn!(source = route.source, failed = missing, fallback = candidate.model, error = %error, "model failover");
+            (
+                Some(super::failover::switch(vec![missing.clone()], None, &error)),
+                Some(error),
+            )
+        } else {
+            (None, None)
+        };
         let mut remember = false;
         loop {
-            let model = name(slot);
+            let slot = candidate.slot;
+            let model = candidate.model;
             let last = remaining.peek().is_none();
             let deprioritized = slot == 0
                 && !last
@@ -541,23 +569,16 @@ impl GatewayExecutor {
                     &plan.target.provider_id,
                     &plan.target.upstream_model_id,
                 );
-            let attempt = if deprioritized {
-                Err(GatewayError::Upstream(format!(
-                    "model {}/{} deprioritized by native plugin health signal",
-                    plan.target.provider_id, plan.target.upstream_model_id
-                )))
-            } else if slot == 0 {
-                self.dispatch_round(plan, std::mem::take(&mut body), headers)
-                    .await
-            } else {
-                match super::failover::fallback_plan(self, model, original.clone(), plan, headers) {
-                    Ok(mut backup) => {
-                        let body = std::mem::take(&mut backup.body);
-                        self.dispatch_round(&backup, body, headers).await
-                    }
-                    Err(error) => Err(error),
-                }
-            };
+            let attempt = self
+                .dispatch_failover_candidate(
+                    candidate,
+                    plan,
+                    &mut body,
+                    &original,
+                    headers,
+                    deprioritized,
+                )
+                .await;
             match super::failover::settle(attempt, last).await {
                 Ok((mut stream, body)) => {
                     // Observe the provider alone, never the synthetic switch announcement.
@@ -590,12 +611,44 @@ impl GatewayExecutor {
                         super::failover::record(entry, None, changed).await;
                         return Err(error);
                     };
-                    tracing::warn!(source = route.source, failed = model, fallback = name(next), error = %error, "model failover");
+                    tracing::warn!(source = route.source, failed = model, fallback = next.model, error = %error, "model failover");
                     last_error = Some(error);
-                    slot = next;
+                    candidate = next;
                 }
             }
         }
+    }
+
+    async fn dispatch_failover_candidate(
+        &self,
+        candidate: super::failover::Candidate<'_>,
+        primary: &RequestPlan,
+        primary_body: &mut serde_json::Value,
+        original: &serde_json::Value,
+        headers: &HeaderMap,
+        deprioritized: bool,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        if deprioritized {
+            return Err(GatewayError::Upstream(format!(
+                "model {}/{} deprioritized by native plugin health signal",
+                primary.target.provider_id, primary.target.upstream_model_id
+            )));
+        }
+        if candidate.slot == 0 {
+            return self
+                .dispatch_round(primary, std::mem::take(primary_body), headers)
+                .await;
+        }
+        let mut backup = super::failover::fallback_plan(
+            self,
+            candidate.model,
+            candidate.target,
+            original.clone(),
+            primary,
+            headers,
+        )?;
+        let body = std::mem::take(&mut backup.body);
+        self.dispatch_round(&backup, body, headers).await
     }
 
     async fn dispatch_round(
