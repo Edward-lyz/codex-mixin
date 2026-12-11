@@ -775,6 +775,114 @@ async fn anthropic_messages_raise_tool_result_media_into_the_user_turn() {
     assert_eq!(turn.as_array().map(Vec::len), Some(2), "{turn}");
 }
 
+fn parallel_screenshot_tool_result_body() -> Value {
+    json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "take a screenshot and read the notes"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "preview_screenshot", "input": {}},
+                {"type": "tool_use", "id": "toolu_2", "name": "read_file", "input": {"path": "notes.txt"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "text", "text": "screenshot attached"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}}
+                ]},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "notes"}
+            ]}
+        ]
+    })
+}
+
+// A turn can contain several parallel tool results. Hoisting the first
+// result's screenshot past the second result would break Anthropic's rule that
+// every `tool_result` block stays in a contiguous prefix, making the second
+// `tool_use` look unanswered.
+#[tokio::test]
+async fn anthropic_messages_keep_parallel_tool_results_before_hoisted_media() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let config = test_config(upstream_url);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&parallel_screenshot_tool_result_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    let requests = requests.lock().unwrap();
+    let turn = &requests[0]["messages"][2]["content"];
+    assert_eq!(turn[0]["type"], "tool_result", "{turn}");
+    assert_eq!(turn[0]["tool_use_id"], "toolu_1", "{turn}");
+    assert_eq!(turn[1]["type"], "tool_result", "{turn}");
+    assert_eq!(turn[1]["tool_use_id"], "toolu_2", "{turn}");
+    assert_eq!(turn[2]["type"], "image", "{turn}");
+    assert_eq!(turn.as_array().map(Vec::len), Some(3), "{turn}");
+}
+
+fn two_screenshots_and_notes_body() -> Value {
+    json!({
+        "model": "DeepSeek-V4-Flash-custom",
+        "max_tokens": 1024,
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "compare two screenshots and read the notes"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "preview_left", "input": {}},
+                {"type": "tool_use", "id": "toolu_2", "name": "preview_right", "input": {}},
+                {"type": "tool_use", "id": "toolu_3", "name": "read_file", "input": {"path": "notes.txt"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBBB"}}
+                ]},
+                {"type": "tool_result", "tool_use_id": "toolu_3", "content": "notes"}
+            ]}
+        ]
+    })
+}
+
+// Every hoisted media block belongs after the last tool result, not after the
+// result that produced it. A turn whose media-bearing results are followed by
+// a text result is the case that catches a per-result insertion: it strands
+// the trailing `tool_result` behind two images.
+#[tokio::test]
+async fn anthropic_messages_keep_every_parallel_tool_result_before_hoisted_media() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let config = test_config(upstream_url);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&two_screenshots_and_notes_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    let requests = requests.lock().unwrap();
+    let turn = &requests[0]["messages"][2]["content"];
+    assert_eq!(turn[0]["type"], "tool_result", "{turn}");
+    assert_eq!(turn[0]["tool_use_id"], "toolu_1", "{turn}");
+    assert_eq!(turn[1]["type"], "tool_result", "{turn}");
+    assert_eq!(turn[1]["tool_use_id"], "toolu_2", "{turn}");
+    assert_eq!(turn[2]["type"], "tool_result", "{turn}");
+    assert_eq!(turn[2]["tool_use_id"], "toolu_3", "{turn}");
+    assert_eq!(turn[3]["type"], "image", "{turn}");
+    assert_eq!(turn[3]["source"]["data"], "AAAA", "{turn}");
+    assert_eq!(turn[4]["type"], "image", "{turn}");
+    assert_eq!(turn[4]["source"]["data"], "BBBB", "{turn}");
+    assert_eq!(turn.as_array().map(Vec::len), Some(5), "{turn}");
+}
+
 #[tokio::test]
 async fn native_messages_replay_omits_tool_images_without_restoring_stale_fields() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
