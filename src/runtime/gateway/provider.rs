@@ -575,23 +575,25 @@ async fn stream_anthropic_messages(
     let declared_max_tokens = provider
         .model_max_output_tokens(upstream_model_id)
         .unwrap_or(executor.config.default_max_tokens);
-    let default_max_tokens =
+    let mut max_tokens =
         executor
             .output_limits
             .default_for(provider.id(), upstream_model_id, declared_max_tokens);
-    let converted = convert(default_max_tokens)?;
-    let requested = converted.request.max_tokens;
-    let defaulted = converted.max_tokens_defaulted;
-    let (upstream, shape, tool_names, real_request) = match send(converted).await {
-        Err(GatewayError::UpstreamStatus {
-            status,
-            body: error_body,
-            content_type,
-            context,
-        }) if defaulted && status.is_client_error() => {
-            if let Some(limit) =
-                super::output_limit::output_limit_from_error(&error_body, requested)
-            {
+    // A relay and its model backend may report different ceilings in sequence.
+    const MAX_OUTPUT_CORRECTIONS: usize = 2;
+    let mut corrections = 0;
+    let (upstream, shape, tool_names, real_request) = loop {
+        let converted = convert(max_tokens)?;
+        let requested = converted.request.max_tokens;
+        let defaulted = converted.max_tokens_defaulted;
+        match send(converted).await {
+            Ok(sent) => break sent,
+            Err(mut error) => {
+                let Some(limit) = super::output_limit::rejected_ceiling(&mut error, requested)
+                    .filter(|_| defaulted && corrections < MAX_OUTPUT_CORRECTIONS)
+                else {
+                    return Err(error);
+                };
                 tracing::warn!(
                     provider_id = provider.id(),
                     upstream_model_id = %upstream_model_id,
@@ -599,21 +601,10 @@ async fn stream_anthropic_messages(
                     limit,
                     "provider rejected the default output budget; retrying with its limit"
                 );
-                let sent = send(convert(limit)?).await?;
-                executor
-                    .output_limits
-                    .record(provider.id(), upstream_model_id, limit);
-                sent
-            } else {
-                return Err(GatewayError::UpstreamStatus {
-                    status,
-                    body: error_body,
-                    content_type,
-                    context,
-                });
+                max_tokens = limit;
+                corrections += 1;
             }
         }
-        result => result?,
     };
     let observation = record_provider_prefix(
         &executor.cache_shapes,
@@ -633,6 +624,16 @@ async fn stream_anthropic_messages(
         wire_policy.unsigned_thinking_replay,
     )
     .boxed();
+    let response = if corrections == 0 {
+        response
+    } else {
+        executor.output_limits.learn_on_completion(
+            response,
+            provider.id().to_owned(),
+            upstream_model_id.to_owned(),
+            max_tokens,
+        )
+    };
     Ok(executor.warmup.track_real_stream(response, real_request))
 }
 
