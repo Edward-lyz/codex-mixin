@@ -35,15 +35,18 @@ const CODEX_PRODUCTS: &[&str] = &[
     "@agentclientprotocol/codex-acp",
 ];
 
-/// Label new usage rows without credentials. Never use this hint for access
-/// control, routing, or session identity.
-pub(crate) fn usage_client(headers: &HeaderMap) -> String {
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+// These model SDKs can prepend their own product name before the caller's.
+// An arbitrary prefix does not qualify: its tail may describe something else.
+const SDK_PRODUCTS: &[&str] = &[
+    "ai-sdk",
+    "anthropic",
+    "asyncanthropic",
+    "asyncopenai",
+    "google-genai-sdk",
+    "openai",
+];
+
+fn usage_client_from_product(user_agent: &str) -> Option<GatewayClient> {
     // Compare full product names, including Codex Desktop and the scoped
     // ACP adapter, without treating lookalike prefixes as the same client.
     if CODEX_PRODUCTS.iter().any(|product| {
@@ -51,10 +54,10 @@ pub(crate) fn usage_client(headers: &HeaderMap) -> String {
             .strip_prefix(product)
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
     }) {
-        return GatewayClient::Codex.display_name().to_owned();
+        return Some(GatewayClient::Codex);
     }
     let product = user_agent.split('/').next().unwrap_or_default().trim_end();
-    let client = match product {
+    match product {
         "claude-cli" | "claude-code" => Some(GatewayClient::Claude),
         "claude-desktop" | "claude desktop" => Some(GatewayClient::ClaudeDesktop),
         "dsh" | "deepseek-harness" => Some(GatewayClient::Dsh),
@@ -66,8 +69,71 @@ pub(crate) fn usage_client(headers: &HeaderMap) -> String {
         "cline" => Some(GatewayClient::framework("cline")),
         "omp" => Some(GatewayClient::framework("omp")),
         _ => None,
-    };
-    if let Some(client) = client {
+    }
+}
+
+fn usage_client_after_sdk(user_agent: &str) -> Option<GatewayClient> {
+    let first = user_agent
+        .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | ',' | '('))
+        .next()?;
+    if !SDK_PRODUCTS.contains(&first) {
+        return None;
+    }
+
+    // Comments may contain product names, nested comments, or escaped
+    // parentheses. Treat comments and commas as separators, not product text.
+    let mut depth = 0usize;
+    let mut escaped = false;
+    let groups = user_agent.split(|ch| {
+        if std::mem::take(&mut escaped) {
+            return true;
+        }
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                return true;
+            }
+            '\\' if depth > 0 => escaped = true,
+            _ => {}
+        }
+        depth > 0 || ch == ','
+    });
+    for group in groups.filter(|group| !group.is_empty()) {
+        let mut products = group.split_ascii_whitespace().peekable();
+        while let Some(product) = products.next() {
+            // Preserve the space in the Desktop product names.
+            if matches!(product, "claude" | "codex")
+                && products
+                    .peek()
+                    .is_some_and(|next| *next == "desktop" || next.starts_with("desktop/"))
+            {
+                return Some(if product == "claude" {
+                    GatewayClient::ClaudeDesktop
+                } else {
+                    GatewayClient::Codex
+                });
+            }
+            if let Some(client) = usage_client_from_product(product) {
+                return Some(client);
+            }
+        }
+    }
+    None
+}
+
+/// Label new usage rows without credentials. Never use this hint for access
+/// control, routing, or session identity.
+pub(crate) fn usage_client(headers: &HeaderMap) -> String {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(client) =
+        usage_client_from_product(&user_agent).or_else(|| usage_client_after_sdk(&user_agent))
+    {
         return client.display_name().to_owned();
     }
 
