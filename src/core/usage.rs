@@ -191,8 +191,8 @@ pub(crate) struct TurnUsage {
     pub(crate) session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) session_display: Option<String>,
-    /// Authenticated gateway client (the API key's name) that sent the
-    /// request, so usage can be read per key as well as per provider.
+    /// Usage label inferred from the request's client/protocol headers.
+    /// This label does not establish the client's identity for authorization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) client: Option<String>,
     pub(crate) provider_id: String,

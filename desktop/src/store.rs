@@ -115,6 +115,7 @@ pub struct Store {
     /// Bumped after every change so pages reload their own data.
     pub revision: u64,
     background: bool,
+    preview: bool,
     /// A gateway already configured at launch may have opted out of login startup.
     gateway_configured_at_launch: Option<bool>,
     gateway_launch_pending: bool,
@@ -129,7 +130,13 @@ struct GlobalStore(Entity<Store>);
 impl Global for GlobalStore {}
 
 impl Store {
-    pub fn init(cli: Arc<Cli>, background: bool, update_relaunch: bool, cx: &mut App) {
+    pub fn init(
+        cli: Arc<Cli>,
+        background: bool,
+        update_relaunch: bool,
+        preview: bool,
+        cx: &mut App,
+    ) {
         let store = cx.new(|cx| {
             let poll = cx.spawn(async move |this, cx| {
                 loop {
@@ -152,12 +159,17 @@ impl Store {
                 next_change: 0,
                 revision: 0,
                 background,
+                preview,
                 gateway_configured_at_launch: None,
                 gateway_launch_pending: !update_relaunch,
                 gateway_update_after: update_relaunch.then(Instant::now),
                 _poll: poll,
             };
-            store.refresh_all(cx);
+            if preview {
+                store.refresh_status(cx);
+            } else {
+                store.refresh_all(cx);
+            }
             store
         });
         cx.set_global(GlobalStore(store));
@@ -181,6 +193,10 @@ impl Store {
 
     pub fn cli(&self) -> Arc<Cli> {
         self.cli.clone()
+    }
+
+    pub fn preview(&self) -> bool {
+        self.preview
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -226,6 +242,9 @@ impl Store {
     }
 
     fn reconcile_gateway_at_launch(&mut self, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
         let Some(status) = &self.service.value else {
             return;
         };
@@ -406,6 +425,9 @@ impl Store {
         change: Change,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, CliError>> {
+        if self.preview {
+            return Task::ready(Err(CliError::new(rust_i18n::t!("usage.preview_read_only"))));
+        }
         if change
             .args
             .first()

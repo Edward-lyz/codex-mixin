@@ -18,6 +18,7 @@ use crate::protocol::openai_events::{
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
 
+use super::cache_usage::usage_client;
 use super::responses::map_openai_responses_sse;
 use super::{ResponseStream, UpstreamRouting};
 
@@ -85,7 +86,7 @@ fn record_provider_stream_failure(
             catalog_slug,
             upstream_model_id,
             routing,
-            client: &executor.client_identity(headers),
+            client: &usage_client(headers),
             protocol,
             error: reason,
         });
@@ -620,7 +621,7 @@ async fn stream_anthropic_messages(
         catalog_slug,
         upstream_model_id,
         routing,
-        &executor.client_identity(headers),
+        &usage_client(headers),
         shape,
     );
     let upstream = observe_upstream_cache_usage(upstream, observation);
@@ -662,7 +663,7 @@ async fn stream_openai_chat(
         catalog_slug,
         upstream_model_id,
         routing,
-        &executor.client_identity(headers),
+        &usage_client(headers),
         CacheShape::from_openai_chat(&converted.request),
     );
     let upstream = executor
@@ -753,7 +754,7 @@ async fn stream_openai_responses(
         catalog_slug,
         upstream_model_id,
         routing,
-        &executor.client_identity(headers),
+        &usage_client(headers),
         CacheShape::from_openai_responses(body),
     );
     let request_body = std::mem::take(body);
@@ -1164,7 +1165,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         catalog_slug,
         upstream_model_id,
         routing,
-        &executor.client_identity(headers),
+        &usage_client(headers),
         CacheShape::from_gemini(request.get("request").unwrap_or(&request)),
     );
     let upstream = if resume {

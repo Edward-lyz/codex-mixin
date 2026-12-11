@@ -144,6 +144,27 @@ fn agent_logo(id: &str, cx: &App) -> AnyElement {
     }
 }
 
+pub(super) fn agent_icon(id: &str, cx: &App) -> AnyElement {
+    let Some(art) = artwork().get(id) else {
+        return Icon::new(IconName::Terminal)
+            .size_4()
+            .text_color(cx.theme().colors.muted_foreground)
+            .into_any_element();
+    };
+    let path = format!("agents/{}", art.file);
+    if art.template {
+        gpui_kit::svg()
+            .path(path)
+            .size_4()
+            .text_color(cx.theme().colors.foreground)
+            .into_any_element()
+    } else {
+        gpui_kit::img(SharedString::from(path))
+            .size_4()
+            .into_any_element()
+    }
+}
+
 pub struct AgentsPage {
     agents: Option<Vec<Agent>>,
     error: Option<SharedString>,

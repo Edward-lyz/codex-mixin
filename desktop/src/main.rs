@@ -45,14 +45,17 @@ fn main() {
     if updater::run_helper_if_requested() {
         return;
     }
-    updater::clean_up_after_update();
+    let preview = std::env::args_os().any(|arg| arg == "--usage-preview");
+    if !preview {
+        updater::clean_up_after_update();
+    }
     let update_relaunch = std::env::args_os().any(|arg| arg == updater::BACKGROUND_RELAUNCH_ARG);
     let background = update_relaunch || std::env::args_os().any(|arg| arg == "--background");
-    if startup::skip_launch(background) {
+    if !preview && startup::skip_launch(background) {
         return;
     }
     #[cfg(target_os = "macos")]
-    if !background {
+    if !preview && !background {
         startup::handoff_desktop_login();
     }
     #[cfg(target_os = "macos")]
@@ -77,7 +80,11 @@ fn main() {
         }
         // A tray app stays alive with every window closed and stays out
         // of the Dock until the console opens.
-        cx.set_quit_mode(QuitMode::Explicit);
+        cx.set_quit_mode(if preview {
+            QuitMode::LastWindowClosed
+        } else {
+            QuitMode::Explicit
+        });
         cx.set_activation_policy(ActivationPolicy::Accessory);
         console::init(cx);
         let cli = match cli::Cli::locate() {
@@ -88,7 +95,11 @@ fn main() {
                 return;
             }
         };
-        store::Store::init(cli, background, update_relaunch, cx);
+        store::Store::init(cli, background && !preview, update_relaunch, preview, cx);
+        if preview {
+            console::Console::open(Some(console::Page::Usage), cx);
+            return;
+        }
         updater::Updater::init(cx);
         tray::install(cx);
         if !background {

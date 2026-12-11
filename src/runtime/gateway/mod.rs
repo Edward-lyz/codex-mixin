@@ -19,7 +19,9 @@ pub(crate) use cache_shape::{
     CacheShape, CacheShapeTracker, FailedTurn, PrefixObservation, UpstreamCacheObserver,
     observe_upstream_cache_usage, record_provider_prefix,
 };
-pub(crate) use cache_usage::{DailyTokenUsage, ProviderTokenUsage, TokenUsageAggregator};
+pub(crate) use cache_usage::{
+    DailyTokenUsage, ProviderTokenUsage, TokenUsageAggregator, usage_client,
+};
 pub(crate) use compaction::prepare_compaction_replay;
 pub(crate) use context_loop::{FusionContextTurn, context_input, explicit_context_session};
 pub(crate) use executor::GatewayExecutor;

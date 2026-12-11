@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, BarChart};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -20,6 +21,7 @@ use gpui_kit::{
 use rust_i18n::t;
 use serde::Deserialize;
 
+use super::agents::agent_icon;
 use super::placeholder;
 use crate::model::UsageSeriesBucket;
 use crate::quota_card::{
@@ -28,7 +30,7 @@ use crate::quota_card::{
 use crate::store::{Store, query};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{Segmented, page_header, pill, status_dot};
+use crate::widgets::{Segmented, page_header, status_dot};
 
 const RANGES: [u64; 4] = [1, 7, 30, 90];
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -115,6 +117,10 @@ const TURN_LIMIT: usize = 200;
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(3);
 /// Turns of the selected session listed in the inspector.
 const SESSION_TURNS: usize = 8;
+const TURN_TIME_WIDTH: f32 = 76.0;
+const TURN_SOURCE_WIDTH: f32 = 82.0;
+const TURN_TOKEN_WIDTH: f32 = 56.0;
+const TURN_CACHE_WIDTH: f32 = 96.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UsageView {
@@ -145,6 +151,8 @@ struct Turn {
     #[serde(default)]
     cache_read_tokens: Option<u64>,
     #[serde(default)]
+    cache_hit_percent: Option<f64>,
+    #[serde(default)]
     ttft_ms: Option<f64>,
     #[serde(default)]
     output_tps: Option<f64>,
@@ -171,11 +179,28 @@ impl Turn {
             .into()
     }
 
-    fn agent(&self) -> SharedString {
-        self.client
-            .clone()
-            .unwrap_or_else(|| NO_VALUE.to_owned())
-            .into()
+    fn source(&self, cx: &App) -> impl IntoElement {
+        let client = self.client.as_deref();
+        let (label, icon) = match client {
+            None | Some("gateway") => (tr!("usage.turn.unknown_source"), div().into_any_element()),
+            Some(client) => (
+                client.to_owned().into(),
+                agent_icon(&client.to_ascii_lowercase().replace(' ', "-"), cx),
+            ),
+        };
+        h_flex()
+            .min_w_0()
+            .when(client.is_none_or(|name| name == "gateway"), |source| {
+                source.text_color(cx.theme().colors.muted_foreground)
+            })
+            .gap_1p5()
+            .child(div().flex_none().child(icon))
+            .child(div().truncate().child(label))
+    }
+
+    fn cache_hit(&self) -> String {
+        self.cache_hit_percent
+            .map_or_else(|| NO_VALUE.to_owned(), |percent| format!("{percent:.1}%"))
     }
 
     fn tokens(&self) -> Option<u64> {
@@ -202,9 +227,11 @@ impl Turn {
     fn matches(&self, query: &str) -> bool {
         query.is_empty()
             || [
+                self.session.as_str(),
                 self.session_display.as_deref().unwrap_or_default(),
                 self.client.as_deref().unwrap_or_default(),
                 self.catalog_slug.as_str(),
+                self.upstream_model_id.as_str(),
                 self.provider_id.as_str(),
             ]
             .iter()
@@ -286,7 +313,7 @@ pub fn compact_number(value: f64) -> String {
 }
 
 impl UsagePage {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(turns_first: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("usage.turn.search")));
         let search_subscription = cx.subscribe(&search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -354,7 +381,11 @@ impl UsagePage {
         })
         .detach();
         let mut page = Self {
-            view: UsageView::Overview,
+            view: if turns_first {
+                UsageView::Turns
+            } else {
+                UsageView::Overview
+            },
             range: 2,
             rows: None,
             rows_generation: 0,
@@ -383,10 +414,12 @@ impl UsagePage {
             search,
             _subscriptions: vec![search_subscription, store_subscription],
         };
-        page.reload(cx);
-        page.reload_traffic(cx);
-        page.reload_hourly_by_provider(cx);
-        page.refresh_quotas_if_due(cx);
+        if turns_first {
+            page.reload_turns(cx);
+        } else {
+            page.reload(cx);
+            page.refresh_quotas_if_due(cx);
+        }
         page
     }
 
@@ -408,6 +441,9 @@ impl UsagePage {
 
     fn refresh_all_quotas(&self, cx: &mut Context<Self>) {
         let store = Store::global(cx);
+        if store.read(cx).preview() {
+            return;
+        }
         let ids: Vec<String> = store
             .read(cx)
             .providers
@@ -567,6 +603,9 @@ impl UsagePage {
         self.view = view;
         if view == UsageView::Turns {
             self.reload_turns(cx);
+        } else if self.rows.is_none() && !self.loading {
+            self.reload(cx);
+            self.refresh_quotas_if_due(cx);
         }
         cx.notify();
     }
@@ -1409,7 +1448,7 @@ impl UsagePage {
 impl UsagePage {
     fn render_turns(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let Some(turns) = self.turns.clone() else {
+        let Some(turns) = self.turns.as_deref() else {
             return match self.turns_error.clone() {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
@@ -1435,20 +1474,13 @@ impl UsagePage {
             .filter(|turn| !self.failed_only || turn.failed())
             .filter(|turn| turn.matches(&query))
             .collect();
-        // Without a choice the newest turn is inspected; a chosen turn stays
-        // in the inspector while newer turns arrive above it.
-        let inspected = self
-            .selected_turn
-            .as_ref()
-            .and_then(|key| turns.iter().find(|turn| &turn.key() == key))
-            .or_else(|| visible.first().copied())
-            .cloned();
-        let inspected_key = inspected.as_ref().map(Turn::key);
+        let inspected_key = self.selected_turn.as_deref();
+        let page = cx.entity();
         let follow = self.follow;
         let toolbar = h_flex()
             .gap_2()
             .child(
-                div().w_64().child(
+                div().flex_1().min_w_0().max_w_72().child(
                     Input::new(&self.search)
                         .small()
                         .cleanable(true)
@@ -1476,31 +1508,32 @@ impl UsagePage {
                 )
             })
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(status_dot(if follow {
-                        colors.success
-                    } else {
-                        colors.muted_foreground
-                    }))
-                    .child(if follow {
-                        t!("usage.turn.following")
-                    } else {
-                        t!("usage.turn.paused")
-                    }),
-            )
-            .child(
                 Button::new("toggle-follow")
                     .ghost()
                     .small()
-                    .icon(if follow {
-                        IconName::Pause
-                    } else {
-                        IconName::Play
-                    })
-                    .label(if follow {
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(status_dot(if follow {
+                                colors.success
+                            } else {
+                                colors.muted_foreground
+                            }))
+                            .child(if follow {
+                                t!("usage.turn.following")
+                            } else {
+                                t!("usage.turn.paused")
+                            })
+                            .child(
+                                Icon::new(if follow {
+                                    IconName::Pause
+                                } else {
+                                    IconName::Play
+                                })
+                                .size_3(),
+                            ),
+                    )
+                    .tooltip(if follow {
                         t!("usage.turn.pause")
                     } else {
                         t!("usage.turn.resume")
@@ -1517,108 +1550,196 @@ impl UsagePage {
             div()
                 .text_xs()
                 .font_medium()
-                .text_color(colors.table_head_foreground)
+                .text_color(colors.muted_foreground)
                 .child(label)
         };
         let header = h_flex()
             .px_3()
-            .h_8()
-            .gap_3()
+            .h_9()
+            .gap_2()
+            .flex_none()
+            .bg(colors.muted.opacity(0.65))
             .border_b_1()
             .border_color(colors.border)
-            .child(head(tr!("usage.turn.column.time")).w_20())
-            .child(head(tr!("usage.turn.column.session")).flex_1())
-            .child(head(tr!("usage.turn.column.model")).w_40())
-            .child(head(tr!("usage.turn.column.status")).w_16())
-            .child(head(tr!("usage.turn.column.tokens")).w_16().text_right());
-        let rows =
-            visible.iter().map(|turn| {
-                let key = turn.key();
-                let selected = inspected_key.as_deref() == Some(key.as_str());
-                let fresh = self.fresh.contains(&key);
-                let status_color = if turn.failed() {
-                    colors.warning
-                } else {
-                    colors.success
-                };
-                let row =
-                    h_flex()
-                        .id(ElementId::Name(format!("turn-{key}").into()))
-                        .px_3()
-                        .h_11()
-                        .gap_3()
-                        .text_sm()
-                        .cursor_pointer()
-                        .border_b_1()
-                        .border_color(colors.border.opacity(0.5))
-                        .when(selected, |row| row.bg(colors.list_active))
-                        .when(!selected, |row| {
-                            row.hover(|style| style.bg(colors.list_hover))
+            .child(div().w_4().flex_none())
+            .child(
+                head(tr!("usage.turn.column.time"))
+                    .w(px(TURN_TIME_WIDTH))
+                    .flex_none(),
+            )
+            .child(
+                head(tr!("usage.turn.source"))
+                    .w(px(TURN_SOURCE_WIDTH))
+                    .flex_none(),
+            )
+            .child(head(tr!("usage.turn.column.session")).flex_1().min_w_0())
+            .child(head(tr!("usage.turn.column.model")).flex_1().min_w_0())
+            .child(
+                head(tr!("usage.turn.column.tokens"))
+                    .w(px(TURN_TOKEN_WIDTH))
+                    .flex_none()
+                    .text_right(),
+            )
+            .child(
+                head(tr!("usage.turn.cache_hit"))
+                    .w(px(TURN_CACHE_WIDTH))
+                    .flex_none()
+                    .text_right(),
+            )
+            .child(
+                head(tr!("usage.turn.column.status"))
+                    .w_12()
+                    .flex_none()
+                    .text_center(),
+            );
+        let visible_count = visible.len();
+        let rows = visible.iter().map(|turn| {
+            let key = turn.key();
+            let selected = inspected_key == Some(key.as_str());
+            let fresh = self.fresh.contains(&key) && !cx.reduce_motion();
+            let status_color = if turn.failed() {
+                colors.warning
+            } else {
+                colors.success
+            };
+            let row = h_flex()
+                .id(ElementId::Name(format!("turn-{key}").into()))
+                .px_3()
+                .h_11()
+                .gap_2()
+                .text_xs()
+                .cursor_pointer()
+                .border_b_1()
+                .border_color(colors.border.opacity(0.5))
+                .when(selected, |row| row.bg(colors.primary.opacity(0.08)))
+                .when(!selected, |row| {
+                    row.hover(|style| style.bg(colors.list_hover))
+                })
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |page, _, _, cx| {
+                        page.selected_turn =
+                            (page.selected_turn.as_ref() != Some(&key)).then(|| key.clone());
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div().w_4().flex_none().child(
+                        Icon::new(if selected {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
                         })
-                        .on_click(cx.listener({
-                            let key = key.clone();
-                            move |page, _, _, cx| {
-                                page.selected_turn = Some(key.clone());
-                                cx.notify();
-                            }
-                        }))
+                        .size_3()
+                        .text_color(if selected {
+                            colors.primary
+                        } else {
+                            colors.muted_foreground
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(TURN_TIME_WIDTH))
+                        .flex_none()
+                        .text_color(colors.muted_foreground)
+                        .child(turn.time()),
+                )
+                .child(
+                    div()
+                        .w(px(TURN_SOURCE_WIDTH))
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(turn.source(cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_medium()
+                        .truncate()
+                        .child(turn.title()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(turn.catalog_slug.clone()))
                         .child(
                             div()
-                                .w_20()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(turn.time()),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(turn.title()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .truncate()
-                                        .child(turn.agent()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_40()
-                                .text_xs()
                                 .truncate()
-                                .child(turn.catalog_slug.clone()),
-                        )
+                                .text_color(colors.muted_foreground)
+                                .child(turn.provider_id.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(TURN_TOKEN_WIDTH))
+                        .flex_none()
+                        .text_right()
+                        .child(turn.tokens().map_or_else(
+                            || NO_VALUE.to_owned(),
+                            |tokens| compact_number(tokens as f64),
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w(px(TURN_CACHE_WIDTH))
+                        .flex_none()
+                        .justify_end()
+                        .gap_2()
+                        .when_some(turn.cache_hit_percent, |cell, percent| {
+                            cell.child(
+                                div().flex_1().pl_2().child(
+                                    Progress::new(ElementId::Name(
+                                        format!("turn-cache-{key}").into(),
+                                    ))
+                                    .with_size(px(4.0))
+                                    .value(percent as f32)
+                                    .color(colors.primary)
+                                    .accessibility_label(tr!("usage.turn.cache_hit")),
+                                ),
+                            )
+                        })
                         .child(
-                            h_flex()
-                                .w_16()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(status_dot(status_color))
-                                .child(if turn.failed() {
-                                    t!("usage.turn.failed")
+                            div()
+                                .w_12()
+                                .flex_none()
+                                .text_right()
+                                .text_color(if turn.cache_hit_percent.is_some() {
+                                    colors.foreground
                                 } else {
-                                    t!("usage.turn.completed")
-                                }),
-                        )
-                        .child(div().w_16().text_right().text_xs().child(
-                            turn.tokens().map_or_else(
-                                || NO_VALUE.to_owned(),
-                                |tokens| compact_number(tokens as f64),
-                            ),
-                        ));
-                if fresh {
-                    row.with_animation(
-                        ElementId::Name(format!("turn-enter-{key}").into()),
-                        Animation::new(theme::ENTER_DURATION)
-                            .with_easing(theme::curve(theme::ENTER_CURVE)),
-                        |row, progress| row.opacity(progress).mt(px(-8.0 * (1.0 - progress))),
-                    )
-                    .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
-            });
+                                    colors.muted_foreground
+                                })
+                                .child(turn.cache_hit()),
+                        ),
+                )
+                .child(
+                    h_flex().w_12().flex_none().justify_center().child(
+                        Icon::new(if turn.failed() {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::Check
+                        })
+                        .size_3p5()
+                        .text_color(status_color),
+                    ),
+                );
+            let row = if fresh {
+                row.with_animation(
+                    ElementId::Name(format!("turn-enter-{key}").into()),
+                    Animation::new(theme::ENTER_DURATION)
+                        .with_easing(theme::curve(theme::ENTER_CURVE)),
+                    |row, progress| row.opacity(progress).mt(px(-8.0 * (1.0 - progress))),
+                )
+                .into_any_element()
+            } else {
+                row.into_any_element()
+            };
+            v_flex().child(row).when(selected, |row| {
+                row.child(self.render_inspector(turn, turns, &page, cx))
+            })
+        });
         let list = v_flex()
             .flex_1()
             .min_w_0()
@@ -1643,154 +1764,110 @@ impl UsagePage {
                         )
                     })
                     .children(rows),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(if visible_count == turns.len() {
+                        t!("usage.turn.count", count = visible_count)
+                    } else {
+                        t!(
+                            "usage.turn.result_count",
+                            visible = visible_count,
+                            total = turns.len()
+                        )
+                    }),
             );
-        let inspector = self.render_inspector(inspected.as_ref(), &turns, cx);
         v_flex()
             .mx_auto()
             .w_full()
-            .max_w(gpui_kit::rems(64.0))
+            .max_w(gpui_kit::rems(90.0))
             .h_full()
             .px_6()
             .pt_3()
             .pb_5()
             .gap_3()
             .child(toolbar)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .gap_4()
-                    .child(list.h_full())
-                    .child(inspector),
-            )
+            .child(list.min_h_0())
             .into_any_element()
     }
 
     fn render_inspector(
         &self,
-        turn: Option<&Turn>,
+        turn: &Turn,
         turns: &[Turn],
-        cx: &mut Context<Self>,
+        page: &Entity<Self>,
+        cx: &App,
     ) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let panel = v_flex()
-            .id("turn-inspector")
-            .w_72()
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .gap_4()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box);
-        let Some(turn) = turn else {
-            return panel.child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("usage.turn.none_selected")),
-            );
-        };
         let pair = |label: SharedString, value: String| {
-            h_flex()
-                .justify_between()
-                .gap_3()
-                .text_sm()
-                .child(div().text_color(colors.muted_foreground).child(label))
-                .child(div().truncate().child(value))
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(colors.muted_foreground)
+                        .child(label),
+                )
+                .child(div().text_sm().font_medium().truncate().child(value))
         };
         let optional = |value: Option<u64>| {
             value.map_or_else(|| NO_VALUE.to_owned(), |value| compact_number(value as f64))
         };
-        let session: Vec<&Turn> = turns
+        let same_session =
+            |other: &&Turn| other.session == turn.session && other.client == turn.client;
+        let session_count = turns.iter().filter(same_session).count();
+        let timeline = turns
             .iter()
-            .filter(|other| other.session == turn.session)
+            .filter(same_session)
             .take(SESSION_TURNS)
-            .collect();
-        let session_count = turns
-            .iter()
-            .filter(|other| other.session == turn.session)
-            .count();
-        let current = turn.key();
-        let timeline = session.into_iter().map(|other| {
-            let key = other.key();
-            let active = key == current;
-            h_flex()
-                .id(ElementId::Name(format!("session-turn-{key}").into()))
-                .gap_2p5()
-                .text_xs()
-                .cursor_pointer()
-                .on_click(cx.listener({
-                    let key = key.clone();
-                    move |page, _, _, cx| {
-                        page.selected_turn = Some(key.clone());
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .size_2()
-                        .flex_none()
-                        .rounded_full()
-                        .when(active, |dot| dot.bg(colors.primary))
-                        .when(!active, |dot| {
-                            dot.border_1().border_color(colors.muted_foreground)
-                        }),
-                )
-                .child(
-                    div()
-                        .w_16()
-                        .text_color(colors.muted_foreground)
-                        .child(other.time()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(active, |text| text.font_medium())
-                        .child(other.catalog_slug.clone()),
-                )
-                .child(div().child(optional(other.tokens())))
-        });
-        panel
+            .filter(|other| other.key() != turn.key())
+            .enumerate()
+            .map(|(index, other)| {
+                let key = other.key();
+                Button::new(("session-turn", index))
+                    .small()
+                    .ghost()
+                    .label(other.time())
+                    .tooltip(other.catalog_slug.clone())
+                    .on_click({
+                        let page = page.downgrade();
+                        move |_, _, cx| {
+                            let _ = page.update(cx, |page, cx| {
+                                page.selected_turn = Some(key.clone());
+                                cx.notify();
+                            });
+                        }
+                    })
+            });
+        v_flex()
+            .id("turn-inspector")
+            .w_full()
+            .pl_9()
+            .pr_4()
+            .py_3()
+            .gap_3()
+            .bg(colors.primary.opacity(0.035))
+            .border_b_1()
+            .border_color(colors.border)
             .child(
-                h_flex()
-                    .gap_2()
+                div()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(Icon::new(IconName::Activity).small())
-                    .child(t!("usage.turn.details")),
+                    .child(turn.catalog_slug.clone()),
             )
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(div().text_base().font_semibold().child(turn.title()))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(if turn.failed() {
-                                pill(t!("usage.turn.failed"), colors.warning)
-                            } else {
-                                pill(t!("usage.turn.completed"), colors.success)
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(turn.time()),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(pair(tr!("usage.turn.agent"), turn.agent().to_string()))
-                    .child(pair(tr!("usage.turn.provider"), turn.provider_id.clone()))
-                    .child(pair(tr!("usage.turn.model"), turn.catalog_slug.clone()))
+                h_flex()
+                    .gap_3()
                     .child(pair(
                         tr!("usage.turn.ttft"),
                         turn.ttft_ms
@@ -1824,21 +1901,21 @@ impl UsagePage {
                         .child(error),
                 )
             })
-            .child(
-                v_flex()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(colors.muted_foreground)
-                            .child(t!("usage.turn.session_requests", count = session_count)),
-                    )
-                    .children(timeline),
-            )
+            .when(session_count > 1, |panel| {
+                panel.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            div()
+                                .pr_2()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(t!("usage.turn.session_requests", count = session_count)),
+                        )
+                        .children(timeline),
+                )
+            })
     }
 }
 
@@ -1855,7 +1932,11 @@ impl Render for UsagePage {
                 h_flex()
                     .mx_auto()
                     .w_full()
-                    .max_w(gpui_kit::rems(64.0))
+                    .max_w(gpui_kit::rems(if view == UsageView::Turns {
+                        90.0
+                    } else {
+                        64.0
+                    }))
                     .px_6()
                     .pt_3()
                     .gap_3()

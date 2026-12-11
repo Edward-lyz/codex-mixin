@@ -5,6 +5,7 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures_util::StreamExt;
 
+use super::cache_usage::usage_client;
 use super::context_loop::ContextRun;
 use super::router::stable_session_routing;
 use super::{RequestPlan, UpstreamTarget};
@@ -793,7 +794,7 @@ impl GatewayExecutor {
             model,
             model,
             routing.as_ref(),
-            &self.client_identity(headers),
+            &usage_client(headers),
             CacheShape::from_openai_responses(body),
         ))
     }

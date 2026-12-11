@@ -282,6 +282,11 @@ impl Console {
 
     /// Shows the console, reusing the open window.
     pub fn open(page: Option<Page>, cx: &mut App) {
+        let page = if Store::global(cx).read(cx).preview() {
+            Some(Page::Usage)
+        } else {
+            page
+        };
         // The console is a regular window: it gets a Dock icon, Command-Tab
         // and the app menu with its shortcuts.
         cx.set_activation_policy(ActivationPolicy::Regular);
@@ -404,6 +409,9 @@ impl Console {
     }
 
     pub fn select(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != Page::Usage && Store::global(cx).read(cx).preview() {
+            return;
+        }
         if page != self.page {
             self.logo_spin += 1;
         }
@@ -433,8 +441,9 @@ impl Console {
                 None => self.plugins = Some(cx.new(|cx| PluginsPage::new(window, cx))),
             },
             Page::Usage => {
+                let turns_first = Store::global(cx).read(cx).preview();
                 self.usage
-                    .get_or_insert_with(|| cx.new(|cx| UsagePage::new(window, cx)));
+                    .get_or_insert_with(|| cx.new(|cx| UsagePage::new(turns_first, window, cx)));
             }
             Page::Context => {
                 self.context
@@ -462,11 +471,12 @@ impl Console {
             });
         }
         self.release_inactive(page, cx);
-        window.set_window_title(&format!(
-            "{} · {}",
-            t!("console.window_title"),
-            page.title()
-        ));
+        let title = if Store::global(cx).read(cx).preview() {
+            t!("usage.preview")
+        } else {
+            format!("{} \u{b7} {}", t!("console.window_title"), page.title()).into()
+        };
+        window.set_window_title(&title);
         cx.notify();
     }
 
@@ -559,6 +569,7 @@ impl Console {
             .bg(colors.sidebar_accent)
             .shadow_xs();
         let service = &Store::global(cx).read(cx).service;
+        let preview = Store::global(cx).read(cx).preview();
         let running = service
             .value
             .as_ref()
@@ -573,6 +584,7 @@ impl Console {
         let items = PAGES.iter().enumerate().map(|(index, page)| {
             let active = index == selected;
             let page = *page;
+            let available = !preview || page == Page::Usage;
             h_flex()
                 .id(SharedString::from(format!("console-nav-{index}")))
                 .relative()
@@ -581,25 +593,28 @@ impl Console {
                 .gap_2p5()
                 .rounded_md()
                 .text_sm()
-                .cursor_pointer()
+                .when(available, |item| item.cursor_pointer())
                 .text_color(if active {
                     colors.sidebar_accent_foreground
                 } else {
                     colors.sidebar_foreground
                 })
                 .when(active, |item| item.font_medium())
-                .when(!active, |item| {
+                .when(!active && available, |item| {
                     item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
                 })
+                .when(!available, |item| item.opacity(0.45))
                 .child(Icon::new(page.icon()).size_4().text_color(if active {
                     colors.sidebar_accent_foreground
                 } else {
                     colors.muted_foreground
                 }))
                 .child(page.title())
-                .on_click(
-                    cx.listener(move |console, _, window, cx| console.select(page, window, cx)),
-                )
+                .when(available, |item| {
+                    item.on_click(
+                        cx.listener(move |console, _, window, cx| console.select(page, window, cx)),
+                    )
+                })
         });
         let service = &Store::global(cx).read(cx).service;
         let status = service.value.as_ref();

@@ -1806,11 +1806,17 @@ usage.view_overview:
   en: "Overview"
   zh-CN: "用量概览"
 usage.view_turns:
-  en: "Turns"
-  zh-CN: "Turn 记录"
+  en: "Requests"
+  zh-CN: "请求记录"
+usage.preview:
+  en: "Codex Mixin · Usage Preview (Read Only)"
+  zh-CN: "Codex Mixin · 用量预览（只读）"
+usage.preview_read_only:
+  en: "Settings cannot be changed in the usage preview."
+  zh-CN: "用量预览中无法更改设置。"
 usage.turn.search:
-  en: "Search sessions or models"
-  zh-CN: "搜索会话或模型"
+  en: "Search session, source, or model"
+  zh-CN: "搜索会话、来源或模型"
 usage.turn.all:
   en: "All"
   zh-CN: "全部"
@@ -1833,8 +1839,8 @@ usage.turn.column.time:
   en: "Time"
   zh-CN: "时间"
 usage.turn.column.session:
-  en: "Session / Agent"
-  zh-CN: "会话 / Agent"
+  en: "Session"
+  zh-CN: "会话"
 usage.turn.column.model:
   en: "Model"
   zh-CN: "模型"
@@ -1850,12 +1856,12 @@ usage.turn.completed:
 usage.turn.failed:
   en: "Failed"
   zh-CN: "失败"
-usage.turn.details:
-  en: "Turn Details"
-  zh-CN: "Turn 详情"
-usage.turn.agent:
-  en: "Agent"
-  zh-CN: "Agent"
+usage.turn.source:
+  en: "Source"
+  zh-CN: "来源"
+usage.turn.unknown_source:
+  en: "Unknown"
+  zh-CN: "未识别"
 usage.turn.provider:
   en: "Provider"
   zh-CN: "服务商"
@@ -1877,6 +1883,15 @@ usage.turn.output:
 usage.turn.cache:
   en: "Cache Read"
   zh-CN: "缓存读取"
+usage.turn.cache_hit:
+  en: "Cache hit"
+  zh-CN: "缓存命中率"
+usage.turn.count:
+  en: "%{count} requests"
+  zh-CN: "%{count} 条请求"
+usage.turn.result_count:
+  en: "%{visible} / %{total} requests"
+  zh-CN: "%{visible} / %{total} 条请求"
 usage.turn.cost:
   en: "Cost"
   zh-CN: "费用"

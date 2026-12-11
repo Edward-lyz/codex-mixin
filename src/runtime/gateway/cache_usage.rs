@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::http::{HeaderMap, header};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::gateway_access::GatewayClient;
 use crate::provider::{ModelPrices, ProviderPreset};
 use crate::usage::{
     PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, UsageAggregateWrite, UsageSeriesBucket,
@@ -18,6 +20,76 @@ use crate::usage::{
 
 const MAX_RECORDED_TTFT_MICROS: u64 = 50_000_000;
 const MIN_RECORDED_OUTPUT_TOKENS: u64 = 100;
+
+const CODEX_PRODUCTS: &[&str] = &[
+    "codex",
+    "codex desktop",
+    "codex-app",
+    "codex-tui",
+    "codex_atlas",
+    "codex_chatgpt_desktop",
+    "codex_cli_rs",
+    "codex_exec",
+    "codex_vscode",
+    "acp-extension-codex",
+    "@agentclientprotocol/codex-acp",
+];
+
+/// Label new usage rows without credentials. Never use this hint for access
+/// control, routing, or session identity.
+pub(crate) fn usage_client(headers: &HeaderMap) -> String {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Compare full product names, including Codex Desktop and the scoped
+    // ACP adapter, without treating lookalike prefixes as the same client.
+    if CODEX_PRODUCTS.iter().any(|product| {
+        user_agent
+            .strip_prefix(product)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    }) {
+        return GatewayClient::Codex.display_name().to_owned();
+    }
+    let product = user_agent.split('/').next().unwrap_or_default().trim_end();
+    let client = match product {
+        "claude-cli" | "claude-code" => Some(GatewayClient::Claude),
+        "claude-desktop" | "claude desktop" => Some(GatewayClient::ClaudeDesktop),
+        "dsh" | "deepseek-harness" => Some(GatewayClient::Dsh),
+        "opencode" => Some(GatewayClient::OpenCode),
+        "pi" | "pi-coding-agent" => Some(GatewayClient::Pi),
+        "gemini-cli" | "geminicli" => Some(GatewayClient::framework("gemini")),
+        "hermes-agent" => Some(GatewayClient::framework("hermes")),
+        "mistermorph" => Some(GatewayClient::framework("morph")),
+        "cline" => Some(GatewayClient::framework("cline")),
+        "omp" => Some(GatewayClient::framework("omp")),
+        _ => None,
+    };
+    if let Some(client) = client {
+        return client.display_name().to_owned();
+    }
+
+    let originator = ["originator", "x-codex-originator"]
+        .into_iter()
+        .filter_map(|name| headers.get(name)?.to_str().ok())
+        .any(|value| {
+            CODEX_PRODUCTS
+                .iter()
+                .any(|product| value.trim().eq_ignore_ascii_case(product))
+        });
+    // Codex app-server may use its host's name instead of its own product name.
+    let codex_turn = ["x-codex-window-id", "x-codex-turn-metadata"]
+        .into_iter()
+        .filter_map(|name| headers.get(name)?.to_str().ok())
+        .any(|value| !value.trim().is_empty());
+    if originator || codex_turn {
+        GatewayClient::Codex.display_name().to_owned()
+    } else {
+        "gateway".to_owned()
+    }
+}
 
 /// Provider-level token and prompt cache counters observed on upstream
 /// responses, kept compact so the menu can visualize usage without retaining
