@@ -221,6 +221,10 @@ macOS、Windows 与 Linux 桌面应用共用同一套原生 GPUI 控制台，Web
   </tr>
 </table>
 
+在 **用量 → 请求记录** 勾选「包含本地会话」，即可读取本机 Codex、Claude Code 和 Antigravity CLI（`agy`）的历史 Token 用量，按 Agent 筛选，不需要接入或启动网关。桌面默认读取最近 7 个 UTC 自然日，点击刷新读取新记录。CLI 示例：`codex-mixin --no-tui usage --turns --include-local --agent agy --json`，可用 `--days` 扩大范围。
+
+这些日志按需只读；请求页标明「本地会话」，可确认重复时保留网关记录。不把本地用量写进网关账本、费用或订阅额度汇总。模型、耗时等以日志记录为准，缺失时显示空值。
+
 ---
 
 ## 供应商与 Agent

@@ -17,3 +17,5 @@ pub mod provider;
 pub mod reporting;
 pub mod routing;
 pub mod update;
+#[doc(hidden)]
+pub mod usage;

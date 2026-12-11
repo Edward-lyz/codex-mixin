@@ -12,6 +12,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
         "version": env!("CARGO_PKG_VERSION"),
         "default_account": default_account_view(),
         "provider_catalog": provider_catalog(),
+        "local_usage_agents": codex_mixin::application::usage::local_agents(),
         "paths": {
             "state": std::path::absolute(crate::cli::runtime::state_dir())?,
             "config": std::path::absolute(codex_mixin::config::stored_config_path())?,

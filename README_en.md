@@ -206,6 +206,10 @@ macOS, Windows, and Linux desktop apps share a unified native GPUI console with 
   </tr>
 </table>
 
+In **Usage → Requests**, select **Include local sessions** to see token usage recorded by Codex, Claude Code, and Antigravity CLI (`agy`). Filter by Agent without connecting it to the gateway or starting the gateway. The desktop reads the last seven UTC calendar days; click Refresh to read new records. In the CLI, run `codex-mixin --no-tui usage --turns --include-local --agent agy --json`; use `--days` for a wider range.
+
+Local logs are read on demand. Rows are marked **Local session**; when the same call can be matched to the gateway, its gateway record takes precedence. Local usage is not added to the gateway ledger, costs, or subscription quotas. Fields the log does not supply stay blank.
+
 ---
 
 ## Providers and Agents

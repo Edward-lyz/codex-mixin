@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use codex_mixin::application::usage::{OfflineTurnOptions, offline_turns};
 use codex_mixin::config::GatewayConfig;
 use serde::{Deserialize, Serialize};
 
@@ -197,8 +198,35 @@ pub(crate) async fn usage_turns(
     }
     let body = gateway_get("/v1/usage/turns", query.query().unwrap_or("")).await?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    print_turns(json_output, &rows)
+}
+
+pub(crate) async fn usage_offline_turns(
+    json_output: bool,
+    options: OfflineTurnOptions,
+) -> anyhow::Result<()> {
+    let report = tokio::task::spawn_blocking(move || {
+        serde_json::to_value(offline_turns(&state_dir(), options)?).map_err(anyhow::Error::from)
+    })
+    .await??;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if let Some(agents) = report["unreadable_agents"].as_array() {
+        for agent in agents.iter().filter_map(serde_json::Value::as_str) {
+            eprintln!("warning: some {agent} session logs could not be read");
+        }
+    }
+    let rows = report["turns"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid offline turns"))?;
+    print_turns(false, rows)
+}
+
+fn print_turns(json_output: bool, rows: &[serde_json::Value]) -> anyhow::Result<()> {
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(rows)?);
         return Ok(());
     }
     if rows.is_empty() {
@@ -206,7 +234,7 @@ pub(crate) async fn usage_turns(
         return Ok(());
     }
     for row in rows {
-        println!("{}", turn_line(&row));
+        println!("{}", turn_line(row));
     }
     Ok(())
 }
@@ -300,13 +328,24 @@ fn turn_line(row: &serde_json::Value) -> String {
     let cost = row["estimated_cost_usd"]
         .as_f64()
         .map_or(String::new(), |cost| format!(", est. {}", format_usd(cost)));
+    let source = if row["source"].as_str() == Some("local_session") {
+        format!(
+            "{} [local session]",
+            row["client"].as_str().unwrap_or("Agent")
+        )
+    } else {
+        text("provider_id")
+    };
     format!(
         "{} {}/{}{model}{failure}: input {}, cached {} ({cache}), output {}, reasoning {}{cost}",
         row["session_display"]
             .as_str()
             .unwrap_or_else(|| row["session"].as_str().unwrap_or("?")),
-        text("provider_id"),
-        text("upstream_model_id"),
+        source,
+        row["upstream_model_id"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .unwrap_or("-"),
         count("input_tokens"),
         count("cache_read_tokens"),
         count("output_tokens"),

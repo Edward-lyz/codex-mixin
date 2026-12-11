@@ -21,6 +21,8 @@ pub(crate) const MAX_TRACKED_TURNS: usize = 100_000;
 
 /// Largest page one turn query may return.
 pub(crate) const MAX_TURN_PAGE: usize = 5_000;
+pub(crate) const DEFAULT_TURN_LIMIT: usize = 200;
+pub(crate) const USAGE_LEDGER_FILENAME: &str = "usage.sqlite3";
 
 pub(crate) const PERSIST_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BATCH_COMMANDS: usize = 256;
@@ -294,7 +296,7 @@ pub(crate) fn latest_session_turn(
     session_id: &str,
 ) -> anyhow::Result<Option<SessionTurn>> {
     flush_usage_writer();
-    let path = state_dir.join("usage.sqlite3");
+    let path = state_dir.join(USAGE_LEDGER_FILENAME);
     if !path.is_file() {
         return Ok(None);
     }
@@ -393,6 +395,7 @@ pub(crate) struct TurnQuery {
     /// Exclusive upper bound on the reply time.
     pub(crate) until_ms: Option<u64>,
     pub(crate) provider_id: Option<String>,
+    pub(crate) client: Option<String>,
     pub(crate) limit: usize,
 }
 
@@ -752,6 +755,19 @@ fn query_series(
     Ok(merged.into_values().collect())
 }
 
+/// Reads the same ledger the gateway writes, without bootstrapping providers
+/// or requiring a running gateway. The offline CLI is the only caller.
+pub(crate) fn read_ledger_turns(
+    state_dir: &Path,
+    query: &TurnQuery,
+) -> anyhow::Result<Vec<TurnUsage>> {
+    let path = state_dir.join(USAGE_LEDGER_FILENAME);
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    query_turns(&path, query, None).context("read local gateway usage ledger")
+}
+
 fn query_turns(
     path: &Path,
     query: &TurnQuery,
@@ -794,6 +810,7 @@ fn query_turns(
          FROM token_usage_turns
          WHERE (?1 IS NULL OR at_ms >= ?1) AND (?2 IS NULL OR provider_id = ?2)
                AND (?3 IS NULL OR at_ms < ?3)
+               AND (?4 IS NULL OR {client_column} = ?4 COLLATE NOCASE)
          ORDER BY at_ms DESC, id DESC"
     ))?;
     let since = query
@@ -802,7 +819,7 @@ fn query_turns(
     let until = query
         .until_ms
         .map(|until| until.min(i64::MAX as u64) as i64);
-    let mut rows = statement.query(params![since, query.provider_id, until])?;
+    let mut rows = statement.query(params![since, query.provider_id, until, query.client])?;
     let mut turns = Vec::new();
     while turns.len() < query.limit {
         let Some(row) = rows.next()? else {

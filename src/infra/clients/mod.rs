@@ -9,6 +9,7 @@ pub mod codex;
 pub mod dsh;
 pub mod frameworks;
 pub mod grok;
+pub(crate) mod local_usage;
 pub mod opencode;
 pub mod pi;
 pub(crate) mod session_titles;

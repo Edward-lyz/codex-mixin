@@ -157,7 +157,7 @@ pub(super) async fn messages_body(
         .await;
     }
     let hash_key = routing.as_ref().map(|routing| routing.hash_key.clone());
-    let client = crate::gateway::usage_client(&headers);
+    let client = crate::gateway::usage_client(&headers, &state.config.gateway_client_keys);
     let shape = crate::gateway::CacheShape::from_anthropic(&request);
     let mut passthrough_body = if native_passthrough {
         let mut raw = std::mem::take(&mut body);

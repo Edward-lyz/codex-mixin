@@ -69,7 +69,7 @@ use providers::{
 use service::{init_tracing, logs, restart, start, stop};
 use status::{
     export_config, import_config, models, probe_web_search, quota, show_config, status, usage,
-    usage_daily, usage_series, usage_turns,
+    usage_daily, usage_offline_turns, usage_series, usage_turns,
 };
 
 fn progress_is_interactive() -> bool {
@@ -786,8 +786,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             limit,
             since_ms,
             until_ms,
+            include_local,
+            agent,
         } => {
-            if turns {
+            if include_local || agent.is_some() {
+                usage_offline_turns(
+                    json,
+                    codex_mixin::application::usage::OfflineTurnOptions {
+                        days,
+                        provider_id: provider,
+                        limit,
+                        since_ms,
+                        until_ms,
+                        include_local,
+                        agent,
+                    },
+                )
+                .await
+            } else if turns {
                 usage_turns(json, days, provider.as_deref(), limit, since_ms, until_ms).await
             } else if series {
                 usage_series(json, window.as_deref(), provider.as_deref(), by_provider).await

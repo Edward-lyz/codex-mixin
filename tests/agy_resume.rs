@@ -19,6 +19,7 @@ mod common;
 use common::Gateway;
 
 const MODEL: &str = "gemini-3.8-flash-high";
+const AGY_CLIENT_KEY: &str = "agy-client-fixture-key";
 static GATEWAY_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Minimal stream-json emitter: copies the resumed conversation database into
@@ -96,10 +97,14 @@ fn write_config_with_warmup(
     provider.selected_models = vec![MODEL.to_owned()];
     provider.models_refreshed_at_ms = Some(1);
     provider.cache_warmup = cache_warmup;
-    let config = codex_mixin::config::StoredGatewayConfig {
+    let mut config = codex_mixin::config::StoredGatewayConfig {
         providers: vec![provider],
         ..Default::default()
     };
+    config
+        .gateway_client_keys
+        .frameworks
+        .insert("agy".to_owned(), Some(AGY_CLIENT_KEY.to_owned()));
     let path = root.join("config.json");
     std::fs::write(
         &path,
@@ -327,6 +332,7 @@ async fn agy_resume_trajectory_carries_packaged_prompt() {
     let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(AGY_CLIENT_KEY)
         .header("thread-id", "agy-resume-thread")
         .json(&json!({
             "model": format!("{MODEL}-agy"),
@@ -351,6 +357,8 @@ async fn agy_resume_trajectory_carries_packaged_prompt() {
     let output = response.text().await.expect("read the turn");
     assert!(status.is_success(), "{status}: {output}");
     assert!(output.contains("AGY_RESUME_OK"), "{output}");
+    let ledger = get_json("/v1/usage/turns?limit=1", address).await;
+    assert_eq!(ledger[0]["client"], "agy", "{ledger}");
 
     let database = std::fs::read(capture.join("conversation.db"))
         .expect("the CLI must reopen the conversation database Mixin wrote");

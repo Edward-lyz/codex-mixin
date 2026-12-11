@@ -1,13 +1,14 @@
 //! Usage page: daily totals from `usage --daily`, compared with the period
 //! before, plus a per-model breakdown.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike as _, Timelike as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, BarChart};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
@@ -22,15 +23,16 @@ use rust_i18n::t;
 use serde::Deserialize;
 
 use super::agents::agent_icon;
+use super::connection::choice_button;
 use super::placeholder;
-use crate::model::UsageSeriesBucket;
+use crate::model::{LocalUsageAgent, UsageSeriesBucket};
 use crate::quota_card::{
     MiniActivityBar, ProviderMiniSeries, ProviderSpendSummary, QuotaCardDensity, render_quota_card,
 };
 use crate::store::{Store, query};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{Segmented, page_header, status_dot};
+use crate::widgets::{Segmented, help_tip, page_header, status_dot};
 
 const RANGES: [u64; 4] = [1, 7, 30, 90];
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -118,7 +120,7 @@ const FOLLOW_INTERVAL: Duration = Duration::from_secs(3);
 /// Turns of the selected session listed in the inspector.
 const SESSION_TURNS: usize = 8;
 const TURN_TIME_WIDTH: f32 = 76.0;
-const TURN_SOURCE_WIDTH: f32 = 82.0;
+const TURN_AGENT_WIDTH: f32 = 112.0;
 const TURN_TOKEN_WIDTH: f32 = 56.0;
 const TURN_CACHE_WIDTH: f32 = 96.0;
 
@@ -137,6 +139,10 @@ struct Turn {
     session_display: Option<String>,
     #[serde(default)]
     client: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    local_call_id: Option<String>,
     provider_id: String,
     catalog_slug: String,
     #[serde(default)]
@@ -151,6 +157,8 @@ struct Turn {
     #[serde(default)]
     cache_read_tokens: Option<u64>,
     #[serde(default)]
+    cache_creation_tokens: Option<u64>,
+    #[serde(default)]
     cache_hit_percent: Option<f64>,
     #[serde(default)]
     ttft_ms: Option<f64>,
@@ -160,8 +168,21 @@ struct Turn {
     estimated_cost_usd: Option<f64>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TurnList {
+    Gateway(Vec<Turn>),
+    Offline {
+        turns: Vec<Turn>,
+        unreadable_agents: Vec<String>,
+    },
+}
+
 impl Turn {
     fn key(&self) -> String {
+        if let Some(id) = &self.local_call_id {
+            return id.clone();
+        }
         format!(
             "{}-{}-{}-{}-{}",
             self.at_ms, self.session, self.provider_id, self.upstream_model_id, self.catalog_slug
@@ -172,20 +193,39 @@ impl Turn {
         self.status == "failed"
     }
 
+    fn is_local(&self) -> bool {
+        self.source.as_deref() == Some("local_session")
+    }
+
     fn title(&self) -> SharedString {
         self.session_display
             .clone()
-            .unwrap_or_else(|| self.session.clone())
-            .into()
+            .map(SharedString::from)
+            .unwrap_or_else(|| {
+                if self.is_local() {
+                    tr!("usage.turn.local_title", id = self.session)
+                } else {
+                    self.session.clone().into()
+                }
+            })
     }
 
-    fn source(&self, cx: &App) -> impl IntoElement {
+    fn render_agent(&self, local_agents: &[LocalUsageAgent], cx: &App) -> impl IntoElement {
         let client = self.client.as_deref();
         let (label, icon) = match client {
             None | Some("gateway") => (tr!("usage.turn.unknown_source"), div().into_any_element()),
             Some(client) => (
-                client.to_owned().into(),
-                agent_icon(&client.to_ascii_lowercase().replace(' ', "-"), cx),
+                agent_label(client),
+                agent_icon(
+                    &local_agents
+                        .iter()
+                        .find(|agent| agent.client == client)
+                        .map_or_else(
+                            || client.to_ascii_lowercase().replace(' ', "-"),
+                            |agent| agent.id.clone(),
+                        ),
+                    cx,
+                ),
             ),
         };
         h_flex()
@@ -204,10 +244,15 @@ impl Turn {
     }
 
     fn tokens(&self) -> Option<u64> {
-        match (self.input_tokens, self.output_tokens) {
-            (None, None) => None,
-            (input, output) => Some(input.unwrap_or_default() + output.unwrap_or_default()),
-        }
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add)
     }
 
     /// Clock time for today's turns, date and time for older ones.
@@ -237,6 +282,27 @@ impl Turn {
             .iter()
             .any(|field| field.to_lowercase().contains(query))
     }
+}
+
+fn agent_label(client: &str) -> SharedString {
+    match client {
+        "Claude" => "Claude Code".into(),
+        "agy" => "Antigravity CLI".into(),
+        _ => client.to_owned().into(),
+    }
+}
+
+fn local_usage_agents(cx: &App) -> &[LocalUsageAgent] {
+    let store = Store::global(cx);
+    let store = store.read(cx);
+    if store.preview() {
+        return &[];
+    }
+    store
+        .interface
+        .value
+        .as_ref()
+        .map_or(&[], |interface| interface.local_usage_agents.as_slice())
 }
 
 #[derive(Clone)]
@@ -274,7 +340,12 @@ pub struct UsagePage {
     show_all_providers: bool,
     turns: Option<Vec<Turn>>,
     turns_error: Option<SharedString>,
+    unreadable_agents: Vec<String>,
     turns_loading: bool,
+    turns_generation: u64,
+    include_local: bool,
+    agent_filter: Option<String>,
+    known_agents: BTreeSet<String>,
     /// Whether the console shows this page; the Turn view only polls then.
     active: bool,
     /// Whether the Turn view reads new turns as they are recorded.
@@ -330,7 +401,11 @@ impl UsagePage {
             loop {
                 cx.background_executor().timer(FOLLOW_INTERVAL).await;
                 let polled = page.update(cx, |page, cx| {
-                    if page.active && page.follow && page.view == UsageView::Turns {
+                    if page.active
+                        && page.follow
+                        && !page.include_local
+                        && page.view == UsageView::Turns
+                    {
                         page.reload_turns(cx);
                     }
                 });
@@ -404,7 +479,12 @@ impl UsagePage {
             show_all_providers: false,
             turns: None,
             turns_error: None,
+            unreadable_agents: Vec::new(),
             turns_loading: false,
+            turns_generation: 0,
+            include_local: false,
+            agent_filter: None,
+            known_agents: BTreeSet::new(),
             active: true,
             follow: true,
             last_quota_refresh: None,
@@ -557,22 +637,43 @@ impl UsagePage {
             return;
         }
         self.turns_loading = true;
-        let task = query::<Vec<Turn>>(
-            vec![
-                "usage".into(),
-                "--turns".into(),
-                "--json".into(),
-                "--limit".into(),
-                TURN_LIMIT.to_string(),
-            ],
-            cx,
-        );
+        let generation = self.turns_generation;
+        let mut args = vec![
+            "usage".into(),
+            "--turns".into(),
+            "--json".into(),
+            "--limit".into(),
+            TURN_LIMIT.to_string(),
+        ];
+        if !local_usage_agents(cx).is_empty() {
+            if self.include_local {
+                args.push("--include-local".into());
+            }
+            if let Some(agent) = &self.agent_filter {
+                args.push(format!("--agent={agent}"));
+            }
+        }
+        let task = query::<TurnList>(args, cx);
+        cx.notify();
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
                 page.turns_loading = false;
+                if generation != page.turns_generation {
+                    if page.active && page.view == UsageView::Turns {
+                        page.reload_turns(cx);
+                    }
+                    return;
+                }
                 match result {
-                    Ok(turns) => {
+                    Ok(list) => {
+                        let (turns, unreadable_agents) = match list {
+                            TurnList::Gateway(turns) => (turns, Vec::new()),
+                            TurnList::Offline {
+                                turns,
+                                unreadable_agents,
+                            } => (turns, unreadable_agents),
+                        };
                         // The first read has nothing to compare with, so
                         // only later reads mark turns as new.
                         page.fresh = match &page.turns {
@@ -587,8 +688,15 @@ impl UsagePage {
                             }
                             None => HashSet::new(),
                         };
+                        page.known_agents.extend(
+                            turns
+                                .iter()
+                                .filter_map(|turn| turn.client.clone())
+                                .filter(|name| name != "gateway"),
+                        );
                         page.turns = Some(turns);
                         page.turns_error = None;
+                        page.unreadable_agents = unreadable_agents;
                     }
                     Err(error) => page.turns_error = Some(error.message.into()),
                 }
@@ -597,6 +705,18 @@ impl UsagePage {
             .ok();
         })
         .detach();
+    }
+
+    fn change_turn_scope(&mut self, cx: &mut Context<Self>) {
+        // Let the active CLI query finish before starting a new one. A stale
+        // result cannot replace the selected Agent/source or stack log scans.
+        self.turns_generation = self.turns_generation.wrapping_add(1);
+        self.turns = None;
+        self.turns_error = None;
+        self.unreadable_agents.clear();
+        self.selected_turn = None;
+        self.reload_turns(cx);
+        cx.notify();
     }
 
     fn show(&mut self, view: UsageView, cx: &mut Context<Self>) {
@@ -1446,10 +1566,142 @@ impl UsagePage {
 }
 
 impl UsagePage {
+    fn render_turn_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let local_agents = local_usage_agents(cx);
+        let supports_local = !local_agents.is_empty();
+        let mut agents = self.known_agents.clone();
+        agents.extend(local_agents.iter().map(|agent| agent.client.clone()));
+        let options: Vec<_> = agents
+            .into_iter()
+            .map(|client| {
+                let label = agent_label(&client);
+                (client, label)
+            })
+            .collect();
+        let follow = self.follow;
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .flex_none()
+            .child(
+                div().flex_1().min_w_24().max_w_72().child(
+                    Input::new(&self.search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small()),
+                ),
+            )
+            .child(
+                Segmented::new("turn-filter")
+                    .items([tr!("usage.turn.all"), tr!("usage.turn.failed_only")])
+                    .selected(usize::from(self.failed_only))
+                    .on_change(cx.listener(|page, index: &usize, _, cx| {
+                        page.failed_only = *index == 1;
+                        cx.notify();
+                    })),
+            )
+            .when(!options.is_empty(), |toolbar| {
+                let page = cx.weak_entity();
+                toolbar.child(choice_button(
+                    "turn-agent",
+                    self.agent_filter.clone(),
+                    Some(tr!("usage.turn.all_agents")),
+                    options,
+                    move |agent, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            if page.agent_filter != agent {
+                                page.agent_filter = agent;
+                                page.change_turn_scope(cx);
+                            }
+                        });
+                    },
+                ))
+            })
+            .child(div().flex_1())
+            .when(supports_local, |toolbar| {
+                let page = cx.weak_entity();
+                toolbar.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("include-local-turns")
+                                .label(tr!("usage.turn.include_local"))
+                                .checked(self.include_local)
+                                .on_change(move |checked, _, cx| {
+                                    let _ = page.update(cx, |page, cx| {
+                                        page.include_local = *checked;
+                                        page.change_turn_scope(cx);
+                                    });
+                                }),
+                        )
+                        .child(help_tip(
+                            "usage-local-detail",
+                            tr!("usage.turn.local_detail"),
+                            cx,
+                        )),
+                )
+            })
+            .when(self.include_local, |toolbar| {
+                toolbar.child(
+                    Button::new("refresh-local-turns")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .tooltip(tr!("usage.turn.refresh"))
+                        .loading(self.turns_loading)
+                        .on_click(cx.listener(|page, _, _, cx| page.reload_turns(cx))),
+                )
+            })
+            .when(!self.include_local, |toolbar| {
+                toolbar.child(
+                    Button::new("toggle-follow")
+                        .ghost()
+                        .small()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(status_dot(if follow {
+                                    colors.success
+                                } else {
+                                    colors.muted_foreground
+                                }))
+                                .child(if follow {
+                                    t!("usage.turn.following")
+                                } else {
+                                    t!("usage.turn.paused")
+                                })
+                                .child(
+                                    Icon::new(if follow {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .size_3(),
+                                ),
+                        )
+                        .tooltip(if follow {
+                            t!("usage.turn.pause")
+                        } else {
+                            t!("usage.turn.resume")
+                        })
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.follow = !page.follow;
+                            if page.follow {
+                                page.reload_turns(cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_turns(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
+        let toolbar = self.render_turn_toolbar(cx);
         let Some(turns) = self.turns.as_deref() else {
-            return match self.turns_error.clone() {
+            let message = match self.turns_error.clone() {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
                     t!("usage.turn.load_failed"),
@@ -1467,85 +1719,30 @@ impl UsagePage {
                 )
                 .into_any_element(),
             };
+            return v_flex()
+                .size_full()
+                .px_6()
+                .pt_3()
+                .child(toolbar)
+                .child(div().flex_1().min_h_0().child(message))
+                .into_any_element();
         };
         let query = self.search.read(cx).value().trim().to_lowercase();
         let visible: Vec<&Turn> = turns
             .iter()
             .filter(|turn| !self.failed_only || turn.failed())
+            .filter(|turn| {
+                self.agent_filter.as_deref().is_none_or(|agent| {
+                    turn.client
+                        .as_deref()
+                        .is_some_and(|client| client.eq_ignore_ascii_case(agent))
+                })
+            })
             .filter(|turn| turn.matches(&query))
             .collect();
         let inspected_key = self.selected_turn.as_deref();
         let page = cx.entity();
-        let follow = self.follow;
-        let toolbar = h_flex()
-            .gap_2()
-            .child(
-                div().flex_1().min_w_0().max_w_72().child(
-                    Input::new(&self.search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).small()),
-                ),
-            )
-            .child(
-                Segmented::new("turn-filter")
-                    .items([tr!("usage.turn.all"), tr!("usage.turn.failed_only")])
-                    .selected(usize::from(self.failed_only))
-                    .on_change(cx.listener(|page, index: &usize, _, cx| {
-                        page.failed_only = *index == 1;
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1())
-            .when_some(self.turns_error.clone(), |toolbar, error| {
-                toolbar.child(
-                    div()
-                        .max_w_64()
-                        .text_xs()
-                        .text_color(colors.warning)
-                        .truncate()
-                        .child(error),
-                )
-            })
-            .child(
-                Button::new("toggle-follow")
-                    .ghost()
-                    .small()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(status_dot(if follow {
-                                colors.success
-                            } else {
-                                colors.muted_foreground
-                            }))
-                            .child(if follow {
-                                t!("usage.turn.following")
-                            } else {
-                                t!("usage.turn.paused")
-                            })
-                            .child(
-                                Icon::new(if follow {
-                                    IconName::Pause
-                                } else {
-                                    IconName::Play
-                                })
-                                .size_3(),
-                            ),
-                    )
-                    .tooltip(if follow {
-                        t!("usage.turn.pause")
-                    } else {
-                        t!("usage.turn.resume")
-                    })
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.follow = !page.follow;
-                        if page.follow {
-                            page.reload_turns(cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+        let local_agents = local_usage_agents(cx);
         let head = |label: SharedString| {
             div()
                 .text_xs()
@@ -1568,8 +1765,8 @@ impl UsagePage {
                     .flex_none(),
             )
             .child(
-                head(tr!("usage.turn.source"))
-                    .w(px(TURN_SOURCE_WIDTH))
+                head(tr!("usage.turn.agent"))
+                    .w(px(TURN_AGENT_WIDTH))
                     .flex_none(),
             )
             .child(head(tr!("usage.turn.column.session")).flex_1().min_w_0())
@@ -1647,10 +1844,10 @@ impl UsagePage {
                 )
                 .child(
                     div()
-                        .w(px(TURN_SOURCE_WIDTH))
+                        .w(px(TURN_AGENT_WIDTH))
                         .flex_none()
                         .overflow_hidden()
-                        .child(turn.source(cx)),
+                        .child(turn.render_agent(local_agents, cx)),
                 )
                 .child(
                     div()
@@ -1664,12 +1861,24 @@ impl UsagePage {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(turn.catalog_slug.clone()))
+                        .child(div().truncate().child(if turn.catalog_slug.is_empty() {
+                            NO_VALUE.to_owned()
+                        } else {
+                            turn.catalog_slug.clone()
+                        }))
                         .child(
                             div()
                                 .truncate()
-                                .text_color(colors.muted_foreground)
-                                .child(turn.provider_id.clone()),
+                                .text_color(if turn.is_local() {
+                                    colors.primary
+                                } else {
+                                    colors.muted_foreground
+                                })
+                                .child(if turn.is_local() {
+                                    tr!("usage.turn.local_session")
+                                } else {
+                                    turn.provider_id.clone().into()
+                                }),
                         ),
                 )
                 .child(
@@ -1794,6 +2003,29 @@ impl UsagePage {
             .pb_5()
             .gap_3()
             .child(toolbar)
+            .when(!self.unreadable_agents.is_empty(), |view| {
+                let agents = self
+                    .unreadable_agents
+                    .iter()
+                    .map(|agent| agent_label(agent).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                view.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.warning)
+                        .child(tr!("usage.turn.local_unreadable", agents = agents)),
+                )
+            })
+            .when_some(self.turns_error.clone(), |view, error| {
+                view.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.warning)
+                        .truncate()
+                        .child(error),
+                )
+            })
             .child(list.min_h_0())
             .into_any_element()
     }

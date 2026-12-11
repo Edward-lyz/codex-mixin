@@ -794,7 +794,7 @@ impl GatewayExecutor {
             model,
             model,
             routing.as_ref(),
-            &usage_client(headers),
+            &usage_client(headers, &self.config.gateway_client_keys),
             CacheShape::from_openai_responses(body),
         ))
     }

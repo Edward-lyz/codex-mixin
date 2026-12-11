@@ -1815,8 +1815,8 @@ usage.preview_read_only:
   en: "Settings cannot be changed in the usage preview."
   zh-CN: "用量预览中无法更改设置。"
 usage.turn.search:
-  en: "Search session, source, or model"
-  zh-CN: "搜索会话、来源或模型"
+  en: "Search session, Agent, or model"
+  zh-CN: "搜索会话、Agent 或模型"
 usage.turn.all:
   en: "All"
   zh-CN: "全部"
@@ -1856,9 +1856,30 @@ usage.turn.completed:
 usage.turn.failed:
   en: "Failed"
   zh-CN: "失败"
-usage.turn.source:
-  en: "Source"
-  zh-CN: "来源"
+usage.turn.agent:
+  en: "Agent"
+  zh-CN: "Agent"
+usage.turn.all_agents:
+  en: "All Agents"
+  zh-CN: "全部 Agent"
+usage.turn.include_local:
+  en: "Include local sessions"
+  zh-CN: "包含本地会话"
+usage.turn.local_session:
+  en: "Local session"
+  zh-CN: "本地会话"
+usage.turn.local_title:
+  en: "Session · %{id}"
+  zh-CN: "会话 · %{id}"
+usage.turn.local_unreadable:
+  en: "Some local logs could not be read: %{agents}."
+  zh-CN: "部分本地日志无法读取：%{agents}。"
+usage.turn.local_detail:
+  en: "Read the last seven UTC days of local usage from Codex, Claude Code, and Antigravity CLI. Refresh manually to read new records."
+  zh-CN: "读取 Codex、Claude Code、Antigravity CLI 最近 7 个 UTC 自然日的本地用量。点击刷新读取新记录。"
+usage.turn.refresh:
+  en: "Refresh request usage"
+  zh-CN: "刷新请求用量"
 usage.turn.unknown_source:
   en: "Unknown"
   zh-CN: "未识别"
@@ -1875,8 +1896,8 @@ usage.turn.speed:
   en: "Output Speed"
   zh-CN: "输出速度"
 usage.turn.input:
-  en: "Input"
-  zh-CN: "输入"
+  en: "Uncached input"
+  zh-CN: "未缓存输入"
 usage.turn.output:
   en: "Output"
   zh-CN: "输出"

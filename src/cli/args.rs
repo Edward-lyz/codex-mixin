@@ -176,7 +176,7 @@ pub(super) enum Command {
         #[arg(long)]
         provider: Option<String>,
     },
-    #[command(hide = true)]
+    /// Inspect request usage from the gateway or native Agent sessions.
     Usage {
         #[arg(long)]
         json: bool,
@@ -209,6 +209,13 @@ pub(super) enum Command {
         /// Only include turns before this Unix time in milliseconds (requires --turns).
         #[arg(long, requires = "turns")]
         until_ms: Option<u64>,
+        /// Also read native Codex, Claude Code and Antigravity CLI logs on this
+        /// machine. Without a date range, reads the last seven UTC days.
+        #[arg(long, requires = "turns", conflicts_with = "provider")]
+        include_local: bool,
+        /// Exact Agent label (case-insensitive) or local reader ID (agy, claude, codex).
+        #[arg(long, requires = "turns")]
+        agent: Option<String>,
     },
     /// Back up, restore, or inspect the Codex Mixin configuration.
     Config {

@@ -556,9 +556,6 @@ async fn token_usage_daily(
     Ok(Json(state.cache_shapes.usage_daily(days)?))
 }
 
-/// Default and maximum page size for the per-turn ledger.
-const DEFAULT_TURN_LIMIT: usize = 200;
-
 #[derive(Deserialize)]
 struct TurnUsageQuery {
     days: Option<u64>,
@@ -574,7 +571,7 @@ async fn token_usage_turns(
     Query(query): Query<TurnUsageQuery>,
 ) -> Result<Json<Vec<crate::usage::TurnUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let limit = query.limit.unwrap_or(DEFAULT_TURN_LIMIT);
+    let limit = query.limit.unwrap_or(crate::usage::DEFAULT_TURN_LIMIT);
     if limit == 0 || limit > crate::usage::MAX_TURN_PAGE {
         return Err(GatewayError::BadRequest(format!(
             "usage turn limit must be between 1 and {}",
@@ -599,6 +596,7 @@ async fn token_usage_turns(
             since_ms,
             until_ms: query.until_ms,
             provider_id: query.provider,
+            client: None,
             limit,
         })
     })

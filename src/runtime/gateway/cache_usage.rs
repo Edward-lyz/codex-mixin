@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::gateway_access::GatewayClient;
+use crate::gateway_access::{GatewayClient, GatewayClientKeys};
 use crate::provider::{ModelPrices, ProviderPreset};
 use crate::usage::{
     PERSIST_BUSY_TIMEOUT, TurnLedger, TurnQuery, TurnUsage, UsageAggregateWrite, UsageSeriesBucket,
@@ -122,9 +122,17 @@ fn usage_client_after_sdk(user_agent: &str) -> Option<GatewayClient> {
     None
 }
 
-/// Label new usage rows without credentials. Never use this hint for access
-/// control, routing, or session identity.
-pub(crate) fn usage_client(headers: &HeaderMap) -> String {
+/// Label new usage rows. Never use this label for access control, routing, or
+/// session identity, and never put a credential on the ledger.
+pub(crate) fn usage_client(headers: &HeaderMap, keys: &GatewayClientKeys) -> String {
+    // The managed launcher supplies a dedicated key, so we can identify AGY
+    // even when its User-Agent only identifies a generic SDK.
+    if keys.frameworks.contains_key("agy")
+        && let Some(GatewayClient::Framework(id)) = keys.authenticate(headers)
+        && id == "agy"
+    {
+        return id.into_owned();
+    }
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -469,7 +477,7 @@ impl TokenUsageAggregator {
     pub(crate) fn try_from_default_path() -> anyhow::Result<Self> {
         let path = crate::config::stored_config_path()
             .parent()
-            .map(|parent| parent.join("usage.sqlite3"));
+            .map(|parent| parent.join(crate::usage::USAGE_LEDGER_FILENAME));
         let prices = crate::provider::LivePrices::load();
         let state = match path.as_deref() {
             Some(path) if path.exists() => load_persisted_usage(path)?,
@@ -573,33 +581,7 @@ impl TokenUsageAggregator {
                 turn.cache_hit_percent = None;
             }
         }
-        let wanted: HashSet<String> = turns.iter().map(|turn| turn.session.clone()).collect();
-        let mut titles = HashMap::new();
-        if !wanted.is_empty() {
-            for client in crate::clients::session_titles::TITLE_CLIENTS {
-                crate::clients::session_titles::visit_titles(
-                    client,
-                    |id| wanted.contains(&crate::usage::session_tag(id)),
-                    |id, title| {
-                        let tag = crate::usage::session_tag(&id);
-                        // Legacy tags are 32-bit hashes and omit the client.
-                        // A collision must never name the wrong conversation.
-                        titles
-                            .entry(tag)
-                            .and_modify(|title| *title = None)
-                            .or_insert(Some(title));
-                    },
-                );
-            }
-        }
-        let anonymous = crate::usage::session_tag(crate::usage::ANONYMOUS_SESSION);
-        for turn in &mut turns {
-            turn.session_display = if turn.session == anonymous {
-                Some(crate::usage::ANONYMOUS_SESSION_LABEL.to_owned())
-            } else {
-                titles.get(&turn.session).cloned().flatten()
-            };
-        }
+        crate::clients::session_titles::fill_gateway_titles(&mut turns);
         turns
     }
 

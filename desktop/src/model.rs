@@ -232,6 +232,14 @@ pub struct ProviderModel {
 pub struct Interface {
     pub paths: InterfacePaths,
     pub provider_catalog: ProviderCatalog,
+    #[serde(default)]
+    pub local_usage_agents: Vec<LocalUsageAgent>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LocalUsageAgent {
+    pub id: String,
+    pub client: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

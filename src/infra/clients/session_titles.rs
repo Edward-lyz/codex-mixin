@@ -1,6 +1,6 @@
 //! Optional read-only names. A missing client store must not hide usage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::gateway_access::GatewayClient;
+use crate::usage::{ANONYMOUS_SESSION, ANONYMOUS_SESSION_LABEL, TurnUsage, session_tag};
 
 pub(crate) const TITLE_CLIENTS: [GatewayClient; 3] = [
     GatewayClient::Codex,
@@ -18,6 +19,36 @@ pub(crate) const TITLE_CLIENTS: [GatewayClient; 3] = [
 const METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const TRANSCRIPT_EDGE_BYTES: u64 = 128 * 1024;
 const PREVIEW_CHARS: usize = 120;
+
+pub(crate) fn fill_gateway_titles(turns: &mut [TurnUsage]) {
+    if turns.is_empty() {
+        return;
+    }
+    let wanted: HashSet<&str> = turns.iter().map(|turn| turn.session.as_str()).collect();
+    let mut titles = HashMap::new();
+    for client in TITLE_CLIENTS {
+        visit_titles(
+            client,
+            |id| wanted.contains(session_tag(id).as_str()),
+            |id, title| {
+                // Legacy tags are 32-bit hashes and omit the client.
+                // A collision must never name the wrong conversation.
+                titles
+                    .entry(session_tag(&id))
+                    .and_modify(|title| *title = None)
+                    .or_insert(Some(title));
+            },
+        );
+    }
+    let anonymous = session_tag(ANONYMOUS_SESSION);
+    for turn in turns {
+        turn.session_display = if turn.session == anonymous {
+            Some(ANONYMOUS_SESSION_LABEL.to_owned())
+        } else {
+            titles.get(&turn.session).cloned().flatten()
+        };
+    }
+}
 
 pub(crate) fn visit_titles(
     client: GatewayClient,
