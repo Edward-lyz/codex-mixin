@@ -1,7 +1,7 @@
 //! Offline request lists for the CLI and desktop. Local calls are never
 //! imported into the gateway ledger, aggregates, or HTTP usage endpoints.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::ensure;
@@ -183,18 +183,20 @@ fn remove_gateway_duplicates(
     // hide a local call if its gateway copy is outside the selected dates.
     let start = first.at_ms.saturating_sub(SAME_SESSION_WINDOW_MS);
     let end = last.at_ms.saturating_add(SAME_SESSION_WINDOW_MS + 1);
-    let signatures: HashSet<_> = local
-        .iter()
-        .filter_map(|call| {
-            signature(
-                call.input_tokens,
-                call.cache_read_tokens,
-                call.cache_creation_tokens,
-                call.output_tokens,
-            )
-        })
-        .collect();
-    if signatures.is_empty() {
+    // Share the signature filter with the ledger's candidate index. Repeated
+    // native calls with identical counters need only one bucket.
+    let mut by_tokens = HashMap::new();
+    for call in local.iter() {
+        if let Some(key) = signature(
+            call.input_tokens,
+            call.cache_read_tokens,
+            call.cache_creation_tokens,
+            call.output_tokens,
+        ) {
+            by_tokens.entry(key).or_default();
+        }
+    }
+    if by_tokens.is_empty() {
         return Ok(());
     }
     let gateway = read_ledger_turns(
@@ -205,24 +207,12 @@ fn remove_gateway_duplicates(
             limit: MAX_TRACKED_TURNS,
             ..TurnQuery::default()
         },
-        Some(&signatures),
+        Some(&mut by_tokens),
     )?;
-    let mut by_tokens = HashMap::<_, Vec<_>>::new();
-    for (index, turn) in gateway.iter().enumerate().rev() {
-        if let (TurnStatus::Completed, Some(key)) = (
-            turn.status,
-            signature(
-                turn.input_tokens,
-                turn.cache_read_tokens,
-                turn.cache_creation_tokens,
-                turn.output_tokens,
-            ),
-        ) {
-            by_tokens.entry(key).or_default().push((index, turn));
-        }
+    if gateway.is_empty() {
+        return Ok(());
     }
     let anonymous = session_tag(ANONYMOUS_SESSION);
-    let mut matched = HashSet::new();
     // Match by session first, before an unrelated conversation with the same
     // counters could consume a gateway reply via the closer-time heuristic.
     for same_session in [true, false] {
@@ -238,21 +228,43 @@ fn remove_gateway_duplicates(
                 call.cache_creation_tokens,
                 call.output_tokens,
             )
-            .and_then(|key| by_tokens.get(&key)) else {
+            .and_then(|key| by_tokens.get_mut(&key)) else {
                 return true;
             };
             let at_ms = call.at_ms;
-            let start = at_ms.saturating_sub(window);
-            let offset = candidates.partition_point(|(_, turn)| turn.at_ms < start);
-            let pair = candidates[offset..]
-                .iter()
-                .take_while(|(_, turn)| turn.at_ms <= at_ms.saturating_add(window))
-                .filter(|(index, _)| !matched.contains(index))
-                .filter(|(_, turn)| can_pair(call, turn, same_session, &anonymous))
-                .map(|(index, turn)| (at_ms.abs_diff(turn.at_ms), *index))
-                .min();
+            // The ledger yields newest first; a smaller index also wins ties.
+            let end = at_ms.saturating_add(window);
+            let offset = candidates.partition_point(|&index| gateway[index].at_ms > end);
+            let mut pair = None;
+            for (position, &index) in candidates.range(offset..).enumerate() {
+                let turn = &gateway[index];
+                let distance = at_ms.abs_diff(turn.at_ms);
+                // Once timestamps fall below the target, distances can only
+                // grow. The window is inclusive; ties keep the newer reply.
+                if distance > window {
+                    break;
+                }
+                if let Some((_, best)) = pair
+                    && distance >= best
+                {
+                    if turn.at_ms <= at_ms {
+                        break;
+                    }
+                    continue;
+                }
+                if can_pair(call, turn, same_session, &anonymous) {
+                    pair = Some((offset + position, distance));
+                    if turn.at_ms <= at_ms {
+                        break;
+                    }
+                }
+            }
             // One gateway reply can replace at most one native call.
-            pair.is_none_or(|(_, index)| !matched.insert(index))
+            if let Some((position, _)) = pair {
+                candidates.remove(position);
+                return false;
+            }
+            true
         });
     }
     Ok(())
