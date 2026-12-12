@@ -19,7 +19,7 @@ use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS};
 use crate::context::types::{SESSION_SEPARATOR, TOOL_COMPRESS, TOOL_DECOMPRESS, is_context_tool};
 use crate::error::GatewayError;
 use crate::protocol::ResponseStream;
-use crate::protocol::sse::{SseDecoder, encode_raw_event, response_failed_payload};
+use crate::protocol::sse::{SseDecoder, encode_event, encode_raw_event, response_failed_payload};
 use crate::usage::unix_millis;
 
 const CLIENT_ACTION_TYPES: [&str; 7] = [
@@ -449,10 +449,26 @@ impl ContextRun {
                     client.output.extend(output.into_iter().filter(|item| internal_tool_name(item).is_none()));
                     client.complete(&mut completed, &template);
                     if !provisional { self.record_completed(&completed, Some(revision)); }
-                    for chunk in client.drain_actions() { yield Ok(chunk); }
+                    // Encode on demand: a slow client should not pin a second
+                    // copy of every held action in a batch of wire frames.
+                    // The turn is committed; a framing failure ends delivery
+                    // with response.failed rather than replaying the turn.
+                    client.pending_bytes = 0;
+                    for (name, action) in std::mem::take(&mut client.pending_actions) {
+                        match client.encode(name.as_deref(), action) {
+                            Ok(chunk) => yield Ok(chunk),
+                            Err(error) => {
+                                yield Ok(client.failure(&template, error.to_string()));
+                                return;
+                            }
+                        }
+                    }
                     let mut payload = json!({"type":"response.completed"});
                     payload["response"] = completed;
-                    yield Ok(client.encode(Some("response.completed"), payload));
+                    match client.encode(Some("response.completed"), payload) {
+                        Ok(chunk) => yield Ok(chunk),
+                        Err(error) => yield Ok(client.failure(&template, error.to_string())),
+                    }
                     return;
                 }
                 let view = match current_view_off_runtime(&turn_engine, &turn_session, window_tokens)
@@ -574,7 +590,7 @@ impl ContextRun {
 
 // Only execution-triggering tool completions wait for internal commits.
 // Reasoning summaries, tool starts and argument deltas remain incremental.
-// Held completion events have a fixed memory ceiling.
+// Bound the combined wire payload held across all rounds of this stream.
 const MAX_PENDING_TOOL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
@@ -601,7 +617,7 @@ impl ContextEvents {
         self.hidden_calls.clear();
         self.action_items.clear();
         self.action_calls.clear();
-        self.pending_bytes = 0;
+        // Held actions and their byte count both survive until final delivery.
     }
 
     fn complete(&mut self, response: &mut Value, template: &Value) {
@@ -682,7 +698,7 @@ impl ContextEvents {
             self.pending_actions.push((event.event.clone(), payload));
             return Ok(None);
         }
-        Ok(Some(self.encode(event.event.as_deref(), payload)))
+        self.encode(event.event.as_deref(), payload).map(Some)
     }
 
     fn reserve_pending(&mut self, len: usize) -> Result<(), GatewayError> {
@@ -709,23 +725,26 @@ impl ContextEvents {
 
     fn failure(&mut self, body: &Value, message: String) -> Bytes {
         let model = body.get("model").and_then(Value::as_str);
-        self.encode(
-            Some("response.failed"),
-            response_failed_payload(self.response_id.clone(), model, message, "server_error"),
-        )
-    }
-
-    fn encode(&mut self, event: Option<&str>, mut payload: Value) -> Bytes {
+        let mut payload =
+            response_failed_payload(self.response_id.clone(), model, message, "server_error");
         payload["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
-        encode_sse(event, &payload.to_string())
+        encode_raw_event("response.failed", &payload.to_string())
     }
 
-    fn drain_actions(&mut self) -> Vec<Bytes> {
-        std::mem::take(&mut self.pending_actions)
-            .into_iter()
-            .map(|(event, payload)| self.encode(event.as_deref(), payload))
-            .collect()
+    fn encode(&mut self, event: Option<&str>, mut payload: Value) -> Result<Bytes, GatewayError> {
+        payload["sequence_number"] = json!(self.sequence);
+        let frame = match event {
+            Some(name) => encode_event(name, &payload)?,
+            None => {
+                let mut encoded = b"data: ".to_vec();
+                serde_json::to_writer(&mut encoded, &payload)?;
+                encoded.extend_from_slice(b"\n\n");
+                Bytes::from(encoded)
+            }
+        };
+        self.sequence += 1;
+        Ok(frame)
     }
 }
 
@@ -777,19 +796,6 @@ fn remember_hidden_item(
     }
     if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
         hidden_calls.insert(call_id.to_owned());
-    }
-}
-
-fn encode_sse(event: Option<&str>, data: &str) -> Bytes {
-    match event {
-        Some(name) => encode_raw_event(name, data),
-        None => {
-            let mut encoded = Vec::with_capacity(data.len() + 8);
-            encoded.extend_from_slice(b"data: ");
-            encoded.extend_from_slice(data.as_bytes());
-            encoded.extend_from_slice(b"\n\n");
-            Bytes::from(encoded)
-        }
     }
 }
 
