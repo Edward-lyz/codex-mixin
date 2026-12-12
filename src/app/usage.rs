@@ -126,12 +126,40 @@ pub fn offline_turns(
             unreadable_agents.push(agent.client());
         }
     }
-    local.sort_unstable_by(|a, b| (a.turn.at_ms, &a.id).cmp(&(b.turn.at_ms, &b.id)));
+    // Numeric order matches the fixed-width hexadecimal suffix of the public ID.
+    local.sort_unstable_by_key(|call| (call.at_ms, call.agent.id(), call.id));
     remove_gateway_duplicates(state_dir, &mut local, since_ms, options.until_ms)?;
-    rows.extend(local.into_iter().rev().take(limit).map(|call| ListedTurn {
-        turn: call.turn,
-        source: "local_session",
-        local_call_id: Some(call.id),
+    rows.extend(local.into_iter().rev().take(limit).map(|call| {
+        ListedTurn {
+            turn: TurnUsage {
+                at_ms: call.at_ms,
+                session: call.session,
+                session_display: None,
+                client: Some(call.agent.client().to_owned()),
+                provider_id: String::new(),
+                catalog_slug: call.model.clone(),
+                upstream_model_id: call.model,
+                returned_model: None,
+                model_matches: None,
+                protocol: String::new(),
+                prefix_state: String::new(),
+                input_tokens: call.input_tokens,
+                cache_read_tokens: call.cache_read_tokens,
+                cache_creation_tokens: call.cache_creation_tokens,
+                output_tokens: call.output_tokens,
+                reasoning_tokens: call.reasoning_tokens,
+                reasoning_chars: 0,
+                cache_hit_percent: None,
+                ttft_ms: None,
+                output_tps: None,
+                status: TurnStatus::Completed,
+                estimated_cost_usd: None,
+                error: None,
+            }
+            .finalize(),
+            source: "local_session",
+            local_call_id: Some(format!("{}-{:016x}", call.agent.id(), call.id)),
+        }
     }));
     rows.sort_by_key(|row| std::cmp::Reverse(row.turn.at_ms));
     rows.truncate(limit);
@@ -153,11 +181,18 @@ fn remove_gateway_duplicates(
     // Query more than the display page so a client filter or shorter page
     // cannot reintroduce a gateway-counted call from a native log. Do not
     // hide a local call if its gateway copy is outside the selected dates.
-    let start = first.turn.at_ms.saturating_sub(SAME_SESSION_WINDOW_MS);
-    let end = last.turn.at_ms.saturating_add(SAME_SESSION_WINDOW_MS + 1);
+    let start = first.at_ms.saturating_sub(SAME_SESSION_WINDOW_MS);
+    let end = last.at_ms.saturating_add(SAME_SESSION_WINDOW_MS + 1);
     let signatures: HashSet<_> = local
         .iter()
-        .filter_map(|call| signature(&call.turn))
+        .filter_map(|call| {
+            signature(
+                call.input_tokens,
+                call.cache_read_tokens,
+                call.cache_creation_tokens,
+                call.output_tokens,
+            )
+        })
         .collect();
     if signatures.is_empty() {
         return Ok(());
@@ -174,7 +209,15 @@ fn remove_gateway_duplicates(
     )?;
     let mut by_tokens = HashMap::<_, Vec<_>>::new();
     for (index, turn) in gateway.iter().enumerate().rev() {
-        if let (TurnStatus::Completed, Some(key)) = (turn.status, signature(turn)) {
+        if let (TurnStatus::Completed, Some(key)) = (
+            turn.status,
+            signature(
+                turn.input_tokens,
+                turn.cache_read_tokens,
+                turn.cache_creation_tokens,
+                turn.output_tokens,
+            ),
+        ) {
             by_tokens.entry(key).or_default().push((index, turn));
         }
     }
@@ -189,17 +232,23 @@ fn remove_gateway_duplicates(
             CLOSE_REPLY_WINDOW_MS
         };
         local.retain(|call| {
-            let Some(candidates) = signature(&call.turn).and_then(|key| by_tokens.get(&key)) else {
+            let Some(candidates) = signature(
+                call.input_tokens,
+                call.cache_read_tokens,
+                call.cache_creation_tokens,
+                call.output_tokens,
+            )
+            .and_then(|key| by_tokens.get(&key)) else {
                 return true;
             };
-            let at_ms = call.turn.at_ms;
+            let at_ms = call.at_ms;
             let start = at_ms.saturating_sub(window);
             let offset = candidates.partition_point(|(_, turn)| turn.at_ms < start);
             let pair = candidates[offset..]
                 .iter()
                 .take_while(|(_, turn)| turn.at_ms <= at_ms.saturating_add(window))
                 .filter(|(index, _)| !matched.contains(index))
-                .filter(|(_, turn)| can_pair(&call.turn, turn, same_session, &anonymous))
+                .filter(|(_, turn)| can_pair(call, turn, same_session, &anonymous))
                 .map(|(index, turn)| (at_ms.abs_diff(turn.at_ms), *index))
                 .min();
             // One gateway reply can replace at most one native call.
@@ -209,21 +258,20 @@ fn remove_gateway_duplicates(
     Ok(())
 }
 
-fn can_pair(local: &TurnUsage, gateway: &TurnUsage, same_session: bool, anonymous: &str) -> bool {
+fn can_pair(local: &LocalCall, gateway: &TurnUsage, same_session: bool, anonymous: &str) -> bool {
     // An unattributed gateway row must not remove a native record from its
     // Agent's filtered view, where that gateway row cannot be shown.
-    if !local
+    if !gateway
         .client
         .as_deref()
-        .zip(gateway.client.as_deref())
-        .is_some_and(|(local, gateway)| local.eq_ignore_ascii_case(gateway))
+        .is_some_and(|client| local.agent.client().eq_ignore_ascii_case(client))
     {
         return false;
     }
     if same_session {
         return gateway.session != anonymous && gateway.session == local.session;
     }
-    let model = &local.upstream_model_id;
+    let model = &local.model;
     !model.is_empty()
         && [
             gateway.catalog_slug.as_str(),

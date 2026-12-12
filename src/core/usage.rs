@@ -771,13 +771,13 @@ pub(crate) fn read_ledger_turns(
 
 // Complete, exact token splits are a prerequisite for matching. In particular,
 // a native event with missing input/output must not mask a metered reply.
-pub(crate) fn signature(turn: &TurnUsage) -> Option<[u64; 4]> {
-    Some([
-        turn.input_tokens?,
-        turn.cache_read_tokens.unwrap_or(0),
-        turn.cache_creation_tokens.unwrap_or(0),
-        turn.output_tokens?,
-    ])
+pub(crate) fn signature(
+    input: Option<u64>,
+    read: Option<u64>,
+    creation: Option<u64>,
+    output: Option<u64>,
+) -> Option<[u64; 4]> {
+    Some([input?, read.unwrap_or(0), creation.unwrap_or(0), output?])
 }
 
 fn query_turns(
@@ -850,15 +850,10 @@ fn query_turns(
         // Dedup scans the same newest N rows as before, not N matches.
         // Reject impossible matches before allocating any strings.
         if let Some(signatures) = signatures {
-            let (Some(input), Some(output)) = (row.get(8)?, row.get(11)?) else {
+            let Some(key) = signature(row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?) else {
                 continue;
             };
-            if !signatures.contains(&[
-                input,
-                row.get::<_, Option<u64>>(9)?.unwrap_or_default(),
-                row.get::<_, Option<u64>>(10)?.unwrap_or_default(),
-                output,
-            ]) {
+            if !signatures.contains(&key) {
                 continue;
             }
         }
