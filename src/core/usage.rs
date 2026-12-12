@@ -5,7 +5,7 @@
 //! answered with the model that was requested. It keeps counters and model
 //! names only, never prompt or completion text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -757,16 +757,18 @@ fn query_series(
 
 /// Reads the same ledger the gateway writes, without bootstrapping providers
 /// or requiring a running gateway. The offline CLI is the only caller.
+/// Candidate queues index the returned rows in descending (at_ms, id) order.
+/// Pairing relies on this order for binary search and equal-distance ties.
 pub(crate) fn read_ledger_turns(
     state_dir: &Path,
     query: &TurnQuery,
-    signatures: Option<&HashSet<[u64; 4]>>,
+    candidates: Option<&mut HashMap<[u64; 4], VecDeque<usize>>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     let path = state_dir.join(USAGE_LEDGER_FILENAME);
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
-    query_turns(&path, query, None, signatures).context("read local gateway usage ledger")
+    query_turns(&path, query, None, candidates).context("read local gateway usage ledger")
 }
 
 // Complete, exact token splits are a prerequisite for matching. In particular,
@@ -784,7 +786,7 @@ fn query_turns(
     path: &Path,
     query: &TurnQuery,
     providers: Option<&HashSet<String>>,
-    signatures: Option<&HashSet<[u64; 4]>>,
+    mut candidates: Option<&mut HashMap<[u64; 4], VecDeque<usize>>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -849,13 +851,17 @@ fn query_turns(
         scanned += 1;
         // Dedup scans the same newest N rows as before, not N matches.
         // Reject impossible matches before allocating any strings.
-        if let Some(signatures) = signatures {
+        if let Some(candidates) = candidates.as_deref_mut() {
             let Some(key) = signature(row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?) else {
                 continue;
             };
-            if !signatures.contains(&key) {
+            let Some(indices) = candidates.get_mut(&key) else {
+                continue;
+            };
+            if TurnStatus::from_column(row.get_ref(16)?.as_str()?) != TurnStatus::Completed {
                 continue;
             }
+            indices.push_back(turns.len());
         }
         turns.push(
             TurnUsage {
