@@ -224,17 +224,37 @@ impl Store {
                 cli_thread(move || cli.query::<ServiceStatus>(&["service", "status", "--json"]))
                     .await;
             this.update(cx, |store, cx| {
-                if let Ok(status) = &result {
-                    store
-                        .gateway_configured_at_launch
-                        .get_or_insert(status.configured);
-                }
+                // Activity changes on every idle poll. Keep it for update
+                // reconciliation without invalidating every open window.
+                // Include new display fields here; errors only render their message.
+                let changed = match &result {
+                    Ok(status) => {
+                        store
+                            .gateway_configured_at_launch
+                            .get_or_insert(status.configured);
+                        let previous = store.service.value.as_ref();
+                        store.service.error.is_some()
+                            || previous.is_none_or(|old| {
+                                old.configured != status.configured
+                                    || old.gateway != status.gateway
+                                    || old.endpoint != status.endpoint
+                                    || old.gateway_version != status.gateway_version
+                                    || old.provider_readiness != status.provider_readiness
+                                    || old.error != status.error
+                                    || old.official_ech != status.official_ech
+                                    || old.degraded_providers() != status.degraded_providers()
+                            })
+                    }
+                    Err(error) => store.service.error.as_deref() != Some(error.message.as_str()),
+                };
                 if store.service.finish(result) {
                     store.refresh_status(cx);
                 } else if store.service.error.is_none() && store.running.is_empty() {
                     store.reconcile_gateway_at_launch(cx);
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             })
             .ok();
         })
