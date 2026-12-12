@@ -1193,6 +1193,7 @@ impl Store {
 
     /// Reconciles a same-session delta with the current archive. If its
     /// authenticated anchor is no longer reachable, use the available prefix.
+    /// Keep message encoding and token estimates in sync with `sync_history`.
     pub(crate) fn sync_history_from(
         &mut self,
         key: &str,
@@ -1334,7 +1335,7 @@ impl Store {
             let position = prefix_len + offset;
             let encoded =
                 serde_json::to_string(item).context("encode context continuation item")?;
-            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
+            let token_estimate = estimate_raw_json_tokens(&encoded);
             let stored = body::encode(encoded, false, &mut compressor)?;
             transaction.prepare_cached(
                 "INSERT INTO messages (session_key, reference, fingerprint, item_json, created_at,
@@ -1575,19 +1576,20 @@ impl Store {
 
     /// Aligns stored history with the client-sent items.
     ///
-    /// Returns the session row and the length of the common fingerprint
-    /// prefix between the input and the archived history.
+    /// Returns the session row and the token count when every item was
+    /// freshly encoded. A retained fingerprint prefix can differ in metadata.
     /// A mismatch, a shorter input or an edited item opens a revision
     /// and keeps the superseded originals archived.
     ///
     /// Only items after the divergence point are fingerprinted twice and
     /// encoded, so an unchanged prefix never exists as owned strings.
+    /// Unlike `sync_history_from`, this can supply the entire rendered input.
     pub fn sync_history(
         &mut self,
         key: &str,
         items: &[Value],
         fingerprint: impl Fn(&Value) -> Result<String>,
-    ) -> Result<(SessionRow, usize)> {
+    ) -> Result<(SessionRow, Option<u64>)> {
         let mut session = self.ensure_session(key)?;
         let (_, divergence) = self.history_prefix(key, items, &fingerprint, 0)?;
         let history = self.history(key)?;
@@ -1646,7 +1648,7 @@ impl Store {
             }
             let item = &items[position as usize];
             let encoded = serde_json::to_string(item)?;
-            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
+            let token_estimate = estimate_raw_json_tokens(&encoded);
             let stored = body::encode(encoded, false, &mut compressor)?;
             transaction
                 .execute(
@@ -1710,10 +1712,12 @@ impl Store {
             session.revision = next_revision;
         }
         let mut next_ref = session.next_ref;
+        let mut written_tokens = 0u64;
         for (index, item) in items.iter().enumerate().skip(divergence) {
             let reference = format!("m{next_ref:06}");
             let encoded = serde_json::to_string(item).context("encode history item")?;
-            let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
+            let token_estimate = estimate_raw_json_tokens(&encoded);
+            written_tokens = written_tokens.saturating_add(token_estimate);
             let stored = body::encode(encoded, false, &mut compressor)?;
             transaction
                 .prepare_cached(
@@ -1765,7 +1769,7 @@ impl Store {
             );
         }
         session.next_ref = next_ref;
-        Ok((session, divergence))
+        Ok((session, (divergence == 0).then_some(written_tokens)))
     }
 
     pub(super) fn has_block_at_or_after(&self, key: &str, position: usize) -> Result<bool> {
