@@ -236,7 +236,7 @@ pub struct Interface {
     pub local_usage_agents: Vec<LocalUsageAgent>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct LocalUsageAgent {
     pub id: String,
     pub client: String,

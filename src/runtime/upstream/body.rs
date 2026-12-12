@@ -175,7 +175,9 @@ fn finish_json_memory(bytes: Vec<u8>, digest: Option<ring::digest::Context>) -> 
 
 fn compress_memory_json(raw: &[u8], signed: bool) -> anyhow::Result<Option<JsonFile>> {
     let compressed = DigestWriter {
-        inner: Vec::with_capacity(raw.len() / 2),
+        // Repetitive histories can compress to a fraction of the request.
+        // Start with at most one inline buffer, and grow only if needed.
+        inner: Vec::with_capacity((raw.len() / 2).min(INLINE_SERIALIZE_BYTES)),
         digest: signed.then(|| ring::digest::Context::new(&ring::digest::SHA256)),
     };
     let mut encoder = flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());

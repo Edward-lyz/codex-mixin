@@ -24,6 +24,10 @@ pub fn is_context_tool(name: &str) -> bool {
 /// characters per token, CJK roughly two thirds of a token per character.
 /// Real billed usage is recorded separately for calibration.
 pub fn estimate_text_tokens(text: &str) -> u64 {
+    // The same four-character estimate without scanning ASCII a byte at a time.
+    if text.is_ascii() {
+        return (text.len() as u64).div_ceil(4).max(1);
+    }
     let mut ascii = 0u64;
     let mut wide = 0u64;
     for &byte in text.as_bytes() {

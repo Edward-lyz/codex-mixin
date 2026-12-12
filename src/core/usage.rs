@@ -505,7 +505,7 @@ impl TurnLedger {
         let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) else {
             return Vec::new();
         };
-        match query_turns(path, query, providers) {
+        match query_turns(path, query, providers, None) {
             Ok(turns) => turns,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to read turn usage");
@@ -760,18 +760,31 @@ fn query_series(
 pub(crate) fn read_ledger_turns(
     state_dir: &Path,
     query: &TurnQuery,
+    signatures: Option<&HashSet<[u64; 4]>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     let path = state_dir.join(USAGE_LEDGER_FILENAME);
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
-    query_turns(&path, query, None).context("read local gateway usage ledger")
+    query_turns(&path, query, None, signatures).context("read local gateway usage ledger")
+}
+
+// Complete, exact token splits are a prerequisite for matching. In particular,
+// a native event with missing input/output must not mask a metered reply.
+pub(crate) fn signature(turn: &TurnUsage) -> Option<[u64; 4]> {
+    Some([
+        turn.input_tokens?,
+        turn.cache_read_tokens.unwrap_or(0),
+        turn.cache_creation_tokens.unwrap_or(0),
+        turn.output_tokens?,
+    ])
 }
 
 fn query_turns(
     path: &Path,
     query: &TurnQuery,
     providers: Option<&HashSet<String>>,
+    signatures: Option<&HashSet<[u64; 4]>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -801,33 +814,53 @@ fn query_turns(
     };
     let client_column = if has("client") { "client" } else { "NULL" };
     // Inserts run on the blocking pool and may land out of order, so order by
-    // the reply timestamp rather than the row id.
+    // the reply timestamp rather than the row id. Keep both time bounds
+    // indexable even when only one end of the range is specified.
+    let upper = if query.until_ms.is_some() { "<" } else { "<=" };
     let mut statement = connection.prepare(&format!(
         "SELECT at_ms, session, provider_id, catalog_slug, upstream_model_id, returned_model,
                 protocol, prefix_state, input_tokens, cache_read_tokens, cache_creation_tokens,
                 output_tokens, reasoning_tokens, reasoning_chars, ttft_ms, output_tps,
                 {status_columns}, {cost_column}, {client_column}
          FROM token_usage_turns
-         WHERE (?1 IS NULL OR at_ms >= ?1) AND (?2 IS NULL OR provider_id = ?2)
-               AND (?3 IS NULL OR at_ms < ?3)
+         WHERE at_ms >= ?1 AND (?2 IS NULL OR provider_id = ?2)
+               AND at_ms {upper} ?3
                AND (?4 IS NULL OR {client_column} = ?4 COLLATE NOCASE)
          ORDER BY at_ms DESC, id DESC"
     ))?;
     let since = query
         .since_ms
-        .map(|since| since.min(i64::MAX as u64) as i64);
+        .map_or(i64::MIN, |since| since.min(i64::MAX as u64) as i64);
     let until = query
         .until_ms
-        .map(|until| until.min(i64::MAX as u64) as i64);
+        .map_or(i64::MAX, |until| until.min(i64::MAX as u64) as i64);
     let mut rows = statement.query(params![since, query.provider_id, until, query.client])?;
     let mut turns = Vec::new();
-    while turns.len() < query.limit {
+    let mut scanned = 0;
+    while scanned < query.limit {
         let Some(row) = rows.next()? else {
             break;
         };
-        let provider_id: String = row.get(2)?;
-        if providers.is_some_and(|providers| !providers.contains(&provider_id)) {
+        if let Some(providers) = providers
+            && !providers.contains(row.get_ref(2)?.as_str()?)
+        {
             continue;
+        }
+        scanned += 1;
+        // Dedup scans the same newest N rows as before, not N matches.
+        // Reject impossible matches before allocating any strings.
+        if let Some(signatures) = signatures {
+            let (Some(input), Some(output)) = (row.get(8)?, row.get(11)?) else {
+                continue;
+            };
+            if !signatures.contains(&[
+                input,
+                row.get::<_, Option<u64>>(9)?.unwrap_or_default(),
+                row.get::<_, Option<u64>>(10)?.unwrap_or_default(),
+                output,
+            ]) {
+                continue;
+            }
         }
         turns.push(
             TurnUsage {
@@ -835,7 +868,7 @@ fn query_turns(
                 session: row.get(1)?,
                 session_display: None,
                 client: row.get(19)?,
-                provider_id,
+                provider_id: row.get(2)?,
                 catalog_slug: row.get(3)?,
                 upstream_model_id: row.get(4)?,
                 returned_model: row.get(5)?,

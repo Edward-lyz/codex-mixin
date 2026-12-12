@@ -1,3 +1,4 @@
+use std::io::{BufWriter, Write as _};
 use std::time::Duration;
 
 use codex_mixin::application::usage::{OfflineTurnOptions, offline_turns};
@@ -198,6 +199,7 @@ pub(crate) async fn usage_turns(
     }
     let body = gateway_get("/v1/usage/turns", query.query().unwrap_or("")).await?;
     let rows: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    drop(body);
     print_turns(json_output, &rows)
 }
 
@@ -210,7 +212,11 @@ pub(crate) async fn usage_offline_turns(
     })
     .await??;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        // Keep the same sorted keys and whitespace without a second full report.
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, &report)?;
+        writeln!(out)?;
+        out.flush()?;
         return Ok(());
     }
     if let Some(agents) = report["unreadable_agents"].as_array() {
@@ -226,7 +232,10 @@ pub(crate) async fn usage_offline_turns(
 
 fn print_turns(json_output: bool, rows: &[serde_json::Value]) -> anyhow::Result<()> {
     if json_output {
-        println!("{}", serde_json::to_string_pretty(rows)?);
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, rows)?;
+        writeln!(out)?;
+        out.flush()?;
         return Ok(());
     }
     if rows.is_empty() {
