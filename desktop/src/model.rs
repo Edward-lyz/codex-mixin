@@ -3,6 +3,7 @@
 //! "off" or "zero".
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -115,7 +116,8 @@ pub struct Provider {
     pub icon: String,
     pub protocol: String,
     pub selected_models: Vec<String>,
-    pub cached_models: Vec<ProviderModel>,
+    // Retained editors share the immutable catalog, not their selection drafts.
+    pub cached_models: Arc<[ProviderModel]>,
     pub preset_id: Option<String>,
     pub base_url: Option<String>,
     pub website_url: Option<String>,

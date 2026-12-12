@@ -2,7 +2,7 @@
 //! draft until "Apply changes"; refresh, capability probing and benchmark
 //! runs act immediately.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use crate::tr;
@@ -28,9 +28,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use super::{is_busy, run_change, run_change_then};
-use crate::model::{
-    BenchmarkResult, BenchmarkSnapshot, BenchmarkStatus, ModelRefresh, Provider, ProviderModel,
-};
+use crate::model::{BenchmarkResult, BenchmarkSnapshot, BenchmarkStatus, ModelRefresh, Provider};
 use crate::store::{Change, Store, query};
 use crate::theme;
 
@@ -63,7 +61,8 @@ impl Filter {
 
 struct Row {
     id: String,
-    model: Option<ProviderModel>,
+    model_index: Option<usize>,
+    position: Option<usize>,
 }
 
 pub struct ModelsView {
@@ -166,15 +165,17 @@ impl ModelsView {
     fn selection_changed(&self) -> bool {
         // Family order lets the CLI sort the selection, so only membership
         // counts; manual order keeps the user's sequence.
-        if self.manual_order {
-            self.selected != self.provider.selected_models
-        } else {
-            let mut draft = self.selected.clone();
-            let mut saved = self.provider.selected_models.clone();
-            draft.sort();
-            saved.sort();
-            draft != saved
+        if self.selected == self.provider.selected_models {
+            return false;
         }
+        if self.manual_order || self.selected.len() != self.provider.selected_models.len() {
+            return true;
+        }
+        let mut draft: Vec<_> = self.selected.iter().collect();
+        let mut saved: Vec<_> = self.provider.selected_models.iter().collect();
+        draft.sort_unstable();
+        saved.sort_unstable();
+        draft != saved
     }
 
     pub(super) fn is_dirty(&self) -> bool {
@@ -219,39 +220,54 @@ impl ModelsView {
     }
 
     fn rows(&self) -> Vec<Row> {
-        let cached = self.provider.cached_models.iter().map(|model| Row {
-            id: model.id.clone(),
-            model: Some(model.clone()),
-        });
-        let manual = self.manual.iter().map(|id| Row {
-            id: id.clone(),
-            model: None,
-        });
-        let mut rows: Vec<Row> = manual.chain(cached).collect();
-        // Selected models the catalog no longer lists stay visible so they
-        // can be removed.
-        for id in &self.selected {
-            if !rows.iter().any(|row| &row.id == id) {
+        // Keep the first position, just like the draft's move operation.
+        let positions: HashMap<_, _> = self
+            .selected
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let mut listed = HashSet::new();
+        let manual = self.manual.iter().map(|id| (id, None));
+        let cached = self
+            .provider
+            .cached_models
+            .iter()
+            .enumerate()
+            .map(|(index, model)| (&model.id, Some(index)));
+        let mut rows = Vec::new();
+        for (id, model_index) in manual.chain(cached) {
+            let position = positions.get(id.as_str()).copied();
+            if position.is_some() {
+                listed.insert(id.as_str());
+            }
+            if self.matches(id, model_index, position.is_some()) {
                 rows.push(Row {
                     id: id.clone(),
-                    model: None,
+                    model_index,
+                    position,
+                });
+            }
+        }
+        // Selected models the catalog no longer lists stay visible so they
+        // can be removed.
+        for (position, id) in self.selected.iter().enumerate() {
+            if listed.insert(id.as_str()) && self.matches(id, None, true) {
+                rows.push(Row {
+                    id: id.clone(),
+                    model_index: None,
+                    position: Some(position),
                 });
             }
         }
         if self.manual_order {
-            rows.sort_by_key(|row| {
-                self.selected
-                    .iter()
-                    .position(|id| id == &row.id)
-                    .unwrap_or(usize::MAX)
-            });
+            rows.sort_by_key(|row| row.position.unwrap_or(usize::MAX));
         }
-        rows.retain(|row| self.matches(row));
         rows
     }
 
-    fn matches(&self, row: &Row) -> bool {
-        let selected = self.selected.contains(&row.id);
+    fn matches(&self, id: &str, model_index: Option<usize>, selected: bool) -> bool {
         let passes_filter = match self.filter {
             Filter::All => true,
             Filter::Added => selected,
@@ -263,12 +279,11 @@ impl ModelsView {
         if self.query.is_empty() {
             return true;
         }
-        let name = row
-            .model
-            .as_ref()
+        let name = model_index
+            .and_then(|index| self.provider.cached_models.get(index))
             .and_then(|model| model.display_name.as_deref())
             .unwrap_or_default();
-        row.id.to_lowercase().contains(&self.query) || name.to_lowercase().contains(&self.query)
+        id.to_lowercase().contains(&self.query) || name.to_lowercase().contains(&self.query)
     }
 
     fn set_selected(&mut self, id: &str, selected: bool, cx: &mut Context<Self>) {
@@ -285,13 +300,31 @@ impl ModelsView {
     }
 
     fn select_visible(&mut self, selected: bool, cx: &mut Context<Self>) {
-        let unavailable = self.provider.unavailable_selected_models.clone();
-        for row in self.rows() {
-            if selected && unavailable.contains(&row.id) {
-                continue;
+        let rows = self.rows();
+        if selected {
+            let unavailable: HashSet<_> =
+                self.provider.unavailable_selected_models.iter().collect();
+            let mut added = HashSet::new();
+            for row in &rows {
+                if row.position.is_none() && !unavailable.contains(&row.id) && added.insert(&row.id)
+                {
+                    self.selected.push(row.id.clone());
+                }
             }
-            self.set_selected(&row.id, selected, cx);
+        } else {
+            let visible: HashSet<_> = rows.iter().map(|row| &row.id).collect();
+            let manual: HashSet<_> = self.manual.iter().collect();
+            self.selected.retain(|id| {
+                if !visible.contains(id) {
+                    return true;
+                }
+                if manual.contains(id) {
+                    self.contexts.remove(id);
+                }
+                false
+            });
         }
+        cx.notify();
     }
 
     fn move_selected(&mut self, id: &str, offset: isize, cx: &mut Context<Self>) {
@@ -1080,10 +1113,13 @@ impl ModelsView {
 
     fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let position = self.selected.iter().position(|id| id == &row.id);
+        let position = row.position;
         let selected = position.is_some();
         let unavailable = self.provider.unavailable_selected_models.contains(&row.id);
-        let model = row.model.as_ref();
+        let model = row
+            .model_index
+            .and_then(|index| self.provider.cached_models.get(index))
+            .filter(|model| model.id == row.id);
         let name = model
             .and_then(|model| model.display_name.as_deref())
             .filter(|name| !name.trim().is_empty())
@@ -1456,8 +1492,7 @@ impl Render for ModelsView {
         let list = uniform_list(
             "model-rows",
             count,
-            cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
-                let rows = view.rows();
+            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                 range
                     .filter_map(|index| rows.get(index).map(|row| view.render_row(row, cx)))
                     .collect::<Vec<_>>()
