@@ -94,7 +94,7 @@ pub struct ServiceReadiness {
     pub status: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct EchStatus {
     pub enabled: bool,
     pub fallback_reason: Option<String>,
@@ -236,7 +236,7 @@ pub struct Interface {
     pub local_usage_agents: Vec<LocalUsageAgent>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct LocalUsageAgent {
     pub id: String,
     pub client: String,

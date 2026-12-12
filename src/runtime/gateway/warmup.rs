@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::{
@@ -25,7 +25,8 @@ use crate::protocol::sse::SseDecoder;
 use crate::provider::ProviderRegistry;
 use crate::upstream::UpstreamAccess;
 
-const TICK_INTERVAL: Duration = Duration::from_secs(15);
+// Keep the existing retry delay for busy AGY workers, not a global poll.
+const AGY_DEFER_DELAY: Duration = Duration::from_secs(15);
 // The tested contract keeps four slots: the AGY worker-yield test holds a seed
 // target beside three busy sessions at once.
 const MAX_SESSIONS: usize = 4;
@@ -250,6 +251,7 @@ pub(crate) struct WarmupManager {
     upstream: Arc<UpstreamAccess>,
     cache_shapes: Arc<CacheShapeTracker>,
     agy_warmup_active: Arc<AtomicBool>,
+    schedule_changed: Arc<Notify>,
     state: Arc<Mutex<WarmupState>>,
 }
 
@@ -303,6 +305,7 @@ impl WarmupManager {
             upstream,
             cache_shapes,
             agy_warmup_active: Arc::default(),
+            schedule_changed: Arc::default(),
             state: Arc::default(),
         }
     }
@@ -332,6 +335,8 @@ impl WarmupManager {
         if owners_unchanged && global(&self.config) == global(&old.config) {
             self.state = old.state.clone();
             self.agy_warmup_active = old.agy_warmup_active.clone();
+            // Outstanding real-request guards still notify the old manager.
+            self.schedule_changed = old.schedule_changed.clone();
         } else {
             let count = old
                 .state
@@ -728,20 +733,26 @@ impl WarmupManager {
             if *shutdown.borrow() {
                 break;
             }
+            while tasks.try_join_next().is_some() {}
+            // Always scan on startup: a reconfigured scheduler shares Notify
+            // with its predecessor, which may have consumed the last permit.
+            let next = self.claim_due(&executor, &mut tasks);
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() {
                         break;
                     }
                 }
-                _ = tokio::time::sleep(TICK_INTERVAL) => {}
+                _ = self.schedule_changed.notified() => {}
+                _ = async {
+                    if let Some(deadline) = next {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             }
-            if *shutdown.borrow() {
-                break;
-            }
-            while tasks.try_join_next().is_some() {}
-            self.claim_due(&executor, &mut tasks);
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
@@ -755,8 +766,13 @@ impl WarmupManager {
         }
     }
 
-    fn claim_due(self: &Arc<Self>, executor: &Arc<GatewayExecutor>, tasks: &mut JoinSet<()>) {
+    fn claim_due(
+        self: &Arc<Self>,
+        executor: &Arc<GatewayExecutor>,
+        tasks: &mut JoinSet<()>,
+    ) -> Option<Instant> {
         let now = Instant::now();
+        let mut next = None;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut retired = Vec::new();
         for (key, target) in &mut state.targets {
@@ -789,6 +805,8 @@ impl WarmupManager {
                 continue;
             }
             if now < target.next_due {
+                let deadline = target.next_due.min(target.expires_at);
+                next = Some(next.map_or(deadline, |other: Instant| other.min(deadline)));
                 continue;
             }
             let Some(request) = target.request.clone() else {
@@ -818,6 +836,7 @@ impl WarmupManager {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             retire_target(&mut state, &key, generation);
         }
+        next
     }
 
     async fn run_job(self: Arc<Self>, executor: &GatewayExecutor, job: WarmupJob) {
@@ -1097,7 +1116,7 @@ impl WarmupManager {
             }
             WarmupRunResult::Deferred => {
                 target.last_error = Some("postponed while real AGY workers are busy".to_owned());
-                target.next_due = now.checked_add(TICK_INTERVAL).unwrap_or(now);
+                target.next_due = now.checked_add(AGY_DEFER_DELAY).unwrap_or(now);
                 false
             }
         };
@@ -1105,6 +1124,10 @@ impl WarmupManager {
             drop(state);
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             retire_target(&mut state, &job.key, job.generation);
+        } else {
+            // Publish the new deadline independently of task cleanup.
+            drop(state);
+            self.schedule_changed.notify_one();
         }
     }
 
@@ -1136,6 +1159,10 @@ impl WarmupManager {
                 drop(state);
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 retire_target(&mut state, key, generation);
+            } else {
+                // One scheduler scans every target. A permit also covers a
+                // completion between its scan and awaiting the next deadline.
+                self.schedule_changed.notify_one();
             }
         } else {
             target.release_payload();

@@ -11,6 +11,7 @@ use crate::upstream::websocket::{
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite_proxy::tungstenite::Message as TungsteniteMessage;
@@ -287,7 +288,13 @@ fn client_realtime_message(
     message: Result<AxumWsMessage, axum::Error>,
 ) -> Option<TungsteniteMessage> {
     match message {
-        Ok(AxumWsMessage::Text(text)) => Some(TungsteniteMessage::Text(text.to_string().into())),
+        Ok(AxumWsMessage::Text(text)) => match Bytes::from(text).try_into() {
+            Ok(text) => Some(TungsteniteMessage::Text(text)),
+            Err(error) => {
+                tracing::warn!(%error, "invalid realtime client websocket text");
+                None
+            }
+        },
         Ok(AxumWsMessage::Binary(bytes)) => Some(TungsteniteMessage::Binary(bytes)),
         Ok(AxumWsMessage::Ping(bytes)) => Some(TungsteniteMessage::Ping(bytes)),
         Ok(AxumWsMessage::Pong(bytes)) => Some(TungsteniteMessage::Pong(bytes)),
@@ -312,10 +319,13 @@ async fn forward_realtime_upstream_messages(
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
 ) {
     while let Some(message) = upstream_receiver.next().await {
-        let message = upstream_realtime_message(message);
-        if let Some(message) = message
-            && let Err(error) = client_sender.send(message).await
-        {
+        let Some(message) = upstream_realtime_message(message) else {
+            continue;
+        };
+        if matches!(message, AxumWsMessage::Close(_)) {
+            break;
+        }
+        if let Err(error) = client_sender.send(message).await {
             tracing::warn!(%error, "realtime client websocket write failed");
             return;
         }
@@ -327,7 +337,13 @@ fn upstream_realtime_message(
     message: Result<TungsteniteMessage, impl std::fmt::Display>,
 ) -> Option<AxumWsMessage> {
     match message {
-        Ok(TungsteniteMessage::Text(text)) => Some(AxumWsMessage::Text(text.to_string().into())),
+        Ok(TungsteniteMessage::Text(text)) => match Bytes::from(text).try_into() {
+            Ok(text) => Some(AxumWsMessage::Text(text)),
+            Err(error) => {
+                tracing::warn!(%error, "invalid upstream realtime websocket text");
+                Some(AxumWsMessage::Close(None))
+            }
+        },
         Ok(TungsteniteMessage::Binary(bytes)) => Some(AxumWsMessage::Binary(bytes)),
         Ok(TungsteniteMessage::Ping(bytes)) => Some(AxumWsMessage::Ping(bytes)),
         Ok(TungsteniteMessage::Pong(bytes)) => Some(AxumWsMessage::Pong(bytes)),

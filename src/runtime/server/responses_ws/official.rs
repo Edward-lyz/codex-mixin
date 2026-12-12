@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
 use axum::http::{HeaderMap, header};
+use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use memchr::memmem;
@@ -10,9 +11,7 @@ use tokio_tungstenite_proxy::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite_proxy::tungstenite::client::IntoClientRequest;
 
 use super::super::AppState;
-use super::{
-    OfficialWebSocket, ResponsesWsContext, take_custom_request_input, tungstenite_to_axum_message,
-};
+use super::{OfficialWebSocket, ResponsesWsContext, take_custom_request_input};
 use crate::protocol::convert::collaboration::{self, NAMESPACE as COLLABORATION_NAMESPACE};
 use crate::upstream::websocket::connect_official_websocket;
 use crate::upstream::{BoundResponsesEndpoint, FORWARDED_OFFICIAL_HEADERS};
@@ -251,6 +250,7 @@ async fn proxy_official_responses_ws(
     let mut response_started = false;
     let mut response_id = None;
     let mut items_added = Vec::new();
+    let remap_model = body["model"].as_str() != Some(downstream_model);
     loop {
         let mut message = tokio::time::timeout(idle_timeout, official_socket.next())
             .await
@@ -291,19 +291,21 @@ async fn proxy_official_responses_ws(
                     response_id: response_id.clone(),
                 }
             })?;
-            message = TungsteniteMessage::Text(event.to_string().into());
         }
         if let Some(event) = event.as_ref()
             && let Some(observer) = usage_observer.as_deref_mut()
         {
             observer.observe_value(event);
         }
-        if body["model"].as_str() != Some(downstream_model)
-            && let Some(event) = event.as_mut()
-            && let Some(model) = event.pointer_mut("/response/model")
-        {
-            *model = Value::String(downstream_model.to_owned());
-            message = TungsteniteMessage::Text(event.to_string().into());
+        if let Some(event) = event.as_mut() {
+            let mut rewrite = plaintext_collaboration;
+            if remap_model && let Some(model) = event.pointer_mut("/response/model") {
+                *model = Value::String(downstream_model.to_owned());
+                rewrite = true;
+            }
+            if rewrite {
+                message = TungsteniteMessage::Text(event.to_string().into());
+            }
         }
         if response_id.is_none() {
             response_id = event
@@ -311,22 +313,6 @@ async fn proxy_official_responses_ws(
                 .and_then(|event| event.pointer("/response/id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-        }
-        if event
-            .as_ref()
-            .and_then(|event| event.get("type"))
-            .and_then(Value::as_str)
-            == Some("response.output_item.done")
-        {
-            let item = event
-                .as_ref()
-                .and_then(|event| event.get("item"))
-                .ok_or_else(|| OfficialWebSocketRequestError {
-                    source: anyhow::anyhow!("official output_item.done event is missing item"),
-                    response_started,
-                    response_id: response_id.clone(),
-                })?;
-            items_added.push(item.clone());
         }
         let terminal_type = event
             .as_ref()
@@ -369,10 +355,10 @@ async fn proxy_official_responses_ws(
                     response_id,
                 });
             }
-            message => {
+            message @ (TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_)) => {
                 let client_message = if terminal_type.as_deref() == Some("error") {
                     let error = official_websocket_error(event.as_ref());
-                    Some(AxumWsMessage::Text(
+                    AxumWsMessage::Text(
                         crate::protocol::sse::response_failed_payload_with_error(
                             response_id.clone(),
                             Some(downstream_model),
@@ -380,20 +366,46 @@ async fn proxy_official_responses_ws(
                         )
                         .to_string()
                         .into(),
-                    ))
+                    )
+                } else if let TungsteniteMessage::Text(text) = message {
+                    // Axum and the proxy use different UTF-8 wrappers over the same Bytes.
+                    let text =
+                        Bytes::from(text)
+                            .try_into()
+                            .map_err(|err: std::str::Utf8Error| OfficialWebSocketRequestError {
+                                source: err.into(),
+                                response_started,
+                                response_id: response_id.clone(),
+                            })?;
+                    AxumWsMessage::Text(text)
                 } else {
-                    tungstenite_to_axum_message(message)
+                    AxumWsMessage::Binary(message.into_data())
                 };
-                if let Some(message) = client_message {
-                    response_started = true;
-                    client_sender.send(message).await.map_err(|err| {
-                        OfficialWebSocketRequestError {
-                            source: err.into(),
-                            response_started,
-                            response_id: response_id.clone(),
-                        }
-                    })?;
+                // Only move the item once the complete wire frame owns its bytes.
+                if let Some(event) = event.as_mut()
+                    && event.get("type").and_then(Value::as_str)
+                        == Some("response.output_item.done")
+                {
+                    let item =
+                        event
+                            .get_mut("item")
+                            .ok_or_else(|| OfficialWebSocketRequestError {
+                                source: anyhow::anyhow!(
+                                    "official output_item.done event is missing item"
+                                ),
+                                response_started,
+                                response_id: response_id.clone(),
+                            })?;
+                    items_added.push(item.take());
                 }
+                response_started = true;
+                client_sender.send(client_message).await.map_err(|err| {
+                    OfficialWebSocketRequestError {
+                        source: err.into(),
+                        response_started,
+                        response_id: response_id.clone(),
+                    }
+                })?;
             }
         }
         if let Some(terminal_type) = terminal_type {

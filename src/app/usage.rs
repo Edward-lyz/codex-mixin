@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::clients::local_usage::{LocalAgent, LocalCall, read_calls};
 use crate::usage::{
     ANONYMOUS_SESSION, DEFAULT_TURN_LIMIT, MAX_TRACKED_TURNS, MAX_TURN_PAGE, TurnQuery, TurnStatus,
-    TurnUsage, first_day_start_ms, model_matches, read_ledger_turns, session_tag,
+    TurnUsage, first_day_start_ms, model_matches, read_ledger_turns, session_tag, signature,
 };
 
 // Match the default week view for native logs; the caller can supply dates.
@@ -89,6 +89,7 @@ pub fn offline_turns(
             client: client.clone(),
             limit,
         },
+        None,
     )?;
     crate::clients::session_titles::fill_gateway_titles(&mut gateway);
     let mut rows: Vec<_> = gateway
@@ -127,7 +128,7 @@ pub fn offline_turns(
     }
     local.sort_unstable_by(|a, b| (a.turn.at_ms, &a.id).cmp(&(b.turn.at_ms, &b.id)));
     remove_gateway_duplicates(state_dir, &mut local, since_ms, options.until_ms)?;
-    rows.extend(local.into_iter().rev().map(|call| ListedTurn {
+    rows.extend(local.into_iter().rev().take(limit).map(|call| ListedTurn {
         turn: call.turn,
         source: "local_session",
         local_call_id: Some(call.id),
@@ -138,17 +139,6 @@ pub fn offline_turns(
         turns: rows,
         unreadable_agents,
     })
-}
-
-// Complete, exact token splits are a prerequisite for matching. In particular,
-// a native event with missing input/output must not mask a metered reply.
-fn signature(turn: &TurnUsage) -> Option<[u64; 4]> {
-    Some([
-        turn.input_tokens?,
-        turn.cache_read_tokens.unwrap_or(0),
-        turn.cache_creation_tokens.unwrap_or(0),
-        turn.output_tokens?,
-    ])
 }
 
 fn remove_gateway_duplicates(
@@ -165,6 +155,13 @@ fn remove_gateway_duplicates(
     // hide a local call if its gateway copy is outside the selected dates.
     let start = first.turn.at_ms.saturating_sub(SAME_SESSION_WINDOW_MS);
     let end = last.turn.at_ms.saturating_add(SAME_SESSION_WINDOW_MS + 1);
+    let signatures: HashSet<_> = local
+        .iter()
+        .filter_map(|call| signature(&call.turn))
+        .collect();
+    if signatures.is_empty() {
+        return Ok(());
+    }
     let gateway = read_ledger_turns(
         state_dir,
         &TurnQuery {
@@ -173,6 +170,7 @@ fn remove_gateway_duplicates(
             limit: MAX_TRACKED_TURNS,
             ..TurnQuery::default()
         },
+        Some(&signatures),
     )?;
     let mut by_tokens = HashMap::<_, Vec<_>>::new();
     for (index, turn) in gateway.iter().enumerate().rev() {

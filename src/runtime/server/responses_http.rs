@@ -20,7 +20,7 @@ pub(super) async fn responses(
     log_responses_route(&requested_model, &route);
     if super::compact::is_v2_compaction_request(&body) {
         if let Some(response) =
-            super::compact::context_checkpoint_response(&state, &headers, &body).await?
+            super::compact::context_checkpoint_response(&state, &headers, &mut body).await?
         {
             return Ok(response);
         }

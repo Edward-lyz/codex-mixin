@@ -2,20 +2,19 @@
 //! CLI state itself: every query and change goes through `--no-tui` commands
 //! whose JSON output and structured errors form the contract.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use smol::io::{AsyncRead, AsyncReadExt as _};
+use smol::{Timer, future, process};
 
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(90);
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Daemons such as `service start` inherit the pipes; once the CLI exits its
 /// own output is complete after this drain window.
 const PIPE_DRAIN: Duration = Duration::from_secs(3);
@@ -212,7 +211,7 @@ impl Cli {
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
             .arg(encoded)
             .env("CODEX_MIXIN_REPAIR_CLI", &self.executable);
-        capture(&mut command, &[], CHANGE_TIMEOUT, false, progress).map_err(|error| {
+        capture(command, &[], CHANGE_TIMEOUT, false, progress).map_err(|error| {
             CliError::new(rust_i18n::t!(
                 "cli.startup_repair_failed",
                 error = error.message
@@ -235,7 +234,7 @@ impl Cli {
         for secret in secrets {
             command.env(secret.variable, &secret.value);
         }
-        capture(&mut command, secrets, timeout, read_only, progress)
+        capture(command, secrets, timeout, read_only, progress)
     }
 
     fn command(&self, args: &[String]) -> CliResult<Command> {
@@ -268,8 +267,9 @@ pub(crate) fn startup_task_access_denied(message: &str) -> bool {
         })
 }
 
+/// Blocks the dedicated CLI worker. Never call on the GPUI foreground executor.
 fn capture(
-    command: &mut Command,
+    mut command: Command,
     secrets: &[Secret],
     timeout: Duration,
     read_only: bool,
@@ -277,61 +277,90 @@ fn capture(
 ) -> CliResult<String> {
     // GUI callers never hand a terminal to the CLI; DUCX relies on this
     // to open its own visible QR login window.
-    command
+    hide_console_window(&mut command);
+    let mut child = process::Command::from(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_console_window(command);
-    let mut child = command.spawn().map_err(|error| {
-        CliError::new(rust_i18n::t!("cli.spawn_failed", error = error.to_string()))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            CliError::new(rust_i18n::t!("cli.spawn_failed", error = error.to_string()))
+        })?;
+    let mut stdout = PipeBuffer::default();
+    let mut stderr = PipeBuffer::default();
+    // Keep the plain CLI worker's QoS, but wake on exit or pipe readiness
+    // instead of polling the process and starting two more threads per query.
+    let status = smol::block_on(async {
+        let pipes = future::zip(
+            stdout.read(child.stdout.take(), None, &[]),
+            stderr.read(child.stderr.take(), progress, secrets),
+        );
+        let mut pipes = std::pin::pin!(pipes);
+        let mut exit = std::pin::pin!(wait_with_deadline(&mut child, timeout, read_only));
+        let status = future::or(async { Some(exit.as_mut().await) }, async {
+            pipes.as_mut().await;
+            None
+        })
+        .await;
+        match status {
+            None => exit.await,
+            Some(Err(error)) => Err(error),
+            Some(Ok(status)) => {
+                // A daemon may still hold either write end after the CLI exits.
+                future::or(
+                    async {
+                        pipes.await;
+                    },
+                    async {
+                        Timer::after(PIPE_DRAIN).await;
+                    },
+                )
+                .await;
+                Ok(status)
+            }
+        }
     })?;
-    let stdout = PipeReader::spawn(child.stdout.take(), None, Vec::new());
-    let stderr = PipeReader::spawn(child.stderr.take(), progress, secrets.to_vec());
-    let status = wait_with_deadline(&mut child, timeout, read_only)?;
-    let output = redact(&stdout.collect()?, secrets);
-    let errors = redact(&stderr.collect()?, secrets);
+    let output = redact(stdout.collect()?, secrets);
+    let errors = stderr.collect()?;
     if status.success() {
         return Ok(output);
     }
-    Err(decode_error(&errors, &output, status.code()))
+    Err(decode_error(
+        &redact(errors, secrets),
+        &output,
+        status.code(),
+    ))
 }
 
-fn wait_with_deadline(
-    child: &mut Child,
+async fn wait_with_deadline(
+    child: &mut process::Child,
     timeout: Duration,
     read_only: bool,
 ) -> CliResult<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(POLL_INTERVAL);
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let key = if read_only {
-                    "cli.query_timeout"
-                } else {
-                    "cli.change_timeout"
-                };
-                return Err(CliError::new(rust_i18n::t!(key)));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CliError::new(error.to_string()));
-            }
-        }
+    let status = future::or(
+        async {
+            child
+                .status()
+                .await
+                .map_err(|error| CliError::new(error.to_string()))
+        },
+        async {
+            Timer::after(timeout).await;
+            let key = if read_only {
+                "cli.query_timeout"
+            } else {
+                "cli.change_timeout"
+            };
+            Err(CliError::new(rust_i18n::t!(key)))
+        },
+    )
+    .await;
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.status().await;
     }
-}
-
-/// Collects one pipe on its own thread so stdout and stderr never block each
-/// other. Progress lines on stderr are redacted and forwarded as they arrive.
-struct PipeReader {
-    buffer: Arc<Mutex<PipeBuffer>>,
-    done: mpsc::Receiver<()>,
+    status
 }
 
 #[derive(Default)]
@@ -341,83 +370,64 @@ struct PipeBuffer {
     error: Option<String>,
 }
 
-impl PipeReader {
-    fn spawn<R: Read + Send + 'static>(
+impl PipeBuffer {
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
         pipe: Option<R>,
         progress: Option<Progress>,
-        secrets: Vec<Secret>,
-    ) -> Self {
-        let buffer = Arc::new(Mutex::new(PipeBuffer::default()));
-        let (sender, done) = mpsc::channel();
+        secrets: &[Secret],
+    ) {
         let Some(mut pipe) = pipe else {
-            let _ = sender.send(());
-            return Self { buffer, done };
+            return;
         };
-        let shared = buffer.clone();
-        thread::spawn(move || {
-            let mut line = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            loop {
-                let count = match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => count,
-                    Err(error) => {
-                        if let Ok(mut state) = shared.lock() {
-                            state.error = Some(error.to_string());
-                        }
-                        break;
-                    }
-                };
-                if let Ok(mut state) = shared.lock() {
-                    // Past the limit the pipe keeps draining so the child
-                    // never blocks on a full pipe; the excess is dropped.
-                    if state.bytes.len() + count > OUTPUT_LIMIT {
-                        state.overflowed = true;
-                    } else {
-                        state.bytes.extend_from_slice(&chunk[..count]);
-                    }
+        let mut line_start = 0;
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let count = match pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    break;
                 }
-                let Some(progress) = &progress else {
-                    continue;
-                };
-                for byte in &chunk[..count] {
-                    if *byte != b'\n' {
-                        line.push(*byte);
-                        continue;
-                    }
-                    let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-                    line.clear();
-                    if let Some(message) = text.strip_prefix(PROGRESS_PREFIX) {
-                        progress(redact(message, &secrets));
+            };
+            // Drain even on overflow. Do not assemble a second, unbounded
+            // progress line or emit fragments of a redacted secret.
+            let start = self.bytes.len();
+            if self.overflowed || start + count > OUTPUT_LIMIT {
+                self.overflowed = true;
+                smol::future::yield_now().await;
+                continue;
+            }
+            self.bytes.extend_from_slice(&chunk[..count]);
+            if let Some(progress) = &progress {
+                for end in (start..self.bytes.len()).filter(|&i| self.bytes[i] == b'\n') {
+                    let text = String::from_utf8_lossy(&self.bytes[line_start..end]);
+                    line_start = end + 1;
+                    if let Some(message) = text.trim_end().strip_prefix(PROGRESS_PREFIX) {
+                        progress(redact(message.to_owned(), secrets));
                     }
                 }
             }
-            let _ = sender.send(());
-        });
-        Self { buffer, done }
+        }
     }
 
     /// Returns what the pipe produced. A daemon may keep the pipe open after
     /// the CLI exits; after the drain window the bytes read so far are the
     /// CLI's complete output.
     fn collect(self) -> CliResult<String> {
-        let _ = self.done.recv_timeout(PIPE_DRAIN);
-        let state = self
-            .buffer
-            .lock()
-            .map_err(|_| CliError::new(rust_i18n::t!("cli.worker_stopped")))?;
-        if state.overflowed {
+        if self.overflowed {
             return Err(CliError::new(rust_i18n::t!("cli.output_limit")));
         }
-        if let Some(error) = &state.error {
-            return Err(CliError::new(error.clone()));
+        if let Some(error) = self.error {
+            return Err(CliError::new(error));
         }
-        Ok(String::from_utf8_lossy(&state.bytes).into_owned())
+        Ok(String::from_utf8(self.bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 }
 
-fn redact(value: &str, secrets: &[Secret]) -> String {
-    let mut value = value.to_owned();
+fn redact(mut value: String, secrets: &[Secret]) -> String {
     for secret in secrets.iter().filter(|secret| !secret.value.is_empty()) {
         if let Ok(encoded) = serde_json::to_string(&secret.value) {
             let encoded = encoded.trim_matches('"');

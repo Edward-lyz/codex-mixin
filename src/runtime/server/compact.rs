@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::config::ensure_compaction_secret;
 use crate::context::checkpoint;
 use crate::error::GatewayError;
-use crate::gateway::ResolvedModelRoute;
+use crate::gateway::{ContextBody, ResolvedModelRoute};
 use crate::protocol::compaction::{self, CompactionSummary};
 
 use super::auth::check_gateway_auth;
@@ -28,9 +28,9 @@ pub(super) async fn compact(
     body: Body,
 ) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let body = super::request_body::parse_json(body).await?;
+    let mut body = super::request_body::parse_json(body).await?;
     validate_compact_request(&body)?;
-    if let Some(response) = context_checkpoint_response(&state, &headers, &body).await? {
+    if let Some(response) = context_checkpoint_response(&state, &headers, &mut body).await? {
         return Ok(response);
     }
     let body = expand_archived_checkpoints(&state, &headers, body).await?;
@@ -142,10 +142,10 @@ fn compaction_http_response(response: Value, stream: bool) -> Result<Response, G
 pub(super) async fn context_checkpoint_response(
     state: &AppState,
     headers: &HeaderMap,
-    body: &Value,
+    body: &mut Value,
 ) -> Result<Option<Response>, GatewayError> {
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    context_checkpoint(state, headers, body)
+    context_checkpoint(state, headers, ContextBody::Consume(body))
         .await?
         .map(|response| compaction_http_response(response, stream))
         .transpose()
@@ -179,8 +179,14 @@ async fn expand_archived_checkpoints(
         .await
         .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
     let window_tokens = engine.settings().context_window_tokens.unwrap_or(0);
-    let view =
-        crate::gateway::context_input(&engine, &session, headers, &body, window_tokens).await?;
+    let view = crate::gateway::context_input(
+        &engine,
+        &session,
+        headers,
+        ContextBody::Consume(&mut body),
+        window_tokens,
+    )
+    .await?;
     body["input"] = Value::Array(view.items);
     if let Some(object) = body.as_object_mut() {
         object.remove("previous_response_id");
@@ -191,7 +197,7 @@ async fn expand_archived_checkpoints(
 pub(super) async fn context_checkpoint(
     state: &AppState,
     headers: &HeaderMap,
-    body: &Value,
+    request: ContextBody<'_>,
 ) -> Result<Option<Value>, GatewayError> {
     let Some(engine) = state.gateway.context_engine() else {
         return Ok(None);
@@ -199,6 +205,10 @@ pub(super) async fn context_checkpoint(
     if !engine.is_enabled() {
         return Ok(None);
     }
+    let body: &Value = match &request {
+        ContextBody::Consume(body) => body,
+        ContextBody::Preserve(body) => body,
+    };
     let Some(session) =
         crate::gateway::explicit_context_session(state.gateway.as_ref(), headers, body)?
     else {
@@ -207,20 +217,21 @@ pub(super) async fn context_checkpoint(
     let model = body
         .get("model")
         .and_then(Value::as_str)
-        .ok_or_else(|| GatewayError::BadRequest("compact request missing model".to_owned()))?;
+        .ok_or_else(|| GatewayError::BadRequest("compact request missing model".to_owned()))?
+        .to_owned();
     let _lease = engine
         .acquire_lease(&session)
         .await
         .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
     let window_tokens = engine.settings().context_window_tokens.unwrap_or(0);
     let view =
-        crate::gateway::context_input(&engine, &session, headers, body, window_tokens).await?;
+        crate::gateway::context_input(&engine, &session, headers, request, window_tokens).await?;
     let secret = ensure_compaction_secret().map_err(GatewayError::Other)?;
     let (history_len, history_tip) = engine
         .history_anchor(&session)
         .map_err(GatewayError::Other)?;
     let token = checkpoint::encode(
-        model,
+        &model,
         &session,
         view.revision,
         history_len,

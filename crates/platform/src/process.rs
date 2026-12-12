@@ -116,6 +116,19 @@ pub fn interactive_output_to_stderr(command: &mut tokio::process::Command) -> st
 }
 
 pub fn prepare_daemon_command(command: &mut Command) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // The CLI daemon inherits its parent's environment. Match the launchd
+        // and desktop libmalloc opt-in unless explicitly set or removed.
+        const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+        if std::env::var_os(MALLOC_SPACE_EFFICIENT).is_none()
+            && !command
+                .get_envs()
+                .any(|(key, _)| key == MALLOC_SPACE_EFFICIENT)
+        {
+            command.env(MALLOC_SPACE_EFFICIENT, "1");
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

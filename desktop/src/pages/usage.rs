@@ -6,18 +6,18 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike as _, Timelike as _};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{Progress, ProgressIndicator};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, BarChart};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId, Entity,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window, div, list, prelude::FluentBuilder as _, px,
 };
 use rust_i18n::t;
 use serde::Deserialize;
@@ -55,7 +55,7 @@ enum UsageChartMode {
     Tokens,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct DailyUsage {
     day: i64,
     provider_id: String,
@@ -131,7 +131,7 @@ enum UsageView {
 }
 
 /// One upstream reply from `usage --turns`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Turn {
     at_ms: i64,
     session: String,
@@ -211,31 +211,23 @@ impl Turn {
     }
 
     fn render_agent(&self, local_agents: &[LocalUsageAgent], cx: &App) -> impl IntoElement {
-        let client = self.client.as_deref();
-        let (label, icon) = match client {
-            None | Some("gateway") => (tr!("usage.turn.unknown_source"), div().into_any_element()),
-            Some(client) => (
-                agent_label(client),
-                agent_icon(
-                    &local_agents
-                        .iter()
-                        .find(|agent| agent.client == client)
-                        .map_or_else(
-                            || client.to_ascii_lowercase().replace(' ', "-"),
-                            |agent| agent.id.clone(),
-                        ),
-                    cx,
-                ),
-            ),
+        let cell = h_flex()
+            .w(px(TURN_AGENT_WIDTH))
+            .flex_none()
+            .overflow_hidden();
+        let Some(client) = self.client.as_deref().filter(|name| *name != "gateway") else {
+            return cell
+                .truncate()
+                .text_color(cx.theme().colors.muted_foreground)
+                .child(tr!("usage.turn.unknown_source"));
         };
-        h_flex()
-            .min_w_0()
-            .when(client.is_none_or(|name| name == "gateway"), |source| {
-                source.text_color(cx.theme().colors.muted_foreground)
-            })
-            .gap_1p5()
+        let icon = match local_agents.iter().find(|agent| agent.client == client) {
+            Some(agent) => agent_icon(&agent.id, cx),
+            None => agent_icon(&client.to_ascii_lowercase().replace(' ', "-"), cx),
+        };
+        cell.gap_1p5()
             .child(div().flex_none().child(icon))
-            .child(div().truncate().child(label))
+            .child(div().truncate().child(agent_label(client)))
     }
 
     fn cache_hit(&self) -> String {
@@ -256,12 +248,12 @@ impl Turn {
     }
 
     /// Clock time for today's turns, date and time for older ones.
-    fn time(&self) -> SharedString {
+    fn time(&self, today: chrono::NaiveDate) -> SharedString {
         let Some(time) = chrono::DateTime::from_timestamp_millis(self.at_ms) else {
             return NO_VALUE.into();
         };
         let local = time.with_timezone(&chrono::Local);
-        let format = if local.date_naive() == chrono::Local::now().date_naive() {
+        let format = if local.date_naive() == today {
             "%H:%M:%S"
         } else {
             "%m-%d %H:%M"
@@ -339,6 +331,10 @@ pub struct UsagePage {
     limits_open: bool,
     show_all_providers: bool,
     turns: Option<Vec<Turn>>,
+    turn_list: ListState,
+    turn_rows: HashMap<usize, Entity<TurnRow>>,
+    row_agents: Vec<LocalUsageAgent>,
+    row_theme: SharedString,
     turns_error: Option<SharedString>,
     unreadable_agents: Vec<String>,
     turns_loading: bool,
@@ -386,8 +382,9 @@ pub fn compact_number(value: f64) -> String {
 impl UsagePage {
     pub fn new(turns_first: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("usage.turn.search")));
-        let search_subscription = cx.subscribe(&search, |_, _, event, cx| {
+        let search_subscription = cx.subscribe(&search, |page, _, event, cx| {
             if matches!(event, InputEvent::Change) {
+                page.turn_list.reset(0);
                 cx.notify();
             }
         });
@@ -478,6 +475,12 @@ impl UsagePage {
             limits_open: true,
             show_all_providers: false,
             turns: None,
+            turn_rows: HashMap::new(),
+            row_agents: Vec::new(),
+            row_theme: SharedString::default(),
+            // Measure the next row even when the last visible row fits exactly.
+            // Otherwise GPUI can calculate a zero scroll range at that boundary.
+            turn_list: ListState::new(0, ListAlignment::Top, px(1.0)),
             turns_error: None,
             unreadable_agents: Vec::new(),
             turns_loading: false,
@@ -654,7 +657,10 @@ impl UsagePage {
             }
         }
         let task = query::<TurnList>(args, cx);
-        cx.notify();
+        // Only a manual local refresh has a visible loading indicator.
+        if self.include_local || self.turns.is_none() {
+            cx.notify();
+        }
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
@@ -674,6 +680,23 @@ impl UsagePage {
                                 unreadable_agents,
                             } => (turns, unreadable_agents),
                         };
+                        if page.turns.as_ref() == Some(&turns) {
+                            let changed = page.include_local
+                                || page.turns_error.is_some()
+                                || !page.fresh.is_empty()
+                                || page.unreadable_agents != unreadable_agents;
+                            page.fresh.clear();
+                            page.turns_error = None;
+                            page.unreadable_agents = unreadable_agents;
+                            if changed {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if page.selected_turn.is_some() {
+                            // A refresh can move the expanded row even at the same count.
+                            page.turn_list.remeasure();
+                        }
                         // The first read has nothing to compare with, so
                         // only later reads mark turns as new.
                         page.fresh = match &page.turns {
@@ -694,6 +717,7 @@ impl UsagePage {
                                 .filter_map(|turn| turn.client.clone())
                                 .filter(|name| name != "gateway"),
                         );
+                        page.turn_rows.clear();
                         page.turns = Some(turns);
                         page.turns_error = None;
                         page.unreadable_agents = unreadable_agents;
@@ -712,6 +736,8 @@ impl UsagePage {
         // result cannot replace the selected Agent/source or stack log scans.
         self.turns_generation = self.turns_generation.wrapping_add(1);
         self.turns = None;
+        self.turn_rows.clear();
+        self.turn_list.reset(0);
         self.turns_error = None;
         self.unreadable_agents.clear();
         self.selected_turn = None;
@@ -874,7 +900,7 @@ fn weekday_initial(weekday: chrono::Weekday) -> &'static str {
 
 impl UsagePage {
     fn render_chart_card(
-        &mut self,
+        &self,
         days: i64,
         daily_bars: Vec<DayBar>,
         cx: &mut Context<Self>,
@@ -945,6 +971,18 @@ impl UsagePage {
                     })),
             );
 
+        let card = v_flex()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.group_box)
+            .shadow_xs()
+            .child(header);
+        if !open {
+            return card.into_any_element();
+        }
         let legend_item = |color: Hsla, label: SharedString| {
             h_flex()
                 .items_center()
@@ -1079,57 +1117,46 @@ impl UsagePage {
             }
         };
 
-        v_flex()
-            .gap_3()
-            .p_5()
-            .rounded_xl()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box)
-            .shadow_xs()
-            .child(header)
-            .when(open, |card| {
-                card.when(mode == UsageChartMode::Traffic, |card| {
-                    card.child(
-                        h_flex()
-                            .items_center()
-                            .gap_4()
-                            .child(legend_item(colors.chart_1, tr!("usage.traffic.requests")))
-                            .child(legend_item(colors.success, tr!("usage.traffic.cached")))
-                            .child(legend_item(colors.danger, tr!("usage.traffic.errors"))),
-                    )
-                })
-                .child(chart_body)
-            })
-            .into_any_element()
+        card.when(mode == UsageChartMode::Traffic, |card| {
+            card.child(
+                h_flex()
+                    .items_center()
+                    .gap_4()
+                    .child(legend_item(colors.chart_1, tr!("usage.traffic.requests")))
+                    .child(legend_item(colors.success, tr!("usage.traffic.cached")))
+                    .child(legend_item(colors.danger, tr!("usage.traffic.errors"))),
+            )
+        })
+        .child(chart_body)
+        .into_any_element()
     }
 
-    fn build_provider_spend_and_mini(
-        &self,
-        rows: &[DailyUsage],
+    fn build_provider_spend_and_mini<'a>(
+        &'a self,
+        rows: &'a [DailyUsage],
     ) -> (
-        HashMap<String, ProviderSpendSummary>,
-        HashMap<String, ProviderMiniSeries>,
+        HashMap<&'a str, ProviderSpendSummary>,
+        HashMap<&'a str, ProviderMiniSeries>,
     ) {
-        let mut spend: HashMap<String, ProviderSpendSummary> = HashMap::new();
-        let mut mini: HashMap<String, ProviderMiniSeries> = HashMap::new();
+        let mut spend: HashMap<&str, ProviderSpendSummary> = HashMap::new();
+        let mut mini: HashMap<&str, ProviderMiniSeries> = HashMap::new();
 
         // 24h spend & last-5-hours mini bars from hourly buckets.
         let now_ms = chrono::Utc::now().timestamp_millis();
         let hour_ms: i64 = 3_600_000;
         let current_hour_ms = now_ms - now_ms.rem_euclid(hour_ms);
         let start_5h_ms = current_hour_ms - 4 * hour_ms;
-        let mut hourly_map: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
+        let mut hourly_map: HashMap<&str, BTreeMap<i64, u64>> = HashMap::new();
         for bucket in &self.hourly_by_provider {
-            let Some(provider_id) = bucket.provider_id.as_ref() else {
+            let Some(provider_id) = bucket.provider_id.as_deref() else {
                 continue;
             };
-            let entry = spend.entry(provider_id.clone()).or_default();
+            let entry = spend.entry(provider_id).or_default();
             entry.cost_24h += bucket.estimated_cost_usd;
             if bucket.bucket_start_ms >= start_5h_ms && bucket.bucket_start_ms <= current_hour_ms {
                 let slot = bucket.bucket_start_ms - bucket.bucket_start_ms.rem_euclid(hour_ms);
                 *hourly_map
-                    .entry(provider_id.clone())
+                    .entry(provider_id)
                     .or_default()
                     .entry(slot)
                     .or_default() += bucket.requests;
@@ -1156,19 +1183,19 @@ impl UsagePage {
         let today_day = today();
         let start_7d = today_day - 6;
         let start_30d = today_day - 29;
-        let mut daily_map: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
+        let mut daily_map: HashMap<&str, BTreeMap<i64, u64>> = HashMap::new();
         for row in rows {
             if row.day < start_30d {
                 continue;
             }
-            let entry = spend.entry(row.provider_id.clone()).or_default();
+            let entry = spend.entry(&row.provider_id).or_default();
             let cost = row.estimated_cost_usd.unwrap_or_default();
             entry.cost_30d += cost;
             entry.requests_30d += row.request_count;
             if row.day >= start_7d {
                 entry.cost_7d += cost;
                 *daily_map
-                    .entry(row.provider_id.clone())
+                    .entry(&row.provider_id)
                     .or_default()
                     .entry(row.day)
                     .or_default() += row.request_count;
@@ -1193,44 +1220,13 @@ impl UsagePage {
         (spend, mini)
     }
 
-    fn render_usage_limits(&mut self, rows: &[DailyUsage], cx: &mut Context<Self>) -> AnyElement {
+    fn render_usage_limits(&self, rows: &[DailyUsage], cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let open = self.limits_open;
         let show_all = self.show_all_providers;
-        let (spend_map, mini_map) = self.build_provider_spend_and_mini(rows);
-
         let store = Store::global(cx);
         let store_ref = store.read(cx);
-        let providers = store_ref
-            .providers
-            .value
-            .as_ref()
-            .map(|list| list.providers.clone())
-            .unwrap_or_default();
-        let mut quota_cards: Vec<AnyElement> = Vec::new();
         let any_quota_loading = store_ref.quotas.values().any(|slot| slot.loading);
-
-        for provider in providers.into_iter().filter(|provider| provider.enabled) {
-            let slot = store_ref.quotas.get(&provider.id);
-            let entries = slot.and_then(|slot| slot.value.as_deref()).unwrap_or(&[]);
-            let loading = slot.is_some_and(|slot| slot.loading);
-            let spend = spend_map.get(&provider.id);
-            let has_spend = spend.is_some_and(|summary| {
-                summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
-            });
-            if !show_all && entries.is_empty() && !has_spend && !loading {
-                continue;
-            }
-            let mini = mini_map.get(&provider.id);
-            quota_cards.push(render_quota_card(
-                &provider,
-                slot,
-                QuotaCardDensity::Full,
-                mini,
-                spend,
-                cx,
-            ));
-        }
 
         let filter_tooltip = if show_all {
             tr!("usage.limits.filter_active")
@@ -1321,6 +1317,35 @@ impl UsagePage {
                 )
             })
             .when(open, |section| {
+                let store_ref = store.read(cx);
+                let providers = store_ref
+                    .providers
+                    .value
+                    .as_ref()
+                    .map(|list| list.providers.as_slice())
+                    .unwrap_or_default();
+                let (spend_map, mini_map) = self.build_provider_spend_and_mini(rows);
+                let mut quota_cards = Vec::new();
+                for provider in providers.iter().filter(|provider| provider.enabled) {
+                    let slot = store_ref.quotas.get(&provider.id);
+                    let entries = slot.and_then(|slot| slot.value.as_deref()).unwrap_or(&[]);
+                    let loading = slot.is_some_and(|slot| slot.loading);
+                    let spend = spend_map.get(provider.id.as_str());
+                    let has_spend = spend.is_some_and(|summary| {
+                        summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
+                    });
+                    if !show_all && entries.is_empty() && !has_spend && !loading {
+                        continue;
+                    }
+                    quota_cards.push(render_quota_card(
+                        provider,
+                        slot,
+                        QuotaCardDensity::Full,
+                        mini_map.get(provider.id.as_str()),
+                        spend,
+                        cx,
+                    ));
+                }
                 if quota_cards.is_empty() {
                     section.child(
                         div()
@@ -1340,9 +1365,9 @@ impl UsagePage {
             .into_any_element()
     }
 
-    fn render_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let Some(rows) = self.rows.clone() else {
+        let Some(rows) = self.rows.as_deref() else {
             return match self.error.clone() {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
@@ -1362,9 +1387,16 @@ impl UsagePage {
         let previous_start = start - days;
         let mut current = Totals::default();
         let mut previous = Totals::default();
-        let mut per_day: BTreeMap<i64, f64> = (start..=today).map(|day| (day, 0.0)).collect();
-        let mut per_model: BTreeMap<(String, String), (Totals, Option<f64>)> = BTreeMap::new();
-        for row in &rows {
+        // One-day token bars use hourly buckets, not the daily ledger.
+        let daily_tokens =
+            self.traffic_open && self.chart_mode == UsageChartMode::Tokens && days > 1;
+        let mut per_day = if daily_tokens {
+            vec![0.0; days as usize]
+        } else {
+            Vec::new()
+        };
+        let mut per_model: BTreeMap<(&str, &str), (Totals, Option<f64>)> = BTreeMap::new();
+        for row in rows {
             if row.day < start {
                 if row.day >= previous_start {
                     previous.add(row);
@@ -1372,9 +1404,11 @@ impl UsagePage {
                 continue;
             }
             current.add(row);
-            *per_day.entry(row.day).or_default() += (row.input_tokens + row.output_tokens) as f64;
+            if let Some(tokens) = per_day.get_mut((row.day - start) as usize) {
+                *tokens += (row.input_tokens + row.output_tokens) as f64;
+            }
             let entry = per_model
-                .entry((row.model_id.clone(), row.provider_id.clone()))
+                .entry((&row.model_id, &row.provider_id))
                 .or_default();
             entry.0.add(row);
             if row.output_tps.is_some() {
@@ -1383,8 +1417,9 @@ impl UsagePage {
         }
         let bars: Vec<DayBar> = per_day
             .into_iter()
-            .map(|(day, tokens)| DayBar {
-                label: day_label(day),
+            .enumerate()
+            .map(|(offset, tokens)| DayBar {
+                label: day_label(start + offset as i64),
                 tokens,
             })
             .collect();
@@ -1417,12 +1452,12 @@ impl UsagePage {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_sm().truncate().child(model.clone()))
+                                .child(div().text_sm().truncate().child((*model).to_owned()))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(colors.muted_foreground)
-                                        .child(provider.clone()),
+                                        .child((*provider).to_owned()),
                                 ),
                         )
                         .child(cell(totals.requests.to_string()))
@@ -1516,7 +1551,7 @@ impl UsagePage {
                 cx,
             ));
         let chart_card = self.render_chart_card(days, bars, cx);
-        let usage_limits = self.render_usage_limits(&rows, cx);
+        let usage_limits = self.render_usage_limits(rows, cx);
         div()
             .id("usage-scroll")
             .size_full()
@@ -1598,6 +1633,7 @@ impl UsagePage {
                     .selected(usize::from(self.failed_only))
                     .on_change(cx.listener(|page, index: &usize, _, cx| {
                         page.failed_only = *index == 1;
+                        page.turn_list.reset(0);
                         cx.notify();
                     })),
             )
@@ -1728,21 +1764,20 @@ impl UsagePage {
                 .into_any_element();
         };
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let visible: Vec<&Turn> = turns
+        let visible: Vec<usize> = turns
             .iter()
-            .filter(|turn| !self.failed_only || turn.failed())
-            .filter(|turn| {
+            .enumerate()
+            .filter(|(_, turn)| !self.failed_only || turn.failed())
+            .filter(|(_, turn)| {
                 self.agent_filter.as_deref().is_none_or(|agent| {
                     turn.client
                         .as_deref()
                         .is_some_and(|client| client.eq_ignore_ascii_case(agent))
                 })
             })
-            .filter(|turn| turn.matches(&query))
+            .filter(|(_, turn)| turn.matches(&query))
+            .map(|(index, _)| index)
             .collect();
-        let inspected_key = self.selected_turn.as_deref();
-        let page = cx.entity();
-        let local_agents = local_usage_agents(cx);
         let head = |label: SharedString| {
             div()
                 .text_xs()
@@ -1790,165 +1825,85 @@ impl UsagePage {
                     .text_center(),
             );
         let visible_count = visible.len();
-        let rows = visible.iter().map(|turn| {
-            let key = turn.key();
-            let selected = inspected_key == Some(key.as_str());
-            let fresh = self.fresh.contains(&key) && !cx.reduce_motion();
-            let status_color = if turn.failed() {
-                colors.warning
-            } else {
-                colors.success
-            };
-            let row = h_flex()
-                .id(ElementId::Name(format!("turn-{key}").into()))
-                .px_3()
-                .h_11()
-                .gap_2()
-                .text_xs()
-                .cursor_pointer()
-                .border_b_1()
-                .border_color(colors.border.opacity(0.5))
-                .when(selected, |row| row.bg(colors.primary.opacity(0.08)))
-                .when(!selected, |row| {
-                    row.hover(|style| style.bg(colors.list_hover))
-                })
-                .on_click(cx.listener({
-                    let key = key.clone();
-                    move |page, _, _, cx| {
-                        page.selected_turn =
-                            (page.selected_turn.as_ref() != Some(&key)).then(|| key.clone());
-                        cx.notify();
+        let old_count = self.turn_list.item_count();
+        if old_count != visible_count {
+            // A follow refresh should not reset a scrolled list to the top.
+            let retained = old_count.min(visible_count);
+            self.turn_list
+                .splice(retained..old_count, visible_count - retained);
+        }
+        let today = chrono::Local::now().date_naive();
+        let cache_label = tr!("usage.turn.cache_hit");
+        let agents = local_usage_agents(cx);
+        if self.row_agents != agents || &self.row_theme != cx.theme().theme_name() {
+            self.turn_rows.clear();
+            self.row_agents = agents.to_vec();
+            self.row_theme = cx.theme().theme_name().clone();
+        }
+        let rows = list(
+            self.turn_list.clone(),
+            cx.processor(move |page, index: usize, _, cx| {
+                let turns = page.turns.as_deref().unwrap_or_default();
+                let Some(&source) = visible.get(index) else {
+                    return div().into_any_element();
+                };
+                let Some(turn) = turns.get(source) else {
+                    return div().into_any_element();
+                };
+                let key = turn.key();
+                let selected = page.selected_turn.as_deref() == Some(key.as_str());
+                let fresh = page.fresh.contains(&key) && !cx.reduce_motion();
+                // Source indices survive filtering and are scoped to one ledger snapshot.
+                // Only the fixed-height summary is retained, never the expanded inspector.
+                let cached = page.turn_rows.get(&source).filter(|row| {
+                    let row = row.read(cx);
+                    row.selected == selected && row.today == today && row.cache_label == cache_label
+                });
+                let row = match cached {
+                    Some(row) => row.clone(),
+                    None => {
+                        let owner = cx.weak_entity();
+                        let row = cx.new(|_| TurnRow {
+                            owner,
+                            source,
+                            selected,
+                            today,
+                            cache_label: cache_label.clone(),
+                        });
+                        page.turn_rows.insert(source, row.clone());
+                        row
                     }
-                }))
-                .child(
-                    div().w_4().flex_none().child(
-                        Icon::new(if selected {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size_3()
-                        .text_color(if selected {
-                            colors.primary
-                        } else {
-                            colors.muted_foreground
-                        }),
-                    ),
-                )
-                .child(
+                }
+                .cached(gpui_kit::StyleRefinement::default().w_full().h_11());
+                let row = if fresh {
                     div()
-                        .w(px(TURN_TIME_WIDTH))
-                        .flex_none()
-                        .text_color(colors.muted_foreground)
-                        .child(turn.time()),
-                )
-                .child(
-                    div()
-                        .w(px(TURN_AGENT_WIDTH))
-                        .flex_none()
-                        .overflow_hidden()
-                        .child(turn.render_agent(local_agents, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_medium()
-                        .truncate()
-                        .child(turn.title()),
-                )
-                .child(
+                        .w_full()
+                        .child(row)
+                        .with_animation(
+                            ElementId::Name(format!("turn-enter-{key}").into()),
+                            Animation::new(theme::ENTER_DURATION)
+                                .with_easing(theme::curve(theme::ENTER_CURVE)),
+                            |row, progress| {
+                                row.opacity(progress)
+                                    .relative()
+                                    .top(px(-8.0 * (1.0 - progress)))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                };
+                if selected {
                     v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(if turn.catalog_slug.is_empty() {
-                            NO_VALUE.to_owned()
-                        } else {
-                            turn.catalog_slug.clone()
-                        }))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(if turn.is_local() {
-                                    colors.primary
-                                } else {
-                                    colors.muted_foreground
-                                })
-                                .child(if turn.is_local() {
-                                    tr!("usage.turn.local_session")
-                                } else {
-                                    turn.provider_id.clone().into()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(TURN_TOKEN_WIDTH))
-                        .flex_none()
-                        .text_right()
-                        .child(turn.tokens().map_or_else(
-                            || NO_VALUE.to_owned(),
-                            |tokens| compact_number(tokens as f64),
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .w(px(TURN_CACHE_WIDTH))
-                        .flex_none()
-                        .justify_end()
-                        .gap_2()
-                        .when_some(turn.cache_hit_percent, |cell, percent| {
-                            cell.child(
-                                div().flex_1().pl_2().child(
-                                    Progress::new(ElementId::Name(
-                                        format!("turn-cache-{key}").into(),
-                                    ))
-                                    .with_size(px(4.0))
-                                    .value(percent as f32)
-                                    .color(colors.primary)
-                                    .accessibility_label(tr!("usage.turn.cache_hit")),
-                                ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .w_12()
-                                .flex_none()
-                                .text_right()
-                                .text_color(if turn.cache_hit_percent.is_some() {
-                                    colors.foreground
-                                } else {
-                                    colors.muted_foreground
-                                })
-                                .child(turn.cache_hit()),
-                        ),
-                )
-                .child(
-                    h_flex().w_12().flex_none().justify_center().child(
-                        Icon::new(if turn.failed() {
-                            IconName::TriangleAlert
-                        } else {
-                            IconName::Check
-                        })
-                        .size_3p5()
-                        .text_color(status_color),
-                    ),
-                );
-            let row = if fresh {
-                row.with_animation(
-                    ElementId::Name(format!("turn-enter-{key}").into()),
-                    Animation::new(theme::ENTER_DURATION)
-                        .with_easing(theme::curve(theme::ENTER_CURVE)),
-                    |row, progress| row.opacity(progress).mt(px(-8.0 * (1.0 - progress))),
-                )
-                .into_any_element()
-            } else {
-                row.into_any_element()
-            };
-            v_flex().child(row).when(selected, |row| {
-                row.child(self.render_inspector(turn, turns, &page, cx))
-            })
-        });
+                        .w_full()
+                        .child(row)
+                        .child(page.render_inspector(turn, turns, &cx.entity(), cx))
+                        .into_any_element()
+                } else {
+                    row
+                }
+            }),
+        );
         let list = v_flex()
             .flex_1()
             .min_w_0()
@@ -1962,8 +1917,7 @@ impl UsagePage {
                     .id("turn-rows")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .when(visible.is_empty(), |list| {
+                    .when(visible_count == 0, |list| {
                         list.child(
                             div()
                                 .p_6()
@@ -1972,7 +1926,7 @@ impl UsagePage {
                                 .child(t!("usage.turn.empty")),
                         )
                     })
-                    .children(rows),
+                    .when(visible_count != 0, |list| list.child(rows.size_full())),
             )
             .child(
                 div()
@@ -2058,24 +2012,28 @@ impl UsagePage {
         let same_session =
             |other: &&Turn| other.session == turn.session && other.client == turn.client;
         let session_count = turns.iter().filter(same_session).count();
+        let today = chrono::Local::now().date_naive();
+        let current_key = turn.key();
         let timeline = turns
             .iter()
             .filter(same_session)
             .take(SESSION_TURNS)
-            .filter(|other| other.key() != turn.key())
+            .filter(|other| other.key() != current_key)
             .enumerate()
             .map(|(index, other)| {
                 let key = other.key();
                 Button::new(("session-turn", index))
                     .small()
                     .ghost()
-                    .label(other.time())
+                    .label(other.time(today))
                     .tooltip(other.catalog_slug.clone())
                     .on_click({
                         let page = page.downgrade();
                         move |_, _, cx| {
                             let _ = page.update(cx, |page, cx| {
                                 page.selected_turn = Some(key.clone());
+                                page.turn_list
+                                    .remeasure_items(0..page.turn_list.item_count());
                                 cx.notify();
                             });
                         }
@@ -2148,6 +2106,185 @@ impl UsagePage {
                         .children(timeline),
                 )
             })
+    }
+}
+
+struct TurnRow {
+    owner: WeakEntity<UsagePage>,
+    source: usize,
+    selected: bool,
+    today: chrono::NaiveDate,
+    cache_label: SharedString,
+}
+
+impl Render for TurnRow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(owner) = self.owner.upgrade() else {
+            return div().into_any_element();
+        };
+        let Some(turn) = owner
+            .read(cx)
+            .turns
+            .as_ref()
+            .and_then(|turns| turns.get(self.source))
+        else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme().colors;
+        let selected = self.selected;
+        let today = self.today;
+        let cache_label = &self.cache_label;
+        let key = turn.key();
+        let status_color = if turn.failed() {
+            colors.warning
+        } else {
+            colors.success
+        };
+        let row = h_flex()
+            .id(ElementId::Name(format!("turn-{key}").into()))
+            .w_full()
+            .px_3()
+            .h_11()
+            .gap_2()
+            .text_xs()
+            .cursor_pointer()
+            .border_b_1()
+            .border_color(colors.border.opacity(0.5))
+            .when(selected, |row| row.bg(colors.primary.opacity(0.08)))
+            .when(!selected, |row| {
+                row.hover(|style| style.bg(colors.list_hover))
+            })
+            .on_click({
+                let owner = self.owner.clone();
+                move |_, _, cx| {
+                    let _ = owner.update(cx, |page, cx| {
+                        page.selected_turn =
+                            (page.selected_turn.as_ref() != Some(&key)).then(|| key.clone());
+                        page.turn_list
+                            .remeasure_items(0..page.turn_list.item_count());
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                div().w_4().flex_none().child(
+                    Icon::new(if selected {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size_3()
+                    .text_color(if selected {
+                        colors.primary
+                    } else {
+                        colors.muted_foreground
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(TURN_TIME_WIDTH))
+                    .flex_none()
+                    .text_color(colors.muted_foreground)
+                    .child(turn.time(today)),
+            )
+            .child(turn.render_agent(local_usage_agents(cx), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_medium()
+                    .truncate()
+                    .child(turn.title()),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(if turn.catalog_slug.is_empty() {
+                        NO_VALUE.to_owned()
+                    } else {
+                        turn.catalog_slug.clone()
+                    }))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(if turn.is_local() {
+                                colors.primary
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .child(if turn.is_local() {
+                                tr!("usage.turn.local_session")
+                            } else {
+                                turn.provider_id.clone().into()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(TURN_TOKEN_WIDTH))
+                    .flex_none()
+                    .text_right()
+                    .child(turn.tokens().map_or_else(
+                        || NO_VALUE.to_owned(),
+                        |tokens| compact_number(tokens as f64),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w(px(TURN_CACHE_WIDTH))
+                    .flex_none()
+                    .justify_end()
+                    .gap_2()
+                    .when_some(turn.cache_hit_percent, |cell, percent| {
+                        // A historical percentage is static. Use the accessible
+                        // base indicator without a transition per scrolled row.
+                        cell.child(
+                            Progress::new(("turn-cache", self.source))
+                                .flex_1()
+                                .ml_2()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(colors.primary.opacity(0.2))
+                                .value(percent as f32)
+                                .accessibility_label(cache_label.clone())
+                                .child(
+                                    ProgressIndicator::new()
+                                        .h_full()
+                                        .w(gpui_kit::relative(
+                                            (percent as f32 / 100.).clamp(0., 1.),
+                                        ))
+                                        .rounded_full()
+                                        .bg(colors.primary),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_12()
+                            .flex_none()
+                            .text_right()
+                            .text_color(if turn.cache_hit_percent.is_some() {
+                                colors.foreground
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .child(turn.cache_hit()),
+                    ),
+            )
+            .child(
+                h_flex().w_12().flex_none().justify_center().child(
+                    Icon::new(if turn.failed() {
+                        IconName::TriangleAlert
+                    } else {
+                        IconName::Check
+                    })
+                    .size_3p5()
+                    .text_color(status_color),
+                ),
+            );
+        row.into_any_element()
     }
 }
 
