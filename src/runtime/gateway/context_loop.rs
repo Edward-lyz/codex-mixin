@@ -830,10 +830,11 @@ fn compose_body(
     if let Some(object) = body.as_object_mut() {
         object.remove("previous_response_id");
     }
-    let mut tools: Vec<Value> = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
+    // The round already owns its template copy, including the tool schemas.
+    let mut tools = body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
     tools.retain(|tool| !tool_name(tool).is_some_and(is_context_tool));
     if inject_tools {

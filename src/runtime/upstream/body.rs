@@ -94,7 +94,7 @@ struct SpillWriter {
 impl SpillWriter {
     fn new(limit: usize) -> Self {
         Self {
-            target: SpillTarget::Memory(Vec::with_capacity(64 * 1024)),
+            target: SpillTarget::Memory(Vec::with_capacity(limit.min(64 * 1024))),
             limit,
         }
     }
@@ -114,7 +114,13 @@ impl SpillWriter {
 impl Write for SpillWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if let SpillTarget::Memory(buf) = &mut self.target {
-            if buf.len().saturating_add(bytes.len()) <= self.limit {
+            let required = buf.len().saturating_add(bytes.len());
+            if required <= self.limit {
+                // A large string can leave a non-power-of-two capacity. Don't
+                // double it past the in-memory limit on the next field.
+                if required > buf.capacity() && buf.capacity() > self.limit / 2 {
+                    buf.reserve_exact(self.limit - buf.len());
+                }
                 buf.extend_from_slice(bytes);
                 return Ok(bytes.len());
             }
