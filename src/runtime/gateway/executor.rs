@@ -503,17 +503,15 @@ impl GatewayExecutor {
         let Some(route) = route else {
             return self.dispatch_round(plan, body, headers).await;
         };
-        let original = body.clone();
-        if let Some(model) = route
+        let primary_model = route
             .source
-            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
-        {
+            .strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX);
+        if primary_model.is_some() {
             plan.downstream_model = plan.downstream_model.take().or_else(|| {
                 body.get("model")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
             });
-            body["model"] = serde_json::Value::String(model.to_owned());
         }
         let entry = route.entry_model();
         let turn = self.recent_fallbacks.begin(&entry);
@@ -546,16 +544,23 @@ impl GatewayExecutor {
                     "model {}/{} deprioritized by native plugin health signal",
                     plan.target.provider_id, plan.target.upstream_model_id
                 )))
-            } else if slot == 0 {
-                self.dispatch_round(plan, std::mem::take(&mut body), headers)
-                    .await
             } else {
-                match super::failover::fallback_plan(self, model, original.clone(), plan, headers) {
-                    Ok(mut backup) => {
-                        let body = std::mem::take(&mut backup.body);
-                        self.dispatch_round(&backup, body, headers).await
+                // Keep one pristine input for retries. A skipped target needs no
+                // copy, and the last target can consume the original directly.
+                let mut input = if last { body.take() } else { body.clone() };
+                if slot == 0 {
+                    if let Some(model) = primary_model {
+                        input["model"] = serde_json::Value::String(model.to_owned());
                     }
-                    Err(error) => Err(error),
+                    self.dispatch_round(plan, input, headers).await
+                } else {
+                    match super::failover::fallback_plan(self, model, input, plan, headers) {
+                        Ok(mut backup) => {
+                            let body = std::mem::take(&mut backup.body);
+                            self.dispatch_round(&backup, body, headers).await
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
             };
             match super::failover::settle(attempt, last).await {
