@@ -8,7 +8,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,13 +60,7 @@ pub(crate) fn encode(
         history_len: Some(history_len),
         history_tip,
     };
-    let plaintext = serde_json::to_vec(&payload)?;
-    if plaintext.len() > MAX_PAYLOAD_BYTES {
-        return Err(GatewayError::BadRequest(
-            "context checkpoint exceeds 8 KiB".to_owned(),
-        ));
-    }
-    seal(&plaintext, secret)
+    seal(&payload, secret)
 }
 
 /// Opens a checkpoint token, rejecting tampering and other versions.
@@ -74,8 +68,7 @@ pub(crate) fn decode(token: &str, secret: &str) -> Result<Checkpoint, GatewayErr
     let encoded = token
         .strip_prefix(CHECKPOINT_PREFIX)
         .ok_or_else(|| GatewayError::BadRequest("unsupported context checkpoint".to_owned()))?;
-    let plaintext = open(encoded, secret)?;
-    let checkpoint: Checkpoint = serde_json::from_slice(&plaintext)?;
+    let checkpoint = open(encoded, secret)?;
     if checkpoint.version != VERSION {
         return Err(GatewayError::BadRequest(
             "context checkpoint version mismatch".to_owned(),
@@ -89,49 +82,62 @@ pub(crate) fn decode(token: &str, secret: &str) -> Result<Checkpoint, GatewayErr
     Ok(checkpoint)
 }
 
-fn seal(plaintext: &[u8], secret: &str) -> Result<String, GatewayError> {
+fn seal(payload: &Checkpoint, secret: &str) -> Result<String, GatewayError> {
+    // v2 stores nonce | ciphertext | tag. Serialize directly into the
+    // ciphertext slot so sealing doesn't need a second payload buffer.
+    let mut token = vec![0; NONCE_LEN];
+    serde_json::to_writer(&mut token, payload)?;
+    if token.len() - NONCE_LEN > MAX_PAYLOAD_BYTES {
+        return Err(GatewayError::BadRequest(
+            "context checkpoint exceeds 8 KiB".to_owned(),
+        ));
+    }
     let key = key_from_secret(secret)?;
-    let mut encrypted = plaintext.to_vec();
-    let mut nonce_bytes = [0_u8; 12];
+    let mut nonce_bytes = [0_u8; NONCE_LEN];
     SystemRandom::new()
         .fill(&mut nonce_bytes)
         .map_err(|_| GatewayError::Other(anyhow::anyhow!("generate context checkpoint nonce")))?;
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::empty(),
-        &mut encrypted,
-    )
-    .map_err(|_| GatewayError::Other(anyhow::anyhow!("encrypt context checkpoint")))?;
-    let mut token = nonce_bytes.to_vec();
-    token.extend(encrypted);
-    Ok(format!(
-        "{CHECKPOINT_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(token)
-    ))
+    token[..NONCE_LEN].copy_from_slice(&nonce_bytes);
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut token[NONCE_LEN..],
+        )
+        .map_err(|_| GatewayError::Other(anyhow::anyhow!("encrypt context checkpoint")))?;
+    token.extend_from_slice(tag.as_ref());
+    let capacity = base64::encoded_len(token.len(), false).unwrap_or_default();
+    let mut encoded = String::with_capacity(CHECKPOINT_PREFIX.len() + capacity);
+    encoded.push_str(CHECKPOINT_PREFIX);
+    URL_SAFE_NO_PAD.encode_string(token, &mut encoded);
+    Ok(encoded)
 }
 
-fn open(encoded: &str, secret: &str) -> Result<Vec<u8>, GatewayError> {
-    let mut token = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| GatewayError::BadRequest("invalid context checkpoint".to_owned()))?;
-    if token.len() < 12 {
+fn open(encoded: &str, secret: &str) -> Result<Checkpoint, GatewayError> {
+    // Bound the decoder allocation by the same payload limit as the issuer.
+    let max_token = NONCE_LEN + MAX_PAYLOAD_BYTES + AES_256_GCM.tag_len();
+    let max_encoded = base64::encoded_len(max_token, false)
+        .ok_or_else(|| GatewayError::Other(anyhow::anyhow!("context checkpoint size overflow")))?;
+    if encoded.len() > max_encoded {
         return Err(GatewayError::BadRequest(
             "invalid context checkpoint".to_owned(),
         ));
     }
-    let nonce_bytes: [u8; 12] = token[..12]
-        .try_into()
+    let mut token = URL_SAFE_NO_PAD
+        .decode(encoded)
         .map_err(|_| GatewayError::BadRequest("invalid context checkpoint".to_owned()))?;
-    let mut sealed = token.split_off(12);
+    let (nonce_bytes, sealed) = token
+        .split_first_chunk_mut::<NONCE_LEN>()
+        .ok_or_else(|| GatewayError::BadRequest("invalid context checkpoint".to_owned()))?;
     let key = key_from_secret(secret)?;
     let plaintext = key
         .open_in_place(
-            Nonce::assume_unique_for_key(nonce_bytes),
+            Nonce::assume_unique_for_key(*nonce_bytes),
             Aad::empty(),
-            &mut sealed,
+            sealed,
         )
         .map_err(|_| GatewayError::BadRequest("invalid context checkpoint".to_owned()))?;
-    Ok(plaintext.to_vec())
+    Ok(serde_json::from_slice(plaintext)?)
 }
 
 fn key_from_secret(secret: &str) -> Result<LessSafeKey, GatewayError> {
