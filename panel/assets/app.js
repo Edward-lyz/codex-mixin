@@ -1121,10 +1121,13 @@ function dayLabel(day) {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-// One slot per period so quiet periods stay on the axis: local hours from
-// replies for the one-day range, otherwise the CLI's UTC-day totals.
+// Match the CLI's UTC day boundary even for fractional local time offsets.
+// Keep quiet periods on the axis and display hourly labels in local time.
 function usageSlots(daily, turns, days) {
-  const firstDay = Math.floor(Date.now() / DAY_MS) - days + 1;
+  const now = Date.now();
+  const firstDay = Math.floor(now / DAY_MS) - days + 1;
+  const current = emptyStats();
+  const previous = emptyStats();
   const slots = [];
   const add = (slot, stats, provider) => {
     if (!slot) return;
@@ -1132,19 +1135,31 @@ function usageSlots(daily, turns, days) {
     slot.byProvider.set(provider, addStats(slot.byProvider.get(provider) || emptyStats(), stats));
   };
   if (days === 1) {
-    const start = new Date(firstDay * DAY_MS);
-    start.setMinutes(0, 0, 0);
-    for (let at = start.getTime(); at <= Date.now(); at += HOUR_MS) {
-      slots.push({ start: at, end: at + HOUR_MS, label: `${new Date(at).getHours()}:00`, total: emptyStats(), byProvider: new Map() });
+    const firstHour = firstDay * DAY_MS;
+    for (let at = firstHour; at <= now; at += HOUR_MS) {
+      const local = new Date(at);
+      const label = `${local.getHours()}:${String(local.getMinutes()).padStart(2, "0")}`;
+      slots.push({ start: at, end: at + HOUR_MS, label, total: emptyStats(), byProvider: new Map() });
     }
-    for (const turn of turns) add(slots.find((slot) => slot.start <= turn.at_ms && turn.at_ms < slot.end), rowStats(turn, turnFailed(turn), true), turn.provider_id);
+    for (const turn of turns) {
+      const slot = slots[Math.floor((turn.at_ms - firstHour) / HOUR_MS)];
+      if (slot) add(slot, rowStats(turn, turnFailed(turn), true), turn.provider_id);
+    }
   } else {
     for (let day = firstDay; day < firstDay + days; day += 1) {
       slots.push({ start: day * DAY_MS, end: (day + 1) * DAY_MS, label: dayLabel(day), total: emptyStats(), byProvider: new Map() });
     }
-    for (const row of daily) add(slots[row.day - firstDay], rowStats(row), row.provider_id);
   }
-  return slots;
+  for (const row of daily) {
+    const stats = rowStats(row);
+    if (row.day >= firstDay) {
+      addStats(current, stats);
+      if (days !== 1) add(slots[row.day - firstDay], stats, row.provider_id);
+    } else {
+      addStats(previous, stats);
+    }
+  }
+  return { slots, current, previous };
 }
 
 function seriesClass(keys, key) {
@@ -1378,24 +1393,26 @@ RENDERERS.usage = () => {
   if (!usagePage.data) return [toolbar, h("div", { class: "skeleton" })];
 
   const days = Number(usagePage.days);
-  const firstDay = Math.floor(Date.now() / DAY_MS) - days + 1;
-  const rows = daily.filter(byProvider);
-  const sum = (list) => list.reduce((total, row) => addStats(total, rowStats(row)), emptyStats());
-  const current = sum(rows.filter((row) => row.day >= firstDay));
-  const previous = sum(rows.filter((row) => row.day < firstDay));
-  const slots = usageSlots(rows.filter((row) => row.day >= firstDay), allTurns.filter(byProvider), days);
+  const rows = usagePage.provider ? daily.filter(byProvider) : daily;
+  const providerTurns = usagePage.provider ? allTurns.filter(byProvider) : allTurns;
+  const { slots, current, previous } = usageSlots(rows, providerTurns, days);
   const providerTotals = new Map();
   for (const slot of slots) for (const [key, stats] of slot.byProvider) providerTotals.set(key, (providerTotals.get(key) || 0) + tokensOf(stats));
   const keys = [...providerTotals.entries()].sort((a, b) => b[1] - a[1]).map(([key]) => key);
 
-  const source = (usagePage.slot ? usagePage.slotTurns || [] : allTurns).filter(byProvider);
-  const substitutions = source.filter(turnSubstituted).length;
-  const turns = source
-    .filter((turn) => !usagePage.session || turn.session === usagePage.session)
-    .filter((turn) => usagePage.status === "all" || (usagePage.status === "failed") === turnFailed(turn))
-    .filter((turn) => !usagePage.model || turn.upstream_model_id === usagePage.model)
-    .filter((turn) => !usagePage.client || turn.client === usagePage.client)
-    .filter((turn) => !usagePage.substitutions || turnSubstituted(turn));
+  const source = usagePage.slot ? (usagePage.slotTurns || []).filter(byProvider) : providerTurns;
+  let substitutions = 0;
+  const turns = [];
+  for (const turn of source) {
+    const substituted = turnSubstituted(turn);
+    if (substituted) substitutions += 1;
+    if (usagePage.session && turn.session !== usagePage.session) continue;
+    if (usagePage.status !== "all" && (usagePage.status === "failed") !== turnFailed(turn)) continue;
+    if (usagePage.model && turn.upstream_model_id !== usagePage.model) continue;
+    if (usagePage.client && turn.client !== usagePage.client) continue;
+    if (usagePage.substitutions && !substituted) continue;
+    turns.push(turn);
+  }
   const chartControls = h("div", { class: "usage-toolbar" },
     segmented([["tokens", "Tokens"], ["requests", t("请求")], ["cost", t("费用")]], usagePage.chart, (chart) => { usagePage.chart = chart; render({ animate: false }); }, t("图表指标")),
     segmented([["merge", t("构成")], ["split", t("按 Provider")]], usagePage.split ? "split" : "merge", (value) => { usagePage.split = value === "split"; render({ animate: false }); }, t("图表分组")));
