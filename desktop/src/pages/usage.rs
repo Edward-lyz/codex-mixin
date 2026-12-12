@@ -55,7 +55,7 @@ enum UsageChartMode {
     Tokens,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct DailyUsage {
     day: i64,
     provider_id: String,
@@ -900,7 +900,7 @@ fn weekday_initial(weekday: chrono::Weekday) -> &'static str {
 
 impl UsagePage {
     fn render_chart_card(
-        &mut self,
+        &self,
         days: i64,
         daily_bars: Vec<DayBar>,
         cx: &mut Context<Self>,
@@ -971,6 +971,18 @@ impl UsagePage {
                     })),
             );
 
+        let card = v_flex()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.group_box)
+            .shadow_xs()
+            .child(header);
+        if !open {
+            return card.into_any_element();
+        }
         let legend_item = |color: Hsla, label: SharedString| {
             h_flex()
                 .items_center()
@@ -1105,57 +1117,46 @@ impl UsagePage {
             }
         };
 
-        v_flex()
-            .gap_3()
-            .p_5()
-            .rounded_xl()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box)
-            .shadow_xs()
-            .child(header)
-            .when(open, |card| {
-                card.when(mode == UsageChartMode::Traffic, |card| {
-                    card.child(
-                        h_flex()
-                            .items_center()
-                            .gap_4()
-                            .child(legend_item(colors.chart_1, tr!("usage.traffic.requests")))
-                            .child(legend_item(colors.success, tr!("usage.traffic.cached")))
-                            .child(legend_item(colors.danger, tr!("usage.traffic.errors"))),
-                    )
-                })
-                .child(chart_body)
-            })
-            .into_any_element()
+        card.when(mode == UsageChartMode::Traffic, |card| {
+            card.child(
+                h_flex()
+                    .items_center()
+                    .gap_4()
+                    .child(legend_item(colors.chart_1, tr!("usage.traffic.requests")))
+                    .child(legend_item(colors.success, tr!("usage.traffic.cached")))
+                    .child(legend_item(colors.danger, tr!("usage.traffic.errors"))),
+            )
+        })
+        .child(chart_body)
+        .into_any_element()
     }
 
-    fn build_provider_spend_and_mini(
-        &self,
-        rows: &[DailyUsage],
+    fn build_provider_spend_and_mini<'a>(
+        &'a self,
+        rows: &'a [DailyUsage],
     ) -> (
-        HashMap<String, ProviderSpendSummary>,
-        HashMap<String, ProviderMiniSeries>,
+        HashMap<&'a str, ProviderSpendSummary>,
+        HashMap<&'a str, ProviderMiniSeries>,
     ) {
-        let mut spend: HashMap<String, ProviderSpendSummary> = HashMap::new();
-        let mut mini: HashMap<String, ProviderMiniSeries> = HashMap::new();
+        let mut spend: HashMap<&str, ProviderSpendSummary> = HashMap::new();
+        let mut mini: HashMap<&str, ProviderMiniSeries> = HashMap::new();
 
         // 24h spend & last-5-hours mini bars from hourly buckets.
         let now_ms = chrono::Utc::now().timestamp_millis();
         let hour_ms: i64 = 3_600_000;
         let current_hour_ms = now_ms - now_ms.rem_euclid(hour_ms);
         let start_5h_ms = current_hour_ms - 4 * hour_ms;
-        let mut hourly_map: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
+        let mut hourly_map: HashMap<&str, BTreeMap<i64, u64>> = HashMap::new();
         for bucket in &self.hourly_by_provider {
-            let Some(provider_id) = bucket.provider_id.as_ref() else {
+            let Some(provider_id) = bucket.provider_id.as_deref() else {
                 continue;
             };
-            let entry = spend.entry(provider_id.clone()).or_default();
+            let entry = spend.entry(provider_id).or_default();
             entry.cost_24h += bucket.estimated_cost_usd;
             if bucket.bucket_start_ms >= start_5h_ms && bucket.bucket_start_ms <= current_hour_ms {
                 let slot = bucket.bucket_start_ms - bucket.bucket_start_ms.rem_euclid(hour_ms);
                 *hourly_map
-                    .entry(provider_id.clone())
+                    .entry(provider_id)
                     .or_default()
                     .entry(slot)
                     .or_default() += bucket.requests;
@@ -1182,19 +1183,19 @@ impl UsagePage {
         let today_day = today();
         let start_7d = today_day - 6;
         let start_30d = today_day - 29;
-        let mut daily_map: HashMap<String, BTreeMap<i64, u64>> = HashMap::new();
+        let mut daily_map: HashMap<&str, BTreeMap<i64, u64>> = HashMap::new();
         for row in rows {
             if row.day < start_30d {
                 continue;
             }
-            let entry = spend.entry(row.provider_id.clone()).or_default();
+            let entry = spend.entry(&row.provider_id).or_default();
             let cost = row.estimated_cost_usd.unwrap_or_default();
             entry.cost_30d += cost;
             entry.requests_30d += row.request_count;
             if row.day >= start_7d {
                 entry.cost_7d += cost;
                 *daily_map
-                    .entry(row.provider_id.clone())
+                    .entry(&row.provider_id)
                     .or_default()
                     .entry(row.day)
                     .or_default() += row.request_count;
@@ -1219,44 +1220,13 @@ impl UsagePage {
         (spend, mini)
     }
 
-    fn render_usage_limits(&mut self, rows: &[DailyUsage], cx: &mut Context<Self>) -> AnyElement {
+    fn render_usage_limits(&self, rows: &[DailyUsage], cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let open = self.limits_open;
         let show_all = self.show_all_providers;
-        let (spend_map, mini_map) = self.build_provider_spend_and_mini(rows);
-
         let store = Store::global(cx);
         let store_ref = store.read(cx);
-        let providers = store_ref
-            .providers
-            .value
-            .as_ref()
-            .map(|list| list.providers.clone())
-            .unwrap_or_default();
-        let mut quota_cards: Vec<AnyElement> = Vec::new();
         let any_quota_loading = store_ref.quotas.values().any(|slot| slot.loading);
-
-        for provider in providers.into_iter().filter(|provider| provider.enabled) {
-            let slot = store_ref.quotas.get(&provider.id);
-            let entries = slot.and_then(|slot| slot.value.as_deref()).unwrap_or(&[]);
-            let loading = slot.is_some_and(|slot| slot.loading);
-            let spend = spend_map.get(&provider.id);
-            let has_spend = spend.is_some_and(|summary| {
-                summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
-            });
-            if !show_all && entries.is_empty() && !has_spend && !loading {
-                continue;
-            }
-            let mini = mini_map.get(&provider.id);
-            quota_cards.push(render_quota_card(
-                &provider,
-                slot,
-                QuotaCardDensity::Full,
-                mini,
-                spend,
-                cx,
-            ));
-        }
 
         let filter_tooltip = if show_all {
             tr!("usage.limits.filter_active")
@@ -1347,6 +1317,35 @@ impl UsagePage {
                 )
             })
             .when(open, |section| {
+                let store_ref = store.read(cx);
+                let providers = store_ref
+                    .providers
+                    .value
+                    .as_ref()
+                    .map(|list| list.providers.as_slice())
+                    .unwrap_or_default();
+                let (spend_map, mini_map) = self.build_provider_spend_and_mini(rows);
+                let mut quota_cards = Vec::new();
+                for provider in providers.iter().filter(|provider| provider.enabled) {
+                    let slot = store_ref.quotas.get(&provider.id);
+                    let entries = slot.and_then(|slot| slot.value.as_deref()).unwrap_or(&[]);
+                    let loading = slot.is_some_and(|slot| slot.loading);
+                    let spend = spend_map.get(provider.id.as_str());
+                    let has_spend = spend.is_some_and(|summary| {
+                        summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
+                    });
+                    if !show_all && entries.is_empty() && !has_spend && !loading {
+                        continue;
+                    }
+                    quota_cards.push(render_quota_card(
+                        provider,
+                        slot,
+                        QuotaCardDensity::Full,
+                        mini_map.get(provider.id.as_str()),
+                        spend,
+                        cx,
+                    ));
+                }
                 if quota_cards.is_empty() {
                     section.child(
                         div()
@@ -1366,9 +1365,9 @@ impl UsagePage {
             .into_any_element()
     }
 
-    fn render_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let Some(rows) = self.rows.clone() else {
+        let Some(rows) = self.rows.as_deref() else {
             return match self.error.clone() {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
@@ -1388,9 +1387,16 @@ impl UsagePage {
         let previous_start = start - days;
         let mut current = Totals::default();
         let mut previous = Totals::default();
-        let mut per_day: BTreeMap<i64, f64> = (start..=today).map(|day| (day, 0.0)).collect();
-        let mut per_model: BTreeMap<(String, String), (Totals, Option<f64>)> = BTreeMap::new();
-        for row in &rows {
+        // One-day token bars use hourly buckets, not the daily ledger.
+        let daily_tokens =
+            self.traffic_open && self.chart_mode == UsageChartMode::Tokens && days > 1;
+        let mut per_day = if daily_tokens {
+            vec![0.0; days as usize]
+        } else {
+            Vec::new()
+        };
+        let mut per_model: BTreeMap<(&str, &str), (Totals, Option<f64>)> = BTreeMap::new();
+        for row in rows {
             if row.day < start {
                 if row.day >= previous_start {
                     previous.add(row);
@@ -1398,9 +1404,11 @@ impl UsagePage {
                 continue;
             }
             current.add(row);
-            *per_day.entry(row.day).or_default() += (row.input_tokens + row.output_tokens) as f64;
+            if let Some(tokens) = per_day.get_mut((row.day - start) as usize) {
+                *tokens += (row.input_tokens + row.output_tokens) as f64;
+            }
             let entry = per_model
-                .entry((row.model_id.clone(), row.provider_id.clone()))
+                .entry((&row.model_id, &row.provider_id))
                 .or_default();
             entry.0.add(row);
             if row.output_tps.is_some() {
@@ -1409,8 +1417,9 @@ impl UsagePage {
         }
         let bars: Vec<DayBar> = per_day
             .into_iter()
-            .map(|(day, tokens)| DayBar {
-                label: day_label(day),
+            .enumerate()
+            .map(|(offset, tokens)| DayBar {
+                label: day_label(start + offset as i64),
                 tokens,
             })
             .collect();
@@ -1443,12 +1452,12 @@ impl UsagePage {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_sm().truncate().child(model.clone()))
+                                .child(div().text_sm().truncate().child((*model).to_owned()))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(colors.muted_foreground)
-                                        .child(provider.clone()),
+                                        .child((*provider).to_owned()),
                                 ),
                         )
                         .child(cell(totals.requests.to_string()))
@@ -1542,7 +1551,7 @@ impl UsagePage {
                 cx,
             ));
         let chart_card = self.render_chart_card(days, bars, cx);
-        let usage_limits = self.render_usage_limits(&rows, cx);
+        let usage_limits = self.render_usage_limits(rows, cx);
         div()
             .id("usage-scroll")
             .size_full()
