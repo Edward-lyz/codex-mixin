@@ -16,11 +16,15 @@ pub(super) async fn parse_json(body: Body) -> Result<Value, GatewayError> {
 async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, GatewayError> {
     // Keep typical JSON requests in memory to avoid filesystem and blocking-pool
     // overhead; spill oversized requests rather than buffering up to max_bytes.
-    let hint = usize::try_from(body.size_hint().lower())
-        .unwrap_or(0)
-        .min(INITIAL_BUFFER_CAP)
-        .min(max_bytes);
-    let mut buffered = Vec::with_capacity(hint);
+    let lower = body.size_hint().lower();
+    // A known large request will spill anyway. Don't allocate an in-memory
+    // prefix for it, or open a file until the first data arrives.
+    let spill_from_start = max_bytes > MEMORY_REQUEST_BYTES && lower > MEMORY_REQUEST_BYTES as u64;
+    let mut buffered = if spill_from_start {
+        Vec::new()
+    } else {
+        Vec::with_capacity((lower as usize).min(INITIAL_BUFFER_CAP).min(max_bytes))
+    };
     let mut file: Option<tokio::fs::File> = None;
     let mut stream = body.into_data_stream();
     let mut received = 0usize;
@@ -35,22 +39,34 @@ async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, Ga
         if received > max_bytes {
             return Err(GatewayError::PayloadTooLarge);
         }
-        if received <= MEMORY_REQUEST_BYTES {
+        if chunk.is_empty() {
+            continue;
+        }
+        if !spill_from_start && received <= MEMORY_REQUEST_BYTES {
+            // Avoid doubling past the spill threshold on an uneven chunk boundary.
+            if received > buffered.capacity() && buffered.capacity() > MEMORY_REQUEST_BYTES / 2 {
+                buffered.reserve_exact(MEMORY_REQUEST_BYTES.min(max_bytes) - buffered.len());
+            }
             buffered.extend_from_slice(&chunk);
             continue;
         }
-        if file.is_none() {
-            let spill = tokio::task::spawn_blocking(tempfile::tempfile)
-                .await
-                .map_err(|error| GatewayError::Other(error.into()))??;
-            let mut spill = tokio::fs::File::from_std(spill);
-            spill.write_all(&buffered).await?;
-            buffered = Vec::new();
-            file = Some(spill);
-        }
-        if let Some(file) = file.as_mut() {
-            file.write_all(&chunk).await?;
-        }
+        let writer = if let Some(writer) = file.as_mut() {
+            writer
+        } else {
+            // Unknown-length bodies may already have a full prefix. Move it
+            // into the file-creation task instead of copying it into Tokio's
+            // second write buffer.
+            let prefix = std::mem::take(&mut buffered);
+            let spill = tokio::task::spawn_blocking(move || {
+                let mut spill = tempfile::tempfile()?;
+                std::io::Write::write_all(&mut spill, &prefix)?;
+                Ok::<_, std::io::Error>(spill)
+            })
+            .await
+            .map_err(|error| GatewayError::Other(error.into()))??;
+            file.insert(tokio::fs::File::from_std(spill))
+        };
+        writer.write_all(&chunk).await?;
     }
     let Some(mut file) = file else {
         return serde_json::from_slice(&buffered).map_err(GatewayError::Json);
