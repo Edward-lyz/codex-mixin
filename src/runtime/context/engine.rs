@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -93,7 +93,10 @@ impl ContextEngine {
     }
 
     pub fn tool_definitions(&self) -> Vec<Value> {
-        tools::tool_definitions()
+        // Only the built-in schemas are invariant. Each round still owns its
+        // tools so provider-specific rewrites cannot affect later requests.
+        static DEFINITIONS: LazyLock<Vec<Value>> = LazyLock::new(tools::tool_definitions);
+        DEFINITIONS.clone()
     }
 
     /// Takes the lease when the session is free, without waiting.
