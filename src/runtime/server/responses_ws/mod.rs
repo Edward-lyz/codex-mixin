@@ -384,14 +384,3 @@ fn responses_ws_body(message: &AxumWsMessage) -> anyhow::Result<Value> {
         }
     }
 }
-
-fn tungstenite_to_axum_message(message: TungsteniteMessage) -> Option<AxumWsMessage> {
-    match message {
-        TungsteniteMessage::Text(text) => Some(AxumWsMessage::Text(text.to_string().into())),
-        TungsteniteMessage::Binary(bytes) => Some(AxumWsMessage::Binary(bytes)),
-        TungsteniteMessage::Ping(bytes) => Some(AxumWsMessage::Ping(bytes)),
-        TungsteniteMessage::Pong(bytes) => Some(AxumWsMessage::Pong(bytes)),
-        TungsteniteMessage::Close(_) => Some(AxumWsMessage::Close(None)),
-        TungsteniteMessage::Frame(_) => None,
-    }
-}
