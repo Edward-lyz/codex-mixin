@@ -51,7 +51,11 @@ pub(super) struct BodyTags {
     pub name: Option<String>,
 }
 
-pub(super) fn encode(raw: String, verify_migration: bool) -> Result<EncodedBody> {
+pub(super) fn encode(
+    raw: String,
+    verify_migration: bool,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
+) -> Result<EncodedBody> {
     ensure!(
         raw.len() <= MAX_BODY_BYTES,
         "context body exceeds storage limit"
@@ -60,7 +64,18 @@ pub(super) fn encode(raw: String, verify_migration: bool) -> Result<EncodedBody>
         .as_ref()
         .to_vec();
     let compressed = if raw.len() >= MIN_COMPRESSION_BYTES {
-        Some(zstd::bulk::compress(raw.as_bytes(), 3).context("compress context body")?)
+        // Reuse the workspace within a batch, never across sessions. Keep
+        // the archive's level 3 and a distinct, independently decodable frame
+        // for each row. Small uncompressed batches need no workspace.
+        let encoder = match compressor {
+            Some(encoder) => encoder,
+            None => compressor.insert(zstd::bulk::Compressor::new(3)?),
+        };
+        Some(
+            encoder
+                .compress(raw.as_bytes())
+                .context("compress context body")?,
+        )
     } else {
         None
     };

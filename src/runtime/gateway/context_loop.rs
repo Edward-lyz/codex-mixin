@@ -74,8 +74,15 @@ impl FusionContextTurn {
             .acquire_lease(&run.session)
             .await
             .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
-        let view =
-            context_input(&run.engine, &run.session, headers, body, run.window_tokens).await?;
+        // Fusion reuses the client input across drafts, unlike a single request.
+        let view = context_input(
+            &run.engine,
+            &run.session,
+            headers,
+            ContextBody::Preserve(body),
+            run.window_tokens,
+        )
+        .await?;
         let client_input_len = match &body["input"] {
             Value::Array(items) => items.len(),
             Value::String(_) => 1,
@@ -203,7 +210,7 @@ impl ContextRun {
     pub(crate) async fn stream(
         self,
         executor: GatewayExecutor,
-        plan: RequestPlan,
+        mut plan: RequestPlan,
         headers: HeaderMap,
     ) -> Result<ResponseStream, GatewayError> {
         let lease = self
@@ -211,11 +218,22 @@ impl ContextRun {
             .acquire_lease(&self.session)
             .await
             .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
+        // Preserve the client's Lite declarations before consuming the input.
+        // Fusion derives them later from each draft's original client input.
+        if self.enabled
+            && plan.body.get("tools").is_none()
+            && local_tool_conversion(&executor, &plan)
+        {
+            let declared = crate::protocol::convert::current_tool_declarations(&plan.body)?;
+            if !declared.is_empty() {
+                plan.body["tools"] = Value::Array(declared.to_owned());
+            }
+        }
         let view = context_input(
             &self.engine,
             &self.session,
             &headers,
-            &plan.body,
+            ContextBody::Consume(&mut plan.body),
             self.window_tokens,
         )
         .await?;
@@ -252,7 +270,10 @@ impl ContextRun {
         // Derive the client snapshot before throwing away the input or adding
         // context tools. The latter must not replace a Lite user's current
         // developer declaration, nor authorize tools found only in the archive.
-        if template.get("tools").is_none() && local_tool_conversion(&executor, &plan) {
+        if template.get("input").is_some()
+            && template.get("tools").is_none()
+            && local_tool_conversion(&executor, &plan)
+        {
             let declared = crate::protocol::convert::current_tool_declarations(&template)?;
             if !declared.is_empty() {
                 template["tools"] = Value::Array(declared.to_owned());
@@ -914,6 +935,13 @@ fn tool_output_item(call: &Value, content: String) -> Value {
     })
 }
 
+/// Routing needs the original body. Only callers that still use the client
+/// history after replay need a copy of `input`, never the entire request.
+pub(crate) enum ContextBody<'a> {
+    Consume(&'a mut Value),
+    Preserve(&'a Value),
+}
+
 /// Restores the same client-visible history for ordinary turns and compaction.
 /// A checkpoint must be authenticated and expanded before syncing the archive.
 ///
@@ -924,9 +952,13 @@ pub(crate) async fn context_input(
     engine: &Arc<ContextEngine>,
     session: &str,
     headers: &HeaderMap,
-    body: &Value,
+    request: ContextBody<'_>,
     window_tokens: u64,
 ) -> Result<TurnView, GatewayError> {
+    let body: &Value = match &request {
+        ContextBody::Consume(body) => body,
+        ContextBody::Preserve(body) => body,
+    };
     // Desktop forks have their own explicit thread ID and no parent hint.
     // Other session identifiers keep the existing checkpoint binding.
     let allow_desktop_fork = headers
@@ -941,14 +973,24 @@ pub(crate) async fn context_input(
         });
     let engine = Arc::clone(engine);
     let session = session.to_owned();
-    let body = body.clone();
+    let previous = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let input = match request {
+        ContextBody::Consume(body) => body
+            .as_object_mut()
+            .and_then(|fields| fields.remove("input")),
+        ContextBody::Preserve(body) => body.get("input").cloned(),
+    };
     tokio::task::spawn_blocking(move || {
         prepare_context_input(
             &engine,
             &session,
             parent_session.as_deref(),
             allow_desktop_fork,
-            &body,
+            input,
+            previous.as_deref(),
             window_tokens,
         )
     })
@@ -967,7 +1009,7 @@ async fn current_view_off_runtime(
 ) -> Result<TurnView, GatewayError> {
     let engine = Arc::clone(engine);
     let session = session.to_owned();
-    tokio::task::spawn_blocking(move || engine.current_view(&session, window_tokens))
+    tokio::task::spawn_blocking(move || engine.current_view(&session, window_tokens, None))
         .await
         .map_err(|error| {
             GatewayError::Other(anyhow::anyhow!("join context view preparation: {error}"))
@@ -980,25 +1022,22 @@ fn prepare_context_input(
     session: &str,
     parent_session: Option<&str>,
     allow_desktop_fork: bool,
-    body: &Value,
+    input: Option<Value>,
+    previous: Option<&str>,
     window_tokens: u64,
 ) -> Result<TurnView, GatewayError> {
-    let incoming = match body.get("input") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) != Some("compaction_trigger"))
-            .cloned()
-            .collect(),
+    let incoming = match input {
+        Some(Value::Array(mut items)) => {
+            items.retain(|item| {
+                item.get("type").and_then(Value::as_str) != Some("compaction_trigger")
+            });
+            items
+        }
         Some(Value::String(text)) => vec![json!({
             "type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}],
         })],
-        None if body
-            .get("previous_response_id")
-            .is_some_and(Value::is_string) =>
-        {
-            Vec::new()
-        }
+        None if previous.is_some() => Vec::new(),
         _ => {
             return Err(GatewayError::BadRequest(
                 "context input must be a string or array".to_owned(),
@@ -1018,12 +1057,16 @@ fn prepare_context_input(
             )
             .map_err(|error| GatewayError::BadRequest(error.to_string()));
     }
-    match body.get("previous_response_id").and_then(Value::as_str) {
+    match previous {
         Some(previous) => engine
             .begin_chained_turn(session, previous, &incoming, window_tokens)
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
         None => engine
-            .begin_turn(session, &incoming, window_tokens)
+            .current_view(
+                session,
+                window_tokens,
+                Some(std::borrow::Cow::Owned(incoming)),
+            )
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
     }
 }

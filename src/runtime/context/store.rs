@@ -70,12 +70,14 @@ CREATE TABLE IF NOT EXISTS messages (
     token_estimate INTEGER,
     PRIMARY KEY (session_key, reference)
 );
+-- These two ordered maps are accessed by their composite keys. Keep one
+-- B-tree each for new archives; existing rowid tables need no rebuild.
 CREATE TABLE IF NOT EXISTS history (
     session_key TEXT NOT NULL,
     position INTEGER NOT NULL,
     reference TEXT NOT NULL,
     PRIMARY KEY (session_key, position)
-);
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS history_anchor_rebases (
     session_key TEXT NOT NULL,
     anchor_tip TEXT NOT NULL,
@@ -107,7 +109,7 @@ CREATE TABLE IF NOT EXISTS segments (
     kind TEXT NOT NULL,
     reference TEXT NOT NULL,
     PRIMARY KEY (session_key, revision, position)
-);
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS responses (
     session_key TEXT NOT NULL,
     response_id TEXT NOT NULL,
@@ -603,6 +605,7 @@ impl Store {
             .transaction()
             .context("begin lossless body migration")?;
         let mut processed = 0;
+        let mut compressor = None;
         for (table, column) in [("messages", "item_json"), ("responses", "output_json")] {
             let ids = {
                 let mut statement = transaction.prepare(&format!(
@@ -631,7 +634,7 @@ impl Store {
                     None
                 };
                 processed += raw.len();
-                let encoded = body::encode(raw, true)?;
+                let encoded = body::encode(raw, true, &mut compressor)?;
                 transaction.execute(
                     &format!(
                         "UPDATE {table} SET {column} = ?2, body_codec = ?3,
@@ -937,7 +940,7 @@ impl Store {
     ) -> Result<()> {
         let output_json =
             serde_json::to_string(output).context("encode recorded response output")?;
-        let encoded = body::encode(output_json, false)?;
+        let encoded = body::encode(output_json, false, &mut None)?;
         let (history_len, history_tip) = self.history_anchor(key)?;
         self.connection
             .execute(
@@ -1325,26 +1328,27 @@ impl Store {
             session.revision = next_revision;
         }
         let mut next_ref = session.next_ref;
+        let mut compressor = None;
         for (offset, item) in items.iter().enumerate().skip(common) {
             let reference = format!("m{next_ref:06}");
             let position = prefix_len + offset;
             let encoded =
                 serde_json::to_string(item).context("encode context continuation item")?;
             let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
-            let stored = body::encode(encoded, false)?;
-            transaction.execute(
+            let stored = body::encode(encoded, false, &mut compressor)?;
+            transaction.prepare_cached(
                 "INSERT INTO messages (session_key, reference, fingerprint, item_json, created_at,
                     body_codec, body_bytes, body_checksum, body_kind, body_tool, token_estimate)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
+            )?.execute(params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
                     stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
                     item.get("name").and_then(Value::as_str), token_estimate],
             ).context("append context continuation message")?;
             transaction
-                .execute(
+                .prepare_cached(
                     "INSERT INTO history (session_key, position, reference) VALUES (?1, ?2, ?3)",
-                    params![key, position as i64, reference],
-                )
+                )?
+                .execute(params![key, position as i64, reference])
                 .context("append context continuation history")?;
             insert_segment(
                 &transaction,
@@ -1498,12 +1502,13 @@ impl Store {
     pub fn message_json(&self, key: &str, reference: &str) -> Result<Option<String>> {
         let record: Option<(StoredBody, Option<i64>)> = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT item_json, body_codec, body_bytes, body_checksum, expired_at FROM messages
              WHERE session_key = ?1 AND reference = ?2",
-                params![key, reference],
-                |row| Ok((stored_body(row, 0)?, row.get(4)?)),
-            )
+            )?
+            .query_row(params![key, reference], |row| {
+                Ok((stored_body(row, 0)?, row.get(4)?))
+            })
             .optional()
             .context("read archived message")?;
         let Some((stored, expired_at)) = record else {
@@ -1570,8 +1575,9 @@ impl Store {
 
     /// Aligns stored history with the client-sent items.
     ///
-    /// Returns the session row after alignment and whether a new revision was
-    /// opened. A mismatch, a shorter input or an edited item opens a revision
+    /// Returns the session row and the length of the common fingerprint
+    /// prefix between the input and the archived history.
+    /// A mismatch, a shorter input or an edited item opens a revision
     /// and keeps the superseded originals archived.
     ///
     /// Only items after the divergence point are fingerprinted twice and
@@ -1581,7 +1587,7 @@ impl Store {
         key: &str,
         items: &[Value],
         fingerprint: impl Fn(&Value) -> Result<String>,
-    ) -> Result<(SessionRow, bool)> {
+    ) -> Result<(SessionRow, usize)> {
         let mut session = self.ensure_session(key)?;
         let (_, divergence) = self.history_prefix(key, items, &fingerprint, 0)?;
         let history = self.history(key)?;
@@ -1613,6 +1619,7 @@ impl Store {
             .connection
             .transaction()
             .context("begin history synchronization")?;
+        let mut compressor = None;
         // A fork through a block exposes part of its raw prefix. Restore only
         // visible originals from the fingerprint-verified full replay; leave
         // bodies still covered by summaries expired. This also repairs views
@@ -1628,12 +1635,11 @@ impl Store {
             )
         {
             let expired: bool = transaction
-                .query_row(
+                .prepare_cached(
                     "SELECT expired_at IS NOT NULL OR item_json = '' FROM messages
                      WHERE session_key = ?1 AND reference = ?2",
-                    params![key, reference],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![key, reference], |row| row.get(0))
                 .context("check replayed visible original")?;
             if !expired {
                 continue;
@@ -1641,7 +1647,7 @@ impl Store {
             let item = &items[position as usize];
             let encoded = serde_json::to_string(item)?;
             let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
-            let stored = body::encode(encoded, false)?;
+            let stored = body::encode(encoded, false, &mut compressor)?;
             transaction
                 .execute(
                     "UPDATE messages SET item_json = ?3, expired_at = NULL, body_codec = ?4,
@@ -1708,22 +1714,23 @@ impl Store {
             let reference = format!("m{next_ref:06}");
             let encoded = serde_json::to_string(item).context("encode history item")?;
             let token_estimate = estimate_raw_json_tokens(&encoded) as i64;
-            let stored = body::encode(encoded, false)?;
+            let stored = body::encode(encoded, false, &mut compressor)?;
             transaction
-                .execute(
+                .prepare_cached(
                     "INSERT INTO messages (session_key, reference, fingerprint, item_json, created_at,
                         body_codec, body_bytes, body_checksum, body_kind, body_tool, token_estimate)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
+                )?
+                .execute(params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
                         stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
                         item.get("name").and_then(Value::as_str), token_estimate],
                 )
                 .context("append archived message")?;
             transaction
-                .execute(
+                .prepare_cached(
                     "INSERT INTO history (session_key, position, reference) VALUES (?1, ?2, ?3)",
-                    params![key, index as i64, reference],
-                )
+                )?
+                .execute(params![key, index as i64, reference])
                 .context("append history entry")?;
             insert_segment(
                 &transaction,
@@ -1758,7 +1765,7 @@ impl Store {
             );
         }
         session.next_ref = next_ref;
-        Ok((session, changed))
+        Ok((session, divergence))
     }
 
     pub(super) fn has_block_at_or_after(&self, key: &str, position: usize) -> Result<bool> {
@@ -2903,18 +2910,18 @@ fn insert_segment(
     segment: &SegmentRow,
 ) -> Result<()> {
     transaction
-        .execute(
+        .prepare_cached(
             "INSERT INTO segments (session_key, revision, position, end_position, kind, reference)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                key,
-                revision,
-                segment.position,
-                segment.end_position,
-                segment.kind.as_str(),
-                segment.reference
-            ],
-        )
+        )?
+        .execute(params![
+            key,
+            revision,
+            segment.position,
+            segment.end_position,
+            segment.kind.as_str(),
+            segment.reference
+        ])
         .context("insert context segment")?;
     Ok(())
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -282,19 +283,38 @@ impl ContextEngine {
         items: &[Value],
         window_tokens: u64,
     ) -> Result<TurnView> {
-        let mut store = self.lock()?;
-        store.sync_history(session, items, fingerprint)?;
-        drop(store);
-        self.current_view(session, window_tokens)
+        self.current_view(session, window_tokens, Some(Cow::Borrowed(items)))
     }
 
-    /// Internal rounds only refresh committed segments. Replaying the original
-    /// input here would retain a second, uncompressed history for the whole turn.
-    pub(crate) fn current_view(&self, session: &str, window_tokens: u64) -> Result<TurnView> {
+    /// Only full replays supply input. Internal rounds read committed segments.
+    pub(crate) fn current_view(
+        &self,
+        session: &str,
+        window_tokens: u64,
+        incoming: Option<Cow<'_, [Value]>>,
+    ) -> Result<TurnView> {
         let mut store = self.lock()?;
-        let session_row = store.ensure_session(session)?;
+        let (session_row, fresh) = if let Some(items) = incoming {
+            let (row, prefix) = store.sync_history(session, &items, fingerprint)?;
+            // Only newly written originals are interchangeable with the input.
+            // A matching fingerprint can still hide different ids or metadata.
+            (row, (prefix == 0).then_some(items))
+        } else {
+            (store.ensure_session(session)?, None)
+        };
         let segments = store.segments(session, session_row.revision)?;
-        let rendered = render_view(&store, session, &segments)?;
+        let rendered = match fresh {
+            Some(items)
+                if segments.len() == items.len()
+                    && segments
+                        .iter()
+                        .all(|segment| segment.kind == SegmentKind::Message) =>
+            {
+                items.into_owned()
+            }
+            _ => render_view(&store, session, &segments)?,
+        };
+        drop(store);
         let protection = compute_protection(&segments, &rendered, &self.settings);
         let mut estimated = 0u64;
         for item in &rendered {
@@ -395,7 +415,7 @@ impl ContextEngine {
         output.extend_from_slice(incoming);
         store.sync_history_from(session, &output, fingerprint, prefix_len, tip.as_deref())?;
         drop(store);
-        self.current_view(session, window_tokens)
+        self.current_view(session, window_tokens, None)
     }
 
     pub(crate) fn begin_checkpoint_turn(
@@ -479,7 +499,7 @@ impl ContextEngine {
             decoded.history_tip.as_deref(),
         )?;
         drop(store);
-        self.current_view(session, window_tokens)
+        self.current_view(session, window_tokens, None)
     }
 
     /// Cleanup shares the turn's OS lock, so an active or cancelling request
@@ -767,13 +787,24 @@ impl ContextEngine {
     ) -> Result<String> {
         let store = self.lock()?;
         let segments = store.segments(session, view.revision)?;
-        let ranges = compressible_ranges(
-            &store,
-            session,
-            &segments,
-            &view.protection,
-            self.settings.max_tier,
-        )?;
+        let ranges = if segments.len() == view.items.len() {
+            compressible_ranges(
+                &store,
+                session,
+                &segments,
+                Some(&view.items),
+                &view.protection,
+                self.settings.max_tier,
+            )?
+        } else {
+            // A stale view cannot safely map segment positions to messages.
+            // Skip suggestions, not the request; writes still check revision.
+            tracing::warn!(
+                revision = view.revision,
+                "context view changed before nudge"
+            );
+            Vec::new()
+        };
         let mut tiers: [PendingTier; 3] = std::array::from_fn(|_| PendingTier::default());
         let positions: HashMap<&str, usize> = segments
             .iter()
@@ -797,15 +828,11 @@ impl ContextEngine {
                 let end = positions
                     .get(range.end.as_str())
                     .context("candidate end is missing")?;
-                for segment in &segments[*start..=*end] {
-                    let raw = store
-                        .message_json(session, &segment.reference)?
-                        .with_context(|| {
-                            format!("archived message {} is missing", segment.reference)
-                        })?;
-                    let item: Value =
-                        serde_json::from_str(&raw).context("decode archived message")?;
-                    chars += message_chars(&item);
+                for item in &view.items[*start..=*end] {
+                    chars += message_chars(item);
+                    if chars >= MIN_RANGE_CHARS {
+                        break;
+                    }
                 }
                 if chars < MIN_RANGE_CHARS {
                     continue;
@@ -1524,8 +1551,15 @@ fn status(
     }
     estimated = estimated.saturating_add(estimate_text_tokens(GUIDANCE));
     let (tiers, archive_messages, archive_bytes) = store.tier_counts(session, revision)?;
-    let compressible =
-        compressible_ranges(store, session, &segments, &protection, settings.max_tier)?;
+    // Missing originals break positional alignment with the rendered view.
+    let compressible = compressible_ranges(
+        store,
+        session,
+        &segments,
+        expired.is_empty().then_some(rendered.as_slice()),
+        &protection,
+        settings.max_tier,
+    )?;
     Ok(ContextStatus {
         session: session.to_owned(),
         revision,
@@ -1551,14 +1585,15 @@ fn compressible_ranges(
     store: &Store,
     session: &str,
     segments: &[SegmentRow],
+    rendered: Option<&[Value]>,
     protection: &Protection,
     max_tier: u8,
 ) -> Result<Vec<CompressibleRange>> {
     let protected: HashSet<&str> = protection.protected.iter().map(String::as_str).collect();
     let mut ranges = Vec::new();
-    let mut group: Vec<&SegmentRow> = Vec::new();
+    let mut group = Vec::new();
     let mut group_tier: Option<u8> = None;
-    for segment in segments {
+    for (index, segment) in segments.iter().enumerate() {
         let tier = if protected.contains(segment.reference.as_str()) {
             None
         } else {
@@ -1578,7 +1613,7 @@ fn compressible_ranges(
             group_tier = tier;
         }
         if tier.is_some() {
-            group.push(segment);
+            group.push((segment, rendered.and_then(|items| items.get(index))));
         }
     }
     if group.len() >= 2 {
@@ -1590,6 +1625,7 @@ fn compressible_ranges(
 /// Only content-bearing fields count toward the kernel character gate.
 fn message_chars(value: &Value) -> usize {
     match value {
+        Value::String(text) if text.is_ascii() => text.len(),
         Value::String(text) => text.encode_utf16().count(),
         Value::Array(values) => values.iter().map(message_chars).sum(),
         Value::Object(object) => ["text", "content", "output", "arguments", "input"]
@@ -1604,13 +1640,16 @@ fn message_chars(value: &Value) -> usize {
 fn range_of(
     store: &Store,
     session: &str,
-    group: &[&SegmentRow],
+    group: &[(&SegmentRow, Option<&Value>)],
     tier: u8,
 ) -> Result<CompressibleRange> {
     let mut tokens = 0u64;
-    for segment in group {
-        match segment.kind {
-            SegmentKind::Message => {
+    for &(segment, rendered) in group {
+        match (segment.kind, rendered) {
+            (SegmentKind::Message, Some(item)) => {
+                tokens = tokens.saturating_add(estimate_item_tokens(item));
+            }
+            (SegmentKind::Message, None) => {
                 let raw = store
                     .message_json(session, &segment.reference)?
                     .with_context(|| {
@@ -1619,7 +1658,7 @@ fn range_of(
                 let item: Value = serde_json::from_str(&raw).context("decode archived message")?;
                 tokens = tokens.saturating_add(estimate_item_tokens(&item));
             }
-            SegmentKind::Block => {
+            (SegmentKind::Block, _) => {
                 let block = store
                     .block(session, &segment.reference)?
                     .with_context(|| format!("context block {} is missing", segment.reference))?;
@@ -1635,11 +1674,11 @@ fn range_of(
     Ok(CompressibleRange {
         start: group
             .first()
-            .map(|segment| segment.reference.clone())
+            .map(|(segment, _)| segment.reference.clone())
             .unwrap_or_default(),
         end: group
             .last()
-            .map(|segment| segment.reference.clone())
+            .map(|(segment, _)| segment.reference.clone())
             .unwrap_or_default(),
         tier: format!("t{tier}"),
         estimated_tokens: tokens,

@@ -555,15 +555,16 @@ impl UpstreamAccess {
         let official = trace.is_some() || crate::ech::is_official_url(request.url());
         let trace =
             trace.or_else(|| official.then(|| TransportTrace::new(OfficialTransport::Untracked)));
-        let retry = request.try_clone();
+        // Only ECH connection failures have a direct retry. Otherwise let
+        // the transport release the request bytes as soon as it sends them.
+        let uses_ech = trace.as_ref().is_some_and(TransportTrace::uses_ech);
+        let retry = if uses_ech { request.try_clone() } else { None };
         let result = match &trace {
             Some(trace) => trace.execute(&client, request).await,
             None => client.execute(request).await,
         };
         match result {
-            Err(error)
-                if trace.as_ref().is_some_and(TransportTrace::uses_ech) && error.is_connect() =>
-            {
+            Err(error) if uses_ech && error.is_connect() => {
                 let trace = trace
                     .context("ECH request trace is missing")
                     .map_err(GatewayError::Other)?;

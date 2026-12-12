@@ -81,8 +81,13 @@ pub(super) async fn run_custom_ws_request(
             .gateway
             .resolve_responses_route(&requested_model, context.headers, body)
             .await?;
-        let response = match compact::context_checkpoint(context.state, context.headers, body)
-            .await?
+        // A local completion still validates collaboration tools against the client input.
+        let response = match compact::context_checkpoint(
+            context.state,
+            context.headers,
+            crate::gateway::ContextBody::Preserve(body),
+        )
+        .await?
         {
             Some(response) => Some(response),
             None if compact::prepare_v2_custom_compaction(context.state, body, &route).await? => {
