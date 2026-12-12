@@ -94,7 +94,7 @@ pub struct ServiceReadiness {
     pub status: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct EchStatus {
     pub enabled: bool,
     pub fallback_reason: Option<String>,
