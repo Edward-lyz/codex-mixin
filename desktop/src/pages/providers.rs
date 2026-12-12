@@ -70,7 +70,7 @@ impl ProvidersPage {
 
     /// Keeps the selection valid and hands fresh snapshots to retained views.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let providers = self.providers(cx).to_vec();
+        let providers = self.providers(cx);
         let still_listed = self
             .selected
             .as_ref()
@@ -82,12 +82,25 @@ impl ProvidersPage {
             .retain(|id, _| providers.iter().any(|provider| &provider.id == id));
         self.connections
             .retain(|id, _| providers.iter().any(|provider| &provider.id == id));
-        for provider in providers {
+        // Only retained views need an owned snapshot across the mutable GPUI update.
+        let retained: Vec<_> = providers
+            .iter()
+            .filter(|provider| {
+                self.models.contains_key(&provider.id)
+                    || self.connections.contains_key(&provider.id)
+            })
+            .cloned()
+            .collect();
+        for provider in retained {
             if let Some(view) = self.models.get(&provider.id) {
+                if !self.connections.contains_key(&provider.id) {
+                    view.update(cx, |view, cx| view.sync(provider, window, cx));
+                    continue;
+                }
                 view.update(cx, |view, cx| view.sync(provider.clone(), window, cx));
             }
             if let Some(view) = self.connections.get(&provider.id) {
-                view.update(cx, |view, cx| view.sync(provider.clone(), cx));
+                view.update(cx, |view, cx| view.sync(provider, cx));
             }
         }
         self.ensure_views(window, cx);
@@ -95,14 +108,16 @@ impl ProvidersPage {
     }
 
     fn ensure_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provider) = self.selected_provider(cx).cloned() else {
+        let Some(provider) = self.selected_provider(cx) else {
             return;
         };
         if self.tab == MODELS_TAB && !self.models.contains_key(&provider.id) {
+            let provider = provider.clone();
             let id = provider.id.clone();
             let view = cx.new(|cx| ModelsView::new(provider, window, cx));
             self.models.insert(id, view);
         } else if self.tab == CONNECTION_TAB && !self.connections.contains_key(&provider.id) {
+            let provider = provider.clone();
             let id = provider.id.clone();
             let view = cx.new(|cx| ConnectionView::new(Some(provider), window, cx));
             self.connections.insert(id, view);
@@ -133,7 +148,7 @@ impl ProvidersPage {
             .retain(|id, view| selected.as_ref() == Some(id) || view.read(cx).is_dirty());
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         // The backend advertises which rows can be removed; the default ChatGPT
         // account is an ordinary instance now, so it is no longer always built in.
@@ -268,7 +283,7 @@ impl ProvidersPage {
             )
     }
 
-    fn render_header(&self, provider: &Provider, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, provider: &Provider, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let (state_color, state) = readiness(provider, cx);
         let state_label: SharedString = if provider.is_healthy() {
@@ -387,7 +402,7 @@ impl Render for ProvidersPage {
             };
             return div().size_full().child(content).into_any_element();
         }
-        let Some(provider) = self.selected_provider(cx).cloned() else {
+        let Some(provider) = self.selected_provider(cx) else {
             let add = Button::new("first-provider")
                 .label(t!("providers.add"))
                 .on_click(|_, window, cx| open_add_provider(window, cx));
@@ -414,6 +429,7 @@ impl Render for ProvidersPage {
                 .cloned()
                 .map(IntoElement::into_any_element)
         };
+        let header = self.render_header(provider, cx);
         h_flex()
             .size_full()
             .child(self.render_sidebar(cx))
@@ -422,7 +438,7 @@ impl Render for ProvidersPage {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.render_header(&provider, cx))
+                    .child(header)
                     .child(div().flex_1().min_h_0().children(body)),
             )
             .into_any_element()

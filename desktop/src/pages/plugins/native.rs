@@ -278,7 +278,7 @@ impl PluginDetail {
                     .filter(|id| !provider.unavailable_selected_models.contains(id))
                     .map(|id| (id.clone(), id.clone()))
                     .collect();
-                for model in &provider.cached_models {
+                for model in provider.cached_models.iter() {
                     let label = model
                         .display_name
                         .as_ref()

@@ -25,7 +25,7 @@ image = { version = "0.25", default-features = false, features = ["gif", "ico", 
 resvg = "0.46"
 rust-embed = { version = "8.7", features = ["include-exclude"] }
 rust-i18n = "4.2"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 semver = "1.0"
 smol = "2"
