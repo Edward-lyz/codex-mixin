@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
@@ -50,24 +50,32 @@ pub(crate) fn encode(
         created_at: unix_seconds()?,
         summary,
     };
-    let plaintext = serde_json::to_vec(&payload)?;
-    if plaintext.len() > MAX_SUMMARY_BYTES {
+    // v1 stores a 12-byte AES-GCM nonce | ciphertext | tag. Serialize after the
+    // nonce so sealing and base64 encoding share the same buffer.
+    let mut token = vec![0; NONCE_LEN];
+    serde_json::to_writer(&mut token, &payload)?;
+    if token.len() - NONCE_LEN > MAX_SUMMARY_BYTES {
         return Err(GatewayError::BadRequest(
             "compaction summary exceeds 64 KiB".to_owned(),
         ));
     }
     let key = key_from_secret(secret)?;
-    let mut encrypted = plaintext;
-    let mut nonce_bytes = [0_u8; 12];
+    let mut nonce_bytes = [0_u8; NONCE_LEN];
     SystemRandom::new()
         .fill(&mut nonce_bytes)
         .map_err(|_| GatewayError::Other(anyhow::anyhow!("generate compaction nonce")))?;
+    token[..NONCE_LEN].copy_from_slice(&nonce_bytes);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut encrypted)
+    let tag = key
+        .seal_in_place_separate_tag(nonce, Aad::empty(), &mut token[NONCE_LEN..])
         .map_err(|_| GatewayError::Other(anyhow::anyhow!("encrypt compaction summary")))?;
-    let mut token = nonce_bytes.to_vec();
-    token.extend(encrypted);
-    Ok(format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(token)))
+    token.extend_from_slice(tag.as_ref());
+    // The payload is bounded by MAX_SUMMARY_BYTES, well below base64's overflow limit.
+    let capacity = base64::encoded_len(token.len(), false).unwrap_or_default();
+    let mut encoded = String::with_capacity(TOKEN_PREFIX.len() + capacity);
+    encoded.push_str(TOKEN_PREFIX);
+    URL_SAFE_NO_PAD.encode_string(token, &mut encoded);
+    Ok(encoded)
 }
 
 pub(crate) fn is_local_token(token: &str) -> bool {
@@ -81,22 +89,15 @@ pub(crate) fn decode(token: &str, secret: &str) -> Result<CompactionSummary, Gat
     let mut token = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| GatewayError::BadRequest("invalid compaction token".to_owned()))?;
-    if token.len() < 12 {
-        return Err(GatewayError::BadRequest(
-            "invalid compaction token".to_owned(),
-        ));
-    }
-    let nonce_bytes: [u8; 12] = token[..12]
-        .try_into()
-        .map_err(|_| GatewayError::BadRequest("invalid compaction nonce".to_owned()))?;
-    let ciphertext = token.split_off(12);
-    let mut sealed = ciphertext;
+    let (nonce_bytes, sealed) = token
+        .split_first_chunk_mut::<NONCE_LEN>()
+        .ok_or_else(|| GatewayError::BadRequest("invalid compaction token".to_owned()))?;
     let key = key_from_secret(secret)?;
     let plaintext = key
         .open_in_place(
-            Nonce::assume_unique_for_key(nonce_bytes),
+            Nonce::assume_unique_for_key(*nonce_bytes),
             Aad::empty(),
-            &mut sealed,
+            sealed,
         )
         .map_err(|_| GatewayError::BadRequest("invalid compaction token".to_owned()))?;
     let payload: CompactionPayload = serde_json::from_slice(plaintext)?;
@@ -105,8 +106,11 @@ pub(crate) fn decode(token: &str, secret: &str) -> Result<CompactionSummary, Gat
             "compaction token version mismatch".to_owned(),
         ));
     }
-    let summary = serde_json::to_vec(&payload.summary)?;
-    if summary.len() > MAX_SUMMARY_BYTES {
+    // Validate even older checkpoints that no longer fit the transcript.
+    // Reuse the authenticated buffer for the canonical summary size check.
+    token.clear();
+    serde_json::to_writer(&mut token, &payload.summary)?;
+    if token.len() > MAX_SUMMARY_BYTES {
         return Err(GatewayError::BadRequest(
             "compaction summary exceeds 64 KiB".to_owned(),
         ));
