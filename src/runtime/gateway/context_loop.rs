@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -131,12 +132,7 @@ impl FusionContextTurn {
         if !self.run.enabled {
             return;
         }
-        let output = completed
-            .get("output")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        self.run.record_completed(completed, None, output);
+        self.run.record_completed(completed, None);
     }
 }
 
@@ -386,25 +382,23 @@ impl ContextRun {
                     return;
                 }
                 let output = completed
-                    .get("output")
-                    .and_then(Value::as_array)
-                    .cloned()
+                    .get_mut("output")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
                     .unwrap_or_default();
                 self.record_usage(&completed, cache_metrics_available);
-                client.output.extend(output.iter().filter(|item| internal_tool_name(item).is_none()).cloned());
-                let internal: Vec<Value> = output
+                let internal = output
                     .iter()
-                    .filter(|item| internal_tool_name(item).is_some())
-                    .cloned()
-                    .collect();
-                let finish_turn = internal.is_empty() || output.iter().any(is_client_action);
+                    .filter_map(|item| internal_tool_name(item).map(|name| (item, name)))
+                    .collect::<Vec<_>>();
+                let internal_count = internal.len();
+                let finish_turn = internal_count == 0 || output.iter().any(is_client_action);
                 if !finish_turn { internal_rounds += 1; }
                 let mut outputs: Vec<Value> = Vec::new();
                 let mut broken = None;
                 let mut failed_mutations = 0usize;
                 let mut repeated_failure = false;
-                for item in &internal {
-                    let name = internal_tool_name(item).unwrap_or_default();
+                for (item, name) in internal {
                     let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
                         broken = Some(format!("context tool {name} call has no call_id"));
                         break;
@@ -446,16 +440,19 @@ impl ContextRun {
                 if limit_reached {
                     tracing::warn!(internal_rounds, "context loop limit reached; completing gracefully");
                 }
-                let failure_loop = !finish_turn && repeated_failure && failed_mutations == internal.len();
+                let failure_loop = !finish_turn && repeated_failure && failed_mutations == internal_count;
                 if failure_loop {
                     tracing::warn!(internal_rounds, "repeated identical context mutation failure; completing gracefully");
                 }
                 if finish_turn || limit_reached || failure_loop {
                     // Client actions become visible only after internal commits.
+                    client.output.extend(output.into_iter().filter(|item| internal_tool_name(item).is_none()));
                     client.complete(&mut completed, &template);
-                    if !provisional { self.record_completed(&completed, Some(revision), &client.output); }
+                    if !provisional { self.record_completed(&completed, Some(revision)); }
                     for chunk in client.drain_actions() { yield Ok(chunk); }
-                    yield Ok(client.encode(Some("response.completed"), json!({"type":"response.completed", "response":completed})));
+                    let mut payload = json!({"type":"response.completed"});
+                    payload["response"] = completed;
+                    yield Ok(client.encode(Some("response.completed"), payload));
                     return;
                 }
                 let view = match current_view_off_runtime(&turn_engine, &turn_session, window_tokens)
@@ -473,6 +470,9 @@ impl ContextRun {
                 };
                 base = view.items;
                 revision = view.revision;
+                // Only continuing rounds need both a visible copy and the
+                // original interleaved order for upstream replay.
+                client.output.extend(output.iter().filter(|item| internal_tool_name(item).is_none()).cloned());
                 appended.extend(output);
                 appended.extend(outputs);
             }
@@ -536,17 +536,29 @@ impl ContextRun {
         }
     }
 
-    /// Stores the mapping a chained follow-up request depends on. The client
-    /// only ever saw the visible items, so internal calls are left out.
-    fn record_completed(&self, completed: &Value, revision: Option<i64>, output: &[Value]) {
+    /// Store only the output visible to chained follow-ups. Fusion may pass
+    /// mixed output that still contains internal calls, unlike ContextEvents.
+    fn record_completed(&self, completed: &Value, revision: Option<i64>) {
         let Some(response_id) = completed.get("id").and_then(Value::as_str) else {
             return;
         };
-        let visible: Vec<Value> = output
-            .iter()
-            .filter(|item| internal_tool_name(item).is_none())
-            .cloned()
-            .collect();
+        let output = completed
+            .get("output")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let visible: Cow<'_, [Value]> =
+            if output.iter().any(|item| internal_tool_name(item).is_some()) {
+                Cow::Owned(
+                    output
+                        .iter()
+                        .filter(|item| internal_tool_name(item).is_none())
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(output)
+            };
         if let Err(error) =
             self.engine
                 .record_response(&self.session, response_id, revision, &visible)
@@ -596,7 +608,7 @@ impl ContextEvents {
         if let Some(id) = &self.response_id {
             response["id"] = json!(id);
         }
-        response["output"] = json!(self.output);
+        response["output"] = Value::Array(std::mem::take(&mut self.output));
         if let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) {
             tools.retain(|tool| !tool_name(tool).is_some_and(is_context_tool));
         }
@@ -1063,11 +1075,7 @@ fn prepare_context_input(
             .begin_chained_turn(session, previous, &incoming, window_tokens)
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
         None => engine
-            .current_view(
-                session,
-                window_tokens,
-                Some(std::borrow::Cow::Owned(incoming)),
-            )
+            .current_view(session, window_tokens, Some(Cow::Owned(incoming)))
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
     }
 }
