@@ -11,7 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use crate::usage::{TurnStatus, TurnUsage, session_tag};
+use crate::usage::session_tag;
 
 // A tool result can occupy an entire JSONL line. Skip exceptionally large
 // records rather than allocating in proportion to arbitrary log contents.
@@ -84,8 +84,16 @@ impl LocalAgent {
 }
 
 pub(crate) struct LocalCall {
-    pub(crate) id: String,
-    pub(crate) turn: TurnUsage,
+    pub(crate) agent: LocalAgent,
+    pub(crate) id: u64,
+    pub(crate) at_ms: u64,
+    pub(crate) session: String,
+    pub(crate) model: String,
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) cache_read_tokens: Option<u64>,
+    pub(crate) cache_creation_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) reasoning_tokens: Option<u64>,
 }
 
 #[derive(Default)]
@@ -100,7 +108,9 @@ pub(crate) fn read_calls(
     since_ms: u64,
     until_ms: Option<u64>,
 ) -> LocalUsageRead {
-    let mut calls = HashMap::<String, LocalCall>::new();
+    // Each scan covers a single agent. The agent prefix is only needed
+    // when formatting the public ID, not for the per-agent lookup.
+    let mut calls = HashMap::<u64, LocalCall>::new();
     let mut incomplete = false;
     let since = UNIX_EPOCH.checked_add(Duration::from_millis(since_ms));
     for (root, depth) in agent.roots(home) {
@@ -150,21 +160,24 @@ pub(crate) fn read_calls(
                     LocalAgent::Codex => rollout.call(line),
                 };
                 if let Some(call) = call
-                    && call.turn.at_ms >= since_ms
-                    && until_ms.is_none_or(|end| call.turn.at_ms < end)
+                    && call.at_ms >= since_ms
+                    && until_ms.is_none_or(|end| call.at_ms < end)
                 {
-                    calls
-                        .entry(call.id.clone())
-                        .and_modify(|existing| {
+                    match calls.entry(call.id) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(call);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
                             // Claude logs multiple blocks with one message ID.
                             // Keep the best meter and the first timestamp.
-                            let at_ms = existing.turn.at_ms.min(call.turn.at_ms);
-                            if call.turn.output_tokens > existing.turn.output_tokens {
-                                existing.turn = call.turn.clone();
+                            let existing = entry.get_mut();
+                            let at_ms = existing.at_ms.min(call.at_ms);
+                            if call.output_tokens > existing.output_tokens {
+                                *existing = call;
                             }
-                            existing.turn.at_ms = at_ms;
-                        })
-                        .or_insert(call);
+                            existing.at_ms = at_ms;
+                        }
+                    }
                 }
             });
             if let Err(error) = result
@@ -249,33 +262,16 @@ impl PromptUsage {
         let mut hash = DefaultHasher::new();
         id.hash(&mut hash);
         Some(LocalCall {
-            id: format!("{}-{:016x}", agent.id(), hash.finish()),
-            turn: TurnUsage {
-                at_ms,
-                session: session_tag(session),
-                session_display: None,
-                client: Some(agent.client().to_owned()),
-                provider_id: String::new(),
-                catalog_slug: model.to_owned(),
-                upstream_model_id: model.to_owned(),
-                returned_model: None,
-                model_matches: None,
-                protocol: String::new(),
-                prefix_state: String::new(),
-                input_tokens: self.input_tokens,
-                cache_read_tokens: self.cache_read_tokens,
-                cache_creation_tokens: self.cache_creation_tokens,
-                output_tokens: self.output_tokens,
-                reasoning_tokens: self.reasoning_output_tokens,
-                reasoning_chars: 0,
-                cache_hit_percent: None,
-                ttft_ms: None,
-                output_tps: None,
-                status: TurnStatus::Completed,
-                estimated_cost_usd: None,
-                error: None,
-            }
-            .finalize(),
+            agent,
+            id: hash.finish(),
+            at_ms,
+            session: session_tag(session),
+            model: model.to_owned(),
+            input_tokens: self.input_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_output_tokens,
         })
     }
 }
