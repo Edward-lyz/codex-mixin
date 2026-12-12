@@ -1,7 +1,7 @@
 //! HTTP surface of the web control panel.
 //!
 //! Contract (all `/api/*` routes require `Authorization: Bearer <token>`):
-//! - `GET /api/snapshot?usage=1d|7d|30d|all` -> `{status, providers,
+//! - `GET /api/snapshot?usage=1d|7d|30d|all` -> `{status, provider_catalog, providers,
 //!   codex_install_mode, fusion_profile, gateway_bind, gateway_auth_configured,
 //!   benchmark, usage, models, panel, refreshed_at_ms}`; mirrors `info`,
 //!   `providers list`, `benchmark status`,
@@ -33,6 +33,7 @@
 //!   CLI `--json-errors` envelope; `committed: true` means the change was
 //!   saved but a later step failed.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -323,7 +324,7 @@ async fn cached_provider_catalog() -> Result<&'static Value, CliFailure> {
 async fn snapshot(
     State(state): State<Shared>,
     Query(query): Query<SnapshotQuery>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (status, providers, benchmark, usage, models, catalog) = tokio::join!(
         run_json(&["info", "--json"]),
         run_json(&["providers", "list", "--json"]),
@@ -333,7 +334,7 @@ async fn snapshot(
         cached_provider_catalog(),
     );
     let status = status?;
-    let mut providers = providers?;
+    let providers = providers?;
     let catalog = catalog?;
     let configured = status
         .get("configured")
@@ -361,42 +362,36 @@ async fn snapshot(
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or_default();
-    // Move large CLI subtrees directly into the response. json! would
-    // serialize every Value into another tree before axum writes it.
-    let mut snapshot = Value::from_iter([
-        ("status", status),
-        ("provider_catalog", catalog.clone()),
+    let panel = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        // Without this build feature the gateway accepts every client.
+        "client_auth_build": cfg!(feature = "client-auth"),
+        "start_page": state.start_page,
+        "installed_cli_path": state.installed_cli_path,
+    });
+    // Serialize while the CLI values are alive, borrowing the cached catalog
+    // instead of cloning its entire tree on every refresh.
+    Ok(Json(BTreeMap::from([
+        ("status", &status),
+        ("provider_catalog", catalog),
         (
             "providers",
-            providers
-                .get_mut("providers")
-                .map(Value::take)
-                .unwrap_or_else(|| json!([])),
+            providers.get("providers").unwrap_or(&json!([])),
         ),
-        ("benchmark", benchmark),
-        ("usage", usage),
-        ("models", models),
+        ("codex_install_mode", &providers["codex_install_mode"]),
+        ("fusion_profile", &providers["fusion_profile"]),
+        ("gateway_bind", &providers["gateway_bind"]),
         (
-            "panel",
-            json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                // Without this build feature the gateway accepts every client.
-                "client_auth_build": cfg!(feature = "client-auth"),
-                "start_page": state.start_page,
-                "installed_cli_path": state.installed_cli_path,
-            }),
+            "gateway_auth_configured",
+            &providers["gateway_auth_configured"],
         ),
-        ("refreshed_at_ms", json!(refreshed_at_ms)),
-    ]);
-    for key in [
-        "codex_install_mode",
-        "fusion_profile",
-        "gateway_bind",
-        "gateway_auth_configured",
-    ] {
-        snapshot[key] = providers.get_mut(key).map(Value::take).unwrap_or_default();
-    }
-    Ok(Json(snapshot))
+        ("benchmark", &benchmark),
+        ("usage", &usage),
+        ("models", &models),
+        ("panel", &panel),
+        ("refreshed_at_ms", &json!(refreshed_at_ms)),
+    ]))
+    .into_response())
 }
 
 /// Day ranges the usage page offers; the CLI accepts any 1..=3650.
