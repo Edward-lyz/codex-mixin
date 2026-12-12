@@ -300,43 +300,60 @@ struct SnapshotQuery {
     usage: UsageRange,
 }
 
-static INTERFACE_CACHE: tokio::sync::OnceCell<Value> = tokio::sync::OnceCell::const_new();
+static PROVIDER_CATALOG: tokio::sync::OnceCell<Value> = tokio::sync::OnceCell::const_new();
 
-async fn cached_interface() -> Result<Value, CliFailure> {
-    INTERFACE_CACHE
-        .get_or_try_init(|| run_json(&["interface", "--json"]))
+async fn cached_provider_catalog() -> Result<&'static Value, CliFailure> {
+    PROVIDER_CATALOG
+        .get_or_try_init(|| async {
+            run_json(&["interface", "--json"])
+                .await?
+                .get_mut("provider_catalog")
+                .map(Value::take)
+                .ok_or_else(|| {
+                    CliFailure::panel(
+                        "invalid_contract",
+                        "CLI interface is missing provider_catalog".to_owned(),
+                        Value::Bool(false),
+                    )
+                })
+        })
         .await
-        .cloned()
 }
 
 async fn snapshot(
     State(state): State<Shared>,
     Query(query): Query<SnapshotQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let (status, providers, benchmark, usage, models, interface) = tokio::join!(
+    let (status, providers, benchmark, usage, models, catalog) = tokio::join!(
         run_json(&["info", "--json"]),
         run_json(&["providers", "list", "--json"]),
         run_json(&["benchmark", "status"]),
         run_json(query.usage.args()),
         run_json(&["fusion", "models", "--json"]),
-        cached_interface(),
+        cached_provider_catalog(),
     );
     let status = status?;
-    let providers = providers?;
-    let interface = interface?;
+    let mut providers = providers?;
+    let catalog = catalog?;
     let configured = status
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let running = status.get("gateway").and_then(Value::as_str) == Some("running");
     let benchmark = if running {
-        benchmark?.get("snapshot").cloned().unwrap_or(Value::Null)
+        benchmark?
+            .get_mut("snapshot")
+            .map(Value::take)
+            .unwrap_or_default()
     } else {
         Value::Null
     };
     let usage = if running { usage? } else { json!([]) };
     let models = if configured {
-        models?.get("models").cloned().unwrap_or_else(|| json!([]))
+        models?
+            .get_mut("models")
+            .map(Value::take)
+            .unwrap_or_else(|| json!([]))
     } else {
         json!([])
     };
@@ -344,31 +361,42 @@ async fn snapshot(
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or_default();
-    Ok(Json(json!({
-        "status": status,
-        "provider_catalog": interface.get("provider_catalog").ok_or_else(|| ApiError::from(
-            CliFailure::panel("invalid_contract", "CLI interface is missing provider_catalog".to_owned(), Value::Bool(false))
-        ))?,
-        "providers": providers.get("providers").cloned().unwrap_or(json!([])),
-        "codex_install_mode": providers.get("codex_install_mode").cloned().unwrap_or(Value::Null),
-        "fusion_profile": providers.get("fusion_profile").cloned().unwrap_or(Value::Null),
-        "gateway_bind": providers.get("gateway_bind").cloned().unwrap_or(Value::Null),
-        "gateway_auth_configured": providers
-            .get("gateway_auth_configured")
-            .cloned()
-            .unwrap_or(Value::Null),
-        "benchmark": benchmark,
-        "usage": usage,
-        "models": models,
-        "panel": {
-            "version": env!("CARGO_PKG_VERSION"),
-            // Without this build feature the gateway accepts every client.
-            "client_auth_build": cfg!(feature = "client-auth"),
-            "start_page": state.start_page,
-            "installed_cli_path": state.installed_cli_path,
-        },
-        "refreshed_at_ms": refreshed_at_ms,
-    })))
+    // Move large CLI subtrees directly into the response. json! would
+    // serialize every Value into another tree before axum writes it.
+    let mut snapshot = Value::from_iter([
+        ("status", status),
+        ("provider_catalog", catalog.clone()),
+        (
+            "providers",
+            providers
+                .get_mut("providers")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([])),
+        ),
+        ("benchmark", benchmark),
+        ("usage", usage),
+        ("models", models),
+        (
+            "panel",
+            json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                // Without this build feature the gateway accepts every client.
+                "client_auth_build": cfg!(feature = "client-auth"),
+                "start_page": state.start_page,
+                "installed_cli_path": state.installed_cli_path,
+            }),
+        ),
+        ("refreshed_at_ms", json!(refreshed_at_ms)),
+    ]);
+    for key in [
+        "codex_install_mode",
+        "fusion_profile",
+        "gateway_bind",
+        "gateway_auth_configured",
+    ] {
+        snapshot[key] = providers.get_mut(key).map(Value::take).unwrap_or_default();
+    }
+    Ok(Json(snapshot))
 }
 
 /// Day ranges the usage page offers; the CLI accepts any 1..=3650.
@@ -435,17 +463,44 @@ async fn context_stats(Query(query): Query<ContextQuery>) -> Result<Json<Value>,
             .await?,
         ));
     }
-    let (stats, config) = tokio::try_join!(
+    let (mut stats, mut config) = tokio::try_join!(
         run_json(&["context", "stats", "--json"]),
         run_json(&["context", "config", "get", "--json"])
     )?;
-    Ok(Json(json!({
-        "settings": config.get("context").cloned().unwrap_or(Value::Null),
-        "config_path": config.get("config_path").cloned().unwrap_or(Value::Null),
-        "database_path": stats.get("database_path").cloned().unwrap_or(Value::Null),
-        "totals": stats.get("totals").cloned().unwrap_or(Value::Null),
-        "sessions": stats.get("sessions").cloned().unwrap_or(json!([])),
-    })))
+    Ok(Json(Value::from_iter([
+        (
+            "settings",
+            config
+                .get_mut("context")
+                .map(Value::take)
+                .unwrap_or_default(),
+        ),
+        (
+            "config_path",
+            config
+                .get_mut("config_path")
+                .map(Value::take)
+                .unwrap_or_default(),
+        ),
+        (
+            "database_path",
+            stats
+                .get_mut("database_path")
+                .map(Value::take)
+                .unwrap_or_default(),
+        ),
+        (
+            "totals",
+            stats.get_mut("totals").map(Value::take).unwrap_or_default(),
+        ),
+        (
+            "sessions",
+            stats
+                .get_mut("sessions")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([])),
+        ),
+    ])))
 }
 
 async fn usage_details(Query(query): Query<UsageDetailsQuery>) -> Result<Json<Value>, ApiError> {
@@ -474,18 +529,30 @@ async fn usage_details(Query(query): Query<UsageDetailsQuery>) -> Result<Json<Va
     }
     let turn_args: Vec<&str> = turn_args.iter().map(String::as_str).collect();
     let (daily, turns) = tokio::try_join!(run_json(&daily_args), run_json(&turn_args))?;
-    Ok(Json(json!({ "daily": daily, "turns": turns })))
+    Ok(Json(Value::from_iter([("daily", daily), ("turns", turns)])))
 }
 
 async fn routes() -> Result<Json<Value>, ApiError> {
-    let (routes, models) = tokio::try_join!(
+    let (mut routes, mut models) = tokio::try_join!(
         run_json(&["route", "list", "--json"]),
         run_json(&["route", "models", "--json"])
     )?;
-    Ok(Json(json!({
-        "routes": routes.get("routes").cloned().unwrap_or(json!([])),
-        "models": models.get("models").cloned().unwrap_or(json!([])),
-    })))
+    Ok(Json(Value::from_iter([
+        (
+            "routes",
+            routes
+                .get_mut("routes")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([])),
+        ),
+        (
+            "models",
+            models
+                .get_mut("models")
+                .map(Value::take)
+                .unwrap_or_else(|| json!([])),
+        ),
+    ])))
 }
 
 async fn keys() -> Result<Json<Value>, ApiError> {
