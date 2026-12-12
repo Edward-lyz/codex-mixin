@@ -797,9 +797,9 @@ fn parallel_screenshot_tool_result_body() -> Value {
     })
 }
 
-// A turn can contain several parallel tool results. Hoisting the first
-// result's screenshot past the second result would break Anthropic's rule that
-// every `tool_result` block stays in a contiguous prefix, making the second
+// A turn can contain several parallel tool results. Placing the first
+// screenshot before the second result would break Anthropic's rule that every
+// `tool_result` block stays in a contiguous prefix, making the second
 // `tool_use` look unanswered.
 #[tokio::test]
 async fn anthropic_messages_keep_parallel_tool_results_before_hoisted_media() {
