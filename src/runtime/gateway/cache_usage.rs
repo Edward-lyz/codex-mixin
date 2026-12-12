@@ -1,6 +1,6 @@
 //! Provider usage accounting and persistence for prompt-cache diagnostics.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -209,7 +209,8 @@ pub(crate) struct ProviderTokenUsage {
 #[derive(Debug, Default)]
 struct TokenUsageState {
     entries: HashMap<(String, String), ProviderTokenUsage>,
-    daily_entries: HashMap<(u64, String, String), ProviderTokenUsage>,
+    // Iterate just the requested days, in the wire order used for cost sums.
+    daily_entries: BTreeMap<(u64, String, String), ProviderTokenUsage>,
 }
 
 fn current_unix_day() -> anyhow::Result<u64> {
@@ -301,16 +302,15 @@ fn load_persisted_usage(path: &Path) -> anyhow::Result<TokenUsageState> {
             },
         ))
     })?;
-    let daily_entries = daily_rows.collect::<Result<HashMap<_, _>, _>>()?;
+    let daily_entries = daily_rows.collect::<Result<BTreeMap<_, _>, _>>()?;
     drop(daily_statement);
     let mut state = TokenUsageState {
         entries,
         daily_entries,
     };
-    // The maps are built by insertion, so they can carry a lot of slack after a
+    // The hash map is built by insertion, so it can carry a lot of slack after a
     // large history load; release it before the gateway holds them for hours.
     state.entries.shrink_to_fit();
-    state.daily_entries.shrink_to_fit();
     Ok(state)
 }
 
@@ -751,30 +751,52 @@ impl TokenUsageAggregator {
         anyhow::ensure!(days > 0, "usage range must contain at least one day");
         let first_day = current_unix_day()?.saturating_sub(days - 1);
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut aggregated = HashMap::<(String, String), ProviderTokenUsage>::new();
-        for ((day, provider_id, model_id), usage) in &state.daily_entries {
-            if *day < first_day {
-                continue;
-            }
+        let mut aggregated = HashMap::<(&str, &str), ProviderTokenUsage>::new();
+        for ((_, provider_id, model_id), usage) in state
+            .daily_entries
+            .range((first_day, String::new(), String::new())..)
+        {
             let entry = aggregated
-                .entry((provider_id.clone(), model_id.clone()))
-                .or_default();
+                .entry((provider_id, model_id))
+                .or_insert_with(|| ProviderTokenUsage {
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    ..ProviderTokenUsage::default()
+                });
             add_aggregated_usage(entry, usage);
         }
-        Ok(self.finalize_entries(aggregated.into_values().collect()))
+        let entries = aggregated.into_values().collect();
+        drop(state);
+        Ok(self.finalize_entries(entries))
     }
 
-    fn finalize_entries(&self, entries: Vec<ProviderTokenUsage>) -> Vec<ProviderTokenUsage> {
-        let mut entries = finalize_usage(entries);
+    fn finalize_entries(&self, mut entries: Vec<ProviderTokenUsage>) -> Vec<ProviderTokenUsage> {
         if let Some(providers) = &self.configured_providers {
             entries.retain(|entry| providers.contains(&entry.provider_id));
         }
         for entry in &mut entries {
-            if !self.cache_metrics_available(&entry.provider_id, &entry.model_id) {
-                entry.cache_hit_percent = None;
-            }
+            self.finalize_usage(entry);
         }
+        entries.sort_unstable_by(|left, right| {
+            left.provider_id
+                .cmp(&right.provider_id)
+                .then_with(|| left.model_id.cmp(&right.model_id))
+        });
         entries
+    }
+
+    fn finalize_usage(&self, entry: &mut ProviderTokenUsage) {
+        let observed = entry
+            .observed_cache_read_tokens
+            .saturating_add(entry.observed_uncached_input_tokens);
+        entry.cache_hit_percent = (observed > 0
+            && self.cache_metrics_available(&entry.provider_id, &entry.model_id))
+        .then(|| entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
+        entry.average_ttft_ms = (entry.timing_sample_count > 0)
+            .then(|| entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
+        entry.output_tps = (entry.total_generation_micros > 0).then(|| {
+            entry.timed_output_tokens as f64 * 1_000_000.0 / entry.total_generation_micros as f64
+        });
     }
 }
 
@@ -795,29 +817,22 @@ impl TokenUsageAggregator {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rows = state
             .daily_entries
-            .iter()
-            .filter(|((day, _, _), _)| *day >= first_day)
+            .range((first_day, String::new(), String::new())..)
             .filter(|((_, provider, _), _)| {
                 self.configured_providers
                     .as_ref()
                     .is_none_or(|providers| providers.contains(provider))
             })
-            .map(|((day, _, _), usage)| (*day, usage.clone()))
+            .map(|((day, _, _), usage)| DailyTokenUsage {
+                day: *day,
+                usage: usage.clone(),
+            })
             .collect::<Vec<_>>();
         drop(state);
-        rows.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.provider_id.cmp(&right.1.provider_id))
-                .then_with(|| left.1.model_id.cmp(&right.1.model_id))
-        });
-        Ok(rows
-            .into_iter()
-            .map(|(day, usage)| DailyTokenUsage {
-                day,
-                usage: self.finalize_entries(vec![usage]).remove(0),
-            })
-            .collect())
+        for row in &mut rows {
+            self.finalize_usage(&mut row.usage);
+        }
+        Ok(rows)
     }
 
     /// Bucketed usage series for the Traffic chart and mini activity bars.
@@ -828,11 +843,11 @@ impl TokenUsageAggregator {
         by_provider: bool,
     ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
         if let Some(days) = window.days() {
+            anyhow::ensure!(days > 0, "usage range must contain at least one day");
             let today = current_unix_day()?;
             let first_day = today.saturating_sub(days - 1);
-            let daily = self.daily_series(days)?;
-            let mut merged =
-                std::collections::BTreeMap::<(u64, Option<String>), UsageSeriesBucket>::new();
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut merged = BTreeMap::<(u64, Option<&str>), UsageSeriesBucket>::new();
             if !by_provider {
                 for day in first_day..=today {
                     let bucket_start_ms = day.saturating_mul(86_400_000);
@@ -845,34 +860,41 @@ impl TokenUsageAggregator {
                     );
                 }
             }
-            for row in daily {
-                if let Some(filter) = provider_id
-                    && row.usage.provider_id != filter
+            // Only additive counters are needed here, not the derived per-model
+            // percentages, latencies or copies of every daily row.
+            for ((day, provider, _), usage) in state
+                .daily_entries
+                .range((first_day, String::new(), String::new())..)
+            {
+                if provider_id.is_some_and(|filter| provider != filter)
+                    || self
+                        .configured_providers
+                        .as_ref()
+                        .is_some_and(|ids| !ids.contains(provider))
                 {
                     continue;
                 }
-                let bucket_start_ms = row.day.saturating_mul(86_400_000);
-                let key_provider = by_provider.then_some(row.usage.provider_id);
+                let bucket_start_ms = day.saturating_mul(86_400_000);
+                let key_provider = by_provider.then_some(provider.as_str());
                 let entry = merged
-                    .entry((bucket_start_ms, key_provider.clone()))
+                    .entry((bucket_start_ms, key_provider))
                     .or_insert_with(|| UsageSeriesBucket {
                         bucket_start_ms,
-                        provider_id: key_provider,
+                        provider_id: key_provider.map(str::to_owned),
                         ..UsageSeriesBucket::default()
                     });
-                entry.requests = entry.requests.saturating_add(row.usage.request_count);
-                entry.errors = entry.errors.saturating_add(row.usage.error_count);
-                if row.usage.cache_read_tokens > 0 {
-                    entry.cached_requests = entry
-                        .cached_requests
-                        .saturating_add(row.usage.request_count);
+                entry.requests = entry.requests.saturating_add(usage.request_count);
+                entry.errors = entry.errors.saturating_add(usage.error_count);
+                if usage.cache_read_tokens > 0 {
+                    entry.cached_requests =
+                        entry.cached_requests.saturating_add(usage.request_count);
                 }
-                entry.input_tokens = entry.input_tokens.saturating_add(row.usage.input_tokens);
-                entry.output_tokens = entry.output_tokens.saturating_add(row.usage.output_tokens);
+                entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+                entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
                 entry.cache_read_tokens = entry
                     .cache_read_tokens
-                    .saturating_add(row.usage.cache_read_tokens);
-                entry.estimated_cost_usd += row.usage.estimated_cost_usd.unwrap_or_default();
+                    .saturating_add(usage.cache_read_tokens);
+                entry.estimated_cost_usd += usage.estimated_cost_usd.unwrap_or_default();
             }
             return Ok(merged.into_values().collect());
         }
@@ -954,8 +976,6 @@ fn is_representative_timing_sample(usage: &UpstreamCacheUsage) -> bool {
 }
 
 fn add_aggregated_usage(entry: &mut ProviderTokenUsage, usage: &ProviderTokenUsage) {
-    entry.provider_id = usage.provider_id.clone();
-    entry.model_id = usage.model_id.clone();
     entry.request_count = entry.request_count.saturating_add(usage.request_count);
     entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
     entry.cache_read_tokens = entry
@@ -994,27 +1014,6 @@ fn add_aggregated_usage(entry: &mut ProviderTokenUsage, usage: &ProviderTokenUsa
     entry.unpriced_request_count = entry
         .unpriced_request_count
         .saturating_add(usage.unpriced_request_count);
-}
-
-fn finalize_usage(mut entries: Vec<ProviderTokenUsage>) -> Vec<ProviderTokenUsage> {
-    for entry in &mut entries {
-        let observed = entry
-            .observed_cache_read_tokens
-            .saturating_add(entry.observed_uncached_input_tokens);
-        entry.cache_hit_percent = (observed > 0)
-            .then(|| entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
-        entry.average_ttft_ms = (entry.timing_sample_count > 0)
-            .then(|| entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
-        entry.output_tps = (entry.total_generation_micros > 0).then(|| {
-            entry.timed_output_tokens as f64 * 1_000_000.0 / entry.total_generation_micros as f64
-        });
-    }
-    entries.sort_by(|left, right| {
-        left.provider_id
-            .cmp(&right.provider_id)
-            .then_with(|| left.model_id.cmp(&right.model_id))
-    });
-    entries
 }
 
 /// Provider cache counters observed on a streamed response. Each protocol names

@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use codex_mixin::application::usage::{OfflineTurnOptions, offline_turns};
 use codex_mixin::config::GatewayConfig;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::ser::SerializeSeq as _;
+use serde::{Deserialize, Deserializer as _, Serialize, Serializer as _};
 
 use crate::cli::runtime::*;
 
 pub(in crate::cli) async fn warmup_status(json_output: bool) -> anyhow::Result<()> {
     let body = gateway_get("/v1/warmup", "").await?;
-    let value: serde_json::Value = serde_json::from_str(&body)?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
@@ -28,10 +30,13 @@ pub(in crate::cli) async fn warmup_status(json_output: bool) -> anyhow::Result<(
 
 pub(crate) async fn usage(json_output: bool, days: Option<u64>) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
-    let body = gateway_get("/v1/usage", &query).await?;
-    let rows: Vec<ProviderTokenUsageRow> = serde_json::from_str(&body)?;
+    let rows: Vec<ProviderTokenUsageRow> =
+        serde_json::from_slice(&gateway_get("/v1/usage", &query).await?)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer_pretty(&mut out, &rows)?;
+        writeln!(out)?;
+        out.flush()?;
         return Ok(());
     }
     if rows.is_empty() {
@@ -79,7 +84,7 @@ pub(crate) async fn usage(json_output: bool, days: Option<u64>) -> anyhow::Resul
 }
 
 /// GETs a usage endpoint from the running gateway and returns the raw body.
-async fn gateway_get(path: &str, query: &str) -> anyhow::Result<String> {
+async fn gateway_get(path: &str, query: &str) -> anyhow::Result<bytes::Bytes> {
     let runtime =
         load_runtime_metadata()?.ok_or_else(|| anyhow::anyhow!("gateway is not running"))?;
     if !pid_is_running(runtime.pid)? {
@@ -100,8 +105,9 @@ async fn gateway_get(path: &str, query: &str) -> anyhow::Result<String> {
     }
     let response = request.send().await?;
     let status = response.status();
-    let body = response.text().await?;
+    let body = response.bytes().await?;
     if !status.is_success() {
+        let body = String::from_utf8_lossy(&body);
         anyhow::bail!("usage gateway request failed ({status}): {body}");
     }
     Ok(body)
@@ -110,11 +116,11 @@ async fn gateway_get(path: &str, query: &str) -> anyhow::Result<String> {
 pub(crate) async fn usage_daily(json_output: bool, days: Option<u64>) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
     let body = gateway_get("/v1/usage/daily", &query).await?;
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&body)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
+        return print_usage_json(&body);
     }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
+    drop(body);
     if rows.is_empty() {
         println!("no provider token usage recorded");
         return Ok(());
@@ -198,9 +204,18 @@ pub(crate) async fn usage_turns(
         }
     }
     let body = gateway_get("/v1/usage/turns", query.query().unwrap_or("")).await?;
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    if json_output {
+        return print_usage_json(&body);
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     drop(body);
-    print_turns(json_output, &rows)
+    if rows.is_empty() {
+        println!("no turns recorded");
+    }
+    for row in rows {
+        println!("{}", turn_line(&row));
+    }
+    Ok(())
 }
 
 pub(crate) async fn usage_offline_turns(
@@ -227,24 +242,43 @@ pub(crate) async fn usage_offline_turns(
     let rows = report["turns"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("invalid offline turns"))?;
-    print_turns(false, rows)
-}
-
-fn print_turns(json_output: bool, rows: &[serde_json::Value]) -> anyhow::Result<()> {
-    if json_output {
-        let mut out = BufWriter::new(std::io::stdout().lock());
-        serde_json::to_writer_pretty(&mut out, rows)?;
-        writeln!(out)?;
-        out.flush()?;
-        return Ok(());
-    }
     if rows.is_empty() {
         println!("no turns recorded");
-        return Ok(());
     }
     for row in rows {
         println!("{}", turn_line(row));
     }
+    Ok(())
+}
+
+fn print_usage_json(body: &[u8]) -> anyhow::Result<()> {
+    struct UsageRows<'a>(&'a mut Vec<u8>);
+
+    impl<'de> Visitor<'de> for UsageRows<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<(), A::Error> {
+            // Keep the same key ordering and indentation with only one parsed row live.
+            let mut serializer = serde_json::Serializer::pretty(self.0);
+            let mut sequence = serializer.serialize_seq(None).map_err(A::Error::custom)?;
+            while let Some(row) = rows.next_element::<serde_json::Value>()? {
+                sequence.serialize_element(&row).map_err(A::Error::custom)?;
+            }
+            sequence.end().map_err(A::Error::custom)
+        }
+    }
+
+    // Don't emit a partial document if the gateway response is invalid or truncated.
+    let mut output = Vec::with_capacity(body.len());
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    decoder.deserialize_seq(UsageRows(&mut output))?;
+    decoder.end()?;
+    output.push(b'\n');
+    std::io::stdout().lock().write_all(&output)?;
     Ok(())
 }
 
@@ -268,11 +302,11 @@ pub(crate) async fn usage_series(
         }
     }
     let body = gateway_get("/v1/usage/series", query.query().unwrap_or("")).await?;
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&body)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
+        return print_usage_json(&body);
     }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
+    drop(body);
     if rows.is_empty() {
         println!("no provider token usage recorded");
         return Ok(());
