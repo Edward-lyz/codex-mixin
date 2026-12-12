@@ -94,18 +94,30 @@ impl TargetKey {
 #[derive(Clone)]
 struct EncodedPayload {
     compressed: Bytes,
+    raw_len: usize,
 }
 
 impl EncodedPayload {
     fn compress(raw: Vec<u8>) -> Option<Self> {
-        let compressed = zstd::encode_all(raw.as_slice(), 1).ok()?;
+        // Session selection still needs the original bytes, but an oversized
+        // request will only retain its status. Avoid compressing it at all.
+        let raw_len = raw.len();
+        if raw_len > MAX_REQUEST_BYTES {
+            return None;
+        }
+        // Keep level 1 for low latency on the real request path.
+        let mut compressed = zstd::encode_all(raw.as_slice(), 1).ok()?;
+        // The cache accounts for length, not spare capacity in the encoder.
+        compressed.shrink_to_fit();
         Some(Self {
             compressed: Bytes::from(compressed),
+            raw_len,
         })
     }
 
     fn decode<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
-        let raw = zstd::decode_all(self.compressed.as_ref()).ok()?;
+        // These frames are local and immutable. Decode into one bounded buffer.
+        let raw = zstd::bulk::decompress(self.compressed.as_ref(), self.raw_len).ok()?;
         serde_json::from_slice(&raw).ok()
     }
 
@@ -605,6 +617,7 @@ impl WarmupManager {
         let expires_at = started_at
             .checked_add(Duration::from_secs(policy.max_duration_seconds.max(1)))
             .unwrap_or(started_at);
+        // Enforce the admission limit here too, independently of the encoder.
         let request = request.filter(|_| request_bytes <= MAX_REQUEST_BYTES);
         let skipped_too_large = request.is_none();
         let stored_bytes = request.as_ref().map_or(0, StoredRequest::stored_bytes);
