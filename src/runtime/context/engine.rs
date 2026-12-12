@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -295,32 +296,34 @@ impl ContextEngine {
     ) -> Result<TurnView> {
         let mut store = self.lock()?;
         let (session_row, fresh) = if let Some(items) = incoming {
-            let (row, prefix) = store.sync_history(session, &items, fingerprint)?;
+            let (row, tokens) = store.sync_history(session, &items, fingerprint)?;
             // Only newly written originals are interchangeable with the input.
             // A matching fingerprint can still hide different ids or metadata.
-            (row, (prefix == 0).then_some(items))
+            (row, tokens.map(|tokens| (items, tokens)))
         } else {
             (store.ensure_session(session)?, None)
         };
         let segments = store.segments(session, session_row.revision)?;
-        let rendered = match fresh {
-            Some(items)
+        let (rendered, written_tokens) = match fresh {
+            Some((items, tokens))
                 if segments.len() == items.len()
                     && segments
                         .iter()
                         .all(|segment| segment.kind == SegmentKind::Message) =>
             {
-                items.into_owned()
+                (items.into_owned(), Some(tokens))
             }
-            _ => render_view(&store, session, &segments)?,
+            _ => (render_view(&store, session, &segments)?, None),
         };
         drop(store);
         let protection = compute_protection(&segments, &rendered, &self.settings);
-        let mut estimated = 0u64;
-        for item in &rendered {
-            estimated = estimated.saturating_add(estimate_item_tokens(item));
-        }
-        estimated = estimated.saturating_add(estimate_text_tokens(GUIDANCE));
+        let estimated = written_tokens
+            .unwrap_or_else(|| {
+                rendered.iter().fold(0u64, |total, item| {
+                    total.saturating_add(estimate_item_tokens(item))
+                })
+            })
+            .saturating_add(estimate_text_tokens(GUIDANCE));
         Ok(TurnView {
             revision: session_row.revision,
             items: rendered,
@@ -1116,7 +1119,7 @@ fn forked_session(base: &str, persona: &str) -> String {
 }
 
 fn render_view(store: &Store, session: &str, segments: &[SegmentRow]) -> Result<Vec<Value>> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(segments.len());
     for segment in segments {
         match segment.kind {
             SegmentKind::Message => {
@@ -1161,67 +1164,56 @@ fn compute_protection(
         })
         .collect();
     let mut protected: HashMap<usize, String> = HashMap::new();
-    let role_of = |item: &Option<&Value>| -> Option<String> {
-        item.as_ref()
-            .and_then(|value| value.get("role"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+    let mut first_user = None;
+    let mut last_user = None;
     for (index, item) in items.iter().enumerate() {
-        if item
-            .as_ref()
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-            == Some("configuration_update")
-        {
+        let Some(item) = item else { continue };
+        if item.get("type").and_then(Value::as_str) == Some("configuration_update") {
             protected.insert(index, "active configuration".to_owned());
         }
-        if matches!(role_of(item).as_deref(), Some("system" | "developer")) {
-            protected
-                .entry(index)
-                .or_insert_with(|| "system instructions".to_owned());
+        match item.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") => {
+                protected
+                    .entry(index)
+                    .or_insert_with(|| "system instructions".to_owned());
+            }
+            Some("user") => {
+                first_user.get_or_insert(index);
+                last_user = Some(index);
+            }
+            _ => {}
         }
     }
-    let user_indices: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| role_of(item).as_deref() == Some("user"))
-        .map(|(index, _)| index)
-        .collect();
-    if let Some(first) = user_indices.first() {
+    if let Some(first) = first_user {
         protected
-            .entry(*first)
+            .entry(first)
             .or_insert_with(|| "first user message".to_owned());
     }
-    if let Some(last) = user_indices.last() {
+    if let Some(last) = last_user {
         protected
-            .entry(*last)
+            .entry(last)
             .or_insert_with(|| "latest user message".to_owned());
     }
-    let message_indices: Vec<usize> = items
+    let message_indices = items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.is_some())
         .map(|(index, _)| index)
-        .collect();
-    for index in message_indices
-        .iter()
-        .rev()
-        .take(settings.protected_messages)
-    {
+        .rev();
+    for index in message_indices.clone().take(settings.protected_messages) {
         protected
-            .entry(*index)
+            .entry(index)
             .or_insert_with(|| "recent message".to_owned());
     }
     let mut accumulated = 0u64;
-    for index in message_indices.iter().rev() {
+    for index in message_indices {
         if accumulated >= settings.protected_tokens {
             break;
         }
         protected
-            .entry(*index)
+            .entry(index)
             .or_insert_with(|| "recent token window".to_owned());
-        if let Some(item) = &items[*index] {
+        if let Some(item) = &items[index] {
             accumulated = accumulated.saturating_add(estimate_item_tokens(item));
         }
     }
@@ -1237,15 +1229,12 @@ fn compute_protection(
 }
 
 fn protect_tool_units(items: &[Option<&Value>], protected: &mut HashMap<usize, String>) {
-    let mut calls: Vec<(usize, String)> = Vec::new();
-    let mut outputs: HashMap<String, usize> = HashMap::new();
+    let mut calls = Vec::new();
+    let mut outputs = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         let Some(item) = item else { continue };
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let call_id = item
-            .get("call_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let call_id = item.get("call_id").and_then(Value::as_str);
         match (kind, call_id) {
             ("function_call" | "custom_tool_call", Some(call_id)) => calls.push((index, call_id)),
             ("function_call_output" | "custom_tool_call_output", Some(call_id)) => {
@@ -1300,17 +1289,23 @@ fn compress(
         .map(str::trim)
         .filter(|topic| !topic.is_empty())
         .unwrap_or("context");
-    let covered = covered_segments(segments, arguments)?;
+    let range = covered_segments(segments, arguments)?;
+    let covered = &segments[range.clone()];
     let rendered = render_view(store, session, segments)?;
+    // Both protection and tool-pair validation zip these slices by position.
+    if segments.len() != rendered.len() {
+        bail!("compression view does not match the archived segments");
+    }
     let protection = compute_protection(segments, &rendered, settings);
-    drop(rendered);
-    for segment in &covered {
+    for segment in covered {
         if protection.protected.contains(&segment.reference) {
             bail!("cannot compress protected segment {}", segment.reference);
         }
     }
-    validate_tool_selection(store, session, segments, &covered)?;
-    let tier = compression_tier(store, session, &covered)?;
+    // render_view returns exactly one item per segment from this revision.
+    // Borrow the same snapshot for both validation and the shrink check.
+    validate_tool_selection(segments, &rendered, &range)?;
+    let tier = compression_tier(store, session, covered)?;
     if tier.as_u8() > settings.max_tier {
         bail!(
             "compression tier {} exceeds the configured max_tier {}",
@@ -1318,10 +1313,10 @@ fn compress(
             settings.max_tier
         );
     }
-    let mut direct_refs = Vec::new();
-    let mut full_refs: Vec<String> = Vec::new();
+    let mut direct_refs = Vec::with_capacity(covered.len());
+    let mut full_refs = Vec::with_capacity(covered.len());
     let mut covered_tokens = 0u64;
-    for segment in &covered {
+    for (segment, item) in covered.iter().zip(&rendered[range]) {
         direct_refs.push(DirectRef {
             kind: segment.kind,
             reference: segment.reference.clone(),
@@ -1330,13 +1325,7 @@ fn compress(
         });
         match segment.kind {
             SegmentKind::Message => {
-                let raw = store
-                    .message_json(session, &segment.reference)?
-                    .with_context(|| {
-                        format!("archived message {} is missing", segment.reference)
-                    })?;
-                let item: Value = serde_json::from_str(&raw).context("decode archived message")?;
-                covered_tokens = covered_tokens.saturating_add(estimate_item_tokens(&item));
+                covered_tokens = covered_tokens.saturating_add(estimate_item_tokens(item));
                 full_refs.push(segment.reference.clone());
             }
             SegmentKind::Block => {
@@ -1355,6 +1344,7 @@ fn compress(
             }
         }
     }
+    drop(rendered);
     let replacement_tokens = estimate_text_tokens(topic)
         .saturating_add(estimate_text_tokens(summary))
         .saturating_add(16);
@@ -1368,7 +1358,7 @@ fn compress(
     store.apply_compression(
         session,
         revision,
-        &covered,
+        covered,
         tier,
         topic,
         summary,
@@ -1380,24 +1370,15 @@ fn compress(
 }
 
 fn validate_tool_selection(
-    store: &Store,
-    session: &str,
     segments: &[SegmentRow],
-    covered: &[SegmentRow],
+    rendered: &[Value],
+    covered: &Range<usize>,
 ) -> Result<()> {
-    let selected: HashSet<_> = covered
-        .iter()
-        .map(|segment| segment.reference.as_str())
-        .collect();
-    let mut units: HashMap<String, (bool, bool)> = HashMap::new();
-    for segment in segments
-        .iter()
-        .filter(|segment| segment.kind == SegmentKind::Message)
-    {
-        let raw = store
-            .message_json(session, &segment.reference)?
-            .with_context(|| format!("archived message {} is missing", segment.reference))?;
-        let item: Value = serde_json::from_str(&raw).context("decode archived message")?;
+    let mut units: HashMap<&str, (bool, bool)> = HashMap::new();
+    for (index, (segment, item)) in segments.iter().zip(rendered).enumerate() {
+        if segment.kind != SegmentKind::Message {
+            continue;
+        }
         if !matches!(
             item.get("type").and_then(Value::as_str),
             Some(
@@ -1419,8 +1400,8 @@ fn validate_tool_selection(
         else {
             continue;
         };
-        let (inside, outside) = units.entry(call_id.to_owned()).or_default();
-        if selected.contains(segment.reference.as_str()) {
+        let (inside, outside) = units.entry(call_id).or_default();
+        if covered.contains(&index) {
             *inside = true;
         } else {
             *outside = true;
@@ -1435,8 +1416,10 @@ fn validate_tool_selection(
     Ok(())
 }
 
-fn covered_segments(segments: &[SegmentRow], arguments: &Value) -> Result<Vec<SegmentRow>> {
-    let mut indices: Vec<usize> = Vec::new();
+fn covered_segments(segments: &[SegmentRow], arguments: &Value) -> Result<Range<usize>> {
+    // Merge half-open intervals without expanding overlapping ranges into
+    // one entry per segment or cloning the selected rows.
+    let mut intervals = Vec::new();
     if let Some(ids) = arguments.get("block_ids").and_then(Value::as_array) {
         for id in ids {
             let id = id.as_str().context("block_ids entries must be strings")?;
@@ -1444,7 +1427,7 @@ fn covered_segments(segments: &[SegmentRow], arguments: &Value) -> Result<Vec<Se
                 .iter()
                 .position(|segment| segment.reference == id)
                 .with_context(|| format!("block {id} is not in the current view"))?;
-            indices.push(index);
+            intervals.push((index, index + 1));
         }
     }
     if let Some(ranges) = arguments.get("ranges").and_then(Value::as_array) {
@@ -1468,26 +1451,24 @@ fn covered_segments(segments: &[SegmentRow], arguments: &Value) -> Result<Vec<Se
             if start_index > end_index {
                 bail!("range {start}..{end} is reversed");
             }
-            indices.extend(start_index..=end_index);
+            intervals.push((start_index, end_index + 1));
         }
     }
-    if indices.is_empty() {
-        bail!("compress requires ranges or block_ids");
-    }
-    indices.sort_unstable();
-    indices.dedup();
-    for pair in indices.windows(2) {
-        if pair[0] + 1 != pair[1] {
+    intervals.sort_unstable();
+    let mut intervals = intervals.into_iter();
+    let (start, mut end) = intervals
+        .next()
+        .context("compress requires ranges or block_ids")?;
+    for (next_start, next_end) in intervals {
+        if next_start > end {
             bail!("compression range is not contiguous");
         }
+        end = end.max(next_end);
     }
-    if indices.len() < 2 {
+    if end - start < 2 {
         bail!("compression needs at least two segments");
     }
-    Ok(indices
-        .iter()
-        .map(|index| segments[*index].clone())
-        .collect())
+    Ok(start..end)
 }
 
 fn compression_tier(store: &Store, session: &str, covered: &[SegmentRow]) -> Result<Tier> {
