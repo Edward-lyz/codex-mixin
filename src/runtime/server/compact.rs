@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -365,12 +368,25 @@ fn local_compaction_summary(body: &Value, secret: &str) -> Result<CompactionSumm
     let input = body
         .get("input")
         .ok_or_else(|| GatewayError::BadRequest("compact request missing input".to_owned()))?;
-    let mut fragments = Vec::new();
+    let mut fragments = VecDeque::new();
     match input {
         Value::String(text) => push_fragment(&mut fragments, "user", text),
         Value::Array(items) => {
+            let mut bytes = 0;
             for item in items {
+                let count = fragments.len();
                 append_local_fragment(item, secret, &mut fragments)?;
+                if fragments.len() != count {
+                    // Keep the fragment crossing the budget for the omission
+                    // marker. Still decode every earlier checkpoint in order.
+                    bytes += fragments.range(count..).map(String::len).sum::<usize>();
+                    while let Some(first) = fragments.front()
+                        && bytes - first.len() >= LOCAL_TRANSCRIPT_MAX_JSON_BYTES
+                    {
+                        bytes -= first.len();
+                        fragments.pop_front();
+                    }
+                }
             }
         }
         _ => {
@@ -379,7 +395,7 @@ fn local_compaction_summary(body: &Value, secret: &str) -> Result<CompactionSumm
             ));
         }
     }
-    let transcript = retain_recent_fragments(&fragments, LOCAL_TRANSCRIPT_MAX_JSON_BYTES);
+    let transcript = retain_recent_fragments(fragments, LOCAL_TRANSCRIPT_MAX_JSON_BYTES);
     let transcript = fit_transcript_to_json_budget(transcript, LOCAL_TRANSCRIPT_MAX_JSON_BYTES)?;
     Ok(CompactionSummary {
         local_transcript: Some(transcript),
@@ -395,7 +411,7 @@ fn local_compaction_summary(body: &Value, secret: &str) -> Result<CompactionSumm
 fn append_local_fragment(
     item: &Value,
     secret: &str,
-    fragments: &mut Vec<String>,
+    fragments: &mut VecDeque<String>,
 ) -> Result<(), GatewayError> {
     let item_type = item.get("type").and_then(Value::as_str);
     if item_type == Some("compaction") {
@@ -430,12 +446,15 @@ fn append_local_fragment(
     Ok(())
 }
 
-fn content_text(content: Option<&Value>) -> Option<String> {
+fn content_text(content: Option<&Value>) -> Option<Cow<'_, str>> {
     match content? {
-        Value::String(text) => (!text.is_empty()).then(|| text.clone()),
+        Value::String(text) => (!text.is_empty()).then_some(Cow::Borrowed(text.as_str())),
         Value::Array(blocks) => {
-            let text = blocks
+            let mut parts = Vec::new();
+            let mut remaining = LOCAL_TRANSCRIPT_MAX_JSON_BYTES;
+            for text in blocks
                 .iter()
+                .rev()
                 .filter(|block| {
                     matches!(
                         block.get("type").and_then(Value::as_str),
@@ -444,35 +463,56 @@ fn content_text(content: Option<&Value>) -> Option<String> {
                 })
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
                 .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!text.is_empty()).then_some(text)
+            {
+                // Each preceding block contributes one newline to the join.
+                if !parts.is_empty() {
+                    remaining -= 1;
+                }
+                if text.len() >= remaining {
+                    // Keep the entire code point straddling the cutoff so
+                    // the final pass can truncate once, including the role.
+                    parts.push(&text[text.floor_char_boundary(text.len() - remaining)..]);
+                    break;
+                }
+                parts.push(text);
+                remaining -= text.len();
+            }
+            match parts.as_slice() {
+                [] => None,
+                [text] => Some(Cow::Borrowed(text)),
+                _ => {
+                    parts.reverse();
+                    Some(Cow::Owned(parts.join("\n")))
+                }
+            }
         }
         _ => None,
     }
 }
 
-fn push_fragment(fragments: &mut Vec<String>, role: &str, text: &str) {
+fn push_fragment(fragments: &mut VecDeque<String>, role: &str, text: &str) {
     if !text.is_empty() {
-        fragments.push(format!("[{role}]\n{text}"));
+        let start =
+            text.floor_char_boundary(text.len().saturating_sub(LOCAL_TRANSCRIPT_MAX_JSON_BYTES));
+        fragments.push_back(format!("[{role}]\n{}", &text[start..]));
     }
 }
 
-fn retain_recent_fragments(fragments: &[String], max_bytes: usize) -> String {
+fn retain_recent_fragments(fragments: VecDeque<String>, max_bytes: usize) -> String {
     let mut remaining = max_bytes;
     let mut retained = Vec::new();
-    for fragment in fragments.iter().rev() {
+    for fragment in fragments.into_iter().rev() {
         let separator_bytes = usize::from(!retained.is_empty()) * 2;
         if remaining <= separator_bytes {
             break;
         }
         remaining -= separator_bytes;
         if fragment.len() <= remaining {
-            retained.push(fragment.clone());
             remaining -= fragment.len();
+            retained.push(fragment);
             continue;
         }
-        retained.push(truncate_tail(fragment, remaining));
+        retained.push(truncate_tail(&fragment, remaining));
         break;
     }
     if retained.is_empty() {
