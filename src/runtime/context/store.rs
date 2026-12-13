@@ -645,7 +645,7 @@ impl Store {
                         encoded.payload,
                         encoded.codec,
                         encoded.bytes,
-                        encoded.checksum
+                        encoded.checksum.as_ref()
                     ],
                 )?;
                 if let Some(tags) = tags {
@@ -956,7 +956,7 @@ impl Store {
                    expired_at = NULL,
                    history_len = excluded.history_len,
                    history_tip = excluded.history_tip",
-                params![key, response_id, revision, encoded.payload, unix_now(), history_len as i64, history_tip, encoded.codec, encoded.bytes, encoded.checksum],
+                params![key, response_id, revision, encoded.payload, unix_now(), history_len as i64, history_tip, encoded.codec, encoded.bytes, encoded.checksum.as_ref()],
             )
             .context("record context response")?;
         Ok(())
@@ -1342,7 +1342,7 @@ impl Store {
                     body_codec, body_bytes, body_checksum, body_kind, body_tool, token_estimate)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?.execute(params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
-                    stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
+                    stored.bytes, stored.checksum.as_ref(), item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
                     item.get("name").and_then(Value::as_str), token_estimate],
             ).context("append context continuation message")?;
             transaction
@@ -1688,7 +1688,7 @@ impl Store {
                         stored.payload,
                         stored.codec,
                         stored.bytes,
-                        stored.checksum,
+                        stored.checksum.as_ref(),
                         item.get("role")
                             .or_else(|| item.get("type"))
                             .and_then(Value::as_str),
@@ -1751,7 +1751,7 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?
                 .execute(params![key, reference, fingerprint(item)?, stored.payload, unix_now(), stored.codec,
-                        stored.bytes, stored.checksum, item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
+                        stored.bytes, stored.checksum.as_ref(), item.get("role").or_else(|| item.get("type")).and_then(Value::as_str),
                         item.get("name").and_then(Value::as_str), token_estimate],
                 )
                 .context("append archived message")?;

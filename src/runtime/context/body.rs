@@ -40,7 +40,7 @@ pub(super) struct EncodedBody {
     pub payload: Value,
     pub codec: i64,
     pub bytes: i64,
-    pub checksum: Vec<u8>,
+    pub checksum: ring::digest::Digest,
 }
 
 #[derive(Default, Deserialize)]
@@ -60,9 +60,7 @@ pub(super) fn encode(
         raw.len() <= MAX_BODY_BYTES,
         "context body exceeds storage limit"
     );
-    let checksum = ring::digest::digest(&ring::digest::SHA256, raw.as_bytes())
-        .as_ref()
-        .to_vec();
+    let checksum = ring::digest::digest(&ring::digest::SHA256, raw.as_bytes());
     let compressed = if raw.len() >= MIN_COMPRESSION_BYTES {
         // Reuse the workspace within a batch, never across sessions. Keep
         // the archive's level 3 and a distinct, independently decodable frame
