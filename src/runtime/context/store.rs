@@ -1563,19 +1563,31 @@ impl Store {
         u64::try_from(count).context("expired context body count")
     }
 
-    pub(crate) fn expired_direct_refs(&self, key: &str, refs: &[DirectRef]) -> Result<Vec<String>> {
+    pub(crate) fn expired_direct_refs<'a>(
+        &self,
+        key: &str,
+        refs: impl IntoIterator<Item = (SegmentKind, &'a str)>,
+    ) -> Result<Vec<String>> {
         let mut expired = Vec::new();
-        for reference in refs
-            .iter()
-            .filter(|reference| reference.kind == SegmentKind::Message)
-        {
-            let exists: Option<(i64, Option<i64>)> = self.connection.query_row(
-                "SELECT length(item_json), expired_at FROM messages WHERE session_key = ?1 AND reference = ?2",
-                params![key, reference.reference],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().context("check direct reference expiration")?;
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT length(item_json), expired_at FROM messages
+                 WHERE session_key = ?1 AND reference = ?2",
+            )
+            .context("check direct reference expiration")?;
+        for (kind, reference) in refs {
+            if kind != SegmentKind::Message {
+                continue;
+            }
+            let exists: Option<(i64, Option<i64>)> = statement
+                .query_row(params![key, reference], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .context("check direct reference expiration")?;
             if exists.is_none_or(|(length, expired_at)| expired_at.is_some() || length == 0) {
-                expired.push(reference.reference.clone());
+                expired.push(reference.to_owned());
             }
         }
         Ok(expired)
@@ -2015,7 +2027,13 @@ impl Store {
             .find(|segment| segment.kind == SegmentKind::Block && segment.reference == block_id)
             .with_context(|| format!("context block {block_id} is not in the current view"))?
             .clone();
-        let expired = self.expired_direct_refs(key, &block.direct_refs)?;
+        let expired = self.expired_direct_refs(
+            key,
+            block
+                .direct_refs
+                .iter()
+                .map(|r| (r.kind, r.reference.as_str())),
+        )?;
         if !expired.is_empty() {
             bail!(
                 "cannot restore context block {block_id}: original messages expired ({})",
