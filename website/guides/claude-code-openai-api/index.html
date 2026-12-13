@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Claude Code 怎么接 OpenAI 兼容 API｜Codex Mixin</title>
+  <meta name="description" content="用本地网关把 Claude Code 的 Anthropic Messages 请求转成 Chat Completions 或 Responses。附 Base URL、API 路径填写示例、/model 验证和 404 排查。">
+  <link rel="canonical" href="https://mixin.edwardlyz.top/guides/claude-code-openai-api/">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Claude Code 怎么接 OpenAI 兼容 API？">
+  <meta property="og:description" content="拆解 Base URL 和 API 路径，分别验证聊天与工具调用，排查模型列表和 404 报错。">
+  <meta property="og:url" content="https://mixin.edwardlyz.top/guides/claude-code-openai-api/">
+  <meta property="og:image" content="https://mixin.edwardlyz.top/assets/Agents.webp?v=fc0acec6">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="/assets/windmill.svg?v=3b2142ff" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css?v=16456f63">
+  <script type="module" src="/download.js?v=7be84c65"></script>
+</head>
+<body>
+  <header>
+    <nav aria-label="主导航">
+      <a class="brand" href="/"><img src="/assets/windmill.svg?v=3b2142ff" alt="" width="32" height="32">Codex Mixin</a>
+      <a class="section-link" href="/#start">快速上手</a>
+      <a class="troubleshoot" href="#errors">常见报错</a>
+      <a class="button" href="/#downloads" data-download>下载桌面端</a>
+    </nav>
+  </header>
+  <main class="guide">
+    <article>
+      <a class="text-link" href="/#start">接入教程</a>
+      <h1>Claude Code 怎么接 OpenAI 兼容 API？</h1>
+      <p>把服务商的地址和 API Key 填在 Codex Mixin 的「服务商」里，再去「Agent」打开 Claude Code 的开关。Claude Code 仍向本机发出 Anthropic Messages 请求，网关负责转换成上游接受的 Chat Completions 或 Responses。</p>
+
+      <h2>1. 把完整接口拆成两个字段</h2>
+      <p>先在终端确认能运行 <code>claude --version</code>。打开 Codex Mixin 的「服务商」，添加服务商，选择 <strong>Custom</strong>。假设服务商的调用示例写的是 <code>POST https://api.example.com/v1/chat/completions</code>，就按下面填写：</p>
+      <dl>
+        <dt>Base URL</dt>
+        <dd><code>https://api.example.com</code>，替换成实际地址。若文档中还有租户前缀，例如 <code>/team</code>，保留在这里。</dd>
+        <dt>协议</dt>
+        <dd>选「Chat Completions」。如果示例的结尾是 <code>/v1/responses</code>，则选「Responses」。选项取决于服务商接口，不取决于你使用哪个编程助手。</dd>
+        <dt>高级设置 → API 路径</dt>
+        <dd>标准 Chat Completions 路径是 <code>/v1/chat/completions</code>。若服务商使用非标准路径，在此填写对应路径，不要再填一遍域名。</dd>
+        <dt>API Key</dt>
+        <dd>填服务商签发的密钥。无需把它复制到 Claude Code 的启动命令里。</dd>
+      </dl>
+      <p>点击「添加」，在模型页刷新目录，勾选目标模型并「应用模型更改」。如果服务商只提供推理接口，用「添加模型…」输入文档中的模型 ID，选择「添加并加入」。</p>
+      <figure>
+        <a href="/assets/Models.webp?v=0a76f544" target="_blank" rel="noopener"><img src="/assets/Models.webp?v=0a76f544" width="2400" height="1522" alt="服务商的模型列表，包含模型选择框、能力标记和刷新入口"></a>
+        <figcaption>编程任务常用工具调用。先确认要接入的模型具备这项能力，再验证对话和工具。</figcaption>
+      </figure>
+
+      <h2>2. 让 Claude Code 使用本地网关</h2>
+      <p>打开「Agent」里的 Claude Code 开关。这里要接入的是<strong>客户端</strong>；「服务商」里的同名预设用于把 Claude Code 当作模型来源，方向相反。</p>
+      <p>接入时，Mixin 会在 Claude Code 的设置文件（默认 <code>~/.claude/settings.json</code>）里配置本地 <code>ANTHROPIC_BASE_URL</code> 和模型列表。保留这个本机地址，把上游的 OpenAI 兼容地址留在服务商配置中。</p>
+      <figure>
+        <a href="/assets/Agents.webp?v=fc0acec6" target="_blank" rel="noopener"><img src="/assets/Agents.webp?v=fc0acec6" width="2400" height="1522" loading="lazy" alt="Codex Mixin 的 Agent 列表，每个编程助手右侧都有独立接入开关"></a>
+        <figcaption>找到 Claude Code 这一行，打开右侧开关。不同助手可以共用同一组已选模型。</figcaption>
+      </figure>
+
+      <h2>3. 分两次验证：先聊天，再调工具</h2>
+      <ol>
+        <li>退出旧会话，重新运行 <code>claude</code>，输入 <code>/model</code> 选择刚加入的模型。发送「只回复 OK」。在 Mixin 的「用量 → 请求记录」核对模型、服务商和请求结果。</li>
+        <li>在有 README 的项目中发送「请用读取工具查看 README.md，只返回第一行，不修改文件」。确认 Claude Code 展示了工具调用，结果也与文件一致。这样可以单独验证工具调用链路。</li>
+      </ol>
+      <h2 id="errors">根据报错定位问题</h2>
+      <details open>
+        <summary>404：是模型列表，还是对话接口？</summary>
+        <p>只有刷新目录时 <code>/v1/models</code> 返回 404，可手动添加模型。如果对话请求返回 404，检查「连接设置」中的协议与 API 路径。仅支持 Chat Completions 的上游不能直接接收 <code>/v1/messages</code>，也不能用 <code>/v1/responses</code> 替代。</p>
+      </details>
+      <details>
+        <summary>接入时提示 no enabled and selected Claude Code model is configured</summary>
+        <p>目前没有可用的已选模型。启用服务商、勾选至少一个模型并应用更改，再打开 Claude Code 开关。若旧会话中的 <code>/model</code> 列表没刷新，退出并启动新会话。</p>
+      </details>
+      <details>
+        <summary>聊天正常，但工具调用返回 400</summary>
+        <p>查看请求记录中的上游报错。如果明确提示不支持 <code>tools</code> 或 <code>tool_choice</code>，改选支持工具调用的模型再试。需要实测时，在模型页运行「检测模型能力」；探测会请求上游，可能产生费用。</p>
+      </details>
+      <h2>切回原来的 Claude Code</h2>
+      <p>在「Agent」关闭 Claude Code 的开关，确认断开并重启 <code>claude</code>。之后再停用本地网关，避免旧会话继续请求本机地址。</p>
+      <aside>也在用 Codex？阅读 <a class="text-link" href="/guides/codex-desktop-custom-models/">Codex Desktop 怎么接自定义模型</a>。</aside>
+    </article>
+  </main>
+  <footer>
+    <a class="brand" href="/">Codex Mixin</a>
+    <a href="/#tour">产品演示</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/issues">反馈问题</a>
+  </footer>
+</body>
+</html>

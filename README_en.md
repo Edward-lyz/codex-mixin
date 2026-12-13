@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/app-icon.png" width="88" alt="Codex Mixin Logo">
+  <a href="https://mixin.edwardlyz.top/en/"><img src="website/assets/pinwheel.webp" width="520" alt="Codex Mixin · Switch models. Keep your tools."></a>
 </p>
 
 <h1 align="center">Codex Mixin</h1>
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://mixin.edwardlyz.top/">Website</a> ·
+  <a href="https://mixin.edwardlyz.top/en/">Website</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#quick-install">Quick Install</a> ·
   <a href="#native-plugins">Native Plugins</a> ·
@@ -74,7 +74,7 @@ Startup, hot reload, and model catalog refresh use metadata and cached results, 
 
 ### One-Click Desktop Download (Recommended)
 
-Click your OS and architecture badge to download the latest package directly (`v1.0.4`; all files and checksums on [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)):
+Click your OS and architecture badge to download the latest package directly (`v1.0.5`; all files and checksums on [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)):
 
 <table>
   <tr>
@@ -84,19 +84,19 @@ Click your OS and architecture badge to download the latest package directly (`v
   </tr>
   <tr>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-apple-darwin.dmg"><img alt="Download macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-apple-darwin.dmg"><img alt="Download macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-aarch64-apple-darwin.dmg"><img alt="Download macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-x86_64-apple-darwin.dmg"><img alt="Download macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
       <sub>Apple Silicon / Intel installer (<code>.dmg</code>)</sub>
     </td>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64-setup.exe"><img alt="Download Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64-setup.exe"><img alt="Download Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
-      <sub>Installer (<code>.exe</code>) · Portable ZIP: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-x86_64.zip">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-windows-aarch64.zip">ARM64</a></sub>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-x86_64-setup.exe"><img alt="Download Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-aarch64-setup.exe"><img alt="Download Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <sub>Installer (<code>.exe</code>) · Portable ZIP: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-x86_64.zip">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-aarch64.zip">ARM64</a></sub>
     </td>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-x86_64-unknown-linux-gnu.tar.gz"><img alt="Download Linux x64 Desktop" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-app-1.0.4-aarch64-unknown-linux-gnu.tar.gz"><img alt="Download Linux ARM64 Desktop" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
-      <sub>Extract & run <code>./install.sh</code> · DEB: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-x86_64-unknown-linux-musl.deb">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.4/codex-mixin-1.0.4-aarch64-unknown-linux-musl.deb">ARM64</a></sub>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-app-1.0.5-x86_64-unknown-linux-gnu.tar.gz"><img alt="Download Linux x64 Desktop" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-app-1.0.5-aarch64-unknown-linux-gnu.tar.gz"><img alt="Download Linux ARM64 Desktop" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <sub>Extract & run <code>./install.sh</code> · DEB: <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-x86_64-unknown-linux-musl.deb">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-aarch64-unknown-linux-musl.deb">ARM64</a></sub>
     </td>
   </tr>
 </table>
@@ -183,7 +183,7 @@ codex-mixin plugin status --json                                            # in
 
 ## Interface
 
-The native GPUI console runs on macOS, Windows, and Linux. Click any screenshot to enlarge it, or [browse the product tour](https://mixin.edwardlyz.top/#tour).
+The native GPUI console runs on macOS, Windows, and Linux. Click any screenshot to enlarge it, or [browse the product tour](https://mixin.edwardlyz.top/en/#tour).
 
 <table>
   <tr>

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Desktop 怎么接自定义模型，保留官方账号与历史会话｜Codex Mixin</title>
+  <meta name="description" content="在 Codex Mixin 添加服务商、勾选模型，再用「官方账号 + 自定义模型」接入 Codex Desktop。附桌面截图、请求验证、模型不显示和 401 排查方法。">
+  <link rel="canonical" href="https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Codex Desktop 怎么接自定义模型？">
+  <meta property="og:description" content="保留官方账号与历史会话，添加第三方模型。按桌面截图操作，再从请求记录验证接入。">
+  <meta property="og:url" content="https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/">
+  <meta property="og:image" content="https://mixin.edwardlyz.top/assets/Models.webp?v=0a76f544">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="/assets/windmill.svg?v=3b2142ff" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css?v=16456f63">
+  <script type="module" src="/download.js?v=7be84c65"></script>
+</head>
+<body>
+  <header>
+    <nav aria-label="主导航">
+      <a class="brand" href="/"><img src="/assets/windmill.svg?v=3b2142ff" alt="" width="32" height="32">Codex Mixin</a>
+      <a class="section-link" href="/#start">快速上手</a>
+      <a class="troubleshoot" href="#errors">常见报错</a>
+      <a class="button" href="/#downloads" data-download>下载桌面端</a>
+    </nav>
+  </header>
+  <main class="guide">
+    <article>
+      <a class="text-link" href="/#start">接入教程</a>
+      <h1>Codex Desktop 怎么接自定义模型？</h1>
+      <p>想在原来的 Codex 窗口里切换第三方模型，又保留 ChatGPT 登录和历史会话？先在 Codex Mixin 勾选模型，再打开「Agent」里的 Codex 开关，选择<strong>「官方账号 + 自定义模型」</strong>。重启 Codex Desktop 后，就能从原来的模型选择器里找到它。</p>
+
+      <h2>1. 添加服务商，选一个模型</h2>
+      <p>先确认 Codex Desktop 已登录你要保留的账号。打开 Codex Mixin，左下角应显示「网关运行中」。以下用一条支持 Chat Completions 的服务商线路举例。</p>
+      <ol>
+        <li>进入「服务商」。第一次使用可直接选预设；已有服务商时，点击列表上的加号。没有对应预设就选 <strong>Custom</strong>。</li>
+        <li>填服务商名称、API Key 和 Base URL，按服务商文档选择协议。例如完整接口是 <code>https://api.example.com/v1/chat/completions</code> 时，Base URL 填 <code>https://api.example.com</code>，协议选「Chat Completions」。请换成你的服务商地址。</li>
+        <li>添加后打开「模型」，点击「刷新模型」。勾选要用的模型，点击「应用模型更改」。如果服务商没有模型列表接口，用「添加模型…」填写它提供的准确模型 ID，再点「添加并加入」。</li>
+      </ol>
+      <figure>
+        <a href="/assets/Models.webp?v=0a76f544" target="_blank" rel="noopener"><img src="/assets/Models.webp?v=0a76f544" width="2400" height="1522" alt="Codex Mixin 服务商页，左侧选择服务商，右侧勾选要提供给客户端的模型"></a>
+        <figcaption>列表里能看到模型，说明目录已加载。勾选并应用后，客户端才能使用它。</figcaption>
+      </figure>
+
+      <h2>2. 把模型加入原来的选择器</h2>
+      <p>切到「Agent」，找到 Codex，打开右侧开关。弹窗中的两个选项决定了你在 Codex 里能看到哪些模型。</p>
+      <dl>
+        <dt>官方账号 + 自定义模型</dt>
+        <dd>保留官方账号和历史会话，把选好的模型加入官方列表。希望在两类模型之间来回切换时选这个。</dd>
+        <dt>仅自定义模型</dt>
+        <dd>只需要网关提供的模型时选这个。如果想同时看到官方模型，断开后按上一种模式重新接入。</dd>
+      </dl>
+      <figure>
+        <a href="/assets/Agents.webp?v=fc0acec6" target="_blank" rel="noopener"><img src="/assets/Agents.webp?v=fc0acec6" width="2400" height="1522" loading="lazy" alt="Agent 页中已接入的 Codex 和展开的模型映射选项"></a>
+        <figcaption>普通对话只需打开接入开关。「模型映射」用来单独指定自动审查、会话标题等任务的模型。</figcaption>
+      </figure>
+
+      <h2>3. 确认请求发给了哪个模型</h2>
+      <p>彻底退出再打开 Codex Desktop，新建会话，手动选中刚才的自定义模型。发送「只回复 OK，不调用工具」。回到 Codex Mixin 的「用量 → 请求记录」，按时间找到这一轮，核对模型和服务商。收到回复且记录与所选模型一致，接入就完成了。</p>
+
+      <h2 id="errors">模型没出现，还是请求失败了？</h2>
+      <details open>
+        <summary>重启后仍然只有官方模型</summary>
+        <p>先回「服务商」确认目标服务商已启用、模型仍被勾选；如果「应用模型更改」可用，先应用。再看「Agent」中 Codex 是否已接入。只关窗口可能不会退出桌面进程，请完整退出后重开。</p>
+      </details>
+      <details>
+        <summary>有模型，但请求报 401 或 403</summary>
+        <p>先看「请求记录」里的失败来源。如果是上游返回 401，到对应服务商的「连接设置」更新 API Key 并保存；如果是 403，核对这个 Key 是否有目标模型的访问权限。切换 ChatGPT 账号不会改变第三方密钥的权限。</p>
+      </details>
+      <details>
+        <summary>连接被拒绝，请求记录里也没有这一轮</summary>
+        <p>先确认选中的是自定义模型。打开「设置」，检查网关是否运行；已停止就先启动。仍无记录时运行诊断，检查 Codex 接入状态和网关监听地址是否一致。</p>
+      </details>
+      <h2>怎样恢复原配置？</h2>
+      <p>关闭「Agent」中 Codex 的开关，确认断开，再重启 Codex Desktop。Mixin 会恢复或移除由它管理的配置项，服务商和已选模型仍可供其他助手使用。</p>
+      <aside>同一个服务商也可以接入 <a class="text-link" href="/guides/claude-code-openai-api/">Claude Code 的 OpenAI 兼容 API</a>。</aside>
+    </article>
+  </main>
+  <footer>
+    <a class="brand" href="/">Codex Mixin</a>
+    <a href="/#tour">产品演示</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/issues">反馈问题</a>
+  </footer>
+</body>
+</html>
