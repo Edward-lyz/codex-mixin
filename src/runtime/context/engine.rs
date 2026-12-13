@@ -706,14 +706,20 @@ impl ContextEngine {
                     .block(session, block_id)?
                     .with_context(|| format!("block {block_id} does not exist"))?;
                 if !apply {
-                    let expired_refs = store.expired_direct_refs(session, &block.direct_refs)?;
+                    let expired_refs = store.expired_direct_refs(
+                        session,
+                        block
+                            .direct_refs
+                            .iter()
+                            .map(|r| (r.kind, r.reference.as_str())),
+                    )?;
                     return Ok(ToolExecution {
                         content: json!({
                             "ok": true,
                             "block_id": block.id,
                             "tier": block.tier.as_u8(),
                             "topic": block.topic,
-                            "direct_refs": block.direct_refs.iter().map(|entry| entry.reference.clone()).collect::<Vec<_>>(),
+                            "direct_refs": block.direct_refs.iter().map(|entry| &entry.reference).collect::<Vec<_>>(),
                             "full_refs": block.full_refs,
                             "can_decompress": expired_refs.is_empty(),
                             "expired_refs": expired_refs,
@@ -1514,24 +1520,29 @@ fn status(
     settings: &crate::config::ContextSettings,
 ) -> Result<ContextStatus> {
     let segments = store.segments(session, revision)?;
-    let refs = segments
-        .iter()
-        .map(|segment| DirectRef {
-            kind: segment.kind,
-            reference: segment.reference.clone(),
-            position: segment.position,
-            end_position: segment.end_position,
-        })
-        .collect::<Vec<_>>();
-    let expired = store.expired_direct_refs(session, &refs)?;
-    let available = segments
-        .iter()
-        .filter(|segment| !expired.contains(&segment.reference))
-        .cloned()
-        .collect::<Vec<_>>();
-    let rendered = render_view(store, session, &available)?;
-    let mut protection = compute_protection(&available, &rendered, settings);
-    protection.protected.extend(expired.iter().cloned());
+    let expired = store.expired_direct_refs(
+        session,
+        segments.iter().map(|s| (s.kind, s.reference.as_str())),
+    )?;
+    let expired_count = expired.len();
+    let (rendered, mut protection) = {
+        let available = if expired.is_empty() {
+            Cow::Borrowed(segments.as_slice())
+        } else {
+            let missing: HashSet<_> = expired.iter().map(String::as_str).collect();
+            Cow::Owned(
+                segments
+                    .iter()
+                    .filter(|s| !missing.contains(s.reference.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let rendered = render_view(store, session, &available)?;
+        let protection = compute_protection(&available, &rendered, settings);
+        (rendered, protection)
+    };
+    protection.protected.extend(expired);
     let mut estimated = 0u64;
     for item in &rendered {
         estimated = estimated.saturating_add(estimate_item_tokens(item));
@@ -1543,7 +1554,7 @@ fn status(
         store,
         session,
         &segments,
-        expired.is_empty().then_some(rendered.as_slice()),
+        (expired_count == 0).then_some(rendered.as_slice()),
         &protection,
         settings.max_tier,
     )?;
@@ -1553,7 +1564,7 @@ fn status(
         enabled: settings.enabled,
         window_tokens,
         estimated_view_tokens: estimated,
-        expired_messages: expired.len() as u64,
+        expired_messages: expired_count as u64,
         growth_threshold_tokens: settings.growth_threshold_tokens,
         pressure: if window_tokens == 0 {
             0.0
