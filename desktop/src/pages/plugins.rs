@@ -22,7 +22,7 @@ use rust_i18n::t;
 
 use super::{is_busy, placeholder};
 use crate::cli::{CliError, CliResult};
-use crate::console::{SHEET_INSET, SIDEBAR_WIDTH};
+use crate::console::SIDEBAR_WIDTH;
 use crate::model::{
     NativeActionResult, NativeHealthRecord, NativeMarketEntry, NativePluginConfigView,
     NativePluginStatus, NativePluginSummary,
@@ -1420,8 +1420,7 @@ impl PluginsPage {
 impl Render for PluginsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width =
-            (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - SHEET_INSET - 48.0)
-                .min(CONTENT_MAX_WIDTH);
+            (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - 48.0).min(CONTENT_MAX_WIDTH);
         let columns = if viewport_width >= CARD_MIN_WIDTH * 2.0 + CARD_GAP {
             2
         } else {

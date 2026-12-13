@@ -671,10 +671,11 @@ fn column(kind: Column) -> gpui_kit::Div {
     match kind {
         Column::Join => cell.w_20().justify_center(),
         Column::Order => cell.w_12().justify_center(),
-        Column::Model => div().flex_1().min_w_0().flex().items_center(),
+        Column::Model => div().flex_1().min_w_0().pl_3().flex().items_center(),
         Column::Context => cell.w_20().justify_end(),
         Column::Capabilities => cell.w_24().justify_center(),
-        Column::Latency | Column::Speed => cell.w_24().justify_end(),
+        Column::Latency => cell.w_24().justify_end(),
+        Column::Speed => cell.w_24().pr_2().justify_end(),
     }
 }
 
@@ -1073,10 +1074,10 @@ impl ModelsView {
             };
         h_flex()
             .mx_6()
-            .h_8()
+            .h_9()
             .text_xs()
             .font_medium()
-            .text_color(colors.table_head_foreground)
+            .text_color(colors.muted_foreground)
             .border_b_1()
             .border_color(colors.border)
             .child(explained_cell(
@@ -1185,8 +1186,6 @@ impl ModelsView {
                     .items_center()
                     .justify_center()
                     .size_5()
-                    .rounded_md()
-                    .bg(colors.muted)
                     .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground))
             })
         };
@@ -1194,10 +1193,13 @@ impl ModelsView {
             .id(ElementId::Name(format!("model-{id}").into()))
             .group("model-row")
             .w_full()
-            .h_9()
+            .h_12()
             .text_sm()
-            .rounded_md()
-            .hover(|style| style.bg(colors.table_hover))
+            .rounded(cx.theme().radius)
+            .when(selected, |row| row.bg(colors.table_active))
+            .when(!selected, |row| {
+                row.hover(|style| style.bg(colors.table_hover))
+            })
             .child(
                 column(Column::Join).child(
                     Checkbox::new(ElementId::Name(format!("join-{id}").into()))
@@ -1216,11 +1218,9 @@ impl ModelsView {
                         .min_w_5()
                         .h_5()
                         .px_1()
-                        .rounded_full()
-                        .bg(colors.muted)
                         .text_xs()
                         .font_semibold()
-                        .text_color(colors.foreground)
+                        .text_color(colors.primary)
                         .child((position + 1).to_string()),
                 )
             }))
@@ -1230,8 +1230,7 @@ impl ModelsView {
                     .child(
                         div()
                             .truncate()
-                            .when(selected, |name| name.font_medium())
-                            .when(!selected, |name| name.text_color(colors.muted_foreground))
+                            .when(selected, |name| name.font_semibold())
                             .child(name.to_owned()),
                     )
                     .when(model.is_none(), |cell| {
@@ -1508,7 +1507,7 @@ impl Render for ModelsView {
             .size_full()
             .child(self.render_toolbar(cx))
             .when(self.add_open, |body| body.child(self.render_add_form(cx)))
-            .child(div().h_3())
+            .child(div().h_4())
             .child(self.render_header_row(cx))
             .when(!empty, |body| body.child(list))
             .when(empty, |body| {

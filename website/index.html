@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Mixin · 在熟悉的编程工具里用更多模型</title>
+  <meta name="description" content="在 Codex、Claude Code、agy、DSH 和 OpenCode 里切换模型。用 Codex Mixin 本地网关安排多模型评审、自动切换备用模型，管理长对话与用量。">
+  <link rel="icon" href="assets/windmill.svg?v=3b2142ff" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css?v=99a459ae">
+</head>
+<body id="top">
+  <header>
+    <nav aria-label="主导航">
+      <a class="brand" href="#top"><img src="assets/windmill.svg?v=3b2142ff" alt="" width="32" height="32">Codex Mixin</a>
+      <a class="section-link" href="#fusion">多模型融合</a>
+      <a class="section-link" href="#tour">产品演示</a>
+      <a class="section-link" href="#start">快速上手</a>
+      <a class="section-link" href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a>
+      <a class="repo" href="https://github.com/Edward-lyz/codex-mixin">GitHub</a>
+      <a class="button" href="https://github.com/Edward-lyz/codex-mixin/releases/latest">下载桌面端</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="headline">
+      <div>
+        <h1 id="headline">换个模型，<br>不用换<span>工具<svg aria-hidden="true" viewBox="0 0 160 16" fill="none">
+          <path d="M4 12 Q64 -1 156 6 Q97 6 37 14" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg></span>。</h1>
+        <p>让常用的编程助手共用一套模型。日常改动快速回答，复杂重构交给多个模型一起评审。Codex Mixin 在你的电脑上调度这一切。</p>
+        <div class="actions">
+          <a class="button" href="https://github.com/Edward-lyz/codex-mixin/releases/latest">下载 Codex Mixin</a>
+          <a class="button secondary" href="#tour">看看怎么用</a>
+        </div>
+        <small>适用于 macOS、Windows 和 Linux</small>
+      </div>
+      <img class="illustration" src="assets/pinwheel.webp" width="1536" height="1024" fetchpriority="high"
+           alt="开发者和猫坐在电脑前，一只蓝色纸风车把几个小机器人连在一起">
+    </section>
+    <section class="integrations" aria-label="支持的编程助手">
+      <p>支持 52 款编程助手，包括</p>
+      <ul>
+        <li><img src="assets/codex.svg" alt="">Codex</li>
+        <li><img src="assets/claude.svg" alt="">Claude Code</li>
+        <li><img src="assets/agy.svg" alt="">agy</li>
+        <li><img src="assets/dsh.svg" alt="">DSH</li>
+        <li><img src="assets/opencode.svg" alt="">OpenCode</li>
+      </ul>
+    </section>
+    <section id="fusion" aria-labelledby="fusion-title">
+      <div class="intro">
+        <h2 id="fusion-title">这次改动，<br>需要几个模型？</h2>
+        <div>
+          <p>在助手里选一次 <code>auto/fusion</code>。之后每轮对话，网关都会根据任务难度、工具调用和最近的报错，判断该直接回答、先打分，还是请其他模型复审。</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/model-routing.md">了解调度规则</a>
+        </div>
+      </div>
+      <div class="paths">
+        <article>
+          <svg viewBox="0 0 176 56" aria-hidden="true">
+            <path d="M15 28Q74 24 158 28m-10-9 11 9-11 9"/>
+            <circle cx="16" cy="28" r="9"/><circle cx="85" cy="27" r="13"/>
+          </svg>
+          <h3>改一句提示，直接答</h3>
+          <p>改文案、解释代码这类小任务，交给一个模型直接输出，少等一轮评审。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 176 56" aria-hidden="true">
+            <path d="M16 28Q69 23 159 28m-10-9 11 9-11 9M84 29q0 21 32 17t22-19"/>
+            <circle cx="16" cy="28" r="9"/><path class="node" d="m84 11 17 16-17 16-17-16Z"/>
+          </svg>
+          <h3>修一个报错，先打分</h3>
+          <p>快速模型先起草，裁判模型按标准打分。达标就返回，低分再交给更强的模型处理。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 176 56" aria-hidden="true">
+            <path d="M16 28Q36 28 56 14T102 16Q121 30 159 28m-11-9 11 9-11 9M16 28Q35 27 56 41T102 40Q119 27 138 28"/>
+            <circle cx="16" cy="28" r="9"/><circle cx="79" cy="11" r="9"/><circle cx="79" cy="45" r="9"/>
+          </svg>
+          <h3>重构一个模块，并行复审</h3>
+          <p>主模型给出方案，多个模型同时检查遗漏和风险。有修改意见时，由主模型统一修订。</p>
+        </article>
+      </div>
+    </section>
+    <section id="tour" aria-labelledby="tour-title">
+      <h2 id="tour-title">打开控制台，<br class="mobile">看看它怎么工作。</h2>
+      <fieldset>
+        <legend class="sr-only">切换控制台截图</legend>
+        <input class="sr-only" type="radio" id="routing" name="view" checked>
+        <label for="routing">模型路由</label>
+        <input class="sr-only" type="radio" id="models" name="view">
+        <label for="models">模型管理</label>
+        <input class="sr-only" type="radio" id="agents" name="view">
+        <label for="agents">助手接入</label>
+        <input class="sr-only" type="radio" id="context" name="view">
+        <label for="context">长对话</label>
+        <input class="sr-only" type="radio" id="plugins" name="view">
+        <label for="plugins">插件</label>
+        <input class="sr-only" type="radio" id="usage" name="view">
+        <label for="usage">用量</label>
+        <input class="sr-only" type="radio" id="settings" name="view">
+        <label for="settings">设置</label>
+        <figure class="routing">
+          <figcaption>在一张图里安排起草、打分和复审。切换 Flash、Plus、Max 档位，看看哪些任务会请专家加入。</figcaption>
+          <a href="assets/Routing.webp?v=756b4556" target="_blank" rel="noopener"><img src="assets/Routing.webp?v=756b4556" alt="放大查看 Fusion 路由图：Plus 档的直接回答、串联回答和专家复审" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="models">
+          <figcaption>从不同服务商挑选模型。先看上下文窗口，再测首字延迟和输出速度，把合适的模型加入列表。</figcaption>
+          <a href="assets/Models.webp?v=0a76f544" target="_blank" rel="noopener"><img src="assets/Models.webp?v=0a76f544" alt="放大查看服务商列表、模型能力与测速入口" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="agents">
+          <figcaption>在 Codex 的官方账号模式下，自定义模型会出现在原来的模型列表里。账号和历史会话照常保留。</figcaption>
+          <a href="assets/Agents.webp?v=fc0acec6" target="_blank" rel="noopener"><img src="assets/Agents.webp?v=fc0acec6" alt="放大查看已接入的编程助手和 Codex 模型映射" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="context">
+          <figcaption>对话快到上下文上限时，分层压缩较早的消息，保护最近的内容。需要原文时，模型可以从本地归档中查回。</figcaption>
+          <a href="assets/Context.webp?v=05772414" target="_blank" rel="noopener"><img src="assets/Context.webp?v=05772414" alt="放大查看上下文引擎的压缩阈值、层级和消息保护选项" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="plugins">
+          <figcaption>在插件页扩展网关。比如用流式脱敏插件替换日志中的敏感字段，或用健康监测插件找出变慢的线路。</figcaption>
+          <a href="assets/Plugins.webp?v=cd4e58b9" target="_blank" rel="noopener"><img src="assets/Plugins.webp?v=cd4e58b9" alt="放大查看插件发现页中的模型探测、流式脱敏与健康监测插件" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="usage">
+          <figcaption>把请求、缓存命中和错误放在一起看。切到「显示明细」可查各模型的用量和预估费用，分享屏幕时只看趋势。</figcaption>
+          <a href="assets/Usage.webp?v=85f7bbfb" target="_blank" rel="noopener"><img src="assets/Usage.webp?v=85f7bbfb" alt="放大查看只显示趋势的用量概览" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+        <figure class="settings">
+          <figcaption>设置网关随登录启动，迁移电脑前导出配置。遇到连接问题，可以从这里运行诊断、打开运行日志。</figcaption>
+          <a href="assets/Settings.webp?v=17911cbb" target="_blank" rel="noopener"><img src="assets/Settings.webp?v=17911cbb" alt="放大查看网关启停、配置备份和诊断入口" loading="lazy" width="2400" height="1522"></a>
+        </figure>
+      </fieldset>
+    </section>
+    <section class="features" aria-labelledby="features-title">
+      <h2 id="features-title">让网关接手这些琐事。</h2>
+      <div>
+        <article><h3>不同接口，照样调用工具</h3><p>在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 四种协议之间转换请求与流式回复，传递工具调用和图片。</p></article>
+        <article><h3>主线路没响应，自动换一条</h3><p>给常用模型排好备用顺序。开始输出前遇到报错，或等了 30 秒仍无输出，网关就尝试下一个备用模型。</p></article>
+        <article><h3>按时段用不同的模型</h3><p>白天用快速模型做日常开发，晚上换适合长任务的模型。按本地时间设好路由，助手里始终选同一个名字。</p></article>
+        <article><h3>关掉窗口，继续工作</h3><p>轻量模式只保留后台网关。还能用 CLI 或 Web 面板管理相同的配置，默认仅监听本机，不收集使用统计。</p></article>
+      </div>
+    </section>
+    <section class="split" id="start">
+      <div>
+        <h2>接入第一个模型</h2>
+        <p>以 Codex 为例，准备好服务商账号或 API Key，就可以开始了。</p>
+        <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/wiki/Quick-Start">阅读完整教程</a>
+      </div>
+      <ol>
+        <li><h3>选好要用的模型</h3><p>打开「服务商」，选择预设或自定义接入。完成授权后，勾选需要的模型。</p></li>
+        <li><h3>接入 Codex</h3><p>在「Agent」中找到 Codex，选择「官方账号模式」，点击接入。</p></li>
+        <li><h3>回到熟悉的对话框</h3><p>重启 Codex 或新建会话，从模型列表里选中刚刚添加的模型。</p></li>
+      </ol>
+    </section>
+    <section class="split">
+      <h2>常见问题</h2>
+      <div>
+        <details>
+          <summary>我的请求会发到哪里？</summary>
+          <p>网关在你的电脑上运行，默认只监听本机地址。请求会按你的配置发给所选模型的服务商，Codex Mixin 不收集使用统计。</p>
+        </details>
+        <details>
+          <summary>断开助手后，原来的配置还在吗？</summary>
+          <p>在「Agent」中断开接入，Codex Mixin 会恢复它接管的配置项，保留其他设置。重启助手后就能继续使用原来的配置。</p>
+        </details>
+        <details>
+          <summary>可以只用命令行吗？</summary>
+          <p>可以。独立 CLI、桌面端和 Web 面板共用同一个网关。没有桌面环境的服务器也可以用 CLI 或容器部署。<a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/wiki/Installation">查看安装方式</a></p>
+        </details>
+        <details>
+          <summary>使用 Codex Mixin 要付费吗？</summary>
+          <p>项目按 <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/LICENSE">CC BY-NC 4.0</a> 授权，非商业使用免费，商业授权请联系作者。模型调用费用由你接入的服务商收取。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <a class="brand" href="#top"><img src="assets/windmill.svg?v=3b2142ff" alt="" width="28" height="28">Codex Mixin</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin">GitHub</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/issues">反馈问题</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/blob/main/desktop/assets/agents/ATTRIBUTION.md">图标来源</a>
+    <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest">下载</a>
+  </footer>
+</body>
+</html>

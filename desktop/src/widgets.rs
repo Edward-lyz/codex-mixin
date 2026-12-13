@@ -163,7 +163,6 @@ pub fn logo_tile(path: SharedString, template: bool, large: bool, cx: &App) -> A
         .bg(colors.background)
         .border_1()
         .border_color(colors.border)
-        .shadow_xs()
         .child(logo)
         .into_any_element()
 }
@@ -209,7 +208,6 @@ pub fn provider_logo_for(provider: &crate::model::Provider, large: bool, cx: &Ap
             .bg(colors.background)
             .border_1()
             .border_color(colors.border)
-            .shadow_xs()
             .child(logo)
             .into_any_element();
         return attach_plugin_badge(tile, provider.plugin_managed, large, cx);
@@ -304,8 +302,7 @@ pub fn status_dot(color: Hsla) -> impl IntoElement {
     div().flex_none().size_2().rounded_full().bg(color)
 }
 
-/// The title block shared by the console pages: a tinted icon badge, the
-/// page title with its one-line summary, and the page's actions on the right.
+/// The title, optional one-line summary and actions shared by console pages.
 pub fn page_header(
     icon: IconName,
     title: impl Into<SharedString>,
@@ -316,28 +313,12 @@ pub fn page_header(
     let colors = cx.theme().colors;
     h_flex()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size_9()
-                .rounded_xl()
-                .bg(colors.muted)
-                .border_1()
-                .border_color(colors.border)
-                .child(
-                    Icon::new(icon)
-                        .size(gpui_kit::px(18.0))
-                        .text_color(colors.muted_foreground),
-                ),
-        )
+        .child(Icon::new(icon).size_5().text_color(colors.muted_foreground))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().text_lg().font_semibold().child(title.into()))
+                .child(div().text_xl().font_semibold().child(title.into()))
                 .when_some(subtitle, |text, subtitle| {
                     text.child(
                         div()

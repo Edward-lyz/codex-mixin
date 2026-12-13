@@ -93,6 +93,7 @@ pub struct ContextPage {
     sessions_error: Option<(SharedString, Option<SessionCursor>)>,
     settings_task: Option<Task<()>>,
     loading_sessions: bool,
+    hide_stats: bool,
     active: bool,
     generation: u64,
     revision: u64,
@@ -120,6 +121,7 @@ impl ContextPage {
             sessions_error: None,
             settings_task: None,
             loading_sessions: false,
+            hide_stats: false,
             active: false,
             generation: 0,
             revision: store.read(cx).revision,
@@ -581,7 +583,6 @@ impl ContextPage {
 impl Render for ContextPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.config.clone();
-        let totals = self.totals.clone();
         div()
             .id("context-scroll")
             .size_full()
@@ -599,16 +600,35 @@ impl Render for ContextPage {
                         IconName::Layers,
                         t!("console.page.context"),
                         Some(tr!("context.subtitle")),
-                        Button::new("reload-context")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .on_click(cx.listener(|page, _, _, cx| page.reload(cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("context-session-privacy")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.hide_stats {
+                                        t!("context.show_stats")
+                                    } else {
+                                        t!("context.hide_stats")
+                                    })
+                                    .on_click(cx.listener(|page, _, _, cx| {
+                                        page.hide_stats = !page.hide_stats;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("reload-context")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .on_click(cx.listener(|page, _, _, cx| page.reload(cx))),
+                            ),
                         cx,
                     ))
-                    .when_some(totals, |body, totals| {
-                        body.child(Self::render_summary(&totals, cx))
-                    })
+                    .when_some(
+                        self.totals.as_ref().filter(|_| !self.hide_stats),
+                        |body, totals| body.child(Self::render_summary(totals, cx)),
+                    )
                     .when_some(self.summary_error.clone(), |body, error| {
                         body.child(placeholder(
                             IconName::TriangleAlert,
@@ -630,7 +650,9 @@ impl Render for ContextPage {
                             cx,
                         ))
                     })
-                    .child(self.render_sessions(cx)),
+                    .when(!self.hide_stats, |body| {
+                        body.child(self.render_sessions(cx))
+                    }),
             )
             .into_any_element()
     }

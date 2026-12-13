@@ -7,12 +7,12 @@ use gpui_kit::App;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use rust_i18n::t;
 
@@ -24,7 +24,7 @@ use crate::console::Console;
 use crate::model::Provider;
 use crate::store::Store;
 use crate::tr;
-use crate::widgets::{Segmented, pill, provider_logo_for, status_dot};
+use crate::widgets::{Segmented, pill, provider_logo, provider_logo_for, status_dot};
 
 const MODELS_TAB: usize = 0;
 const CONNECTION_TAB: usize = 1;
@@ -166,16 +166,11 @@ impl ProvidersPage {
                 .id(ElementId::Name(format!("provider-{}", provider.id).into()))
                 .gap_2p5()
                 .px_2()
-                .py_1p5()
-                .rounded_lg()
-                .border_1()
-                .border_color(gpui_kit::transparent_black())
+                .py_2()
+                .flex_none()
+                .rounded(cx.theme().radius)
                 .cursor_pointer()
-                .when(selected, |row| {
-                    row.bg(colors.background)
-                        .border_color(colors.border)
-                        .shadow_xs()
-                })
+                .when(selected, |row| row.bg(colors.list_active))
                 .when(!selected, |row| {
                     row.hover(|style| style.bg(colors.list_hover))
                 })
@@ -194,7 +189,8 @@ impl ProvidersPage {
                         .child(
                             div()
                                 .text_sm()
-                                .font_medium()
+                                .when(selected, |name| name.font_semibold())
+                                .when(!selected, |name| name.font_medium())
                                 .truncate()
                                 .when(!enabled, |name| name.text_color(colors.muted_foreground))
                                 .child(provider.display_name.clone()),
@@ -220,45 +216,36 @@ impl ProvidersPage {
             .h_full()
             .border_r_1()
             .border_color(colors.border)
-            .bg(colors.muted.opacity(0.35))
             .child(
                 h_flex()
                     .pl_4()
                     .pr_2()
                     .pt_2()
-                    .pb_1()
+                    .pb_3()
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_semibold()
-                            .text_color(colors.muted_foreground)
                             .child(t!("console.page.providers")),
                     )
                     .child(
                         h_flex()
                             .flex_none()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.input)
-                            .bg(colors.background)
-                            .shadow_xs()
-                            .overflow_hidden()
+                            .gap_1()
                             .child(
                                 Button::new("add-provider")
                                     .ghost()
                                     .small()
-                                    .rounded_none()
                                     .icon(IconName::Plus)
                                     .tooltip(tr!("providers.add"))
-                                    .on_click(|_, window, cx| open_add_provider(window, cx)),
+                                    .on_click(|_, window, cx| open_add_provider(None, window, cx)),
                             )
                             .child(div().w_px().h_4().bg(colors.border))
                             .child(
                                 Button::new("remove-selected-provider")
                                     .ghost()
                                     .small()
-                                    .rounded_none()
                                     .icon(IconName::Minus)
                                     .tooltip(tr!("connection.remove"))
                                     .disabled(!can_remove)
@@ -294,19 +281,19 @@ impl ProvidersPage {
         h_flex()
             .px_6()
             .pt_2()
-            .pb_4()
+            .pb_6()
             .gap_3()
             .child(provider_logo_for(provider, true, cx))
             .child(
                 v_flex()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_xl()
                                     .font_semibold()
                                     .truncate()
                                     .child(provider.display_name.clone()),
@@ -317,7 +304,15 @@ impl ProvidersPage {
                             .when(provider.plugin_managed, |title| {
                                 title.child(pill(t!("providers.plugin_managed"), colors.primary))
                             })
-                            .child(pill(state_label, state_color)),
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(status_dot(state_color))
+                                    .child(state_label),
+                            ),
                     )
                     .child(
                         div()
@@ -381,13 +376,38 @@ pub fn readiness(provider: &Provider, cx: &gpui_kit::App) -> (gpui_kit::Hsla, Sh
 impl Render for ProvidersPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
-        if store.providers.value.is_none() {
-            let content = match store.providers.error.clone() {
+        // The empty screen links straight to presets, so wait for the catalog too.
+        let waiting_for_catalog = self.selected.is_none() && store.interface.value.is_none();
+        if store.providers.value.is_none() || waiting_for_catalog {
+            let failure = if store.providers.value.is_none() {
+                store
+                    .providers
+                    .error
+                    .clone()
+                    .filter(|_| !store.providers.loading)
+            } else {
+                store
+                    .interface
+                    .error
+                    .clone()
+                    .filter(|_| !store.interface.loading)
+            };
+            let content = match failure {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
                     t!("providers.load_failed"),
                     Some(error),
-                    None,
+                    Some(
+                        Button::new("retry-providers")
+                            .outline()
+                            .label(t!("providers.retry"))
+                            .on_click(|_, _, cx| {
+                                Store::global(cx).update(cx, |store, cx| {
+                                    store.refresh_all(cx);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -403,19 +423,121 @@ impl Render for ProvidersPage {
             return div().size_full().child(content).into_any_element();
         }
         let Some(provider) = self.selected_provider(cx) else {
+            let colors = cx.theme().colors;
+            let presets = store
+                .interface
+                .value
+                .as_ref()
+                .map_or(&[][..], |api| api.provider_catalog.presets.as_slice());
+            let custom = presets.iter().find(|preset| preset.custom_endpoint);
+            let shortcuts = presets
+                .iter()
+                .filter(|preset| !preset.custom_endpoint)
+                .map(|preset| {
+                    let id = preset.id.clone();
+                    div()
+                        .min_w_0()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            Button::new(SharedString::from(format!("connect-{id}")))
+                                .ghost()
+                                .w_full()
+                                .h_12()
+                                .px_2()
+                                .accessibility_label(preset.display_name.clone())
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .child(provider_logo(&preset.icon, true, cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(preset.display_name.clone()),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .small()
+                                                .text_color(colors.muted_foreground),
+                                        ),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    open_add_provider(Some(id.clone()), window, cx);
+                                }),
+                        )
+                });
             let add = Button::new("first-provider")
-                .label(t!("providers.add"))
-                .on_click(|_, window, cx| open_add_provider(window, cx));
-            return h_flex()
+                .outline()
+                .icon(IconName::Plus)
+                .label(if custom.is_some() {
+                    t!("providers.custom")
+                } else {
+                    t!("providers.add")
+                });
+            let custom_id = custom.map(|preset| preset.id.clone());
+            return div()
+                .id("connect-provider")
                 .size_full()
-                .child(self.render_sidebar(cx))
-                .child(placeholder(
-                    IconName::Plug,
-                    t!("providers.empty_title"),
-                    Some(t!("providers.empty_detail").into()),
-                    Some(add),
-                    cx,
-                ))
+                .overflow_y_scroll()
+                .px_8()
+                .child(
+                    v_flex()
+                        .mx_auto()
+                        .w_full()
+                        // Keep both columns close enough to scan on wide displays.
+                        .max_w(px(704.0))
+                        .py_12()
+                        .child(
+                            h_flex()
+                                .gap_4()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_3xl()
+                                                .font_semibold()
+                                                .child(t!("providers.empty_title")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(colors.muted_foreground)
+                                                .child(t!("providers.empty_detail")),
+                                        ),
+                                )
+                                .child(
+                                    svg()
+                                        .path("app/paper-plane.svg")
+                                        // Match the artwork's viewBox without stretching it.
+                                        .w(px(176.0))
+                                        .h(px(112.0))
+                                        .flex_none()
+                                        .text_color(colors.foreground),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .mt_8()
+                                .pb_3()
+                                .border_b_1()
+                                .border_color(colors.border)
+                                .justify_between()
+                                .child(div().font_semibold().child(t!("connection.presets")))
+                                .child(add.on_click(move |_, window, cx| {
+                                    open_add_provider(custom_id.clone(), window, cx);
+                                })),
+                        )
+                        .child(div().grid().grid_cols(2).gap_x_8().children(shortcuts)),
+                )
                 .into_any_element();
         };
         let body = if self.tab == MODELS_TAB {

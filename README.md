@@ -20,6 +20,7 @@
 </p>
 
 <p align="center">
+  <a href="https://mixin.edwardlyz.top/">官网</a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#快速安装">快速安装</a> ·
   <a href="#原生插件">原生插件</a> ·
@@ -30,7 +31,8 @@
 </p>
 
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin 路由页的故障转移流程图，展示入口模型与备用顺序"></a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin 的 Fusion 路由图：直接回答、串联打分与专家复审"></a><br>
+  <sub><b>多模型融合</b> · 在助手中选一次 <code>auto/fusion</code>，每轮对话按任务难度选择回答方式。<a href="docs/model-routing.md">查看调度规则</a></sub>
 </p>
 
 ---
@@ -196,7 +198,7 @@ codex-mixin plugin status --json                                            # �
 
 ## 界面预览
 
-macOS、Windows 与 Linux 桌面应用共用同一套原生 GPUI 控制台，Web 面板与 CLI 保持完全一致的能力边界（顶部已展示路由流程图）：
+macOS、Windows 与 Linux 共用原生 GPUI 控制台。点击图片查看大图，或在[官网逐页浏览](https://mixin.edwardlyz.top/#tour)。
 
 <table>
   <tr>
@@ -206,17 +208,27 @@ macOS、Windows 与 Linux 桌面应用共用同一套原生 GPUI 控制台，Web
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agent 页的客户端版本检测与一键接入开关"></a><br>
-      <sub><b>Agent</b> · 本机版本发现与一键无损接入／断开</sub>
+      <sub><b>Agent</b> · 检测已安装的助手，分别指定 Codex 审查和会话命名模型</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="用量页的每日 Token 趋势与按模型统计"></a><br>
-      <sub><b>用量</b> · 每日 Token 趋势、缓存命中率、TTFT 与吐字速度</sub>
+      <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="用量页的请求、缓存命中与错误趋势"></a><br>
+      <sub><b>用量</b> · 分享屏幕时只看趋势，展开明细查看用量、费用和首字延迟</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="上下文引擎页的分层压缩规则与会话节省统计"></a><br>
-      <sub><b>上下文</b> · 三级分层压缩配置与会话 Token 节省统计</sub>
+      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="上下文引擎的压缩层级、触发阈值与最近消息保护设置"></a><br>
+      <sub><b>上下文</b> · 调整三级压缩与最近消息保护，按需隐藏会话统计</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" alt="插件发现页的模型探测、流式脱敏与健康监测插件"></a><br>
+      <sub><b>插件</b> · 发现并安装模型探测、流式脱敏和服务商扩展</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/APP-Console-Settings.png"><img src="docs/assets/APP-Console-Settings.png" alt="网关运行状态、配置备份和诊断入口"></a><br>
+      <sub><b>设置</b> · 管理后台网关、迁移配置与运行诊断</sub>
     </td>
   </tr>
 </table>

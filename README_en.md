@@ -20,6 +20,7 @@
 </p>
 
 <p align="center">
+  <a href="https://mixin.edwardlyz.top/">Website</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#quick-install">Quick Install</a> ·
   <a href="#native-plugins">Native Plugins</a> ·
@@ -30,7 +31,8 @@
 </p>
 
 <p align="center">
-  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Codex Mixin failover routing flowchart with a primary model and ordered fallbacks"></a>
+  <a href="docs/assets/APP-Console-Routing.png"><img src="docs/assets/APP-Console-Routing.png" width="900" alt="Fusion routing diagram showing direct replies, draft scoring and parallel review"></a><br>
+  <sub><b>Fusion</b> · Select <code>auto/fusion</code> once. The gateway chooses how to answer each turn based on the task. <a href="docs/model-routing.md">Routing rules</a></sub>
 </p>
 
 ---
@@ -181,7 +183,7 @@ codex-mixin plugin status --json                                            # in
 
 ## Interface
 
-macOS, Windows, and Linux desktop apps share a unified native GPUI console with feature parity across the web panel and CLI (the routing flowchart is shown at the top):
+The native GPUI console runs on macOS, Windows, and Linux. Click any screenshot to enlarge it, or [browse the product tour](https://mixin.edwardlyz.top/#tour).
 
 <table>
   <tr>
@@ -191,17 +193,27 @@ macOS, Windows, and Linux desktop apps share a unified native GPUI console with 
     </td>
     <td width="50%" align="center">
       <a href="docs/assets/APP-Console-Agents.png"><img src="docs/assets/APP-Console-Agents.png" alt="Agents page showing installed client versions and one-click integration toggles"></a><br>
-      <sub><b>Agents</b> · Installed version discovery and one-click lossless integration</sub>
+      <sub><b>Agents</b> · Detect clients and pick separate models for Codex reviews and session titles</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="Usage page showing daily token trends and per-model statistics"></a><br>
-      <sub><b>Usage</b> · Daily token trends, cache hit rate, TTFT, and throughput</sub>
+      <a href="docs/assets/APP-Console-Usage.png"><img src="docs/assets/APP-Console-Usage.png" alt="Trends for requests, cache hits and errors"></a><br>
+      <sub><b>Usage</b> · Share trends alone or show token counts, estimated costs and latency</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="Context engine settings and session statistics in the desktop console"></a><br>
-      <sub><b>Context</b> · 3-tier compression rules and per-session token savings</sub>
+      <a href="docs/assets/APP-Console-Context.png"><img src="docs/assets/APP-Console-Context.png" alt="Compression tiers, thresholds and recent message protection"></a><br>
+      <sub><b>Context</b> · Configure compression, protect recent messages and hide session statistics</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/assets/APP-Console-Plugins.png"><img src="docs/assets/APP-Console-Plugins.png" alt="Plugin discovery with model probes, stream redaction and health monitoring"></a><br>
+      <sub><b>Plugins</b> · Discover model probes, stream redaction and provider extensions</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/assets/APP-Console-Settings.png"><img src="docs/assets/APP-Console-Settings.png" alt="Gateway status, configuration backups and diagnostics"></a><br>
+      <sub><b>Settings</b> · Manage the gateway, migrate settings and run diagnostics</sub>
     </td>
   </tr>
 </table>

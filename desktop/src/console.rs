@@ -8,12 +8,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, StyledExt as _, TitleBar, WindowExt as _, h_flex, input, v_flex,
+    ActiveTheme as _, Icon, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, WindowExt as _, h_flex,
+    input, v_flex,
 };
 use gpui_kit::{
     ActivationPolicy, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App,
     AppContext as _, Bounds, Context, Entity, Global, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, OsAction, ParentElement as _, Pixels, Render, SharedString,
+    KeyBinding, Menu, MenuItem, OsAction, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
     size,
@@ -52,16 +53,10 @@ const PAGES: [Page; 7] = [
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 212.0;
 const PROVIDER_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Gap between the page sheet and the window edges.
-pub(crate) const SHEET_INSET: f32 = 8.0;
-/// Space above page content inside the sheet: the rest of the drag strip,
-/// which the title bar overlay covers.
-const SHEET_HEADROOM: f32 = 14.0;
-const NAV_ITEM_HEIGHT: f32 = 30.0;
-/// Item height plus the gap between items.
-const NAV_STEP: f32 = 32.0;
-/// Height of the traffic-light strip; matches GPUI Kit's title bar.
-const TITLE_BAR_HEIGHT: Pixels = px(38.0);
+// Keep the sliding highlight aligned with the rows across the section break.
+const NAV_ITEM_HEIGHT: f32 = 34.0;
+const NAV_STEP: f32 = NAV_ITEM_HEIGHT + 2.0;
+const NAV_SECTION_HEIGHT: f32 = 44.0;
 
 impl Page {
     fn icon(self) -> IconName {
@@ -552,9 +547,16 @@ impl Console {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let section_break = PAGES
+            .partition_point(|page| matches!(page, Page::Providers | Page::Agents | Page::Plugins));
+        let offset = if selected >= section_break {
+            NAV_SECTION_HEIGHT
+        } else {
+            0.0
+        };
         let position = transition(
             "console-navigation",
-            selected as f32,
+            selected as f32 * NAV_STEP + offset,
             theme::move_transition(),
             window,
             cx,
@@ -563,11 +565,10 @@ impl Console {
             .absolute()
             .left_0()
             .right_0()
-            .top(px(position * NAV_STEP))
+            .top(px(position))
             .h(px(NAV_ITEM_HEIGHT))
-            .rounded_md()
-            .bg(colors.sidebar_accent)
-            .shadow_xs();
+            .rounded(cx.theme().radius)
+            .bg(colors.sidebar_accent);
         let service = &Store::global(cx).read(cx).service;
         let preview = Store::global(cx).read(cx).preview();
         let running = service
@@ -591,7 +592,7 @@ impl Console {
                 .h(px(NAV_ITEM_HEIGHT))
                 .px_2p5()
                 .gap_2p5()
-                .rounded_md()
+                .rounded(cx.theme().radius)
                 .text_sm()
                 .when(available, |item| item.cursor_pointer())
                 .text_color(if active {
@@ -599,7 +600,7 @@ impl Console {
                 } else {
                     colors.sidebar_foreground
                 })
-                .when(active, |item| item.font_medium())
+                .when(active, |item| item.font_semibold())
                 .when(!active && available, |item| {
                     item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
                 })
@@ -645,29 +646,68 @@ impl Console {
             .h_full()
             .flex_none()
             .pt(TITLE_BAR_HEIGHT)
-            .px_3()
+            .px_2()
             .pb_3()
-            .child(div().px_1().pt_1().pb_5().child(windmill::mark(
-                px(32.0),
-                (!cx.reduce_motion()).then(|| ("console-windmill", self.logo_spin).into()),
-            )))
+            .border_r_1()
+            .border_color(colors.sidebar_border)
+            .child(
+                h_flex()
+                    .px_2()
+                    .pt_2()
+                    .pb_6()
+                    .gap_2()
+                    .font_semibold()
+                    .child(windmill::mark(
+                        px(24.0),
+                        (!cx.reduce_motion()).then(|| ("console-windmill", self.logo_spin).into()),
+                    ))
+                    .child(t!("console.brand")),
+            )
+            .child(
+                div()
+                    .px_2p5()
+                    .pb_1p5()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(colors.muted_foreground)
+                    .child(t!("console.workspace")),
+            )
             .child(
                 v_flex()
                     .relative()
-                    .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
                     .child(indicator)
-                    .children(items),
+                    .child(
+                        v_flex()
+                            .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
+                            .children(items.clone().take(section_break)),
+                    )
+                    .child(
+                        v_flex()
+                            .h(px(NAV_SECTION_HEIGHT + NAV_STEP - NAV_ITEM_HEIGHT))
+                            .justify_end()
+                            .px_2p5()
+                            .pb_1p5()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(colors.muted_foreground)
+                            .child(t!("console.manage")),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
+                            .children(items.skip(section_break)),
+                    ),
             )
             .child(div().flex_1())
             .child(
                 v_flex()
                     .gap_1()
-                    .px_3()
-                    .py_2p5()
-                    .rounded_lg()
-                    .bg(colors.background.opacity(0.55))
-                    .border_1()
+                    .mx_2p5()
+                    .pt_3()
+                    .pb_1()
+                    .border_t_1()
                     .border_color(colors.sidebar_border)
+                    .text_color(colors.sidebar_foreground)
                     .child(
                         h_flex()
                             .gap_2()
@@ -725,8 +765,7 @@ impl Render for Console {
                 )
                 .into_any_element()
         };
-        // The window is the frosted sidebar surface; the page sits on it as an
-        // opaque inset sheet with a hairline edge.
+        // Only the sidebar lets the window material show through.
         div()
             .relative()
             .size_full()
@@ -744,20 +783,10 @@ impl Render for Console {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .py(px(SHEET_INSET))
-                            .pr(px(SHEET_INSET))
-                            .child(
-                                v_flex()
-                                    .size_full()
-                                    .rounded_xl()
-                                    .overflow_hidden()
-                                    .bg(colors.background)
-                                    .shadow_sm()
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .child(div().flex_none().h(px(SHEET_HEADROOM)))
-                                    .child(div().flex_1().min_h_0().child(content)),
-                            ),
+                            .overflow_hidden()
+                            .bg(colors.background)
+                            .pt(TITLE_BAR_HEIGHT)
+                            .child(div().flex_1().min_h_0().child(content)),
                     ),
             )
             // The title bar spans the window above both columns, so the

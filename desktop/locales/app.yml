@@ -50,6 +50,15 @@ notice.failed:
 console.window_title:
   en: "Codex Mixin Settings"
   zh-CN: "Codex Mixin 设置"
+console.brand:
+  en: "Codex Mixin"
+  zh-CN: "Codex Mixin"
+console.workspace:
+  en: "Workspace"
+  zh-CN: "工作区"
+console.manage:
+  en: "Management"
+  zh-CN: "管理"
 console.page.providers:
   en: "Providers"
   zh-CN: "服务商"
@@ -329,12 +338,18 @@ providers.loading:
 providers.load_failed:
   en: "Cannot read providers"
   zh-CN: "读取服务商失败"
+providers.retry:
+  en: "Retry"
+  zh-CN: "重试"
 providers.empty_title:
-  en: "Connect a model service"
-  zh-CN: "开始连接模型服务"
+  en: "Connect your first provider"
+  zh-CN: "连接第一个服务商"
 providers.empty_detail:
-  en: "Add a provider, choose its models, then connect your agents."
-  zh-CN: "先添加一个服务商，再选择模型并接入 Agent。"
+  en: "Choose a provider, then select the models your agents can use."
+  zh-CN: "选择服务商并完成连接，再为 Agent 选择可用的模型。"
+providers.custom:
+  en: "Custom endpoint"
+  zh-CN: "自定义接入"
 models.search:
   en: "Search this provider's models"
   zh-CN: "搜索当前服务商的模型"
@@ -1085,6 +1100,12 @@ context.saved:
 context.sessions:
   en: "Sessions"
   zh-CN: "会话"
+context.hide_stats:
+  en: "Hide session stats"
+  zh-CN: "隐藏会话统计"
+context.show_stats:
+  en: "Show session stats"
+  zh-CN: "显示会话统计"
 context.subtitle:
   en: "Keeps long agent sessions inside the model's context window."
   zh-CN: "让长时间的 Agent 会话始终处于模型上下文窗口内。"
@@ -1805,6 +1826,12 @@ routing.schedule_limit:
 usage.view_overview:
   en: "Overview"
   zh-CN: "用量概览"
+usage.trends_only:
+  en: "Trends only"
+  zh-CN: "只看趋势"
+usage.show_details:
+  en: "Show details"
+  zh-CN: "显示明细"
 usage.view_turns:
   en: "Requests"
   zh-CN: "请求记录"

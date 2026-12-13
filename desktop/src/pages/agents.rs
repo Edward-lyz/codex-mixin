@@ -22,7 +22,7 @@ use super::connection::choice_button;
 use super::{is_busy, placeholder, run_change};
 use crate::store::{Change, Store, query};
 use crate::tr;
-use crate::widgets::{logo_tile, page_header, row_divider, setting_row, status_dot};
+use crate::widgets::{help_tip, logo_tile, page_header, row_divider, setting_row, status_dot};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct AgentList {
@@ -547,10 +547,13 @@ impl AgentsPage {
                 }
             })
         });
-        let dot = if connected {
-            colors.success
-        } else if agent.integration.state == "error" {
+        // Drift diagnostics can contain absolute paths. Keep the warning visible
+        // and let the user inspect the full recovery instructions on demand.
+        let drift_detail = agent.integration.state == "drift" && agent.integration.error.is_some();
+        let dot = if matches!(agent.integration.state.as_str(), "drift" | "error") {
             colors.warning
+        } else if connected {
+            colors.success
         } else {
             colors.muted_foreground
         };
@@ -615,12 +618,22 @@ impl AgentsPage {
                                     line.child(status_dot(dot))
                                         .child(div().truncate().child(agent.integration.label()))
                                 })
+                                .when_some(
+                                    problem.as_ref().filter(|_| drift_detail),
+                                    |line, detail| {
+                                        line.child(help_tip(
+                                            format!("agent-drift-{}", agent.id),
+                                            detail.clone().into(),
+                                            cx,
+                                        ))
+                                    },
+                                )
                                 .when(missing_installer, |line| {
                                     line.child(t!("agents.not_detected"))
                                 }),
                         )
                     })
-                    .when_some(problem, |text, detail| {
+                    .when_some(problem.filter(|_| !drift_detail), |text, detail| {
                         text.child(
                             div()
                                 .text_xs()

@@ -320,6 +320,7 @@ pub struct UsagePage {
     loading: bool,
     chart_mode: UsageChartMode,
     traffic_open: bool,
+    trends_only: bool,
     traffic_buckets: Option<Vec<UsageSeriesBucket>>,
     traffic_loading: bool,
     traffic_generation: u64,
@@ -465,6 +466,7 @@ impl UsagePage {
             loading: false,
             chart_mode: UsageChartMode::Traffic,
             traffic_open: true,
+            trends_only: false,
             traffic_buckets: None,
             traffic_loading: false,
             traffic_generation: 0,
@@ -1026,7 +1028,8 @@ impl UsagePage {
                         .fill(colors.danger.opacity(0.06))
                         .natural()
                         .name(tr!("usage.traffic.errors"))
-                        .y_axis(true)
+                        .y_axis(!self.trends_only)
+                        .interactive(!self.trends_only)
                         .y_tick_count(4)
                         .x_tick_count(6)
                         .grid_dashed(true)
@@ -1108,7 +1111,8 @@ impl UsagePage {
                         .grid_dashed(true)
                         .value_tick_count(4)
                         .appear_key(window_key)
-                        .value_axis(true)
+                        .value_axis(!self.trends_only)
+                        .interactive(!self.trends_only)
                         .value_tick_format(compact_number)
                         .tooltip_value(|_, value| SharedString::from(compact_number(value)))
                         .band_tick_count(tick_count);
@@ -1423,6 +1427,17 @@ impl UsagePage {
                 tokens,
             })
             .collect();
+        // Keep totals, provider names, quotas and per-model spend out of shared views.
+        if self.trends_only {
+            return div()
+                .mx_auto()
+                .w_full()
+                .max_w(gpui_kit::rems(64.0))
+                .px_6()
+                .pt_4()
+                .child(self.render_chart_card(days, bars, cx))
+                .into_any_element();
+        }
         let mut models: Vec<_> = per_model.into_iter().collect();
         models.sort_by_key(|(_, (totals, _))| std::cmp::Reverse(totals.requests));
         let head = |label: SharedString| {
@@ -2316,22 +2331,54 @@ impl Render for UsagePage {
                         div(),
                         cx,
                     ))
-                    .child(
-                        Segmented::new("usage-view")
-                            .items([tr!("usage.view_overview"), tr!("usage.view_turns")])
-                            .selected(usize::from(view == UsageView::Turns))
-                            .on_change(cx.listener(|page, index: &usize, _, cx| {
-                                let view = if *index == 1 {
-                                    UsageView::Turns
-                                } else {
-                                    UsageView::Overview
-                                };
-                                page.show(view, cx);
-                            })),
+                    // Request records include private session and provider details.
+                    // Require an explicit exit from the shared view before showing them.
+                    .when_else(
+                        self.trends_only,
+                        |header| {
+                            header.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().colors.muted_foreground)
+                                    .child(t!("usage.trends_only")),
+                            )
+                        },
+                        |header| {
+                            header.child(
+                                Segmented::new("usage-view")
+                                    .items([tr!("usage.view_overview"), tr!("usage.view_turns")])
+                                    .selected(usize::from(view == UsageView::Turns))
+                                    .on_change(cx.listener(|page, index: &usize, _, cx| {
+                                        let view = if *index == 1 {
+                                            UsageView::Turns
+                                        } else {
+                                            UsageView::Overview
+                                        };
+                                        page.show(view, cx);
+                                    })),
+                            )
+                        },
                     )
                     .child(div().flex_1())
                     .when(view == UsageView::Overview, |header| {
                         header
+                            .child(
+                                Button::new("usage-trends-only")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.trends_only {
+                                        t!("usage.show_details")
+                                    } else {
+                                        t!("usage.trends_only")
+                                    })
+                                    .on_click(cx.listener(|page, _, _, cx| {
+                                        page.trends_only = !page.trends_only;
+                                        if page.trends_only {
+                                            page.traffic_open = true;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 Segmented::new("usage-range")
                                     .items(RANGES.iter().map(|days| {

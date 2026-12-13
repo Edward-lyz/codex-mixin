@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnimationExt as _, App, AppContext as _, Axis, ClipboardItem, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -59,6 +59,7 @@ struct Inputs {
 pub struct ConnectionView {
     provider: Option<Provider>,
     preset: String,
+    preset_scroll: ScrollHandle,
     inputs: Inputs,
     protocol: Option<String>,
     bridge: String,
@@ -193,6 +194,7 @@ impl ConnectionView {
             quota_warmup_model: quota_warmup.model,
             provider,
             preset,
+            preset_scroll: ScrollHandle::new(),
             inputs,
             dirty: false,
             advanced: false,
@@ -538,16 +540,12 @@ impl ConnectionView {
                 .h_11()
                 .px_2()
                 .flex_none()
-                .rounded_lg()
-                .border_1()
+                .rounded(cx.theme().radius)
                 .cursor_pointer()
-                .border_color(if selected {
-                    colors.primary
-                } else {
-                    colors.border
+                .when(selected, |row| row.bg(colors.list_active))
+                .when(!selected, |row| {
+                    row.hover(|style| style.bg(colors.list_hover))
                 })
-                .when(selected, |card| card.bg(colors.primary.opacity(0.08)))
-                .when(!selected, |card| card.hover(|style| style.bg(colors.muted)))
                 .on_click(cx.listener(move |view, _, _, cx| view.set_preset(id.clone(), cx)))
                 .child(provider_logo(&preset.icon, false, cx))
                 .child(
@@ -573,8 +571,8 @@ impl ConnectionView {
             .flex_none()
             .p_2()
             .gap_2()
-            .rounded_lg()
-            .bg(colors.muted.opacity(0.5))
+            .border_r_1()
+            .border_color(colors.border)
             .child(
                 div()
                     .px_2()
@@ -589,6 +587,7 @@ impl ConnectionView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.preset_scroll)
                     .gap_1()
                     .children(rows),
             )
@@ -1288,9 +1287,25 @@ pub(super) fn confirm_remove_provider(id: &str, name: &str, window: &mut Window,
     });
 }
 
-/// Opens the "Add provider" dialog over the current window.
-pub fn open_add_provider(window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| ConnectionView::new(None, window, cx));
+/// A shortcut starts on its preset; the list's add button uses the CLI default.
+pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| {
+        let mut view = ConnectionView::new(None, window, cx);
+        if let Some(preset) = preset {
+            view.set_preset(preset, cx);
+        }
+        // Reveal the shortcut once, without overriding manual scrolling on rerender.
+        if let Some(api) = &Store::global(cx).read(cx).interface.value
+            && let Some(index) = api
+                .provider_catalog
+                .presets
+                .iter()
+                .position(|p| p.id == view.preset)
+        {
+            view.preset_scroll.scroll_to_item(index);
+        }
+        view
+    });
     let dialog_open = Arc::new(AtomicBool::new(true));
     let submitting = Arc::new(AtomicBool::new(false));
     window.open_dialog(cx, move |dialog, _, cx| {
