@@ -366,7 +366,7 @@ impl ContextEngine {
         &self,
         session: &str,
         response_id: &str,
-        incoming: &[Value],
+        incoming: Vec<Value>,
         window_tokens: u64,
     ) -> Result<TurnView> {
         let mut store = self.lock()?;
@@ -378,12 +378,12 @@ impl ContextEngine {
                 session_display_name(&owner)
             );
         }
-        let (history_len, overlap) = store.history_prefix(session, incoming, fingerprint, 0)?;
+        let (history_len, overlap) = store.history_prefix(session, &incoming, fingerprint, 0)?;
         let full_replay =
             history_len > 0 && overlap == history_len || overlap > 0 && overlap < incoming.len();
         if full_replay {
             drop(store);
-            return self.begin_turn(session, incoming, window_tokens);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
         }
         let anchor = store.response_anchor(session, response_id)?;
         let Some((mut output, prefix_len, tip)) = anchor else {
@@ -391,14 +391,13 @@ impl ContextEngine {
                 bail!("unknown response id {response_id}");
             }
             drop(store);
-            return self.begin_turn(session, incoming, window_tokens);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
         };
         if output.iter().any(checkpoint::is_checkpoint_item) {
             // A compaction response carries a checkpoint instead of assistant
             // output. Replaying it as history would expose the opaque item, so
             // resume through the same checkpoint path a live connection uses.
-            let mut items = output;
-            items.extend_from_slice(incoming);
+            output.extend(incoming);
             drop(store);
             let secret = crate::config::ensure_compaction_secret()
                 .map_err(|error| anyhow!(error.to_string()))?;
@@ -406,7 +405,7 @@ impl ContextEngine {
                 session,
                 None,
                 false,
-                &items,
+                &output,
                 &secret,
                 window_tokens,
             );
@@ -415,12 +414,16 @@ impl ContextEngine {
             // Legacy mappings have no position anchor. Preserve their old
             // behavior while their originals are still available.
             drop(store);
-            let expanded = self.expand_chained_input(session, response_id, incoming)?;
-            return self.begin_turn(session, &expanded, window_tokens);
+            // Expansion reads the anchor again under its own lock.
+            drop(output);
+            let expanded = self.expand_chained_input(session, response_id, &incoming)?;
+            drop(incoming);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(expanded)));
         };
-        output.extend_from_slice(incoming);
+        output.extend(incoming);
         store.sync_history_from(session, &output, fingerprint, prefix_len, tip.as_deref())?;
         drop(store);
+        drop(output);
         self.current_view(session, window_tokens, None)
     }
 
@@ -470,7 +473,7 @@ impl ContextEngine {
             let expanded = self
                 .expand_checkpoint(&decoded.session, items, secret)?
                 .context("context checkpoint could not be expanded")?;
-            return self.begin_turn(session, &expanded, window_tokens);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(expanded)));
         };
         let mut store = self.lock()?;
         let mut stored = store.ensure_session(session)?;
