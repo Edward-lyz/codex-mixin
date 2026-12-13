@@ -36,8 +36,7 @@ if (!mobile && ["macOS", "Windows", "Linux"].includes(platform)) {
       Linux: `codex-mixin-app-${version}-${cpu}-unknown-linux-gnu.tar.gz`,
     }[platform];
     for (const link of document.querySelectorAll("[data-download]")) {
-      link.href = `/downloads/${file}`;
-      link.download = file;
+      link.href = `https://github.com/Edward-lyz/codex-mixin/releases/download/v${version}/${file}`;
     }
     const label = document.querySelector("[data-platform]");
     if (label) {
