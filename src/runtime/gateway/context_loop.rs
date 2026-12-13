@@ -1078,7 +1078,7 @@ fn prepare_context_input(
     }
     match previous {
         Some(previous) => engine
-            .begin_chained_turn(session, previous, &incoming, window_tokens)
+            .begin_chained_turn(session, previous, incoming, window_tokens)
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
         None => engine
             .current_view(session, window_tokens, Some(Cow::Owned(incoming)))
