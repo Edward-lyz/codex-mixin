@@ -1400,11 +1400,36 @@ impl Store {
 
     /// Returns the archived originals in conversation order.
     pub fn history_items(&self, key: &str) -> Result<Vec<Value>> {
+        // Walk the history primary key in order and decode each joined body
+        // before stepping the cursor, without keeping a second list of refs.
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT m.item_json, m.body_codec, m.body_bytes, m.body_checksum,
+                    m.expired_at, h.reference, m.reference IS NULL
+             FROM history h LEFT JOIN messages m
+               ON m.session_key = h.session_key AND m.reference = h.reference
+             WHERE h.session_key = ?1 ORDER BY h.position",
+            )
+            .context("prepare history replay query")?;
+        let mut rows = statement
+            .query([key])
+            .context("query context history for replay")?;
         let mut items = Vec::new();
-        for entry in self.history(key)? {
-            let encoded = self
-                .message_json(key, &entry.reference)?
-                .with_context(|| format!("context history is missing {}", entry.reference))?;
+        while let Some(row) = rows.next().context("read context history for replay")? {
+            // Reject a broken reference before decoding the nullable join columns.
+            if row.get::<_, bool>(6)? {
+                let reference: String = row.get(5)?;
+                bail!("context history is missing {reference}");
+            }
+            let stored = stored_body(row, 0)?;
+            if row.get::<_, Option<i64>>(4)?.is_some()
+                || matches!(&stored.0, SqlValue::Text(raw) if raw.is_empty())
+            {
+                let reference: String = row.get(5)?;
+                bail!("original {reference} expired from the context archive");
+            }
+            let encoded = body::decode(stored.0, stored.1, stored.2, stored.3.as_deref())?;
             items.push(serde_json::from_str(&encoded).context("parse archived history item")?);
         }
         Ok(items)
