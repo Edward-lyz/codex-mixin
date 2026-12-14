@@ -53,10 +53,13 @@ enum AnthropicStreamDisposition {
 
 type OfficialAuthSlot = Arc<tokio::sync::Mutex<Option<CachedOfficialAuth>>>;
 
-/// Response-local evidence of the timeout policy used for this HTTP attempt.
-/// Never serialized, including on auth or representation retries.
+/// Both delivery modes consume the same custom Responses SSE protocol.
+/// Only the deadline differs. This extension never goes on the wire.
 #[derive(Clone, Copy)]
-pub(crate) struct ResponsesReadTimeout(pub(crate) std::time::Duration);
+pub(crate) enum CustomResponsesTimeout {
+    ReadIdle(std::time::Duration),
+    Total(std::time::Duration),
+}
 
 /// Transport + auth runtime shared by every upstream send path.
 #[derive(Clone)]
@@ -285,13 +288,12 @@ impl UpstreamAccess {
         headers: Option<&reqwest::header::HeaderMap>,
         body: Value,
     ) -> Result<(reqwest::Response, Value), GatewayError> {
-        let stream_client = self.responses_stream_client.as_ref().filter(|_| {
-            protocol == ProviderProtocol::OpenAiResponses
-                && body.get("stream").and_then(Value::as_bool) == Some(true)
-                && provider.definition().native_plugin_id.is_none()
-                && !crate::ech::is_official_url(&url)
-        });
-        let base = if let Some(client) = stream_client {
+        let custom_sse = protocol == ProviderProtocol::OpenAiResponses
+            && body.get("stream").and_then(Value::as_bool) == Some(true)
+            && provider.definition().native_plugin_id.is_none()
+            && !crate::ech::is_official_url(&url);
+        let idle_client = self.responses_stream_client.as_ref().filter(|_| custom_sse);
+        let base = if let Some(client) = idle_client {
             client.post(url)
         } else if provider.definition().native_plugin_id.is_some() {
             self.plugin_post(url, provider.id()).await?
@@ -307,22 +309,27 @@ impl UpstreamAccess {
             .apply_session_affinity(authenticated, hash_key)
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let sent = self.send_json_retaining(request, body, None).await;
-        if stream_client.is_none() {
+        if !custom_sse {
             return sent;
         }
         let (mut response, body) = sent.map_err(|error| match error {
             GatewayError::Http(error) => GatewayError::Http(error.without_url()),
             other => other,
         })?;
-        if let Some(deadline) = response
-            .extensions_mut()
-            .remove::<http_compression::JsonErrorDeadline>()
+        if response.status().is_success() {
+            let timeout = if idle_client.is_some() {
+                CustomResponsesTimeout::ReadIdle(self.config.request_timeout)
+            } else {
+                CustomResponsesTimeout::Total(self.config.request_timeout)
+            };
+            response.extensions_mut().insert(timeout);
+        } else if idle_client.is_some()
+            && let Some(deadline) = response
+                .extensions_mut()
+                .remove::<http_compression::JsonErrorDeadline>()
         {
-            return Ok((deadline.enforce(response), body));
+            response = deadline.enforce(response);
         }
-        response
-            .extensions_mut()
-            .insert(ResponsesReadTimeout(self.config.request_timeout));
         Ok((response, body))
     }
 

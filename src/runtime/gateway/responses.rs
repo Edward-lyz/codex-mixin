@@ -11,6 +11,7 @@ use crate::protocol::sse::{
 };
 
 use crate::protocol::{CollectedResponse, ResponseStream};
+use crate::upstream::CustomResponsesTimeout;
 
 pub(crate) fn map_openai_responses_sse<S>(
     upstream: S,
@@ -35,7 +36,7 @@ pub(super) fn map_responses_with_timeout<S>(
     upstream_model: String,
     downstream_model: String,
     plaintext_collaboration: bool,
-    read_timeout: Option<crate::upstream::ResponsesReadTimeout>,
+    custom_timeout: Option<CustomResponsesTimeout>,
 ) -> ResponseStream
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -50,7 +51,7 @@ where
                         let event_name = event.event.as_deref().unwrap_or("message");
                         if event.data == "[DONE]" {
                             yield Ok(encode_raw_event(event_name, &event.data));
-                            if read_timeout.is_some() {
+                            if custom_timeout.is_some() {
                                 return;
                             }
                             continue;
@@ -61,7 +62,7 @@ where
                             && (event.data.contains("codex_mixin_collaboration") || event.data.contains("\\u"));
                         // Some providers send only data: lines. Do not parse every
                         // delta (or image) just to find a possible terminal event.
-                        let terminal_candidate = read_timeout.is_some() && (event_name == "error"
+                        let terminal_candidate = custom_timeout.is_some() && (event_name == "error"
                             || (event_name == "message"
                                 && (["response.completed", "response.incomplete", "response.failed", "\"error\""]
                                     .iter().any(|name| event.data.contains(name))
@@ -87,7 +88,7 @@ where
                                 yield Ok(encode_raw_event(event_name, &payload.to_string()));
                                 // A provider may leave the socket open after a terminal
                                 // frame. Never turn a completed turn into a late timeout.
-                                if read_timeout.is_some() && terminal_event(&payload, event_name) {
+                                if custom_timeout.is_some() && terminal_event(&payload, event_name) {
                                     return;
                                 }
                             }
@@ -109,7 +110,7 @@ where
                                                 &downstream_model,
                                             );
                                             yield Ok(encode_raw_event(&recovered_name, &payload.to_string()));
-                                            if read_timeout.is_some() && terminal_event(&payload, &recovered_name) {
+                                            if custom_timeout.is_some() && terminal_event(&payload, &recovered_name) {
                                                 return;
                                             }
                                         }
@@ -126,17 +127,22 @@ where
                     }
                 }
                 Err(error) => {
-                    let message = if let Some(timeout) = read_timeout {
+                    let message = if let Some(timeout) = custom_timeout {
+                        let (timeout_kind, budget, timeout_message) = match timeout {
+                            CustomResponsesTimeout::ReadIdle(budget) => ("read_idle", budget, "upstream stream timed out"),
+                            CustomResponsesTimeout::Total(budget) => ("total", budget, "upstream request timed out"),
+                        };
                         let error = error.without_url();
                         tracing::warn!(
                             phase = "response_body",
                             is_timeout = error.is_timeout(),
-                            idle_timeout_ms = timeout.0.as_millis(),
+                            timeout_kind,
+                            timeout_ms = budget.as_millis(),
                             error = %crate::error::format_error_chain(&error),
                             "upstream Responses stream failed"
                         );
                         if error.is_timeout() {
-                            "upstream stream timed out".to_owned()
+                            timeout_message.to_owned()
                         } else {
                             "upstream stream interrupted".to_owned()
                         }

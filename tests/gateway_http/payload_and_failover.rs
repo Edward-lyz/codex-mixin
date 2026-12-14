@@ -386,15 +386,21 @@ async fn timeout_config(upstream: Router, with_failover: bool) -> GatewayConfig 
 
 async fn timeout_request(upstream: Router, with_failover: bool) -> reqwest::Response {
     let gateway = spawn_gateway_with_config(timeout_config(upstream, with_failover).await).await;
-    reqwest::Client::new()
-        .post(format!("{gateway}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&responses_request())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .unwrap()
+    send_timeout_request(
+        &reqwest::Client::new(),
+        &gateway,
+        "/v1/responses",
+        responses_request(),
+    )
+    .await
 }
+
+const COMPLETED_RESPONSE: &str = concat!(
+    "event: response.completed\n",
+    r#"data: {"type":"response.completed","response":{"id":"resp_done","status":"completed","output":["#,
+    r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#,
+    "\n\n",
+);
 
 fn active_responses_upstream(delayed_headers: bool) -> Router {
     Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| async move {
@@ -413,10 +419,85 @@ fn active_responses_upstream(delayed_headers: bool) -> Router {
                 yield Ok(": keepalive\n\n");
             }
             yield Ok("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"last\"}\n\n");
-            yield Ok("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_done\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n");
+            yield Ok(COMPLETED_RESPONSE);
         };
         ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
     }))
+}
+
+fn collected_requests() -> [(&'static str, Value, &'static str); 3] {
+    let model = "DeepSeek-V4-Flash-custom";
+    let messages = json!([{"role":"user","content":"hello"}]);
+    [
+        (
+            "/v1/chat/completions",
+            json!({"model":model,"messages":messages,"stream":false}),
+            "/choices/0/message/content",
+        ),
+        (
+            "/v1/messages",
+            json!({"model":model,"messages":messages,"max_tokens":16}),
+            "/content/0/text",
+        ),
+        (
+            "/v1beta/models/DeepSeek-V4-Flash-custom:generateContent",
+            json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
+            "/candidates/0/content/parts/0/text",
+        ),
+    ]
+}
+
+async fn send_timeout_request(
+    client: &reqwest::Client,
+    gateway: &str,
+    path: &str,
+    body: Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{gateway}{path}"))
+        .bearer_auth("gateway-key")
+        .json(&body)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn responses_timeout_collected_adapters_finish_on_completion_before_eof() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            assert_eq!(body["stream"], true);
+            seen.fetch_add(1, Ordering::SeqCst);
+            async {
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(COMPLETED_RESPONSE);
+                    std::future::pending::<()>().await;
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+    let client = reqwest::Client::new();
+    for (index, (path, body, text)) in collected_requests().into_iter().enumerate() {
+        let response = send_timeout_request(&client, &gateway, path, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let payload: Value = response.json().await.unwrap();
+        assert_eq!(
+            payload.pointer(text).and_then(Value::as_str),
+            Some("done"),
+            "{path}: {payload}"
+        );
+        assert!(payload.get("error").is_none(), "{path}: {payload}");
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -425,46 +506,23 @@ async fn responses_timeout_keeps_collected_adapters_on_the_total_deadline() {
         spawn_gateway_with_config(timeout_config(active_responses_upstream(true), false).await)
             .await;
     let client = reqwest::Client::new();
-    let model = "DeepSeek-V4-Flash-custom";
-    let messages = json!([{"role":"user","content":"hello"}]);
-    let cases = [
-        (
-            "/v1/chat/completions",
-            json!({"model":model,"messages":messages,"stream":false}),
-        ),
-        (
-            "/v1/messages",
-            json!({"model":model,"messages":messages,"max_tokens":16}),
-        ),
-        (
-            "/v1beta/models/DeepSeek-V4-Flash-custom:generateContent",
-            json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
-        ),
-    ];
-    let checks = cases.into_iter().map(|(path, body)| {
-        let send = client
-            .post(format!("{gateway}{path}"))
-            .bearer_auth("gateway-key")
-            .json(&body)
-            .timeout(Duration::from_secs(10))
-            .send();
+    let checks = collected_requests().into_iter().map(|(path, body, _)| {
+        let send = send_timeout_request(&client, &gateway, path, body);
         async move {
-            let response = send.await.unwrap();
+            let response = send.await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+            let payload: Value = response.json().await.unwrap();
+            assert_eq!(
+                payload["error"]["message"], "upstream request timed out",
+                "{path}: {payload}"
+            );
         }
     });
     // Unlike the adapters, direct custom Responses still requires stream=true.
     let direct = async {
         let mut request = responses_request();
         request["stream"] = json!(false);
-        let response = client
-            .post(format!("{gateway}/v1/responses"))
-            .bearer_auth("gateway-key")
-            .json(&request)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .unwrap();
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", request).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     };
     // A simultaneous WebSocket turn uses the same provider and no explicit
@@ -624,8 +682,25 @@ async fn responses_timeout_still_bounds_waiting_for_headers() {
         "/v1/responses",
         post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await }),
     );
-    let response = timeout_request(upstream, false).await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+    let client = reqwest::Client::new();
+    let checks = collected_requests()
+        .into_iter()
+        .map(|(path, body, _)| (path, body))
+        .chain([("/v1/responses", responses_request())])
+        .map(|(path, body)| {
+            let send = send_timeout_request(&client, &gateway, path, body);
+            async move {
+                let response = send.await;
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+                let message = response.text().await.unwrap();
+                assert!(
+                    !message.contains("127.0.0.1") && !message.contains("/v1/responses"),
+                    "{path}: {message}"
+                );
+            }
+        });
+    join_all(checks).await;
 }
 
 #[tokio::test]
