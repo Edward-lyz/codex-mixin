@@ -53,11 +53,17 @@ enum AnthropicStreamDisposition {
 
 type OfficialAuthSlot = Arc<tokio::sync::Mutex<Option<CachedOfficialAuth>>>;
 
+/// Response-local evidence of the timeout policy used for this HTTP attempt.
+/// Never serialized, including on auth or representation retries.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponsesReadTimeout(pub(crate) std::time::Duration);
+
 /// Transport + auth runtime shared by every upstream send path.
 #[derive(Clone)]
 pub(crate) struct UpstreamAccess {
     config: Arc<GatewayConfig>,
     client: Client,
+    responses_stream_client: Client,
     official_client: Client,
     official_ech: Arc<crate::ech::OfficialEch>,
     provider_ech: Arc<HashMap<String, crate::ech::OfficialEch>>,
@@ -76,10 +82,23 @@ pub(crate) struct UpstreamAccess {
 impl UpstreamAccess {
     pub(crate) fn new(
         config: Arc<GatewayConfig>,
-        client: Client,
         proxy_selection: crate::platform::proxy::ProxySelection,
         plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
     ) -> anyhow::Result<Self> {
+        let provider_client = || {
+            proxy_selection
+                .clone()
+                .apply(Client::builder())
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
+        };
+        let client = provider_client().timeout(config.request_timeout).build()?;
+        // reqwest's total deadline also covers the entire response body. Use a
+        // separate pool: bound the wait for headers, then each pending read.
+        let responses_stream_client = provider_client()
+            .connect_timeout(config.request_timeout)
+            .read_timeout(config.request_timeout)
+            .build()?;
         let official_client = proxy_selection
             .clone()
             .apply(Client::builder())
@@ -107,6 +126,7 @@ impl UpstreamAccess {
         Ok(Self {
             config,
             client,
+            responses_stream_client,
             official_client,
             official_ech: Arc::new(crate::ech::OfficialEch::new(None, legacy_ech)),
             provider_ech: Arc::new(provider_ech),
@@ -222,10 +242,9 @@ impl UpstreamAccess {
             .as_ref()
             .or(native_headers)
             .or(official_headers.as_ref());
-        let request = self
-            .provider_json_request(provider, protocol, hash_key, target, headers)
+        let (response, body) = self
+            .send_provider_json_once(provider, protocol, hash_key, target, headers, body)
             .await?;
-        let (response, body) = self.send_json_retaining(request, body, None).await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok((response, body));
         }
@@ -248,21 +267,26 @@ impl UpstreamAccess {
             "retrying after upstream rejected OAuth credentials"
         );
         drop(response);
-        let request = self
-            .provider_json_request(provider, protocol, hash_key, target, Some(&refreshed))
-            .await?;
-        self.send_json_retaining(request, body, None).await
+        self.send_provider_json_once(provider, protocol, hash_key, target, Some(&refreshed), body)
+            .await
     }
 
-    async fn provider_json_request(
+    async fn send_provider_json_once(
         &self,
         provider: &ProviderRuntime,
         protocol: ProviderProtocol,
         hash_key: Option<&str>,
         url: reqwest::Url,
         headers: Option<&reqwest::header::HeaderMap>,
-    ) -> Result<reqwest::RequestBuilder, GatewayError> {
-        let base = if provider.definition().native_plugin_id.is_some() {
+        body: Value,
+    ) -> Result<(reqwest::Response, Value), GatewayError> {
+        let streaming = protocol == ProviderProtocol::OpenAiResponses
+            && body.get("stream").and_then(Value::as_bool) == Some(true)
+            && provider.definition().native_plugin_id.is_none()
+            && !crate::ech::is_official_url(&url);
+        let base = if streaming {
+            self.responses_stream_client.post(url)
+        } else if provider.definition().native_plugin_id.is_some() {
             self.plugin_post(url, provider.id()).await?
         } else {
             self.request(reqwest::Method::POST, url, provider.id())
@@ -272,9 +296,21 @@ impl UpstreamAccess {
             Some(headers) => base.headers(headers.clone()),
             None => provider.apply_auth_for_protocol(base, protocol),
         };
-        Ok(provider
+        let request = provider
             .apply_session_affinity(authenticated, hash_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream"))
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        let sent = self.send_json_retaining(request, body, None).await;
+        if !streaming {
+            return sent;
+        }
+        let (mut response, body) = sent.map_err(|error| match error {
+            GatewayError::Http(error) => GatewayError::Http(error.without_url()),
+            other => other,
+        })?;
+        response
+            .extensions_mut()
+            .insert(ResponsesReadTimeout(self.config.request_timeout));
+        Ok((response, body))
     }
 
     // Use the same selected proxy policy but never let a redirect move a plugin request
@@ -370,10 +406,16 @@ impl UpstreamAccess {
         {
             target_url.query_pairs_mut().append_pair("alt", "sse");
         }
-        let request = self
-            .provider_json_request(provider, protocol, hash_key, target_url, Some(&headers))
+        let (response, sent_body) = self
+            .send_provider_json_once(
+                provider,
+                protocol,
+                hash_key,
+                target_url,
+                Some(&headers),
+                body,
+            )
             .await?;
-        let (response, sent_body) = self.send_json_retaining(request, body, None).await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok((response, sent_body));
         }
@@ -396,10 +438,15 @@ impl UpstreamAccess {
         {
             target_url.query_pairs_mut().append_pair("alt", "sse");
         }
-        let request = self
-            .provider_json_request(provider, protocol, hash_key, target_url, Some(&headers))
-            .await?;
-        self.send_json_retaining(request, body, None).await
+        self.send_provider_json_once(
+            provider,
+            protocol,
+            hash_key,
+            target_url,
+            Some(&headers),
+            body,
+        )
+        .await
     }
 
     pub(crate) async fn agy_native_project(

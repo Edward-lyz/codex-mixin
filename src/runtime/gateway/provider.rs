@@ -19,7 +19,7 @@ use crate::protocol::openai_events::{
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
 
 use super::cache_usage::usage_client;
-use super::responses::map_openai_responses_sse;
+use super::responses::map_responses_with_timeout;
 use super::{ResponseStream, UpstreamRouting};
 
 // Read lazily: only requests replaying a compaction item need the secret.
@@ -796,6 +796,7 @@ async fn stream_openai_responses(
                 provider_id = provider.id(),
                 catalog_slug = %catalog_slug,
                 upstream_model_id = %upstream_model_id,
+                is_timeout = matches!(error, GatewayError::Http(error) if error.is_timeout()),
                 error = %crate::error::format_error_chain(error),
                 "provider responses request failed before receiving a response"
             );
@@ -876,11 +877,16 @@ async fn stream_openai_responses(
         )
         .await?);
     }
-    let stream = map_openai_responses_sse(
+    let read_timeout = upstream
+        .extensions()
+        .get::<crate::upstream::ResponsesReadTimeout>()
+        .copied();
+    let stream = map_responses_with_timeout(
         observe_upstream_cache_usage(upstream.bytes_stream(), observation),
         upstream_model_id.to_owned(),
         downstream_model.to_owned(),
         plaintext_collaboration,
+        read_timeout,
     );
     Ok(match search {
         Some(search) => {
