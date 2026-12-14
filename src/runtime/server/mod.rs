@@ -10,7 +10,6 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, SplitSink};
 use futures_util::{SinkExt, StreamExt};
-use reqwest::Client;
 use serde_json::{Value, json};
 use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;

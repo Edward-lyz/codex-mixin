@@ -371,6 +371,173 @@ async fn failover_request(gateway: &str, model: &str) -> String {
         .unwrap()
 }
 
+async fn timeout_config(upstream: Router, with_failover: bool) -> GatewayConfig {
+    let url = spawn_router(upstream).await;
+    let mut config = if with_failover {
+        failover_config(url)
+    } else {
+        test_config(url)
+    };
+    config.request_timeout = Duration::from_secs(1);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    config
+}
+
+async fn timeout_request(upstream: Router, with_failover: bool) -> reqwest::Response {
+    let gateway = spawn_gateway_with_config(timeout_config(upstream, with_failover).await).await;
+    reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&responses_request())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn responses_timeout_allows_active_body_past_the_deadline() {
+    let upstream = Router::new().route("/v1/responses", post(|Json(_): Json<Value>| async {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n");
+            // Heartbeats are transport activity even without a complete model event.
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                yield Ok(": keepalive\n\n");
+            }
+            yield Ok("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"last\"}\n\n");
+            yield Ok("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
+        };
+        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+    }));
+    let body = timeout_request(upstream, false)
+        .await
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("\"first\""), "{body}");
+    assert!(body.contains("\"last\""), "{body}");
+    assert_eq!(
+        body.matches("event: response.completed").count(),
+        1,
+        "{body}"
+    );
+    assert!(!body.contains("response.failed"), "{body}");
+}
+
+#[tokio::test]
+async fn responses_timeout_bounds_idle_reads_and_never_replays_partial_output() {
+    for partial in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route("/v1/responses", post(move |Json(_): Json<Value>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let stream = async_stream::stream! {
+                    if partial {
+                        yield Ok::<_, std::convert::Infallible>("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n");
+                    }
+                    std::future::pending::<()>().await;
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+            }
+        }));
+        let body = timeout_request(upstream, partial)
+            .await
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body.contains("\"partial\""), partial, "{body}");
+        assert_eq!(body.matches("event: response.failed").count(), 1, "{body}");
+        assert!(body.contains("upstream stream timed out"), "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof() {
+    for status in ["completed", "incomplete", "failed"] {
+        let upstream = Router::new().route("/v1/responses", post(move |Json(_): Json<Value>| async move {
+            let stream = async_stream::stream! {
+                let name = format!("response.{status}");
+                let mut data = json!({"type": name, "response": {"status": status, "output": []}});
+                if status == "failed" {
+                    data["response"]["error"] = json!({"message": "fixture failure"});
+                }
+                let event = if status == "incomplete" { String::new() } else { format!("event: {name}\n") };
+                yield Ok::<_, std::convert::Infallible>(format!("{event}data: {data}\n\n"));
+                std::future::pending::<()>().await;
+            };
+            ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+        }));
+        let body = timeout_request(upstream, false)
+            .await
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = drain_events(&mut body.as_bytes().to_vec());
+        assert_eq!(events.len(), 1, "{body}");
+        let payload: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(payload["response"]["status"], status);
+        if status == "failed" {
+            assert_eq!(payload["response"]["error"]["message"], "fixture failure");
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_timeout_still_bounds_waiting_for_headers() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await }),
+    );
+    let response = timeout_request(upstream, false).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn responses_timeout_preserves_the_total_deadline_for_non_streaming_json() {
+    let upstream = Router::new().route(
+        "/v1/images/generations",
+        post(|Json(_): Json<Value>| async {
+            let stream = async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>("{");
+                for _ in 0..6 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    yield Ok(" ");
+                }
+                yield Ok("\"data\":[]}");
+            };
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(stream),
+            )
+        }),
+    );
+    let mut config = timeout_config(upstream, false).await;
+    config.providers[0].auxiliary_model_upstream = true;
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/images/generations"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":"gpt-image-2","prompt":"square"}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let error = response.bytes().await.unwrap_err();
+    assert!(!error.is_timeout(), "outer client guard fired: {error}");
+}
+
 async fn advance_route_clock(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;

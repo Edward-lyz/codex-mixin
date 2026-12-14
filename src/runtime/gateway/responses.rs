@@ -21,6 +21,25 @@ pub(crate) fn map_openai_responses_sse<S>(
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    map_responses_with_timeout(
+        upstream,
+        upstream_model,
+        downstream_model,
+        plaintext_collaboration,
+        None,
+    )
+}
+
+pub(super) fn map_responses_with_timeout<S>(
+    upstream: S,
+    upstream_model: String,
+    downstream_model: String,
+    plaintext_collaboration: bool,
+    read_timeout: Option<crate::upstream::ResponsesReadTimeout>,
+) -> ResponseStream
+where
+    S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
     async_stream::stream! {
         let mut decoder = SseDecoder::default();
         tokio::pin!(upstream);
@@ -31,13 +50,21 @@ where
                         let event_name = event.event.as_deref().unwrap_or("message");
                         if event.data == "[DONE]" {
                             yield Ok(encode_raw_event(event_name, &event.data));
+                            if read_timeout.is_some() {
+                                return;
+                            }
                             continue;
                         }
                         // Image and other large items need no JSON allocation.
                         // Escaped namespace strings still take the rewrite path.
                         let collaboration_item = plaintext_collaboration && matches!(event_name, "response.output_item.added" | "response.output_item.done" | "message")
                             && (event.data.contains("codex_mixin_collaboration") || event.data.contains("\\u"));
-                        if !event_contains_response_metadata(event_name) && !collaboration_item
+                        // Some providers send only data: lines. Do not parse every
+                        // delta (or image) just to find a possible terminal event.
+                        let terminal_candidate = read_timeout.is_some() && (event_name == "error"
+                            || (event_name == "message" && ["response.completed", "response.incomplete", "response.failed", "\"error\""]
+                                .iter().any(|name| event.data.contains(name))));
+                        if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate
                         {
                             yield Ok(encode_raw_event(event_name, &event.data));
                             continue;
@@ -56,6 +83,11 @@ where
                                     &downstream_model,
                                 );
                                 yield Ok(encode_raw_event(event_name, &payload.to_string()));
+                                // A provider may leave the socket open after a terminal
+                                // frame. Never turn a completed turn into a late timeout.
+                                if read_timeout.is_some() && terminal_event(&payload, event_name) {
+                                    return;
+                                }
                             }
                             Err(_) => {
                                 for (recovered_name, recovered_data) in
@@ -75,6 +107,9 @@ where
                                                 &downstream_model,
                                             );
                                             yield Ok(encode_raw_event(&recovered_name, &payload.to_string()));
+                                            if read_timeout.is_some() && terminal_event(&payload, &recovered_name) {
+                                                return;
+                                            }
                                         }
                                         Err(_) => {
                                             yield Ok(encode_raw_event(
@@ -89,12 +124,29 @@ where
                     }
                 }
                 Err(error) => {
+                    let message = if let Some(timeout) = read_timeout {
+                        let error = error.without_url();
+                        tracing::warn!(
+                            phase = "response_body",
+                            is_timeout = error.is_timeout(),
+                            idle_timeout_ms = timeout.0.as_millis(),
+                            error = %crate::error::format_error_chain(&error),
+                            "upstream Responses stream failed"
+                        );
+                        if error.is_timeout() {
+                            "upstream stream timed out".to_owned()
+                        } else {
+                            "upstream stream interrupted".to_owned()
+                        }
+                    } else {
+                        error.to_string()
+                    };
                     yield Ok(encode_event(
                         "response.failed",
                         &response_failed_payload(
                             None,
                             Some(&downstream_model),
-                            error.to_string(),
+                            message,
                             "server_error",
                         ),
                     ).expect("responses transport error is serializable"));
@@ -107,6 +159,16 @@ where
         }
     }
     .boxed()
+}
+
+fn terminal_event(payload: &Value, event_name: &str) -> bool {
+    matches!(
+        payload
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(event_name),
+        "response.completed" | "response.incomplete" | "response.failed" | "error"
+    )
 }
 
 pub(super) fn restore_client_search(

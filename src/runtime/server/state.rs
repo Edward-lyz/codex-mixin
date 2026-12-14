@@ -146,13 +146,6 @@ impl AppState {
         )?);
         crate::config::validate_fusion_model_references(&config.fusion_profiles, &providers)?;
         crate::config::validate_failover_model_references(&config.failover_routes, &providers)?;
-        let client = websocket_proxy_env
-            .clone()
-            .apply(Client::builder())
-            .timeout(config.request_timeout)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .build()?;
         let config = Arc::new(config);
         let plugins = Arc::new(match plugin_root {
             Some(root) => crate::plugin_pipeline::PluginPipeline::load_from_root(root)?,
@@ -160,7 +153,6 @@ impl AppState {
         });
         let mut upstream = UpstreamAccess::new(
             Arc::clone(&config),
-            client,
             websocket_proxy_env.clone(),
             Arc::clone(&plugins),
         )?;
