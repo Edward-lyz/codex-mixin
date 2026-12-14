@@ -179,6 +179,7 @@ fn build_codex_catalog(
                 &mut item,
                 &upstream_model_id,
                 model.supports_thinking,
+                template_catalog,
             );
             if model.supports_web_search == Some(true) {
                 item["web_search_tool_type"] = json!("text");
