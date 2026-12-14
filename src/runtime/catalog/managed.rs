@@ -66,7 +66,12 @@ pub fn refresh_managed_oauth_catalog(
             .unwrap_or(&slug)
             .to_owned();
         let advertised_support = model.get(SUPPORTS_THINKING_MARKER).and_then(Value::as_bool);
-        apply_model_reasoning_capabilities(&mut model, &reasoning_model_id, advertised_support);
+        apply_model_reasoning_capabilities(
+            &mut model,
+            &reasoning_model_id,
+            advertised_support,
+            Some(official_catalog),
+        );
         let supports_search_tool = if crate::protocol::gemini::is_gemini_model(&reasoning_model_id)
         {
             true
@@ -178,11 +183,47 @@ pub(super) fn enable_fast_service_tier(model: &mut Value) {
     }]);
 }
 
+// Codex uses the level for selection and the matching budget for turn instructions.
+// Neither may leak from the generic template or a previous catalog refresh.
+fn persistent_capability<'a>(catalog: &'a Value, model_id: &str) -> Option<(&'a Value, &'a Value)> {
+    let official = catalog.get("models")?.as_array()?.iter().find(|model| {
+        !is_managed_custom_model(model) && model["slug"].as_str() == Some(model_id)
+    })?;
+    let level = official
+        .get("supported_reasoning_levels")?
+        .as_array()?
+        .iter()
+        .find(|level| level["effort"] == "persistent" && level["description"].is_string())?;
+    let budget = official.pointer("/model_messages/persistent_turn_budget")?;
+    if budget["budget_seconds"].as_u64()? == 0
+        || budget["refresh_interval_seconds"].as_u64()? == 0
+        || budget["instructions"].as_str()?.trim().is_empty()
+        || budget["deadline_template"].as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    Some((level, budget))
+}
+
 pub(super) fn apply_model_reasoning_capabilities(
     model: &mut Value,
     model_id: &str,
     advertised_support: Option<bool>,
+    catalog: Option<&Value>,
 ) {
+    if let Some(messages) = model
+        .get_mut("model_messages")
+        .and_then(Value::as_object_mut)
+    {
+        messages.remove("persistent_turn_budget");
+    }
+    let persistent = catalog
+        .filter(|_| advertised_support != Some(false) && is_gpt_model(model_id))
+        .and_then(|catalog| persistent_capability(catalog, model_id));
+    if let Some((_, budget)) = persistent {
+        ensure_instruction_fields(model);
+        model["model_messages"]["persistent_turn_budget"] = budget.clone();
+    }
     let model = model
         .as_object_mut()
         .expect("Codex catalog model must be an object");
@@ -208,6 +249,7 @@ pub(super) fn apply_model_reasoning_capabilities(
                         "description": level.description,
                     })
                 })
+                .chain(persistent.map(|(level, _)| level.clone()))
                 .collect(),
         ),
     );

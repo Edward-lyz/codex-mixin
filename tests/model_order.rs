@@ -203,6 +203,63 @@ fn explicit_selection_and_context_updates_preserve_requested_order_mode() {
 }
 
 #[test]
+fn custom_gpt_inherits_only_its_own_persistent_budget_on_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let catalog = prepare(root, true);
+    let path = root.join("config.json");
+    let mut config = load_stored_config_from_path(&path).unwrap().unwrap();
+    let provider = &mut config.providers[0];
+    provider.selected_models = vec!["gpt-6.3-astra".into(), "gpt-6.3-astra-other".into()];
+    provider.cached_models = provider
+        .selected_models
+        .iter()
+        .map(|id| ProviderModel {
+            id: id.clone(),
+            supports_thinking: Some(true),
+            supports_function_tools: Some(true),
+            ..Default::default()
+        })
+        .collect();
+    save_stored_config_to_path(&path, &config).unwrap();
+    let level = json!({"effort":"persistent","description":"Keep working"});
+    let budget = json!({"budget_seconds":86400,"refresh_interval_seconds":43200,
+        "instructions":"Keep working", "deadline_template":"Deadline: {deadline}"});
+    let template = root.join("official-template.json");
+    let mut official = json!({"models":[
+        {"slug":"gpt-6.3-astra", "supported_reasoning_levels":[level],
+         "model_messages":{"instructions_template":"native", "persistent_turn_budget":budget}},
+        {"slug":"gpt-5.4-mini", "model_messages":{"instructions_template":"generic"}}
+    ]});
+    for enabled in [true, false] {
+        if !enabled {
+            official["models"][0]["supported_reasoning_levels"] = json!([]);
+        }
+        fs::write(&template, serde_json::to_vec(&official).unwrap()).unwrap();
+        let output = select(root, "test", &["--model-order=family"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let models = catalog_models(&catalog);
+        for slug in ["gpt-6.3-astra-test", "gpt-6.3-astra-other-test"] {
+            let model = models.iter().find(|m| m["slug"] == slug).unwrap();
+            let levels = model["supported_reasoning_levels"].as_array().unwrap();
+            let expected = enabled && slug == "gpt-6.3-astra-test";
+            assert_eq!(levels.contains(&level), expected, "{slug}");
+            assert!(levels.iter().any(|l| l["effort"] == "ultra"));
+            let messages = &model["model_messages"];
+            assert_eq!(messages["instructions_template"], "generic");
+            assert_eq!(
+                messages.get("persistent_turn_budget"),
+                expected.then_some(&budget)
+            );
+        }
+    }
+}
+
+#[test]
 fn account_catalog_membership_and_manual_order_reach_codex_together() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
