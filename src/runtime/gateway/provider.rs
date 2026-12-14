@@ -877,16 +877,16 @@ async fn stream_openai_responses(
         )
         .await?);
     }
-    let read_timeout = upstream
+    let custom_timeout = upstream
         .extensions()
-        .get::<crate::upstream::ResponsesReadTimeout>()
+        .get::<crate::upstream::CustomResponsesTimeout>()
         .copied();
     let stream = map_responses_with_timeout(
         observe_upstream_cache_usage(upstream.bytes_stream(), observation),
         upstream_model_id.to_owned(),
         downstream_model.to_owned(),
         plaintext_collaboration,
-        read_timeout,
+        custom_timeout,
     );
     Ok(match search {
         Some(search) => {
