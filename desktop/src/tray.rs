@@ -45,13 +45,9 @@ pub fn install(cx: &mut App) {
         .append_items(&[&open, &PredefinedMenuItem::separator(), &quit])
         .map_err(anyhow::Error::from)
         .and_then(|_| {
-            let builder = TrayIconBuilder::new();
             let icon = render_icon(false, None)?;
-            #[cfg(target_os = "macos")]
-            let builder = builder.with_icon_templated(icon);
-            #[cfg(not(target_os = "macos"))]
-            let builder = builder.with_icon(icon);
-            builder
+            TrayIconBuilder::new()
+                .with_icon(icon)
                 .with_tooltip("Codex Mixin")
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
@@ -295,9 +291,7 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
     }
     #[cfg(target_os = "macos")]
     if changed {
-        match render_icon(running, None)
-            .and_then(|icon| Ok(tray.icon.set_icon_templated(Some(icon))?))
-        {
+        match render_icon(running, None).and_then(|icon| Ok(tray.icon.set_icon(Some(icon))?)) {
             Ok(()) => tray.running = Some(running),
             Err(error) => eprintln!("cannot update menu bar icon: {error:#}"),
         }
@@ -326,20 +320,8 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
 }
 
 fn render_icon(running: bool, badge: Option<&str>) -> anyhow::Result<Icon> {
-    let path = if running {
-        "tray/running.svg"
-    } else {
-        "tray/stopped.svg"
-    };
-    let source = crate::assets::product_bytes(path)
-        .ok_or_else(|| anyhow::anyhow!("missing tray artwork {path}"))?;
-    // Windows and SNI do not tint templates. Add a light outline and
-    // backing so the same artwork stays legible on a dark taskbar.
-    let mut options = resvg::usvg::Options {
-        style_sheet: (!cfg!(target_os = "macos")).then(|| "#backing { fill: white; }".into()),
-        ..Default::default()
-    };
-    let mut tree = resvg::usvg::Tree::from_data(&source, &options)?;
+    let mut options = resvg::usvg::Options::default();
+    let mut numbered_icon = None;
     if let Some(number) = badge {
         // Load fonts once off the UI thread. Text occupies the central 28
         // pixels of the 32px icon, leaving a contrasting rim for either theme.
@@ -371,25 +353,47 @@ fn render_icon(running: bool, badge: Option<&str>) -> anyhow::Result<Icon> {
         if numbered.root().children().iter().any(|node| {
             matches!(node, resvg::usvg::Node::Text(text) if !text.flattened().children().is_empty())
         }) {
-            tree = numbered;
+            numbered_icon = Some(numbered);
         } else {
             eprintln!("no system font for numeric tray icon");
         }
     }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(ICON_PIXELS, ICON_PIXELS)
         .ok_or_else(|| anyhow::anyhow!("cannot allocate the tray icon"))?;
-    let scale = ICON_PIXELS as f32 / tree.size().width();
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
+    if let Some(tree) = &numbered_icon {
+        // The numeric badge is drawn directly on the 32px notification canvas.
+        resvg::render(
+            tree,
+            resvg::tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
+    } else {
+        // Composite the console's original color layers in the same order.
+        for path in ["app/windmill.svg", "app/windmill-terminal.svg"] {
+            let source = crate::assets::product_bytes(path)
+                .ok_or_else(|| anyhow::anyhow!("missing tray artwork {path}"))?;
+            let tree = resvg::usvg::Tree::from_data(&source, &options)?;
+            let scale = ICON_PIXELS as f32 / tree.size().width();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(scale, scale),
+                &mut pixmap.as_mut(),
+            );
+        }
+    }
+    // Dim only the stopped mark; the numeric badge already inverts its colors.
+    let dim = !running && numbered_icon.is_none();
     let rgba = pixmap
         .pixels()
         .iter()
         .flat_map(|pixel| {
             let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
+            let alpha = if dim {
+                color.alpha() / 2
+            } else {
+                color.alpha()
+            };
+            [color.red(), color.green(), color.blue(), alpha]
         })
         .collect();
     Ok(Icon::from_rgba(rgba, ICON_PIXELS, ICON_PIXELS)?)

@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
-  <rect id="backing" x="1" y="2" width="20" height="18" rx="5" fill="none"/>
-  <g fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="2.8" y="3.8" width="16.4" height="14.4" rx="3.2"/>
-    <path d="M6.5 8l3 3-3 3M12 14h3.5"/>
-  </g>
-</svg>

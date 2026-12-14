@@ -453,7 +453,7 @@ impl StatusPanel {
             .child(
                 h_flex()
                     .gap_2p5()
-                    .child(Icon::new(IconName::SquareTerminal).size_5().flex_none())
+                    .child(crate::windmill::mark(px(24.0), None))
                     .child(
                         v_flex()
                             .flex_1()
