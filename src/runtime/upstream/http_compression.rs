@@ -162,8 +162,52 @@ impl UpstreamAccess {
                 std::time::SystemTime::now(),
             )?;
         }
-        self.send_official(reqwest::RequestBuilder::from_parts(client.clone(), request))
-            .await
+        // Start at the actual POST, not at serialization, OPTIONS or a
+        // previous rejected representation. The header wait consumes budget.
+        let started = tokio::time::Instant::now();
+        let mut response = self
+            .send_official(reqwest::RequestBuilder::from_parts(client.clone(), request))
+            .await?;
+        if !response.status().is_success() {
+            response
+                .extensions_mut()
+                .insert(JsonErrorDeadline(started + self.config.request_timeout));
+        }
+        Ok(response)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct JsonErrorDeadline(tokio::time::Instant);
+
+impl JsonErrorDeadline {
+    /// Error bodies from the idle-only client are ordinary bounded reads.
+    /// Preserve reqwest timeout classification for the existing failover policy.
+    pub(super) fn enforce(self, response: reqwest::Response) -> reqwest::Response {
+        use futures_util::StreamExt;
+        let response = axum::http::Response::<reqwest::Body>::from(response);
+        response
+            .map(|body| {
+                let mut stream = axum::body::Body::new(body).into_data_stream();
+                reqwest::Body::wrap_stream(async_stream::stream! {
+                    let deadline = tokio::time::sleep_until(self.0);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut deadline => {
+                                yield Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                                return;
+                            }
+                            chunk = stream.next() => match chunk {
+                                Some(chunk) => yield chunk.map_err(std::io::Error::other),
+                                None => return,
+                            }
+                        }
+                    }
+                })
+            })
+            .into()
     }
 }
 

@@ -880,6 +880,7 @@ fn event_needs_observation(data: &[u8], need_first_token: bool, need_model: bool
         || needles.reasoning.find(data).is_some()
         || needles.thinking.find(data).is_some()
         || needles.thought.find(data).is_some()
+        || super::super::responses::escaped_terminal_event(data)
     {
         return true;
     }

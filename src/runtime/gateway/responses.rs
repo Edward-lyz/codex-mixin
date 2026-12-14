@@ -62,8 +62,10 @@ where
                         // Some providers send only data: lines. Do not parse every
                         // delta (or image) just to find a possible terminal event.
                         let terminal_candidate = read_timeout.is_some() && (event_name == "error"
-                            || (event_name == "message" && ["response.completed", "response.incomplete", "response.failed", "\"error\""]
-                                .iter().any(|name| event.data.contains(name))));
+                            || (event_name == "message"
+                                && (["response.completed", "response.incomplete", "response.failed", "\"error\""]
+                                    .iter().any(|name| event.data.contains(name))
+                                    || escaped_terminal_event(event.data.as_bytes()))));
                         if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate
                         {
                             yield Ok(encode_raw_event(event_name, &event.data));
@@ -162,11 +164,29 @@ where
 }
 
 fn terminal_event(payload: &Value, event_name: &str) -> bool {
-    matches!(
+    is_terminal(
         payload
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or(event_name),
+    )
+}
+
+// Escaped JSON keys and values can hide a terminal type from byte scans.
+// Deserialize only the discriminator, never a second tree of deltas or images.
+pub(super) fn escaped_terminal_event(data: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct EventType<'a> {
+        #[serde(borrow, rename = "type")]
+        name: std::borrow::Cow<'a, str>,
+    }
+    memchr::memmem::find(data, br"\u").is_some()
+        && serde_json::from_slice::<EventType<'_>>(data).is_ok_and(|event| is_terminal(&event.name))
+}
+
+fn is_terminal(name: &str) -> bool {
+    matches!(
+        name,
         "response.completed" | "response.incomplete" | "response.failed" | "error"
     )
 }

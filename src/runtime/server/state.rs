@@ -36,6 +36,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Adapters request upstream SSE even for callers collecting a single JSON
+    /// reply. Scope that choice to this request, including retries and Fusion.
+    pub(super) fn with_downstream_streaming(mut self, streaming: bool) -> Self {
+        if !streaming {
+            Arc::make_mut(&mut self.upstream).use_total_response_deadline();
+            Arc::make_mut(&mut self.gateway).upstream = Arc::clone(&self.upstream);
+        }
+        self
+    }
+
     pub fn new(config: GatewayConfig) -> anyhow::Result<Self> {
         Self::with_env_lookup(config, |name| std::env::var(name).ok())
     }
