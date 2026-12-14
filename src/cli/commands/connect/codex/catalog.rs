@@ -35,7 +35,7 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
     let state = AppState::new(gateway_config.clone())?;
     // An explicit empty selection must clear the managed catalog too.
     let models = state.fetch_models().await?;
-    let mut template = if oauth_proxy {
+    let template = if oauth_proxy {
         let account_catalog = tokio::task::spawn_blocking(load_official_account_catalog).await??;
         load_official_catalog_for_sync(
             OFFICIAL_CATALOG_URL,
@@ -46,12 +46,6 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
     } else {
         None
     };
-    if let Some(template) = &mut template {
-        filter_official_catalog(
-            template,
-            default_official_selection(&gateway_config).as_deref(),
-        )?;
-    }
     let metadata = load_model_metadata_resolver().await?;
     let mut catalog = if oauth_proxy {
         codex_oauth_proxy_catalog(
@@ -70,6 +64,10 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         )
     };
     if oauth_proxy {
+        filter_official_catalog(
+            &mut catalog,
+            default_official_selection(&gateway_config).as_deref(),
+        )?;
         apply_default_account_model_visibility(
             &mut catalog,
             gateway_config
@@ -271,27 +269,9 @@ pub(in crate::cli) fn refresh_managed_codex_catalog_with_capabilities(
     )
 }
 
-pub(in crate::cli) fn refresh_managed_codex_catalog_from_official(
-    config_path: &Path,
-    official_catalog: &serde_json::Value,
-    supported_web_search_models: Option<&HashSet<String>>,
-    auto_review_slug: Option<&str>,
-    official_contexts: &BTreeMap<String, u64>,
-    default_openai_provider_id: Option<&str>,
-) -> anyhow::Result<bool> {
-    refresh_managed_codex_catalog_with_source(
-        config_path,
-        Some(official_catalog),
-        supported_web_search_models,
-        auto_review_slug,
-        Some(official_contexts),
-        default_openai_provider_id,
-    )
-}
-
 fn refresh_managed_codex_catalog_with_source(
     config_path: &Path,
-    official_catalog: Option<&serde_json::Value>,
+    official_source: Option<(&Value, Option<&[String]>)>,
     supported_web_search_models: Option<&HashSet<String>>,
     auto_review_slug: Option<&str>,
     official_contexts: Option<&BTreeMap<String, u64>>,
@@ -330,8 +310,11 @@ fn refresh_managed_codex_catalog_with_source(
     let catalog_path = managed_catalog_path(&doc, &config_path)?;
     let mut managed_catalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
     migrate_managed_model_metadata(&mut managed_catalog)?;
-    let mut refreshed = if oauth_proxy && let Some(official_catalog) = official_catalog {
-        refresh_managed_oauth_catalog(official_catalog, &managed_catalog)?
+    let mut refreshed = if oauth_proxy && let Some((official_catalog, selection)) = official_source
+    {
+        let mut catalog = refresh_managed_oauth_catalog(official_catalog, &managed_catalog)?;
+        filter_official_catalog(&mut catalog, selection)?;
+        catalog
     } else {
         managed_catalog
     };
@@ -420,19 +403,18 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
         apply_account_model_metadata(&mut official_catalog, &account_catalog)?;
     }
     let gateway_config = GatewayConfig::from_stored_config()?;
-    filter_official_catalog(
-        &mut official_catalog,
-        default_official_selection(&gateway_config).as_deref(),
-    )?;
     let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
     let stored_config = load_stored_config()?
         .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
-    refresh_managed_codex_catalog_from_official(
+    refresh_managed_codex_catalog_with_source(
         config_path,
-        &official_catalog,
+        Some((
+            &official_catalog,
+            default_official_selection(&gateway_config).as_deref(),
+        )),
         supported_web_search_models,
         auto_review_slug.as_deref(),
-        &stored_config.official_model_contexts,
+        Some(&stored_config.official_model_contexts),
         gateway_config
             .default_openai_provider()
             .map(|provider| provider.id.as_str()),
