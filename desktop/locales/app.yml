@@ -566,6 +566,21 @@ tray.tooltip_running:
 tray.tooltip_stopped:
   en: "Codex Mixin: stopped"
   zh-CN: "Codex Mixin：已停止"
+tray.pin:
+  en: "Show in menu bar or tray"
+  zh-CN: "在菜单栏或托盘显示"
+tray.unpin:
+  en: "Hide quota from menu bar or tray"
+  zh-CN: "取消显示额度"
+tray.unavailable:
+  en: "Quota unavailable"
+  zh-CN: "额度暂不可用"
+tray.pin_save_failed:
+  en: "Could not save the tray selection for next launch."
+  zh-CN: "无法保存额度选择，重启后将失效。"
+panel.refresh_quotas:
+  en: "Refresh quotas"
+  zh-CN: "刷新额度"
 connection.add_title:
   en: "Add Provider"
   zh-CN: "添加服务商"

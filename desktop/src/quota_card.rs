@@ -3,9 +3,12 @@
 //! panel (compact cards).
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
@@ -15,7 +18,8 @@ use rust_i18n::t;
 
 use crate::model::{Provider, QuotaEntry};
 use crate::pages::usage::compact_number;
-use crate::store::Snapshot;
+use crate::store::{Snapshot, Store};
+use crate::tr;
 use crate::widgets::provider_glyph_for;
 
 /// Display density of [`render_quota_card`].
@@ -228,7 +232,7 @@ fn mini_activity_bars(bars: &[MiniActivityBar], cx: &App) -> impl IntoElement {
         }))
 }
 
-fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
+pub(crate) fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
     match currency {
         Some("CNY") => format!("\u{00a5}{value:.2}"),
         Some("USD") => format!("${value:.2}"),
@@ -327,8 +331,13 @@ fn render_quota_row(
     if entry.is_percent_window()
         && let Some(remaining) = remaining_fraction
     {
-        let bar_color = status_color(remaining, pace, cx);
         let pct_color = percent_text_color(remaining, pace, cx);
+        // Only warnings need colour in the monochrome menu.
+        let bar_color = if compact {
+            pct_color
+        } else {
+            status_color(remaining, pace, cx)
+        };
         let mini = (!compact).then(|| pick_mini_bars(entry, series)).flatten();
         return h_flex()
             .items_end()
@@ -535,7 +544,51 @@ pub fn render_quota_card(
     let rows: Vec<AnyElement> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| render_quota_row(&provider.id, index, entry, density, series, cx))
+        .map(|(index, entry)| {
+            let row = render_quota_row(&provider.id, index, entry, density, series, cx);
+            let Some(quota_id) = entry.quota_id.as_ref().filter(|key| !key.is_empty()) else {
+                return row;
+            };
+            if !compact || entry.error.is_some() || entry.remaining.or(entry.used).is_none() {
+                return row;
+            }
+            let key = (provider.id.clone(), quota_id.clone());
+            let pinned = Store::global(cx).read(cx).pinned_quota.as_ref() == Some(&key);
+            let action = if pinned {
+                tr!("tray.unpin")
+            } else {
+                tr!("tray.pin")
+            };
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(row))
+                .child(
+                    Button::new(ElementId::Name(
+                        format!("pin-{}-{index}", provider.id).into(),
+                    ))
+                    .ghost()
+                    .xsmall()
+                    .selected(pinned)
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .accessibility_label(format!(
+                        "{action}: {} {}",
+                        provider.display_name, entry.label
+                    ))
+                    .tooltip(action)
+                    .on_click(move |_, _, cx| {
+                        Store::global(cx).update(cx, |store, cx| {
+                            store.pinned_quota = (!pinned).then(|| key.clone());
+                            store.pin_save_failed = false;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .into_any_element()
+        })
         .collect();
 
     let empty_note = (rows.is_empty() && snapshot_error.is_none() && !loading).then(|| {
@@ -553,12 +606,21 @@ pub fn render_quota_card(
     v_flex()
         .min_w_0()
         .gap(px(if compact { 8.0 } else { 12.0 }))
-        .p(px(if compact { 10.0 } else { 16.0 }))
-        .rounded(px(if compact { 10.0 } else { 12.0 }))
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.group_box)
-        .when(!compact, |card| card.shadow_xs())
+        .when(compact, |section| {
+            section
+                .px_1()
+                .pt_2()
+                .border_t_1()
+                .border_color(colors.border)
+        })
+        .when(!compact, |card| {
+            card.p_4()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.group_box)
+                .shadow_xs()
+        })
         .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
             "tnum".into(),
             1,

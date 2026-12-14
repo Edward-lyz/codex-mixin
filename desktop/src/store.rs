@@ -14,6 +14,7 @@ use crate::startup;
 use crate::updater::{APP_VERSION, is_newer};
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const GATEWAY_UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The latest successful value plus the failure of the most recent attempt.
@@ -108,6 +109,10 @@ pub struct Store {
     pub providers: Snapshot<ProviderList>,
     pub interface: Snapshot<Interface>,
     pub quotas: BTreeMap<String, Snapshot<Vec<QuotaEntry>>>,
+    /// Desktop preference only: CLI provider and quota IDs, never a cached balance.
+    pub(crate) pinned_quota: Option<(String, String)>,
+    pub(crate) pin_save_failed: bool,
+    last_pin_refresh: Option<Instant>,
     /// Running changes in start order, each with its label and latest
     /// progress line.
     running: Vec<(u64, SharedString, Option<SharedString>)>,
@@ -142,7 +147,24 @@ impl Store {
                 loop {
                     cx.background_executor().timer(STATUS_POLL_INTERVAL).await;
                     if this
-                        .update(cx, |store: &mut Store, cx| store.refresh_status(cx))
+                        .update(cx, |store: &mut Store, cx| {
+                            store.refresh_status(cx);
+                            // Reuse the status tick; panel and Usage reads also
+                            // reset this deadline, so they don't double the poll rate.
+                            if let Some((id, _)) = &store.pinned_quota
+                                && store
+                                    .last_pin_refresh
+                                    .is_none_or(|last| last.elapsed() >= QUOTA_REFRESH_INTERVAL)
+                            {
+                                if let Some(list) = &store.providers.value {
+                                    if list.providers.iter().any(|p| p.enabled && p.id == *id) {
+                                        store.refresh_quota(&id.clone(), cx);
+                                    }
+                                } else if !store.providers.loading {
+                                    store.refresh_providers(cx);
+                                }
+                            }
+                        })
                         .is_err()
                     {
                         break;
@@ -155,6 +177,9 @@ impl Store {
                 providers: Snapshot::default(),
                 interface: Snapshot::default(),
                 quotas: BTreeMap::new(),
+                pinned_quota: None,
+                pin_save_failed: false,
+                last_pin_refresh: None,
                 running: Vec::new(),
                 next_change: 0,
                 revision: 0,
@@ -379,6 +404,15 @@ impl Store {
                 if store.providers.finish(result) {
                     store.refresh_providers(cx);
                 }
+                if let Some((id, _)) = &store.pinned_quota
+                    && let Some(list) = &store.providers.value
+                {
+                    if !list.providers.iter().any(|p| p.enabled && p.id == *id) {
+                        store.last_pin_refresh = None;
+                    } else if store.last_pin_refresh.is_none() {
+                        store.refresh_quota(&id.clone(), cx);
+                    }
+                }
                 if changed {
                     cx.notify();
                 }
@@ -414,6 +448,13 @@ impl Store {
     }
 
     pub fn refresh_quota(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        if self
+            .pinned_quota
+            .as_ref()
+            .is_some_and(|(id, _)| id == provider_id)
+        {
+            self.last_pin_refresh = Some(Instant::now());
+        }
         let snapshot = self.quotas.entry(provider_id.to_owned()).or_default();
         // Quota reads are remote and slow; an in-flight one is not repeated.
         if snapshot.loading {

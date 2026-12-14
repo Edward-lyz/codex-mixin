@@ -29,7 +29,7 @@ use crate::model::{LocalUsageAgent, UsageSeriesBucket};
 use crate::quota_card::{
     MiniActivityBar, ProviderMiniSeries, ProviderSpendSummary, QuotaCardDensity, render_quota_card,
 };
-use crate::store::{Store, query};
+use crate::store::{QUOTA_REFRESH_INTERVAL, Store, query};
 use crate::theme;
 use crate::tr;
 use crate::widgets::{Segmented, help_tip, page_header, status_dot};
@@ -38,7 +38,6 @@ const RANGES: [u64; 4] = [1, 7, 30, 90];
 const SECONDS_PER_DAY: i64 = 86_400;
 const TRAFFIC_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const OVERVIEW_POLL_INTERVAL: Duration = Duration::from_secs(60);
-const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 fn range_series_window(days: u64) -> &'static str {
     match days {

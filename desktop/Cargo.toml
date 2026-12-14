@@ -21,6 +21,7 @@ path = "src/main.rs"
 gpui-kit = "0.12.0"
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 resvg = "0.46"
 rust-embed = { version = "8.7", features = ["include-exclude"] }
@@ -30,6 +31,7 @@ serde_json = "1.0"
 semver = "1.0"
 smol = "2"
 sys-locale = "0.3"
+tempfile = "3"
 # The KSNI backend talks D-Bus from its own thread on Linux, so it needs no
 # GTK event loop beside GPUI's.
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
@@ -44,7 +46,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSGeometry", "NSString", "NSUserDefaults", "NSUUID"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc2 = "0.6"
-tempfile = "3"
 
 # Build scripts run on the host; Windows packages are built on Windows.
 [target.'cfg(windows)'.dependencies]

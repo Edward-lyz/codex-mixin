@@ -1,8 +1,6 @@
 //! The status panel that drops from the tray icon: gateway switch, quota
 //! dashboard and quick actions.
 
-use std::time::Duration;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -11,11 +9,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds,
-    Context, ElementId, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
 };
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
@@ -182,7 +179,6 @@ pub struct StatusPanel {
     action_error: Option<SharedString>,
     authorizing_startup: bool,
     held_focus: bool,
-    open_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -196,7 +192,7 @@ impl StatusPanel {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let observe = cx.observe(&store, |_, store, cx| {
-            request_missing_quotas(&store, cx);
+            request_quotas(&store, false, cx);
             cx.notify();
         });
         // Clicking anywhere else dismisses the panel, like a menu.
@@ -218,16 +214,12 @@ impl StatusPanel {
                 });
             }
         });
-        store.update(cx, |store, cx| {
-            store.refresh_status(cx);
-            store.quotas.clear();
-        });
-        request_missing_quotas(&store, cx);
+        store.update(cx, Store::refresh_status);
+        request_quotas(&store, true, cx);
         Self {
             action_error: None,
             authorizing_startup: false,
             held_focus: window.is_window_active(),
-            open_seq: 0,
             _subscriptions: vec![observe, activation],
         }
     }
@@ -355,9 +347,9 @@ impl StatusPanel {
     }
 }
 
-/// Asks for the quota of every enabled provider that has none yet; the
-/// panel clears old quotas when it opens, so each opening reads fresh ones.
-fn request_missing_quotas(store: &gpui_kit::Entity<Store>, cx: &mut App) {
+/// Refresh on open or explicit request without clearing the pinned reading.
+/// Observations only fetch newly available providers.
+fn request_quotas(store: &gpui_kit::Entity<Store>, refresh: bool, cx: &mut App) {
     let missing: Vec<String> = store
         .read(cx)
         .providers
@@ -367,7 +359,8 @@ fn request_missing_quotas(store: &gpui_kit::Entity<Store>, cx: &mut App) {
             list.providers
                 .iter()
                 .filter(|provider| {
-                    provider.enabled && !store.read(cx).quotas.contains_key(&provider.id)
+                    provider.enabled
+                        && (refresh || !store.read(cx).quotas.contains_key(&provider.id))
                 })
                 .map(|provider| provider.id.clone())
                 .collect()
@@ -456,21 +449,16 @@ impl StatusPanel {
             .px_1()
             .pb_2()
             .border_b_1()
-            .border_color(colors.border.opacity(0.6))
+            .border_color(colors.border)
             .child(
                 h_flex()
                     .gap_2p5()
-                    .child(img("app/app-icon-128.png").size_8().flex_none())
+                    .child(Icon::new(IconName::SquareTerminal).size_5().flex_none())
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_semibold()
-                                    .child("Codex Mixin"),
-                            )
+                            .child(div().text_sm().font_semibold().child("Codex Mixin"))
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -481,6 +469,14 @@ impl StatusPanel {
                             ),
                     ),
             )
+            .when(store.pin_save_failed, |header| {
+                header.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child(t!("tray.pin_save_failed")),
+                )
+            })
             .when_some(detail, |header, detail| {
                 let is_error =
                     self.action_error.is_some() || store.service.error.is_some() || unresponsive;
@@ -534,8 +530,41 @@ impl StatusPanel {
                     .then_some((provider, snapshot))
             })
             .collect();
+        // Keep an escape hatch when a provider is disabled, fails or drops a
+        // quota window. The pin otherwise lives beside its numeric row.
+        let missing_pin = !store.providers.loading
+            && store.pinned_quota.as_ref().is_some_and(|(id, key)| {
+                !providers.iter().any(|(provider, snapshot)| {
+                    provider.id == *id
+                        && (snapshot.loading
+                            || (snapshot.error.is_none()
+                                && snapshot.value.iter().flatten().any(|entry| {
+                                    entry.quota_id.as_ref() == Some(key)
+                                        && entry.error.is_none()
+                                        && entry.remaining.or(entry.used).is_some()
+                                })))
+                })
+            });
+        let section = v_flex().gap_2().when(missing_pin, |section| {
+            section.child(
+                Button::new("clear-missing-pin")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PinOff)
+                    .label(tr!("tray.unavailable"))
+                    .tooltip(tr!("tray.unpin"))
+                    .accessibility_label(tr!("tray.unpin"))
+                    .on_click(|_, _, cx| {
+                        Store::global(cx).update(cx, |store, cx| {
+                            store.pinned_quota = None;
+                            store.pin_save_failed = false;
+                            cx.notify();
+                        });
+                    }),
+            )
+        });
         if providers.is_empty() {
-            return v_flex().child(
+            return section.child(
                 div()
                     .px_2()
                     .py_3()
@@ -565,10 +594,7 @@ impl StatusPanel {
             .text_xs()
             .font_medium()
             .when(all_active, |tab| {
-                tab.bg(colors.accent)
-                    .text_color(colors.foreground)
-                    .border_1()
-                    .border_color(colors.border.opacity(0.7))
+                tab.bg(colors.accent).text_color(colors.foreground)
             })
             .when(!all_active, |tab| {
                 tab.text_color(colors.muted_foreground)
@@ -583,8 +609,8 @@ impl StatusPanel {
         let provider_tabs = providers.iter().map(|(provider, snapshot)| {
             let active = chosen.as_deref() == Some(provider.id.as_str());
             let entries = snapshot.value.as_deref().unwrap_or_default();
-            let warning =
-                snapshot.error.is_some() || entries.iter().any(|entry| entry.is_warning());
+            let warning = snapshot.error.is_some()
+                || entries.iter().any(crate::model::QuotaEntry::is_warning);
             let id = provider.id.clone();
             let name = provider.display_name.clone();
             div()
@@ -597,11 +623,7 @@ impl StatusPanel {
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .when(active, |tab| {
-                    tab.bg(colors.accent)
-                        .border_1()
-                        .border_color(colors.border.opacity(0.7))
-                })
+                .when(active, |tab| tab.bg(colors.accent))
                 .when(!active, |tab| {
                     tab.hover(|style| style.bg(colors.accent.opacity(0.6)))
                 })
@@ -653,26 +675,10 @@ impl StatusPanel {
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .loading(any_loading)
+                    .tooltip(tr!("panel.refresh_quotas"))
+                    .accessibility_label(tr!("panel.refresh_quotas"))
                     .on_click(cx.listener(|_, _, _, cx| {
-                        let store = Store::global(cx);
-                        let ids: Vec<String> = store
-                            .read(cx)
-                            .providers
-                            .value
-                            .as_ref()
-                            .map(|list| {
-                                list.providers
-                                    .iter()
-                                    .filter(|provider| provider.enabled)
-                                    .map(|provider| provider.id.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        store.update(cx, |store, cx| {
-                            for id in &ids {
-                                store.refresh_quota(id, cx);
-                            }
-                        });
+                        request_quotas(&Store::global(cx), true, cx);
                     })),
             );
 
@@ -695,10 +701,9 @@ impl StatusPanel {
             })
             .collect();
 
-        v_flex()
-            .gap_2()
+        section
             .child(tab_row)
-            .child(v_flex().gap_2().children(cards))
+            .child(v_flex().gap_3().children(cards))
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -754,14 +759,14 @@ impl StatusPanel {
         v_flex()
             .pt_1()
             .border_t_1()
-            .border_color(colors.border.opacity(0.6))
+            .border_color(colors.border)
             .children(actions.into_iter().map(|(button, icon, label)| {
                 button
                     .ghost()
                     .small()
                     .w_full()
                     .h(px(30.0))
-                    .text_size(px(13.5))
+                    .text_sm()
                     .accessibility_label(label.clone())
                     .child(
                         h_flex()
@@ -777,33 +782,6 @@ impl StatusPanel {
 impl Render for StatusPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let reduce_motion = cx.reduce_motion();
-        let open_seq = self.open_seq;
-        let fly_in = |section: &'static str,
-                      delay_fraction: f32,
-                      offset_px: f32,
-                      grow: bool,
-                      child: AnyElement| {
-            if reduce_motion {
-                return child;
-            }
-            v_flex()
-                .w_full()
-                .when(grow, |el| el.flex_1().min_h_0())
-                .relative()
-                .child(child)
-                .with_animation(
-                    ElementId::Name(format!("panel-fly-in-{open_seq}-{section}").into()),
-                    Animation::new(Duration::from_millis(320))
-                        .with_easing(theme::curve(theme::ENTER_CURVE)),
-                    move |el, progress| {
-                        let t =
-                            ((progress - delay_fraction) / (1.0 - delay_fraction)).clamp(0.0, 1.0);
-                        el.opacity(t).top(px(-offset_px * (1.0 - t)))
-                    },
-                )
-                .into_any_element()
-        };
         let quotas = div().id("panel-quotas").overflow_y_scroll();
         #[cfg(target_os = "macos")]
         let quotas = quotas.flex_none().max_h(MAX_QUOTA_HEIGHT);
@@ -811,7 +789,7 @@ impl Render for StatusPanel {
         let quotas = quotas.flex_1().min_h_0();
         let content = v_flex()
             .w_full()
-            .when(!cfg!(target_os = "macos"), |panel| panel.h_full())
+            .when(!cfg!(target_os = "macos"), gpui_kit::Styled::h_full)
             .p_3()
             .gap_1()
             // Tabular figures keep percentages and reset times aligned.
@@ -824,30 +802,9 @@ impl Render for StatusPanel {
             .when(!cfg!(target_os = "macos"), |panel| {
                 panel.rounded_lg().border_1().border_color(colors.border)
             })
-            .child(fly_in(
-                "header",
-                0.0,
-                8.0,
-                false,
-                self.render_header(cx).into_any_element(),
-            ))
-            .child(fly_in(
-                "quotas",
-                0.14,
-                12.0,
-                !cfg!(target_os = "macos"),
-                quotas
-                    .py_2()
-                    .child(self.render_quotas(cx))
-                    .into_any_element(),
-            ))
-            .child(fly_in(
-                "actions",
-                0.28,
-                14.0,
-                false,
-                self.render_actions(cx).into_any_element(),
-            ));
+            .child(self.render_header(cx))
+            .child(quotas.py_2().child(self.render_quotas(cx)))
+            .child(self.render_actions(cx));
         let panel = div().size_full();
         #[cfg(target_os = "macos")]
         let panel = panel
