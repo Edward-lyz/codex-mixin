@@ -89,7 +89,7 @@ macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立
 
 ### 一键下载桌面端（推荐）
 
-点击对应平台与架构图标即可直接下载最新安装包（`v1.0.5`，完整文件与校验和见 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)）：
+点击对应平台与架构图标，直接下载最新正式版。完整文件与校验和见 [Releases](https://github.com/Edward-lyz/codex-mixin/releases/latest)。
 
 <table>
   <tr>
@@ -99,19 +99,19 @@ macOS、Windows、Linux 原生 GPUI 桌面控制台、内置 Web 面板与独立
   </tr>
   <tr>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-aarch64-apple-darwin.dmg"><img alt="下载 macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-x86_64-apple-darwin.dmg"><img alt="下载 macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-aarch64-apple-darwin.dmg"><img alt="下载 macOS Apple Silicon (ARM64)" src="https://img.shields.io/badge/macOS-ARM64-111111?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-x86_64-apple-darwin.dmg"><img alt="下载 macOS Intel (x64)" src="https://img.shields.io/badge/macOS-x64-555555?style=for-the-badge&logo=apple&logoColor=white"></a><br><br>
       <sub>Apple Silicon / Intel 安装镜像（<code>.dmg</code>）</sub>
     </td>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-x86_64-setup.exe"><img alt="下载 Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-aarch64-setup.exe"><img alt="下载 Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
-      <sub>安装包（<code>.exe</code>）· 便携版：<a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-x86_64.zip">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-windows-aarch64.zip">ARM64</a></sub>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-x86_64-setup.exe"><img alt="下载 Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-aarch64-setup.exe"><img alt="下载 Windows ARM64" src="https://img.shields.io/badge/Windows-ARM64-005A9E?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDBoMTEuMzc3djExLjM3Mkgwem0xMi42MjMgMEgyNHYxMS4zNzJIMTIuNjIzek0wIDEyLjYyM2gxMS4zNzdWMjRIMHptMTIuNjIzIDBIMjRWMjRIMTIuNjIzIi8%2BPC9zdmc%2B"></a><br><br>
+      <sub>安装包（<code>.exe</code>）· <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest">查看便携版 ZIP</a></sub>
     </td>
     <td align="center">
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-app-1.0.5-x86_64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux x64 桌面版" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
-      <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-app-1.0.5-aarch64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux ARM64 桌面版" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
-      <sub>解压运行 <code>./install.sh</code> · DEB：<a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-x86_64-unknown-linux-musl.deb">x64</a> / <a href="https://github.com/Edward-lyz/codex-mixin/releases/download/v1.0.5/codex-mixin-1.0.5-aarch64-unknown-linux-musl.deb">ARM64</a></sub>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-x86_64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux x64 桌面版" src="https://img.shields.io/badge/Linux-x64-E95420?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-aarch64-unknown-linux-gnu.tar.gz"><img alt="下载 Linux ARM64 桌面版" src="https://img.shields.io/badge/Linux-ARM64-C34113?style=for-the-badge&logo=linux&logoColor=white"></a><br><br>
+      <sub>解压运行 <code>./install.sh</code> · <a href="https://github.com/Edward-lyz/codex-mixin/releases/latest">查看 CLI 的 DEB 包</a></sub>
     </td>
   </tr>
 </table>

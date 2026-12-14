@@ -116,6 +116,22 @@ jobs:
           set -euo pipefail
           ./scripts/package-managers.sh "${{ needs.version.outputs.version }}" dist/release "$RUNNER_TEMP/pm"
           cp -R "$RUNNER_TEMP/pm/Formula" "$RUNNER_TEMP/pm/Casks" .
+      - name: Add stable names for GitHub latest desktop downloads
+        shell: bash
+        working-directory: dist/release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Keep the versioned files for updaters. Hash both names before publishing.
+          for arch in aarch64 x86_64; do
+            for file in "codex-mixin-$VERSION-$arch-apple-darwin.dmg" \
+                        "codex-mixin-$VERSION-windows-$arch-setup.exe" \
+                        "codex-mixin-app-$VERSION-$arch-unknown-linux-gnu.tar.gz"; do
+              test -s "$file" || { echo "Missing desktop installer: $file" >&2; exit 1; }
+              cp "$file" "${file/-"$VERSION"-/-}"
+            done
+          done
       - name: Write SHA256SUMS
         shell: bash
         run: |
