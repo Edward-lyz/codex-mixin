@@ -31,6 +31,8 @@ pub(super) async fn messages_body(
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
     let requested_model = requested_model.as_str();
+    let stream_requested = body_stream_requested(&body);
+    let state = state.with_downstream_streaming(stream_requested);
     let route = state.gateway.resolve_model_route(requested_model).await?;
     if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;
@@ -48,7 +50,7 @@ pub(super) async fn messages_body(
             &state,
             &headers,
             requested_model,
-            body_stream_requested(&body),
+            stream_requested,
             plan,
         )
         .await;
@@ -65,13 +67,8 @@ pub(super) async fn messages_body(
         let upstream =
             super::responses_http::stream_custom_responses(&state, &headers, responses_body, route)
                 .await?;
-        return anthropic_message_response(
-            upstream,
-            requested_model,
-            body_stream_requested(&body),
-            false,
-        )
-        .await;
+        return anthropic_message_response(upstream, requested_model, stream_requested, false)
+            .await;
     }
     let resolved = state
         .gateway
@@ -87,7 +84,6 @@ pub(super) async fn messages_body(
     let native_passthrough = native_protocol && native_passthrough_body(&body);
     let mut request = normalize_message_request(&body, upstream_model_id, native_protocol)?;
     let routing = stable_session_routing(&headers, &body)?;
-    let stream_requested = body_stream_requested(&body);
     let client_beta = client_anthropic_beta(&headers);
     if !native_protocol {
         let responses_body = crate::protocol::anthropic_compat::message_request_to_responses(

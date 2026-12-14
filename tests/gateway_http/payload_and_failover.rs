@@ -396,21 +396,137 @@ async fn timeout_request(upstream: Router, with_failover: bool) -> reqwest::Resp
         .unwrap()
 }
 
-#[tokio::test]
-async fn responses_timeout_allows_active_body_past_the_deadline() {
-    let upstream = Router::new().route("/v1/responses", post(|Json(_): Json<Value>| async {
+fn active_responses_upstream(delayed_headers: bool) -> Router {
+    Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| async move {
+        assert_eq!(body["stream"], true);
+        let heartbeats = if delayed_headers {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            4
+        } else {
+            6
+        };
         let stream = async_stream::stream! {
             yield Ok::<_, std::convert::Infallible>("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n");
             // Heartbeats are transport activity even without a complete model event.
-            for _ in 0..6 {
+            for _ in 0..heartbeats {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 yield Ok(": keepalive\n\n");
             }
             yield Ok("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"last\"}\n\n");
-            yield Ok("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
+            yield Ok("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_done\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n");
         };
         ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream))
+    }))
+}
+
+#[tokio::test]
+async fn responses_timeout_keeps_collected_adapters_on_the_total_deadline() {
+    let gateway =
+        spawn_gateway_with_config(timeout_config(active_responses_upstream(true), false).await)
+            .await;
+    let client = reqwest::Client::new();
+    let model = "DeepSeek-V4-Flash-custom";
+    let messages = json!([{"role":"user","content":"hello"}]);
+    let cases = [
+        (
+            "/v1/chat/completions",
+            json!({"model":model,"messages":messages,"stream":false}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model":model,"messages":messages,"max_tokens":16}),
+        ),
+        (
+            "/v1beta/models/DeepSeek-V4-Flash-custom:generateContent",
+            json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
+        ),
+    ];
+    let checks = cases.into_iter().map(|(path, body)| {
+        let send = client
+            .post(format!("{gateway}{path}"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .timeout(Duration::from_secs(10))
+            .send();
+        async move {
+            let response = send.await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+        }
+    });
+    // Unlike the adapters, direct custom Responses still requires stream=true.
+    let direct = async {
+        let mut request = responses_request();
+        request["stream"] = json!(false);
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    };
+    // A simultaneous WebSocket turn uses the same provider and no explicit
+    // stream field; the client's delivery mode must stay request-local.
+    let ws = async {
+        let mut request = format!("{}/v1/responses", gateway.replacen("http://", "ws://", 1))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        let mut body = responses_request();
+        body.as_object_mut().unwrap().remove("stream");
+        body["type"] = json!("response.create");
+        socket
+            .send(WsMessage::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frames =
+            tokio::time::timeout(WS_RESPONSE_TIMEOUT, websocket_response_frames(&mut socket))
+                .await
+                .unwrap();
+        assert!(
+            frames.last().unwrap().contains("response.completed"),
+            "{frames:?}"
+        );
+    };
+    tokio::join!(join_all(checks), ws, direct);
+}
+
+#[tokio::test]
+async fn responses_timeout_keeps_the_original_deadline_for_a_slow_error_body() {
+    let upstream = Router::new().route("/v1/responses", post(|Json(body): Json<Value>| async move {
+        if body["model"] == "panel-a" {
+            return ([(header::CONTENT_TYPE, "text/event-stream")],
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n").into_response();
+        }
+        // Both the header wait and the trickling body fit in one second
+        // separately. Only an absolute deadline cuts this attempt short.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>("{");
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                yield Ok(" ");
+            }
+            yield Ok("\"error\":\"too late\"}");
+        };
+        (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE,"application/json")], Body::from_stream(stream)).into_response()
     }));
+    let body = timeout_request(upstream, true).await.text().await.unwrap();
+    assert!(
+        body.contains("failed (timeout), answering with panel-a-custom"),
+        "{body}"
+    );
+    assert!(body.contains("event: response.completed"), "{body}");
+}
+
+#[tokio::test]
+async fn responses_timeout_allows_active_body_past_the_deadline() {
+    let upstream = active_responses_upstream(false);
     let body = timeout_request(upstream, false)
         .await
         .error_for_status()
@@ -462,7 +578,12 @@ async fn responses_timeout_bounds_idle_reads_and_never_replays_partial_output() 
 
 #[tokio::test]
 async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof() {
-    for status in ["completed", "incomplete", "failed"] {
+    for (status, escaped) in [
+        ("completed", false),
+        ("incomplete", false),
+        ("failed", false),
+        ("completed", true),
+    ] {
         let upstream = Router::new().route("/v1/responses", post(move |Json(_): Json<Value>| async move {
             let stream = async_stream::stream! {
                 let name = format!("response.{status}");
@@ -470,7 +591,11 @@ async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof()
                 if status == "failed" {
                     data["response"]["error"] = json!({"message": "fixture failure"});
                 }
-                let event = if status == "incomplete" { String::new() } else { format!("event: {name}\n") };
+                let event = if escaped || status == "incomplete" { String::new() } else { format!("event: {name}\n") };
+                let mut data = data.to_string();
+                if escaped {
+                    data = data.replace("response.completed", r"response\u002ecompleted");
+                }
                 yield Ok::<_, std::convert::Infallible>(format!("{event}data: {data}\n\n"));
                 std::future::pending::<()>().await;
             };

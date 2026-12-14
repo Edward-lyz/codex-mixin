@@ -63,7 +63,7 @@ pub(crate) struct ResponsesReadTimeout(pub(crate) std::time::Duration);
 pub(crate) struct UpstreamAccess {
     config: Arc<GatewayConfig>,
     client: Client,
-    responses_stream_client: Client,
+    responses_stream_client: Option<Client>,
     official_client: Client,
     official_ech: Arc<crate::ech::OfficialEch>,
     provider_ech: Arc<HashMap<String, crate::ech::OfficialEch>>,
@@ -126,7 +126,7 @@ impl UpstreamAccess {
         Ok(Self {
             config,
             client,
-            responses_stream_client,
+            responses_stream_client: Some(responses_stream_client),
             official_client,
             official_ech: Arc::new(crate::ech::OfficialEch::new(None, legacy_ech)),
             provider_ech: Arc::new(provider_ech),
@@ -271,6 +271,11 @@ impl UpstreamAccess {
             .await
     }
 
+    /// Collected replies retain the ordinary client's absolute deadline.
+    pub(crate) fn use_total_response_deadline(&mut self) {
+        self.responses_stream_client = None;
+    }
+
     async fn send_provider_json_once(
         &self,
         provider: &ProviderRuntime,
@@ -280,12 +285,14 @@ impl UpstreamAccess {
         headers: Option<&reqwest::header::HeaderMap>,
         body: Value,
     ) -> Result<(reqwest::Response, Value), GatewayError> {
-        let streaming = protocol == ProviderProtocol::OpenAiResponses
-            && body.get("stream").and_then(Value::as_bool) == Some(true)
-            && provider.definition().native_plugin_id.is_none()
-            && !crate::ech::is_official_url(&url);
-        let base = if streaming {
-            self.responses_stream_client.post(url)
+        let stream_client = self.responses_stream_client.as_ref().filter(|_| {
+            protocol == ProviderProtocol::OpenAiResponses
+                && body.get("stream").and_then(Value::as_bool) == Some(true)
+                && provider.definition().native_plugin_id.is_none()
+                && !crate::ech::is_official_url(&url)
+        });
+        let base = if let Some(client) = stream_client {
+            client.post(url)
         } else if provider.definition().native_plugin_id.is_some() {
             self.plugin_post(url, provider.id()).await?
         } else {
@@ -300,13 +307,19 @@ impl UpstreamAccess {
             .apply_session_affinity(authenticated, hash_key)
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let sent = self.send_json_retaining(request, body, None).await;
-        if !streaming {
+        if stream_client.is_none() {
             return sent;
         }
         let (mut response, body) = sent.map_err(|error| match error {
             GatewayError::Http(error) => GatewayError::Http(error.without_url()),
             other => other,
         })?;
+        if let Some(deadline) = response
+            .extensions_mut()
+            .remove::<http_compression::JsonErrorDeadline>()
+        {
+            return Ok((deadline.enforce(response), body));
+        }
         response
             .extensions_mut()
             .insert(ResponsesReadTimeout(self.config.request_timeout));
