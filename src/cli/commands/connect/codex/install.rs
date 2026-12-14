@@ -103,7 +103,7 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     } else {
         None
     };
-    let mut template = load_codex_install_template_online(
+    let template = load_codex_install_template_online(
         codex_oauth_proxy,
         &official_template_cache_path(),
         codex_mixin::catalog::official::OFFICIAL_CATALOG_URL,
@@ -111,12 +111,6 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
         account_catalog.as_ref(),
     )
     .await?;
-    if let Some(template) = &mut template {
-        filter_official_catalog(
-            template,
-            default_official_selection(&gateway_config).as_deref(),
-        )?;
-    }
     crate::cli::progress_step("Fetching available models");
     let models = state.fetch_models().await?;
     if models.is_empty() {
@@ -132,6 +126,10 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
             &metadata,
             None,
         );
+        filter_official_catalog(
+            &mut catalog,
+            default_official_selection(&gateway_config).as_deref(),
+        )?;
         apply_default_account_model_visibility(
             &mut catalog,
             gateway_config
@@ -169,7 +167,7 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
             Some(select_codex_oauth_proxy_model(
                 requested_model,
                 &models,
-                template.as_ref(),
+                Some(&catalog),
                 &doc,
             )?)
         } else {

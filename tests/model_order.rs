@@ -202,61 +202,179 @@ fn explicit_selection_and_context_updates_preserve_requested_order_mode() {
     }
 }
 
-#[test]
-fn custom_gpt_inherits_only_its_own_persistent_budget_on_sync() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+fn prepare_persistent(root: &Path) -> (std::path::PathBuf, Value) {
     let catalog = prepare(root, true);
     let path = root.join("config.json");
     let mut config = load_stored_config_from_path(&path).unwrap().unwrap();
     let provider = &mut config.providers[0];
-    provider.selected_models = vec!["gpt-6.3-astra".into(), "gpt-6.3-astra-other".into()];
+    provider.selected_models = [
+        "gpt-6.3-astra",
+        "gpt-6.3-astra-other",
+        "gpt-old-custom",
+        "gpt-off",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     provider.cached_models = provider
         .selected_models
         .iter()
         .map(|id| ProviderModel {
             id: id.clone(),
-            supports_thinking: Some(true),
+            supports_thinking: Some(id != "gpt-off"),
             supports_function_tools: Some(true),
             ..Default::default()
         })
         .collect();
     save_stored_config_to_path(&path, &config).unwrap();
-    let level = json!({"effort":"persistent","description":"Keep working"});
-    let budget = json!({"budget_seconds":86400,"refresh_interval_seconds":43200,
-        "instructions":"Keep working", "deadline_template":"Deadline: {deadline}"});
-    let template = root.join("official-template.json");
-    let mut official = json!({"models":[
-        {"slug":"gpt-6.3-astra", "supported_reasoning_levels":[level],
-         "model_messages":{"instructions_template":"native", "persistent_turn_budget":budget}},
-        {"slug":"gpt-5.4-mini", "model_messages":{"instructions_template":"generic"}}
-    ]});
-    for enabled in [true, false] {
-        if !enabled {
-            official["models"][0]["supported_reasoning_levels"] = json!([]);
+    let astra = json!({"slug":"gpt-6.3-astra", "visibility":"list",
+        "supported_reasoning_levels":[{"effort":"persistent","description":"Keep working"}],
+        "model_messages":{"instructions_template":"native", "persistent_instructions":"specific",
+            "persistent_turn_budget":{"budget_seconds":86400,"refresh_interval_seconds":43200,
+                "instructions":"Keep working", "deadline_template":"Deadline: {{ deadline }}"}}});
+    let generic = json!({"slug":"gpt-5.4-mini", "visibility":"list",
+        "model_messages":{"instructions_template":"generic", "persistent_instructions":"generic mode"}});
+    (catalog, json!({"models":[astra, generic]}))
+}
+
+fn sync_models(root: &Path, catalog: &Path, official: &Value) -> Vec<Value> {
+    fs::write(
+        root.join("official-template.json"),
+        serde_json::to_vec(official).unwrap(),
+    )
+    .unwrap();
+    let output = select(root, "test", &["--model-order=family"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    catalog_models(catalog)
+}
+
+fn assert_persistent(models: &[Value], upstream: &str, expected: Option<&Value>) {
+    let slug = format!("{upstream}-test");
+    let model = models.iter().find(|m| m["slug"] == slug).unwrap();
+    let levels = model["supported_reasoning_levels"].as_array().unwrap();
+    assert!(levels.iter().any(|l| l["effort"] == "ultra"));
+    assert_eq!(
+        levels.iter().find(|l| l["effort"] == "persistent"),
+        expected.map(|m| &m["supported_reasoning_levels"][0]),
+        "{slug}"
+    );
+    for key in ["persistent_turn_budget", "persistent_instructions"] {
+        assert_eq!(
+            model["model_messages"].get(key),
+            expected.and_then(|m| m["model_messages"].get(key)),
+            "{slug}: {key}"
+        );
+    }
+}
+
+#[test]
+fn custom_gpt_ignores_official_selection_for_persistent_capabilities() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (catalog, official) = prepare_persistent(root);
+    fs::write(
+        root.join("codex/auth.json"),
+        serde_json::to_vec(&json!({"tokens":{
+        "access_token":"fixture-token", "account_id":"fixture-account"}}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("official-models.json"),
+        serde_json::to_vec(&json!({
+        "codex_mixin_source":"https://chatgpt.com/backend-api/codex/models",
+        "codex_mixin_account_id":"fixture-account", "models":official["models"]}))
+        .unwrap(),
+    )
+    .unwrap();
+    sync_models(root, &catalog, &official);
+    for visible in [true, false, true] {
+        let mut args = vec!["--model=gpt-5.4-mini"];
+        if visible {
+            args.push("--model=gpt-6.3-astra");
         }
-        fs::write(&template, serde_json::to_vec(&official).unwrap()).unwrap();
-        let output = select(root, "test", &["--model-order=family"]);
+        let output = select(root, "official", &args);
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         let models = catalog_models(&catalog);
-        for slug in ["gpt-6.3-astra-test", "gpt-6.3-astra-other-test"] {
-            let model = models.iter().find(|m| m["slug"] == slug).unwrap();
-            let levels = model["supported_reasoning_levels"].as_array().unwrap();
-            let expected = enabled && slug == "gpt-6.3-astra-test";
-            assert_eq!(levels.contains(&level), expected, "{slug}");
-            assert!(levels.iter().any(|l| l["effort"] == "ultra"));
-            let messages = &model["model_messages"];
-            assert_eq!(messages["instructions_template"], "generic");
-            assert_eq!(
-                messages.get("persistent_turn_budget"),
-                expected.then_some(&budget)
-            );
-        }
+        assert_eq!(models.iter().any(|m| m["slug"] == "gpt-6.3-astra"), visible);
+        assert_persistent(&models, "gpt-6.3-astra", Some(&official["models"][0]));
     }
+}
+
+#[test]
+fn fixed_deadlines_preserve_missing_null_and_zero_refresh_intervals() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (catalog, mut official) = prepare_persistent(root);
+    for (interval, valid) in [
+        (None, true),
+        (Some(Value::Null), true),
+        (Some(json!(0)), true),
+        (Some(json!(u64::from(u32::MAX) + 1)), false),
+    ] {
+        let budget = &mut official["models"][0]["model_messages"]["persistent_turn_budget"];
+        budget
+            .as_object_mut()
+            .unwrap()
+            .remove("refresh_interval_seconds");
+        if let Some(value) = interval {
+            budget["refresh_interval_seconds"] = value;
+        }
+        let models = sync_models(root, &catalog, &official);
+        assert_persistent(
+            &models,
+            "gpt-6.3-astra",
+            valid.then_some(&official["models"][0]),
+        );
+    }
+}
+
+#[test]
+fn legacy_custom_entries_cannot_supply_persistent_capabilities() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (catalog, mut official) = prepare_persistent(root);
+    official["models"][0]["slug"] = json!("gpt-old-custom");
+    let models = sync_models(root, &catalog, &official);
+    assert_persistent(&models, "gpt-old-custom", None);
+}
+
+#[test]
+fn custom_gpt_inherits_only_its_own_persistent_messages_on_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (catalog, mut official) = prepare_persistent(root);
+    let mut disabled = official["models"][0].clone();
+    disabled["slug"] = json!("gpt-off");
+    official["models"].as_array_mut().unwrap().push(disabled);
+    for instructions in [Some("specific"), Some(""), None] {
+        let messages = official["models"][0]["model_messages"]
+            .as_object_mut()
+            .unwrap();
+        messages.remove("persistent_instructions");
+        if let Some(value) = instructions {
+            messages.insert("persistent_instructions".into(), json!(value));
+        }
+        let models = sync_models(root, &catalog, &official);
+        assert_persistent(&models, "gpt-6.3-astra", Some(&official["models"][0]));
+        assert_persistent(&models, "gpt-6.3-astra-other", None);
+        assert_persistent(&models, "gpt-off", None);
+        let custom = models
+            .iter()
+            .find(|m| m["slug"] == "gpt-6.3-astra-test")
+            .unwrap();
+        assert_eq!(custom["model_messages"]["instructions_template"], "generic");
+    }
+    official["models"][0]["supported_reasoning_levels"] = json!([]);
+    let models = sync_models(root, &catalog, &official);
+    assert_persistent(&models, "gpt-6.3-astra", None);
 }
 
 #[test]
