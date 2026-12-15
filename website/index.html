@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Codex Mixin｜Codex 与 Claude Code 的本地模型网关</title>
-  <meta name="description" content="在 Codex、Claude Code、agy、DSH 和 OpenCode 里切换模型。用 Codex Mixin 本地网关安排多模型评审、自动切换备用模型，管理长对话与用量。">
+  <meta name="description" content="Codex Mixin 是小而美的本地 AI 网关。在 Codex、Claude Code 和 OpenCode 中共用模型，按需融合多个模型，管理长对话与用量。切换并发数，查看同机内存实测。">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Codex Mixin｜Codex 与 Claude Code 的本地模型网关">
   <meta property="og:description" content="换个模型，不用换工具。在电脑上调度多个模型，自动切换备用线路，管理长对话与用量。">
@@ -16,14 +16,15 @@
   <link rel="alternate" hreflang="en" href="https://mixin.edwardlyz.top/en/">
   <link rel="alternate" hreflang="x-default" href="https://mixin.edwardlyz.top/">
   <link rel="icon" href="/assets/windmill.svg?v=3b2142ff" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css?v=16456f63">
+  <link rel="stylesheet" href="/style.css?v=5a6cf516">
   <script type="module" src="/download.js?v=3cfffd66"></script>
 </head>
 <body id="top">
   <header>
     <nav aria-label="主导航">
       <a class="brand" href="#top"><img src="/assets/windmill.svg?v=3b2142ff" alt="" width="32" height="32">Codex Mixin</a>
-      <a class="section-link" href="#fusion">多模型融合</a>
+      <a class="section-link" href="#highlights">产品亮点</a>
+      <a class="section-link" href="#memory">内存实测</a>
       <a class="section-link" href="#tour">产品演示</a>
       <a class="section-link" href="#start">快速上手</a>
       <a class="section-link" href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a>
@@ -38,10 +39,10 @@
         <h1 id="headline">换个模型，<br>不用换<span>工具<svg aria-hidden="true" viewBox="0 0 160 16" fill="none">
           <path d="M4 12 Q64 -1 156 6 Q97 6 37 14" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
         </svg></span>。</h1>
-        <p>让常用的编程助手共用一套模型。日常改动快速回答，复杂重构交给多个模型一起评审。Codex Mixin 在你的电脑上调度这一切。</p>
+        <p>小而美的本地 AI 网关。模型配一次，Codex、Claude Code 和 OpenCode 都能用。macOS 轻量模式下，网关空闲内存实测 <a class="text-link" href="#memory">3.6 MiB</a>。</p>
         <div class="actions">
           <a class="button" href="#downloads" data-download>下载 Codex Mixin</a>
-          <a class="button secondary" href="#tour">看看怎么用</a>
+          <a class="button secondary" href="#highlights">体验 8 个亮点</a>
         </div>
         <small><span data-platform>适用于 macOS、Windows 和 Linux</span> · <a class="text-link" href="#downloads">选择其他平台</a></small>
       </div>
@@ -58,40 +59,182 @@
         <li><img src="/assets/opencode.svg" alt="">OpenCode</li>
       </ul>
     </section>
-    <section id="fusion" aria-labelledby="fusion-title">
-      <div class="intro">
-        <h2 id="fusion-title">这次改动，<br>需要几个模型？</h2>
+    <section id="highlights" aria-label="产品亮点">
+      <article id="native">
         <div>
-          <p>在助手里选一次 <code>auto/fusion</code>。之后每轮对话，网关都会根据任务难度、工具调用和最近的报错，判断该直接回答、先打分，还是请其他模型复审。</p>
+          <h2>原生的 Codex 体验</h2>
+          <p>用订阅账号或 API Key 添加模型。打开「官方账号 + 自定义模型」，新模型就出现在原来的列表里。登录、对话、Dots 和语音都保留，跨服务商调用子代理也能处理加密内容。</p>
+          <a class="text-link" href="/guides/codex-desktop-custom-models/">在 Codex 里添加模型</a>
+        </div>
+        <fieldset>
+          <legend>试着切换 Codex 的接入方式</legend>
+          <input class="sr-only" type="radio" name="account" id="official"><label for="official">仅官方账号</label>
+          <input class="sr-only" type="radio" name="account" id="mixed" checked><label for="mixed">官方账号 + 自定义模型</label>
+          <div class="picker" aria-live="polite">
+            <strong><img src="/assets/codex.svg" alt="">Codex</strong><span>已登录 · 原会话</span>
+            <div>GPT-5 <span>官方</span></div>
+            <div class="custom">Claude Sonnet <span>自定义</span></div>
+            <div class="custom">auto/fusion <span>自定义</span></div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="memory">
+        <div>
+          <h2>极致的性能打磨</h2>
+          <p>把内存留给编辑器和编译器。桌面端退出后，Rust 网关继续在后台转发请求。</p>
+          <dl class="readings">
+            <div><dt>网关空闲</dt><dd>3.6 <span>MiB</span></dd></div>
+            <div><dt>保持一路流式连接</dt><dd>4.2 <span>MiB</span></dd></div>
+          </dl>
+          <small>Mixin 1.0.6 · Apple M2 · macOS 后台服务配置。仅测网关进程，取三次中位数。<a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/benchmarks/2026-12-15-gateway-memory.md">单项实测</a></small>
+        </div>
+        <fieldset>
+          <legend>Mixin 1.0.0 同机横评 · 切换并发请求数</legend>
+          <input class="sr-only" type="radio" name="load" id="idle"><label for="idle">空闲</label>
+          <input class="sr-only" type="radio" name="load" id="ten"><label for="ten">10 路</label>
+          <input class="sr-only" type="radio" name="load" id="twenty"><label for="twenty">20 路</label>
+          <input class="sr-only" type="radio" name="load" id="forty" checked><label for="forty">40 路</label>
+          <div class="chart" aria-live="polite">
+            <div><strong>Mixin 1.0.0</strong><span>6.6 MiB</span><span>10.2 MiB</span><span>15.3 MiB</span><span>24.8 MiB</span></div>
+            <div><strong>CC Switch 4.0.40</strong><span>30.2 MiB</span><span>140.2 MiB</span><span>299.0 MiB</span><span>382.4 MiB</span></div>
+            <div><strong>Magpie 0.1.4734</strong><span>100.3 MiB</span><span>273.7 MiB</span><span>312.1 MiB</span><span>549.7 MiB</span></div>
+            <p>相比另外两款，Mixin 少用 <span>78.1%–93.4%</span><span>92.7%–96.3%</span><span>94.9%–95.1%</span><span>93.5%–95.5%</span> 内存。</p>
+          </div>
+          <small>Apple M2 · 每路 100 万文本 token + 2 张 PNG。三款均用轻量模式，取三个 20 秒窗口均值的中位数。<a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md">横评原始数据</a></small>
+        </fieldset>
+      </article>
+      <article id="frameworks">
+        <div>
+          <h2>广泛的框架支持</h2>
+          <p>在一个地方管理 52 款编程助手。Claude Code、Claude 桌面版、ZCode、Pi 等 49 款可接入网关；Cursor CLI、Copilot CLI 和 Devin 可管理厂商原生模型。</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin#支持的-agent">查看全部助手和接入方式</a>
+        </div>
+        <fieldset class="commands">
+          <legend>选一个助手，查看接入命令</legend>
+          <input class="sr-only" type="radio" name="client" id="cli-codex" checked><label for="cli-codex"><img src="/assets/codex.svg" alt="">Codex</label>
+          <input class="sr-only" type="radio" name="client" id="cli-claude"><label for="cli-claude"><img src="/assets/claude.svg" alt="">Claude Code</label>
+          <input class="sr-only" type="radio" name="client" id="cli-dsh"><label for="cli-dsh"><img src="/assets/dsh.svg" alt="">DSH</label>
+          <input class="sr-only" type="radio" name="client" id="cli-opencode"><label for="cli-opencode"><img src="/assets/opencode.svg" alt="">OpenCode</label>
+          <div class="scenes" aria-live="polite">
+            <code>codex-mixin agent connect codex --mode official-account</code>
+            <code>codex-mixin agent connect claude</code>
+            <code>codex-mixin agent connect dsh</code>
+            <code>codex-mixin agent connect opencode</code>
+          </div>
+          <small>添加模型后运行。也可以直接在桌面端的「Agent」里打开接入开关。</small>
+        </fieldset>
+      </article>
+      <article id="history">
+        <div>
+          <h2>合理的上下文管理</h2>
+          <p>长对话里，早先定下的细节也能找回来。开启基于 Billion Context 的上下文引擎后，模型能把旧消息压成摘要，保留最近的原话，按需从归档取回细节。</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/context-engine.md">了解压缩和归档</a>
+        </div>
+        <fieldset>
+          <legend>一段长对话里，模型能看到什么？</legend>
+          <input class="sr-only" type="radio" name="history" id="original"><label for="original">原始消息</label>
+          <input class="sr-only" type="radio" name="history" id="summary" checked><label for="summary">压缩后</label>
+          <input class="sr-only" type="radio" name="history" id="recall"><label for="recall">取回原文</label>
+          <div class="thread" aria-live="polite">
+            <div class="scenes">
+              <p><b>早先的约定</b>导出文件命名为 report.csv。首行写列名，日期统一用 YYYY-MM-DD，金额保留两位小数。</p>
+              <p><b>摘要</b>已约定 CSV 文件名、表头、日期与金额格式。</p>
+              <p><b>从归档找回</b>首行写列名，日期统一用 <mark>YYYY-MM-DD</mark>，金额保留两位小数。</p>
+            </div>
+            <p><b>刚刚</b>按之前约定的日期格式加一列「付款日」。</p>
+          </div>
+        </fieldset>
+      </article>
+      <article id="fusion">
+        <div>
+          <h2>高级的模型融合</h2>
+          <p>建好名为 <code>fusion</code> 的路由，在助手里选一次 <code>auto/fusion</code>。每轮由网关判断该用几个模型，还能按时段切换模型，或在开始输出前自动切到备用线路。</p>
           <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/model-routing.md">了解调度规则</a>
         </div>
-      </div>
-      <div class="paths">
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M15 28Q74 24 158 28m-10-9 11 9-11 9"/>
-            <circle cx="16" cy="28" r="9"/><circle cx="85" cy="27" r="13"/>
-          </svg>
-          <h3>改一句提示，直接答</h3>
-          <p>改文案、解释代码这类小任务，交给一个模型直接输出，少等一轮评审。</p>
-        </article>
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M16 28Q69 23 159 28m-10-9 11 9-11 9M84 29q0 21 32 17t22-19"/>
-            <circle cx="16" cy="28" r="9"/><path class="node" d="m84 11 17 16-17 16-17-16Z"/>
-          </svg>
-          <h3>修一个报错，先打分</h3>
-          <p>快速模型先起草，裁判模型按标准打分。达标就返回，低分再交给更强的模型处理。</p>
-        </article>
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M16 28Q36 28 56 14T102 16Q121 30 159 28m-11-9 11 9-11 9M16 28Q35 27 56 41T102 40Q119 27 138 28"/>
-            <circle cx="16" cy="28" r="9"/><circle cx="79" cy="11" r="9"/><circle cx="79" cy="45" r="9"/>
-          </svg>
-          <h3>重构一个模块，并行复审</h3>
-          <p>主模型给出方案，多个模型同时检查遗漏和风险。有修改意见时，由主模型统一修订。</p>
-        </article>
-      </div>
+        <fieldset class="paths">
+          <legend>换个任务，看看可能的处理路径</legend>
+          <input class="sr-only" type="radio" name="task" id="copy"><label for="copy">改文案</label>
+          <input class="sr-only" type="radio" name="task" id="fix"><label for="fix">修报错</label>
+          <input class="sr-only" type="radio" name="task" id="refactor" checked><label for="refactor">重构模块</label>
+          <div class="scenes" aria-live="polite">
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M15 28Q74 24 158 28m-10-9 11 9-11 9"/>
+                <circle cx="16" cy="28" r="9"/><circle cx="85" cy="27" r="13"/>
+              </svg>
+              <h3>一个模型直接答</h3>
+              <p>改文案、解释代码这类小任务，交给一个模型直接输出，少等一轮评审。</p>
+            </div>
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M16 28Q69 23 159 28m-10-9 11 9-11 9M84 29q0 21 32 17t22-19"/>
+                <circle cx="16" cy="28" r="9"/><path class="node" d="m84 11 17 16-17 16-17-16Z"/>
+              </svg>
+              <h3>先打分，按需升级</h3>
+              <p>快速模型先起草，裁判模型按标准打分。达标就返回，低分再交给更强的模型处理。</p>
+            </div>
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M16 28Q36 28 56 14T102 16Q121 30 159 28m-11-9 11 9-11 9M16 28Q35 27 56 41T102 40Q119 27 138 28"/>
+                <circle cx="16" cy="28" r="9"/><circle cx="79" cy="11" r="9"/><circle cx="79" cy="45" r="9"/>
+              </svg>
+              <h3>多个模型并行复审</h3>
+              <p>主模型给出方案，多个模型同时检查遗漏和风险。有修改意见时，由主模型统一修订。</p>
+            </div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="requests">
+        <div>
+          <h2>实时的查看用量</h2>
+          <p>刚才那次重构，时间和钱花在了哪儿？打开「用量」，逐条查看实际调用的模型、耗时和预估费用。</p>
+          <a class="text-link" href="/assets/Usage.webp?v=85f7bbfb">查看用量界面</a>
+        </div>
+        <fieldset>
+          <legend>选一条请求查看明细 · 示例数据</legend>
+          <input class="sr-only" type="radio" name="request" id="draft" checked><label for="draft">起草方案</label>
+          <input class="sr-only" type="radio" name="request" id="review"><label for="review">检查边界</label>
+          <input class="sr-only" type="radio" name="request" id="revise"><label for="revise">修订代码</label>
+          <div class="receipt" aria-live="polite">
+            <div>模型<div class="scenes"><b>GPT-5</b><b>Claude Sonnet</b><b>GPT-5</b></div></div>
+            <div>耗时<div class="scenes"><b>4.8 s</b><b>2.1 s</b><b>6.3 s</b></div></div>
+            <div>预估费用<div class="scenes"><b>$0.028</b><b>$0.012</b><b>$0.041</b></div></div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="extensions">
+        <div>
+          <h2>原生的插件能力</h2>
+          <p>从插件市场安装，也可以加载本地开发的插件。以可逆脱敏为例：把邮箱换成占位符再发给模型，回复里的占位符到了本地再还原。</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/extension.md">开发本地插件</a>
+        </div>
+        <fieldset>
+          <legend>试试可逆脱敏 · 示例邮件</legend>
+          <input type="checkbox" id="redact" checked><label for="redact">启用邮箱脱敏</label>
+          <div class="thread" aria-live="polite">
+            <p><b>模型收到</b>收件人：<mark class="unmasked">lin@example.com</mark><mark class="masked">&lt;&lt;M:EMAIL:7c31a9b2&gt;&gt;</mark></p>
+            <p><b>本地显示</b>收件人：lin@example.com</p>
+          </div>
+        </fieldset>
+      </article>
+      <article id="quota">
+        <div>
+          <h2>高效的数字提醒</h2>
+          <p>选一个最关心的额度，点「在菜单栏或托盘显示」。剩余数字会自动刷新，不必打开控制台，重启后也记得你的选择。</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/RELEASE_NOTES.md#v106">查看 1.0.6 更新</a>
+        </div>
+        <fieldset>
+          <legend>把一个额度固定到菜单栏 · 示例数据</legend>
+          <input class="sr-only" type="radio" name="pin" id="short" checked><label for="short">5 小时额度</label>
+          <input class="sr-only" type="radio" name="pin" id="week"><label for="week">本周额度</label>
+          <input class="sr-only" type="radio" name="pin" id="unpin"><label for="unpin">不显示</label>
+          <div class="menubar" aria-live="polite">
+            <strong>Codex Mixin</strong><img src="/assets/windmill.svg" alt="">
+            <div class="scenes"><b>72%</b><b>38%</b></div>
+            <time>10:24</time>
+          </div>
+        </fieldset>
+      </article>
     </section>
     <section id="tour" aria-labelledby="tour-title">
       <h2 id="tour-title">打开控制台，<br class="mobile">看看它怎么工作。</h2>
@@ -141,15 +284,6 @@
         </figure>
       </fieldset>
     </section>
-    <section class="features" aria-labelledby="features-title">
-      <h2 id="features-title">让网关接手这些琐事。</h2>
-      <div>
-        <article><h3>不同接口，照样调用工具</h3><p>在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 四种协议之间转换请求与流式回复，传递工具调用和图片。</p></article>
-        <article><h3>主线路没响应，自动换一条</h3><p>给常用模型排好备用顺序。开始输出前遇到报错，或等了 30 秒仍无输出，网关就尝试下一个备用模型。</p></article>
-        <article><h3>按时段用不同的模型</h3><p>白天用快速模型做日常开发，晚上换适合长任务的模型。按本地时间设好路由，助手里始终选同一个名字。</p></article>
-        <article><h3>关掉窗口，继续工作</h3><p>轻量模式只保留后台网关。还能用 CLI 或 Web 面板管理相同的配置，默认仅监听本机，不收集使用统计。</p></article>
-      </div>
-    </section>
     <section class="split" id="start">
       <div>
         <h2>接入第一个模型</h2>
@@ -190,7 +324,7 @@
       <div>
         <details>
           <summary>我的请求会发到哪里？</summary>
-          <p>网关在你的电脑上运行，默认只监听本机地址。请求会按你的配置发给所选模型的服务商，Codex Mixin 不收集使用统计。</p>
+          <p>网关在你的电脑上运行，默认只监听本机地址。请求会按你的配置发给所选模型的服务商。Codex Mixin 默认不上报使用统计。</p>
         </details>
         <details>
           <summary>断开助手后，原来的配置还在吗？</summary>

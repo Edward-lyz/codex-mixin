@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Codex Mixin | Local model gateway for Codex and Claude Code</title>
-  <meta name="description" content="Use custom models in Codex, Claude Code and 50 other coding assistants. Route requests, switch to backups and track usage with one local gateway.">
+  <meta name="description" content="Share models across Codex, Claude Code and OpenCode with one lightweight local AI gateway. Try model routing, explore context management and compare memory use under load.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Codex Mixin | Local model gateway for Codex and Claude Code">
   <meta property="og:description" content="Keep your coding tools. Switch models, route requests and track usage with one local gateway.">
@@ -16,14 +16,15 @@
   <link rel="alternate" hreflang="en" href="https://mixin.edwardlyz.top/en/">
   <link rel="alternate" hreflang="x-default" href="https://mixin.edwardlyz.top/">
   <link rel="icon" href="/assets/windmill.svg?v=3b2142ff" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css?v=16456f63">
+  <link rel="stylesheet" href="/style.css?v=5a6cf516">
   <script type="module" src="/download.js?v=3cfffd66"></script>
 </head>
 <body id="top">
   <header>
     <nav aria-label="Main navigation">
       <a class="brand" href="#top"><img src="/assets/windmill.svg?v=3b2142ff" alt="" width="32" height="32">Codex Mixin</a>
-      <a class="section-link" href="#fusion">Fusion</a>
+      <a class="section-link" href="#highlights">Highlights</a>
+      <a class="section-link" href="#memory">Memory</a>
       <a class="section-link" href="#tour">Product tour</a>
       <a class="section-link" href="#start">Get started</a>
       <a class="section-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/README_en.md">Docs</a>
@@ -38,10 +39,10 @@
         <h1 id="headline">Switch models.<br>Keep your <span>tools<svg aria-hidden="true" viewBox="0 0 160 16" fill="none">
           <path d="M4 12 Q64 -1 156 6 Q97 6 37 14" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
         </svg></span>.</h1>
-        <p>Give your coding assistants the same choice of models. Get quick answers for small edits and a second opinion on tricky refactors. Codex Mixin routes each request from your computer.</p>
+        <p>A lightweight local AI gateway. Set up your models once for Codex, Claude Code and OpenCode. On macOS, we measured <a class="text-link" href="#memory">3.6 MiB</a> at idle in lightweight mode.</p>
         <div class="actions">
           <a class="button" href="#downloads" data-download>Download Codex Mixin</a>
-          <a class="button secondary" href="#tour">Take a tour</a>
+          <a class="button secondary" href="#highlights">Try 8 features</a>
         </div>
         <small><span data-platform>For macOS, Windows and Linux</span> · <a class="text-link" href="#downloads">All platforms</a></small>
       </div>
@@ -58,40 +59,182 @@
         <li><img src="/assets/opencode.svg" alt="">OpenCode</li>
       </ul>
     </section>
-    <section id="fusion" aria-labelledby="fusion-title">
-      <div class="intro">
-        <h2 id="fusion-title">How many models<br>does this change need?</h2>
+    <section id="highlights" aria-label="Product highlights">
+      <article id="native">
         <div>
-          <p>Pick <code>auto/fusion</code> in your assistant. Each turn, the gateway looks at the task, recent errors and tool calls to decide whether to answer directly, score a draft or ask for a review.</p>
+          <h2>The native Codex experience</h2>
+          <p>Add a model with a subscription or API key. It appears alongside your official models in Codex. Keep your login, conversations, Dots and voice. Even subagents from other providers can work with encrypted content.</p>
+          <a class="text-link" href="/guides/codex-desktop-custom-models/" hreflang="zh-CN">Add a model to Codex (Chinese)</a>
+        </div>
+        <fieldset>
+          <legend>Switch how Codex connects</legend>
+          <input class="sr-only" type="radio" name="account" id="official"><label for="official">Official only</label>
+          <input class="sr-only" type="radio" name="account" id="mixed" checked><label for="mixed">Official + custom models</label>
+          <div class="picker" aria-live="polite">
+            <strong><img src="/assets/codex.svg" alt="">Codex</strong><span>Signed in · Same chat</span>
+            <div>GPT-5 <span>Official</span></div>
+            <div class="custom">Claude Sonnet <span>Custom</span></div>
+            <div class="custom">auto/fusion <span>Custom</span></div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="memory">
+        <div>
+          <h2>Tuned for performance</h2>
+          <p>Leave more memory for your editor and compiler. The Rust gateway keeps forwarding requests after the desktop app exits.</p>
+          <dl class="readings">
+            <div><dt>Idle gateway</dt><dd>3.6 <span>MiB</span></dd></div>
+            <div><dt>One open stream</dt><dd>4.2 <span>MiB</span></dd></div>
+          </dl>
+          <small>Mixin 1.0.6 · Apple M2 · macOS background service settings. Gateway process only, median of three runs. <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/benchmarks/2026-12-15-gateway-memory.md">Gateway benchmark</a></small>
+        </div>
+        <fieldset>
+          <legend>Mixin 1.0.0 on the same Mac · Select concurrency</legend>
+          <input class="sr-only" type="radio" name="load" id="idle"><label for="idle">Idle</label>
+          <input class="sr-only" type="radio" name="load" id="ten"><label for="ten">10</label>
+          <input class="sr-only" type="radio" name="load" id="twenty"><label for="twenty">20</label>
+          <input class="sr-only" type="radio" name="load" id="forty" checked><label for="forty">40</label>
+          <div class="chart" aria-live="polite">
+            <div><strong>Mixin 1.0.0</strong><span>6.6 MiB</span><span>10.2 MiB</span><span>15.3 MiB</span><span>24.8 MiB</span></div>
+            <div><strong>CC Switch 4.0.40</strong><span>30.2 MiB</span><span>140.2 MiB</span><span>299.0 MiB</span><span>382.4 MiB</span></div>
+            <div><strong>Magpie 0.1.4734</strong><span>100.3 MiB</span><span>273.7 MiB</span><span>312.1 MiB</span><span>549.7 MiB</span></div>
+            <p>Mixin used <span>78.1%–93.4%</span><span>92.7%–96.3%</span><span>94.9%–95.1%</span><span>93.5%–95.5%</span> less memory than the other two.</p>
+          </div>
+          <small>Apple M2 · 1 million text tokens and 2 PNGs per request. All three in lightweight mode. Median of three 20-second averages. <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/benchmarks/2026-11-24-desktop-resource-repeat/README.md">Comparison data</a></small>
+        </fieldset>
+      </article>
+      <article id="frameworks">
+        <div>
+          <h2>Broad support for agent frameworks</h2>
+          <p>Manage 52 coding assistants in one place. Connect 49 to the gateway, including Claude Code, Claude Desktop, ZCode and Pi. Manage vendor models directly for Cursor CLI, Copilot CLI and Devin.</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/README_en.md#supported-agents">See all supported assistants</a>
+        </div>
+        <fieldset class="commands">
+          <legend>Pick an assistant to see its setup command</legend>
+          <input class="sr-only" type="radio" name="client" id="cli-codex" checked><label for="cli-codex"><img src="/assets/codex.svg" alt="">Codex</label>
+          <input class="sr-only" type="radio" name="client" id="cli-claude"><label for="cli-claude"><img src="/assets/claude.svg" alt="">Claude Code</label>
+          <input class="sr-only" type="radio" name="client" id="cli-dsh"><label for="cli-dsh"><img src="/assets/dsh.svg" alt="">DSH</label>
+          <input class="sr-only" type="radio" name="client" id="cli-opencode"><label for="cli-opencode"><img src="/assets/opencode.svg" alt="">OpenCode</label>
+          <div class="scenes" aria-live="polite">
+            <code>codex-mixin agent connect codex --mode official-account</code>
+            <code>codex-mixin agent connect claude</code>
+            <code>codex-mixin agent connect dsh</code>
+            <code>codex-mixin agent connect opencode</code>
+          </div>
+          <small>Run this after adding a model, or flip the switch in the desktop app’s Agents tab.</small>
+        </fieldset>
+      </article>
+      <article id="history">
+        <div>
+          <h2>Smarter context management</h2>
+          <p>Keep earlier decisions within reach, even in long chats. The context engine builds on Billion Context: models can summarize older messages, keep recent turns intact and retrieve details from the archive.</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/context-engine.md" hreflang="zh-CN">How the archive works (Chinese)</a>
+        </div>
+        <fieldset>
+          <legend>What does the model see in a long chat?</legend>
+          <input class="sr-only" type="radio" name="history" id="original"><label for="original">Original</label>
+          <input class="sr-only" type="radio" name="history" id="summary" checked><label for="summary">Summary</label>
+          <input class="sr-only" type="radio" name="history" id="recall"><label for="recall">Retrieve text</label>
+          <div class="thread" aria-live="polite">
+            <div class="scenes">
+              <p><b>Earlier</b>Export report.csv with a header row. Use YYYY-MM-DD for dates and two decimal places for amounts.</p>
+              <p><b>Summary</b>Agreed on the CSV name, headers, date and amount formats.</p>
+              <p><b>From the archive</b>Use <mark>YYYY-MM-DD</mark> for dates and two decimal places for amounts.</p>
+            </div>
+            <p><b>Just now</b>Add a Payment Date column using the format we agreed on.</p>
+          </div>
+        </fieldset>
+      </article>
+      <article id="fusion">
+        <div>
+          <h2>Advanced model fusion</h2>
+          <p>Name a route <code>fusion</code>, then select <code>auto/fusion</code> in your assistant. The gateway decides how many models to use each turn. It can switch models on a schedule or try a backup before output starts.</p>
           <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/model-routing.md" hreflang="zh-CN">Routing rules (Chinese)</a>
         </div>
-      </div>
-      <div class="paths">
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M15 28Q74 24 158 28m-10-9 11 9-11 9"/>
-            <circle cx="16" cy="28" r="9"/><circle cx="85" cy="27" r="13"/>
-          </svg>
-          <h3>Reword a tooltip</h3>
-          <p>A single model handles a copy edit or explains a line of code. You get the answer without waiting for a review.</p>
-        </article>
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M16 28Q69 23 159 28m-10-9 11 9-11 9M84 29q0 21 32 17t22-19"/>
-            <circle cx="16" cy="28" r="9"/><path class="node" d="m84 11 17 16-17 16-17-16Z"/>
-          </svg>
-          <h3>Fix a failing build</h3>
-          <p>A fast model drafts a fix. A second model scores it and passes the task to a stronger model if the fix falls short.</p>
-        </article>
-        <article>
-          <svg viewBox="0 0 176 56" aria-hidden="true">
-            <path d="M16 28Q36 28 56 14T102 16Q121 30 159 28m-11-9 11 9-11 9M16 28Q35 27 56 41T102 40Q119 27 138 28"/>
-            <circle cx="16" cy="28" r="9"/><circle cx="79" cy="11" r="9"/><circle cx="79" cy="45" r="9"/>
-          </svg>
-          <h3>Refactor a module</h3>
-          <p>Several models check a proposed change for risks in parallel. The lead model revises its answer using their feedback.</p>
-        </article>
-      </div>
+        <fieldset class="paths">
+          <legend>Pick a task to see a possible route</legend>
+          <input class="sr-only" type="radio" name="task" id="copy"><label for="copy">Edit copy</label>
+          <input class="sr-only" type="radio" name="task" id="fix"><label for="fix">Fix a build</label>
+          <input class="sr-only" type="radio" name="task" id="refactor" checked><label for="refactor">Refactor</label>
+          <div class="scenes" aria-live="polite">
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M15 28Q74 24 158 28m-10-9 11 9-11 9"/>
+                <circle cx="16" cy="28" r="9"/><circle cx="85" cy="27" r="13"/>
+              </svg>
+              <h3>One model answers</h3>
+              <p>A single model handles a copy edit or explains a line of code. You get the answer without waiting for a review.</p>
+            </div>
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M16 28Q69 23 159 28m-10-9 11 9-11 9M84 29q0 21 32 17t22-19"/>
+                <circle cx="16" cy="28" r="9"/><path class="node" d="m84 11 17 16-17 16-17-16Z"/>
+              </svg>
+              <h3>Score the draft first</h3>
+              <p>A fast model drafts a fix. A second model scores it and passes the task to a stronger model if the fix falls short.</p>
+            </div>
+            <div>
+              <svg viewBox="0 0 176 56" aria-hidden="true">
+                <path d="M16 28Q36 28 56 14T102 16Q121 30 159 28m-11-9 11 9-11 9M16 28Q35 27 56 41T102 40Q119 27 138 28"/>
+                <circle cx="16" cy="28" r="9"/><circle cx="79" cy="11" r="9"/><circle cx="79" cy="45" r="9"/>
+              </svg>
+              <h3>Review in parallel</h3>
+              <p>Several models check a proposed change for risks in parallel. The lead model revises its answer using their feedback.</p>
+            </div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="requests">
+        <div>
+          <h2>Real-time usage tracking</h2>
+          <p>How much did that refactor cost? Open Usage to see which model handled each request, how long it took and what it likely cost.</p>
+          <a class="text-link" href="/assets/Usage.webp?v=85f7bbfb">See the Usage screen</a>
+        </div>
+        <fieldset>
+          <legend>Inspect a request · Sample data</legend>
+          <input class="sr-only" type="radio" name="request" id="draft" checked><label for="draft">Draft</label>
+          <input class="sr-only" type="radio" name="request" id="review"><label for="review">Review</label>
+          <input class="sr-only" type="radio" name="request" id="revise"><label for="revise">Revise</label>
+          <div class="receipt" aria-live="polite">
+            <div>Model<div class="scenes"><b>GPT-5</b><b>Claude Sonnet</b><b>GPT-5</b></div></div>
+            <div>Duration<div class="scenes"><b>4.8 s</b><b>2.1 s</b><b>6.3 s</b></div></div>
+            <div>Estimated cost<div class="scenes"><b>$0.028</b><b>$0.012</b><b>$0.041</b></div></div>
+          </div>
+        </fieldset>
+      </article>
+      <article id="extensions">
+        <div>
+          <h2>Native plugin support</h2>
+          <p>Install plugins from the marketplace or load your own locally. Try reversible redaction: a placeholder replaces the email address before the model sees it. The plugin restores the address in the reply on your device.</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/docs/extension.md" hreflang="zh-CN">Build a local plugin (Chinese)</a>
+        </div>
+        <fieldset>
+          <legend>Try reversible redaction · Sample email</legend>
+          <input type="checkbox" id="redact" checked><label for="redact">Mask the email address</label>
+          <div class="thread" aria-live="polite">
+            <p><b>Sent to the model</b>To: <mark class="unmasked">lin@example.com</mark><mark class="masked">&lt;&lt;M:EMAIL:7c31a9b2&gt;&gt;</mark></p>
+            <p><b>Shown locally</b>To: lin@example.com</p>
+          </div>
+        </fieldset>
+      </article>
+      <article id="quota">
+        <div>
+          <h2>Quotas at a glance</h2>
+          <p>Choose “Show in menu bar or tray” on the quota you care about. See what’s left without opening the console. The number refreshes automatically and your choice survives a restart.</p>
+          <a class="text-link" href="https://github.com/Edward-lyz/codex-mixin/blob/main/RELEASE_NOTES.md#v106-2">What’s new in 1.0.6</a>
+        </div>
+        <fieldset>
+          <legend>Pin a quota to the menu bar · Sample data</legend>
+          <input class="sr-only" type="radio" name="pin" id="short" checked><label for="short">5 hours</label>
+          <input class="sr-only" type="radio" name="pin" id="week"><label for="week">Weekly</label>
+          <input class="sr-only" type="radio" name="pin" id="unpin"><label for="unpin">Hide</label>
+          <div class="menubar" aria-live="polite">
+            <strong>Codex Mixin</strong><img src="/assets/windmill.svg" alt="">
+            <div class="scenes"><b>72%</b><b>38%</b></div>
+            <time>10:24</time>
+          </div>
+        </fieldset>
+      </article>
     </section>
     <section id="tour" aria-labelledby="tour-title">
       <h2 id="tour-title">Inside the desktop app</h2>
@@ -142,15 +285,6 @@
         </figure>
       </fieldset>
     </section>
-    <section class="features" aria-labelledby="features-title">
-      <h2 id="features-title">What the gateway handles</h2>
-      <div>
-        <article><h3>Translate between APIs</h3><p>Convert requests and streamed responses across OpenAI Responses, Chat Completions, Anthropic Messages and Gemini, including tool calls and images.</p></article>
-        <article><h3>Try a backup model</h3><p>Set a fallback order. If a request fails before output starts or the model stays silent for 30 seconds, the gateway tries the next model.</p></article>
-        <article><h3>Schedule model changes</h3><p>Use a fast model during the day and switch to a different one for overnight jobs. The name in your assistant stays the same.</p></article>
-        <article><h3>Keep working with the app closed</h3><p>Run just the gateway in the background. The CLI and web console share the same settings as the desktop app.</p></article>
-      </div>
-    </section>
     <section class="split" id="start">
       <div>
         <h2>Connect your first model</h2>
@@ -191,7 +325,7 @@
       <div>
         <details>
           <summary>Where do my requests go?</summary>
-          <p>The gateway runs on your computer and listens on localhost by default. It forwards requests to the providers you select. Codex Mixin does not collect usage telemetry.</p>
+          <p>The gateway runs on your computer and listens on localhost by default. It forwards requests to the providers you select. Codex Mixin does not send usage telemetry by default.</p>
         </details>
         <details>
           <summary>Can I go back to my original settings?</summary>
