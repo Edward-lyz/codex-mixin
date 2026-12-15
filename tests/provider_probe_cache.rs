@@ -32,7 +32,31 @@ fn refresh_reuses_probe_results() {
     for case in ["supported", "indeterminate"] {
         let directory = tempfile::tempdir().unwrap();
         let metadata_path = directory.path().join("metadata.json");
-        std::fs::write(&metadata_path, "{}").unwrap();
+        // A relay publishes the same outlier under multiple aliases. Its
+        // preferred catalog rank must not override independent providers.
+        std::fs::write(
+            &metadata_path,
+            serde_json::to_vec(&json!({
+                "openrouter":{"models":{
+                    (MODEL_ID):{"limit":{"context":1000000,"output":524288}},
+                    "vendor/probe-cache-regression-model":{"limit":{"context":1000000,"output":524288}},
+                    "another/probe-cache-regression-model":{"limit":{"context":1000000,"output":524288}}
+                }},
+                "first-source":{"models":{
+                    (MODEL_ID):{"limit":{"context":1000000,"output":262144}},
+                    "probe-cache-regression-model-fast":{"limit":{"context":1000000,"output":524288}}
+                }},
+                "second-source":{"models":{
+                    "vendor/Probe-Cache-Regression-Model":{"limit":{"context":1000000,"output":if case == "supported" {262144} else {0}}}
+                }},
+                "conflicting-source":{"models":{
+                    (MODEL_ID):{"limit":{"context":1000000,"output":524288}},
+                    "vendor/probe-cache-regression-model":{"limit":{"context":1000000,"output":128000}}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "refresh_reuses_probe_results", "--nocapture"])
             .env(CHILD_CASE_ENV, case)
@@ -123,6 +147,19 @@ async fn check_repeated_refresh(case: &str) {
         cumulative_requests.push(completions.load(Ordering::SeqCst));
     }
     let expected_requests = PROVIDER_IDS.len() * if successful_baseline { 6 } else { 1 };
+    let stored = codex_mixin::config::load_stored_config_from_path(&config_path)
+        .unwrap()
+        .unwrap();
+    for id in PROVIDER_IDS {
+        let provider = stored.providers.iter().find(|p| p.id == id).unwrap();
+        let model = provider
+            .cached_models
+            .iter()
+            .find(|m| m.id == MODEL_ID)
+            .unwrap();
+        assert_eq!(model.max_output_tokens, Some(262_144));
+        assert_eq!(model.context_window, Some(1_000_000));
+    }
     assert_eq!(
         cumulative_requests,
         vec![expected_requests; REFRESH_ROUNDS],
