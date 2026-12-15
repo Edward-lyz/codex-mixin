@@ -135,9 +135,9 @@ pub(in crate::cli) fn managed_catalog_settings(
     let provider_id = codex_mixin::clients::codex::managed_provider_id(&doc)?;
     let provider = doc
         .get("model_providers")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .ok_or_else(|| {
             anyhow::anyhow!("managed Codex config has no {provider_id} provider table")
         })?;
@@ -317,9 +317,9 @@ fn refresh_managed_codex_catalog_with_source(
     let provider_id = codex_mixin::clients::codex::managed_provider_id(&doc)?;
     let provider = doc
         .get("model_providers")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .ok_or_else(|| {
             anyhow::anyhow!("managed Codex config has no {provider_id} provider table")
         })?;
@@ -368,7 +368,7 @@ fn remove_unavailable_default_model(doc: &mut DocumentMut, catalog: &serde_json:
 
 fn managed_oauth_proxy_mode(
     provider_id: &str,
-    provider: &toml_edit::Table,
+    provider: &dyn toml_edit::TableLike,
 ) -> anyhow::Result<bool> {
     if provider_id == codex_mixin::clients::codex::CUSTOM_ONLY_PROVIDER {
         return Ok(false);

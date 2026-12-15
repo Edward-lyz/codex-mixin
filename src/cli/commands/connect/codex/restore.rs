@@ -59,7 +59,10 @@ pub(in crate::cli) fn integration_status(
 ) -> anyhow::Result<codex_mixin::clients::IntegrationStatus> {
     let mut status = codex_mixin::application::agents::integration_status("codex", config, None)?;
     match ManagedCodexRestore::load(config) {
-        Ok(Some(record)) if status.state != "managed" => {
+        Ok(Some(_)) if status.state == "error" => {
+            status.detail = "Codex settings conflict with the managed configuration. Recovery data is available.";
+        }
+        Ok(Some(record)) if status.state == "unmanaged" => {
             status.state = "drift";
             status.mode = Some(if record.codex_oauth_proxy {
                 "codex_oauth_proxy"
@@ -211,8 +214,11 @@ impl ManagedCodexRestore {
                 managed_catalog_path(&document, &paths.config)? == paths.catalog,
                 "managed Codex catalog differs from the requested catalog path"
             );
-            codex_mixin::clients::codex::managed_provider_id(&document)?
-                == codex_mixin::CODEX_MIXIN_PROVIDER
+            // The old override must be identified before applying today's
+            // reserved-id checks to the unmodified recovery snapshot.
+            legacy_openai_proxy(&paths.config, raw, &document)?.is_some()
+                || codex_mixin::clients::codex::managed_provider_id(&document)?
+                    == codex_mixin::CODEX_MIXIN_PROVIDER
         } else {
             !fake
         };
@@ -262,6 +268,76 @@ fn validate_paths(config: &Path, catalog: &Path) -> anyhow::Result<()> {
         "Codex config, auth, catalog and Mixin recovery paths must be distinct"
     );
     Ok(())
+}
+
+// Early OAuth installs used the built-in id. Neither a loopback URL nor a
+// managed file alone proves ownership of a user's provider. Require the exact
+// old writer shape AND a pre-install restore point. Return the original
+// user table (or Item::None for a provider created entirely by Mixin).
+pub(super) fn legacy_openai_proxy(
+    config: &Path,
+    raw: &str,
+    document: &toml_edit::DocumentMut,
+) -> anyhow::Result<Option<toml_edit::Item>> {
+    let Some(table) = document
+        .get("model_providers")
+        .and_then(|providers| providers.get("openai"))
+        .and_then(toml_edit::Item::as_table)
+    else {
+        return Ok(None);
+    };
+    if !raw.starts_with(codex_mixin::clients::codex::MANAGED_HEADER_PREFIX)
+        || document
+            .get("model_provider")
+            .is_some_and(|v| v.as_str() != Some("openai"))
+        || table.get("name").and_then(toml_edit::Item::as_str) != Some("OpenAI")
+        || table.get("wire_api").and_then(toml_edit::Item::as_str) != Some("responses")
+        || table
+            .get("requires_openai_auth")
+            .and_then(toml_edit::Item::as_bool)
+            != Some(true)
+        || table
+            .get("supports_websockets")
+            .and_then(toml_edit::Item::as_bool)
+            != Some(true)
+        || !table
+            .get("base_url")
+            .and_then(toml_edit::Item::as_str)
+            .and_then(|v| url::Url::parse(v).ok())
+            .is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && match url.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        Some(url::Host::Domain("localhost")) => true,
+                        _ => false,
+                    }
+            })
+    {
+        return Ok(None);
+    }
+    let Some(original) = legacy_original(config)? else {
+        return Ok(None);
+    };
+    let original = std::str::from_utf8(original.as_deref().unwrap_or_default())?
+        .parse::<toml_edit::DocumentMut>()?;
+    let previous = original
+        .get("model_providers")
+        .and_then(|p| p.get("openai"));
+    // The original writer reused the user's table. Never drop a new or
+    // edited key just because the five Mixin fields still match.
+    for (key, item) in table {
+        if !matches!(
+            key,
+            "name" | "wire_api" | "requires_openai_auth" | "supports_websockets" | "base_url"
+        ) && !previous
+            .and_then(|p| p.get(key))
+            .is_some_and(|v| v.to_string() == item.to_string())
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(previous.cloned().unwrap_or_default()))
 }
 
 fn legacy_original(path: &Path) -> anyhow::Result<Option<Option<Vec<u8>>>> {
