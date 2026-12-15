@@ -8,10 +8,12 @@ if [[ $# -lt 1 ]]; then
   echo "usage: sign_update.sh <archive>..." >&2
   exit 2
 fi
-# Ed25519 signing needs OpenSSL 3 (`pkeyutl -rawin`); macOS's LibreSSL lacks it.
+# OpenSSL 3 and 4 support Ed25519 via pkeyutl -rawin; macOS LibreSSL does not.
 OPENSSL="${OPENSSL:-openssl}"
-if ! "$OPENSSL" version | grep -q '^OpenSSL 3'; then
-  echo "sign_update.sh needs OpenSSL 3; set OPENSSL to its path" >&2
+openssl_version="$("$OPENSSL" version)"
+printf 'Signing with %s\n' "$openssl_version"
+if [[ ! "$openssl_version" =~ ^OpenSSL\ [34]\. ]]; then
+  echo "sign_update.sh needs OpenSSL 3 or 4; set OPENSSL to its path" >&2
   exit 1
 fi
 if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
