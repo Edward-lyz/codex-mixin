@@ -11,7 +11,8 @@ use codex_mixin::catalog::official::{
     OFFICIAL_CATALOG_TIMEOUT, OFFICIAL_CATALOG_URL, fetch_catalog, validate_catalog,
 };
 use codex_mixin::catalog::official_models::{
-    OFFICIAL_ACCOUNT_CATALOG_URL, catalog_for_current_account, is_official_account_catalog,
+    OFFICIAL_ACCOUNT_CATALOG_URL, catalog_for_current_account, is_managed_catalog_model,
+    is_official_account_catalog,
 };
 pub(in crate::cli) use codex_mixin::catalog::official_models::{
     apply_account_model_metadata, official_models_cache_path, official_template_cache_path,
@@ -132,6 +133,11 @@ pub(in crate::cli) fn filter_official_catalog(
         .get_mut("models")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| anyhow::anyhow!("official Codex catalog has no models array"))?;
+    // Only native entries follow account selection and priority. Provider aliases
+    // have already consulted the full template and retain their own order.
+    let custom: Vec<_> = models
+        .extract_if(.., |model| is_managed_catalog_model(model))
+        .collect();
     if let Some(selected_models) = selected_models {
         let positions = selected_models
             .iter()
@@ -162,6 +168,7 @@ pub(in crate::cli) fn filter_official_catalog(
     for (index, model) in models.iter_mut().enumerate() {
         model["priority"] = serde_json::json!(index);
     }
+    models.extend(custom);
     Ok(())
 }
 

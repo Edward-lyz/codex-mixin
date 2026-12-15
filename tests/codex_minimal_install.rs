@@ -11,8 +11,14 @@ async fn install_needs_only_config() {
     for (mode, recovery) in ["--custom-only", "--codex-oauth-proxy"]
         .into_iter()
         .flat_map(|mode| {
-            ["normal", "missing-config", "missing-home", "auth-conflict"]
-                .map(|recovery| (mode, recovery))
+            [
+                "normal",
+                "legacy",
+                "missing-config",
+                "missing-home",
+                "auth-conflict",
+            ]
+            .map(|recovery| (mode, recovery))
         })
     {
         let directory = tempfile::tempdir().unwrap();
@@ -20,7 +26,11 @@ async fn install_needs_only_config() {
         let home = root.join("codex");
         fs::create_dir_all(&home).unwrap();
         let config = home.join("config.toml");
-        let original = "# User settings\npersonality = 'precise'\nopenai_base_url = 'https://original.example/v1'\n[model_providers.existing]\nbase_url = 'https://example.test'\n";
+        let original = if recovery == "normal" {
+            "personality = 'pragmatic'\nmodel_providers = { existing = { name = 'mine', base_url = 'https://example.test' }, openai = { wire_api = 'responses', supports_websockets = false, model_catalog_url = 'https://chatgpt.com/models' } }\n"
+        } else {
+            "# User settings\npersonality = 'pragmatic'\nopenai_base_url = 'https://original.example/v1'\n[model_providers.existing]\nname = 'mine'\nbase_url = 'https://example.test'\n"
+        };
         fs::write(&config, original).unwrap();
         let original_auth = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"original-fixture-key"}"#;
         fs::write(home.join("auth.json"), original_auth).unwrap();
@@ -54,6 +64,63 @@ async fn install_needs_only_config() {
             },
         )
         .unwrap();
+        if recovery == "normal" {
+            for conflict in [
+                "[model_providers.openai]\nbase_url = 'https://example.test'\n",
+                "[model_providers.openai]\nmodel_catalog_url = 'https://chatgpt.com.example.test/models'\n",
+            ] {
+                fs::write(&config, conflict).unwrap();
+                let rejected = common::tokio_cli(root)
+                    .args(["--no-tui", "connect", "codex", mode, "--set-default"])
+                    .env("CODEX_CLI_PATH", &unavailable_cli)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(!rejected.status.success(), "reserved override was accepted");
+                assert!(
+                    String::from_utf8_lossy(&rejected.stderr).contains("model_providers.openai")
+                );
+                assert_eq!(fs::read_to_string(&config).unwrap(), conflict);
+                assert_eq!(fs::read_to_string(&catalog_path).unwrap(), original_catalog);
+                assert_eq!(
+                    fs::read_to_string(home.join("auth.json")).unwrap(),
+                    original_auth
+                );
+            }
+            fs::write(&config, original).unwrap();
+        }
+        if recovery == "legacy" {
+            let headers = "http_headers = { user = 'keep' }\n";
+            fs::write(
+                home.join("config.toml.codex-mixin.backup"),
+                format!("{original}[model_providers.openai]\n{headers}"),
+            )
+            .unwrap();
+            fs::write(&config, format!(
+                "# codex-mixin managed config.\nmodel_catalog_json = 'model-catalogs/mixin-models.json'\n\
+                {original}[model_providers.openai]\n{headers}name = 'OpenAI'\nbase_url = 'http://127.0.0.1:8787/v1'\n\
+                wire_api = 'responses'\nrequires_openai_auth = true\nsupports_websockets = true\n"
+            )).unwrap();
+            fs::remove_file(&catalog_path).unwrap();
+            let snapshot = home.join("config.toml.codex-mixin.backup");
+            let saved = fs::read_to_string(&snapshot).unwrap();
+            let current = fs::read_to_string(&config).unwrap();
+            fs::write(
+                &snapshot,
+                format!("{saved}model_catalog_url = 'https://chatgpt.com/removed'\n"),
+            )
+            .unwrap();
+            let rejected = common::tokio_cli(root)
+                .args(["--no-tui", "connect", "codex", mode, "--set-default"])
+                .env("CODEX_CLI_PATH", &unavailable_cli)
+                .output()
+                .await
+                .unwrap();
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("reconcile removed fields"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), current);
+            fs::write(&snapshot, saved).unwrap();
+        }
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             common::tokio_cli(root)
@@ -67,7 +134,18 @@ async fn install_needs_only_config() {
                 ])
                 .arg(&config)
                 .args(["--base-url", "http://127.0.0.1:8787/v1"])
-                .env("CODEX_CLI_PATH", &unavailable_cli)
+                .env(
+                    "CODEX_CLI_PATH",
+                    if recovery == "legacy" {
+                        // Opt into native validation with a known CLI; never
+                        // pick an arbitrary version from the test host's PATH.
+                        std::env::var_os("CODEX_CLI_PATH")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| unavailable_cli.clone())
+                    } else {
+                        unavailable_cli.clone()
+                    },
+                )
                 .env(
                     "CODEX_GATEWAY_MODEL_METADATA_URL",
                     "http://127.0.0.1:9/models.json",
@@ -88,19 +166,37 @@ async fn install_needs_only_config() {
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
-        assert_eq!(document["personality"].as_str(), Some("precise"));
+        assert_eq!(document["personality"].as_str(), Some("pragmatic"));
         assert_eq!(
             document["model_providers"]["existing"]["base_url"].as_str(),
             Some("https://example.test")
         );
         assert_eq!(document["model"].as_str(), Some("test-model-static"));
+        if recovery == "legacy" {
+            assert!(document["model_providers"].get("openai").is_none());
+            assert_eq!(
+                document["model_providers"]["openai-custom"]["name"].as_str(),
+                Some("openai-custom")
+            );
+            assert_eq!(
+                document["model_providers"]["openai-custom"]["http_headers"]["user"].as_str(),
+                Some("keep")
+            );
+        }
         if mode == "--codex-oauth-proxy" {
             assert_eq!(document["model_provider"].as_str(), Some("openai"));
             assert_eq!(
                 document["openai_base_url"].as_str(),
                 Some("http://127.0.0.1:8787/v1")
             );
-            assert!(document["model_providers"].get("openai").is_none());
+            if recovery == "normal" {
+                assert_eq!(
+                    document["model_providers"]["openai"]["wire_api"].as_str(),
+                    Some("responses")
+                );
+            } else {
+                assert!(document["model_providers"].get("openai").is_none());
+            }
         } else {
             assert!(document.get("openai_base_url").is_none());
         }

@@ -136,6 +136,54 @@ impl MetadataResolver {
             .map(|entry| &entry.metadata)
     }
 
+    // Only cross-provider gap filling needs a vote. A fuzzy family match
+    // (e.g. a faster sibling) is not evidence about this model's ceiling.
+    fn output_consensus(&self, model: &str) -> Option<u64> {
+        let model = model.trim();
+        let bare = model.rsplit('/').next()?;
+        // Exact names and bare names must share this token. The relay's
+        // namespace need not itself occur anywhere in models.dev.
+        let token = bare
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|s| !s.is_empty())?;
+        let candidates = self.token_index.get(token.to_ascii_lowercase().as_str())?;
+        let mut votes = HashMap::new();
+        for &index in candidates {
+            let metadata = &self.entries[index].metadata;
+            let Some(output) = metadata.max_output_tokens.filter(|&n| n > 0) else {
+                continue;
+            };
+            let Some((provider, id)) = metadata_source_key(metadata).split_once('/') else {
+                continue;
+            };
+            // A bare id can match a qualified id in either direction, but
+            // never join two distinct explicit namespaces.
+            if !id.eq_ignore_ascii_case(model)
+                && !id.eq_ignore_ascii_case(bare)
+                && !id
+                    .rsplit_once('/')
+                    .is_some_and(|(_, bare)| bare.eq_ignore_ascii_case(model))
+            {
+                continue;
+            }
+            // Conflicting aliases from one provider abstain rather than
+            // counting that provider twice or depending on catalog order.
+            let vote = votes.entry(provider).or_insert(Some(output));
+            if *vote != Some(output) {
+                *vote = None;
+            }
+        }
+        let mut counts = HashMap::new();
+        for output in votes.into_values().flatten() {
+            *counts.entry(output).or_insert(0usize) += 1;
+        }
+        // On a tie prefer the smaller modal ceiling, never a lower outlier.
+        counts
+            .into_iter()
+            .max_by_key(|&(output, count)| (count, std::cmp::Reverse(output)))
+            .map(|(output, _)| output)
+    }
+
     fn best_match(&self, query_variants: &[TokenList]) -> Option<&MetadataEntry> {
         let mut candidates = vec![false; self.entries.len()];
         for query in query_variants {
@@ -492,7 +540,17 @@ pub(crate) fn fill_model_gaps_with_resolver(
             model.context_window = Some(metadata.context_window);
         }
         if model.max_output_tokens.is_none() {
-            model.max_output_tokens = metadata.max_output_tokens;
+            model.max_output_tokens = std::iter::once(model.id.as_str())
+                .chain(model.aliases.iter().map(String::as_str))
+                .find_map(|id| resolver.output_consensus(id))
+                .or(metadata.max_output_tokens)
+                .filter(|&output| output > 0)
+                .map(|output| {
+                    model
+                        .context_window
+                        .filter(|&n| n > 0)
+                        .map_or(output, |context| output.min(context))
+                });
         }
         if model.supports_image.is_none() {
             model.supports_image = metadata.supports_image;

@@ -103,7 +103,7 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     } else {
         None
     };
-    let mut template = load_codex_install_template_online(
+    let template = load_codex_install_template_online(
         codex_oauth_proxy,
         &official_template_cache_path(),
         codex_mixin::catalog::official::OFFICIAL_CATALOG_URL,
@@ -111,12 +111,6 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
         account_catalog.as_ref(),
     )
     .await?;
-    if let Some(template) = &mut template {
-        filter_official_catalog(
-            template,
-            default_official_selection(&gateway_config).as_deref(),
-        )?;
-    }
     crate::cli::progress_step("Fetching available models");
     let models = state.fetch_models().await?;
     if models.is_empty() {
@@ -132,6 +126,10 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
             &metadata,
             None,
         );
+        filter_official_catalog(
+            &mut catalog,
+            default_official_selection(&gateway_config).as_deref(),
+        )?;
         apply_default_account_model_visibility(
             &mut catalog,
             gateway_config
@@ -156,20 +154,51 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     let gateway_base_url =
         normalize_base_url(base_url.unwrap_or_else(|| format!("http://{gateway_bind}/v1")))?;
     let provider_id = codex_mixin::clients::codex::provider_id(codex_oauth_proxy);
-    let _config_lock = ManagedConfigLock::acquire(&paths.config)?;
+    let config_path = paths.config.clone();
+    let _config_lock =
+        tokio::task::spawn_blocking(move || ManagedConfigLock::acquire(&config_path)).await??;
     let raw_config = read_managed_config_for_install(&paths.config)?;
     let mut doc = if raw_config.trim().is_empty() {
         DocumentMut::new()
     } else {
         raw_config.parse::<DocumentMut>()?
     };
+    if let Some(mut previous) =
+        super::restore::legacy_openai_proxy(&paths.config, &raw_config, &doc)?
+    {
+        let providers = doc["model_providers"]
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid legacy provider table"))?;
+        providers.remove("openai");
+        if let Some(table) = previous.as_table_like_mut() {
+            if table.iter().all(|(key, _)| key == "model_catalog_url") {
+                providers.insert("openai", previous);
+            } else {
+                // Use Codex's suggested non-reserved name, never replace an
+                // existing user provider or activate old credentials.
+                anyhow::ensure!(
+                    !providers.contains_key("openai-custom"),
+                    "openai-custom is already in use; reconcile the legacy provider before reconnecting"
+                );
+                // Codex validates names even for inactive custom providers.
+                if table
+                    .get("name")
+                    .is_none_or(|name| name.as_str().is_some_and(|s| s.trim().is_empty()))
+                {
+                    table.insert("name", toml_edit::value("openai-custom"));
+                }
+                providers.insert("openai-custom", previous);
+            }
+        }
+        crate::cli::progress_step("Migrating the legacy Mixin OpenAI override");
+    }
     let should_set_default = set_default || requested_model.is_some();
     let selected_model = if codex_oauth_proxy {
         if should_set_default {
             Some(select_codex_oauth_proxy_model(
                 requested_model,
                 &models,
-                template.as_ref(),
+                Some(&catalog),
                 &doc,
             )?)
         } else {
@@ -190,21 +219,26 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
         codex_oauth_proxy,
     )?;
     let serialized_config = codex_mixin::clients::codex::serialize(&doc);
-    serialized_config.parse::<DocumentMut>()?;
+    codex_mixin::clients::codex::managed_provider_id(&serialized_config.parse::<DocumentMut>()?)?;
     crate::cli::progress_step("Writing Codex config and model catalog");
-    crate::cli::commands::connect::codex::restore::install(
-        &paths,
-        &raw_config,
-        &serialized_catalog,
-        serialized_config.as_bytes(),
-        codex_oauth_proxy,
-        clears_switch_state,
-        || {
-            fs::read_to_string(&paths.config)?.parse::<DocumentMut>()?;
-            let written_catalog = serde_json::from_slice(&fs::read(&paths.catalog)?)?;
-            codex_mixin::catalog::official::validate_catalog(&written_catalog)
-        },
-    )?;
+    let paths = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let _lock = _config_lock;
+        super::restore::install(
+            &paths,
+            &raw_config,
+            &serialized_catalog,
+            serialized_config.as_bytes(),
+            codex_oauth_proxy,
+            clears_switch_state,
+            || {
+                let written_catalog = serde_json::from_slice(&fs::read(&paths.catalog)?)?;
+                codex_mixin::catalog::official::validate_catalog(&written_catalog)?;
+                validate_codex_install(&paths.config)
+            },
+        )?;
+        Ok(paths)
+    })
+    .await??;
     println!("codex config updated: {}", paths.config.display());
     println!(
         "codex config backup: {}",

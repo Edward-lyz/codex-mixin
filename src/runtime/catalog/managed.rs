@@ -66,7 +66,12 @@ pub fn refresh_managed_oauth_catalog(
             .unwrap_or(&slug)
             .to_owned();
         let advertised_support = model.get(SUPPORTS_THINKING_MARKER).and_then(Value::as_bool);
-        apply_model_reasoning_capabilities(&mut model, &reasoning_model_id, advertised_support);
+        apply_model_reasoning_capabilities(
+            &mut model,
+            &reasoning_model_id,
+            advertised_support,
+            Some(official_catalog),
+        );
         let supports_search_tool = if crate::protocol::gemini::is_gemini_model(&reasoning_model_id)
         {
             true
@@ -178,11 +183,73 @@ pub(super) fn enable_fast_service_tier(model: &mut Value) {
     }]);
 }
 
+// Keep the selectable level, turn budget and mode instructions from one source.
+struct PersistentCapability<'a> {
+    level: &'a Value,
+    budget: &'a Value,
+    instructions: Option<&'a Value>,
+}
+
+fn persistent_capability<'a>(
+    catalog: &'a Value,
+    model_id: &str,
+) -> Option<PersistentCapability<'a>> {
+    let official = catalog.get("models")?.as_array()?.iter().find(|model| {
+        model["slug"].as_str() == Some(model_id)
+            && !super::official_models::is_managed_catalog_model(model)
+    })?;
+    let level = official
+        .get("supported_reasoning_levels")?
+        .as_array()?
+        .iter()
+        .find(|level| level["effort"] == "persistent" && level["description"].is_string())?;
+    let messages = official.get("model_messages")?;
+    let budget = messages.get("persistent_turn_budget")?;
+    // Missing, null and zero all mean a fixed deadline in Codex.
+    if !budget["refresh_interval_seconds"].is_null() {
+        u32::try_from(budget["refresh_interval_seconds"].as_u64()?).ok()?;
+    }
+    if u32::try_from(budget["budget_seconds"].as_u64()?).ok()? == 0
+        || budget["instructions"].as_str()?.trim().is_empty()
+        || budget["deadline_template"].as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    let instructions = messages.get("persistent_instructions");
+    if instructions.is_some_and(|v| !v.is_string() && !v.is_null()) {
+        return None;
+    }
+    Some(PersistentCapability {
+        level,
+        budget,
+        instructions,
+    })
+}
+
 pub(super) fn apply_model_reasoning_capabilities(
     model: &mut Value,
     model_id: &str,
     advertised_support: Option<bool>,
+    catalog: Option<&Value>,
 ) {
+    if let Some(messages) = model
+        .get_mut("model_messages")
+        .and_then(Value::as_object_mut)
+    {
+        messages.remove("persistent_turn_budget");
+        messages.remove("persistent_instructions");
+    }
+    let persistent = catalog
+        .filter(|_| advertised_support != Some(false) && is_gpt_model(model_id))
+        .and_then(|catalog| persistent_capability(catalog, model_id));
+    if let Some(capability) = &persistent {
+        ensure_instruction_fields(model);
+        let messages = &mut model["model_messages"];
+        messages["persistent_turn_budget"] = capability.budget.clone();
+        if let Some(instructions) = capability.instructions {
+            messages["persistent_instructions"] = instructions.clone();
+        }
+    }
     let model = model
         .as_object_mut()
         .expect("Codex catalog model must be an object");
@@ -208,6 +275,7 @@ pub(super) fn apply_model_reasoning_capabilities(
                         "description": level.description,
                     })
                 })
+                .chain(persistent.map(|capability| capability.level.clone()))
                 .collect(),
         ),
     );

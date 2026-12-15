@@ -143,6 +143,52 @@ pub(in crate::cli) fn default_codex_config_path() -> PathBuf {
     codex_home_path().join("config.toml")
 }
 
+pub(super) fn validate_codex_install(config: &Path) -> anyhow::Result<()> {
+    use codex_mixin::platform::{self, agent_cli};
+    // Same bound as the local version probe; never leave the install
+    // transaction waiting indefinitely for a broken CLI launcher.
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let document = fs::read_to_string(config)?.parse::<DocumentMut>()?;
+    codex_mixin::clients::codex::managed_provider_id(&document)?;
+    let Some(home) = config.parent() else {
+        anyhow::bail!("Codex config has no parent");
+    };
+    // Codex always loads CODEX_HOME/config.toml, never a custom file name.
+    if config != home.join("config.toml") {
+        return Ok(());
+    }
+    let candidates = match std::env::var_os("CODEX_CLI_PATH") {
+        Some(path) => vec![PathBuf::from(path)],
+        None => platform::codex_cli_candidates()
+            .into_iter()
+            .chain(agent_cli::find_command("codex"))
+            .collect(),
+    };
+    let Some(program) = candidates.into_iter().find(|path| {
+        path.is_absolute()
+            && path.is_file()
+            && agent_cli::probe_version_output(path, PROBE_TIMEOUT)
+                .is_ok_and(|version| version.lines().any(|line| line.starts_with("codex-cli ")))
+    }) else {
+        crate::cli::progress_step("Codex CLI unavailable; checked local provider settings only");
+        return Ok(());
+    };
+    // Unlike --version, features list loads the configuration and catalog
+    // without starting a conversation or sending inference requests.
+    let mut command = platform::launcher_command(&program);
+    command
+        .current_dir(home)
+        .env("CODEX_HOME", home)
+        .args(["features", "list"]);
+    platform::isolate_process_group(&mut command);
+    // CLI parse errors can echo credentials from the offending TOML line.
+    agent_cli::run_command(command, PROBE_TIMEOUT, "Codex configuration validation")
+        .map_err(|_| anyhow::anyhow!(
+            "Codex could not load the managed configuration; check `codex features list` with the same CODEX_HOME"
+        ))?;
+    Ok(())
+}
+
 pub(in crate::cli) fn codex_home_path() -> PathBuf {
     std::env::var("CODEX_HOME")
         .map(PathBuf::from)
@@ -191,15 +237,15 @@ pub(in crate::cli) fn sync_managed_codex_gateway_base_url(
     }
     let provider = doc
         .get_mut("model_providers")
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
         .and_then(|providers| providers.get_mut(provider_id.as_str()))
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
         .ok_or_else(|| {
             anyhow::anyhow!("managed Codex config has no {provider_id} provider table")
         })?;
     let base_url = format!("http://{}/v1", codex_mixin::config::client_address(bind));
     if provider.get("base_url").and_then(Item::as_str) != Some(base_url.as_str()) {
-        provider["base_url"] = value(&base_url);
+        provider.insert("base_url", value(&base_url));
         changed = true;
     }
     let official = provider_id == codex_mixin::CODEX_MIXIN_PROVIDER

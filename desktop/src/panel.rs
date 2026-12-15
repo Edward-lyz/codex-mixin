@@ -52,6 +52,9 @@ struct PanelWindow {
 
 impl Global for PanelWindow {}
 
+struct OpeningPanel(bool);
+impl Global for OpeningPanel {}
+
 /// Drops the panel global if the status panel window closed outside `close` or
 /// `close_window`, so the retained native `NSWindow` handle is never leaked.
 pub(crate) fn cleanup_closed(cx: &mut App) {
@@ -82,6 +85,11 @@ impl Global for SelectedProvider {}
 
 /// Opens the panel under `anchor`, or closes it when it is already open.
 pub fn toggle(anchor: Option<Point<Pixels>>, cx: &mut App) {
+    if cx.has_global::<OpeningPanel>() {
+        let opening = cx.global_mut::<OpeningPanel>();
+        opening.0 = !opening.0;
+        return;
+    }
     let origin = anchor.map_or_else(
         || point(px(0.0), px(0.0)),
         |anchor| {
@@ -125,41 +133,52 @@ pub fn toggle(anchor: Option<Point<Pixels>>, cx: &mut App) {
     );
     #[cfg(target_os = "macos")]
     let window_title = title.clone();
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+    cx.set_global(OpeningPanel(true));
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         #[cfg(target_os = "macos")]
         window.set_window_title(&window_title);
         theme::follow_system_appearance(window, cx);
         cx.new(|cx| StatusPanel::new(window, cx))
     });
-    match opened {
-        Ok((handle, _)) => {
-            #[cfg(target_os = "macos")]
-            let native = MainThreadMarker::new().and_then(|marker| {
-                NSApplication::sharedApplication(marker)
-                    .windows()
-                    .iter()
-                    .find(|window| window.title().to_string() == title)
-                    .inspect(|window| window.setExcludedFromWindowsMenu(true))
-            });
-            cx.set_global(PanelWindow {
-                handle,
-                #[cfg(target_os = "macos")]
-                native: native.clone(),
-            });
-            #[cfg(target_os = "macos")]
-            {
-                let _ = handle.update(cx, |_, window, _| window.refresh());
-                if let Some(native) = native {
-                    native.makeKeyAndOrderFront(None);
-                } else {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        cx.update(move |cx| {
+            let show = cx.remove_global::<OpeningPanel>().0;
+            match result {
+                Ok((handle, _)) if !show => {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
+                Ok((handle, _)) => {
+                    #[cfg(target_os = "macos")]
+                    let native = MainThreadMarker::new().and_then(|marker| {
+                        NSApplication::sharedApplication(marker)
+                            .windows()
+                            .iter()
+                            .find(|window| window.title().to_string() == title)
+                            .inspect(|window| window.setExcludedFromWindowsMenu(true))
+                    });
+                    cx.set_global(PanelWindow {
+                        handle,
+                        #[cfg(target_os = "macos")]
+                        native: native.clone(),
+                    });
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = handle.update(cx, |_, window, _| window.refresh());
+                        if let Some(native) = native {
+                            native.makeKeyAndOrderFront(None);
+                        } else {
+                            let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    cx.activate(true);
+                }
+                Err(error) => eprintln!("cannot open the status panel: {error:#}"),
             }
-            #[cfg(not(target_os = "macos"))]
-            cx.activate(true);
-        }
-        Err(error) => eprintln!("cannot open the status panel: {error:#}"),
-    }
+        });
+    })
+    .detach();
 }
 
 fn close(window: &mut Window, cx: &mut App) {
@@ -793,10 +812,10 @@ impl Render for StatusPanel {
             .p_3()
             .gap_1()
             // Tabular figures keep percentages and reset times aligned.
-            .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
-                "tnum".into(),
+            .font_features(gpui_kit::FontFeatures::new([(
+                gpui_kit::FontFeatureTag::expect_valid(*b"tnum"),
                 1,
-            )])))
+            )]))
             .bg(colors.popover)
             .text_color(colors.popover_foreground)
             .when(!cfg!(target_os = "macos"), |panel| {
