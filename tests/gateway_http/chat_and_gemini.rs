@@ -319,6 +319,87 @@ async fn gemini_inbound_forwards_inline_image_after_parallel_tool_responses() {
 }
 
 #[tokio::test]
+async fn gemini_inbound_preserves_function_response_parts() {
+    let (upstream, requests) = spawn_baidu_protocol_upstream().await;
+    let mut config = test_config(upstream);
+    configure_custom_headers_from_env(&mut config);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let url = format!("{gateway}/v1beta/models/Kimi-K2.7-Code-custom");
+    let client = reqwest::Client::new();
+    let images = [png_data_url(12, 16), png_data_url(16, 12)];
+    let make_body = |parts: Value| {
+        json!({"contents":[
+            {"role":"user","parts":[{"text":"compare"}]},
+            {"role":"model","parts":[
+                {"functionCall":{"name":"Bash","id":"a","args":{}}},
+                {"functionCall":{"name":"Bash","id":"b","args":{}}}
+            ]},
+            {"role":"user","parts":[
+                {"functionResponse":{"name":"Bash","id":"b","response":{"output":"shot"},"parts":parts},"thoughtSignature":"sig"},
+                {"text":"compare these"},
+                {"functionResponse":{"name":"Bash","id":"a","response":{"output":"done"},"parts":[]}}
+            ]}
+        ]})
+    };
+    let parts = images
+        .iter()
+        .map(|url| {
+            json!({"inlineData":{
+                "mimeType":"image/png","data":url.split_once(',').unwrap().1
+            }})
+        })
+        .collect::<Vec<_>>();
+    let body = make_body(json!(parts));
+    let result = client
+        .post(format!("{url}:streamGenerateContent?alt=sse"))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = result.status();
+    let stream = result.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    assert!(stream.contains("\"finishReason\":\"STOP\""), "{stream}");
+    let sent = requests.lock().unwrap()[0]["body"]["input"].clone();
+    let outputs = sent
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["call_id"], "b");
+    assert_eq!(
+        outputs[0]["output"],
+        json!([
+            {"type":"input_text","text":"{\"output\":\"shot\"}"},
+            {"type":"input_image","image_url":images[0]},
+            {"type":"input_image","image_url":images[1]}
+        ])
+    );
+    assert_eq!(outputs[1]["call_id"], "a");
+    assert_eq!(outputs[1]["output"], r#"{"output":"done"}"#);
+    let mut counts = Vec::new();
+    for payload in [make_body(json!([])), body] {
+        let response = client
+            .post(format!("{url}:countTokens"))
+            .header("x-goog-api-key", "gateway-key")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let count: Value = response.json().await.unwrap();
+        counts.push(count["totalTokens"].as_u64().unwrap());
+    }
+    assert_eq!(counts[1] - counts[0], 2 * 4 * 258);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn gemini_inbound_counts_inline_image_without_counting_base64_as_text() {
     let gateway = spawn_gateway("http://127.0.0.1:1".to_owned()).await;
     let image = png_data_url(256, 256);

@@ -8,6 +8,27 @@ use std::collections::HashMap;
 // Models count image tiles differently. Use four Gemini 258-token tiles as a local estimate.
 const ESTIMATED_TOKENS_PER_IMAGE: u64 = 4 * 258;
 
+// countTokens owns the converted request. Discard image bytes before
+// estimating the original text envelope so base64 never counts as text.
+fn estimate_input_tokens(item: &mut Value) -> u64 {
+    if item["content"][0]["type"] == "input_image" {
+        return ESTIMATED_TOKENS_PER_IMAGE;
+    }
+    let mut image_tokens = 0_u64;
+    if let Some(Value::Array(parts)) = item.get_mut("output") {
+        let mut text = String::new();
+        for part in parts {
+            if part["type"] == "input_image" {
+                image_tokens = image_tokens.saturating_add(ESTIMATED_TOKENS_PER_IMAGE);
+            } else if let Some(value) = part["text"].as_str() {
+                text.push_str(value);
+            }
+        }
+        item["output"] = Value::String(text);
+    }
+    image_tokens.saturating_add(crate::context::types::estimate_item_tokens(item))
+}
+
 // Normalize the Gemini header only inside this adapter; never forward the client key.
 fn auth_headers(mut headers: HeaderMap) -> Result<HeaderMap, GatewayError> {
     if let Some(key) = headers.remove("x-goog-api-key") {
@@ -83,7 +104,12 @@ pub(super) async fn generate(
         .flatten()
         .filter_map(|content| content["parts"].as_array())
         .flatten()
-        .any(|part| part.get("inlineData").is_some());
+        .any(|part| {
+            part.get("inlineData").is_some()
+                || part["functionResponse"]["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty())
+        });
     let converted = if has_inline_data {
         let model = model.to_owned();
         crate::images::run_image_work(move || inbound::to_responses(&body, &model)).await?
@@ -92,17 +118,12 @@ pub(super) async fn generate(
     };
     if action == "countTokens" {
         state.gateway.resolve_model_route(model).await?;
+        let mut converted = converted;
         let input = converted["input"]
-            .as_array()
+            .as_array_mut()
             .into_iter()
             .flatten()
-            .map(|item| {
-                if item["content"][0]["type"] == "input_image" {
-                    ESTIMATED_TOKENS_PER_IMAGE
-                } else {
-                    crate::context::types::estimate_item_tokens(item)
-                }
-            })
+            .map(estimate_input_tokens)
             .fold(0_u64, u64::saturating_add);
         let tools = converted
             .get("tools")

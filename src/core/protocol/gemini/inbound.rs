@@ -38,6 +38,63 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, GatewayError> {
         .ok_or_else(|| bad(format!("missing or invalid {key}")))
 }
 
+fn inline_image(blob: &Value) -> Result<Value, GatewayError> {
+    let mime_type = string(blob, "mimeType")?;
+    if !matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return Err(bad(
+            "inlineData.mimeType must be image/png, image/jpeg, image/gif or image/webp",
+        ));
+    }
+    let data = string(blob, "data")?;
+    let mut decoder = DecoderReader::new(data.as_bytes(), &STANDARD);
+    let mut header = [0; 12];
+    decoder
+        .read_exact(&mut header)
+        .map_err(|_| bad("inlineData.data must be a valid base64-encoded image"))?;
+    if !image::guess_format(&header).is_ok_and(|format| format.to_mime_type() == mime_type) {
+        return Err(bad("inlineData.mimeType does not match the image data"));
+    }
+    std::io::copy(&mut decoder, &mut std::io::sink())
+        .map_err(|_| bad("inlineData.data must be valid base64"))?;
+    Ok(json!({"type":"input_image", "image_url":format!("data:{mime_type};base64,{data}")}))
+}
+
+// Gemini FunctionResponse.parts belongs to its call, unlike an inlineData
+// sibling in the user turn. Keep the existing text-only wire shape for [].
+fn function_output(response: &Value, output: &Value) -> Result<Value, GatewayError> {
+    let parts = match response.get("parts") {
+        None => &[][..],
+        Some(Value::Array(parts)) => parts.as_slice(),
+        Some(_) => return Err(bad("functionResponse.parts must be an array")),
+    };
+    if parts.is_empty() {
+        return Ok(Value::String(output.to_string()));
+    }
+    let mut content = Vec::with_capacity(parts.len() + 1);
+    content.push(json!({"type":"input_text", "text":output.to_string()}));
+    for part in parts {
+        fields(part, &["inlineData"], "functionResponse part")?;
+        let blob = part
+            .get("inlineData")
+            .ok_or_else(|| bad("functionResponse part requires inlineData"))?;
+        fields(
+            blob,
+            &["mimeType", "data", "displayName"],
+            "functionResponse inlineData",
+        )?;
+        if blob.get("displayName").is_some() {
+            // Responses has no image filename field. Keep the label adjacent
+            // to the image so a reference in the result can still identify it.
+            content.push(json!({"type":"input_text","text":string(blob, "displayName")?}));
+        }
+        content.push(inline_image(blob)?);
+    }
+    Ok(Value::Array(content))
+}
+
 pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayError> {
     fields(
         body,
@@ -130,34 +187,10 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
                     return Err(bad("inlineData requires an unsigned user part"));
                 }
                 fields(blob, &["mimeType", "data"], "inlineData")?;
-                let mime_type = string(blob, "mimeType")?;
-                if !matches!(
-                    mime_type,
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                ) {
-                    return Err(bad(
-                        "inlineData.mimeType must be image/png, image/jpeg, image/gif or image/webp",
-                    ));
-                }
-                let data = string(blob, "data")?;
-                let mut decoder = DecoderReader::new(data.as_bytes(), &STANDARD);
-                let mut header = [0; 12];
-                decoder
-                    .read_exact(&mut header)
-                    .map_err(|_| bad("inlineData.data must be a valid base64-encoded image"))?;
-                if !image::guess_format(&header)
-                    .is_ok_and(|format| format.to_mime_type() == mime_type)
-                {
-                    return Err(bad("inlineData.mimeType does not match the image data"));
-                }
-                std::io::copy(&mut decoder, &mut std::io::sink())
-                    .map_err(|_| bad("inlineData.data must be valid base64"))?;
                 has_image = true;
-                input.push(json!({
-                    "type":"message", "role":"user", "content":[{
-                        "type":"input_image", "image_url":format!("data:{mime_type};base64,{data}")
-                    }]
-                }));
+                let mut message = json!({"type":"message", "role":"user"});
+                message["content"] = Value::Array(vec![inline_image(blob)?]);
+                input.push(message);
             } else if let Some(call) = part.get("functionCall") {
                 if role != "model" {
                     return Err(bad("functionCall requires model role"));
@@ -194,7 +227,11 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
                 {
                     return Err(bad("thoughtSignature must be a string"));
                 }
-                fields(response, &["name", "response", "id"], "functionResponse")?;
+                fields(
+                    response,
+                    &["name", "response", "id", "parts"],
+                    "functionResponse",
+                )?;
                 let name = string(response, "name")?;
                 let output = response
                     .get("response")
@@ -218,7 +255,11 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
                     ));
                 }
                 let (id, _) = pending.remove(matches[0]);
-                input.push(json!({"type":"function_call_output", "call_id":id, "output":output.to_string()}));
+                let output = function_output(response, output)?;
+                has_image |= output.is_array();
+                let mut item = json!({"type":"function_call_output", "call_id":id});
+                item["output"] = output;
+                input.push(item);
             }
         }
     }
@@ -228,10 +269,9 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
         for turn in
             input.split_mut(|item| item["role"] == "assistant" || item["type"] == "function_call")
         {
-            if turn
-                .iter()
-                .any(|item| item["content"][0]["type"] == "input_image")
-            {
+            if turn.iter().any(|item| {
+                item["content"][0]["type"] == "input_image" || item["output"].is_array()
+            }) {
                 turn.sort_by_key(|item| item["type"] != "function_call_output");
             }
         }
