@@ -6,6 +6,11 @@ on:
   push:
     branches:
       - main
+    # Keep all PR checks. A documentation-only merge need not rebuild Rust.
+    paths-ignore:
+      - 'README.md'
+      - 'README_en.md'
+      - 'docs/**'
 
 permissions:
   contents: read
@@ -18,6 +23,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Skip debug symbols for the many integration binaries, not assertions.
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +42,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: default-tests
+      # Schedule tests across binaries; do not retry or exclude slow cases.
+      - uses: taiki-e/install-action@6ee898e1c11a020f0f76fd2e5d76568a20635c03 # nextest
+        with:
+          tool: nextest@0.9.154
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
@@ -78,7 +90,7 @@ jobs:
         if: runner.os == 'Linux'
         run: ./scripts/check_arch.sh
       - name: Run E2E tests
-        run: cargo test --locked --tests
+        run: cargo nextest run --locked --no-fail-fast
       - name: Run multi-provider E2E
         if: runner.os == 'Linux'
         run: ./scripts/e2e_multi_provider.sh
@@ -95,6 +107,8 @@ jobs:
   client-auth:
     name: Client auth
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -118,23 +132,31 @@ jobs:
       - name: Run prompt cache prefix E2E
         run: ./scripts/e2e_prompt_cache.sh
 
+  macos:
+    name: Build (macos-latest)
+    # Same parallel release builds, no signing secrets or installer step.
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      ref: ${{ github.sha }}
+      version: ''
+      name: macos-aarch64
+      runner: macos-26
+      os: macos
+      target: aarch64-apple-darwin
+      app_only: true
+
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - os: macos-latest
-            target: aarch64-apple-darwin
+    name: Build (ubuntu-latest)
+    # Match the release image so the native-toolchain fingerprint also matches.
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
       # Cached C objects (bundled SQLite, ring, zstd) are linked by this
       # runner's linker. Objects assembled on another runner image can be
       # mislinked (v1.0.0 x86_64 crashed on every SQLite open), so the
@@ -149,37 +171,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          shared-key: release-${{ matrix.target }}-cli-${{ steps.native-toolchain.outputs.key }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: Swatinem/rust-cache@v2
-        if: runner.os == 'macOS'
-        with:
-          workspaces: desktop
-          shared-key: release-${{ matrix.target }}-desktop-${{ steps.native-toolchain.outputs.key }}
+          shared-key: release-${{ env.TARGET }}-cli-${{ steps.native-toolchain.outputs.key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install build dependencies
-        shell: bash
         run: |
-          if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install --yes musl-tools
-          else
-            command -v rg >/dev/null || brew install ripgrep
-          fi
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
       - name: Build static Linux CLI
-        if: runner.os == 'Linux'
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
           CC_x86_64_unknown_linux_musl=musl-gcc \
-            cargo build --locked --release --target x86_64-unknown-linux-musl
-          ./scripts/verify-linux-static.sh target/x86_64-unknown-linux-musl/release/codex-mixin
-          ./scripts/smoke-linux-gateway.sh target/x86_64-unknown-linux-musl/release/codex-mixin
-      - name: Build macOS app
-        if: runner.os == 'macOS'
-        env:
-          CARGO_BUILD_TARGET: ${{ matrix.target }}
-          MACOSX_DEPLOYMENT_TARGET: "13.1"
-        run: ./desktop/macos/build_app.sh
-      - name: Verify macOS application icons
-        if: runner.os == 'macOS'
-        run: ./scripts/verify_macos_app_icon.sh
+            cargo build --locked --release --target "$TARGET"
+          ./scripts/verify-linux-static.sh "target/$TARGET/release/codex-mixin"
+          ./scripts/smoke-linux-gateway.sh "target/$TARGET/release/codex-mixin"
