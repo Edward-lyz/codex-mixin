@@ -560,6 +560,15 @@ async fn forward_official_compact(
     headers: &HeaderMap,
     mut body: Value,
 ) -> Result<Response, GatewayError> {
+    if state
+        .gateway
+        .plugins
+        .requires_request_policy(&endpoint.provider_id)
+    {
+        return Err(GatewayError::BadRequest(
+            "required request policy cannot inspect official compaction".into(),
+        ));
+    }
     body["model"] = Value::String(upstream_model_id.to_owned());
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let (authorization, account_id) = state

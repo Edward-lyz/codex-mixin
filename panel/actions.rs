@@ -132,6 +132,13 @@ pub(super) enum PanelAction {
     RefreshCodexCatalog,
     NativePluginInstall {
         source: String,
+        #[serde(flatten)]
+        approval: PluginApproval,
+    },
+    NativePluginUpdate {
+        id: String,
+        #[serde(flatten)]
+        approval: PluginApproval,
     },
     NativePluginRemove {
         id: String,
@@ -157,6 +164,8 @@ pub(super) enum PanelAction {
         action_id: String,
         #[serde(default)]
         params: Option<Value>,
+        #[serde(default)]
+        confirmed: bool,
     },
     NativePluginProbe {
         id: String,
@@ -419,6 +428,7 @@ impl PanelAction {
                 | Self::EchTest
                 | Self::KeyCreate { .. }
                 | Self::NativePluginInstall { .. }
+                | Self::NativePluginUpdate { .. }
                 | Self::NativePluginRemove { .. }
                 | Self::NativePluginEnable { .. }
                 | Self::NativePluginDisable { .. }
@@ -630,7 +640,17 @@ impl PanelAction {
             Self::Update => Ok(CliInvocation::fixed(&["update"])),
             Self::DoctorFix => Ok(CliInvocation::fixed(&["doctor", "--fix", "--quick"])),
             Self::RefreshCodexCatalog => Ok(CliInvocation::fixed(&["refresh-codex-catalog"])),
-            Self::NativePluginInstall { source } => native_plugin_install_command(source),
+            Self::NativePluginInstall { source, approval } => {
+                let mut invocation = CliInvocation::fixed(&["plugin", "install", "--json"]);
+                invocation.push_value("source", native_plugin_source(source)?)?;
+                approval.apply(&mut invocation)?;
+                Ok(invocation)
+            }
+            Self::NativePluginUpdate { id, approval } => {
+                let mut invocation = native_plugin_id_command("update", id)?;
+                approval.apply(&mut invocation)?;
+                Ok(invocation)
+            }
             Self::NativePluginRemove { id } => native_plugin_id_command("remove", id),
             Self::NativePluginEnable { id } => native_plugin_id_command("enable", id),
             Self::NativePluginDisable { id } => native_plugin_id_command("disable", id),
@@ -644,7 +664,8 @@ impl PanelAction {
                 id,
                 action_id,
                 params,
-            } => native_plugin_action_command(id, action_id, params.as_ref()),
+                confirmed,
+            } => native_plugin_action_command(id, action_id, params.as_ref(), *confirmed),
             Self::NativePluginProbe {
                 id,
                 provider,
@@ -669,7 +690,7 @@ fn native_plugin_id_command(operation: &str, id: &str) -> Result<CliInvocation, 
     Ok(invocation)
 }
 
-fn native_plugin_install_command(source: &str) -> Result<CliInvocation, String> {
+pub(super) fn native_plugin_source(source: &str) -> Result<&str, String> {
     let trimmed = source.trim();
     validate_value("plugin source", trimmed)?;
     let is_id = !trimmed.is_empty()
@@ -683,9 +704,38 @@ fn native_plugin_install_command(source: &str) -> Result<CliInvocation, String> 
             "web panel only installs plugins by market ID or http(s) bundle URL".to_owned(),
         );
     }
-    let mut invocation = CliInvocation::fixed(&["plugin", "install", "--json"]);
-    invocation.push_value("source", trimmed)?;
-    Ok(invocation)
+    Ok(trimmed)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct PluginApproval {
+    approve_plan: Option<String>,
+    grant_scope: Vec<String>,
+    grant: Vec<String>,
+    grant_origin: Vec<String>,
+    grant_auth_origin: Vec<String>,
+    grant_credential: Vec<String>,
+}
+
+impl PluginApproval {
+    fn apply(&self, invocation: &mut CliInvocation) -> Result<(), String> {
+        if let Some(digest) = &self.approve_plan {
+            invocation.push_value("approve-plan", digest)?;
+        }
+        for (flag, values) in [
+            ("grant-scope", &self.grant_scope),
+            ("grant", &self.grant),
+            ("grant-origin", &self.grant_origin),
+            ("grant-auth-origin", &self.grant_auth_origin),
+            ("grant-credential", &self.grant_credential),
+        ] {
+            for value in values {
+                invocation.push_value(flag, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn native_plugin_config_set_command(
@@ -712,10 +762,14 @@ fn native_plugin_action_command(
     id: &str,
     action_id: &str,
     params: Option<&Value>,
+    confirmed: bool,
 ) -> Result<CliInvocation, String> {
     let mut invocation = CliInvocation::fixed(&["plugin", "action", "--json"]);
     plugin_identifier(&mut invocation, "id", id, b"-_")?;
     plugin_identifier(&mut invocation, "action", action_id, b"-_.")?;
+    if confirmed {
+        invocation.push("--confirm");
+    }
     if let Some(params) = params {
         let json_str = serde_json::to_string(params)
             .map_err(|_| "failed to serialize plugin action params".to_owned())?;

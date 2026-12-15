@@ -14,7 +14,8 @@ use crate::protocol::gemini::responses_to_gemini;
 use crate::protocol::model_reasoning::anthropic_thinking_kind_with_advertised;
 use crate::protocol::openai_chat::responses_to_openai_chat;
 use crate::protocol::openai_events::{
-    map_anthropic_sse_with_image_routes, map_gemini_sse_with_image_routes, map_openai_chat_sse,
+    UpstreamAttemptMetadata, map_anthropic_sse_with_image_routes, map_gemini_sse_with_image_routes,
+    map_openai_chat_sse, map_openai_chat_sse_with_usage,
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
 
@@ -54,6 +55,7 @@ struct ProviderRequestContext<'a> {
     headers: &'a axum::http::HeaderMap,
     wire_policy: WirePolicy,
     track_warmup: bool,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +344,7 @@ pub(crate) async fn stream_provider_response(
         native_messages,
     )?;
     let native_messages = replay.as_ref().or(native_messages);
+    let attempt_metadata = executor.plugins.upstream_attempt_metadata();
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -356,6 +359,7 @@ pub(crate) async fn stream_provider_response(
         headers,
         wire_policy,
         track_warmup,
+        attempt_metadata: attempt_metadata.clone(),
     };
     let result = match protocol {
         ProviderProtocol::AnthropicMessages => stream_anthropic_messages(ctx).await,
@@ -384,12 +388,13 @@ pub(crate) async fn stream_provider_response(
     }
     result.map(|stream| {
         let stream = executor.warmup.track_real_stream(stream, real_request);
-        executor.plugins.wrap_response_stream(
+        executor.plugins.wrap_response_stream_with_metadata(
             stream,
             provider.id(),
             catalog_slug,
             upstream_model_id,
             redaction,
+            attempt_metadata,
         )
     })
 }
@@ -447,6 +452,7 @@ async fn stream_anthropic_messages(
         headers,
         wire_policy,
         track_warmup,
+        attempt_metadata,
     } = ctx;
     let body: &Value = body;
     let mut downstream_body = response_metadata_request(body, downstream_model);
@@ -631,6 +637,7 @@ async fn stream_anthropic_messages(
         tool_names,
         executor.custom_image_routes(provider),
         wire_policy.unsigned_thinking_replay,
+        attempt_metadata,
     )
     .boxed();
     Ok(executor.warmup.track_real_stream(response, real_request))
@@ -649,6 +656,7 @@ async fn stream_openai_chat(
         body,
         advertised_thinking,
         headers,
+        attempt_metadata,
         ..
     } = ctx;
     let managed_native = executor.upstream.native_auth_headers(provider).await?;
@@ -694,13 +702,26 @@ async fn stream_openai_chat(
         )
         .await?);
     }
-    Ok(map_openai_chat_sse(
-        observe_upstream_cache_usage(upstream.bytes_stream(), observation),
-        downstream_body,
-        converted.tool_names,
-        executor.custom_image_routes(provider),
-    )
-    .boxed())
+    let upstream = observe_upstream_cache_usage(upstream.bytes_stream(), observation);
+    let image_routes = executor.custom_image_routes(provider);
+    Ok(if attempt_metadata.is_some() {
+        map_openai_chat_sse_with_usage(
+            upstream,
+            downstream_body,
+            converted.tool_names,
+            image_routes,
+            attempt_metadata,
+        )
+        .boxed()
+    } else {
+        map_openai_chat_sse(
+            upstream,
+            downstream_body,
+            converted.tool_names,
+            image_routes,
+        )
+        .boxed()
+    })
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -718,6 +739,7 @@ async fn stream_openai_responses(
         advertised_thinking,
         headers,
         wire_policy,
+        attempt_metadata,
         ..
     } = ctx;
     let managed_native = executor.upstream.native_auth_headers(provider).await?;
@@ -887,6 +909,7 @@ async fn stream_openai_responses(
         downstream_model.to_owned(),
         plaintext_collaboration,
         custom_timeout,
+        attempt_metadata,
     );
     Ok(match search {
         Some(search) => {
@@ -1113,6 +1136,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         headers,
         wire_policy,
         track_warmup,
+        attempt_metadata,
         ..
     } = ctx;
     let needs_max_tokens = body.get("max_output_tokens").is_none();
@@ -1198,6 +1222,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         downstream_body,
         converted.tool_names,
         executor.custom_image_routes(provider),
+        attempt_metadata,
     )
     .boxed();
     Ok(executor.warmup.track_real_stream(response, real_request))

@@ -21,9 +21,10 @@ use objc2_app_kit::{NSApplication, NSWindow};
 use rust_i18n::t;
 
 use crate::console::{Console, Page};
-use crate::model::ServiceStatus;
+use crate::model::{NativePluginStatus, NativeUiView, ServiceStatus};
 use crate::quota_card::{QuotaCardDensity, render_quota_card};
-use crate::store::{Change, Store};
+use crate::sdui::render_ui_view;
+use crate::store::{Change, Store, query};
 use crate::theme;
 use crate::tr;
 use crate::widgets::{provider_glyph_for, status_dot};
@@ -196,6 +197,7 @@ fn close(window: &mut Window, cx: &mut App) {
 
 pub struct StatusPanel {
     action_error: Option<SharedString>,
+    plugin_cards: Vec<(String, Result<NativeUiView, String>)>,
     authorizing_startup: bool,
     held_focus: bool,
     _subscriptions: Vec<Subscription>,
@@ -235,8 +237,57 @@ impl StatusPanel {
         });
         store.update(cx, Store::refresh_status);
         request_quotas(&store, true, cx);
+        let status = query::<NativePluginStatus>(
+            vec!["plugin".into(), "status".into(), "--json".into()],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            let Ok(status) = status.await else {
+                return;
+            };
+            for plugin in status.plugins.into_iter().filter(|plugin| {
+                plugin.enabled
+                    && plugin
+                        .manifest
+                        .ui
+                        .slots
+                        .iter()
+                        .any(|slot| slot == "dashboard_card")
+            }) {
+                let work = match view.update(cx, |_, cx| {
+                    query::<NativeUiView>(
+                        vec![
+                            "plugin".into(),
+                            "view".into(),
+                            format!("--id={}", plugin.id),
+                            "--slot=dashboard_card".into(),
+                            "--json".into(),
+                            format!(
+                                "--locale={}",
+                                if rust_i18n::locale().starts_with("zh") {
+                                    "zh-CN"
+                                } else {
+                                    "en"
+                                }
+                            ),
+                        ],
+                        cx,
+                    )
+                }) {
+                    Ok(work) => work,
+                    Err(_) => break,
+                };
+                let result = work.await.map_err(|error| error.message);
+                let _ = view.update(cx, |panel, cx| {
+                    panel.plugin_cards.push((plugin.name, result));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Self {
             action_error: None,
+            plugin_cards: Vec::new(),
             authorizing_startup: false,
             held_focus: window.is_window_active(),
             _subscriptions: vec![observe, activation],
@@ -822,7 +873,22 @@ impl Render for StatusPanel {
                 panel.rounded_lg().border_1().border_color(colors.border)
             })
             .child(self.render_header(cx))
-            .child(quotas.py_2().child(self.render_quotas(cx)))
+            .child(quotas.py_2().child(self.render_quotas(cx)).children(
+                self.plugin_cards.iter().map(|(name, card)| {
+                    v_flex()
+                        .gap_1()
+                        .py_2()
+                        .child(div().font_semibold().child(name.clone()))
+                        .child(match card {
+                            Ok(view) => render_ui_view(view, cx),
+                            Err(error) => div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(error.clone())
+                                .into_any_element(),
+                        })
+                }),
+            ))
             .child(self.render_actions(cx));
         let panel = div().size_full();
         #[cfg(target_os = "macos")]

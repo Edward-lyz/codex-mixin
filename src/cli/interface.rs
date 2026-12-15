@@ -137,6 +137,20 @@ fn provider_catalog() -> Value {
 }
 
 pub(super) fn command_error(error: &anyhow::Error) -> Value {
+    use codex_mixin::application::native_plugins::PlanDenial;
+
+    if let Some(denial) = error.downcast_ref::<PlanDenial>() {
+        let (code, retryable, stage) = match denial {
+            PlanDenial::Stale(_) => ("stale_plan", true, "approval"),
+            PlanDenial::Permission(_) => ("permission_denied", false, "approval"),
+            PlanDenial::ReadDenied(_) => ("permission_denied", false, "query"),
+            PlanDenial::Unavailable => ("unavailable", true, "query"),
+        };
+        return json!({"protocol_version": PROTOCOL_VERSION, "error": {
+            "code": code, "message": denial.to_string(), "committed": false,
+            "stage": stage, "retryable": retryable,
+        }});
+    }
     if let Some(fault) = error.downcast_ref::<codex_mixin::plugin::negotiation::RpcFault>() {
         return json!({"protocol_version":PROTOCOL_VERSION,"error":{"code":fault.code,"message":fault.to_string(),
             "jsonrpc_code":fault.jsonrpc_code,"retryable":fault.retryable,"committed":fault.committed,"stage":fault.stage}});

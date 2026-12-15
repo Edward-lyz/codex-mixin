@@ -13,6 +13,7 @@ use super::store::{LoadedPlugin, TelemetryStore, effective_settings};
 
 #[derive(Clone, Debug)]
 pub struct CompiledParamOverride {
+    scoped: bool,
     pub model_regex: Option<Regex>,
     pub provider_regex: Option<Regex>,
     pub set_fields: BTreeMap<String, Value>,
@@ -24,6 +25,8 @@ pub struct CompiledParamOverride {
 pub struct ScopedRedactionPlugin {
     pub plugin_id: String,
     pub rules: Vec<CompiledRedactionRule>,
+    pub(crate) required_policy: bool,
+    invalid_policy: bool,
     pub providers_include: HashSet<String>,
     pub providers_exclude: HashSet<String>,
 }
@@ -39,11 +42,14 @@ impl ScopedRedactionPlugin {
 
 #[derive(Clone, Debug, Default)]
 pub struct CompiledDeclarative {
+    pub(crate) scoped_stream: bool,
+    pub context_limits: BTreeMap<String, u64>,
+    pub preferred_fallbacks: BTreeMap<String, String>,
     pub redaction_plugins: Vec<ScopedRedactionPlugin>,
     pub param_overrides: Vec<CompiledParamOverride>,
     pub strip_think_tags: bool,
     pub guard_empty_reply: bool,
-    pub health_observers: Vec<(String, HealthObserverSpec)>,
+    pub health_observers: Vec<(LoadedPlugin, HealthObserverSpec)>,
 }
 
 fn rule_settings(plugin: &LoadedPlugin) -> BTreeMap<String, Value> {
@@ -65,9 +71,38 @@ impl CompiledDeclarative {
     pub fn compile(plugins: &[LoadedPlugin]) -> Self {
         let mut out = Self::default();
         for plugin in plugins {
+            if plugin.record.enabled && plugin.allows("extensions.plan@1") {
+                for ext in &plugin.manifest.extensions {
+                    use crate::plugin::extensions::Registration;
+                    match &ext.kind {
+                        Registration::ContextHint {
+                            model,
+                            window_tokens,
+                        } => {
+                            let limit = out
+                                .context_limits
+                                .entry(model.clone())
+                                .or_insert(*window_tokens);
+                            *limit = (*limit).min(*window_tokens);
+                        }
+                        Registration::RouteHint { source, prefer } => {
+                            // A disputed preference falls back to the user's original order.
+                            let slot = out
+                                .preferred_fallbacks
+                                .entry(source.clone())
+                                .or_insert_with(|| prefer.clone());
+                            if slot != prefer {
+                                slot.clear();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if !plugin.record.enabled
                 || !plugin.allows("declarative.rules@1")
-                || plugin.manifest.runtime.kind != PluginRuntimeKind::Declarative
+                || (plugin.manifest.runtime.kind != PluginRuntimeKind::Declarative
+                    && plugin.manifest.extensions.is_empty())
             {
                 continue;
             }
@@ -76,7 +111,18 @@ impl CompiledDeclarative {
             };
             let settings = rule_settings(plugin);
             compile_redaction_plugin(&mut out, plugin, spec, &settings);
-            compile_param_overrides(&mut out, spec);
+            let scoped = !plugin.manifest.extensions.is_empty();
+            compile_param_overrides(&mut out, spec, scoped);
+            if scoped && let Some(filter) = &spec.stream_filter {
+                out.scoped_stream |= settings
+                    .get("strip_think_tags")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(filter.strip_think_tags)
+                    || settings
+                        .get("guard_empty_reply")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(filter.guard_empty_reply);
+            }
             compile_stream_filters(&mut out, spec, &settings);
             compile_health_observer(&mut out, plugin, spec, &settings);
         }
@@ -95,6 +141,45 @@ impl CompiledDeclarative {
         self.redaction_plugins
             .iter()
             .any(|p| p.applies_to(provider))
+    }
+
+    pub(crate) fn has_required_policy(&self, provider: &str) -> bool {
+        self.redaction_plugins
+            .iter()
+            .any(|plugin| plugin.required_policy && plugin.applies_to(provider))
+    }
+
+    pub(crate) fn requires_official_plan(&self, provider: &str, model: &str) -> bool {
+        self.scoped_stream
+            || self.has_required_policy(provider)
+            || self.param_overrides.iter().any(|r| {
+                r.scoped
+                    && r.provider_regex
+                        .as_ref()
+                        .is_none_or(|re| re.is_match(provider))
+                    && r.model_regex.as_ref().is_none_or(|re| re.is_match(model))
+            })
+    }
+
+    pub(crate) fn apply_required_policy(
+        &self,
+        provider: &str,
+        session_id: &str,
+        key: &[u8],
+        body: &mut Value,
+    ) -> Result<Option<RedactionSession>, String> {
+        self.check_required_policy(provider)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        apply_param_overrides(&self.param_overrides, provider, &model, body, true)?;
+        let rules = self
+            .redaction_plugins
+            .iter()
+            .filter(|plugin| plugin.required_policy && plugin.applies_to(provider))
+            .flat_map(|plugin| plugin.rules.iter().cloned())
+            .collect::<Vec<_>>();
+        redaction_result(crate::plugin::redaction::redact_request_body(
+            body, &rules, key, session_id,
+        ))
     }
     pub fn changes(&self, provider: &str, model: &str) -> bool {
         self.redacts(provider)
@@ -115,7 +200,8 @@ impl CompiledDeclarative {
         body: &mut Value,
         replay: &mut [&mut Value],
     ) -> Result<Option<RedactionSession>, String> {
-        apply_param_overrides(&self.param_overrides, provider_id, model_id, body);
+        self.check_required_policy(provider_id)?;
+        apply_param_overrides(&self.param_overrides, provider_id, model_id, body, false)?;
         let mut active_rules: Vec<CompiledRedactionRule> = Vec::new();
         for plugin in &self.redaction_plugins {
             if plugin.applies_to(provider_id) {
@@ -125,17 +211,32 @@ impl CompiledDeclarative {
         if active_rules.is_empty() {
             return Ok(None);
         }
-        match crate::plugin::redaction::redact_request_parts(
+        redaction_result(crate::plugin::redaction::redact_request_parts(
             std::iter::once(body).chain(replay.iter_mut().map(|r| &mut **r)),
             &active_rules,
             hmac_secret,
             session_id,
-        ) {
-            RedactionOutcome::Unchanged => Ok(None),
-            RedactionOutcome::Masked(session) => Ok(Some(session)),
-            RedactionOutcome::Rejected { label, .. } => {
-                Err(format!("request blocked by redaction rule: {label}"))
-            }
+        ))
+    }
+
+    fn check_required_policy(&self, provider: &str) -> Result<(), String> {
+        if self
+            .redaction_plugins
+            .iter()
+            .any(|plugin| plugin.invalid_policy && plugin.applies_to(provider))
+        {
+            return Err("required request policy could not be compiled".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn redaction_result(outcome: RedactionOutcome) -> Result<Option<RedactionSession>, String> {
+    match outcome {
+        RedactionOutcome::Unchanged => Ok(None),
+        RedactionOutcome::Masked(session) => Ok(Some(session)),
+        RedactionOutcome::Rejected { label, .. } => {
+            Err(format!("request blocked by redaction rule: {label}"))
         }
     }
 }
@@ -146,12 +247,41 @@ fn compile_redaction_plugin(
     spec: &crate::plugin::DeclarativeSpec,
     settings: &BTreeMap<String, Value>,
 ) {
+    let plan_rules = (!plugin.manifest.extensions.is_empty()).then(|| {
+        use crate::plugin::extensions::Registration;
+        plugin
+            .manifest
+            .extensions
+            .iter()
+            .filter(|registration| {
+                plugin.allows("request.policy@1")
+                    && plugin
+                        .record
+                        .plan
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.scopes.contains_key(&registration.id))
+            })
+            .filter_map(|registration| match &registration.kind {
+                Registration::Transform { rule } => Some(rule.as_str()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+    });
+    let allows_rule = |rule: &str| {
+        plan_rules
+            .as_ref()
+            .is_none_or(|rules| rules.contains("*") || rules.contains(rule))
+    };
     let mut rules = Vec::new();
+    let mut invalid_policy = false;
     let reversible = settings
         .get("reversible")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     for rule in &spec.redaction_rules {
+        if !allows_rule(&rule.id) {
+            continue;
+        }
         let enabled_override = settings
             .get(&format!("rule_{}", rule.id))
             .and_then(Value::as_bool);
@@ -164,15 +294,20 @@ fn compile_redaction_plugin(
         }
         match CompiledRedactionRule::compile(&adjusted) {
             Ok(compiled) => rules.push(compiled),
-            Err(error) => tracing::warn!(
-                plugin_id = %plugin.manifest.id,
-                rule_id = %rule.id,
-                error = %error,
-                "skipping invalid redaction rule"
-            ),
+            Err(error) => {
+                invalid_policy |= plan_rules.is_some();
+                tracing::warn!(
+                    plugin_id = %plugin.manifest.id,
+                    rule_id = %rule.id,
+                    error = %error,
+                    "invalid redaction rule"
+                );
+            }
         }
     }
-    if let Some(custom_patterns) = settings.get("custom_patterns").and_then(Value::as_array) {
+    if allows_rule("*")
+        && let Some(custom_patterns) = settings.get("custom_patterns").and_then(Value::as_array)
+    {
         for (idx, item) in custom_patterns.iter().enumerate() {
             let Some(pattern) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
@@ -191,31 +326,46 @@ fn compile_redaction_plugin(
             };
             if let Ok(compiled) = CompiledRedactionRule::compile(&custom_spec) {
                 rules.push(compiled);
+            } else {
+                invalid_policy |= plan_rules.is_some();
             }
         }
     }
-    if rules.is_empty() {
+    if rules.is_empty() && !invalid_policy {
         return;
+    }
+    for rule in &mut rules {
+        rule.owner.clone_from(&plugin.manifest.id);
     }
     out.redaction_plugins.push(ScopedRedactionPlugin {
         plugin_id: plugin.manifest.id.clone(),
         rules,
+        required_policy: plan_rules.is_some(),
+        invalid_policy,
         providers_include: string_set_setting(settings, "providers_include"),
         providers_exclude: string_set_setting(settings, "providers_exclude"),
     });
 }
 
-fn compile_param_overrides(out: &mut CompiledDeclarative, spec: &crate::plugin::DeclarativeSpec) {
+fn compile_param_overrides(
+    out: &mut CompiledDeclarative,
+    spec: &crate::plugin::DeclarativeSpec,
+    scoped: bool,
+) {
     for rule in &spec.param_overrides {
-        let Ok(compiled) = compile_one_override(rule) else {
+        let Ok(compiled) = compile_one_override(rule, scoped) else {
             continue;
         };
         out.param_overrides.push(compiled);
     }
 }
 
-fn compile_one_override(spec: &ParamOverrideSpec) -> anyhow::Result<CompiledParamOverride> {
+fn compile_one_override(
+    spec: &ParamOverrideSpec,
+    scoped: bool,
+) -> anyhow::Result<CompiledParamOverride> {
     Ok(CompiledParamOverride {
+        scoped,
         model_regex: spec.model_pattern.as_deref().map(Regex::new).transpose()?,
         provider_regex: spec
             .provider_pattern
@@ -276,8 +426,7 @@ fn compile_health_observer(
         {
             adjusted.slow_ttft_ms = slow_ms;
         }
-        out.health_observers
-            .push((plugin.manifest.id.clone(), adjusted));
+        out.health_observers.push((plugin.clone(), adjusted));
     }
 }
 
@@ -286,8 +435,13 @@ fn apply_param_overrides(
     provider_id: &str,
     model_id: &str,
     body: &mut Value,
-) {
+    scoped_only: bool,
+) -> Result<(), String> {
+    let mut writes = BTreeMap::new();
     for rule in rules {
+        if scoped_only && !rule.scoped {
+            continue;
+        }
         if let Some(regex) = &rule.provider_regex
             && !regex.is_match(provider_id)
         {
@@ -297,6 +451,13 @@ fn apply_param_overrides(
             && !regex.is_match(model_id)
         {
             continue;
+        }
+        for key in rule.set_fields.keys().chain(&rule.remove_fields) {
+            if let Some(previous_scoped) = writes.insert(key, rule.scoped)
+                && (previous_scoped || rule.scoped)
+            {
+                return Err(format!("conflicting plugin writes to request field: {key}"));
+            }
         }
         if let Some(map) = body.as_object_mut() {
             for (key, value) in &rule.set_fields {
@@ -310,6 +471,7 @@ fn apply_param_overrides(
             prepend_instructions(body, prompt);
         }
     }
+    Ok(())
 }
 
 fn prepend_instructions(body: &mut Value, prompt: &str) {

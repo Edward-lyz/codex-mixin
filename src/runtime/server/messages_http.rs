@@ -283,7 +283,18 @@ async fn responses_compatible_message(
     plan: RequestPlan,
 ) -> Result<Response, GatewayError> {
     let native = plan.native_messages.is_some();
-    let upstream = state.gateway.stream(plan, headers).await?;
+    let target = plan.target.clone();
+    let upstream = state.gateway.stream(plan, headers).await.inspect_err(|_| {
+        state
+            .gateway
+            .plugins
+            .record_turn_error(&target.provider_id, &target.upstream_model_id)
+    })?;
+    let upstream = state.gateway.plugins.observe_turn(
+        upstream,
+        &target.provider_id,
+        &target.upstream_model_id,
+    );
     anthropic_message_response(upstream, requested_model, stream_requested, native).await
 }
 

@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::error::GatewayError;
+use crate::protocol::openai_events::UpstreamAttemptMetadata;
 use crate::protocol::sse::{
     SseDecoder, encode_event, encode_raw_event, event_contains_response_metadata,
     response_failed_payload,
@@ -28,6 +29,7 @@ where
         downstream_model,
         plaintext_collaboration,
         None,
+        None,
     )
 }
 
@@ -37,6 +39,7 @@ pub(super) fn map_responses_with_timeout<S>(
     downstream_model: String,
     plaintext_collaboration: bool,
     custom_timeout: Option<CustomResponsesTimeout>,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
 ) -> ResponseStream
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -69,11 +72,19 @@ where
                                     || escaped_terminal_event(event.data.as_bytes()))));
                         if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate
                         {
+                            if let Some(metadata) = attempt_metadata.as_ref()
+                                && event_name == "message"
+                                && (event.data.contains("\"response\"") || event.data.contains("\\u"))
+                                && let Ok(payload) = serde_json::from_str::<Value>(&event.data)
+                            {
+                                note_reported_model(Some(metadata), &payload, event_name);
+                            }
                             yield Ok(encode_raw_event(event_name, &event.data));
                             continue;
                         }
                         match serde_json::from_str::<Value>(&event.data) {
                             Ok(mut payload) => {
+                                note_reported_model(attempt_metadata.as_ref(), &payload, event_name);
                                 if plaintext_collaboration
                                     && let Err(error) = crate::protocol::convert::collaboration::restore_event(&mut payload)
                                 {
@@ -98,6 +109,7 @@ where
                                 {
                                     match serde_json::from_str::<Value>(&recovered_data) {
                                         Ok(mut payload) => {
+                                            note_reported_model(attempt_metadata.as_ref(), &payload, &recovered_name);
                                             if plaintext_collaboration
                                                 && let Err(error) = crate::protocol::convert::collaboration::restore_event(&mut payload)
                                             {
@@ -167,6 +179,18 @@ where
         }
     }
     .boxed()
+}
+
+fn note_reported_model(
+    metadata: Option<&UpstreamAttemptMetadata>,
+    payload: &Value,
+    event_name: &str,
+) {
+    if let Some(metadata) = metadata
+        && event_contains_response_metadata(payload["type"].as_str().unwrap_or(event_name))
+    {
+        metadata.note_model(payload.pointer("/response/model").and_then(Value::as_str));
+    }
 }
 
 fn terminal_event(payload: &Value, event_name: &str) -> bool {

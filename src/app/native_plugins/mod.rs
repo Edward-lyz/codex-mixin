@@ -3,6 +3,7 @@
 //! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
 
 mod negotiated_auth;
+mod plan;
 mod probe;
 mod workbuddy_login;
 
@@ -14,15 +15,16 @@ use anyhow::{Context, anyhow, ensure};
 use serde_json::{Value, json};
 
 use crate::platform::ensure_owner_only_dir;
+use crate::plugin::extensions::Registration;
 use crate::plugin::{
     ActionExecutionResult, HealthRecord, InstalledPluginSummary, MarketEntry, NativePluginStatus,
     PluginConfigView, PluginManifest, PluginModelEntry, PluginRuntimeKind, QuotaWindowRow,
     SettingFieldKind, UiView, validate_plugin_id,
 };
+use crate::plugin_host::extensions::Ledger;
 use crate::plugin_host::{
-    self, InstalledPluginRecord, LoadedPlugin, SHARED_SIDECAR_POOL, clear_plugin_health,
-    copy_local_plugin_dir, data_dir, download_and_extract_bundle, effective_settings,
-    ensure_plugin_node, fetch_market_index, installed_dir, load_health_records,
+    self, InstalledPluginRecord, LoadedPlugin, SHARED_SIDECAR_POOL, clear_plugin_health, data_dir,
+    effective_settings, ensure_plugin_node, fetch_market_index, installed_dir, load_health_records,
     load_installed_plugins, load_plugin, load_plugin_secrets, load_state, load_telemetry,
     lock_state, market_url, now_ms, plugin_node, probe_budget_usage, remove_plugin_secrets,
     render_declarative_view, root, save_state, update_plugin_secrets, upsert_health_records,
@@ -32,6 +34,7 @@ use crate::provider::{
 };
 
 pub use crate::plugin_host::{DEFAULT_MARKET_URL, set_market_url};
+pub use plan::{PlanDenial, PluginApproval, plan, plan_update};
 
 pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let plugin_root = root()?;
@@ -97,111 +100,73 @@ pub async fn install_with_grants(
     credentials: &[String],
     allow_legacy: bool,
 ) -> anyhow::Result<InstalledPluginSummary> {
-    ensure!(
-        !allow_legacy || grants.is_empty(),
-        "legacy downgrade cannot include v2 grants"
-    );
-    install_impl(
+    install_with_approval(
         source,
-        grants,
-        origins,
-        auth_origins,
-        credentials,
+        &PluginApproval {
+            grant: grants.to_vec(),
+            grant_origin: origins.to_vec(),
+            grant_auth_origin: auth_origins.to_vec(),
+            grant_credential: credentials.to_vec(),
+            ..PluginApproval::default()
+        },
         allow_legacy,
-        None,
     )
     .await
 }
 
+pub async fn install_with_approval(
+    source: &str,
+    approval: &PluginApproval,
+    allow_legacy: bool,
+) -> anyhow::Result<InstalledPluginSummary> {
+    ensure!(
+        !allow_legacy || approval.grant.is_empty(),
+        "legacy downgrade cannot include v2 grants"
+    );
+    install_impl(source, approval, allow_legacy, None).await
+}
+
 pub async fn update(id: &str) -> anyhow::Result<InstalledPluginSummary> {
+    update_with_approval(id, &PluginApproval::default()).await
+}
+
+pub async fn update_with_approval(
+    id: &str,
+    approval: &PluginApproval,
+) -> anyhow::Result<InstalledPluginSummary> {
     let p = load_plugin(&root()?, id)?;
-    let stored = &p.record.source;
-    let source = stored
-        .strip_prefix("market:")
-        .or_else(|| stored.strip_prefix("local:"))
-        .unwrap_or(stored);
-    let a = p.record.activation.as_ref();
-    let caps = a
-        .map(|v| v.offered.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let origins = a
-        .map(|v| v.upstream_origins.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let auth = a
-        .map(|v| v.auth_origins.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let creds = a
-        .into_iter()
-        .flat_map(|v| v.credentials.iter())
-        .flat_map(|(method, keys)| keys.iter().map(move |key| format!("{method}:{key}")))
-        .collect::<Vec<_>>();
-    install_impl(source, &caps, &origins, &auth, &creds, false, Some(&p)).await
+    install_impl(plan::recorded_source(&p), approval, false, Some(&p)).await
 }
 
 async fn install_impl(
     source: &str,
-    grants: &[String],
-    origins: &[String],
-    auth_origins: &[String],
-    credentials: &[String],
+    approval: &PluginApproval,
     allow_legacy: bool,
     expected: Option<&LoadedPlugin>,
 ) -> anyhow::Result<InstalledPluginSummary> {
-    let source = source.trim();
-    ensure!(!source.is_empty(), "plugin source must not be empty");
     let plugin_root = root()?;
     ensure_owner_only_dir(&plugin_root)?;
     let staging = tempfile::tempdir_in(&plugin_root).context("create plugin staging directory")?;
-
-    let (manifest, resolved_source) = if Path::new(source).is_dir() {
-        let src = Path::new(source).to_path_buf();
-        let dst = staging.path().to_path_buf();
-        let manifest =
-            tokio::task::spawn_blocking(move || copy_local_plugin_dir(&src, &dst)).await??;
-        (manifest, format!("local:{source}"))
-    } else if source.starts_with("http://") || source.starts_with("https://") {
-        let manifest = download_and_extract_bundle(source, None, staging.path()).await?;
-        (manifest, source.to_owned())
-    } else {
-        validate_plugin_id(source)?;
-        let index = fetch_market_index(&market_url()?).await?;
-        let entry = index
-            .plugins
-            .into_iter()
-            .find(|item| item.id == source)
-            .with_context(|| {
-                format!("plugin `{source}` was not found in the Mixin plugin market")
-            })?;
-        let negotiated = (!grants.is_empty())
-            .then_some(entry.negotiated.as_ref())
-            .flatten();
-        let (url, digest) = negotiated.map_or((&entry.download_url, &entry.sha256), |art| {
-            (&art.download_url, &art.sha256)
-        });
-        let manifest = download_and_extract_bundle(url, Some(digest), staging.path()).await?;
-        if let Some(artifact) = negotiated {
-            ensure!(
-                manifest.schema_version == 2 && manifest.version == artifact.version,
-                "negotiated market artifact metadata mismatch"
-            );
-        }
-        ensure!(
-            manifest.id == entry.id,
-            "bundle manifest id `{}` does not match market id `{}`",
-            manifest.id,
-            entry.id
-        );
-        (manifest, format!("market:{}", entry.id))
-    };
-
-    if let Some(p) = expected {
-        ensure!(
-            p.manifest.id == manifest.id,
-            "updated source changed plugin identity"
-        );
-    }
+    let candidate = plan::Candidate::stage(
+        source,
+        staging.path(),
+        !allow_legacy
+            && (approval.approve_plan.is_some()
+                || !approval.grant.is_empty()
+                || expected.is_some_and(|p| p.manifest.schema_version == 2)),
+    )
+    .await?;
+    let manifest = &candidate.manifest;
+    ensure!(
+        expected.is_none_or(|p| p.manifest.id == manifest.id),
+        "updated source changed plugin identity"
+    );
     let state = load_state(&plugin_root)?;
     let previous = state.plugins.get(&manifest.id).cloned();
+    ensure!(
+        expected.is_none_or(|p| previous.as_ref() == Some(&p.record)),
+        PlanDenial::Stale("installation changed during update")
+    );
     ensure!(
         allow_legacy
             || manifest.schema_version == 2
@@ -228,35 +193,103 @@ async fn install_impl(
     )?;
     drop(state);
 
-    let activation = if manifest.schema_version == 2 {
-        let offer = crate::plugin::negotiation::offer(
-            &manifest,
-            grants,
-            origins,
-            auth_origins,
-            credentials,
-        )?;
-        Some(plugin_host::sidecar::preflight(&plugin_root, staging.path(), &manifest, offer).await?)
+    let needs_approval = approval.approve_plan.is_some()
+        || !approval.grant_scope.is_empty()
+        || !manifest.extensions.is_empty()
+        || expected.is_some_and(|p| plan::legacy_update_requires_plan(p, manifest))
+        || previous
+            .as_ref()
+            .is_some_and(|r| r.plan.is_some() && expected.is_some());
+    // Remember the actual index even when a legacy artifact is selected.
+    // Otherwise changing a custom market could silently transfer private data.
+    let mut receipt = if needs_approval
+        || manifest.schema_version == 2
+        || candidate.source.starts_with("market:")
+    {
+        let receipt = candidate.inspect(staging.path(), previous.as_ref()).await?;
+        if needs_approval {
+            candidate.authorize_plan(&receipt, approval, previous.as_ref(), expected.is_some())?;
+        }
+        Some(receipt)
     } else {
-        ensure!(
-            grants.is_empty()
-                && origins.is_empty()
-                && auth_origins.is_empty()
-                && credentials.is_empty(),
-            "v1 has no negotiated grants"
-        );
         None
     };
-    prewarm_node_runtime(&plugin_root, &manifest).await;
+    let same_source = previous
+        .as_ref()
+        .is_none_or(|old| candidate.matches_source(old));
+    ensure!(
+        same_source || load_plugin_secrets(&plugin_root, &manifest.id)?.is_empty(),
+        PlanDenial::Permission(
+            "remove the previous installation before changing a credential-bearing source".into()
+        )
+    );
+    let settings = previous
+        .as_ref()
+        .filter(|_| same_source)
+        .map(|r| r.settings.clone())
+        .unwrap_or_default();
+    plugin_host::extensions::validate_settings(manifest, &settings)?;
+
+    let mut migration = None;
+    if let Some(target_version) = Ledger::version_of(manifest)
+        && candidate.reusable_receipt(previous.as_ref()).is_some()
+    {
+        let old = load_plugin(&plugin_root, &manifest.id)?;
+        let state = Ledger::load(&plugin_root, &old)?;
+        if state.version != 0 && state.version != target_version {
+            migration = Some(
+                json!({"revision":state.revision,"value":state.state,"version":state.version,"target_version":target_version}),
+            );
+        }
+    }
+    let (activation, migrated) =
+        match plan::activation_for(&candidate, approval, expected.and(previous.as_ref()))? {
+            Some(offer) => {
+                let (activation, migrated) = plugin_host::sidecar::preflight_with_state(
+                    &plugin_root,
+                    staging.path(),
+                    manifest,
+                    offer,
+                    migration,
+                )
+                .await?;
+                (Some(activation), migrated)
+            }
+            None => (None, None),
+        };
+    if let Some(receipt) = &mut receipt {
+        receipt.activation_digest = plugin_host::sha256_hex(&serde_json::to_vec(&activation)?);
+        let stage = staging.path().to_path_buf();
+        let digest = tokio::task::spawn_blocking(move || plugin_host::store::bundle_digest(&stage))
+            .await??;
+        ensure!(
+            receipt.bundle_digest == digest,
+            PlanDenial::Stale("staged bundle has changed")
+        );
+    }
+    prewarm_node_runtime(&plugin_root, manifest).await;
     SHARED_SIDECAR_POOL.evict(&manifest.id).await;
     commit_staged_plugin_install(
         &plugin_root,
         staging,
-        &manifest,
-        resolved_source,
-        activation,
-        allow_legacy,
-        expected,
+        manifest,
+        InstalledPluginRecord {
+            activation,
+            plan: receipt,
+            enabled: previous.as_ref().is_none_or(|p| p.enabled),
+            source: candidate.source.clone(),
+            installed_at_ms: now_ms(),
+            mixin_provider_id: manifest
+                .capabilities
+                .provider
+                .as_ref()
+                .map(|cap| mixin_provider_id_for(&cap.provider_id)),
+            mixin_agent_id,
+            settings,
+        },
+        previous.as_ref(),
+        migrated,
+        same_source,
     )?;
     SHARED_SIDECAR_POOL.evict(&manifest.id).await;
 
@@ -279,40 +312,23 @@ fn commit_staged_plugin_install(
     plugin_root: &Path,
     staging: tempfile::TempDir,
     manifest: &PluginManifest,
-    resolved_source: String,
-    activation: Option<crate::plugin::negotiation::Activation>,
-    allow_legacy: bool,
-    expected: Option<&LoadedPlugin>,
+    mut record: InstalledPluginRecord,
+    previous: Option<&InstalledPluginRecord>,
+    migrated: Option<Value>,
+    same_source: bool,
 ) -> anyhow::Result<()> {
     let _lock = lock_state(plugin_root)?;
     let mut state = load_state(plugin_root)?;
-    let previous = state.plugins.get(&manifest.id).cloned();
-    if let Some(p) = expected {
-        ensure!(
-            previous
-                .as_ref()
-                .is_some_and(|r| r.activation == p.record.activation
-                    && r.installed_at_ms == p.record.installed_at_ms),
-            "stale installation during update"
-        );
-    }
     ensure!(
-        allow_legacy
-            || manifest.schema_version == 2
-            || previous.as_ref().is_none_or(|r| r.activation.is_none()),
-        "refusing implicit downgrade"
+        state.plugins.get(&manifest.id) == previous,
+        PlanDenial::Stale("installation or authorization changed")
     );
-    let mixin_agent_id = manifest
-        .capabilities
-        .agent
-        .as_ref()
-        .map(|cap| cap.id.clone());
     validate_agent_install_conflicts(
         plugin_root,
         &state,
         &manifest.id,
-        previous.as_ref(),
-        mixin_agent_id.as_deref(),
+        previous,
+        record.mixin_agent_id.as_deref(),
     )?;
     validate_provider_install_conflicts(
         plugin_root,
@@ -323,28 +339,51 @@ fn commit_staged_plugin_install(
 
     let target_dir = installed_dir(plugin_root, &manifest.id)?;
     let had_previous_provider = previous
-        .as_ref()
         .and_then(|prev| prev.mixin_provider_id.as_deref())
         .is_some();
-    let mixin_provider_id = manifest
-        .capabilities
-        .provider
-        .as_ref()
-        .map(|cap| mixin_provider_id_for(&cap.provider_id));
-    let enabled = previous.as_ref().is_none_or(|prev| prev.enabled);
-    let record = InstalledPluginRecord {
-        activation,
-        enabled,
-        source: resolved_source,
-        installed_at_ms: now_ms(),
-        mixin_provider_id,
-        mixin_agent_id,
-        settings: previous.map(|prev| prev.settings).unwrap_or_default(),
+    let destination = plugin_host::store::installation_data_dir(plugin_root, manifest, &record)?;
+    // Only migrate a currently installed legacy ledger from the same verified
+    // source. An unrelated install reusing an ID must not inherit its data.
+    let migrate_legacy = same_source
+        && manifest.id == "model-fingerprint"
+        && !manifest.extensions.is_empty()
+        && previous.is_some_and(|old| old.activation.is_none());
+    let pending = if let Some(update) = migrated {
+        let old = load_plugin(plugin_root, &manifest.id)?;
+        let mut ledger = Ledger::load(plugin_root, &old)?;
+        record
+            .plan
+            .as_mut()
+            .context("missing migration receipt")?
+            .state_generation = uuid::Uuid::new_v4().to_string();
+        let next = LoadedPlugin {
+            manifest: manifest.clone(),
+            record: record.clone(),
+            dir: target_dir.clone(),
+            data_dir: destination.clone(),
+        };
+        ledger.change_state(&next, &update)?;
+        Some((ledger, next))
+    } else {
+        None
     };
     state.plugins.insert(manifest.id.clone(), record);
 
     install_dir_with_backup(staging, &target_dir, || {
-        ensure_owner_only_dir(&data_dir(plugin_root, &manifest.id)?)?;
+        ensure_owner_only_dir(&destination)?;
+        if migrate_legacy {
+            let old = data_dir(plugin_root, &manifest.id)?.join("fingerprint-db.json");
+            let target = destination.join("fingerprint-db.json");
+            if old.try_exists()? && !target.try_exists()? {
+                ensure!(old.symlink_metadata()?.is_file(), "invalid legacy ledger");
+                let bytes = fs::read(old)?;
+                ensure!(
+                    serde_json::from_slice::<Value>(&bytes)?.is_object(),
+                    "invalid legacy ledger"
+                );
+                crate::platform::write_owner_only(&target, &bytes)?;
+            }
+        }
         if manifest.capabilities.provider.is_none()
             && (had_previous_provider
                 || crate::config::load_stored_config_read_only()?.is_some_and(|c| {
@@ -355,8 +394,28 @@ fn commit_staged_plugin_install(
         {
             remove_plugin_provider_from_config(&manifest.id)?;
         }
-        save_state(plugin_root, &state)
-    })
+        if let Some((ledger, next)) = &pending {
+            ledger.save(plugin_root, next)?;
+        }
+        let commit = plugin_host::store::commit_registry(plugin_root, &state);
+        if commit.is_err()
+            && let Some((_, next)) = &pending
+        {
+            // This generation has a fresh UUID and has never been published.
+            let path = plugin_host::extensions::path(plugin_root, next)?;
+            if let Err(error) = fs::remove_file(path) {
+                tracing::warn!(%error,"failed to remove unpublished state generation");
+            }
+        }
+        commit
+    })?;
+    plugin_host::touch_pipeline_generation(plugin_root).map_err(|source| {
+        super::error::OperationError::AfterCommit {
+            stage: "plugin_reload",
+            source,
+        }
+    })?;
+    Ok(())
 }
 
 fn install_dir_with_backup<T>(
@@ -460,8 +519,14 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
             .get(id)
             .cloned()
             .with_context(|| format!("native plugin `{id}` is not installed"))?;
+        if enabled && record.plan.is_some() {
+            load_plugin(&plugin_root, id)?;
+        }
         if !enabled && let Some(agent_id) = resolve_record_agent_id(&plugin_root, id, &record) {
             ensure_agent_disconnected(&agent_id, "disabling", id)?;
+        }
+        if !enabled {
+            clear_plugin_health(&plugin_root, id)?;
         }
         if plugin_owns_provider(&plugin_root, id, &record)? {
             crate::config::mutate_stored_config(|config| {
@@ -481,6 +546,10 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
                 && let Some(a) = record.activation.as_mut()
             {
                 a.grant_revision = uuid::Uuid::new_v4().to_string();
+                if let Some(plan) = &mut record.plan {
+                    plan.activation_digest =
+                        plugin_host::sha256_hex(&serde_json::to_vec(&record.activation)?);
+                }
             }
             record.enabled = enabled;
         }
@@ -529,6 +598,10 @@ pub async fn set_config(
             .with_context(|| format!("native plugin `{id}` is not installed"))?;
         if let Some(a) = record.activation.as_mut() {
             a.grant_revision = uuid::Uuid::new_v4().to_string();
+            if let Some(plan) = &mut record.plan {
+                plan.activation_digest =
+                    plugin_host::sha256_hex(&serde_json::to_vec(&record.activation)?);
+            }
         }
         for (key, value) in values {
             if value.is_null() {
@@ -537,6 +610,7 @@ pub async fn set_config(
                 record.settings.insert(key, value);
             }
         }
+        plugin_host::extensions::validate_settings(&loaded.manifest, &record.settings)?;
         save_state(&plugin_root, &state)?;
 
         if !secret_updates.is_empty() {
@@ -688,7 +762,133 @@ pub async fn fetch_provider_quota_rows(
         .collect())
 }
 
+pub fn query(id: &str, metric: Option<&str>) -> anyhow::Result<Value> {
+    query_with_age(id, metric, None)
+}
+
+pub fn query_with_age(
+    id: &str,
+    metric: Option<&str>,
+    max_age_secs: Option<u64>,
+) -> anyhow::Result<Value> {
+    let root = root()?;
+    let plugin = load_plugin(&root, id)?;
+    ensure!(
+        plugin.record.enabled
+            && plugin.manifest.schema_version == 2
+            && plugin.allows("metrics.own@1"),
+        PlanDenial::ReadDenied("metrics.own@1 is not active")
+    );
+    let _guard = plugin.effect_guard(&root)?;
+    let ledger = Ledger::load(&root, &plugin).context(PlanDenial::Unavailable)?;
+    let mut result = ledger.query(&plugin);
+    if ledger.updated_ms != 0
+        && max_age_secs.is_some_and(|secs| {
+            now_ms().saturating_sub(ledger.updated_ms) > secs.saturating_mul(1000)
+        })
+    {
+        result["read_status"] = json!("stale");
+    }
+    if let Some(key) = metric {
+        let value = result["values"]
+            .get(key)
+            .context("undeclared metric")?
+            .clone();
+        result["values"] = json!({(key):value});
+    }
+    Ok(result)
+}
+
+pub fn explain(id: &str, provider: &str, model: &str) -> anyhow::Result<Value> {
+    let root = root()?;
+    let plugin = load_plugin(&root, id)?;
+    let compiled = plugin_host::CompiledDeclarative::compile(std::slice::from_ref(&plugin));
+    let policy = compiled.changes(provider, model);
+    let mut eligible = Vec::new();
+    let mut excluded = Vec::new();
+    let mut subscriptions = BTreeMap::new();
+    for item in &plugin.manifest.extensions {
+        let matched = match &item.kind {
+            Registration::Subscription {
+                event,
+                providers,
+                models,
+                ..
+            } => {
+                subscriptions.insert(&item.id, event);
+                (providers.is_empty() || providers.iter().any(|p| p == provider))
+                    && (models.is_empty() || models.iter().any(|m| m == model))
+            }
+            Registration::Transform { .. } => compiled.redacts(provider),
+            _ => continue,
+        };
+        if matched && plugin.record.enabled {
+            eligible.push(&item.id)
+        } else {
+            excluded.push(&item.id)
+        }
+    }
+    let coverage = if policy {
+        "enforced"
+    } else if !eligible.is_empty() {
+        "observe_only"
+    } else {
+        "out_of_scope"
+    };
+    let stats = if plugin.manifest.schema_version == 2
+        && plugin.allows("metrics.own@1")
+        && plugin.record.enabled
+    {
+        Some(query(id, None)?)
+    } else {
+        None
+    };
+    Ok(
+        json!({"id":id,"enabled":plugin.record.enabled,"provider":provider,"model":model,
+        "eligible":eligible,"excluded":excluded,"events":subscriptions,"coverage":coverage,"opaque_messages":if policy {"reject"}else{"unsupported"},
+        "metrics":stats,"host_dropped_events":plugin_host::store::observer_drops(&root)?}),
+    )
+}
+
+fn verified_target(
+    plugin: &LoadedPlugin,
+    provider: &str,
+    model: Option<&str>,
+) -> anyhow::Result<Value> {
+    plugin.activation()?.permits("ui.target@1")?;
+    check_target(provider, model)
+}
+
+fn check_target(provider: &str, model: Option<&str>) -> anyhow::Result<Value> {
+    let config = crate::config::load_stored_config_read_only()?.unwrap_or_default();
+    let target = config
+        .providers
+        .iter()
+        .find(|p| p.enabled && p.id == provider)
+        .context("unknown or disabled target provider")?;
+    let mut result = json!({"provider_id":provider});
+    if let Some(model) = model {
+        ensure!(
+            target.selected_models.iter().any(|m| m == model)
+                || (target.selected_models.is_empty()
+                    && target.cached_models.iter().any(|m| m.id == model)),
+            "unknown target model"
+        );
+        result["model_id"] = json!(model);
+    }
+    Ok(result)
+}
+
 pub async fn render_view(id: &str, slot: Option<&str>) -> anyhow::Result<UiView> {
+    render_view_for(id, slot, None, None, None).await
+}
+pub async fn render_view_for(
+    id: &str,
+    slot: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    locale: Option<&str>,
+) -> anyhow::Result<UiView> {
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, id)?;
     if loaded.manifest.schema_version == 2 {
@@ -698,24 +898,61 @@ pub async fn render_view(id: &str, slot: Option<&str>) -> anyhow::Result<UiView>
         let slot_id = match slot {
             "plugin_detail" => crate::plugin::UiSlot::PluginDetail,
             "quota_wall" => crate::plugin::UiSlot::QuotaWall,
+            "dashboard_card" => crate::plugin::UiSlot::DashboardCard,
+            "provider_badge" => crate::plugin::UiSlot::ProviderBadge,
+            "model_row" => crate::plugin::UiSlot::ModelRow,
             _ => anyhow::bail!("inactive UI slot"),
         };
         ensure!(
             loaded.manifest.ui.slots.contains(&slot_id),
-            "undeclared UI slot"
+            "inactive UI slot: undeclared UI slot"
         );
+        let mut input = json!({"slot":slot,"supported_blocks":["notice","summary_cards","progress_list","table","key_values","badges","text"]});
+        if matches!(slot, "provider_badge" | "model_row") {
+            ensure!(
+                (slot == "model_row") == model.is_some(),
+                "invalid slot target"
+            );
+            input["target"] =
+                verified_target(&loaded, provider.context("provider is required")?, model)?;
+        }
+        if let Some(lang) = locale {
+            ensure!(
+                lang.len() <= 32 && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "invalid locale"
+            );
+            input["locale"] = json!(lang);
+        }
+        if !loaded.manifest.extensions.is_empty() {
+            let _guard = loaded.effect_guard(&plugin_root)?;
+            if let Some(view) =
+                Ledger::load(&plugin_root, &loaded)?.view(&loaded, slot_id, locale.unwrap_or("en"))
+            {
+                return Ok(view);
+            }
+            ensure!(
+                loaded.manifest.runtime.kind == PluginRuntimeKind::NodeStdio,
+                "unregistered view"
+            );
+        }
         if loaded.manifest.runtime.kind == PluginRuntimeKind::Declarative {
             return Ok(render_declarative_view(&loaded, &Default::default(), &[]));
         }
-        let raw=SHARED_SIDECAR_POOL.call_plugin(&plugin_root,&loaded,"ui.render",json!({"slot":slot,"supported_blocks":["notice","summary_cards","progress_list","table","key_values","badges","text"]})).await?;
+        let raw = SHARED_SIDECAR_POOL
+            .call_plugin(&plugin_root, &loaded, "ui.render", input)
+            .await?;
         let mut wire = raw;
         wire.as_object_mut()
             .context("invalid view")?
             .insert("plugin_id".into(), json!(id));
         return serde_json::from_value(wire).context("invalid v2 view");
     }
-    let telemetry = load_telemetry(&plugin_root).unwrap_or_default();
-    let health = load_health_records(&plugin_root).unwrap_or_default();
+    ensure!(
+        !matches!(slot, Some("model_row" | "provider_badge")),
+        "target views require schema 2"
+    );
+    let telemetry = load_telemetry(&plugin_root)?;
+    let health = load_health_records(&plugin_root)?;
     match loaded.manifest.runtime.kind {
         PluginRuntimeKind::Declarative => Ok(render_declarative_view(&loaded, &telemetry, &health)),
         PluginRuntimeKind::NodeStdio => {
@@ -745,6 +982,15 @@ pub async fn run_action(
     action_id: &str,
     params: Value,
 ) -> anyhow::Result<ActionExecutionResult> {
+    run_confirmed_action(id, action_id, params, false).await
+}
+
+pub async fn run_confirmed_action(
+    id: &str,
+    action_id: &str,
+    mut params: Value,
+    confirmed: bool,
+) -> anyhow::Result<ActionExecutionResult> {
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, id)?;
     ensure!(loaded.record.enabled, "native plugin `{id}` is disabled");
@@ -765,6 +1011,42 @@ pub async fn run_action(
             .iter()
             .find(|a| a.id == action_id)
             .context("undeclared action")?;
+        ensure!(
+            !action.dangerous || loaded.manifest.extensions.is_empty() || confirmed,
+            "dangerous operation requires --confirm"
+        );
+        if let Some(Registration::Action { effect, targets }) = loaded
+            .manifest
+            .extensions
+            .iter()
+            .find(|e| e.id == action_id)
+            .map(|e| &e.kind)
+        {
+            ensure!(params == json!({}), "unexpected action input");
+            Ledger::apply(&plugin_root, &loaded, *effect, targets)?;
+            return Ok(ActionExecutionResult {
+                plugin_id: id.to_owned(),
+                action_id: action_id.to_owned(),
+                ok: true,
+                message: action.label.clone(),
+                data: Some(json!({"committed":true,"stage":"complete"})),
+                view: None,
+                health_updates: Vec::new(),
+            });
+        }
+        let mut input =
+            json!({"action_id":action_id,"operation_id":uuid::Uuid::new_v4().to_string()});
+        if action.requires_target_model {
+            let target = params
+                .as_object_mut()
+                .and_then(|v| v.remove("target"))
+                .context("action requires an explicit target")?;
+            input["target"] = verified_target(
+                &loaded,
+                target["provider_id"].as_str().context("missing provider")?,
+                Some(target["model_id"].as_str().context("missing model")?),
+            )?;
+        }
         if let Some(schema) = &action.input_schema {
             schema.check(&params)?;
         }
@@ -775,11 +1057,10 @@ pub async fn run_action(
             .await;
         }
         loaded.activation()?.permits("ui.action@1")?;
-        ensure!(
-            !action.requires_target_model,
-            "action requires an explicit target"
-        );
-        let raw=SHARED_SIDECAR_POOL.call_plugin(&plugin_root,&loaded,"action.run",json!({"action_id":action_id,"input":params,"operation_id":uuid::Uuid::new_v4().to_string()})).await?;
+        input["input"] = params;
+        let raw = SHARED_SIDECAR_POOL
+            .call_plugin(&plugin_root, &loaded, "action.run", input)
+            .await?;
         let mut wire = raw;
         let object = wire.as_object_mut().context("invalid action response")?;
         object.insert("plugin_id".into(), json!(id));

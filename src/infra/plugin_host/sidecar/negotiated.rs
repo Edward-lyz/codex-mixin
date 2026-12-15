@@ -16,10 +16,24 @@ pub async fn preflight(
     root: &Path,
     stage: &Path,
     manifest: &PluginManifest,
-    mut activation: Activation,
+    activation: Activation,
 ) -> anyhow::Result<Activation> {
+    Ok(
+        preflight_with_state(root, stage, manifest, activation, None)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn preflight_with_state(
+    root: &Path,
+    stage: &Path,
+    manifest: &PluginManifest,
+    mut activation: Activation,
+    migration: Option<Value>,
+) -> anyhow::Result<(Activation, Option<Value>)> {
     if manifest.runtime.kind == PluginRuntimeKind::Declarative {
-        return Ok(activation);
+        return Ok((activation, None));
     }
     let scratch = tempfile::tempdir_in(root)?;
     let plugin = LoadedPlugin {
@@ -28,6 +42,7 @@ pub async fn preflight(
         data_dir: scratch.path().to_path_buf(),
         record: InstalledPluginRecord {
             activation: Some(activation.clone()),
+            plan: None,
             enabled: true,
             source: String::new(),
             installed_at_ms: 0,
@@ -37,10 +52,33 @@ pub async fn preflight(
         },
     };
     let handle = SidecarHandle::spawn(root, &plugin, String::new()).await?;
-    let selected = handshake(&handle, &plugin).await;
+    let result = async {
+        activation.accepted = handshake(&handle, &plugin).await?;
+        let Some(state) = migration else {
+            return Ok((activation, None));
+        };
+        activation.permits("state.own@1")?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let reply = handle
+            .call(
+                "extension.migrate",
+                json!({"call_id":uuid::Uuid::new_v4().to_string(),
+            "settings":{},"input":{"state":state,"operation_id":operation}}),
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .await?;
+        let update = reply
+            .get("state_update")
+            .context("migration requires state_update")?;
+        anyhow::ensure!(
+            update["operation_id"] == operation,
+            "mismatched migration operation"
+        );
+        Ok((activation, Some(update.clone())))
+    }
+    .await;
     handle.shutdown().await;
-    activation.accepted = selected?;
-    Ok(activation)
+    result
 }
 pub(super) async fn handshake(
     handle: &SidecarHandle,
@@ -67,6 +105,9 @@ pub(super) fn authorize(p: &LoadedPlugin, method: &str) -> anyhow::Result<()> {
         "ui.render" => "ui.view@1",
         "action.run" => "ui.action@1",
         "observer.on_turn_finished" => "observer.health@1",
+        "extension.attempt" => "observe.attempt@1",
+        "extension.turn" => "observe.turn@1",
+        "extension.tick" => "task.interval@1",
         _ => anyhow::bail!("unsupported v2 method: {method}"),
     })
 }

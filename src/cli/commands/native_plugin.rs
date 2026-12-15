@@ -31,6 +31,20 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Preview a package and its approval scopes without running plugin code.
+    Plan {
+        #[arg(
+            value_name = "SOURCE",
+            conflicts_with = "update",
+            required_unless_present = "update"
+        )]
+        source: Option<String>,
+        /// Preview the candidate from an installed plugin's recorded source.
+        #[arg(long, value_name = "ID")]
+        update: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Install a native plugin by market ID, local directory path, or bundle URL.
     Install {
         #[arg(
@@ -41,18 +55,8 @@ pub(in crate::cli) enum NativePluginCommand {
         source_positional: Option<String>,
         #[arg(long)]
         source: Option<String>,
-        /// Approve one declared schema-2 capability (repeatable).
-        #[arg(long)]
-        grant: Vec<String>,
-        /// Approve one declared provider origin (repeatable).
-        #[arg(long)]
-        grant_origin: Vec<String>,
-        /// Approve a declared HTTPS login origin (repeatable).
-        #[arg(long)]
-        grant_auth_origin: Vec<String>,
-        /// Grant a declared method read/write scope on one credential, METHOD:KEY.
-        #[arg(long)]
-        grant_credential: Vec<String>,
+        #[command(flatten)]
+        approval: ApprovalArg,
         /// Replace an existing negotiated installation with the legacy package and v1 permissions.
         #[arg(long)]
         allow_legacy_downgrade: bool,
@@ -65,8 +69,13 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Update from the recorded source without expanding the installation's grants.
-    Update(PluginIdArg),
+    /// Update from the recorded source; expanding a plan requires fresh approval.
+    Update {
+        #[command(flatten)]
+        plugin: PluginIdArg,
+        #[command(flatten)]
+        approval: ApprovalArg,
+    },
     /// Read bounded host lifecycle events; plugin output and credentials are never included.
     Logs(PluginIdArg),
     /// Remove an installed native plugin and clean up its managed provider and secrets.
@@ -82,6 +91,25 @@ pub(in crate::cli) enum NativePluginCommand {
         #[command(subcommand)]
         command: NativePluginConfigCommand,
     },
+    /// Read this installation's counters and derived values.
+    Query {
+        #[command(flatten)]
+        plugin: PluginIdArg,
+        #[arg(long)]
+        metric: Option<String>,
+        /// Mark older samples as stale, without discarding accumulated totals.
+        #[arg(long)]
+        max_age_secs: Option<u64>,
+    },
+    /// Explain policy and event selection for a target, without sending a request.
+    Explain {
+        #[command(flatten)]
+        plugin: PluginIdArg,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        model: String,
+    },
     /// Render a plugin's declarative UI view as structured JSON or plain text.
     View {
         #[arg(
@@ -95,6 +123,12 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         slot: Option<String>,
         #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        locale: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Execute a declared plugin action.
@@ -105,6 +139,8 @@ pub(in crate::cli) enum NativePluginCommand {
         action: String,
         #[arg(long)]
         params_json: Option<String>,
+        #[arg(long)]
+        confirm: bool,
         #[arg(long)]
         json: bool,
     },
@@ -124,6 +160,41 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub(in crate::cli) struct ApprovalArg {
+    /// Approve the exact digest printed by plugin plan.
+    #[arg(long, value_name = "DIGEST")]
+    approve_plan: Option<String>,
+    /// Approve one named extension scope from the plan (repeatable).
+    #[arg(long, value_name = "SCOPE_ID", requires = "approve_plan")]
+    grant_scope: Vec<String>,
+    /// Approve one declared schema-2 capability (repeatable).
+    #[arg(long)]
+    grant: Vec<String>,
+    /// Approve one declared provider origin (repeatable).
+    #[arg(long)]
+    grant_origin: Vec<String>,
+    /// Approve a declared HTTPS login origin (repeatable).
+    #[arg(long)]
+    grant_auth_origin: Vec<String>,
+    /// Grant a declared method read/write scope on one credential, METHOD:KEY.
+    #[arg(long)]
+    grant_credential: Vec<String>,
+}
+
+impl From<ApprovalArg> for native_plugins::PluginApproval {
+    fn from(arg: ApprovalArg) -> Self {
+        Self {
+            approve_plan: arg.approve_plan,
+            grant_scope: arg.grant_scope,
+            grant: arg.grant,
+            grant_origin: arg.grant_origin,
+            grant_auth_origin: arg.grant_auth_origin,
+            grant_credential: arg.grant_credential,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -172,6 +243,11 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             run_market(&query, limit, json).await
         }
         NativePluginCommand::MarketUrl { url, json } => run_market_url(url, json),
+        NativePluginCommand::Plan {
+            source,
+            update,
+            json,
+        } => run_plan(source.as_deref(), update.as_deref(), json).await,
         NativePluginCommand::Validate { path, json } => {
             let m = codex_mixin::plugin_host::load_manifest(&path)?;
             if json {
@@ -184,22 +260,16 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             }
         }
         NativePluginCommand::Install {
-            grant,
-            grant_origin,
-            grant_auth_origin,
-            grant_credential,
+            approval,
             allow_legacy_downgrade,
             source_positional,
             source,
             json,
         } => {
             let source = source.or(source_positional).unwrap_or_default();
-            let installed = native_plugins::install_with_grants(
+            let installed = native_plugins::install_with_approval(
                 &source,
-                &grant,
-                &grant_origin,
-                &grant_auth_origin,
-                &grant_credential,
+                &approval.into(),
                 allow_legacy_downgrade,
             )
             .await?;
@@ -213,7 +283,7 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
                 Ok(())
             }
         }
-        NativePluginCommand::Update(arg) => update_plugin(arg).await,
+        NativePluginCommand::Update { plugin, approval } => update_plugin(plugin, approval).await,
         NativePluginCommand::Logs(arg) => plugin_logs(arg),
         NativePluginCommand::Remove(arg) => {
             let id = arg.id.or(arg.id_positional).unwrap_or_default();
@@ -238,14 +308,44 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             }
         }
         NativePluginCommand::Config { command } => run_config(command).await,
+        NativePluginCommand::Query {
+            plugin,
+            metric,
+            max_age_secs,
+        } => {
+            let id = plugin.id.or(plugin.id_positional).unwrap_or_default();
+            print_json(&native_plugins::query_with_age(
+                &id,
+                metric.as_deref(),
+                max_age_secs,
+            )?)
+        }
+        NativePluginCommand::Explain {
+            plugin,
+            provider,
+            model,
+        } => {
+            let id = plugin.id.or(plugin.id_positional).unwrap_or_default();
+            print_json(&native_plugins::explain(&id, &provider, &model)?)
+        }
         NativePluginCommand::View {
             id_positional,
             id,
             slot,
+            provider,
+            model,
+            locale,
             json,
         } => {
             let id = id.or(id_positional).unwrap_or_default();
-            let view = native_plugins::render_view(&id, slot.as_deref()).await?;
+            let view = native_plugins::render_view_for(
+                &id,
+                slot.as_deref(),
+                provider.as_deref(),
+                model.as_deref(),
+                locale.as_deref(),
+            )
+            .await?;
             if json {
                 print_json(&view)
             } else {
@@ -257,8 +357,9 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             id,
             action,
             params_json,
+            confirm,
             json,
-        } => plugin_action(&id, &action, params_json, json).await,
+        } => plugin_action(&id, &action, params_json, confirm, json).await,
         NativePluginCommand::Probe {
             id,
             provider,
@@ -295,6 +396,33 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             }
         }
     }
+}
+
+async fn run_plan(source: Option<&str>, update: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let plan = if let Some(id) = update {
+        native_plugins::plan_update(id).await?
+    } else {
+        native_plugins::plan(source.context("missing plugin source")?).await?
+    };
+    if json {
+        return print_json(&plan);
+    }
+    println!(
+        "Plan for {} {} ({})",
+        plan["id"], plan["version"], plan["source"]
+    );
+    println!(
+        "Digest: {}",
+        plan["plan_digest"].as_str().unwrap_or_default()
+    );
+    println!("Required capabilities: {}", plan["requires"]);
+    println!("Additional scopes: {}", plan["added"]);
+    println!("Retained scopes: {}", plan["retained"]);
+    println!("Removed scopes: {}", plan["removed"]);
+    if plan["requires_extension_host"] == true {
+        println!("Use a gateway that supports extensions.plan@1 before enabling this plugin.");
+    }
+    Ok(())
 }
 
 async fn run_status(json: bool) -> anyhow::Result<()> {
@@ -488,9 +616,9 @@ fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn update_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
+async fn update_plugin(arg: PluginIdArg, approval: ApprovalArg) -> anyhow::Result<()> {
     let id = arg.id.or(arg.id_positional).unwrap_or_default();
-    let p = native_plugins::update(&id).await?;
+    let p = native_plugins::update_with_approval(&id, &approval.into()).await?;
     if arg.json {
         print_json(&p)
     } else {
@@ -516,6 +644,7 @@ async fn plugin_action(
     id: &str,
     action: &str,
     params_json: Option<String>,
+    confirm: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let params = match params_json {
@@ -524,7 +653,7 @@ async fn plugin_action(
         }
         _ => json!({}),
     };
-    let result = native_plugins::run_action(id, action, params).await?;
+    let result = native_plugins::run_confirmed_action(id, action, params, confirm).await?;
     if json {
         print_json(&result)
     } else {

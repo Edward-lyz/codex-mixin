@@ -7,6 +7,7 @@ pub(crate) fn resolve_native_plugin_request(
     prepared: &crate::plugin::PreparedUpstreamRequest,
     policy: &crate::provider::ProviderRequestPolicy,
     body: &mut Value,
+    requires_policy: impl FnOnce() -> Result<bool, GatewayError>,
 ) -> Result<(reqwest::Url, reqwest::header::HeaderMap), GatewayError> {
     let target_url = match prepared.url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
@@ -68,11 +69,16 @@ pub(crate) fn resolve_native_plugin_request(
         })?;
         headers.insert(header_name, header_value);
     }
-    if let Some(patch) = prepared.body_patch.as_ref().and_then(Value::as_object)
-        && let Some(target) = body.as_object_mut()
-    {
-        for (key, value) in patch {
-            target.insert(key.clone(), value.clone());
+    if let Some(patch) = prepared.body_patch.as_ref().and_then(Value::as_object) {
+        if !patch.is_empty() && requires_policy()? {
+            return Err(GatewayError::BadRequest(
+                "required request policy cannot inspect a late provider body patch".into(),
+            ));
+        }
+        if let Some(target) = body.as_object_mut() {
+            for (key, value) in patch {
+                target.insert(key.clone(), value.clone());
+            }
         }
     }
     Ok((target_url, headers))

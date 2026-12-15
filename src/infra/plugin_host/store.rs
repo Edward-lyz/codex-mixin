@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,10 +39,12 @@ pub struct PluginRegistryState {
     pub plugins: BTreeMap<String, InstalledPluginRecord>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct InstalledPluginRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<crate::plugin::negotiation::Activation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<InstalledPlanReceipt>,
     pub enabled: bool,
     pub source: String,
     pub installed_at_ms: u64,
@@ -51,6 +54,122 @@ pub struct InstalledPluginRecord {
     pub mixin_agent_id: Option<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct InstalledPlanReceipt {
+    pub namespace: String,
+    /// Versioned separately: an old and a staged installation can share metric
+    /// history without exposing an uncommitted state migration to readers.
+    #[serde(default)]
+    pub(crate) state_generation: String,
+    pub(crate) source_identity: String,
+    pub(crate) source: String,
+    pub(crate) bundle_digest: String,
+    pub(crate) plan_digest: String,
+    pub(crate) activation_digest: String,
+    pub(crate) authorization: Value,
+    pub(crate) scopes: BTreeMap<String, Value>,
+}
+
+pub(crate) fn bundle_digest(dir: &Path) -> anyhow::Result<String> {
+    use ring::digest::{Context as Digest, SHA256};
+
+    // Match the package's file count and size limits; bound empty directory traversal too.
+    const MAX_FILES: usize = 512;
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    ensure!(
+        fs::symlink_metadata(dir)?.is_dir(),
+        "invalid plugin directory"
+    );
+    let mut entries = BTreeMap::new();
+    let mut total_bytes = 0;
+    let mut files = 0;
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).min_depth(1) {
+        let entry = entry?;
+        ensure!(
+            entries.len() < MAX_ENTRIES,
+            "plugin has too many directory entries"
+        );
+        let rel = entry.path().strip_prefix(dir)?;
+        let file_type = entry.file_type();
+        let digest = if file_type.is_file() {
+            files += 1;
+            ensure!(files <= MAX_FILES, "plugin has too many files");
+            let mut ctx = Digest::new(&SHA256);
+            let mut file = fs::File::open(entry.path())?.take(MAX_BYTES - total_bytes + 1);
+            let mut chunk = [0_u8; 8192];
+            loop {
+                let bytes = file.read(&mut chunk)?;
+                if bytes == 0 {
+                    break;
+                }
+                total_bytes += bytes as u64;
+                ensure!(
+                    total_bytes <= MAX_BYTES,
+                    "plugin exceeds maximum unpacked size"
+                );
+                ctx.update(&chunk[..bytes]);
+            }
+            Some(ctx.finish())
+        } else {
+            ensure!(
+                file_type.is_dir(),
+                "invalid entry in installed plugin bundle"
+            );
+            None
+        };
+        entries.insert(rel.as_os_str().to_owned(), digest);
+    }
+    let mut tree = Digest::new(&SHA256);
+    for (rel, digest) in entries {
+        tree.update(rel.as_encoded_bytes());
+        // NUL cannot appear in a filesystem path; the fixed-size file hash is unambiguous.
+        tree.update(&[0, u8::from(digest.is_some())]);
+        if let Some(digest) = digest {
+            tree.update(digest.as_ref());
+        }
+    }
+    Ok(tree
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn validate_plan_receipt(
+    dir: &Path,
+    manifest: &PluginManifest,
+    record: &InstalledPluginRecord,
+) -> anyhow::Result<()> {
+    let Some(receipt) = &record.plan else {
+        ensure!(
+            manifest.extensions.is_empty()
+                && record
+                    .activation
+                    .as_ref()
+                    .is_none_or(|a| !a.accepted.contains("extensions.plan@1")),
+            "missing approved extension plan"
+        );
+        return Ok(());
+    };
+    ensure!(
+        receipt.source == record.source
+            && !receipt.namespace.is_empty()
+            && receipt.scopes.len() == manifest.extensions.len()
+            && manifest
+                .extensions
+                .iter()
+                .all(|e| receipt.scopes.contains_key(&e.id))
+            && receipt.activation_digest
+                == super::sha256_hex(&serde_json::to_vec(&record.activation)?)
+            && receipt.bundle_digest == bundle_digest(dir)?,
+        "installed plugin plan receipt is stale"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -189,7 +308,9 @@ impl LoadedPlugin {
         let expected = self.activation()?;
         let current = load_state(root)?.plugins.remove(&self.manifest.id);
         anyhow::ensure!(
-            current.is_some_and(|r| r.enabled && r.activation.as_ref() == Some(expected)),
+            current.is_some_and(|r| r.enabled
+                && r.activation.as_ref() == Some(expected)
+                && r.plan == self.record.plan),
             "stale_activation: plugin was removed, changed, or disabled"
         );
         Ok(())
@@ -265,6 +386,23 @@ pub fn data_dir(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
     Ok(root.join("data").join(id))
 }
 
+pub(crate) fn installation_data_dir(
+    root: &Path,
+    manifest: &PluginManifest,
+    record: &InstalledPluginRecord,
+) -> anyhow::Result<PathBuf> {
+    if !manifest.extensions.is_empty() {
+        let receipt = record
+            .plan
+            .as_ref()
+            .context("missing installation receipt")?;
+        return Ok(root
+            .join("extension-data")
+            .join(super::sha256_hex(receipt.namespace.as_bytes())));
+    }
+    data_dir(root, &manifest.id)
+}
+
 pub fn lock_state(root: &Path) -> anyhow::Result<fs::File> {
     ensure_owner_only_dir(root)?;
     let lock_path = root.join(STATE_LOCK_FILE);
@@ -293,10 +431,16 @@ pub fn load_state(root: &Path) -> anyhow::Result<PluginRegistryState> {
 }
 
 pub fn save_state(root: &Path, state: &PluginRegistryState) -> anyhow::Result<()> {
+    commit_registry(root, state)?;
+    touch_pipeline_generation(root)
+}
+
+/// A failed reload notification must not roll back the package after publishing
+/// a registry pointer to the new package and its state generation.
+pub(crate) fn commit_registry(root: &Path, state: &PluginRegistryState) -> anyhow::Result<()> {
     ensure_owner_only_dir(root)?;
     let bytes = serde_json::to_vec_pretty(state)?;
-    write_owner_only(&root.join(STATE_FILE), &bytes)?;
-    touch_pipeline_generation(root)
+    write_owner_only(&root.join(STATE_FILE), &bytes)
 }
 
 pub fn mutate_state<T>(
@@ -384,11 +528,17 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
     let mut loaded = Vec::with_capacity(state.plugins.len());
     for (id, record) in state.plugins {
         let dir = installed_dir(root, &id)?;
+        let legacy_policy = record
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.accepted.contains("declarative.rules@1"));
         let required = record.enabled
-            && record
-                .activation
-                .as_ref()
-                .is_some_and(|a| a.accepted.contains("declarative.rules@1"));
+            && (record.plan.is_some()
+                || legacy_policy
+                || record
+                    .activation
+                    .as_ref()
+                    .is_some_and(|a| a.accepted.contains("extensions.plan@1")));
         if !dir.join(MANIFEST_FILE_NAME).is_file() {
             ensure!(!required, "mandatory plugin policy {id} is missing");
             continue;
@@ -396,16 +546,18 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
         match load_manifest(&dir) {
             Ok(manifest)
                 if manifest.id == id
-                    && (!required
+                    && (!(record.enabled && legacy_policy)
                         || manifest.schema_version == 2 && manifest.declarative.is_some()) =>
             {
-                let data_dir = data_dir(root, &id)?;
-                loaded.push(LoadedPlugin {
-                    manifest,
-                    record,
-                    dir,
-                    data_dir,
-                });
+                if validate_registry_plan(&dir, &manifest, &record)? {
+                    let data_dir = installation_data_dir(root, &manifest, &record)?;
+                    loaded.push(LoadedPlugin {
+                        manifest,
+                        record,
+                        dir,
+                        data_dir,
+                    });
+                }
             }
             Ok(manifest) => {
                 ensure!(!required, "mandatory plugin policy {id} has changed");
@@ -415,10 +567,11 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
                     "skipping native plugin with mismatched manifest id"
                 );
             }
+            Err(error) if required => {
+                return Err(error)
+                    .with_context(|| format!("mandatory plugin policy {id} is invalid"));
+            }
             Err(error) => {
-                if required {
-                    return Err(error).context(format!("mandatory plugin policy {id} is invalid"));
-                }
                 tracing::warn!(
                     plugin_id = %id,
                     error = %format!("{error:#}"),
@@ -428,6 +581,28 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
         }
     }
     Ok(loaded)
+}
+
+// An invalid approval is blocking only while the installation is enabled.
+fn validate_registry_plan(
+    dir: &Path,
+    manifest: &PluginManifest,
+    record: &InstalledPluginRecord,
+) -> anyhow::Result<bool> {
+    match validate_plan_receipt(dir, manifest, record) {
+        Ok(()) => Ok(true),
+        Err(error) if record.enabled => {
+            Err(error).with_context(|| format!("invalid approved plugin plan for {}", manifest.id))
+        }
+        Err(error) => {
+            tracing::warn!(
+                plugin_id = %manifest.id,
+                error = %format!("{error:#}"),
+                "skipping disabled plugin with invalid plan"
+            );
+            Ok(false)
+        }
+    }
 }
 
 pub fn load_plugin(root: &Path, id: &str) -> anyhow::Result<LoadedPlugin> {
@@ -445,11 +620,13 @@ pub fn load_plugin(root: &Path, id: &str) -> anyhow::Result<LoadedPlugin> {
         "plugin manifest id `{}` does not match `{id}`",
         manifest.id
     );
+    validate_plan_receipt(&dir, &manifest, &record)?;
+    let data_dir = installation_data_dir(root, &manifest, &record)?;
     Ok(LoadedPlugin {
         manifest,
         record,
         dir,
-        data_dir: data_dir(root, id)?,
+        data_dir,
     })
 }
 
@@ -768,7 +945,7 @@ pub fn record_telemetry(
     masked_delta: u64,
     restored_delta: u64,
 ) -> anyhow::Result<TargetTelemetryStats> {
-    let mut store = load_telemetry(root).unwrap_or_default();
+    let mut store = load_telemetry(root)?;
     store.total_masked = store.total_masked.saturating_add(masked_delta);
     store.total_restored = store.total_restored.saturating_add(restored_delta);
     let key = format!("{}/{}", turn.provider_id, turn.upstream_model_id);

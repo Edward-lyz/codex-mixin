@@ -92,6 +92,30 @@ plugins.install:
 plugins.install_from_source:
   en: "Install from source"
   zh-CN: "从来源安装"
+plugins.review_plan:
+  en: "Review plugin permissions"
+  zh-CN: "审查插件权限"
+plugins.review_update:
+  en: "Review update"
+  zh-CN: "检查更新"
+plugins.host_permissions:
+  en: "Host permissions"
+  zh-CN: "宿主权限"
+plugins.plan_artifact:
+  en: "Package and source"
+  zh-CN: "插件包与来源"
+plugins.scopes_added:
+  en: "Added scopes"
+  zh-CN: "新增范围"
+plugins.scopes_retained:
+  en: "Retained scopes"
+  zh-CN: "保留范围"
+plugins.scopes_removed:
+  en: "Removed scopes"
+  zh-CN: "移除范围"
+plugins.action_input:
+  en: "Action parameters must be a JSON object."
+  zh-CN: "操作参数必须是 JSON 对象。"
 plugins.source_hint:
   en: "Local plugin folder path, bundle URL, or market ID"
   zh-CN: "本地插件目录路径、插件包链接或市场 ID"

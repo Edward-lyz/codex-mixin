@@ -110,7 +110,7 @@ pub async fn download_and_extract_bundle(
     tokio::task::spawn_blocking(move || extract_tar_gz_safely(&owned, &target)).await?
 }
 
-async fn read_bounded_response(
+pub(crate) async fn read_bounded_response(
     mut response: reqwest::Response,
     max_bytes: usize,
     label: &str,

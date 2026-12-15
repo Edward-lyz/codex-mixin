@@ -2,6 +2,7 @@
 //! for Mixin native plugins.
 
 pub mod contract;
+pub mod extensions;
 pub mod manifest;
 pub mod negotiation;
 pub mod redaction;

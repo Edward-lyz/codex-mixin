@@ -13,7 +13,7 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display,
 {
-    map_anthropic_sse_with_image_routes(upstream, original_request, tool_names, None, false)
+    map_anthropic_sse_with_image_routes(upstream, original_request, tool_names, None, false, None)
 }
 
 pub(crate) fn map_anthropic_sse_with_image_routes<S, E>(
@@ -22,6 +22,7 @@ pub(crate) fn map_anthropic_sse_with_image_routes<S, E>(
     tool_names: ToolNameMap,
     image_routes: Option<ImageRouteRegistry>,
     unsigned_thinking_replay: bool,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -32,7 +33,7 @@ where
             .get("model")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut state = MapperState::new(original_request, tool_names);
+        let mut state = MapperState::new(original_request, tool_names, attempt_metadata);
         for event in state.begin_stream() {
             yield Ok(event);
         }
@@ -119,6 +120,7 @@ fn handle_anthropic_event(
 ) -> Result<Vec<Bytes>, String> {
     match data.get("type").and_then(Value::as_str) {
         Some("message_start") => {
+            state.note_reported_model(data.pointer("/message/model").and_then(Value::as_str));
             if state.native_messages {
                 state.native_id = data
                     .pointer("/message/id")
@@ -479,6 +481,7 @@ fn handle_anthropic_event(
 
 fn update_anthropic_input_usage(state: &mut MapperState, usage: &Value) {
     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+    state.usage.input_reported |= input_tokens.is_some();
     let cache_read_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
     let cache_creation_tokens = usage
         .get("cache_creation_input_tokens")

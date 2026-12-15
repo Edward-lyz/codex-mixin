@@ -251,6 +251,10 @@ impl UpstreamAccess {
             provider_id = endpoint.provider_id,
             "retrying after upstream rejected OAuth credentials"
         );
+        if let Some(model) = body.0["model"].as_str() {
+            self.plugins
+                .record_retry(&endpoint.provider_id, model, response.status().as_u16());
+        }
         drop(response);
         let request = self
             .official_responses_request(endpoint, headers, authorization, account_id)

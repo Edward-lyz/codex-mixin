@@ -1,0 +1,497 @@
+use super::*;
+use std::fs;
+
+const ID: &str = "scoped-attempt-fixture";
+
+fn manifest() -> Value {
+    json!({
+        "schema_version": 2,
+        "plugin_api": {"major":1,"min_minor":0,"max_minor":0},
+        "id": ID,
+        "name": "Scoped attempt fixture",
+        "version": "1.0.0",
+        "description": "Observes one attempt usage field",
+        "kinds": ["observer"],
+        "runtime": {"kind":"declarative"},
+        "requires": ["extensions.plan@1", "observe.attempt@1"],
+        "extensions": [{
+            "id": "sample",
+            "type": "subscription@1",
+            "event": "attempt.finished",
+            "fields": ["usage.input_tokens"]
+        }]
+    })
+}
+
+async fn reject(root: &Path, args: &[&str], reason: &str) {
+    let output = common::tokio_cli(root)
+        .arg("--no-tui")
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success(), "{args:?} accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(reason), "{stderr}");
+}
+
+#[tokio::test]
+async fn source_and_revision_bound_plan_survives_only_approved_upgrades() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("bundle");
+    fs::create_dir(&source).unwrap();
+    let write_manifest = |manifest: &Value| {
+        fs::write(source.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+    };
+    let source_arg = source.to_str().unwrap();
+    let staged_args = ["plugin", "plan", source_arg, "--json"];
+    let update_args = ["plugin", "update", ID, "--json"];
+    let update_plan_args = ["plugin", "plan", "--update", ID, "--json"];
+    let registry = root.join("native-plugins");
+    let read_receipt = || {
+        let state: Value =
+            serde_json::from_slice(&fs::read(registry.join("state.json")).unwrap()).unwrap();
+        state["plugins"][ID]["plan"].clone()
+    };
+    let mut manifest = manifest();
+    write_manifest(&manifest);
+    let plan = run_cli_json(root, &staged_args, &[]).await;
+    assert!(!registry.exists(), "preview must not write installed state");
+    assert_eq!(plan["executed"], false);
+    assert_eq!(plan["id"], ID);
+    assert_eq!(plan["scopes"], plan["added"]);
+    assert_eq!(plan["added"][0]["scope_id"], "sample");
+    let digest = plan["plan_digest"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    let install = [
+        "plugin",
+        "install",
+        source_arg,
+        "--grant",
+        "extensions.plan@1",
+        "--grant",
+        "observe.attempt@1",
+        "--json",
+    ];
+    reject(root, &install, "--approve-plan").await;
+    let install = [&install[..], &["--approve-plan", digest]].concat();
+    reject(root, &install, "--grant-scope").await;
+    let install = [&install[..], &["--grant-scope", "sample"]].concat();
+    fs::write(source.join("payload.txt"), "different package contents").unwrap();
+    reject(root, &install, "stale_plan").await;
+    fs::remove_file(source.join("payload.txt")).unwrap();
+    let installed = run_cli_json(root, &install, &[]).await;
+    assert_eq!(installed["version"], "1.0.0");
+    let receipt = read_receipt();
+    assert_eq!(receipt["plan_digest"], digest);
+    assert!(!receipt["namespace"].as_str().unwrap().is_empty());
+
+    manifest["version"] = json!("1.1.0");
+    write_manifest(&manifest);
+    let updated = run_cli_json(root, &update_args, &[]).await;
+    assert_eq!(updated["version"], "1.1.0");
+    assert_eq!(read_receipt()["namespace"], receipt["namespace"]);
+
+    // Same capabilities and same registration ID, but a new data field.
+    manifest["version"] = json!("1.2.0");
+    manifest["extensions"][0]["fields"] = json!(["usage.input_tokens", "usage.output_tokens"]);
+    write_manifest(&manifest);
+    reject(root, &update_args, "--approve-plan").await;
+    let plan = run_cli_json(root, &update_plan_args, &[]).await;
+    assert_eq!(plan["removed"][0]["scope_id"], "sample");
+    assert_eq!(plan["added"][0]["scope_id"], "sample");
+    let approve = |plan: &Value| {
+        update_args
+            .iter()
+            .chain(&[
+                "--approve-plan",
+                plan["plan_digest"].as_str().unwrap(),
+                "--grant-scope",
+                "sample",
+            ])
+            .map(|arg| (*arg).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let before_disable = approve(&plan);
+    run_cli_json(root, &["plugin", "disable", ID, "--json"], &[]).await;
+    let stale = before_disable
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    reject(root, &stale, "stale_plan").await;
+    let plan = run_cli_json(root, &update_plan_args, &[]).await;
+    let approved = approve(&plan);
+    let approved = approved.iter().map(String::as_str).collect::<Vec<_>>();
+    let updated = run_cli_json(root, &approved, &[]).await;
+    assert_eq!(updated["version"], "1.2.0");
+    assert_eq!(updated["enabled"], false);
+    assert_eq!(read_receipt()["namespace"], receipt["namespace"]);
+    run_cli_json(root, &["plugin", "enable", ID, "--json"], &[]).await;
+    fs::write(
+        registry.join("installed").join(ID).join("payload.txt"),
+        "installed directory no longer matches the approval",
+    )
+    .unwrap();
+    reject(
+        root,
+        &["plugin", "status", "--json"],
+        "plan receipt is stale",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let modern = manifest();
+    let mut legacy = modern.clone();
+    legacy["schema_version"] = json!(1);
+    legacy.as_object_mut().unwrap().remove("extensions");
+    let legacy = Arc::new(build_tar_gz(&[(
+        "mixin-plugin.json",
+        legacy.to_string().as_bytes(),
+    )]));
+    let modern = Arc::new(build_tar_gz(&[(
+        "mixin-plugin.json",
+        modern.to_string().as_bytes(),
+    )]));
+    let legacy_digest = sha256_hex(&legacy);
+    let modern_digest = sha256_hex(&modern);
+    let index = Arc::new(Mutex::new(Value::Null));
+    let app = Router::new()
+        .route(
+            "/index/{index_name}",
+            get({
+                let index = Arc::clone(&index);
+                move || {
+                    let index = index.lock().unwrap().clone();
+                    async move { Json(index) }
+                }
+            }),
+        )
+        .route(
+            "/legacy.tar.gz",
+            get(move || {
+                let data = (*legacy).clone();
+                async move { data }
+            }),
+        )
+        .route(
+            "/modern.tar.gz",
+            get(move || {
+                let data = (*modern).clone();
+                async move { data }
+            }),
+        );
+    let addr = spawn_router(app).await;
+    *index.lock().unwrap() = json!({
+        "schema_version": 1,
+        "plugins": [{
+            "id": ID, "name": "Fixture", "version": "1.0.0", "description": "Dual artifact",
+            "kinds": [], "runtime": "declarative",
+            "download_url": format!("http://{addr}/legacy.tar.gz"), "sha256": legacy_digest,
+            "negotiated": {
+                "version": "1.0.0", "download_url": format!("http://{addr}/modern.tar.gz"),
+                "sha256": modern_digest
+            }
+        }]
+    });
+    let original = format!("http://{addr}/index/original");
+    let mirror = format!("http://{addr}/index/mirror");
+    let env = "CODEX_MIXIN_PLUGIN_MARKET_URL";
+    let compatible = run_cli_json(
+        root,
+        &["plugin", "install", ID, "--json"],
+        &[(env, &original)],
+    )
+    .await;
+    assert_eq!(compatible["manifest"]["schema_version"], 1);
+    let registry = root.join("native-plugins/state.json");
+    let state: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let legacy_namespace = &state["plugins"][ID]["plan"]["namespace"];
+    assert!(legacy_namespace.is_string());
+    let args = ["plugin", "plan", ID, "--json"];
+    let plan = run_cli_json(root, &args, &[(env, &original)]).await;
+    assert_eq!(plan["schema_version"], 2);
+    assert_eq!(plan["artifact"]["negotiated"], true);
+    let digest = plan["plan_digest"].as_str().unwrap();
+    assert_ne!(
+        run_cli_json(root, &args, &[(env, &mirror)]).await["plan_digest"],
+        digest
+    );
+    let install = [
+        "plugin",
+        "install",
+        ID,
+        "--approve-plan",
+        digest,
+        "--grant-scope",
+        "sample",
+        "--grant",
+        "extensions.plan@1",
+        "--grant",
+        "observe.attempt@1",
+        "--json",
+    ];
+    let output = common::tokio_cli(root)
+        .args(["--no-tui", "--json-errors"])
+        .args(install)
+        .env(env, mirror)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "stale_plan");
+    assert_eq!(error["error"]["stage"], "approval");
+    assert_eq!(error["error"]["committed"], false);
+    let installed = run_cli_json(root, &install, &[(env, &original)]).await;
+    assert_eq!(installed["manifest"]["schema_version"], 2);
+    let state: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+    assert_eq!(legacy_namespace, &state["plugins"][ID]["plan"]["namespace"]);
+    let denied = common::tokio_cli(root)
+        .args(["--no-tui", "--json-errors", "plugin", "query", ID, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "permission_denied");
+    assert_eq!(error["error"]["stage"], "query");
+}
+
+#[tokio::test]
+async fn node_plan_does_not_start_the_entrypoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let marker = root.join("entry-executed");
+    let source = root.join("bundle");
+    fs::create_dir(&source).unwrap();
+    let mut manifest = manifest();
+    manifest["runtime"] = json!({"kind": "node_stdio", "entry": "main.mjs"});
+    manifest["extensions"][0]["handler"] = json!(true);
+    fs::write(source.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+    fs::write(
+        source.join("main.mjs"),
+        format!(
+            "import {{writeFileSync}} from 'node:fs'; writeFileSync({}, 'executed');",
+            json!(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let plan = run_cli_json(
+        root,
+        &["plugin", "plan", source.to_str().unwrap(), "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(plan["executed"], false);
+    assert_eq!(plan["scopes"][0]["handler"], true);
+    assert!(!marker.exists(), "preview executed the Node entrypoint");
+    assert!(!root.join("native-plugins").exists());
+}
+
+#[tokio::test]
+async fn approved_aggregates_keep_paired_samples_and_private_resets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut usage = manifest();
+    usage["id"] = json!("usage-only");
+    usage["requires"] = json!([
+        "extensions.plan@1",
+        "observe.attempt@1",
+        "observe.turn@1",
+        "metrics.own@1",
+        "ui.view@1"
+    ]);
+    usage["ui"] = json!({"slots":["plugin_detail"]});
+    usage["extensions"] = json!([
+        {"id":"usage","type":"subscription@1","event":"attempt.finished","fields":["usage.input_tokens","usage.cached_tokens"]},
+        {"id":"input","type":"counter@1","from":"usage","sum":"usage.input_tokens"},
+        {"id":"hits","type":"counter@1","from":"usage","sum":"usage.cached_tokens"},
+        {"id":"share","type":"ratio@1","numerator":"hits","denominator":"input"},
+        {"id":"client","type":"subscription@1","event":"turn.finished","fields":["count"]},
+        {"id":"turns","type":"counter@1","from":"client","sum":"count"},
+        {"id":"detail","type":"view@1","slot":"plugin_detail","cards":[{"label":"Cache","translations":{"zh":"缓存"},"value":"share","percent":true}]}
+    ]);
+    let mut first = manifest();
+    first["id"] = json!("account-a");
+    first["permissions"] = json!({"read_body":true,"mutate_body":true});
+    first["requires"] = json!([
+        "extensions.plan@1",
+        "request.policy@1",
+        "stream.policy@1",
+        "declarative.rules@1",
+        "metrics.own@1",
+        "operation.bind@1"
+    ]);
+    first["declarative"] = json!({"redaction_rules":[{"id":"account","kind_tag":"ACCT","label":"Account","enabled":true,"pattern":"acct-[0-9]+","action":"mask_reversible"}]});
+    first["ui"] = json!({"actions":[{"id":"begin-again","label":"Reset","dangerous":true}]});
+    first["extensions"] = json!([
+        {"id":"protect","type":"transform@1","rule":"account"},
+        {"id":"masked","type":"counter@1","from":"protect.masked","sum":"count"},
+        {"id":"restored","type":"counter@1","from":"protect.restored","sum":"count"},
+        {"id":"begin-again","type":"action@1","effect":"metrics.reset","targets":["masked","restored"]}
+    ]);
+    let mut second = first.clone();
+    second["id"] = json!("account-b");
+    second["declarative"]["redaction_rules"][0]["pattern"] = json!("other-[0-9]+");
+    for m in [usage, first, second] {
+        let source = root.join(m["id"].as_str().unwrap());
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("mixin-plugin.json"), m.to_string()).unwrap();
+        let path = source.to_str().unwrap();
+        let plan = run_cli_json(root, &["plugin", "plan", path, "--json"], &[]).await;
+        let mut args = vec![
+            "plugin",
+            "install",
+            path,
+            "--json",
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+        ];
+        for cap in m["requires"].as_array().unwrap() {
+            args.extend(["--grant", cap.as_str().unwrap()]);
+        }
+        for scope in m["extensions"].as_array().unwrap() {
+            args.extend(["--grant-scope", scope["id"].as_str().unwrap()]);
+        }
+        run_cli_json(root, &args, &[]).await;
+    }
+    let query = ["plugin", "query", "usage-only", "--json"];
+    let empty = run_cli_json(root, &query, &[]).await;
+    assert_eq!(empty["values"]["share"], Value::Null);
+    assert_eq!(empty["read_status"], "no_data");
+    let addr=spawn_router(Router::new().route("/v1/responses",post(|Json(body):Json<Value>|async move{
+        let request=body["input"].as_str().unwrap();
+        assert!(!request.contains("acct-"));
+        let token=request.split_whitespace().next().unwrap();
+        let usage=match request {
+            "second"=>json!({"input_tokens":900,"input_tokens_details":{"cached_tokens":90}}),
+            "third"=>json!({"input_tokens":4000}),
+            _=>json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":80}})
+        };
+        let event=json!({"type":"response.completed","response":{"id":"resp_sample","model":"m1","status":"completed","usage":usage,
+            "output":[{"type":"function_call","id":"fc_sample","call_id":"call_sample","name":"lookup","arguments":json!({"account":token}).to_string()}]}});
+        ([("content-type","text/event-stream")],format!("event: response.completed\ndata: {event}\n\n"))
+    }))).await;
+    let mut provider = ProviderPreset::Custom.create("sample", "dummy");
+    provider.protocol = ProviderProtocol::OpenAiResponses;
+    provider.base_url = format!("http://{addr}/v1");
+    provider.api_path = "/responses".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["m1".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "m1".into(),
+        ..Default::default()
+    }];
+    let router = build_test_router_with_config_path(
+        gateway_config_from(StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        }),
+        &root.join("config.json"),
+    );
+    for input in ["acct-123 acct-123", "second", "third"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"input":input,"model":"m1-sample","stream":true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let output = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{output}");
+        assert!(
+            output.contains(input.split_whitespace().next().unwrap()),
+            "{output}"
+        );
+    }
+    for id in ["usage-only", "account-a", "account-b"] {
+        let value = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let value = run_cli_json(root, &["plugin", "query", id, "--json"], &[]).await;
+                if value["finalized"].as_u64().unwrap() >= if id == "usage-only" { 6 } else { 3 } {
+                    break value;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        match id {
+            "usage-only" => {
+                assert_eq!(value["missing_samples"], 1);
+                assert_eq!(
+                    value["values"],
+                    json!({"input":1000,"hits":170,"turns":3,"share":0.17})
+                );
+            }
+            "account-a" => assert_eq!(value["values"], json!({"masked":2,"restored":1})),
+            _ => assert_eq!(value["values"], json!({"masked":0,"restored":0})),
+        }
+    }
+    let action = [
+        "plugin",
+        "action",
+        "--id",
+        "account-a",
+        "--action",
+        "begin-again",
+        "--json",
+    ];
+    reject(root, &action, "--confirm").await;
+    run_cli_json(root, &[&action[..], &["--confirm"]].concat(), &[]).await;
+    let reset = run_cli_json(root, &["plugin", "query", "account-a", "--json"], &[]).await;
+    assert_eq!(reset["values"], json!({"masked":0,"restored":0}));
+    let view = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "view",
+            "usage-only",
+            "--locale",
+            "zh-CN",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(view["blocks"][0]["cards"][0]["label"], "缓存");
+    assert_eq!(view["blocks"][0]["cards"][0]["value"], "17.0%");
+    let stale = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "query",
+            "usage-only",
+            "--max-age-secs",
+            "0",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(stale["read_status"], "stale");
+    assert_eq!(stale["values"]["share"], json!(0.17));
+}

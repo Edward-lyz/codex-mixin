@@ -36,6 +36,14 @@ for await(const line of readline.createInterface({input:process.stdin})) {
     if(method==="ui.render")result={title:"negotiated",blocks:[{type:"text",body:JSON.stringify(Object.keys(p.input).sort())}]};
     if(method==="observer.on_turn_finished" && p.input.event_id && !p.input.turn)
       result={health_suggestion:{status:"degraded",confidence:0.8,ttl_secs:7200,signals:["fixture_observer"],provider_id:"ignored",updated_at_ms:1}};
+    if(method==="extension.attempt" && Object.keys(p.input.fields).sort().join() === "count,outcome.error" && !p.credentials) {
+      const {operation_id,state}=p.input;
+      result={state_update:{operation_id,expected_revision:state.revision,value:(state.value ?? 0)+1}};
+    }
+    if(method==="extension.migrate") {
+      const {operation_id,state}=p.input;
+      result={state_update:{operation_id,expected_revision:state.target_version===3 ? -1 : state.revision,value:{previous:state.value}}};
+    }
     if(method==="probe.plan" && p.input.target.model_id==="m1" && p.input.budget.limit)
       result={challenges:[{id:"basic",prompt:"hello",max_tokens:16}]};
     if(method==="probe.analyze" && p.input.observations?.length===1 && p.input.observations[0].ok && Array.isArray(p.input.scoped_health))
@@ -249,6 +257,43 @@ async fn provider_replays_pristine_body_after_401() {
     .await;
     let path = root.join("config.json");
     let stored = load_stored_config_from_path(&path).unwrap().unwrap();
+    let observer = root.join("usage-observer");
+    fs::create_dir(&observer).unwrap();
+    let mut m = manifest("usage-observer");
+    m["requires"] = json!([
+        "extensions.plan@1",
+        "observe.attempt@1",
+        "observe.turn@1",
+        "state.own@1",
+        "metrics.own@1"
+    ]);
+    m["extensions"] = json!([
+        {"type":"subscription@1","id":"attempts","event":"attempt.finished","fields":["count","outcome.error"],"handler":true},
+        {"type":"subscription@1","id":"turns","event":"turn.finished","fields":["count"]},
+        {"type":"counter@1","id":"calls","from":"attempts","sum":"count"},
+        {"type":"counter@1","id":"failed","from":"attempts","sum":"outcome.error"},
+        {"type":"counter@1","id":"completed","from":"turns","sum":"count"},
+        {"type":"state@1","id":"history","version":1}
+    ]);
+    write(&observer, "mixin-plugin.json", &m);
+    fs::write(observer.join("main.mjs"), FIXTURE).unwrap();
+    let source = observer.to_str().unwrap();
+    let plan = run_cli_json(root, &["plugin", "plan", source, "--json"], &[]).await;
+    let mut install = vec![
+        "plugin",
+        "install",
+        source,
+        "--approve-plan",
+        plan["plan_digest"].as_str().unwrap(),
+        "--json",
+    ];
+    for cap in m["requires"].as_array().unwrap() {
+        install.extend(["--grant", cap.as_str().unwrap()]);
+    }
+    for ext in m["extensions"].as_array().unwrap() {
+        install.extend(["--grant-scope", ext["id"].as_str().unwrap()]);
+    }
+    run_cli_json(root, &install, &[]).await;
     let router = build_test_router_with_config_path(gateway_config_from(stored), &path);
     let resp = router
         .oneshot(
@@ -294,6 +339,65 @@ async fn provider_replays_pristine_body_after_401() {
     })
     .await
     .expect("host-bound negotiated observer");
+    let query = ["plugin", "query", "usage-observer", "--json"];
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let result = run_cli_json(root, &query, &[]).await;
+            if result["finalized"] == 3 {
+                assert_eq!(
+                    result["values"],
+                    json!({"calls":2,"failed":1,"completed":1})
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both attempts and one turn");
+    for version in [2, 3] {
+        m["extensions"][5]["version"] = json!(version);
+        m["version"] = json!(format!("{version}.0.0"));
+        write(&observer, "mixin-plugin.json", &m);
+        let plan = run_cli_json(
+            root,
+            &["plugin", "plan", "--update", "usage-observer", "--json"],
+            &[],
+        )
+        .await;
+        let update = [
+            "plugin",
+            "update",
+            "usage-observer",
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+            "--grant-scope",
+            "history",
+            "--json",
+        ];
+        if version == 2 {
+            run_cli_json(root, &update, &[]).await;
+        } else {
+            rejected(root, &update, "stale extension state").await;
+        }
+    }
+    let installed: Value = serde_json::from_slice(
+        &fs::read(plugin_root.join("installed/usage-observer/mixin-plugin.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(installed["version"], "2.0.0");
+    let result = run_cli_json(root, &query, &[]).await;
+    assert_eq!(result["values"]["calls"], 2);
+    let mut snapshots = fs::read_dir(plugin_root.join("extensions"))
+        .unwrap()
+        .map(|e| {
+            let data: Value =
+                serde_json::from_slice(&fs::read(e.unwrap().path()).unwrap()).unwrap();
+            (data["version"].as_u64().unwrap(), data["state"].clone())
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort_by_key(|(version, _)| *version);
+    assert_eq!(snapshots, vec![(1, json!(2)), (2, json!({"previous":2}))]);
     let result = run_cli_json(
         root,
         &[

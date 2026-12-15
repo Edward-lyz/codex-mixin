@@ -1,0 +1,539 @@
+//! Static package selection and approval. No plugin code runs until after authorization.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context, ensure};
+use serde_json::{Value, json};
+
+use crate::plugin::{PluginManifest, PluginPermissions, negotiation, validate_plugin_id};
+use crate::plugin_host::{
+    InstalledPluginRecord, LoadedPlugin, copy_local_plugin_dir, download_and_extract_bundle,
+    fetch_market_index, load_plugin, load_state, market_url, root, sha256_hex,
+    store::{InstalledPlanReceipt, bundle_digest},
+};
+
+#[derive(Default)]
+pub struct PluginApproval {
+    pub approve_plan: Option<String>,
+    pub grant_scope: Vec<String>,
+    pub grant: Vec<String>,
+    pub grant_origin: Vec<String>,
+    pub grant_auth_origin: Vec<String>,
+    pub grant_credential: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlanDenial {
+    #[error("stale_plan: {0}")]
+    Stale(&'static str),
+    #[error("permission_denied: {0}")]
+    Permission(String),
+    #[error("permission_denied: {0}")]
+    ReadDenied(&'static str),
+    #[error("unavailable: cannot read this installation's metrics")]
+    Unavailable,
+}
+
+pub(super) struct Candidate {
+    pub(super) manifest: PluginManifest,
+    pub(super) source: String,
+    identity: String,
+    artifact: Value,
+}
+
+pub(super) fn recorded_source(plugin: &LoadedPlugin) -> &str {
+    let stored = &plugin.record.source;
+    stored
+        .strip_prefix("market:")
+        .or_else(|| stored.strip_prefix("local:"))
+        .unwrap_or(stored)
+}
+
+pub async fn plan(source: &str) -> anyhow::Result<Value> {
+    preview(source, None).await
+}
+
+pub async fn plan_update(id: &str) -> anyhow::Result<Value> {
+    let previous = load_plugin(&root()?, id)?;
+    preview(recorded_source(&previous), Some(id)).await
+}
+
+async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Value> {
+    let staging = tempfile::tempdir().context("create plugin preview directory")?;
+    let candidate = Candidate::stage(source, staging.path(), true).await?;
+    let manifest = &candidate.manifest;
+    ensure!(
+        expected_id.is_none_or(|id| id == manifest.id),
+        "updated source changed plugin identity"
+    );
+    let state = load_state(&root()?)?;
+    let previous = state.plugins.get(&manifest.id);
+    let plan = candidate.inspect(staging.path(), previous).await?;
+    if manifest.schema_version == 2 {
+        // Exercise the host-only part of negotiation with all required permissions,
+        // without starting the runtime or implying that these permissions are granted.
+        negotiation::offer(
+            manifest,
+            &manifest.requires,
+            &manifest.permissions.upstream_origins,
+            &manifest.permissions.auth_origins,
+            &credential_specs(&manifest.permissions),
+        )?;
+    }
+    let old_scopes = candidate.reusable_receipt(previous).map(|old| &old.scopes);
+    let retained = plan
+        .scopes
+        .iter()
+        .filter(|(id, scope)| {
+            old_scopes
+                .and_then(|old| old.get(*id))
+                .is_some_and(|old| scope_covers(old, scope))
+        })
+        .map(|(_, scope)| scope)
+        .collect::<Vec<_>>();
+    let added = plan
+        .scopes
+        .iter()
+        .filter(|(id, scope)| {
+            old_scopes
+                .and_then(|old| old.get(*id))
+                .is_none_or(|old| !scope_covers(old, scope))
+        })
+        .map(|(_, scope)| scope)
+        .collect::<Vec<_>>();
+    let removed = previous
+        .and_then(|old| old.plan.as_ref())
+        .into_iter()
+        .flat_map(|old| &old.scopes)
+        .filter(|(id, scope)| {
+            old_scopes.is_none()
+                || plan
+                    .scopes
+                    .get(*id)
+                    .is_none_or(|new| !scope_covers(scope, new))
+        })
+        .map(|(_, scope)| scope)
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "id": manifest.id,
+        "version": manifest.version,
+        "schema_version": manifest.schema_version,
+        "runtime": manifest.runtime.kind,
+        "source": candidate.source,
+        "artifact": candidate.artifact,
+        "bundle_digest": plan.bundle_digest,
+        "plan_digest": plan.plan_digest,
+        "requires": manifest.requires,
+        "optional": manifest.optional,
+        "permissions": manifest.permissions,
+        "declarative": manifest.declarative,
+        "previous_permissions": candidate.reusable_receipt(previous)
+            .map(|old| &old.authorization["permissions"]),
+        "authorization_changed": candidate.reusable_receipt(previous)
+            .is_none_or(|old| !authorization_covers(&old.authorization, &plan.authorization)),
+        "scopes": plan.scopes.values().collect::<Vec<_>>(),
+        "added": added,
+        "retained": retained,
+        "removed": removed,
+        "requires_extension_host": !manifest.extensions.is_empty(),
+        "executed": false,
+    }))
+}
+
+impl Candidate {
+    pub(super) async fn stage(
+        source: &str,
+        stage: &Path,
+        prefer_negotiated: bool,
+    ) -> anyhow::Result<Self> {
+        let source = source.trim();
+        ensure!(!source.is_empty(), "plugin source must not be empty");
+        if Path::new(source).is_dir() {
+            let src = std::fs::canonicalize(source).context("resolve local plugin source")?;
+            let source = format!(
+                "local:{}",
+                src.to_str().context("plugin source is not UTF-8")?
+            );
+            let dst = stage.to_path_buf();
+            let manifest =
+                tokio::task::spawn_blocking(move || copy_local_plugin_dir(&src, &dst)).await??;
+            return Ok(Self {
+                manifest,
+                identity: source.clone(),
+                source,
+                artifact: json!({"kind": "local"}),
+            });
+        }
+        if source.starts_with("http://") || source.starts_with("https://") {
+            let manifest = download_and_extract_bundle(source, None, stage).await?;
+            return Ok(Self {
+                manifest,
+                identity: source.to_owned(),
+                source: source.to_owned(),
+                artifact: json!({"kind": "url", "url": source}),
+            });
+        }
+        validate_plugin_id(source)?;
+        let index_url = market_url()?;
+        let index = fetch_market_index(&index_url).await?;
+        let entry = index
+            .plugins
+            .into_iter()
+            .find(|item| item.id == source)
+            .with_context(|| {
+                format!("plugin `{source}` was not found in the Mixin plugin market")
+            })?;
+        let negotiated = entry.negotiated.as_ref().filter(|_| prefer_negotiated);
+        let (url, digest) = negotiated.map_or((&entry.download_url, &entry.sha256), |art| {
+            (&art.download_url, &art.sha256)
+        });
+        let manifest = download_and_extract_bundle(url, Some(digest), stage).await?;
+        if let Some(artifact) = negotiated {
+            ensure!(
+                manifest.schema_version == 2 && manifest.version == artifact.version,
+                "negotiated market artifact metadata mismatch"
+            );
+        }
+        ensure!(
+            manifest.id == entry.id,
+            "bundle manifest id does not match market id"
+        );
+        Ok(Self {
+            manifest,
+            source: format!("market:{}", entry.id),
+            identity: format!("market:{index_url}#{}", entry.id),
+            artifact: json!({
+                "kind": "market", "index": index_url, "url": url,
+                "sha256": digest.to_ascii_lowercase(), "negotiated": negotiated.is_some(),
+                "legacy": {"version": entry.version, "url": entry.download_url, "sha256": entry.sha256},
+                "negotiated_artifact": entry.negotiated,
+            }),
+        })
+    }
+
+    pub(super) fn reusable_receipt<'a>(
+        &self,
+        previous: Option<&'a InstalledPluginRecord>,
+    ) -> Option<&'a InstalledPlanReceipt> {
+        previous
+            .and_then(|record| record.plan.as_ref())
+            .filter(|receipt| receipt.source_identity == self.identity)
+    }
+
+    pub(super) fn matches_source(&self, previous: &InstalledPluginRecord) -> bool {
+        if previous.plan.is_some() {
+            return self.reusable_receipt(Some(previous)).is_some();
+        }
+        // Legacy records stored full direct URLs and local paths, but only
+        // the market ID. Never infer an index from the current configuration.
+        if let Some(dir) = previous.source.strip_prefix("local:") {
+            return std::fs::canonicalize(dir)
+                .is_ok_and(|p| self.identity == format!("local:{}", p.display()));
+        }
+        previous.source == self.identity
+    }
+
+    pub(super) async fn inspect(
+        &self,
+        stage: &Path,
+        previous: Option<&InstalledPluginRecord>,
+    ) -> anyhow::Result<InstalledPlanReceipt> {
+        let manifest = &self.manifest;
+        let entry = manifest.runtime.entry.clone();
+        let stage = stage.to_path_buf();
+        let bundle = tokio::task::spawn_blocking(move || {
+            if let Some(entry) = entry {
+                ensure!(
+                    stage.join(&entry).is_file(),
+                    "plugin runtime entry is missing: {entry}"
+                );
+            }
+            bundle_digest(&stage)
+        })
+        .await??;
+        let scopes = manifest
+            .extensions
+            .iter()
+            .map(|extension| {
+                let id = extension.id();
+                let mut scope = serde_json::to_value(extension)?;
+                scope["scope_id"] = json!(id);
+                scope["required"] = json!(true);
+                scope["capability"] = json!(extension.kind.capability());
+                Ok((id.to_owned(), scope))
+            })
+            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+        let authorization = manifest_authorization(manifest);
+        let plan_digest = sha256_hex(&serde_json::to_vec(&json!({
+            "contract": "mixin.plugin.plan@1",
+            "bundle": bundle,
+            "source": self.identity,
+            "artifact": self.artifact,
+            "previous_revision": previous.map(serde_json::to_vec).transpose()?.as_deref()
+                .map(sha256_hex),
+            "authorization": authorization,
+            "scopes": scopes,
+        }))?);
+        Ok(InstalledPlanReceipt {
+            state_generation: self
+                .reusable_receipt(previous)
+                .map(|old| old.state_generation.clone())
+                .unwrap_or_default(),
+            namespace: self.reusable_receipt(previous).map_or_else(
+                || uuid::Uuid::new_v4().to_string(),
+                |receipt| receipt.namespace.clone(),
+            ),
+            source_identity: self.identity.clone(),
+            source: self.source.clone(),
+            bundle_digest: bundle,
+            plan_digest,
+            activation_digest: String::new(),
+            authorization,
+            scopes,
+        })
+    }
+
+    pub(super) fn authorize_plan(
+        &self,
+        plan: &InstalledPlanReceipt,
+        approval: &PluginApproval,
+        previous: Option<&InstalledPluginRecord>,
+        is_update: bool,
+    ) -> anyhow::Result<()> {
+        let retained = self.reusable_receipt(previous);
+        if let Some(digest) = &approval.approve_plan {
+            ensure!(
+                digest == &plan.plan_digest,
+                PlanDenial::Stale("run plugin plan again")
+            );
+        } else {
+            let unchanged = is_update
+                && retained.is_some_and(|old| {
+                    authorization_covers(&old.authorization, &plan.authorization)
+                        && plan.scopes.iter().all(|(id, scope)| {
+                            old.scopes
+                                .get(id)
+                                .is_some_and(|old| scope_covers(old, scope))
+                        })
+                });
+            ensure!(
+                unchanged,
+                PlanDenial::Permission("approval requires --approve-plan".into())
+            );
+        }
+        ensure!(
+            approval
+                .grant_scope
+                .iter()
+                .all(|id| plan.scopes.contains_key(id)),
+            PlanDenial::Permission("unknown --grant-scope".into())
+        );
+        for (id, scope) in &plan.scopes {
+            ensure!(
+                retained
+                    .and_then(|old| old.scopes.get(id))
+                    .is_some_and(|old| scope_covers(old, scope))
+                    || approval.grant_scope.contains(id),
+                PlanDenial::Permission(format!("{id} requires --grant-scope"))
+            );
+        }
+        Ok(())
+    }
+}
+
+fn scope_covers(old: &Value, new: &Value) -> bool {
+    if old == new {
+        return true;
+    }
+    if old["type"] != "subscription@1" || new["type"] != old["type"] {
+        return false;
+    }
+    let subset = |key: &str, empty_matches_everything| {
+        old[key]
+            .as_array()
+            .zip(new[key].as_array())
+            .is_some_and(|(old, new)| {
+                (empty_matches_everything && old.is_empty())
+                    || (!empty_matches_everything || !new.is_empty())
+                        && new.iter().all(|value| old.contains(value))
+            })
+    };
+    old["event"] == new["event"]
+        && old["id"] == new["id"]
+        && (old["handler"] == true || new["handler"] == false)
+        && subset("fields", false)
+        && subset("providers", true)
+        && subset("models", true)
+}
+
+fn manifest_authorization(manifest: &PluginManifest) -> Value {
+    json!({
+        "permissions": manifest.permissions,
+        "capabilities": manifest.capabilities,
+        "runtime": manifest.runtime,
+        "settings_schema": manifest.settings_schema,
+        "ui": manifest.ui,
+        "declarative": manifest.declarative,
+    })
+}
+
+pub(super) fn legacy_update_requires_plan(old: &LoadedPlugin, new: &PluginManifest) -> bool {
+    new.schema_version == 2
+        && old.record.plan.is_none()
+        && (old.manifest.schema_version != 2
+            || !authorization_covers(
+                &manifest_authorization(&old.manifest),
+                &manifest_authorization(new),
+            ))
+}
+
+fn authorization_covers(old: &Value, new: &Value) -> bool {
+    // For declarations whose semantic ordering/narrowing is not defined (e.g.
+    // regex or setting bindings), equality is the only safe implicit approval.
+    if [
+        "capabilities",
+        "runtime",
+        "settings_schema",
+        "ui",
+        "declarative",
+    ]
+    .iter()
+    .any(|key| old[key] != new[key])
+    {
+        return false;
+    }
+    let (Ok(old), Ok(new)) = (
+        serde_json::from_value::<PluginPermissions>(old["permissions"].clone()),
+        serde_json::from_value::<PluginPermissions>(new["permissions"].clone()),
+    ) else {
+        return false;
+    };
+    (!new.read_body || old.read_body)
+        && (!new.mutate_body || old.mutate_body)
+        && (!new.fs_data || old.fs_data)
+        && (new.secrets == old.secrets || new.secrets == crate::plugin::SecretAccess::None)
+        && new
+            .net_hosts
+            .iter()
+            .all(|host| old.net_hosts.contains(host))
+        && new
+            .upstream_origins
+            .iter()
+            .all(|origin| old.upstream_origins.contains(origin))
+        && new
+            .auth_origins
+            .iter()
+            .all(|origin| old.auth_origins.contains(origin))
+        && new.credentials.iter().all(|(method, keys)| {
+            old.credentials
+                .get(method)
+                .is_some_and(|old| keys.iter().all(|key| old.contains(key)))
+        })
+}
+
+fn credential_specs(permissions: &PluginPermissions) -> Vec<String> {
+    permissions
+        .credentials
+        .iter()
+        .flat_map(|(method, keys)| keys.iter().map(move |key| format!("{method}:{key}")))
+        .collect()
+}
+
+pub(super) fn activation_for(
+    candidate: &Candidate,
+    approval: &PluginApproval,
+    previous: Option<&InstalledPluginRecord>,
+) -> anyhow::Result<Option<negotiation::Activation>> {
+    let manifest = &candidate.manifest;
+    let PluginApproval {
+        grant,
+        grant_origin,
+        grant_auth_origin,
+        grant_credential,
+        ..
+    } = approval;
+    if manifest.schema_version != 2 {
+        ensure!(
+            grant.is_empty()
+                && grant_origin.is_empty()
+                && grant_auth_origin.is_empty()
+                && grant_credential.is_empty(),
+            "v1 has no negotiated grants"
+        );
+        return Ok(None);
+    }
+
+    let baseline = previous
+        .filter(|p| candidate.matches_source(p))
+        .and_then(|p| p.activation.as_ref());
+    let declared_caps = manifest.requires.iter().chain(&manifest.optional);
+    let creds = credential_specs(&manifest.permissions);
+    let merge = |approved: &Vec<String>, retained: Vec<String>| {
+        approved
+            .iter()
+            .cloned()
+            .chain(retained)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let retain_origins = |declared: &[String], prior: &BTreeSet<String>| {
+        declared
+            .iter()
+            .filter(|origin| {
+                negotiation::origin(origin, true).is_ok_and(|origin| prior.contains(&origin))
+            })
+            .cloned()
+            .collect()
+    };
+    let (caps, upstream, auth, credentials) = baseline.map_or_else(
+        || (vec![], vec![], vec![], vec![]),
+        |old| {
+            (
+                declared_caps
+                    .filter(|cap| old.offered.contains(*cap))
+                    .cloned()
+                    .collect(),
+                retain_origins(
+                    &manifest.permissions.upstream_origins,
+                    &old.upstream_origins,
+                ),
+                retain_origins(&manifest.permissions.auth_origins, &old.auth_origins),
+                creds
+                    .into_iter()
+                    .filter(|spec| {
+                        spec.split_once(':').is_some_and(|(method, key)| {
+                            old.credentials
+                                .get(method)
+                                .is_some_and(|keys| keys.contains(key))
+                        })
+                    })
+                    .collect(),
+            )
+        },
+    );
+    let offer = negotiation::offer(
+        manifest,
+        &merge(grant, caps),
+        &merge(grant_origin, upstream),
+        &merge(grant_auth_origin, auth),
+        &merge(grant_credential, credentials),
+    )?;
+    if previous.is_some() && approval.approve_plan.is_none() {
+        ensure!(
+            baseline.is_some_and(|old| {
+                offer.offered.is_subset(&old.offered)
+                    && offer.upstream_origins.is_subset(&old.upstream_origins)
+                    && offer.auth_origins.is_subset(&old.auth_origins)
+                    && offer.credentials.iter().all(|(method, keys)| {
+                        old.credentials
+                            .get(method)
+                            .is_some_and(|old| keys.is_subset(old))
+                    })
+            }),
+            PlanDenial::Permission("expanded grants require --approve-plan".into())
+        );
+    }
+    Ok(Some(offer))
+}

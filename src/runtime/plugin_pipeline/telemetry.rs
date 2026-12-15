@@ -15,12 +15,56 @@ use crate::plugin_host::{
 use super::health::HealthStore;
 
 const TELEMETRY_QUEUE_CAPACITY: usize = 256;
-const OBSERVER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const OBSERVER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct TelemetryEvent {
+    pub(super) subscription_only: bool,
+    pub(super) redactions: std::collections::BTreeMap<(String, String), (u64, u64)>,
+    pub(super) usage_present: bool,
+    pub(super) input_usage_present: bool,
+    pub(super) cached_usage_present: bool,
+    pub(super) turn_only: bool,
+    pub(super) started_ms: u64,
     pub(super) turn: TurnTelemetry,
     pub(super) masked_delta: u64,
     pub(super) restored_delta: u64,
+}
+
+impl TelemetryEvent {
+    pub(super) fn failure(
+        provider: &str,
+        model: &str,
+        status: Option<u16>,
+        turn_only: bool,
+    ) -> Self {
+        let started_ms = now_ms();
+        Self {
+            started_ms,
+            turn_only,
+            subscription_only: true,
+            redactions: Default::default(),
+            masked_delta: 0,
+            restored_delta: 0,
+            input_usage_present: false,
+            cached_usage_present: false,
+            usage_present: false,
+            turn: TurnTelemetry {
+                timestamp_ms: started_ms,
+                provider_id: provider.to_owned(),
+                upstream_model_id: model.to_owned(),
+                http_status: status,
+                error: Some(
+                    if turn_only {
+                        "turn_failed"
+                    } else {
+                        "upstream_retry"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            },
+        }
+    }
 }
 
 pub(super) struct TelemetryHub {
@@ -31,12 +75,24 @@ pub(super) struct TelemetryHub {
 impl TelemetryHub {
     pub(super) fn spawn(
         root: PathBuf,
-        declarative_observers: Vec<(String, HealthObserverSpec)>,
+        declarative_observers: Vec<(LoadedPlugin, HealthObserverSpec)>,
         sidecar_observers: Vec<LoadedPlugin>,
+        extensions: Vec<LoadedPlugin>,
         health_store: Arc<HealthStore>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<TelemetryEvent>(TELEMETRY_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
+        let subscriptions: Vec<_> = extensions
+            .into_iter()
+            .map(|plugin| {
+                let (tx, rx) = mpsc::channel(TELEMETRY_QUEUE_CAPACITY);
+                let (root, store) = (root.clone(), Arc::clone(&health_store));
+                tokio::spawn(async move {
+                    super::extensions::consume(&root, &plugin, &store, rx).await;
+                });
+                tx
+            })
+            .collect();
         let lanes: Vec<_> = sidecar_observers
             .into_iter()
             .map(|observer| {
@@ -55,12 +111,25 @@ impl TelemetryHub {
         tokio::spawn(async move {
             let mut last_saved = 0;
             while let Some(event) = rx.recv().await {
-                if let Some(stats) = persist_turn_telemetry(&root, &event).await {
+                let event = Arc::new(event);
+                for subscriber in &subscriptions {
+                    if subscriber.try_send(Arc::clone(&event)).is_err() {
+                        counts.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if !event.turn_only
+                    && !event.subscription_only
+                    && let Some(stats) = persist_turn_telemetry(&root, &event).await
+                {
                     apply_declarative_health(&root, &declarative_observers, &health_store, &stats)
                         .await;
                 }
-                if !event.turn.provider_id.is_empty() {
-                    let turn = Arc::new(event.turn);
+                if !event.turn_only
+                    && !event.subscription_only
+                    && !event.turn.provider_id.is_empty()
+                    && !lanes.is_empty()
+                {
+                    let turn = Arc::new(event.turn.clone());
                     for (id, lane) in &lanes {
                         if lane.try_send(Arc::clone(&turn)).is_err() {
                             counts.fetch_add(1, Ordering::Relaxed);
@@ -107,6 +176,7 @@ async fn persist_turn_telemetry(
     let masked = event.masked_delta;
     let restored = event.restored_delta;
     let recorded = tokio::task::spawn_blocking(move || {
+        let _lock = crate::plugin_host::lock_state(&root_owned)?;
         if turn.provider_id.is_empty() {
             record_redaction_counters(&root_owned, masked, restored)?;
             Ok(None)
@@ -130,20 +200,28 @@ async fn persist_turn_telemetry(
 
 async fn apply_declarative_health(
     root: &Path,
-    declarative_observers: &[(String, HealthObserverSpec)],
+    declarative_observers: &[(LoadedPlugin, HealthObserverSpec)],
     health_store: &Arc<HealthStore>,
     stats: &TargetTelemetryStats,
 ) {
-    let updates: Vec<HealthRecord> = declarative_observers
+    let updates: Vec<_> = declarative_observers
         .iter()
-        .filter_map(|(plugin_id, spec)| {
+        .filter_map(|(plugin, spec)| {
+            use crate::plugin::extensions::{Registration,Event};
+            if !plugin.manifest.extensions.is_empty() && !plugin.manifest.extensions.iter().any(|e| matches!(&e.kind,
+                Registration::Subscription{event:Event::Attempt,providers,models,fields,..}
+                if (providers.is_empty() || providers.contains(&stats.provider_id))
+                    && (models.is_empty() || models.contains(&stats.model_id))
+                    && ["outcome.error","timings.ttft_ms"].iter().all(|f| fields.iter().any(|k|k==f)))) {
+                return None;
+            }
             build_declarative_health_update(
-                plugin_id,
+                &plugin.manifest.id,
                 stats,
                 spec.consecutive_failures_degraded,
                 spec.slow_ttft_ms,
                 spec.degraded_ttl_secs,
-            )
+            ).map(|record|(record,plugin.record.activation.clone()))
         })
         .collect();
     if updates.is_empty() {
@@ -152,7 +230,20 @@ async fn apply_declarative_health(
     let root_clone = root.to_path_buf();
     let store_clone = Arc::clone(health_store);
     let _ = tokio::task::spawn_blocking(move || {
+        let _lock = crate::plugin_host::lock_state(&root_clone)?;
+        let state = crate::plugin_host::load_state(&root_clone)?;
+        let updates: Vec<_> = updates
+            .into_iter()
+            .filter_map(|(r, activation)| {
+                state
+                    .plugins
+                    .get(&r.plugin_id)
+                    .is_some_and(|p| p.enabled && p.activation == activation)
+                    .then_some(r)
+            })
+            .collect();
         store_clone.persist_and_apply(&root_clone, &updates);
+        Ok::<_, anyhow::Error>(())
     })
     .await;
 }
@@ -253,7 +344,16 @@ async fn ingest_observer_health(
     let root_clone = root.to_path_buf();
     let store_clone = Arc::clone(health_store);
     let _ = tokio::task::spawn_blocking(move || {
+        let _lock = crate::plugin_host::lock_state(&root_clone)?;
+        let state = crate::plugin_host::load_state(&root_clone)?;
+        updates.retain(|r| {
+            state
+                .plugins
+                .get(&r.plugin_id)
+                .is_some_and(|p| p.enabled && p.activation.is_none())
+        });
         store_clone.persist_and_apply(&root_clone, &updates);
+        Ok::<_, anyhow::Error>(())
     })
     .await;
 }

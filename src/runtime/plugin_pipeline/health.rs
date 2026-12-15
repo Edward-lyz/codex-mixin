@@ -7,7 +7,7 @@ use crate::plugin_host::{load_health_records, now_ms, upsert_health_records};
 
 #[derive(Default)]
 pub struct HealthStore {
-    records: RwLock<HashMap<(String, String), HealthRecord>>,
+    records: RwLock<HashMap<(String, String, String), HealthRecord>>,
 }
 
 impl HealthStore {
@@ -30,7 +30,11 @@ impl HealthStore {
             if record.expires_at_ms != 0 && record.expires_at_ms <= now {
                 continue;
             }
-            let key = (record.provider_id.clone(), record.model_id.clone());
+            let key = (
+                record.provider_id.clone(),
+                record.model_id.clone(),
+                record.plugin_id.clone(),
+            );
             let replace = map
                 .get(&key)
                 .is_none_or(|existing| record.updated_at_ms >= existing.updated_at_ms);
@@ -52,9 +56,13 @@ impl HealthStore {
             if record.expires_at_ms != 0 && record.expires_at_ms <= now {
                 continue;
             }
-            let key = (record.provider_id.clone(), record.model_id.clone());
+            let key = (
+                record.provider_id.clone(),
+                record.model_id.clone(),
+                record.plugin_id.clone(),
+            );
             let replace = map.get(&key).is_none_or(|existing| {
-                // Keep the stronger warning if both are fresh, or prefer the newer report.
+                // A recovery only supersedes reports by the same observer.
                 record.updated_at_ms >= existing.updated_at_ms
             });
             if replace {
@@ -72,12 +80,21 @@ impl HealthStore {
 
     pub fn status_for(&self, provider_id: &str, model_id: &str) -> Option<HealthRecord> {
         let map = self.records.read().ok()?;
-        let record = map.get(&(provider_id.to_owned(), model_id.to_owned()))?;
         let now = now_ms();
-        if record.expires_at_ms != 0 && record.expires_at_ms <= now {
-            return None;
-        }
-        Some(record.clone())
+        map.values()
+            .filter(|r| {
+                r.provider_id == provider_id
+                    && r.model_id == model_id
+                    && (r.expires_at_ms == 0 || r.expires_at_ms > now)
+            })
+            .max_by_key(|r| {
+                (
+                    r.status.should_deprioritize(),
+                    r.updated_at_ms,
+                    &r.plugin_id,
+                )
+            })
+            .cloned()
     }
 
     pub fn is_deprioritized(&self, provider_id: &str, model_id: &str) -> bool {

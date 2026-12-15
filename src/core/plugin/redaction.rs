@@ -6,7 +6,7 @@
 //! that restores placeholders split across arbitrary SSE chunks without
 //! buffering the whole response.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use regex::Regex;
 use ring::hmac;
@@ -18,9 +18,15 @@ const SENTINEL_PREFIX: &str = "<<M:";
 const SENTINEL_SUFFIX: &str = ">>";
 const MAX_LOOKAHEAD_BYTES: usize = 64;
 const MAX_SESSION_MAPPINGS: usize = 512;
+// At most 16 kind-tag characters fit in the 64-byte lookahead with a 128-bit MAC.
+const PLACEHOLDER_MAC_BYTES: usize = 16;
+
+pub(crate) type RedactionRuleId = (String, String);
+type ProjectionMatches = HashMap<(usize, String), u64>;
 
 #[derive(Clone, Debug)]
 pub struct CompiledRedactionRule {
+    pub(crate) owner: String,
     pub id: String,
     pub label: String,
     pub kind_tag: String,
@@ -31,6 +37,7 @@ pub struct CompiledRedactionRule {
 impl CompiledRedactionRule {
     pub fn compile(spec: &RedactionRuleSpec) -> anyhow::Result<Self> {
         Ok(Self {
+            owner: String::new(),
             id: spec.id.clone(),
             label: spec.label.clone(),
             kind_tag: spec.kind_tag.to_ascii_uppercase(),
@@ -42,7 +49,9 @@ impl CompiledRedactionRule {
 
 #[derive(Clone, Debug)]
 pub struct RedactionSession {
-    placeholder_to_original: HashMap<String, String>,
+    placeholder_to_original: HashMap<String, (String, usize)>,
+    rule_ids: Vec<RedactionRuleId>,
+    pub(crate) masked_by_rule: BTreeMap<RedactionRuleId, u64>,
     pub masked_count: usize,
 }
 
@@ -54,7 +63,12 @@ impl RedactionSession {
     pub fn lookup(&self, placeholder: &str) -> Option<&str> {
         self.placeholder_to_original
             .get(placeholder)
-            .map(String::as_str)
+            .map(|(text, _)| text.as_str())
+    }
+
+    pub(crate) fn placeholder_rule(&self, placeholder: &str) -> Option<&RedactionRuleId> {
+        let (_, rule) = self.placeholder_to_original.get(placeholder)?;
+        self.rule_ids.get(*rule)
     }
 }
 
@@ -86,27 +100,49 @@ pub fn redact_request_parts<'a>(
     if rules.is_empty() {
         return RedactionOutcome::Unchanged;
     }
-    let key = hmac::Key::new(hmac::HMAC_SHA256, hmac_secret);
+    let mut parts = parts.into_iter().peekable();
+    let Some(body) = parts.next() else {
+        return RedactionOutcome::Unchanged;
+    };
+    let has_replay = parts.peek().is_some();
     let mut state = SessionAccumulator {
-        key,
+        key: hmac::Key::new(hmac::HMAC_SHA256, hmac_secret),
         session_id,
         rules,
         placeholder_to_original: HashMap::new(),
-        masked_count: 0,
+        matches: ProjectionMatches::new(),
         rejected: None,
     };
-    for part in parts {
-        walk_request_value(part, None, &mut state);
+    if has_replay && body.is_object() {
+        walk_native_projections(body, parts, &mut state);
+    } else {
+        walk_request_value(body, None, &mut state);
+        for part in parts {
+            walk_request_value(part, None, &mut state);
+        }
     }
     if let Some((rule_id, label)) = state.rejected {
         return RedactionOutcome::Rejected { rule_id, label };
     }
-    if state.masked_count == 0 {
+    if state.matches.is_empty() {
         return RedactionOutcome::Unchanged;
+    }
+    let rule_ids: Vec<_> = rules
+        .iter()
+        .map(|rule| (rule.owner.clone(), rule.id.clone()))
+        .collect();
+    let mut masked_by_rule = BTreeMap::<_, u64>::new();
+    let mut masked_count = 0usize;
+    for ((rule, _), count) in state.matches {
+        let total = masked_by_rule.entry(rule_ids[rule].clone()).or_default();
+        *total = total.saturating_add(count);
+        masked_count = masked_count.saturating_add(count as usize);
     }
     RedactionOutcome::Masked(RedactionSession {
         placeholder_to_original: state.placeholder_to_original,
-        masked_count: state.masked_count,
+        rule_ids,
+        masked_by_rule,
+        masked_count,
     })
 }
 
@@ -114,9 +150,80 @@ struct SessionAccumulator<'a> {
     key: hmac::Key,
     session_id: &'a str,
     rules: &'a [CompiledRedactionRule],
-    placeholder_to_original: HashMap<String, String>,
-    masked_count: usize,
+    placeholder_to_original: HashMap<String, (String, usize)>,
+    matches: ProjectionMatches,
     rejected: Option<(String, String)>,
+}
+
+fn walk_native_projections<'a>(
+    body: &'a mut Value,
+    replay: impl Iterator<Item = &'a mut Value>,
+    state: &mut SessionAccumulator<'_>,
+) {
+    let mut projections = HashMap::<String, ProjectionMatches>::new();
+    for (index, part) in std::iter::once(body).chain(replay).enumerate() {
+        let Some(fields) = part.as_object_mut() else {
+            walk_request_value(part, None, state);
+            continue;
+        };
+        for (name, value) in fields {
+            if index == 0
+                && name == "input"
+                && let Some(items) = value.as_array_mut()
+            {
+                for item in items {
+                    walk_native_item(item, state);
+                }
+                continue;
+            }
+            let accumulated = std::mem::take(&mut state.matches);
+            walk_request_value(value, Some(name), state);
+            // Anthropic system blocks have a second representation as Responses instructions.
+            let field = if index != 0 && name == "system" {
+                "instructions"
+            } else {
+                name
+            };
+            merge_matches(
+                projections.entry(field.to_owned()).or_default(),
+                std::mem::replace(&mut state.matches, accumulated),
+                true,
+            );
+        }
+    }
+    for group in projections.into_values() {
+        merge_matches(&mut state.matches, group, false);
+    }
+}
+
+fn walk_native_item(item: &mut Value, state: &mut SessionAccumulator<'_>) {
+    let Some(fields) = item.as_object_mut() else {
+        walk_request_value(item, None, state);
+        return;
+    };
+    let Some(mut shadow) = fields.remove("__mixin_native_block") else {
+        walk_request_value(item, None, state);
+        return;
+    };
+    let mut accumulated = std::mem::take(&mut state.matches);
+    walk_request_value(item, None, state);
+    let mut canonical = std::mem::take(&mut state.matches);
+    walk_request_value(&mut shadow, None, state);
+    merge_matches(&mut canonical, std::mem::take(&mut state.matches), true);
+    merge_matches(&mut accumulated, canonical, false);
+    state.matches = accumulated;
+    item["__mixin_native_block"] = shadow;
+}
+
+fn merge_matches(into: &mut ProjectionMatches, from: ProjectionMatches, same_field: bool) {
+    for (key, count) in from {
+        let total = into.entry(key).or_default();
+        *total = if same_field {
+            (*total).max(count)
+        } else {
+            total.saturating_add(count)
+        };
+    }
 }
 
 fn should_skip_field(field_name: &str) -> bool {
@@ -179,82 +286,130 @@ fn redact_text(input: &str, state: &mut SessionAccumulator<'_>) -> Option<String
     if input.is_empty() {
         return None;
     }
-    let mut current = input.to_owned();
-    let mut changed = false;
-    for rule in state.rules {
-        if !rule.regex.is_match(&current) {
+    if let Some(rule) = state
+        .rules
+        .iter()
+        .find(|rule| rule.action == RedactionAction::Reject && rule.regex.is_match(input))
+    {
+        state.rejected = Some((rule.id.clone(), rule.label.clone()));
+        return None;
+    }
+    let mut replacements = BTreeMap::<usize, (usize, String)>::new();
+    for (rule_index, rule) in state.rules.iter().enumerate() {
+        if rule.action == RedactionAction::Reject {
             continue;
         }
-        if rule.action == RedactionAction::Reject {
-            state.rejected = Some((rule.id.clone(), rule.label.clone()));
-            return None;
-        }
-        let mut next = String::with_capacity(current.len());
-        let mut last = 0usize;
-        for matched in rule.regex.find_iter(&current) {
-            let original = matched.as_str();
-            if original.starts_with(SENTINEL_PREFIX) && original.ends_with(SENTINEL_SUFFIX) {
+        for matched in rule.regex.find_iter(input) {
+            if matched.is_empty() {
                 continue;
             }
-            next.push_str(&current[last..matched.start()]);
-            let token =
-                deterministic_placeholder(&state.key, state.session_id, &rule.kind_tag, original);
-            if rule.action == RedactionAction::MaskReversible {
-                if !state.placeholder_to_original.contains_key(&token)
-                    && state.placeholder_to_original.len() >= MAX_SESSION_MAPPINGS
-                {
-                    state.rejected = Some((
-                        "mapping_limit".to_owned(),
-                        format!(
-                            "reversible redaction mapping limit ({MAX_SESSION_MAPPINGS}) exceeded"
-                        ),
-                    ));
-                    return None;
+            let last = replacements.range(..matched.end()).next_back();
+            if let Some((start, (end, _))) = last
+                && *end > matched.start()
+            {
+                if *start <= matched.start() && *end >= matched.end() {
+                    continue;
                 }
-                state
-                    .placeholder_to_original
-                    .entry(token.clone())
-                    .or_insert_with(|| original.to_owned());
+                // A partial overlap cannot be masked safely without leaving part of a match
+                // visible or assigning it an incorrect restoration owner.
+                state.rejected = Some((rule.id.clone(), rule.label.clone()));
+                return None;
             }
-            next.push_str(&token);
-            last = matched.end();
-            state.masked_count = state.masked_count.saturating_add(1);
-            changed = true;
-        }
-        if last > 0 {
-            next.push_str(&current[last..]);
-            current = next;
+            let original = matched.as_str();
+            let token = deterministic_placeholder(&state.key, state.session_id, rule, original);
+            if rule.action == RedactionAction::MaskReversible
+                && !remember_mapping(state, rule_index, &token, original)
+            {
+                return None;
+            }
+            let count = state
+                .matches
+                .entry((rule_index, token.clone()))
+                .or_default();
+            *count = count.saturating_add(1);
+            replacements.insert(matched.start(), (matched.end(), token));
         }
     }
-    changed.then_some(current)
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut next = String::with_capacity(input.len());
+    let mut last = 0;
+    for (start, (end, token)) in replacements {
+        next.push_str(&input[last..start]);
+        next.push_str(&token);
+        last = end;
+    }
+    next.push_str(&input[last..]);
+    Some(next)
+}
+
+fn remember_mapping(
+    state: &mut SessionAccumulator<'_>,
+    rule: usize,
+    token: &str,
+    original: &str,
+) -> bool {
+    if let Some((previous, owner)) = state.placeholder_to_original.get(token) {
+        if *owner == rule && previous == original {
+            return true;
+        }
+        state.rejected = Some((
+            "mapping_conflict".to_owned(),
+            "redaction mapping conflict".to_owned(),
+        ));
+    } else if state.placeholder_to_original.len() == MAX_SESSION_MAPPINGS {
+        state.rejected = Some((
+            "mapping_limit".to_owned(),
+            format!("reversible redaction mapping limit ({MAX_SESSION_MAPPINGS}) exceeded"),
+        ));
+    } else {
+        state
+            .placeholder_to_original
+            .insert(token.to_owned(), (original.to_owned(), rule));
+        return true;
+    }
+    false
 }
 
 fn deterministic_placeholder(
     key: &hmac::Key,
     session_id: &str,
-    kind_tag: &str,
+    rule: &CompiledRedactionRule,
     original: &str,
 ) -> String {
     let mut ctx = hmac::Context::with_key(key);
     ctx.update(session_id.as_bytes());
     ctx.update(b"\0");
-    ctx.update(kind_tag.as_bytes());
+    ctx.update(rule.owner.as_bytes());
     ctx.update(b"\0");
+    ctx.update(rule.id.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(rule.kind_tag.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(if rule.action == RedactionAction::MaskReversible {
+        b"reversible\0"
+    } else {
+        b"irreversible\0"
+    });
     ctx.update(original.as_bytes());
     let tag = ctx.sign();
-    let bytes = tag.as_ref();
-    format!(
-        "{SENTINEL_PREFIX}{kind_tag}:{:02x}{:02x}{:02x}{:02x}{SENTINEL_SUFFIX}",
-        bytes[0], bytes[1], bytes[2], bytes[3]
-    )
+    let mut token = format!("{SENTINEL_PREFIX}{}:", rule.kind_tag);
+    use std::fmt::Write as _;
+    for byte in &tag.as_ref()[..PLACEHOLDER_MAC_BYTES] {
+        let _ = write!(token, "{byte:02x}");
+    }
+    token.push_str(SENTINEL_SUFFIX);
+    token
 }
 
-/// Bounded streaming restorer that replaces `<<M:KIND:xxxxxxxx>>` placeholders
+/// Bounded streaming restorer that replaces `<<M:KIND:hex>>` placeholders
 /// even when split across multiple SSE delta chunks.
 #[derive(Default)]
 pub struct StreamRestoreFsm {
     pending: String,
     pub restored_count: usize,
+    pub(crate) by_placeholder: HashMap<String, u64>,
 }
 
 impl StreamRestoreFsm {
@@ -272,44 +427,51 @@ impl StreamRestoreFsm {
 
     fn drain(&mut self, session: &RedactionSession, flush_all: bool) -> String {
         let mut out = String::with_capacity(self.pending.len());
+        let mut cursor = 0;
         loop {
-            let Some(start) = self.pending.find(SENTINEL_PREFIX) else {
-                if flush_all {
-                    out.push_str(&self.pending);
-                    self.pending.clear();
+            let remaining = &self.pending[cursor..];
+            let Some(start) = remaining.find(SENTINEL_PREFIX) else {
+                let keep = if flush_all {
+                    0
                 } else {
-                    let keep = trailing_prefix_overlap(&self.pending, SENTINEL_PREFIX);
-                    let emit_len = self.pending.len().saturating_sub(keep);
-                    if emit_len > 0 {
-                        out.push_str(&self.pending[..emit_len]);
-                        self.pending.drain(..emit_len);
-                    }
-                }
+                    trailing_prefix_overlap(remaining, SENTINEL_PREFIX)
+                };
+                cursor = self.pending.len() - keep;
+                out.push_str(&remaining[..remaining.len() - keep]);
                 break;
             };
-            if start > 0 {
-                out.push_str(&self.pending[..start]);
-                self.pending.drain(..start);
-            }
-            if let Some(end_rel) = self.pending[SENTINEL_PREFIX.len()..].find(SENTINEL_SUFFIX) {
-                let end = SENTINEL_PREFIX.len() + end_rel + SENTINEL_SUFFIX.len();
-                let candidate = &self.pending[..end];
+            out.push_str(&remaining[..start]);
+            cursor += start;
+            let candidate = &remaining[start..];
+            let window = &candidate.as_bytes()[..candidate.len().min(MAX_LOOKAHEAD_BYTES)];
+            if let Some(end) = window[SENTINEL_PREFIX.len()..]
+                .windows(SENTINEL_SUFFIX.len())
+                .position(|pair| pair == SENTINEL_SUFFIX.as_bytes())
+            {
+                let end = end + SENTINEL_PREFIX.len() + SENTINEL_SUFFIX.len();
+                let candidate = &candidate[..end];
                 if let Some(original) = session.lookup(candidate) {
                     out.push_str(original);
                     self.restored_count = self.restored_count.saturating_add(1);
+                    let count = self.by_placeholder.entry(candidate.to_owned()).or_default();
+                    *count = count.saturating_add(1);
+                    cursor += end;
                 } else {
-                    out.push_str(candidate);
+                    // Restart scanning after the prefix: a malformed or fabricated sentinel
+                    // cannot consume a real placeholder nested inside it.
+                    out.push_str(SENTINEL_PREFIX);
+                    cursor += SENTINEL_PREFIX.len();
                 }
-                self.pending.drain(..end);
                 continue;
             }
-            if flush_all || self.pending.len() >= MAX_LOOKAHEAD_BYTES {
-                out.push_str(&self.pending[..SENTINEL_PREFIX.len()]);
-                self.pending.drain(..SENTINEL_PREFIX.len());
+            if flush_all || candidate.len() >= MAX_LOOKAHEAD_BYTES {
+                out.push_str(SENTINEL_PREFIX);
+                cursor += SENTINEL_PREFIX.len();
                 continue;
             }
             break;
         }
+        self.pending.drain(..cursor);
         out
     }
 }

@@ -183,6 +183,9 @@ impl ContextRun {
                 executor.catalog.context_window(model).await?
             }
         };
+        let window_tokens = executor
+            .plugins
+            .context_limit(body["model"].as_str().unwrap_or_default(), window_tokens);
         let max_internal_rounds = settings.max_internal_rounds;
         let guidance_only = settings.guidance_only;
         // Routing keys include prompt namespaces and subagents, so their UUID

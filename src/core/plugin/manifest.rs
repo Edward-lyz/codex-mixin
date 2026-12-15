@@ -228,6 +228,7 @@ pub struct SettingField {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiSlot {
+    ModelRow,
     QuotaWall,
     ProviderBadge,
     DashboardCard,
@@ -333,6 +334,8 @@ pub struct DeclarativeSpec {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct PluginManifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<super::extensions::Extension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_api: Option<super::negotiation::ApiRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -371,6 +374,10 @@ impl PluginManifest {
             matches!(self.schema_version, MANIFEST_SCHEMA_VERSION | 2),
             "unsupported plugin manifest schema_version: {}",
             self.schema_version
+        );
+        ensure!(
+            self.extensions.is_empty() || self.schema_version == 2,
+            "extensions require schema_version 2"
         );
         if self.schema_version == 2 {
             super::negotiation::validate(self)?;

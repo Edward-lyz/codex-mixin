@@ -147,13 +147,18 @@ impl GatewayExecutor {
     }
 
     /// True when the request must go through a `RequestPlan` instead of the
-    /// official passthrough: context management or a configured failover.
+    /// official passthrough: context management, failover or an active request policy.
     pub(crate) fn plan_required(
         &self,
         body: &serde_json::Value,
         route: &super::ResolvedModelRoute,
     ) -> bool {
         self.context_required(body)
+            || route.native_responses().is_some_and(|(endpoint, model)| {
+                self.plugins
+                    .requires_official_plan(&endpoint.provider_id, model)
+                    || (body["stream"] == true && self.plugins.observes_official())
+            })
             || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, .. }
                 if super::failover::route_for(
                     &self.config.failover_routes,
@@ -516,8 +521,18 @@ impl GatewayExecutor {
         let entry = route.entry_model();
         let turn = self.recent_fallbacks.begin(&entry);
         let first = turn.first;
-        let mut remaining = (0..=route.fallbacks.len())
-            .filter(|slot| *slot != first)
+        // A hint only reorders existing backup slots. Never preempt the primary
+        // or the host's still-valid sticky failover selection.
+        let preference = self
+            .plugins
+            .preferred_fallback(&route.source, &route.fallbacks)
+            .filter(|i| *i != first);
+        let mut remaining = preference
+            .into_iter()
+            .chain(
+                (0..=route.fallbacks.len())
+                    .filter(|slot| *slot != first && Some(*slot) != preference),
+            )
             .peekable();
         let name = |slot: usize| {
             if slot == 0 {
@@ -663,7 +678,29 @@ impl GatewayExecutor {
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
-        let body = super::prepare_compaction_replay(body, true).await?;
+        let mut body = super::prepare_compaction_replay(body, true).await?;
+        let required = self
+            .plugins
+            .requires_official_plan(&endpoint.provider_id, upstream_model_id);
+        let original = required.then(|| body.clone());
+        let redaction = if required {
+            if body["stream"] == false
+                || body["previous_response_id"].is_string()
+                || contains_opaque_policy_input(&body)
+            {
+                return Err(GatewayError::BadRequest(
+                    "required request policy cannot inspect this official Responses request".into(),
+                ));
+            }
+            let routing = stable_session_routing(headers, &body)?;
+            let session = routing
+                .as_ref()
+                .map_or("default", |route| route.session_id.as_str());
+            self.plugins
+                .before_official_request(&endpoint.provider_id, session, &mut body)?
+        } else {
+            None
+        };
         let model = body
             .get("model")
             .and_then(serde_json::Value::as_str)
@@ -683,6 +720,8 @@ impl GatewayExecutor {
                     saved_image_bytes = stats.saved_bytes,
                     "retrying official responses stream after 413 with aggressively compressed images"
                 );
+                self.plugins
+                    .record_retry(&endpoint.provider_id, upstream_model_id, 413);
                 upstream = self
                     .upstream
                     .send_official_responses(endpoint, headers, fallback_body, false)
@@ -692,48 +731,68 @@ impl GatewayExecutor {
         }
         let status = upstream.status();
         if !status.is_success() {
+            self.plugins.record_request_failure(
+                &endpoint.provider_id,
+                &model,
+                upstream_model_id,
+                Some(status.as_u16()),
+                "official_http_error".into(),
+            );
             return Err(crate::upstream::body::response_error(
                 upstream,
                 "official responses endpoint",
             )
             .await?);
         }
-        if plaintext_collaboration {
-            let stream = super::responses::map_openai_responses_sse(
+        let stream = if plaintext_collaboration {
+            super::responses::map_openai_responses_sse(
                 crate::gateway::observe_upstream_cache_usage(upstream.bytes_stream(), observation),
                 model.clone(),
-                model,
+                model.clone(),
                 true,
-            );
-            return Ok((stream, body));
-        }
-        let stream = async_stream::stream! {
-            let upstream = crate::gateway::observe_upstream_cache_usage(
-                upstream.bytes_stream(),
-                observation,
-            );
-            tokio::pin!(upstream);
-            while let Some(chunk) = upstream.next().await {
-                match chunk {
-                    Ok(bytes) => yield Ok::<Bytes, Infallible>(bytes),
-                    Err(error) => {
-                        let event = encode_event(
-                            "response.failed",
-                            &crate::protocol::sse::response_failed_payload(
-                                None,
-                                Some(&model),
-                                error.to_string(),
-                                "server_error",
-                            ),
-                        )
-                        .expect("official failure event is serializable");
-                        yield Ok(event);
-                        break;
+            )
+        } else {
+            let upstream_model_id_for_stream = model.clone();
+            async_stream::stream! {
+                let upstream = crate::gateway::observe_upstream_cache_usage(
+                    upstream.bytes_stream(),
+                    observation,
+                );
+                tokio::pin!(upstream);
+                while let Some(chunk) = upstream.next().await {
+                    match chunk {
+                        Ok(bytes) => yield Ok::<Bytes, Infallible>(bytes),
+                        Err(error) => {
+                            let event = encode_event(
+                                "response.failed",
+                                &crate::protocol::sse::response_failed_payload(
+                                    None,
+                                    Some(upstream_model_id_for_stream.as_str()),
+                                    error.to_string(),
+                                    "server_error",
+                                ),
+                            )
+                            .expect("official failure event is serializable");
+                            yield Ok(event);
+                            break;
+                        }
                     }
                 }
             }
+            .boxed()
         };
-        Ok((stream.boxed(), body))
+        let stream = if required || self.plugins.observes_official() {
+            self.plugins.wrap_response_stream(
+                stream,
+                &endpoint.provider_id,
+                &model,
+                upstream_model_id,
+                redaction,
+            )
+        } else {
+            stream
+        };
+        Ok((stream, original.unwrap_or(body)))
     }
 
     /// Send an official request, returning the raw response plus its prefix
@@ -745,6 +804,13 @@ impl GatewayExecutor {
         headers: &HeaderMap,
         mut body: serde_json::Value,
     ) -> Result<OfficialSendResult, GatewayError> {
+        // Guard raw passthrough independently of planning, including a plan activated
+        // between route selection and actual dispatch.
+        if self.plugins.requires_request_policy(&endpoint.provider_id) {
+            return Err(GatewayError::BadRequest(
+                "required request policy cannot inspect an official passthrough request".into(),
+            ));
+        }
         body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
@@ -871,6 +937,25 @@ impl GatewayExecutor {
 fn restore_official_body(mut body: serde_json::Value) -> serde_json::Value {
     super::system_prompt::apply(&mut body, SystemPromptPolicy::Passthrough);
     body
+}
+
+fn contains_opaque_policy_input(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(contains_opaque_policy_input),
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            (matches!(
+                key.as_str(),
+                "encrypted_content" | "encrypted_function_args" | "encrypted"
+            ) && match value {
+                serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+                serde_json::Value::String(text) => !text.is_empty(),
+                serde_json::Value::Array(items) => !items.is_empty(),
+                serde_json::Value::Object(fields) => !fields.is_empty(),
+                _ => true,
+            }) || contains_opaque_policy_input(value)
+        }),
+        _ => false,
+    }
 }
 
 /// Protocol preparation that every outbound model request needs. Kept apart

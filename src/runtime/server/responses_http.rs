@@ -77,10 +77,33 @@ pub(super) async fn stream_custom_responses(
         provider_route @ ResolvedModelRoute::Provider { .. } => {
             let plan =
                 RequestPlan::from_route(provider_route, body, provider_routing, downstream_model)?;
-            state.gateway.stream(plan, headers).await
+            let target = plan.target.clone();
+            let stream = state.gateway.stream(plan, headers).await.inspect_err(|_| {
+                state
+                    .gateway
+                    .plugins
+                    .record_turn_error(&target.provider_id, &target.upstream_model_id)
+            })?;
+            Ok(state.gateway.plugins.observe_turn(
+                stream,
+                &target.provider_id,
+                &target.upstream_model_id,
+            ))
         }
         ResolvedModelRoute::Fusion { profile_id } => {
-            stream_fusion_responses(state, headers, body, provider_routing, profile_id).await
+            let stream =
+                stream_fusion_responses(state, headers, body, provider_routing, profile_id.clone())
+                    .await
+                    .inspect_err(|_| {
+                        state
+                            .gateway
+                            .plugins
+                            .record_turn_error("fusion", &profile_id)
+                    })?;
+            Ok(state
+                .gateway
+                .plugins
+                .observe_turn(stream, "fusion", &profile_id))
         }
     }
 }

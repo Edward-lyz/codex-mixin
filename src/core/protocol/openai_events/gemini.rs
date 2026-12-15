@@ -16,7 +16,7 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display,
 {
-    map_gemini_sse_with_image_routes(upstream, original_request, tool_names, None)
+    map_gemini_sse_with_image_routes(upstream, original_request, tool_names, None, None)
 }
 
 pub(crate) fn map_gemini_sse_with_image_routes<S, E>(
@@ -24,6 +24,7 @@ pub(crate) fn map_gemini_sse_with_image_routes<S, E>(
     original_request: Value,
     tool_names: ToolNameMap,
     image_routes: Option<ImageRouteRegistry>,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -35,7 +36,7 @@ where
         .unwrap_or("")
         .to_owned();
     stream! {
-        let mut state = MapperState::new(original_request, tool_names);
+        let mut state = MapperState::new(original_request, tool_names, attempt_metadata);
         for event in state.begin_stream() {
             yield Ok(event);
         }
@@ -142,6 +143,9 @@ where
                         return;
                     }
                 };
+                state.note_reported_model(data["modelVersion"].as_str().or_else(|| {
+                    data.pointer("/response/modelVersion").and_then(Value::as_str)
+                }));
                 let error = data.get("error").or_else(|| data.pointer("/response/error"));
                 if let Some(error) = error {
                     if let Some(combined) = coalesce_events(&mut pending) {
@@ -161,6 +165,7 @@ where
                     .or_else(|| data.pointer("/response/usageMetadata"));
                 if let Some(usage) = usage {
                     state.usage.input_tokens = usage.get("promptTokenCount").and_then(Value::as_u64);
+                    state.usage.input_reported = state.usage.input_tokens.is_some();
                     state.usage.cached_tokens = usage.get("cachedContentTokenCount").and_then(Value::as_u64);
                     let reasoning = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
                     state.usage.reasoning_tokens = reasoning;

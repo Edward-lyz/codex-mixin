@@ -11,8 +11,22 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display,
 {
+    map_openai_chat_sse_with_usage(upstream, original_request, tool_names, image_routes, None)
+}
+
+pub(crate) fn map_openai_chat_sse_with_usage<S, E>(
+    upstream: S,
+    original_request: Value,
+    tool_names: ToolNameMap,
+    image_routes: Option<ImageRouteRegistry>,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
+) -> impl Stream<Item = Result<Bytes, Infallible>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::fmt::Display,
+{
     stream! {
-        let mut state = MapperState::new(original_request, tool_names);
+        let mut state = MapperState::new(original_request, tool_names, attempt_metadata);
         for event in state.begin_stream() {
             yield Ok(event);
         }
@@ -52,6 +66,7 @@ where
                         return;
                     }
                 };
+                state.note_reported_model(data["model"].as_str());
                 if let Some(error) = data.get("error") {
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
@@ -68,6 +83,7 @@ where
                 if let Some(usage) = data.get("usage").filter(|value| !value.is_null()) {
                     if let Some(input) = usage.get("prompt_tokens").and_then(Value::as_u64) {
                         state.usage.input_tokens = Some(input);
+                        state.usage.input_reported = true;
                     }
                     if let Some(output) = usage.get("completion_tokens").and_then(Value::as_u64) {
                         state.usage.output_tokens = Some(output);

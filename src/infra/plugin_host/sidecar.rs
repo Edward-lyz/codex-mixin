@@ -9,6 +9,7 @@
 mod negotiated;
 mod observer_ledger;
 pub use negotiated::preflight;
+pub(crate) use negotiated::preflight_with_state;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
@@ -103,7 +104,21 @@ impl SidecarHandle {
             entry_path.display()
         );
         let data_dir = plugin.data_dir.clone();
-        tokio::task::spawn_blocking(move || ensure_owner_only_dir(&data_dir)).await??;
+        let approved_bundle = plugin
+            .record
+            .plan
+            .as_ref()
+            .map(|plan| (plugin.dir.clone(), plan.bundle_digest.clone()));
+        tokio::task::spawn_blocking(move || {
+            if let Some((dir, digest)) = approved_bundle {
+                ensure!(
+                    super::store::bundle_digest(&dir)? == digest,
+                    "stale_plan: installed plugin bundle has changed"
+                );
+            }
+            ensure_owner_only_dir(&data_dir)
+        })
+        .await??;
         let (node, _) = super::ensure_plugin_node(root).await.context(
             "Node.js 18 or newer is required to run node_stdio native plugins and could not be downloaded automatically",
         )?;

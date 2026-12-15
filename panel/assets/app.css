@@ -1250,6 +1250,10 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 }
 .dialog-wide { width: min(640px, calc(100vw - 32px)); }
 .dialog-body.operation-body { max-height: calc(100dvh - 64px); display: flex; flex-direction: column; }
+.dialog-body.plugin-plan-body { max-height: calc(100dvh - 64px); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+.plugin-plan-body:has(form) { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+.plugin-plan-content { min-width: 0; overflow-y: auto; overflow-wrap: anywhere; }
+.plugin-plan-content .output { overflow-wrap: anywhere; }
 .operation-body > :not(.operation-content) { flex-shrink: 0; }
 .operation-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .operation-head .badge { flex-shrink: 0; }

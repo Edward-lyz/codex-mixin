@@ -76,6 +76,9 @@ pub async fn run_probe(
         })?;
     let plugin_root = root()?;
     let v2 = plugin.manifest.schema_version == 2;
+    if v2 {
+        super::check_target(provider_id, Some(model_id))?;
+    }
     let (used_today, max_daily) = {
         let _active = plugin.effect_guard(&plugin_root)?;
         if v2 {
@@ -134,7 +137,7 @@ pub async fn run_probe(
             plugin,
             "probe.analyze",
             if v2{let scoped=existing_health.iter().filter(|h|h.plugin_id==plugin.manifest.id && h.provider_id==provider_id && h.model_id==model_id).collect::<Vec<_>>();
-                json!({"target":{"provider_id":provider_id,"model_id":model_id},"observations":observations,"scoped_health":scoped})}
+                json!({"target":{"provider_id":provider_id,"model_id":model_id},"observations":observations,"scoped_health":scoped,"budget":{"used":used_today,"limit":max_daily}})}
             else{json!({
                 "provider_id": provider_id,
                 "model_id": model_id,
@@ -152,11 +155,24 @@ pub async fn run_probe(
             .filter(|s| s.len() <= 4096)
             .context("invalid probe summary")?
             .to_owned();
+        let mut view = analyze_raw
+            .get("view")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value::<crate::plugin::UiView>)
+            .transpose()?;
+        if let Some(view) = view.as_mut() {
+            plugin.activation()?.permits("ui.view@1")?;
+            view.plugin_id.clone_from(&plugin.manifest.id);
+        }
         let mut updates = vec![];
         if let Some(value) = analyze_raw
             .get("health_suggestion")
             .filter(|v| !v.is_null())
         {
+            if !plugin.manifest.extensions.is_empty() {
+                plugin.activation()?.permits("health.suggest@1")?;
+            }
             let s: crate::plugin::negotiation::HealthSuggestion =
                 serde_json::from_value(value.clone())?;
             let record = s
@@ -171,8 +187,8 @@ pub async fn run_probe(
             action_id: "probe".into(),
             message: summary,
             ok: true,
-            view: None,
-            data: None,
+            view,
+            data: analyze_raw.get("data").filter(|v| !v.is_null()).cloned(),
             health_updates: updates,
         });
     }
@@ -294,6 +310,11 @@ async fn prepare_probe_auth(
         &prepared,
         &provider.definition().request_policy,
         body,
+        || {
+            let plugins = crate::plugin_host::load_installed_plugins(plugin_root)?;
+            Ok(crate::plugin_host::CompiledDeclarative::compile(&plugins)
+                .has_required_policy(provider.id()))
+        },
     )?;
     Ok((url, Some(headers)))
 }

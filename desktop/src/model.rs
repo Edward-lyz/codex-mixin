@@ -553,8 +553,50 @@ pub struct NativeUiAction {
     pub requires_target_model: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct NativePluginPlan {
+    pub id: String,
+    pub version: String,
+    pub source: String,
+    pub artifact: serde_json::Value,
+    pub plan_digest: String,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub optional: Vec<String>,
+    #[serde(default)]
+    pub permissions: NativePlanPermissions,
+    #[serde(default)]
+    pub added: Vec<NativePlanScope>,
+    #[serde(default)]
+    pub retained: Vec<NativePlanScope>,
+    #[serde(default)]
+    pub removed: Vec<NativePlanScope>,
+}
+
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+pub struct NativePlanPermissions {
+    #[serde(default)]
+    pub upstream_origins: Vec<String>,
+    #[serde(default)]
+    pub auth_origins: Vec<String>,
+    #[serde(default)]
+    pub credentials: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+pub struct NativePlanScope {
+    pub scope_id: String,
+    pub required: bool,
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NativeMarketEntry {
+    pub negotiated: Option<NativeMarketArtifact>,
     pub author: Option<String>,
     pub homepage: Option<String>,
     #[serde(default)]
@@ -570,6 +612,19 @@ pub struct NativeMarketEntry {
     pub runtime: String,
     #[serde(default)]
     pub installed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeMarketArtifact {
+    pub version: String,
+}
+
+impl NativeMarketEntry {
+    pub(crate) fn candidate_version(&self) -> &str {
+        self.negotiated
+            .as_ref()
+            .map_or(self.version.as_str(), |artifact| artifact.version.as_str())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

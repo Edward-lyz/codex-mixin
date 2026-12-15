@@ -47,7 +47,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use super::actions::PanelAction;
+use super::actions::{PanelAction, native_plugin_source};
 use super::agent_icons::{AGENT_ICONS, PROVIDER_ICONS, TEMPLATE_AGENT_ICONS};
 use super::cli::{CliFailure, run_cli, run_cli_stream, run_json};
 use super::favicon::load_provider_favicon;
@@ -131,6 +131,7 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/agents/versions", get(agent_versions))
         .route("/api/native-plugins", get(native_plugins_status))
         .route("/api/native-plugins/market", get(native_plugins_market))
+        .route("/api/native-plugins/plan", post(native_plugin_plan))
         .route("/api/native-plugins/{id}/view", get(native_plugin_view))
         .route("/api/native-plugins/{id}/config", get(native_plugin_config))
         .route("/api/context", get(context_stats))
@@ -627,8 +628,9 @@ async fn native_plugins_market(
     .await?;
     if let Some(entries) = plugins.as_array_mut() {
         for entry in entries {
-            let available = entry["version"]
+            let available = entry["negotiated"]["version"]
                 .as_str()
+                .or_else(|| entry["version"].as_str())
                 .and_then(|version| semver::Version::parse(version).ok());
             let installed = entry["installed_version"]
                 .as_str()
@@ -647,6 +649,30 @@ async fn native_plugins_market(
 #[derive(Debug, Deserialize)]
 struct NativePluginViewQuery {
     slot: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPlanQuery {
+    source: String,
+    #[serde(default)]
+    update: bool,
+}
+
+async fn native_plugin_plan(
+    Json(query): Json<NativePluginPlanQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let source = native_plugin_source(&query.source).map_err(ApiError::invalid)?;
+    let mut args = vec!["plugin", "plan", "--json"];
+    if query.update {
+        validate_native_plugin_id(source)?;
+        args.extend(["--update", source]);
+    } else {
+        args.extend(["--", source]);
+    }
+    Ok(Json(run_json(&args).await?))
 }
 
 fn validate_native_plugin_id(id: &str) -> Result<(), ApiError> {
@@ -688,6 +714,23 @@ async fn native_plugin_view(
             ));
         }
         args.push(format!("--slot={slot}"));
+    }
+    for (flag, value) in [("provider", query.provider), ("model", query.model)] {
+        if let Some(value) = value {
+            if value.is_empty()
+                || value.chars().any(char::is_control)
+                || value.trim_start().starts_with("@env:")
+            {
+                return Err(ApiError::invalid(format!("invalid plugin {flag}")));
+            }
+            args.push(format!("--{flag}={value}"));
+        }
+    }
+    if let Some(locale) = query.locale {
+        if !matches!(locale.as_str(), "en" | "zh-CN") {
+            return Err(ApiError::invalid("invalid plugin locale".to_owned()));
+        }
+        args.push(format!("--locale={locale}"));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(Json(run_json(&refs).await?))

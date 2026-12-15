@@ -1,4 +1,6 @@
 mod common;
+#[path = "native_plugins/plan.rs"]
+mod plan;
 #[path = "native_plugins/selected_credential.rs"]
 mod selected_credential;
 #[path = "native_plugins/v2.rs"]
@@ -511,7 +513,9 @@ async fn stream_redaction_preserves_cache_and_restores_split_chunks() {
                     "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"key={split1}\"}},\"finish_reason\":null}}]}}\n\n\
                      data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{split2}\"}},\"finish_reason\":null}}]}}\n\n\
                      data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{split3}!\"}},\"finish_reason\":null}}]}}\n\n\
-                     data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_first\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"key\\\":\\\"{split1}\"}}}},{{\"index\":1,\"id\":\"call_second\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"key\\\":\\\"ordinary\\\"}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{split2}{split3}\\\"}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m1\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
                      data: [DONE]\n\n"
                 );
                 Response::builder()
@@ -539,6 +543,7 @@ async fn stream_redaction_preserves_cache_and_restores_split_chunks() {
         "capabilities": { "hooks": ["before_request", "on_stream_event"] },
         "permissions": { "read_body": true, "mutate_body": true },
         "declarative": {
+            "health_observer": {"enabled": true},
             "redaction_rules": [{
                 "id": "api_keys",
                 "label": "API Keys",
@@ -601,7 +606,7 @@ async fn stream_redaction_preserves_cache_and_restores_split_chunks() {
                         serde_json::to_vec(&json!({
                             "model": "m1-test-upstream",
                             "stream": true,
-                            "input": [{"type": "message", "role": "user", "content": format!("use {secret} now")}]
+                            "input": [{"type": "message", "role": "user", "content": format!("use {secret} and {secret} now")}]
                         }))
                         .unwrap(),
                     ))
@@ -610,20 +615,76 @@ async fn stream_redaction_preserves_cache_and_restores_split_chunks() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let text = String::from_utf8(
-            resp.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
+        let mut body = resp.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                bytes.extend(data);
+                if bytes
+                    .windows(b"event: response.completed\n".len())
+                    .any(|window| window == b"event: response.completed\n")
+                    && bytes.ends_with(b"\n\n")
+                {
+                    // Context consumers may drop the stream at its terminal frame.
+                    break;
+                }
+            }
+        }
+        drop(body);
+        let text = String::from_utf8(bytes).unwrap();
         assert!(
             text.contains(&format!("key={secret}!")),
             "expected split placeholder to be restored seamlessly, got:\n{text}"
         );
+        assert!(!text.contains("<<M:KEY:"), "placeholder escaped: {text}");
+        let frames: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect();
+        let args: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.function_call_arguments.done")
+            .map(|frame| {
+                let deltas = frames
+                    .iter()
+                    .filter(|delta| {
+                        delta["type"] == "response.function_call_arguments.delta"
+                            && delta["item_id"] == frame["item_id"]
+                    })
+                    .filter_map(|delta| delta["delta"].as_str())
+                    .collect::<String>();
+                assert_eq!(deltas, frame["arguments"].as_str().unwrap());
+                serde_json::from_str::<Value>(&deltas).unwrap()
+            })
+            .collect();
+        assert_eq!(args, [json!({"key": secret}), json!({"key": "ordinary"})],);
+        assert_eq!(frames.last().unwrap()["type"], "response.completed");
+        assert_eq!(
+            frames.last().unwrap()["response"]["model"],
+            "m1-test-upstream"
+        );
     }
+
+    let plugin_root = temp.path().join("native-plugins");
+    let telemetry = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let telemetry = codex_mixin::plugin_host::load_telemetry(&plugin_root).unwrap();
+            if telemetry.total_masked >= 4 {
+                break telemetry;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("telemetry should settle before a consumer stops at the terminal frame");
+    assert_eq!((telemetry.total_masked, telemetry.total_restored), (4, 4));
+    let upstream_stats = telemetry
+        .targets
+        .values()
+        .find(|target| target.provider_id == "test-upstream" && target.model_id == "m1")
+        .expect("recorded upstream target");
+    assert_eq!(upstream_stats.last_reported_model.as_deref(), Some("m1"));
 
     let seen = seen_prompts.lock().unwrap();
     assert_eq!(seen.len(), 2);
@@ -635,6 +696,152 @@ async fn stream_redaction_preserves_cache_and_restores_split_chunks() {
         seen[0], seen[1],
         "same session must produce identical deterministic placeholder to preserve prompt cache"
     );
+}
+
+#[tokio::test]
+async fn stream_redaction_official_policy_guards_opaque_requests_and_restores_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("official-policy");
+    std::fs::create_dir(&source).unwrap();
+    let manifest = json!({
+        "schema_version": 2,
+        "plugin_api": {"major": 1, "min_minor": 0, "max_minor": 0},
+        "id": "official-policy",
+        "name": "Official policy fixture",
+        "description": "Official streaming redaction fixture",
+        "version": "1.0.0",
+        "kinds": ["middleware"],
+        "runtime": {"kind": "declarative"},
+        "requires": ["extensions.plan@1", "declarative.rules@1", "request.policy@1", "stream.policy@1"],
+        "permissions": {"read_body": true, "mutate_body": true},
+        "extensions": [{"id": "transform", "type": "transform@1", "rule": "*"}],
+        "declarative": {"stream_filter":{"strip_think_tags":true,"guard_empty_reply":true},"redaction_rules": [{
+            "id": "private", "label": "Private account", "kind_tag": "ACCOUNT",
+            "pattern": "\\bprivate-acct-[0-9]+\\b", "action": "mask_reversible",
+            "enabled": true
+        }]}
+    });
+    std::fs::write(source.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+    let source = source.to_str().unwrap();
+    let plan = run_cli_json(root, &["plugin", "plan", source, "--json"], &[]).await;
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            source,
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+            "--grant-scope",
+            "transform",
+            "--grant",
+            "extensions.plan@1",
+            "--grant",
+            "declarative.rules@1",
+            "--grant",
+            "request.policy@1",
+            "--grant",
+            "stream.policy@1",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_upstream = Arc::clone(&seen);
+    let addr = spawn_router(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        seen_upstream.lock().unwrap().push(body.clone());
+        async move {
+            let input = body["input"].as_str().unwrap_or_default();
+            if input == "only reasoning" {
+                let delta=json!({"type":"response.output_text.delta","delta":"<think>hidden</think>"});
+                let done=json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"<think>hidden</think>"}]}]}});
+                return ([("content-type", "text/event-stream")],format!("data: {delta}\n\ndata: {done}\n\n"));
+            }
+            let token = input.split_whitespace().find(|word| word.starts_with("<<M:")).unwrap_or("unmasked");
+            let args = json!({"account": token}).to_string();
+            let event = json!({
+                "type": "response.completed", "response": {
+                    "id": "resp_fixture", "status": "completed", "model": "gpt-5.5",
+                    "output": [{"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "lookup", "arguments": args}],
+                }
+            });
+            // A final data line can lack its separating blank line at clean EOF.
+            ([("content-type", "text/event-stream")], format!("event: response.completed\ndata: {event}\n"))
+        }
+    }))).await;
+    use codex_mixin::provider::{OAuthCredentialSource, ProviderOAuthBinding};
+    let auth = root.join("auth.json");
+    std::fs::write(
+        &auth,
+        r#"{"tokens":{"access_token":"test-fixture-access","account_id":"fixture-account"}}"#,
+    )
+    .unwrap();
+    let mut provider = ProviderPreset::OpenAi.create("openai", "");
+    provider.model_selection = ModelSelectionMode::All;
+    provider.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::ExternalCodex,
+        Some("fixture-account".to_owned()),
+    ));
+    provider.cached_models = vec![ProviderModel {
+        id: "gpt-5.5".to_owned(),
+        ..Default::default()
+    }];
+    let mut config = gateway_config_from(StoredGatewayConfig::default());
+    config.default_openai_provider = Some(provider);
+    config.default_openai_auth_path = Some(auth.clone());
+    config.codex_auth_path = auth;
+    config.official_responses_url = format!("http://{addr}/v1/responses");
+    let router = build_test_router_with_config_path(config, &root.join("config.json"));
+    let request = |body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let secret = "private-acct-456";
+    let response = router
+        .clone()
+        .oneshot(request(json!({
+            "model": "gpt-5.5", "stream": true, "input": format!("{secret} {secret}")
+        })))
+        .await
+        .unwrap();
+    let status = response.status();
+    let output = response.into_body().collect().await.unwrap().to_bytes();
+    let output = std::str::from_utf8(&output).unwrap();
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert!(output.contains(secret), "{output}");
+    assert!(!output.contains("<<M:ACCOUNT:"), "{output}");
+    let response = router
+        .clone()
+        .oneshot(request(json!({
+            "model":"gpt-5.5","stream":true,"input":"only reasoning"
+        })))
+        .await
+        .unwrap();
+    let output = response.into_body().collect().await.unwrap().to_bytes();
+    let output = std::str::from_utf8(&output).unwrap();
+    assert!(
+        output.contains("empty_reply") && !output.contains("hidden"),
+        "{output}"
+    );
+    let blocked = router
+        .oneshot(request(json!({
+            "model": "gpt-5.5", "stream": true,
+            "input": [{"type":"reasoning", "encrypted_content":"opaque-replay"}]
+        })))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].to_string().contains(secret));
 }
 
 #[tokio::test]
@@ -1920,6 +2127,7 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
         "plugin-alpha".to_owned(),
         codex_mixin::plugin_host::InstalledPluginRecord {
             activation: None,
+            plan: None,
             enabled: true,
             source: "local:a".to_owned(),
             installed_at_ms: 1,
@@ -1939,6 +2147,7 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
             "plugin-beta".to_owned(),
             codex_mixin::plugin_host::InstalledPluginRecord {
                 activation: None,
+                plan: None,
                 enabled: true,
                 source: "local:b".to_owned(),
                 installed_at_ms: 2,

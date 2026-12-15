@@ -269,6 +269,8 @@ impl UpstreamAccess {
             provider_id = provider.id(),
             "retrying after upstream rejected OAuth credentials"
         );
+        self.plugins
+            .record_retry(provider.id(), upstream_model_id, response.status().as_u16());
         drop(response);
         self.send_provider_json_once(provider, protocol, hash_key, target, Some(&refreshed), body)
             .await
@@ -420,7 +422,9 @@ impl UpstreamAccess {
             .filter(|patch| !patch.is_empty())
             .map(|_| body.clone());
         let (mut target_url, headers) =
-            resolve_native_plugin_request(&default_url, &prepared, policy, &mut body)?;
+            resolve_native_plugin_request(&default_url, &prepared, policy, &mut body, || {
+                Ok(self.plugins.requires_request_policy(provider.id()))
+            })?;
         if protocol == ProviderProtocol::GoogleGemini
             && !target_url.query_pairs().any(|(key, _)| key == "alt")
         {
@@ -440,6 +444,8 @@ impl UpstreamAccess {
             return Ok((response, sent_body));
         }
         let mut body = original.unwrap_or(sent_body);
+        self.plugins
+            .record_retry(provider.id(), upstream_model_id, response.status().as_u16());
         let refreshed = self
             .plugins
             .prepare_provider_request(
@@ -452,7 +458,9 @@ impl UpstreamAccess {
             .await?;
         drop(response);
         let (mut target_url, headers) =
-            resolve_native_plugin_request(&default_url, &refreshed, policy, &mut body)?;
+            resolve_native_plugin_request(&default_url, &refreshed, policy, &mut body, || {
+                Ok(self.plugins.requires_request_policy(provider.id()))
+            })?;
         if protocol == ProviderProtocol::GoogleGemini
             && !target_url.query_pairs().any(|(key, _)| key == "alt")
         {
@@ -788,6 +796,8 @@ impl UpstreamAccess {
                     "refreshing managed authentication after upstream rejected cached headers"
                 );
                 self.invalidate_native_auth_headers(provider).await?;
+                self.plugins
+                    .record_retry(provider.id(), &request.model, status.as_u16());
                 refreshed_native_auth = true;
                 continue;
             }
@@ -835,6 +845,7 @@ impl UpstreamAccess {
                 &prepared,
                 &provider.definition().request_policy,
                 &mut outbound,
+                || Ok(self.plugins.requires_request_policy(provider.id())),
             )?;
             let base_req = self
                 .plugin_post(target_url, provider.id())
@@ -846,6 +857,8 @@ impl UpstreamAccess {
             let response = self.send_json(upstream_req, outbound, None).await?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                self.plugins
+                    .record_retry(provider.id(), &request.model, status.as_u16());
                 drop(response);
                 refreshed = true;
                 continue;

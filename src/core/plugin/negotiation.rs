@@ -6,6 +6,21 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SUPPORTED: &[&str] = &[
+    "extensions.plan@1",
+    "request.policy@1",
+    "stream.policy@1",
+    "observe.attempt@1",
+    "observe.turn@1",
+    "observe.reported_model@1",
+    "metrics.own@1",
+    "state.own@1",
+    "health.suggest@1",
+    "operation.bind@1",
+    "route.hint@1",
+    "context.hint@1",
+    "task.interval@1",
+    "service.read@1",
+    "ui.target@1",
     "agent.patches@1",
     "probe.active@1",
     "auth.browser@1",
@@ -51,7 +66,7 @@ pub struct HandshakeReply {
 
 pub fn diagnostics() -> serde_json::Value {
     serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,"plugin_apis":[CURRENT],
-        "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall"],"runtimes":["declarative","node_stdio"],"reverse_rpc":false})
+        "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall","dashboard_card","provider_badge","model_row"],"runtimes":["declarative","node_stdio"],"reverse_rpc":false})
 }
 fn valid_cap(c: &str) -> bool {
     c.rsplit_once('@').is_some_and(|(name, version)| {
@@ -163,6 +178,7 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
         );
     }
     let required = |cap: &str| m.requires.iter().any(|s| s == cap);
+    super::extensions::validate(m)?;
     if let Some(provider) = &m.capabilities.provider {
         ensure!(
             m.runtime.kind == PluginRuntimeKind::NodeStdio && required("provider.http@1"),
@@ -189,7 +205,8 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
     }
     if let Some(d) = &m.declarative {
         ensure!(
-            m.runtime.kind == PluginRuntimeKind::Declarative && required("declarative.rules@1"),
+            (m.runtime.kind == PluginRuntimeKind::Declarative || !m.extensions.is_empty())
+                && required("declarative.rules@1"),
             "declarative rules require declarative.rules@1"
         );
         for (control, setting) in &d.setting_bindings {
@@ -198,6 +215,11 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
                     SettingFieldKind::Boolean
                 }
                 "providers_include" | "providers_exclude" => SettingFieldKind::StringList,
+                "custom_patterns" if !m.extensions.is_empty() => SettingFieldKind::StringList,
+                "auto_degrade" if d.health_observer.is_some() => SettingFieldKind::Boolean,
+                "failure_threshold" | "slow_ttft_ms" if d.health_observer.is_some() => {
+                    SettingFieldKind::Number
+                }
                 name if name
                     .strip_prefix("rule_")
                     .is_some_and(|id| d.redaction_rules.iter().any(|rule| rule.id == id)) =>
@@ -222,8 +244,11 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
             }
         }
         ensure!(
-            d.health_observer.is_none(),
-            "v2 declarative health aggregation is not implemented"
+            d.health_observer.is_none()
+                || (!m.extensions.is_empty()
+                    && required("health.suggest@1")
+                    && required("observe.attempt@1")),
+            "declarative health requires an authorized attempt observer and health suggestions"
         );
         if !d.redaction_rules.is_empty()
             || !d.param_overrides.is_empty()
@@ -247,6 +272,10 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
             "probe registration requires probe.active@1"
         );
     }
+    validate_permissions(m)
+}
+
+fn validate_permissions(m: &PluginManifest) -> anyhow::Result<()> {
     ensure!(
         m.permissions.upstream_origins.len() <= 64,
         "too many plugin origins"
@@ -360,8 +389,32 @@ pub fn offer(
                         && m.capabilities.probe.as_ref().is_some_and(|p| p.enabled)
                 }
                 "declarative.rules@1" => {
-                    m.runtime.kind == PluginRuntimeKind::Declarative && m.declarative.is_some()
+                    (m.runtime.kind == PluginRuntimeKind::Declarative || !m.extensions.is_empty())
+                        && m.declarative.is_some()
                 }
+                "ui.target@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
+                "service.read@1" => m.extensions.iter().any(|e| {
+                    matches!(
+                        e.kind,
+                        super::extensions::Registration::Interval {
+                            fetch_json: Some(_),
+                            ..
+                        }
+                    )
+                }),
+                "extensions.plan@1"
+                | "request.policy@1"
+                | "stream.policy@1"
+                | "observe.attempt@1"
+                | "observe.turn@1"
+                | "observe.reported_model@1"
+                | "metrics.own@1"
+                | "state.own@1"
+                | "health.suggest@1"
+                | "operation.bind@1"
+                | "route.hint@1"
+                | "context.hint@1"
+                | "task.interval@1" => !m.extensions.is_empty(),
                 "observer.health@1" => {
                     m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities
@@ -414,6 +467,18 @@ pub fn offer(
             upstream_origins.contains(&origin(&p.base_url, false)?),
             "permission_denied: provider origin requires explicit --grant-origin"
         );
+    }
+    for e in &m.extensions {
+        if let super::extensions::Registration::Interval {
+            fetch_json: Some(url),
+            ..
+        } = &e.kind
+        {
+            ensure!(
+                upstream_origins.contains(&origin(url, false)?),
+                "permission_denied: scheduled endpoint requires explicit --grant-origin"
+            );
+        }
     }
     let declared: BTreeSet<_> = m
         .permissions

@@ -6,6 +6,7 @@
 //! CLI commands mutate plugin state or run probes, and caches fast-path
 //! provider auth headers with TTL in memory.
 
+mod extensions;
 mod health;
 mod stream;
 mod telemetry;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::error::GatewayError;
+use crate::plugin::extensions::{Event, Registration};
 use crate::plugin::{
     HookStage, PluginRuntimeKind, PreparedUpstreamRequest, RedactionSession, TurnTelemetry,
 };
@@ -32,13 +34,16 @@ use crate::plugin_host::{
 use crate::protocol::ResponseStream;
 
 pub use health::HealthStore;
-use stream::{StreamWrapConfig, wrap_stream};
+use stream::{AttemptMetadataSource, StreamWrapConfig, wrap_stream};
 use telemetry::{TelemetryEvent, TelemetryHub};
 
 const FLAG_BEFORE_REQUEST: u64 = 1 << 0;
 const FLAG_STREAM_FILTER: u64 = 1 << 1;
 const FLAG_TELEMETRY: u64 = 1 << 2;
 const FLAG_OBSERVER: u64 = 1 << 3;
+const FLAG_TURN: u64 = 1 << 4;
+const FLAG_HINTS: u64 = 1 << 5;
+const FLAG_SUBSCRIPTIONS: u64 = 1 << 6;
 const AUTH_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -169,6 +174,70 @@ impl PluginPipeline {
             .map_err(GatewayError::BadRequest)
     }
 
+    pub(crate) fn upstream_attempt_metadata(
+        &self,
+    ) -> Option<crate::protocol::openai_events::UpstreamAttemptMetadata> {
+        (self.shared.flags.load(Ordering::Relaxed) & FLAG_OBSERVER != 0)
+            .then(crate::protocol::openai_events::UpstreamAttemptMetadata::default)
+    }
+
+    pub(crate) fn requires_request_policy(&self, provider: &str) -> bool {
+        self.has_before_request_hooks()
+            && self
+                .current_snapshot()
+                .compiled
+                .has_required_policy(provider)
+    }
+
+    pub(crate) fn requires_official_plan(&self, provider: &str, model: &str) -> bool {
+        self.shared.flags.load(Ordering::Relaxed) & (FLAG_BEFORE_REQUEST | FLAG_STREAM_FILTER) != 0
+            && self
+                .current_snapshot()
+                .compiled
+                .requires_official_plan(provider, model)
+    }
+
+    pub(crate) fn observes_official(&self) -> bool {
+        self.shared.flags.load(Ordering::Relaxed) & FLAG_SUBSCRIPTIONS != 0
+    }
+
+    // A retry has no terminal SSE of its own. Count it for attempt subscribers
+    // only; legacy health callbacks keep their original request granularity.
+    pub(crate) fn record_retry(&self, provider: &str, model: &str, status: u16) {
+        if self.observes_official()
+            && let Some(hub) = &self.current_snapshot().telemetry
+        {
+            hub.emit(TelemetryEvent::failure(
+                provider,
+                model,
+                Some(status),
+                false,
+            ));
+        }
+    }
+
+    pub(crate) fn record_turn_error(&self, provider: &str, model: &str) {
+        if self.shared.flags.load(Ordering::Relaxed) & FLAG_TURN != 0
+            && let Some(hub) = &self.current_snapshot().telemetry
+        {
+            hub.emit(TelemetryEvent::failure(provider, model, None, true));
+        }
+    }
+
+    pub(crate) fn before_official_request(
+        &self,
+        provider: &str,
+        session: &str,
+        body: &mut Value,
+    ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
+        let snapshot = self.current_snapshot();
+        snapshot
+            .compiled
+            .apply_required_policy(provider, session, &snapshot.redaction_key, body)
+            .map(|session| session.map(Arc::new))
+            .map_err(GatewayError::BadRequest)
+    }
+
     pub fn wrap_response_stream(
         &self,
         stream: ResponseStream,
@@ -176,6 +245,49 @@ impl PluginPipeline {
         catalog_slug: &str,
         upstream_model_id: &str,
         redaction: Option<Arc<RedactionSession>>,
+    ) -> ResponseStream {
+        let attempt_metadata = if self.shared.flags.load(Ordering::Relaxed) & FLAG_OBSERVER != 0 {
+            AttemptMetadataSource::RawWire
+        } else {
+            AttemptMetadataSource::Mapped(None)
+        };
+        self.wrap_attempt_stream(
+            stream,
+            provider_id,
+            catalog_slug,
+            upstream_model_id,
+            redaction,
+            attempt_metadata,
+        )
+    }
+
+    pub(crate) fn wrap_response_stream_with_metadata(
+        &self,
+        stream: ResponseStream,
+        provider_id: &str,
+        catalog_slug: &str,
+        upstream_model_id: &str,
+        redaction: Option<Arc<RedactionSession>>,
+        attempt_metadata: Option<crate::protocol::openai_events::UpstreamAttemptMetadata>,
+    ) -> ResponseStream {
+        self.wrap_attempt_stream(
+            stream,
+            provider_id,
+            catalog_slug,
+            upstream_model_id,
+            redaction,
+            AttemptMetadataSource::Mapped(attempt_metadata),
+        )
+    }
+
+    fn wrap_attempt_stream(
+        &self,
+        stream: ResponseStream,
+        provider_id: &str,
+        catalog_slug: &str,
+        upstream_model_id: &str,
+        redaction: Option<Arc<RedactionSession>>,
+        attempt_metadata: AttemptMetadataSource,
     ) -> ResponseStream {
         let flags = self.shared.flags.load(Ordering::Relaxed);
         let active = redaction.is_some() || (flags & (FLAG_STREAM_FILTER | FLAG_TELEMETRY)) != 0;
@@ -186,6 +298,8 @@ impl PluginPipeline {
         wrap_stream(
             stream,
             StreamWrapConfig {
+                turn_only: false,
+                attempt_metadata,
                 provider_id: provider_id.to_owned(),
                 catalog_slug: catalog_slug.to_owned(),
                 upstream_model_id: upstream_model_id.to_owned(),
@@ -195,6 +309,53 @@ impl PluginPipeline {
                 telemetry: snapshot.telemetry.clone(),
             },
         )
+    }
+
+    pub(crate) fn observe_turn(
+        &self,
+        stream: ResponseStream,
+        provider: &str,
+        model: &str,
+    ) -> ResponseStream {
+        if self.shared.flags.load(Ordering::Relaxed) & FLAG_TURN == 0 {
+            return stream;
+        }
+        wrap_stream(
+            stream,
+            StreamWrapConfig {
+                provider_id: provider.to_owned(),
+                upstream_model_id: model.to_owned(),
+                catalog_slug: model.to_owned(),
+                redaction: None,
+                strip_think_tags: false,
+                guard_empty_reply: false,
+                telemetry: self.current_snapshot().telemetry.clone(),
+                turn_only: true,
+                attempt_metadata: AttemptMetadataSource::Mapped(None),
+            },
+        )
+    }
+
+    pub(crate) fn context_limit(&self, model: &str, window: u64) -> u64 {
+        if self.shared.flags.load(Ordering::Relaxed) & FLAG_HINTS == 0 {
+            return window;
+        }
+        self.current_snapshot()
+            .compiled
+            .context_limits
+            .get(model)
+            .copied()
+            .unwrap_or(window)
+            .min(window)
+    }
+
+    pub(crate) fn preferred_fallback(&self, source: &str, options: &[String]) -> Option<usize> {
+        if self.shared.flags.load(Ordering::Relaxed) & FLAG_HINTS == 0 {
+            return None;
+        }
+        let snapshot = self.current_snapshot();
+        let prefer = snapshot.compiled.preferred_fallbacks.get(source)?;
+        options.iter().position(|m| m == prefer).map(|i| i + 1)
     }
 
     pub fn record_request_failure(
@@ -213,6 +374,13 @@ impl PluginPipeline {
             return;
         };
         hub.emit(TelemetryEvent {
+            subscription_only: false,
+            turn_only: false,
+            started_ms: now_ms(),
+            redactions: Default::default(),
+            usage_present: false,
+            input_usage_present: false,
+            cached_usage_present: false,
             turn: TurnTelemetry {
                 timestamp_ms: now_ms(),
                 provider_id: provider_id.to_owned(),
@@ -305,6 +473,9 @@ fn build_snapshot(
     health_store: &Arc<HealthStore>,
 ) -> anyhow::Result<(PipelineSnapshot, u64)> {
     let plugins = load_installed_plugins(root).context("load native plugin registry")?;
+    for p in plugins.iter().filter(|p| p.record.enabled) {
+        crate::plugin_host::extensions::validate_settings(&p.manifest, &p.record.settings)?;
+    }
     let compiled = CompiledDeclarative::compile(&plugins);
     let redaction_key = if compiled.redaction_plugins.is_empty() {
         [0u8; 32]
@@ -330,8 +501,32 @@ fn build_snapshot(
         .filter(|plugin| plugin.record.enabled)
         .map(|plugin| (plugin.manifest.id.clone(), plugin))
         .collect();
-    let has_observers = !compiled.health_observers.is_empty() || !sidecar_observers.is_empty();
-    let needs_telemetry = !compiled.health_observers.is_empty()
+    let extensions: Vec<_> = enabled_plugins
+        .values()
+        .filter(|p| !p.manifest.extensions.is_empty())
+        .cloned()
+        .collect();
+    let has_turns = extensions.iter().any(|p| {
+        p.manifest.extensions.iter().any(|e| {
+            matches!(
+                e.kind,
+                Registration::Subscription {
+                    event: Event::Turn,
+                    ..
+                }
+            )
+        })
+    });
+    let subscriptions = extensions.iter().any(|p| {
+        p.manifest
+            .extensions
+            .iter()
+            .any(|e| matches!(e.kind, Registration::Subscription { .. }))
+    });
+    let has_observers =
+        !compiled.health_observers.is_empty() || !sidecar_observers.is_empty() || subscriptions;
+    let needs_telemetry = has_observers
+        || !extensions.is_empty()
         || !compiled.redaction_plugins.is_empty()
         || !sidecar_observers.is_empty();
     let telemetry = if needs_telemetry && tokio::runtime::Handle::try_current().is_ok() {
@@ -339,12 +534,22 @@ fn build_snapshot(
             root.to_path_buf(),
             compiled.health_observers.clone(),
             sidecar_observers,
+            extensions,
             Arc::clone(health_store),
         )))
     } else {
         None
     };
     let mut flags = if has_observers { FLAG_OBSERVER } else { 0 };
+    if subscriptions {
+        flags |= FLAG_SUBSCRIPTIONS
+    }
+    if has_turns {
+        flags |= FLAG_TURN
+    }
+    if !compiled.context_limits.is_empty() || !compiled.preferred_fallbacks.is_empty() {
+        flags |= FLAG_HINTS
+    }
     if compiled.has_before_request() {
         flags |= FLAG_BEFORE_REQUEST;
     }

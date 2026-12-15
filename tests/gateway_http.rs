@@ -1949,6 +1949,8 @@ async fn spawn_gateway(upstream_base_url: String) -> String {
 async fn spawn_gateway_with_config(config: GatewayConfig) -> String {
     let database = tempfile::tempdir().unwrap();
     let state = AppState::with_env_lookup(config, |name| match name {
+        // Keep an installed local policy out of the synthetic passthrough fixtures.
+        "CODEX_GATEWAY_CONFIG" => Some(database.path().join("config.json").display().to_string()),
         codex_mixin::context::DATABASE_ENV => {
             Some(database.path().join("context.db").display().to_string())
         }
@@ -1965,6 +1967,9 @@ async fn spawn_gateway_with_context(
 ) -> String {
     let database = database_path.to_owned();
     let state = AppState::with_env_lookup(config, move |name| match name {
+        "CODEX_GATEWAY_CONFIG" => {
+            Some(database.with_file_name("config.json").display().to_string())
+        }
         codex_mixin::context::DATABASE_ENV => Some(database.display().to_string()),
         "TEST_EXAMPLE_AUTH" => Some("signed-value".to_owned()),
         _ => None,

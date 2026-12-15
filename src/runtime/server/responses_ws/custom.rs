@@ -222,10 +222,28 @@ async fn proxy_custom_responses_ws(
                 provider_routing,
                 Some(model.clone()),
             )?;
+            let target = plan.target.clone();
+            let failed = |_: &crate::error::GatewayError| {
+                state
+                    .gateway
+                    .plugins
+                    .record_turn_error(&target.provider_id, &target.upstream_model_id)
+            };
             if context_session.is_some() {
-                (state.gateway.stream(plan, headers).await?, None)
+                (
+                    state
+                        .gateway
+                        .stream(plan, headers)
+                        .await
+                        .inspect_err(failed)?,
+                    None,
+                )
             } else {
-                let (stream, body) = state.gateway.stream_and_return_body(plan, headers).await?;
+                let (stream, body) = state
+                    .gateway
+                    .stream_and_return_body(plan, headers)
+                    .await
+                    .inspect_err(failed)?;
                 (stream, Some(body))
             }
         }
@@ -259,6 +277,20 @@ async fn proxy_custom_responses_ws(
                 (stream, Some(body))
             }
         }
+    };
+    let stream = match &route {
+        ResolvedModelRoute::Provider {
+            provider_id,
+            upstream_model_id,
+            ..
+        } => state
+            .gateway
+            .plugins
+            .observe_turn(stream, provider_id, upstream_model_id),
+        ResolvedModelRoute::Fusion { profile_id } => state
+            .gateway
+            .plugins
+            .observe_turn(stream, "fusion", profile_id),
     };
     tokio::pin!(stream);
     let mut decoder = SseDecoder::default();

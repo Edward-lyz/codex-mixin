@@ -83,6 +83,7 @@ pub(super) struct MapperState {
     pub(super) ignored_web_search_result_indexes: HashSet<u64>,
     pub(super) web_search_result_indexes: HashSet<u64>,
     pub(super) usage: Usage,
+    attempt_metadata: Option<UpstreamAttemptMetadata>,
     pub(super) tool_names: ToolNameMap,
     pub(super) native_messages: bool,
     pub(super) native_usage: Value,
@@ -93,6 +94,7 @@ pub(super) struct MapperState {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Usage {
     pub(super) input_tokens: Option<u64>,
+    pub(super) input_reported: bool,
     pub(super) cached_tokens: Option<u64>,
     pub(super) cache_creation_tokens: Option<u64>,
     pub(super) output_tokens: Option<u64>,
@@ -100,7 +102,11 @@ pub(super) struct Usage {
 }
 
 impl MapperState {
-    pub(super) fn new(request: Value, tool_names: ToolNameMap) -> Self {
+    pub(super) fn new(
+        request: Value,
+        tool_names: ToolNameMap,
+        attempt_metadata: Option<UpstreamAttemptMetadata>,
+    ) -> Self {
         let response_metadata = build_response_metadata(&request);
         Self {
             response_id: format!("resp_{}", Uuid::new_v4().simple()),
@@ -123,6 +129,7 @@ impl MapperState {
             ignored_web_search_result_indexes: HashSet::new(),
             web_search_result_indexes: HashSet::new(),
             usage: Usage::default(),
+            attempt_metadata,
             tool_names,
             native_messages: request
                 .get("__mixin_native_messages")
@@ -290,6 +297,12 @@ impl MapperState {
     }
 
     pub(super) fn completed_response(&self) -> Value {
+        if let Some(presence) = &self.attempt_metadata {
+            presence.note_usage(
+                self.usage.input_reported,
+                self.usage.cached_tokens.is_some(),
+            );
+        }
         let input_tokens = self.usage.input_tokens.unwrap_or(0);
         let output_tokens = self.usage.output_tokens.unwrap_or(0);
         let mut response = self.response_base("completed");
@@ -313,6 +326,12 @@ impl MapperState {
             response["__mixin_native"] = json!({"id": self.native_id, "usage": self.native_usage, "delta": self.native_delta});
         }
         response
+    }
+
+    pub(super) fn note_reported_model(&self, model: Option<&str>) {
+        if let Some(metadata) = &self.attempt_metadata {
+            metadata.note_model(model);
+        }
     }
 
     pub(super) fn failed_event(&self, message: impl Into<String>) -> Bytes {

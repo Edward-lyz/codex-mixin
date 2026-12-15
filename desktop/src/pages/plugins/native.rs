@@ -235,6 +235,12 @@ impl PluginDetail {
                 .probe
                 .as_ref()
                 .is_some_and(|probe| probe.enabled)
+                || plugin
+                    .manifest
+                    .ui
+                    .actions
+                    .iter()
+                    .any(|action| action.requires_target_model)
         }) else {
             return;
         };
@@ -491,6 +497,14 @@ impl PluginDetail {
                 "view".into(),
                 format!("--id={}", self.id),
                 format!("--slot={slot}"),
+                format!(
+                    "--locale={}",
+                    if rust_i18n::locale().starts_with("zh") {
+                        "zh-CN"
+                    } else {
+                        "en"
+                    }
+                ),
                 "--json".into(),
             ],
             cx,
@@ -829,6 +843,19 @@ impl PluginDetail {
         h_flex()
             .flex_wrap()
             .gap_2()
+            .child(
+                Button::new("plugin-review-update")
+                    .small()
+                    .ghost()
+                    .label(t!("plugins.review_update"))
+                    .disabled(busy || self.page.read(cx).reviewing)
+                    .on_click(cx.listener(|detail, _, window, cx| {
+                        let id = detail.id.clone();
+                        detail.page.update(cx, |page, cx| {
+                            page.review_plan(id.clone(), Some(id), true, window, cx);
+                        });
+                    })),
+            )
             .when(!plugin.manifest.settings_schema.is_empty(), |actions| {
                 actions.child(
                     Button::new("plugin-settings-disclosure")
@@ -918,14 +945,14 @@ impl PluginDetail {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let busy = is_busy(cx) || !plugin.enabled;
-        let action_buttons = plugin
-            .manifest
-            .ui
-            .actions
-            .iter()
-            .filter(|action| !action.requires_target_model);
+        let action_buttons = plugin.manifest.ui.actions.iter();
         action_buttons.clone().next()?;
-        let body = v_flex().children(action_buttons.enumerate().map(|(index, action)| {
+        let has_target_actions = action_buttons
+            .clone()
+            .any(|action| action.requires_target_model);
+        let target_ready = self.probe_provider.read(cx).selected_value().is_some()
+            && self.probe_model.read(cx).selected_value().is_some();
+        let body = v_flex().when(has_target_actions, |body| body.child(self.target_controls(cx))).children(action_buttons.enumerate().map(|(index, action)| {
             let args = vec![
                 "plugin".into(),
                 "action".into(),
@@ -935,6 +962,7 @@ impl PluginDetail {
             ];
             let label = plugin_text(&action.label);
             let dangerous = action.dangerous;
+            let targeted = action.requires_target_model;
             let editor = self.action_inputs.get(&action.id).cloned();
             let input = editor.clone();
             let button = Button::new(("plugin-custom-action", index))
@@ -942,27 +970,51 @@ impl PluginDetail {
                 .when(dangerous, |button| button.danger())
                 .when(!dangerous && action.primary, |button| button.primary())
                 .label(label.clone())
-                .disabled(busy)
+                .disabled(busy || (targeted && !target_ready))
                 .on_click(cx.listener(move |detail, _, window, cx| {
                     let mut args = args.clone();
-                    if let Some(input) = input.as_ref() {
-                        let raw = input.read(cx).value();
-                        let raw = raw.trim();
-                        if !raw.is_empty() {
-                            args.push(format!("--params-json={raw}"));
-                        }
+                    let raw = input.as_ref().map(|field| field.read(cx).value()).unwrap_or_default();
+                    let mut target_label = None;
+                    if targeted {
+                        let (Some(provider), Some(model)) = (
+                            detail.probe_provider.read(cx).selected_value(),
+                            detail.probe_model.read(cx).selected_value(),
+                        ) else {
+                            return;
+                        };
+                        let mut params = if raw.trim().is_empty() {
+                            serde_json::Map::new()
+                        } else if let Ok(Value::Object(values)) = serde_json::from_str(raw.trim()) {
+                            values
+                        } else {
+                            detail.action_result = Some(NativeActionResult {
+                                message: t!("plugins.action_input").into_owned(),
+                                ok: false,
+                                view: None,
+                            });
+                            cx.notify();
+                            return;
+                        };
+                        params.insert("target".into(), serde_json::json!({ "provider_id": provider.to_string(), "model_id": model.to_string() }));
+                        target_label = Some(format!("{provider} / {model}"));
+                        args.push(format!("--params-json={}", Value::Object(params)));
+                    } else if !raw.trim().is_empty() {
+                        args.push(format!("--params-json={}", raw.trim()));
                     }
                     if dangerous {
+                        args.push("--confirm".into());
                         let weak = cx.weak_entity();
                         let action_label = label.clone();
                         let args = args.clone();
+                        let confirm = t!("plugins.action_confirm");
+                        let description = target_label.map_or_else(|| confirm.to_string(), |target| format!("{confirm}\n{target}"));
                         window.open_alert_dialog(cx, move |dialog, _, _| {
                             let weak = weak.clone();
                             let args = args.clone();
                             let action_label = action_label.clone();
                             dialog
                                 .title(action_label.clone())
-                                .description(tr!("plugins.action_confirm"))
+                                .description(description.clone())
                                 .confirm()
                                 .ok_text(action_label.clone())
                                 .ok_variant(ButtonVariant::Danger)
@@ -996,31 +1048,11 @@ impl PluginDetail {
         Some(section(t!("plugins.actions"), None, body, cx).into_any_element())
     }
 
-    fn render_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_probe(&self, show_selects: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let provider_selected = self.probe_provider.read(cx).selected_value().is_some();
         let ready = provider_selected && self.probe_model.read(cx).selected_value().is_some();
         let body = h_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Select::new(&self.probe_provider)
-                        .placeholder(t!("plugins.probe_provider"))
-                        .small()
-                        .w_full()
-                        .disabled(self.probe_providers.is_empty() || is_busy(cx)),
-                ),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Select::new(&self.probe_model)
-                        .placeholder(t!("plugins.probe_model"))
-                        .small()
-                        .w_full()
-                        .disabled(self.probe_models.is_empty() || is_busy(cx)),
-                ),
-            )
+            .when(show_selects, |body| body.child(self.target_controls(cx)))
             .child(
                 Button::new("plugin-run-probe")
                     .outline()
@@ -1051,6 +1083,31 @@ impl PluginDetail {
                     })),
             );
         section(t!("plugins.probe"), None, body, cx)
+    }
+
+    fn target_controls(&self, cx: &App) -> gpui_kit::Div {
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Select::new(&self.probe_provider)
+                        .placeholder(t!("plugins.probe_provider"))
+                        .small()
+                        .w_full()
+                        .disabled(self.probe_providers.is_empty() || is_busy(cx)),
+                ),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Select::new(&self.probe_model)
+                        .placeholder(t!("plugins.probe_model"))
+                        .small()
+                        .w_full()
+                        .disabled(self.probe_models.is_empty() || is_busy(cx)),
+                ),
+            )
     }
 
     fn render_health(&self, cx: &App) -> impl IntoElement {
@@ -1142,7 +1199,9 @@ impl Render for PluginDetail {
                 |author| format!("{author} \u{b7} {}", self.id),
             );
         let market_action = market.as_ref().and_then(|entry| match installed.as_ref() {
-            Some(plugin) if crate::updater::is_newer(&entry.version, &plugin.version) => {
+            Some(plugin)
+                if crate::updater::is_newer(entry.candidate_version(), &plugin.version) =>
+            {
                 Some(CardAction::Update)
             }
             None if matches!(page.card_action(entry), CardAction::Install) => {
@@ -1199,19 +1258,17 @@ impl Render for PluginDetail {
                         })
                         .loading(pending)
                         .disabled(is_busy(cx))
-                        .on_click(cx.listener(move |detail, _, _, cx| {
-                            detail.run(
-                                Change::new(
-                                    action.label(),
-                                    [
-                                        "plugin".into(),
-                                        "install".into(),
-                                        format!("--source={}", detail.id),
-                                        "--json".into(),
-                                    ],
-                                ),
-                                cx,
-                            );
+                        .on_click(cx.listener(move |detail, _, window, cx| {
+                            let id = detail.id.clone();
+                            detail.page.update(cx, |page, cx| {
+                                page.review_plan(
+                                    id.clone(),
+                                    Some(id),
+                                    matches!(action, CardAction::Update),
+                                    window,
+                                    cx,
+                                );
+                            });
                         })),
                 )
             })
@@ -1347,7 +1404,19 @@ impl Render for PluginDetail {
                             .probe
                             .as_ref()
                             .is_some_and(|probe| probe.enabled),
-                    |body| body.child(self.render_probe(cx)),
+                    |body| {
+                        body.child(
+                            self.render_probe(
+                                !plugin
+                                    .manifest
+                                    .ui
+                                    .actions
+                                    .iter()
+                                    .any(|action| action.requires_target_model),
+                                cx,
+                            ),
+                        )
+                    },
                 )
                 .when_some(self.action_result.as_ref(), |body, action| {
                     body.child(feedback(

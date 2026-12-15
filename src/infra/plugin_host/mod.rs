@@ -3,6 +3,7 @@
 //! and multiplexed Node.js stdio sidecar pool.
 
 pub mod declarative;
+pub(crate) mod extensions;
 pub mod market;
 mod node_runtime;
 pub mod sidecar;

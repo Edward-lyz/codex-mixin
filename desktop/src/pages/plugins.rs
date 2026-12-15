@@ -1,10 +1,13 @@
 //! Discovery and management for plugins exposed by the CLI.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::skeleton::Skeleton;
@@ -24,8 +27,8 @@ use super::{is_busy, placeholder};
 use crate::cli::{CliError, CliResult};
 use crate::console::SIDEBAR_WIDTH;
 use crate::model::{
-    NativeActionResult, NativeHealthRecord, NativeMarketEntry, NativePluginConfigView,
-    NativePluginStatus, NativePluginSummary,
+    NativeActionResult, NativeHealthRecord, NativeMarketEntry, NativePlanScope,
+    NativePluginConfigView, NativePluginPlan, NativePluginStatus, NativePluginSummary,
 };
 use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
@@ -37,6 +40,7 @@ const CONTENT_MAX_WIDTH: f32 = 1040.0;
 const CARD_MIN_WIDTH: f32 = 360.0;
 const CARD_GAP: f32 = 14.0;
 const CARD_HEIGHT: f32 = 148.0;
+const PLAN_REVIEW_MAX_HEIGHT: f32 = 350.0;
 const SEARCH_DELAY: Duration = Duration::from_millis(350);
 const KINDS: [&str; 6] = [
     "provider",
@@ -81,6 +85,157 @@ impl CardAction {
     }
 }
 
+fn show_plan(
+    plan: NativePluginPlan,
+    source: String,
+    target: Option<String>,
+    update: bool,
+    page: WeakEntity<PluginsPage>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let label = if update {
+        tr!("plugins.update")
+    } else {
+        tr!("plugins.install")
+    };
+    let (command, source_arg) = if update {
+        ("update", format!("--id={source}"))
+    } else {
+        ("install", format!("--source={source}"))
+    };
+    let args = vec![
+        "plugin".into(),
+        command.into(),
+        source_arg,
+        "--json".into(),
+        format!("--approve-plan={}", plan.plan_digest),
+    ];
+    let choices = Rc::new(RefCell::new(BTreeSet::new()));
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let permission = &plan.permissions;
+        let mut body = v_flex()
+            .id("plugin-approval-scroll")
+            .max_h(px(PLAN_REVIEW_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(format!("{} · {}", plan.id, plan.version))
+            .child(plan.source.clone())
+            .child(tr!("plugins.plan_artifact"))
+            .child(serde_json::to_string_pretty(&plan.artifact).unwrap_or_default())
+            .child(tr!("plugins.host_permissions"))
+            .child(serde_json::to_string_pretty(permission).unwrap_or_default());
+        let grants = plan
+            .requires
+            .iter()
+            .map(|cap| ("grant", cap.clone(), true))
+            .chain(
+                plan.optional
+                    .iter()
+                    .map(|cap| ("grant", cap.clone(), false)),
+            )
+            .chain(
+                permission
+                    .upstream_origins
+                    .iter()
+                    .map(|origin| ("grant-origin", origin.clone(), false)),
+            )
+            .chain(
+                permission
+                    .auth_origins
+                    .iter()
+                    .map(|origin| ("grant-auth-origin", origin.clone(), false)),
+            )
+            .chain(permission.credentials.iter().flat_map(|(method, keys)| {
+                keys.iter()
+                    .map(move |key| ("grant-credential", format!("{method}:{key}"), false))
+            }));
+        body = body.children(
+            grants.map(|(flag, value, required)| plan_checkbox(flag, value, required, &choices)),
+        );
+        for (title, scopes, removed) in [
+            (tr!("plugins.scopes_added"), &plan.added, false),
+            (tr!("plugins.scopes_retained"), &plan.retained, false),
+            (tr!("plugins.scopes_removed"), &plan.removed, true),
+        ] {
+            if !scopes.is_empty() {
+                body = body.child(title).children(
+                    scopes
+                        .iter()
+                        .map(|scope| plan_scope(scope, removed, &choices)),
+                );
+            }
+        }
+        let mut args = args.clone();
+        let selected = choices.clone();
+        let page = page.clone();
+        let target = target.clone();
+        let label = label.clone();
+        args.extend(plan.requires.iter().map(|cap| format!("--grant={cap}")));
+        args.extend(
+            plan.added
+                .iter()
+                .chain(&plan.retained)
+                .filter(|scope| scope.required)
+                .map(|scope| format!("--grant-scope={}", scope.scope_id)),
+        );
+        dialog
+            .title(tr!("plugins.review_plan"))
+            .description(body)
+            .confirm()
+            .ok_text(label.clone())
+            .cancel_text(t!("common.cancel"))
+            .on_ok(move |_, _, cx| {
+                let mut args = args.clone();
+                args.extend(selected.borrow().iter().cloned());
+                let _ = page.update(cx, |page, cx| {
+                    page.run_change(target.clone(), Change::new(label.clone(), args), cx);
+                });
+                true
+            })
+    });
+}
+
+fn plan_scope(
+    scope: &NativePlanScope,
+    removed: bool,
+    choices: &Rc<RefCell<BTreeSet<String>>>,
+) -> impl IntoElement {
+    v_flex()
+        .when(!removed, |body| {
+            body.child(plan_checkbox(
+                "grant-scope",
+                scope.scope_id.clone(),
+                scope.required,
+                choices,
+            ))
+        })
+        .child(serde_json::to_string_pretty(scope).unwrap_or_default())
+}
+
+fn plan_checkbox(
+    flag: &str,
+    value: String,
+    required: bool,
+    choices: &Rc<RefCell<BTreeSet<String>>>,
+) -> impl IntoElement {
+    let arg = format!("--{flag}={value}");
+    let checked = required || choices.borrow().contains(&arg);
+    let choices = choices.clone();
+    Checkbox::new(ElementId::Name(arg.clone().into()))
+        .label(value)
+        .checked(checked)
+        .disabled(required)
+        .on_change(move |checked, window, _| {
+            if *checked {
+                choices.borrow_mut().insert(arg.clone());
+            } else {
+                choices.borrow_mut().remove(&arg);
+            }
+            window.refresh();
+        })
+}
+
 pub struct PluginsPage {
     tab: Tab,
     status: Snapshot<NativePluginStatus>,
@@ -97,6 +252,7 @@ pub struct PluginsPage {
     credential_checks: BTreeMap<String, bool>,
     credential_task: Option<Task<()>>,
     running: Option<Option<String>>,
+    reviewing: bool,
     changes: BTreeMap<Option<String>, FailedChange>,
     _subscriptions: Vec<Subscription>,
 }
@@ -152,6 +308,7 @@ impl PluginsPage {
             credential_checks: BTreeMap::new(),
             credential_task: None,
             running: None,
+            reviewing: false,
             changes: BTreeMap::new(),
             _subscriptions: vec![
                 search_subscription,
@@ -370,7 +527,7 @@ impl PluginsPage {
         if installed
             .map(|plugin| plugin.version.as_str())
             .or(entry.installed_version.as_deref())
-            .is_some_and(|version| crate::updater::is_newer(&entry.version, version))
+            .is_some_and(|version| crate::updater::is_newer(entry.candidate_version(), version))
         {
             return CardAction::Update;
         }
@@ -392,6 +549,53 @@ impl PluginsPage {
         }
     }
 
+    fn review_plan(
+        &mut self,
+        source: String,
+        target: Option<String>,
+        update: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reviewing || is_busy(cx) {
+            return;
+        }
+        self.reviewing = true;
+        self.changes.remove(&target);
+        let mut args = vec!["plugin".into(), "plan".into(), "--json".into()];
+        if update {
+            args.push(format!("--update={source}"));
+        } else {
+            args.extend(["--".into(), source.clone()]);
+        }
+        let work = query::<NativePluginPlan>(args, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |page, cx| {
+                    page.reviewing = false;
+                    match result {
+                        Ok(plan) => {
+                            show_plan(plan, source, target, update, cx.weak_entity(), window, cx)
+                        }
+                        Err(error) => {
+                            page.changes.insert(
+                                target,
+                                FailedChange {
+                                    error: error.message.into(),
+                                    retry: None,
+                                },
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn apply_change(
         &mut self,
         target: Option<String>,
@@ -409,7 +613,11 @@ impl PluginsPage {
             .args
             .get(1)
             .is_some_and(|command| command == "config");
-        let retry = (!is_config && change.secrets.is_empty())
+        let approved = change
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--approve-plan="));
+        let retry = (!is_config && !approved && change.secrets.is_empty())
             .then(|| Change::new(change.label.clone(), change.args.clone()));
         self.changes.remove(&target);
         self.running = Some(target.clone());
@@ -497,7 +705,7 @@ impl PluginsPage {
         let refreshing = self.status.loading || self.market.loading;
         let direct_busy = self.running.as_ref() == Some(&None);
         let source = self.source.read(cx).value();
-        let label = if direct_busy {
+        let label = if direct_busy || self.reviewing {
             tr!("plugins.working")
         } else {
             tr!("plugins.install")
@@ -579,23 +787,13 @@ impl PluginsPage {
                                             .primary()
                                             .label(label)
                                             .loading(direct_busy)
-                                            .disabled(busy || source.trim().is_empty())
-                                            .on_click(cx.listener(|page, _, _, cx| {
+                                            .disabled(
+                                                busy || self.reviewing || source.trim().is_empty(),
+                                            )
+                                            .on_click(cx.listener(|page, _, window, cx| {
                                                 let source =
                                                     page.source.read(cx).value().trim().to_owned();
-                                                page.run_change(
-                                                    None,
-                                                    Change::new(
-                                                        t!("plugins.install"),
-                                                        [
-                                                            "plugin".into(),
-                                                            "install".into(),
-                                                            format!("--source={source}"),
-                                                            "--json".into(),
-                                                        ],
-                                                    ),
-                                                    cx,
-                                                );
+                                                page.review_plan(source, None, false, window, cx);
                                             })),
                                     )
                                     .child(
@@ -1035,22 +1233,16 @@ impl PluginsPage {
                     action.label()
                 })
                 .loading(pending)
-                .disabled(is_busy(cx))
+                .disabled(is_busy(cx) || self.reviewing)
                 .on_click(cx.listener(move |page, _, window, cx| {
                     cx.stop_propagation();
                     match action {
                         CardAction::Configure => page.open_detail(&action_id, window, cx),
-                        CardAction::Install | CardAction::Update => page.run_change(
+                        CardAction::Install | CardAction::Update => page.review_plan(
+                            action_id.clone(),
                             Some(action_id.clone()),
-                            Change::new(
-                                action.label(),
-                                [
-                                    "plugin".into(),
-                                    "install".into(),
-                                    format!("--source={action_id}"),
-                                    "--json".into(),
-                                ],
-                            ),
+                            matches!(action, CardAction::Update),
+                            window,
                             cx,
                         ),
                         CardAction::Enable => page.run_change(

@@ -7,14 +7,18 @@ pub(super) async fn guard(
     method: &str,
 ) -> anyhow::Result<Option<std::fs::File>> {
     if !p.manifest.permissions.fs_data
-        || !p
-            .manifest
-            .capabilities
-            .hooks
-            .contains(&crate::plugin::HookStage::OnTurnFinished)
+        || (p.manifest.extensions.is_empty()
+            && !p
+                .manifest
+                .capabilities
+                .hooks
+                .contains(&crate::plugin::HookStage::OnTurnFinished))
         || !matches!(
             method,
             "observer.on_turn_finished"
+                | "extension.attempt"
+                | "extension.turn"
+                | "extension.tick"
                 | "probe.plan"
                 | "probe.analyze"
                 | "action.run"
