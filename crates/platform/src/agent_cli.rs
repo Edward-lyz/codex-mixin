@@ -629,7 +629,11 @@ impl AgentUpdateLock {
     /// Take the lock for `agent_id` under the user's state directory, or
     /// `None` while another process holds it.
     pub fn try_acquire(agent_id: &str) -> anyhow::Result<Option<Self>> {
-        let directory = super::mixin_config_path().with_file_name("agent-updates");
+        // Agent binaries and their updater working directory belong to the
+        // OS user, not a particular Mixin configuration or portable volume.
+        let directory = super::home_dir_required()?
+            .join(".codex-mixin")
+            .join("agent-updates");
         Self::try_acquire_in(&directory, agent_id)
     }
 

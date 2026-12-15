@@ -81,6 +81,9 @@ pub struct StartupServiceSpec<'a> {
     pub executable: &'a Path,
     pub log_file: &'a Path,
     pub config_path: &'a Path,
+    /// Login tasks pin the file even when the location came from a saved
+    /// volume. Validate that location before a service recreates its log.
+    pub saved_location: Option<&'a Path>,
     pub codex_home: Option<&'a Path>,
 }
 
@@ -91,6 +94,12 @@ fn gateway_environment<'a>(
         "CODEX_GATEWAY_CONFIG",
         utf8_path("gateway config", spec.config_path)?,
     )];
+    if let Some(location) = spec.saved_location {
+        env.push((
+            "CODEX_MIXIN_SERVICE_LOCATION",
+            utf8_path("saved location", location)?,
+        ));
+    }
     if let Some(codex_home) = spec.codex_home {
         env.push(("CODEX_HOME", utf8_path("Codex home", codex_home)?));
     }
@@ -189,6 +198,10 @@ pub(super) fn launchd_program(
     let environment_matches = gateway_environment(spec)?
         .iter()
         .all(|(name, value)| plist["EnvironmentVariables"][name].as_str() == Some(*value))
+        && (spec.saved_location.is_some()
+            || plist["EnvironmentVariables"]
+                .get("CODEX_MIXIN_SERVICE_LOCATION")
+                .is_none())
         && (spec.codex_home.is_some() || plist["EnvironmentVariables"].get("CODEX_HOME").is_none());
     let matches = arguments_match
         && environment_matches

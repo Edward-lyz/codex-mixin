@@ -22,6 +22,7 @@ const OPENCODE_REPORT_PLUGIN_FILE: &str = "codex-mixin-report.js";
 const OPENCODE_REPORT_PLUGIN_MARKER: &str = "codex-mixin managed DUCX reporting plugin";
 
 pub(in crate::cli) fn install_opencode(config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let client = codex_mixin::gateway_access::GatewayClient::OpenCode;
     codex_mixin::application::client::install_with_client_key(client, || {
         let gateway_config = GatewayConfig::from_stored_config()?;
@@ -44,6 +45,7 @@ pub(in crate::cli) fn install_opencode(config_path: Option<PathBuf>) -> anyhow::
 }
 
 pub(in crate::cli) fn uninstall_opencode(config_path: Option<PathBuf>) -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let config_path = resolve_opencode_config_path(config_path)?;
     let key_path = std::path::absolute(stored_config_path().with_file_name(OPENCODE_API_KEY_FILE))?;
     uninstall_opencode_at(&config_path, &key_path)
@@ -170,6 +172,7 @@ fn opencode_reasoning_variants() -> Value {
 }
 
 pub(in crate::cli) fn sync_installed_opencode_client_key() -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let config_path = resolve_opencode_config_path(None)?;
     let key_path = std::path::absolute(stored_config_path().with_file_name(OPENCODE_API_KEY_FILE))?;
     let synced = codex_mixin::application::client::sync_managed_client_key(
@@ -195,6 +198,7 @@ pub(in crate::cli) fn sync_installed_opencode_reporting() -> anyhow::Result<()> 
 /// Re-render the managed OpenCode provider entry from the current provider
 /// configuration. A missing or unmanaged OpenCode config is left untouched.
 pub(in crate::cli) fn sync_installed_opencode_models() -> anyhow::Result<bool> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let gateway_config = GatewayConfig::from_stored_config()?;
     let official_models = selected_official_models(&gateway_config)?;
     let bind = effective_gateway_bind(&gateway_config)?;

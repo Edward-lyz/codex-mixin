@@ -98,6 +98,8 @@ codex-mixin config relocate /path/to/mixin
 
 Precedence: `CODEX_GATEWAY_CONFIG` (file), `CODEX_MIXIN_HOME` (absolute folder for portable use), saved location, then `~/.codex-mixin`. Environment variables select a location without copying data; unset both before relocating. Linux stores the selection in `$XDG_CONFIG_HOME/codex-mixin/state-home.json` (default: `~/.config/codex-mixin/state-home.json`).
 
+For custom Pi or OpenCode paths, set `PI_CODING_AGENT_DIR` to the actual Pi directory or `OPENCODE_CONFIG` to the actual OpenCode file, or disconnect the custom integration first. After an interruption, the next launch reconciles client references with the saved location. Resolve conflicting manual edits before retrying.
+
 To return to the default, check `offline` in `config location --json`. When online, move the original recovery copy aside securely, then run `codex-mixin config relocate --reset` to copy the current data back. When offline, reconnect the drive or run `--reset` to use the readable recovery copy in the default folder. That copy omits changes made on the drive after relocation.
 
 ## Supported agents

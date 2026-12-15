@@ -239,6 +239,7 @@ pub fn reconcile_imagegen_skill(
 }
 
 fn install_imagegen_skill(codex_home: &Path) -> anyhow::Result<bool> {
+    let _state = crate::config::lock_state_for_write()?;
     let skill_dir = codex_home.join("skills/.system/imagegen");
     let skill_path = skill_dir.join("SKILL.md");
     let script_path = skill_dir.join("scripts/image_gen.py");
@@ -283,6 +284,7 @@ fn install_imagegen_skill(codex_home: &Path) -> anyhow::Result<bool> {
 }
 
 pub fn restore_imagegen_skill(codex_home: &Path) -> anyhow::Result<bool> {
+    let _state = crate::config::lock_state_for_write()?;
     let skill_dir = codex_home.join("skills/.system/imagegen");
     let skill_restored = restore_managed_file(&skill_dir.join("SKILL.md"))?;
     let script_restored = restore_managed_file(&skill_dir.join("scripts/image_gen.py"))?;

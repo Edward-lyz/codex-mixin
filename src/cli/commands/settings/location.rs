@@ -38,10 +38,21 @@ pub(in crate::cli) async fn relocate(
     dry_run: bool,
     json_output: bool,
 ) -> anyhow::Result<()> {
-    let plan = tokio::task::spawn_blocking(move || Relocation::plan(path, dry_run)).await??;
+    let clients = [
+        connect::pi::resolve_pi_agent_dir(None)?.join("models.json"),
+        connect::opencode::resolve_opencode_config_path(None)?,
+        connect::codex::codex_home_path(),
+    ];
+    let (plan, clients) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let plan = Relocation::plan(path, dry_run)?;
+        // Check before pausing the gateway, then re-read under the source locks.
+        plan.client_changes(&clients)?;
+        Ok((plan, clients))
+    })
+    .await??;
     if !dry_run {
         let plan = Arc::new(plan);
-        switch(Arc::clone(&plan)).await?;
+        switch(Arc::clone(&plan), clients).await?;
         if json_output {
             println!("{}", serde_json::to_string(&*plan)?);
         } else if plan.recover_default {
@@ -69,7 +80,7 @@ pub(in crate::cli) async fn relocate(
     Ok(())
 }
 
-async fn switch(plan: Arc<Relocation>) -> anyhow::Result<()> {
+async fn switch(plan: Arc<Relocation>, clients: [PathBuf; 3]) -> anyhow::Result<()> {
     let installed = service::autostart_enabled().await?;
     let mut running = None;
     if !plan.recover_default
@@ -89,11 +100,6 @@ async fn switch(plan: Arc<Relocation>) -> anyhow::Result<()> {
             "stop the foreground gateway before relocating"
         );
     }
-    let clients = [
-        connect::pi::resolve_pi_agent_dir(None)?.join("models.json"),
-        connect::opencode::resolve_opencode_config_path(None)?,
-        connect::codex::codex_home_path(),
-    ];
     if installed || running.is_some() {
         crate::cli::progress_step("Pausing the gateway for relocation");
         service::stop_managed(true).await?;
@@ -125,7 +131,7 @@ async fn switch(plan: Arc<Relocation>) -> anyhow::Result<()> {
         })?;
         let rollback = Arc::clone(&plan);
         let recovery =
-            tokio::task::spawn_blocking(move || rollback.rollback_restart(&changes)).await?;
+            tokio::task::spawn_blocking(move || rollback.rollback_restart(changes)).await?;
         service::restore_location(installed, running)
             .await
             .with_context(|| {

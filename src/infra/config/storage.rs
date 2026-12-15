@@ -757,7 +757,72 @@ enum LockPurpose {
     Write,
 }
 
-fn lock_stored_config(path: &std::path::Path, purpose: LockPurpose) -> anyhow::Result<fs::File> {
+/// Pin the selected state through a local write, including client reference
+/// changes that outlive the config.json lock. Explicit portable paths are
+/// independent of the persisted selection. Never hold this across a restart.
+pub fn lock_state_for_write() -> anyhow::Result<Option<fs::File>> {
+    let service = std::env::var_os("CODEX_MIXIN_SERVICE_LOCATION");
+    if service.is_none()
+        && ["CODEX_GATEWAY_CONFIG", "CODEX_MIXIN_HOME"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|p| !p.is_empty()))
+    {
+        return Ok(None);
+    }
+    let location = match &service {
+        Some(path) => PathBuf::from(path),
+        None => crate::platform::mixin_location_file()?,
+    };
+    let parent = location.parent().context("missing location parent")?;
+    if !parent.try_exists()? {
+        crate::platform::ensure_owner_only_dir(parent)?;
+    }
+    let publication = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(location.with_extension("publish-lock"))?;
+    FileExt::try_lock_shared(&publication)
+        .context("state relocation in progress; retry the command")?;
+    anyhow::ensure!(
+        !location.with_extension("pending").try_exists()?,
+        "state relocation pending; retry the command"
+    );
+    if service.is_some() {
+        crate::platform::load_mixin_location(false)?;
+    } else {
+        let selected = match fs::read(location) {
+            Ok(bytes) => {
+                let root = serde_json::from_slice::<PathBuf>(&bytes)?;
+                anyhow::ensure!(
+                    root.is_absolute() && root.join(".mixin-state").is_file(),
+                    "saved state volume is offline"
+                );
+                root
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::platform::default_mixin_home()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            stored_config_path() == selected.join("config.json"),
+            "the Mixin state directory changed while waiting for the configuration lock; retry the command"
+        );
+    }
+    Ok(Some(publication))
+}
+
+fn lock_stored_config(
+    path: &std::path::Path,
+    purpose: LockPurpose,
+) -> anyhow::Result<(fs::File, Option<fs::File>)> {
+    let publication = if matches!(purpose, LockPurpose::Write) && path == stored_config_path() {
+        lock_state_for_write()?
+    } else {
+        None
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -777,7 +842,7 @@ fn lock_stored_config(path: &std::path::Path, purpose: LockPurpose) -> anyhow::R
         set_private_file_permissions(&lock_path)?;
     }
     FileExt::lock_exclusive(&lock).with_context(|| format!("lock {}", lock_path.display()))?;
-    Ok(lock)
+    Ok((lock, publication))
 }
 fn set_private_file_permissions(path: &std::path::Path) -> anyhow::Result<()> {
     crate::platform::restrict_owner_only_file(path)

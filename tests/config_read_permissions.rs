@@ -27,7 +27,10 @@ fn relocate_keeps_encrypted_state_and_client_home_across_processes() {
     let cli = || {
         let mut cmd = common::cli(root);
         cmd.env_remove("CODEX_GATEWAY_CONFIG")
-            .env_remove("CODEX_MIXIN_HOME");
+            .env_remove("CODEX_MIXIN_HOME")
+            .env_remove("CODEX_MIXIN_SERVICE_LOCATION")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("OPENCODE_CONFIG");
         cmd
     };
     for dry in [true, false] {
@@ -88,6 +91,24 @@ fn relocate_keeps_encrypted_state_and_client_home_across_processes() {
         serde_json::json!(root.join("override"))
     );
     fs::rename(&new, root.join("offline")).unwrap();
+    // The OS login task pins both the config and the location, unlike an
+    // explicit user override that is independent of the persisted choice.
+    let location = walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "state-home.json")
+        .unwrap()
+        .into_path();
+    let service = cli()
+        .env("CODEX_GATEWAY_CONFIG", new.join("config.json"))
+        .env("CODEX_MIXIN_SERVICE_LOCATION", &location)
+        .args(["start", "--log-file"])
+        .arg(new.join("gateway.log"))
+        .output()
+        .unwrap();
+    assert!(!service.status.success());
+    assert!(String::from_utf8_lossy(&service.stderr).contains("offline"));
+    assert!(!new.exists());
     assert!(
         !cli()
             .args(["provider", "list", "--json"])
@@ -120,6 +141,143 @@ fn relocate_keeps_encrypted_state_and_client_home_across_processes() {
         .unwrap();
     let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(info["state"], serde_json::json!(old));
+}
+
+#[test]
+fn relocation_checks_custom_client_and_recovers_interrupted_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let old = root.join("home/.codex-mixin");
+    let new = root.join("new state");
+    let pi = root.join("custom pi");
+    let file = pi.join("models.json");
+    let cli = || {
+        let mut cmd = common::cli(root);
+        cmd.env_remove("CODEX_GATEWAY_CONFIG")
+            .env_remove("CODEX_MIXIN_HOME")
+            .env_remove("CODEX_MIXIN_SERVICE_LOCATION")
+            .env_remove("PI_CODING_AGENT_DIR");
+        cmd
+    };
+    let key = old.join("pi-api-key");
+    codex_mixin::clients::pi::install(
+        &file,
+        &key,
+        "127.0.0.1:8787".parse().unwrap(),
+        vec![],
+        "fixture",
+    )
+    .unwrap();
+    let before = fs::read(&file).unwrap();
+    let rejected = cli()
+        .args(["config", "relocate"])
+        .arg(&new)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("PI_CODING_AGENT_DIR"));
+    assert!(!new.exists());
+    let switched = cli()
+        .env("PI_CODING_AGENT_DIR", &pi)
+        .args(["config", "relocate"])
+        .arg(&new)
+        .output()
+        .unwrap();
+    assert!(
+        switched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+    let after = fs::read(&file).unwrap();
+    assert!(codex_mixin::clients::pi::is_managed(&file, &new.join("pi-api-key")).unwrap());
+    let location = walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "state-home.json")
+        .unwrap()
+        .into_path();
+    let journal = location.with_extension("pending");
+    // The CLI writer runs in a separate process while publication owns the lock.
+    let publication = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(location.with_extension("publish-lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&publication).unwrap();
+    let save = [
+        "config",
+        "cors",
+        "set",
+        "--origin",
+        "https://example.test",
+        "--json",
+    ];
+    let blocked = cli().args(save).output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("retry"));
+    let blocked = cli()
+        .args(["connect", "pi", "--agent-dir"])
+        .arg(&pi)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("retry"));
+    assert_eq!(fs::read(&file).unwrap(), after);
+    drop(publication);
+    assert!(cli().args(save).output().unwrap().status.success());
+    let saved = cli()
+        .args(["config", "cors", "get", "--json"])
+        .output()
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(saved["cors_allowed_origins"][0], "https://example.test");
+    // Reopen snapshots on either side of the location-file commit point.
+    let pending = serde_json::to_vec(&serde_json::json!({
+        "source":old, "destination":new,
+        "changes":[{"path":file,"before":before,"after":after}]
+    }))
+    .unwrap();
+    fs::write(&journal, &pending).unwrap();
+    fs::write(&file, &before).unwrap();
+    assert!(
+        cli()
+            .args(["config", "location"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&file).unwrap(), after);
+    assert!(!journal.exists());
+    // Manual changes win; location inspection still works and future CLI
+    // invocations do not keep replaying the same conflicting snapshot.
+    fs::write(&journal, &pending).unwrap();
+    fs::write(&file, b"{}").unwrap();
+    let inspected = cli()
+        .args(["config", "location", "--json"])
+        .output()
+        .unwrap();
+    assert!(inspected.status.success());
+    assert!(String::from_utf8_lossy(&inspected.stderr).contains("conflict-"));
+    assert_eq!(fs::read(&file).unwrap(), b"{}");
+    assert!(!journal.exists());
+    fs::write(&file, &after).unwrap();
+    fs::remove_file(&location).unwrap();
+    let mut unpublished: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    unpublished["transfer"] = serde_json::json!(fs::read(new.join(".mixin-state")).unwrap());
+    fs::write(&journal, serde_json::to_vec(&unpublished).unwrap()).unwrap();
+    assert!(
+        cli()
+            .args(["config", "location"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(!new.exists(), "the interrupted target must be reusable");
+    assert!(!journal.exists());
 }
 
 #[test]
