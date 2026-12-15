@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: sign_update.sh <archive>..." >&2
+  echo "usage: sign_update.sh --check | <archive>..." >&2
   exit 2
 fi
 # OpenSSL 3 and 4 support Ed25519 via pkeyutl -rawin; macOS LibreSSL does not.
@@ -15,6 +15,10 @@ printf 'Signing with %s\n' "$openssl_version"
 if [[ ! "$openssl_version" =~ ^OpenSSL\ [34]\. ]]; then
   echo "sign_update.sh needs OpenSSL 3 or 4; set OPENSSL to its path" >&2
   exit 1
+fi
+# Compile runners can check the toolchain without access to the signing key.
+if [[ $# == 1 && "$1" == --check ]]; then
+  exit 0
 fi
 if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
   echo "UPDATE_SIGNING_KEY is not set" >&2

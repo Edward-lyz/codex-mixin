@@ -44,7 +44,12 @@ else
     CLI_BINARY="$(build_binary codex-mixin)"
   fi
 fi
-DESKTOP_BINARY="$(build_binary codex-mixin-desktop --manifest-path "$DESKTOP_DIR/Cargo.toml")"
+DESKTOP_BINARY="${CODEX_MIXIN_PREBUILT_DESKTOP:-}"
+if [[ -n "$DESKTOP_BINARY" ]]; then
+  [[ -f "$DESKTOP_BINARY" && -x "$DESKTOP_BINARY" ]] || { echo "missing prebuilt desktop: $DESKTOP_BINARY" >&2; exit 1; }
+else
+  DESKTOP_BINARY="$(build_binary codex-mixin-desktop --manifest-path "$DESKTOP_DIR/Cargo.toml")"
+fi
 "$ROOT_DIR/scripts/check_localizations.sh"
 
 PACKAGE_ID="$(cargo pkgid --package codex-mixin)"
