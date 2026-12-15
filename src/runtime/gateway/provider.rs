@@ -10,7 +10,7 @@ use crate::gateway::{
     CacheShape, GatewayExecutor, observe_upstream_cache_usage, record_provider_prefix,
 };
 use crate::protocol::convert::{WebSearchTool, gateway_thinking_text, responses_to_anthropic};
-use crate::protocol::gemini::responses_to_gemini;
+use crate::protocol::gemini::convert_to_gemini;
 use crate::protocol::model_reasoning::anthropic_thinking_kind_with_advertised;
 use crate::protocol::openai_chat::responses_to_openai_chat;
 use crate::protocol::openai_events::{
@@ -1063,7 +1063,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
                 .unwrap_or(executor.config.default_max_tokens)
         );
     }
-    let converted = responses_to_gemini(body, Some(upstream_model_id));
+    let converted = convert_to_gemini(body, Some(upstream_model_id), executor.gemini_ingress);
     restore_reasoning(body, saved_reasoning);
     if needs_max_tokens && let Some(object) = body.as_object_mut() {
         object.remove("max_output_tokens");
@@ -1162,7 +1162,14 @@ fn needs_gemini_http(request: &Value, body: &Value, effort: Option<&str>) -> boo
             .flatten()
             .filter_map(|content| content["parts"].as_array())
             .flatten()
-            .any(|part| part.get("inlineData").is_some() || part.get("fileData").is_some())
+            .any(|part| {
+                // CLI resume reads text only, including inside tool results.
+                part.get("inlineData").is_some()
+                    || part.get("fileData").is_some()
+                    || part["functionResponse"]["parts"]
+                        .as_array()
+                        .is_some_and(|parts| !parts.is_empty())
+            })
         || request["tools"].as_array().is_some_and(|tools| {
             tools.iter().any(|tool| tool.get("googleSearch").is_some())
                 && !tools

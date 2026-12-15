@@ -362,6 +362,72 @@ async fn gemini_inbound_preserves_function_response_parts() {
 }
 
 #[tokio::test]
+async fn gemini_inbound_round_trips_named_function_response_images() {
+    let (upstream_url, requests) = spawn_mock_gemini().await;
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-plain", "fixture-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    provider.base_url = upstream_url;
+    let gateway = spawn_gateway_with_config(GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    })
+    .await;
+    let picture = |name: &str, width, height| {
+        let data = png_data_url(width, height);
+        json!({"inlineData":{"displayName":name, "mimeType":"image/png",
+            "data":data.split_once(',').unwrap().1}})
+    };
+    // References need not be in the same order as the attachments.
+    let result = json!({"output":{"left":{"$ref":"a.png"},"right":{"$ref":"b.png"}}});
+    let photos = json!([picture("b.png", 12, 16), picture("a.png", 16, 12)]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1beta/models/gemini-2.5-pro-gemini-plain:streamGenerateContent?alt=sse"))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&json!({"contents":[
+            {"role":"user","parts":[{"text":"compare"}]},
+            {"role":"model","parts":[
+                {"functionCall":{"name":"Bash","id":"first","args":{}}},
+                {"functionCall":{"name":"Bash","id":"second","args":{}}}
+            ]},
+            {"role":"user","parts":[
+                {"functionResponse":{"name":"Bash","id":"second","response":result,"parts":photos}},
+                {"functionResponse":{"name":"Bash","id":"first","response":{"output":"done"},"parts":[]}}
+            ]}
+        ]}))
+        .send().await.unwrap();
+    let status = response.status();
+    let stream = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    assert!(stream.contains("Hello from Gemini!"), "{stream}");
+    assert!(stream.contains("\"finishReason\":\"STOP\""), "{stream}");
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let results = sent[0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["parts"].as_array().unwrap())
+        .filter_map(|part| part.get("functionResponse"))
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], "second");
+    assert_eq!(results[0]["name"], "Bash");
+    assert!(!results[0]["response"].to_string().contains("base64,"));
+    assert_eq!(results[0]["response"], result);
+    assert_eq!(results[0]["parts"], photos);
+    assert_eq!(results[1]["id"], "first");
+    assert_eq!(results[1]["response"]["output"], r#"{"output":"done"}"#);
+    assert!(results[1].get("parts").is_none());
+}
+
+#[tokio::test]
 async fn gemini_inbound_counts_inline_image_without_counting_base64_as_text() {
     let gateway = spawn_gateway("http://127.0.0.1:1".to_owned()).await;
     let image = png_data_url(256, 256);

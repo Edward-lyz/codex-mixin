@@ -245,6 +245,14 @@ pub fn responses_to_gemini(
     body: &Value,
     model_override: Option<&str>,
 ) -> Result<ConvertedGeminiRequest, GatewayError> {
+    convert_to_gemini(body, model_override, false)
+}
+
+pub(crate) fn convert_to_gemini(
+    body: &Value,
+    model_override: Option<&str>,
+    gemini_ingress: bool,
+) -> Result<ConvertedGeminiRequest, GatewayError> {
     let model = match model_override {
         Some(model) => model.to_owned(),
         None => body
@@ -317,6 +325,7 @@ pub fn responses_to_gemini(
                     &call_to_tool_name,
                     is_gemini,
                     leading_system,
+                    gemini_ingress,
                 )?;
                 leading_system &= is_system_message(item);
             }
@@ -679,6 +688,7 @@ fn append_gemini_input_item(
     call_to_tool_name: &std::collections::HashMap<String, String>,
     is_gemini: bool,
     leading_system: bool,
+    gemini_ingress: bool,
 ) -> Result<(), GatewayError> {
     let item_type = item
         .get("type")
@@ -791,24 +801,21 @@ fn append_gemini_input_item(
                 .or_else(|| call_to_tool_name.get(clean_call_id))
                 .cloned()
                 .unwrap_or_else(|| sanitize_tool_name(clean_call_id));
-            let output_str = match item.get("output") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => serde_json::to_string(other)?,
-                None => String::new(),
-            };
-            push_part(
-                contents,
-                "user",
-                json!({
-                    "functionResponse": {
-                        "id": clean_call_id,
-                        "name": tool_name,
-                        "response": {
-                            "output": output_str
-                        }
-                    }
-                }),
-            );
+            let mut part = json!({"functionResponse":{"id": clean_call_id, "name": tool_name}});
+            let response = &mut part["functionResponse"];
+            if let Some(parts) = item.get("output").and_then(Value::as_array)
+                && parts.iter().any(|p| p["type"] == "input_image")
+            {
+                attach_tool_images(response, parts, gemini_ingress)?;
+            } else {
+                let output = match item.get("output") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => serde_json::to_string(other)?,
+                    None => String::new(),
+                };
+                response["response"] = json!({"output": output});
+            }
+            push_part(contents, "user", part);
         }
         "custom_tool_call" => {
             let name = item.get("name").and_then(Value::as_str).ok_or_else(|| {
@@ -951,6 +958,84 @@ fn append_gemini_input_item(
     Ok(())
 }
 
+fn inline_image_part(part: &Value) -> Result<Value, GatewayError> {
+    let url = part
+        .get("image_url")
+        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .ok_or_else(|| GatewayError::BadRequest("input_image missing image_url".to_owned()))?;
+    let (mime, data) = url
+        .strip_prefix("data:")
+        .and_then(|url| url.split_once(";base64,"))
+        .ok_or_else(|| {
+            GatewayError::BadRequest("input_image data URL must be base64".to_owned())
+        })?;
+    Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
+}
+
+// Inbound Gemini encodes the response object first, then an optional label
+// immediately before each image. Only decode this layout for that adapter.
+// Use the current image bytes after normalization, never the original payload.
+fn attach_tool_images(
+    response: &mut Value,
+    parts: &[Value],
+    gemini_ingress: bool,
+) -> Result<(), GatewayError> {
+    let mut images = Vec::new();
+    let mut text = Vec::new();
+    let mut parts = parts.iter();
+    if gemini_ingress {
+        response["response"] = parts
+            .next()
+            .and_then(|part| part["text"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                GatewayError::BadRequest("invalid Gemini function response".to_owned())
+            })?;
+    }
+    let mut label = None;
+    for part in parts {
+        match part["type"].as_str() {
+            Some("input_image") => {
+                let mut image = inline_image_part(part)?;
+                if let Some(name) = label.take() {
+                    image["inlineData"]["displayName"] = Value::String(name);
+                }
+                images.push(image);
+            }
+            Some("input_text" | "output_text" | "text") => {
+                let value = part["text"].as_str().ok_or_else(|| {
+                    GatewayError::BadRequest("missing tool result text".to_owned())
+                })?;
+                if gemini_ingress {
+                    if label.replace(value.to_owned()).is_some() {
+                        return Err(GatewayError::BadRequest(
+                            "missing labeled tool image".to_owned(),
+                        ));
+                    }
+                } else {
+                    text.push(value);
+                }
+            }
+            _ => {
+                return Err(GatewayError::BadRequest(
+                    "unsupported tool result part".to_owned(),
+                ));
+            }
+        }
+    }
+    if label.is_some() {
+        return Err(GatewayError::BadRequest(
+            "missing labeled tool image".to_owned(),
+        ));
+    }
+    if !gemini_ingress {
+        response["response"] = json!({"output": text.join("\n")});
+    }
+    response["parts"] = Value::Array(images);
+    Ok(())
+}
+
 fn append_gemini_content(
     content: Option<&Value>,
     contents: &mut Vec<Value>,
@@ -974,38 +1059,7 @@ fn append_gemini_content(
                             push_part(contents, role, json!({"text": text}));
                         }
                     }
-                    "input_image" => {
-                        let image_url = part
-                            .get("image_url")
-                            .and_then(|value| {
-                                value
-                                    .as_str()
-                                    .or_else(|| value.get("url").and_then(Value::as_str))
-                            })
-                            .ok_or_else(|| {
-                                GatewayError::BadRequest("input_image missing image_url".to_owned())
-                            })?;
-                        let data_url = image_url.strip_prefix("data:").ok_or_else(|| {
-                            GatewayError::BadRequest(
-                                "input_image data URL must be base64".to_owned(),
-                            )
-                        })?;
-                        let (mime, b64) = data_url.split_once(";base64,").ok_or_else(|| {
-                            GatewayError::BadRequest(
-                                "input_image data URL must be base64".to_owned(),
-                            )
-                        })?;
-                        push_part(
-                            contents,
-                            role,
-                            json!({
-                                "inlineData": {
-                                    "mimeType": mime,
-                                    "data": b64
-                                }
-                            }),
-                        );
-                    }
+                    "input_image" => push_part(contents, role, inline_image_part(part)?),
                     other => {
                         return Err(GatewayError::BadRequest(format!(
                             "unsupported content part type: {other}"
