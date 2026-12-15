@@ -18,7 +18,9 @@ name = "codex-mixin-desktop"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.12.0"
+# Keep GPUI upgrades explicit: Kit minors can change the underlying window APIs.
+# Fast retains the macOS AccessKit KVO fix. Keep X11 alongside Wayland on Linux.
+gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"

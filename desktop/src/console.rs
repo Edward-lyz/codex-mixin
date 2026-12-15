@@ -19,6 +19,10 @@ use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
     size,
 };
+#[cfg(target_os = "macos")]
+use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSApplication;
 use rust_i18n::t;
 
 use crate::pages::{
@@ -53,6 +57,10 @@ const PAGES: [Page; 7] = [
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 212.0;
 const PROVIDER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+// The measured 10 s grace period covers quick reopens without keeping the
+// console's Metal surfaces resident for a whole tray session.
+#[cfg(target_os = "macos")]
+const CONSOLE_REUSE_INTERVAL: Duration = Duration::from_secs(10);
 // Keep the sliding highlight aligned with the rows across the section break.
 const NAV_ITEM_HEIGHT: f32 = 34.0;
 const NAV_STEP: f32 = NAV_ITEM_HEIGHT + 2.0;
@@ -87,9 +95,14 @@ impl Page {
 
 struct ConsoleWindow {
     handle: AnyWindowHandle,
+    #[cfg(target_os = "macos")]
+    reclaim: Option<Task<()>>,
 }
 
 impl Global for ConsoleWindow {}
+
+struct OpeningConsole(Option<Page>);
+impl Global for OpeningConsole {}
 
 gpui_kit::actions!(
     codex_mixin,
@@ -202,9 +215,42 @@ fn close_console(cx: &mut App) {
         return;
     };
     let handle = console.handle;
-    // Closing releases the GPUI window, its Metal layer and surfaces, and
-    // every page entity it retained. `on_window_closed` removes the global
-    // and returns the app to the menu bar.
+    #[cfg(target_os = "macos")]
+    if !Store::global(cx).read(cx).preview()
+        && let Some(marker) = MainThreadMarker::new()
+        && let Ok(title) = handle.update(cx, |_, window, _| window.window_title())
+        && let Some(native) = NSApplication::sharedApplication(marker)
+            .windows()
+            .iter()
+            .find(|window| window.isVisible() && window.title().to_string() == title)
+    {
+        native.orderOut(None);
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+        let _ = handle.update(cx, |root, _, cx| {
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(view) = root.read(cx).view().clone().downcast::<Console>()
+            {
+                view.update(cx, |console, cx| {
+                    console.provider_poll = None;
+                    if let Some(usage) = &console.usage {
+                        usage.update(cx, |page, cx| page.set_active(false, cx));
+                    }
+                    if let Some(context) = &console.context {
+                        context.update(cx, |page, cx| page.set_active(false, cx));
+                    }
+                });
+            }
+        });
+        cx.global_mut::<ConsoleWindow>().reclaim = Some(cx.spawn(async move |cx| {
+            cx.background_executor().timer(CONSOLE_REUSE_INTERVAL).await;
+            cx.update(move |cx| {
+                if !native.isVisible() && !native.isMiniaturized() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }));
+        return;
+    }
     let _ = handle.update(cx, |_, window, _| window.remove_window());
 }
 
@@ -223,12 +269,10 @@ pub struct Console {
 }
 
 impl Console {
-    /// Whether no window is open, so restarting the app loses no visible or
-    /// draft state. Closing the console now tears its window down instead of
-    /// hiding it, so an empty window list is the only background state.
+    /// Wait for pending opens and the console reuse interval before restarting.
     #[cfg(target_os = "macos")]
     pub fn can_restart_in_background(cx: &App) -> bool {
-        cx.windows().is_empty()
+        !cx.has_global::<OpeningConsole>() && cx.windows().is_empty()
     }
 
     /// Focuses a specific provider on the Providers page.
@@ -285,10 +329,22 @@ impl Console {
         // The console is a regular window: it gets a Dock icon, Command-Tab
         // and the app menu with its shortcuts.
         cx.set_activation_policy(ActivationPolicy::Regular);
+        if cx.has_global::<OpeningConsole>() {
+            if page.is_some() {
+                cx.global_mut::<OpeningConsole>().0 = page;
+            }
+            return;
+        }
         if let Some(handle) = cx.try_global::<ConsoleWindow>().map(|window| window.handle)
             && cx.windows().contains(&handle)
         {
+            #[cfg(target_os = "macos")]
+            {
+                // Dropping a GPUI task cancels the previous close deadline.
+                cx.global_mut::<ConsoleWindow>().reclaim = None;
+            }
             let _ = handle.update(cx, |root, window, cx| {
+                window.refresh();
                 window.activate_window();
                 if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                     && let Ok(console) = root.read(cx).view().clone().downcast::<Console>()
@@ -322,43 +378,73 @@ impl Console {
             },
             ..TitleBar::window_options()
         };
-        let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.set_global(OpeningConsole(page));
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             theme::follow_system_appearance(window, cx);
             window.set_window_title(&t!("console.window_title"));
+            #[cfg(target_os = "macos")]
+            if !Store::global(cx).read(cx).preview() {
+                window.on_window_should_close(cx, |window, cx| {
+                    let handle = window.window_handle();
+                    cx.defer(move |cx| {
+                        if cx
+                            .try_global::<ConsoleWindow>()
+                            .is_some_and(|w| w.handle == handle)
+                        {
+                            close_console(cx);
+                        }
+                    });
+                    false
+                });
+            }
             cx.new(|cx| Console::new(page.unwrap_or(Page::Providers), window, cx))
         });
-        match opened {
-            Ok((handle, _)) => {
-                cx.set_global(ConsoleWindow { handle });
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.refresh();
-                        window.activate_window();
-                    });
-                    // Activate the app after `activate_window` orders the
-                    // console front on the foreground executor, so macOS sees a
-                    // visible regular window when taking focus.
-                    cx.spawn(async move |cx| {
-                        cx.update(|cx| {
-                            if cx
-                                .try_global::<ConsoleWindow>()
-                                .is_some_and(|console| console.handle == handle)
-                            {
-                                cx.activate(true);
-                            }
+        cx.spawn(async move |cx| {
+            let result = opened.await;
+            cx.update(move |cx| {
+                let requested = cx.remove_global::<OpeningConsole>().0;
+                match result {
+                    Ok((handle, _)) => {
+                        cx.set_global(ConsoleWindow {
+                            handle,
+                            #[cfg(target_os = "macos")]
+                            reclaim: None,
                         });
-                    })
-                    .detach();
+                        if requested != page {
+                            Self::open(requested, cx);
+                            return;
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.refresh();
+                                window.activate_window();
+                            });
+                            // Activate the app after `activate_window` orders the
+                            // console front on the foreground executor, so macOS sees a
+                            // visible regular window when taking focus.
+                            cx.spawn(async move |cx| {
+                                cx.update(|cx| {
+                                    if cx.try_global::<ConsoleWindow>().is_some_and(|console| {
+                                        console.handle == handle && console.reclaim.is_none()
+                                    }) {
+                                        cx.activate(true);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        cx.activate(true);
+                    }
+                    Err(error) => {
+                        eprintln!("cannot open the console window: {error:#}");
+                        cx.set_activation_policy(ActivationPolicy::Accessory);
+                    }
                 }
-                #[cfg(not(target_os = "macos"))]
-                cx.activate(true);
-            }
-            Err(error) => {
-                eprintln!("cannot open the console window: {error:#}");
-                cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
