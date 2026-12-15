@@ -10,7 +10,7 @@ cargo build
 
 ## Required checks
 
-CI (`.github/workflows/ci.yml`) runs these on every pull request:
+Run these checks locally before opening a pull request:
 
 ```sh
 cargo fmt --all -- --check
@@ -23,6 +23,8 @@ cargo clippy --locked --all-targets -- \
 cargo test --locked --tests
 ./scripts/e2e_multi_provider.sh   # Linux
 ```
+
+CI runs the same test targets on Linux and macOS with `cargo nextest run --locked --no-fail-fast` so tests from different binaries can run in parallel. The local `cargo test` command above needs no extra test runner.
 
 Tests and `scripts/e2e_multi_provider.sh` need `rg` (ripgrep) and `jq`. CI also runs `cargo deny check advisories bans sources`, and clippy plus `./scripts/test_client_auth.sh` with `--features client-auth`.
 

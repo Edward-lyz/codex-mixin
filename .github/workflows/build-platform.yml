@@ -24,6 +24,10 @@ on:
       deb_arch:
         type: string
         default: ''
+      app_only:
+        description: Build and verify the macOS app without publishing installer artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -83,7 +87,7 @@ jobs:
               libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
           fi
       - name: Refresh bundled models.dev snapshot
-        if: matrix.part == 'cli'
+        if: matrix.part == 'cli' && !inputs.app_only
         shell: bash
         run: ./scripts/update_models_dev_snapshot.sh || echo "::warning::models.dev unreachable; bundling the committed snapshot"
       - name: Build CLI
@@ -218,7 +222,7 @@ jobs:
         if: inputs.os == 'macos'
         run: ./scripts/verify_macos_app_icon.sh --require-adaptive
       - name: Package signed update archive
-        if: inputs.os == 'macos'
+        if: inputs.os == 'macos' && !inputs.app_only
         shell: bash
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -232,7 +236,7 @@ jobs:
           fi
           OPENSSL="$(brew --prefix openssl@3)/bin/openssl" ./scripts/sign_update.sh "$archive"
       - name: Package CLI archive
-        if: inputs.os != 'windows'
+        if: inputs.os != 'windows' && !inputs.app_only
         run: ./scripts/package-cli.sh "${{ inputs.target }}" "$VERSION" dist/release
       - name: Package Linux installer
         if: inputs.os == 'linux'
@@ -251,10 +255,10 @@ jobs:
           target="${{ inputs.target }}"
           ./scripts/sign_update.sh "dist/release/codex-mixin-app-$VERSION-${target%-musl}-gnu.tar.gz"
       - name: Package macOS installer
-        if: inputs.os == 'macos'
+        if: inputs.os == 'macos' && !inputs.app_only
         run: ./scripts/package-macos-dmg.sh "${{ inputs.target }}" "$VERSION" dist/release
       - name: Sign macOS Sparkle update feed
-        if: inputs.os == 'macos'
+        if: inputs.os == 'macos' && !inputs.app_only
         shell: bash
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
@@ -337,6 +341,7 @@ jobs:
             }
           }
       - name: Upload artifacts
+        if: ${{ !inputs.app_only }}
         uses: actions/upload-artifact@v7
         with:
           name: codex-mixin-${{ inputs.name }}
