@@ -157,8 +157,8 @@ jobs:
         if: inputs.target == 'x86_64-apple-darwin'
         run: |
           test "$(uname -m)" = x86_64
-          lipo -verify_arch x86_64 "target/$TARGET/release/codex-mixin"
-          lipo -verify_arch x86_64 "desktop/target/$TARGET/release/codex-mixin-desktop"
+          lipo "target/$TARGET/release/codex-mixin" -verify_arch x86_64
+          lipo "desktop/target/$TARGET/release/codex-mixin-desktop" -verify_arch x86_64
           "target/$TARGET/release/codex-mixin" --version | grep -F "$VERSION"
       - name: Select Xcode 26.6
         if: inputs.os == 'macos'
