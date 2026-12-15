@@ -163,12 +163,14 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     } else {
         raw_config.parse::<DocumentMut>()?
     };
-    if let Some(previous) = super::restore::legacy_openai_proxy(&paths.config, &raw_config, &doc)? {
+    if let Some(mut previous) =
+        super::restore::legacy_openai_proxy(&paths.config, &raw_config, &doc)?
+    {
         let providers = doc["model_providers"]
             .as_table_mut()
             .ok_or_else(|| anyhow::anyhow!("invalid legacy provider table"))?;
         providers.remove("openai");
-        if let Some(table) = previous.as_table_like() {
+        if let Some(table) = previous.as_table_like_mut() {
             if table.iter().all(|(key, _)| key == "model_catalog_url") {
                 providers.insert("openai", previous);
             } else {
@@ -178,6 +180,13 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
                     !providers.contains_key("openai-custom"),
                     "openai-custom is already in use; reconcile the legacy provider before reconnecting"
                 );
+                // Codex validates names even for inactive custom providers.
+                if table
+                    .get("name")
+                    .is_none_or(|name| name.as_str().is_some_and(|s| s.trim().is_empty()))
+                {
+                    table.insert("name", toml_edit::value("openai-custom"));
+                }
                 providers.insert("openai-custom", previous);
             }
         }
