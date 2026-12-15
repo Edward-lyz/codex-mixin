@@ -38,7 +38,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           key: default-tests
@@ -66,13 +66,6 @@ jobs:
           for path in sorted(Path("scripts").rglob("*.py")):
               compile(path.read_text(encoding="utf-8"), str(path), "exec")
           PY
-      - name: Run strict Clippy
-        run: |
-          cargo clippy --locked --all-targets -- \
-            -D clippy::cognitive_complexity \
-            -D clippy::redundant_closure_for_method_calls \
-            -D clippy::redundant_pattern_matching \
-            -D warnings
       # Tests shell out to `rg`; release toolchains belong to the build jobs.
       - name: Install test dependencies
         shell: bash
@@ -94,6 +87,32 @@ jobs:
       - name: Run multi-provider E2E
         if: runner.os == 'Linux'
         run: ./scripts/e2e_multi_provider.sh
+
+  # Clippy produces check metadata, not the linked test binaries. Neither
+  # suite needs to wait for the other, and their Cargo caches stay separate.
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run strict Clippy
+        run: |
+          cargo clippy --locked --all-targets -- \
+            -D clippy::cognitive_complexity \
+            -D clippy::redundant_closure_for_method_calls \
+            -D clippy::redundant_pattern_matching \
+            -D warnings
 
   supply-chain:
     name: Supply chain (cargo-deny)
