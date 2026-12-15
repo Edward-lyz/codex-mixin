@@ -33,7 +33,8 @@ jobs:
   # the two release links neither serialize nor compete for memory.
   compile:
     name: Compile ${{ inputs.name }} (${{ matrix.part }})
-    runs-on: ${{ inputs.runner }}
+    # Compile both Mac targets on Apple Silicon; package on the native host.
+    runs-on: ${{ inputs.os == 'macos' && 'macos-26' || inputs.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -148,6 +149,13 @@ jobs:
       - name: Restore executable permissions
         if: inputs.os != 'windows'
         run: chmod +x "target/$TARGET/release/codex-mixin" "desktop/target/$TARGET/release/codex-mixin-desktop"
+      - name: Verify cross-built executables on Intel hardware
+        if: inputs.target == 'x86_64-apple-darwin'
+        run: |
+          test "$(uname -m)" = x86_64
+          lipo -verify_arch x86_64 "target/$TARGET/release/codex-mixin"
+          lipo -verify_arch x86_64 "desktop/target/$TARGET/release/codex-mixin-desktop"
+          "target/$TARGET/release/codex-mixin" --version | grep -F "$VERSION"
       - name: Select Xcode 26.6
         if: inputs.os == 'macos'
         shell: bash
