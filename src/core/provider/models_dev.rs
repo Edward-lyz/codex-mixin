@@ -132,11 +132,7 @@ pub fn default_metadata_cache_path() -> PathBuf {
     {
         return PathBuf::from(path);
     }
-    codex_mixin_home().join("models_dev_api.json")
-}
-
-fn codex_mixin_home() -> PathBuf {
-    crate::platform::home_dir().join(".codex-mixin")
+    crate::platform::mixin_config_path().with_file_name("models_dev_api.json")
 }
 
 /// Fetch the complete models.dev catalog.

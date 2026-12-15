@@ -465,6 +465,24 @@ pub(super) enum AutostartCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
+    /// Show the resolved state directory and the source of the selection.
+    Location {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy state to a new or empty private directory and switch to it.
+    Relocate {
+        #[arg(required_unless_present = "reset", conflicts_with = "reset")]
+        path: Option<PathBuf>,
+        /// Move back to the default directory, or use its recovery copy if offline.
+        #[arg(long)]
+        reset: bool,
+        /// Check paths and estimate space without changing files or services.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Apply saved configuration to the gateway and all connected client catalogs.
     Apply,
     /// Export a portable Base64 backup containing provider credentials.

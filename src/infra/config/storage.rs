@@ -10,7 +10,6 @@ use anyhow::{Context, anyhow};
 use base64::Engine;
 use fs2::FileExt;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -115,15 +114,7 @@ pub fn revoke_gateway_client_key(
     revoke_gateway_client_key_at_path(&stored_config_path(), client)
 }
 pub fn stored_config_path() -> PathBuf {
-    if let Some(path) = env::var("CODEX_GATEWAY_CONFIG")
-        .ok()
-        .filter(|path| !path.is_empty())
-    {
-        return PathBuf::from(path);
-    }
-    crate::platform::home_dir()
-        .join(".codex-mixin")
-        .join("config.json")
+    crate::platform::mixin_config_path()
 }
 pub fn load_stored_config() -> anyhow::Result<Option<StoredGatewayConfig>> {
     load_stored_config_from_path(&stored_config_path())

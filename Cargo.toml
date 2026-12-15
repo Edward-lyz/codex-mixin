@@ -62,7 +62,7 @@ hickory-proto = { version = "0.26", default-features = false }
 rustls = { version = "0.23.41", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", features = ["backup", "bundled", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }
 semver = "1.0"
 serde_json = { version = "1.0", features = ["raw_value"] }

@@ -192,6 +192,30 @@ pub(crate) async fn autostart_enabled() -> anyhow::Result<bool> {
     Ok(ServiceCommandLine::current()?.status().await?.installed)
 }
 
+/// Rebind an existing login job even when the user had stopped the gateway.
+/// Unlike `ensure`, relocation must not change whether it is running.
+pub(in crate::cli) async fn restore_location(
+    installed: bool,
+    running: Option<SocketAddr>,
+) -> anyhow::Result<()> {
+    if installed {
+        ServiceCommandLine::current()?.install().await?;
+    }
+    if let Some(bind) = running {
+        let config = GatewayConfig::from_stored_config()?;
+        if installed {
+            blocking(start_startup_service).await?;
+        } else {
+            // Preserve an explicitly chosen port even outside the automatic
+            // allocator's range: clients still refer to this endpoint.
+            let daemon_config = config.clone();
+            blocking(move || start_daemon(Some(bind), None, &daemon_config, true)).await?;
+        }
+        wait_for_gateway_ready(&config).await?;
+    }
+    Ok(())
+}
+
 /// Enable or disable gateway startup at login. Enabling moves the gateway
 /// under the service manager and starts it; disabling removes the definition
 /// and keeps a previously running gateway running as a daemon.

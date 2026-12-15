@@ -357,6 +357,18 @@ where
         error.exit();
     });
     let json_errors = cli.json_errors;
+    let allow_offline = matches!(
+        &cli.command,
+        Some(Command::Config {
+            command: Some(
+                ConfigCommand::Location { .. } | ConfigCommand::Relocate { reset: true, .. }
+            ),
+            ..
+        })
+    );
+    if let Err(error) = codex_mixin::platform::load_mixin_location(allow_offline) {
+        exit_with_command_error(error, false, true, json_errors);
+    }
     let ducx_auth_carrier = matches!(&cli.command, Some(Command::DucxAuthCarrier));
     // The PostToolUse report hook runs after every tool call, so it skips the
     // startup log line and the Codex config migration.
@@ -417,7 +429,16 @@ where
             "gateway process starting"
         );
     }
-    if !ducx_auth_carrier && !tool_report_hook {
+    if !ducx_auth_carrier
+        && !tool_report_hook
+        && !matches!(
+            &cli.command,
+            Some(Command::Config {
+                command: Some(ConfigCommand::Location { .. } | ConfigCommand::Relocate { .. }),
+                ..
+            })
+        )
+    {
         migrate_managed_codex_auth();
     }
     let result = if let Some(start_page) = interactive_start {
@@ -819,6 +840,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             scope,
             export,
         } => match (command, export) {
+            (Some(ConfigCommand::Location { json }), None) => settings::location::show(json),
+            (
+                Some(ConfigCommand::Relocate {
+                    path,
+                    reset: _,
+                    dry_run,
+                    json,
+                }),
+                None,
+            ) => settings::location::relocate(path, dry_run, json).await,
             (Some(ConfigCommand::Apply), None) => config_apply::run().await,
             (Some(ConfigCommand::Cors { command }), None) => cors::run(command),
             (Some(ConfigCommand::Keys { command }), None) => keys::run(command),

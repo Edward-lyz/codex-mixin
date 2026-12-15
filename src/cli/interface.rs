@@ -22,6 +22,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "context_db": std::path::absolute(codex_mixin::context::database_path()?)?,
         },
         "capabilities": {
+            "config_relocation": true,
             "structured_errors": true,
             "login_stdio": true,
             "agent_management": true,

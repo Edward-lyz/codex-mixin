@@ -1,4 +1,71 @@
 use std::path::PathBuf;
+use std::sync::RwLock;
+
+// Load once at CLI bootstrap, before starting any clients or logging. A
+// relocation refreshes this process after publishing the new location.
+static SAVED_MIXIN_HOME: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+pub fn mixin_location_file() -> anyhow::Result<PathBuf> {
+    Ok(framework_app_root()?.join("codex-mixin/state-home.json"))
+}
+
+pub fn default_mixin_home() -> PathBuf {
+    home_dir().join(".codex-mixin")
+}
+
+pub fn mixin_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CODEX_GATEWAY_CONFIG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("CODEX_MIXIN_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            SAVED_MIXIN_HOME
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+        .unwrap_or_else(default_mixin_home)
+        .join("config.json")
+}
+
+/// Only inspection and explicit recovery may resolve an offline location.
+/// Ordinary commands must not initialize a new tree on a missing mount.
+pub fn load_mixin_location(allow_offline: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if std::env::var_os("CODEX_GATEWAY_CONFIG").is_some_and(|p| !p.is_empty()) {
+        return Ok(());
+    }
+    if let Some(home) = std::env::var_os("CODEX_MIXIN_HOME").filter(|p| !p.is_empty()) {
+        anyhow::ensure!(
+            PathBuf::from(home).is_absolute(),
+            "CODEX_MIXIN_HOME must be absolute"
+        );
+        return Ok(());
+    }
+    let location = mixin_location_file()?;
+    let saved = match std::fs::read(&location) {
+        Ok(bytes) => {
+            let root: PathBuf = serde_json::from_slice(&bytes)
+                .with_context(|| format!("invalid state location: {}", location.display()))?;
+            anyhow::ensure!(root.is_absolute(), "saved state directory must be absolute");
+            anyhow::ensure!(
+                allow_offline || root.join(".mixin-state").is_file(),
+                "Mixin state folder is unavailable: {}; reconnect it or use `config relocate --reset` to use the default recovery copy (location: {})",
+                root.display(),
+                location.display()
+            );
+            Some(root)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", location.display())),
+    };
+    *SAVED_MIXIN_HOME
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = saved;
+    Ok(())
+}
 
 fn home_variables() -> (&'static str, &'static str) {
     if cfg!(windows) {

@@ -86,6 +86,20 @@ docker logs codex-mixin
 
 </details>
 
+### 更改配置目录
+
+在 **设置 → 诊断 → 配置目录 → 更改目录** 选择私人空目录。迁移会短暂停止空闲网关，复制配置、密钥、登录状态、数据库和恢复记录，校验后再切换。旧目录保留为恢复副本，含敏感凭据。Codex 自己的 `CODEX_HOME` 不变。
+
+```sh
+codex-mixin config location --json
+codex-mixin config relocate /path/to/mixin --dry-run
+codex-mixin config relocate /path/to/mixin
+```
+
+优先级：`CODEX_GATEWAY_CONFIG`（文件）→ `CODEX_MIXIN_HOME`（绝对目录，可用于便携部署）→ 已保存目录 → `~/.codex-mixin`。两个环境变量只选择位置，不复制数据，持久迁移前请先取消设置。Linux 在 `$XDG_CONFIG_HOME/codex-mixin/state-home.json` 记录选择，未设置 XDG 时使用 `~/.config`。
+
+回到默认目录时，先用 `config location --json` 查看 `offline`。若为 `false`，先将默认目录的原恢复副本移到安全位置，再运行 `codex-mixin config relocate --reset` 复制当前数据。若为 `true`，可重新接入原磁盘，或直接运行 `--reset` 启用默认目录中可读取的旧副本；旧副本不含迁移后在外置盘上发生的改动。
+
 ## 支持的 Agent
 
 **49 款编程助手可以使用网关模型。** Claude Desktop 支持 Code 标签页，Cline 支持 CLI 和 SDK。

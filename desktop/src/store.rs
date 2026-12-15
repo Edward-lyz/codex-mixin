@@ -395,7 +395,9 @@ impl Store {
             this.update(cx, |store, cx| {
                 let changed = match &result {
                     Ok(providers) => {
-                        favicon_targets = crate::favicon::collect_missing(&providers.providers);
+                        if store.interface.value.is_some() {
+                            favicon_targets = crate::favicon::collect_missing(&providers.providers);
+                        }
                         store.providers.value.as_ref() != Some(providers)
                             || store.providers.error.is_some()
                     }
@@ -434,12 +436,22 @@ impl Store {
     }
 
     fn refresh_interface(&mut self, cx: &mut Context<Self>) {
-        self.interface.loading = true;
+        if !self.interface.begin() {
+            return;
+        }
         let cli = self.cli.clone();
         cx.spawn(async move |this, cx| {
             let result = cli_thread(move || cli.query::<Interface>(&["interface", "--json"])).await;
             this.update(cx, |store, cx| {
-                store.interface.finish(result);
+                if let Ok(interface) = &result {
+                    crate::favicon::set_state_dir(&interface.paths.state);
+                    if store.providers.value.is_some() && !store.providers.loading {
+                        store.refresh_providers(cx);
+                    }
+                }
+                if store.interface.finish(result) {
+                    store.refresh_interface(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -530,6 +542,10 @@ impl Store {
                     }
                 })
             };
+            let relocating = change
+                .args
+                .get(..2)
+                .is_some_and(|args| args == ["config", "relocate"]);
             let result = cli_thread(move || {
                 let result = cli.change(
                     &change.args,
@@ -552,6 +568,9 @@ impl Store {
             drop(progress_task);
             this.update(cx, |store, cx| {
                 store.finish_change(change_id, cx);
+                if relocating {
+                    store.refresh_interface(cx);
+                }
                 cx.emit(StoreEvent::ChangeFinished {
                     label,
                     result: result.clone(),

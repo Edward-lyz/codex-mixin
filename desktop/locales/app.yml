@@ -917,6 +917,18 @@ settings.open_log:
 settings.open_state:
   en: "Config Folder"
   zh-CN: "配置目录"
+settings.change_state:
+  en: "Change Folder…"
+  zh-CN: "更改目录…"
+settings.choose_empty:
+  en: "Choose Empty Folder"
+  zh-CN: "选择空目录"
+settings.relocate_detail:
+  en: "Copy settings, credentials, and local data to this private folder. The gateway will pause if running. The original folder stays in place for recovery."
+  zh-CN: "配置、凭据和本地数据将复制到下方空目录。请选用私人目录。正在运行的网关会短暂停止，原目录将保留用于恢复。"
+settings.copy_switch:
+  en: "Copy and Switch"
+  zh-CN: "复制并切换"
 panel.settings:
   en: "Settings…"
   zh-CN: "设置…"

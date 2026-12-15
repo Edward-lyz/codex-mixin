@@ -158,10 +158,7 @@ pub fn ensure_claude_code_onboarding(config_dir: &Path) -> anyhow::Result<()> {
 }
 
 fn config_path() -> PathBuf {
-    std::env::var_os("CODEX_GATEWAY_CONFIG")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| super::home_dir().join(".codex-mixin/config.json"))
+    super::mixin_config_path()
 }
 
 pub fn codex_auth_path() -> PathBuf {

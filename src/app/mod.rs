@@ -12,6 +12,7 @@ pub mod ech;
 pub mod error;
 pub mod fusion;
 pub mod lifecycle;
+pub mod location;
 pub mod native_plugins;
 pub mod provider;
 pub mod reporting;

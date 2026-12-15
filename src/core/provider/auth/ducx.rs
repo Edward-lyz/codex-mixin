@@ -531,11 +531,11 @@ pub fn retarget_versioned_install(root: &Path) -> anyhow::Result<()> {
 
 /// Default managed DUCX executable location under the Mixin-managed home.
 pub(crate) fn default_ducx_executable() -> Option<PathBuf> {
-    managed_ducx_executable(&crate::platform::home_dir_required().ok()?)
+    managed_ducx_executable(crate::platform::mixin_config_path().parent()?)
 }
 
 fn managed_ducx_executable(home: &Path) -> Option<PathBuf> {
-    let root = home.join(".codex-mixin/ducx/home/.baidu-cx");
+    let root = home.join("ducx/home/.baidu-cx");
     // A Baidu CX upgrade deletes the versioned directory this install links
     // to. Retarget the link before giving up, so a model refresh does not fail
     // with "DUCX executable does not exist" until the next login.
@@ -689,7 +689,7 @@ mod install_link_tests {
     fn refresh_finds_the_upgrade_beside_the_old_target() {
         let managed = tempfile::tempdir().unwrap();
         let install = tempfile::tempdir().unwrap();
-        let root = managed.path().join(".codex-mixin/ducx/home/.baidu-cx");
+        let root = managed.path().join("ducx/home/.baidu-cx");
         fs::create_dir_all(&root).unwrap();
         versioned(install.path(), "10.172.0.1");
         std::os::unix::fs::symlink(

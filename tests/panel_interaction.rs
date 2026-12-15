@@ -280,9 +280,7 @@ async fn streaming_endpoint_requires_authentication() {
 #[tokio::test]
 async fn headless_ducx_qr_is_streamed_and_login_completes() {
     let root = tempfile::tempdir().unwrap();
-    let executable = root
-        .path()
-        .join("home/.codex-mixin/ducx/home/.baidu-cx/baidu-cx/bin/ducx");
+    let executable = root.path().join("ducx/home/.baidu-cx/baidu-cx/bin/ducx");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
     // The real DUCX supports pipe output. This controlled launcher exercises
     // the same CLI login path without a network request or real identity.
@@ -327,11 +325,7 @@ async fn headless_ducx_qr_is_streamed_and_login_completes() {
     assert_eq!(terminal["type"], "result", "{output}");
     assert_eq!(terminal["ok"], true);
 
-    std::fs::remove_file(
-        root.path()
-            .join("home/.codex-mixin/ducx/home/.comate/login-user/fixture"),
-    )
-    .unwrap();
+    std::fs::remove_file(root.path().join("ducx/home/.comate/login-user/fixture")).unwrap();
     let cli = common::tokio_cli(root.path())
         .args(["--no-tui", "--json-errors", "connect", "ducx", "--json"])
         .env("CODEX_MIXIN_LOGIN_STDIO", "1")
@@ -377,9 +371,7 @@ async fn discovery_failure_preserves_committed_stage() {
 #[tokio::test]
 async fn browser_disconnect_terminates_nested_login_and_releases_lock() {
     let root = tempfile::tempdir().unwrap();
-    let executable = root
-        .path()
-        .join("home/.codex-mixin/ducx/home/.baidu-cx/baidu-cx/bin/ducx");
+    let executable = root.path().join("ducx/home/.baidu-cx/baidu-cx/bin/ducx");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
     std::fs::write(&executable, "#!/bin/sh\necho $$ > \"$HOME/login.pid\"\nprintf 'waiting-for-fixture-login\\n'\nexec sleep 60\n").unwrap();
     codex_mixin::platform::make_executable(&executable).unwrap();
@@ -409,8 +401,7 @@ async fn browser_disconnect_terminates_nested_login_and_releases_lock() {
     })
     .await
     .unwrap();
-    let pid =
-        std::fs::read_to_string(root.path().join("home/.codex-mixin/ducx/home/login.pid")).unwrap();
+    let pid = std::fs::read_to_string(root.path().join("ducx/home/login.pid")).unwrap();
     drop(stream);
     tokio::time::timeout(ACTION_TIMEOUT, async {
         loop {
