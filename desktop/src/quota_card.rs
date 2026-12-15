@@ -621,10 +621,10 @@ pub fn render_quota_card(
                 .bg(colors.group_box)
                 .shadow_xs()
         })
-        .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
-            "tnum".into(),
+        .font_features(gpui_kit::FontFeatures::new([(
+            gpui_kit::FontFeatureTag::expect_valid(*b"tnum"),
             1,
-        )])))
+        )]))
         .child(header)
         .when(!rows.is_empty(), |card| {
             card.child(
