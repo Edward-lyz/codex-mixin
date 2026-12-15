@@ -1,4 +1,34 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.6
+
+现在可以直接在 Mixin 里看 Codex、Claude Code 和 Antigravity CLI 的历史用量，不用提前接入网关。也可以固定一个额度展示到菜单栏图标旁直接展示。这次还修复了模型长时间思考或输出时，一到 10 分钟就断流的问题。
+
+### 特性新增
+
+- **本地会话用量**：在「用量 → 请求记录」里勾选「包含本地会话」，就可以分 Agent 看最近 7 天各自用了多少 Token。和网关记录能对上的只展示一条，本地记录不计入网关费用和订阅额度。
+- **固定展示额度**：选一个想看的额度，在卡片上点「在菜单栏或托盘显示」，不用打开控制台就能看到还剩多少。重启 Mixin 后也不用重新选。
+- **自定义 GPT 模型支持 Persistent**：上游模型 ID 和官方目录里支持 Persistent 的型号完全一致时，带服务商后缀的模型也可以直接选 Persistent，单轮时间预算跟官方一致。不用再把对应的官方模型一起勾上。（[#230](https://github.com/Edward-lyz/codex-mixin/pull/230)）
+
+### 体验优化
+
+- **请求记录**：现在滚动列表时只渲染屏幕上能看到的几行。macOS 上用 200 条请求记录实测，单次重绘耗时中位数从 6.63 ms 降到了 0.58 ms。Web 面板和 CLI 查用量时也减少了重复计算和内存占用。（[#225](https://github.com/Edward-lyz/codex-mixin/pull/225)）
+- **macOS 控制台**：关掉控制台后，10 秒内再打开可以直接复用刚才的窗口，不用重新创建。10 秒内没再打开就自动释放窗口资源。（[#234](https://github.com/Edward-lyz/codex-mixin/pull/234)）
+- **模型融合**：Fusion 现在会看工具执行结果再决定要不要审查。比如只是读个文件，可以跳过审查；如果同一轮里改完代码跑测试报错了，就会优先审查这次改动。
+- **模型输出上限**：服务商没提供输出上限，模型目录里也查不到对应配置时，Mixin 会参考其他服务商给同一个模型配的上限，优先用其中最常见的值。（[#232](https://github.com/Edward-lyz/codex-mixin/pull/232)）
+- **新版官网**：补了两篇图文教程，[Codex Desktop 怎么接自定义模型](https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/)、[Claude Code 怎么接 OpenAI 兼容 API](https://mixin.edwardlyz.top/guides/claude-code-openai-api/)。
+
+### BUG 修复
+
+- 修复自定义 HTTP Responses 接口还在持续返回数据，网关一到 600 秒就断流的问题。现在收到结束事件就直接结束请求，不用再等上游断开连接。（[#226](https://github.com/Edward-lyz/codex-mixin/issues/226)、[#227](https://github.com/Edward-lyz/codex-mixin/pull/227)、[#228](https://github.com/Edward-lyz/codex-mixin/pull/228)）
+- 修复改了默认服务商后 Codex 加载配置报错的问题。迁移旧版配置时会保留自己填的设置，和内置的 `openai` 配置有冲突会直接提示，不会覆盖。（[#231](https://github.com/Edward-lyz/codex-mixin/issues/231)、[#233](https://github.com/Edward-lyz/codex-mixin/pull/233)）
+- 修复并行调用多个工具时，图片或文档夹在两条工具结果中间导致 Anthropic 报错的问题。现在会先把工具结果放在一起，再放图片和文档。（[#224](https://github.com/Edward-lyz/codex-mixin/issues/224)、[#223](https://github.com/Edward-lyz/codex-mixin/pull/223)）
+- 修复 Responses 流式返回的工具调用在下一轮丢失的问题。现在只要流里返回过这次工具调用，即使结束事件里没再带上，下一轮也能接着用。
+
+### 致谢
+
+- 感谢 @henrymeihao 为自定义 GPT 模型补齐 Persistent 档位和时间预算，@LucasandElliot 报告并修复 Anthropic 并行工具结果顺序问题。
+- 感谢 @JaviS-Rei 定位 600 秒断流问题，@NJCR0051 反馈 Codex 默认服务商配置冲突，@longhun12346 提供 MiniMax-M4 输出预算超限的复现信息。
+
 ## v1.0.5
 
 刷新模型目录不再打断新连接，也不会在后台发起能力测试。新版还带来按轮选择策略的 Fusion 路由，以及重新设计的路由和插件页面。
@@ -566,6 +596,36 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.6
+
+現在可以直接在 Mixin 裡查看 Codex、Claude Code 和 Antigravity CLI 的歷史用量，不用事先接入閘道。也可以選一個額度，固定顯示在選單列圖示旁。這次還修好了模型長時間思考或輸出時，一到 10 分鐘就中斷串流的問題。
+
+### 特性新增
+
+- **本機工作階段用量**：在「用量 → 請求記錄」勾選「包含本機工作階段」，就可以查看最近 7 天各個 Agent 用了多少 Token。能和閘道記錄配對的只顯示一筆，本機記錄不計入閘道費用和訂閱額度。
+- **固定顯示額度**：在想看的額度卡片上點選「在選單列或系統匣顯示」，不用開啟控制台就能看到還剩多少。重新啟動 Mixin 後也不用再選一次。
+- **自訂 GPT 模型支援 Persistent**：上游模型 ID 和官方目錄裡支援 Persistent 的型號完全相符時，帶有服務商後綴的模型也可以直接選 Persistent，單輪時間預算和官方一致。不用再一起勾選對應的官方模型。（[#230](https://github.com/Edward-lyz/codex-mixin/pull/230)）
+
+### 體驗最佳化
+
+- **請求記錄**：捲動清單時只繪製畫面上看得到的幾列。macOS 上用 200 筆請求記錄實測，單次重繪耗時中位數從 6.63 ms 降到 0.58 ms。Web 面板和 CLI 查詢用量時也減少了重複計算和記憶體用量。（[#225](https://github.com/Edward-lyz/codex-mixin/pull/225)）
+- **macOS 控制台**：關閉控制台後，10 秒內再開啟可以直接沿用原本的視窗。10 秒內沒再開啟就自動釋放視窗資源。（[#234](https://github.com/Edward-lyz/codex-mixin/pull/234)）
+- **模型融合**：Fusion 會看工具執行結果再決定要不要審查。只是讀取檔案時可以跳過審查；如果同一輪裡改完程式碼後測試失敗，就會優先審查這次修改。
+- **模型輸出上限**：服務商沒提供輸出上限，模型目錄裡也查不到對應設定時，Mixin 會參考其他服務商為同一個模型設定的上限，優先採用最常見的值。（[#232](https://github.com/Edward-lyz/codex-mixin/pull/232)）
+- **新版官網**：新增兩篇圖文教學，[如何在 Codex Desktop 接入自訂模型](https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/)、[如何在 Claude Code 接入 OpenAI 相容 API](https://mixin.edwardlyz.top/guides/claude-code-openai-api/)。
+
+### BUG 修復
+
+- 修復自訂 HTTP Responses 介面還在持續傳回資料，閘道一到 600 秒就中斷串流的問題。現在收到結束事件就直接結束請求，不必等上游中斷連線。（[#226](https://github.com/Edward-lyz/codex-mixin/issues/226)、[#227](https://github.com/Edward-lyz/codex-mixin/pull/227)、[#228](https://github.com/Edward-lyz/codex-mixin/pull/228)）
+- 修復更改預設服務商後 Codex 載入設定失敗的問題。移轉舊版設定時會保留自己填的內容，和內建的 `openai` 設定有衝突時會直接提示，不會覆寫。（[#231](https://github.com/Edward-lyz/codex-mixin/issues/231)、[#233](https://github.com/Edward-lyz/codex-mixin/pull/233)）
+- 修復平行呼叫多個工具時，圖片或文件夾在兩筆工具結果之間導致 Anthropic 回報錯誤的問題。現在會先列出所有工具結果，再附上圖片和文件。（[#224](https://github.com/Edward-lyz/codex-mixin/issues/224)、[#223](https://github.com/Edward-lyz/codex-mixin/pull/223)）
+- 修復 Responses 串流傳回的工具呼叫在下一輪遺失的問題。即使結束事件沒再附上，下一輪也能接著使用。
+
+### 致謝
+
+- 感謝 @henrymeihao 為自訂 GPT 模型補齊 Persistent 選項和時間預算，@LucasandElliot 回報並修復 Anthropic 平行工具結果順序問題。
+- 感謝 @JaviS-Rei 找出 600 秒串流中斷的原因，@NJCR0051 回報 Codex 預設服務商設定衝突，@longhun12346 提供 MiniMax-M4 輸出預算超限的重現資訊。
+
 ## v1.0.5
 
 重新整理模型目錄不再打斷新連線，也不會在背景執行能力測試。新版還帶來可逐輪選擇策略的 Fusion 路由，以及重新設計的路由和外掛頁面。
@@ -1133,6 +1193,36 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.6
+
+You can now check past usage for Codex, Claude Code, and Antigravity CLI in Mixin even if you never connected them to the gateway. You can also pin one quota next to the menu bar icon. Long reasoning and output streams no longer cut out at the ten-minute mark.
+
+### New features
+
+- **Local session usage.** Enable “Include local sessions” under Usage → Requests to see how many tokens each Agent used over the last seven days. When Mixin can match a local entry to a gateway request, it shows only the gateway record. Local entries don’t count toward gateway costs or subscription quotas.
+- **Pin a quota.** Choose “Show in menu bar or tray” on a quota card to see how much you have left without opening the console. Mixin remembers your choice across restarts.
+- **Persistent for custom GPT models.** If the upstream model ID exactly matches an official catalog entry with Persistent support, you can select Persistent on the provider-suffixed model with the same per-turn time budget. You don’t need to select the official model as well. ([#230](https://github.com/Edward-lyz/codex-mixin/pull/230))
+
+### Improvements
+
+- **Request history.** The desktop app now renders only the rows you can see as you scroll. In a macOS benchmark with 200 requests, median repaint time fell from 6.63 ms to 0.58 ms. Usage queries in the Web panel and CLI also do less duplicate work and use less memory. ([#225](https://github.com/Edward-lyz/codex-mixin/pull/225))
+- **macOS console.** Reopen the console within 10 seconds to reuse the same window. Otherwise, Mixin releases the window’s resources after 10 seconds. ([#234](https://github.com/Edward-lyz/codex-mixin/pull/234))
+- **Model fusion.** Fusion now uses tool results to decide when to review a change. It can skip a simple file read and prioritize review when a test fails after an edit in the same turn.
+- **Model output limits.** If neither the provider nor an exact catalog match supplies a limit, Mixin uses the most common limit other providers set for the same model. ([#232](https://github.com/Edward-lyz/codex-mixin/pull/232))
+- **New website.** Two illustrated guides cover [using custom models in Codex Desktop](https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/) and [connecting Claude Code to an OpenAI-compatible API](https://mixin.edwardlyz.top/guides/claude-code-openai-api/).
+
+### Bug fixes
+
+- Fixed a 600-second cutoff for custom HTTP Responses streams that were still receiving data. Requests now finish at the terminal event without waiting for the upstream connection to close. ([#226](https://github.com/Edward-lyz/codex-mixin/issues/226), [#227](https://github.com/Edward-lyz/codex-mixin/pull/227), [#228](https://github.com/Edward-lyz/codex-mixin/pull/228))
+- Fixed a configuration error in Codex after changing the default provider. Mixin preserves your settings during migration and reports conflicts with the built-in `openai` provider instead of overwriting them. ([#231](https://github.com/Edward-lyz/codex-mixin/issues/231), [#233](https://github.com/Edward-lyz/codex-mixin/pull/233))
+- Fixed Anthropic rejecting parallel tool results when images or documents appeared between them. Mixin now sends all results together, followed by the images and documents. ([#224](https://github.com/Edward-lyz/codex-mixin/issues/224), [#223](https://github.com/Edward-lyz/codex-mixin/pull/223))
+- Tool calls received in a Responses stream now carry over to the next turn even when the final event omits them.
+
+### Thanks
+
+- Thanks to @henrymeihao for bringing Persistent and its time budget to custom GPT models, and to @LucasandElliot for reporting and fixing the ordering of parallel tool results for Anthropic.
+- Thanks to @JaviS-Rei for tracking down the 600-second cutoff, @NJCR0051 for reporting the Codex default provider conflict, and @longhun12346 for sharing reproduction steps for the MiniMax-M4 output budget issue.
+
 ## v1.0.5
 
 Refreshing the model catalog no longer interrupts new connections or starts capability tests in the background. This version also adds per-turn Fusion routing and redesigned Routing and Plugins pages.
