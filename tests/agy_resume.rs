@@ -671,6 +671,64 @@ async fn agy_oversized_warmup_request_keeps_the_valid_session_slot() {
 }
 
 #[tokio::test]
+async fn agy_tool_image_alone_selects_http_and_preserves_responses_text() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = install_fake_cli(root.path());
+    let capture = root.path().join("capture");
+    std::fs::create_dir_all(&capture).unwrap();
+    let mock = AgyHttpMock::spawn();
+    write_http_config(
+        root.path(),
+        &format!("http://{}", mock.address),
+        codex_mixin::provider::CacheWarmupPolicy {
+            enabled: false,
+            interval_seconds: 30,
+            max_duration_seconds: 180,
+        },
+    );
+    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
+    // Generated transparent 64x64 PNG. No other option should force HTTP.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC";
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .json(&json!({
+            "model": format!("{MODEL}-agy"), "stream": true,
+            "input": [
+                {"type":"message","role":"user","content":"inspect"},
+                {"type":"function_call","name":"inspect","arguments":"{}","call_id":"shot"},
+                {"type":"function_call_output","call_id":"shot","output":[
+                    {"type":"input_text","text":"caption.png"},
+                    {"type":"input_image","image_url":format!("data:image/png;base64,{png}")},
+                    {"type":"input_text","text":"done"}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let output = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {output}");
+    assert!(output.contains("AGY_HTTP_OK"), "{output}");
+    let bodies = mock.bodies();
+    let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let request = sent.get("request").unwrap_or(&sent);
+    let result = request["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["parts"].as_array().unwrap())
+        .find_map(|part| part.get("functionResponse"))
+        .unwrap();
+    assert_eq!(result["id"], "shot");
+    assert_eq!(result["response"]["output"], "caption.png\ndone");
+    assert_eq!(
+        result["parts"],
+        json!([{"inlineData":{"mimeType":"image/png","data":png}}])
+    );
+}
+
+#[tokio::test]
 async fn agy_http_fallback_replays_the_warmup_payload() {
     let root = tempfile::tempdir().expect("temporary root");
     let bin = install_fake_cli(root.path());

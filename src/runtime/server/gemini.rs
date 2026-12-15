@@ -62,7 +62,7 @@ pub(super) async fn models(
 }
 
 pub(super) async fn generate(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     Path(model_action): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -111,6 +111,9 @@ pub(super) async fn generate(
                     .is_some_and(|parts| !parts.is_empty())
         });
     let converted = if has_inline_data {
+        if action != "countTokens" {
+            std::sync::Arc::make_mut(&mut state.gateway).gemini_ingress = true;
+        }
         let model = model.to_owned();
         crate::images::run_image_work(move || inbound::to_responses(&body, &model)).await?
     } else {

@@ -41,6 +41,8 @@ struct ProviderStreamPlan<'a> {
 /// server or CLI layers.
 #[derive(Clone)]
 pub(crate) struct GatewayExecutor {
+    // Set on the request-local clone only. Never add private fields to a tool result.
+    pub(crate) gemini_ingress: bool,
     pub(crate) config: Arc<GatewayConfig>,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) upstream: Arc<UpstreamAccess>,
@@ -99,6 +101,7 @@ impl GatewayExecutor {
                     .all(|model| old.keeps_model_binding(&providers, model, owners))
         });
         Self {
+            gemini_ingress: false,
             config,
             providers,
             upstream,
