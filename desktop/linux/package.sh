@@ -27,13 +27,19 @@ if [[ "$APP_TARGET" != "$HOST_TARGET" ]]; then
   echo "the Linux desktop package requires a native $APP_TARGET build (host: $HOST_TARGET)" >&2
   exit 1
 fi
-cargo build --locked --release --manifest-path "$ROOT_DIR/desktop/Cargo.toml"
+DESKTOP_BINARY="${CODEX_MIXIN_PREBUILT_DESKTOP:-}"
+if [[ -n "$DESKTOP_BINARY" ]]; then
+  [[ -f "$DESKTOP_BINARY" && -x "$DESKTOP_BINARY" ]] || { echo "missing prebuilt desktop: $DESKTOP_BINARY" >&2; exit 1; }
+else
+  cargo build --locked --release --manifest-path "$ROOT_DIR/desktop/Cargo.toml"
+  DESKTOP_BINARY="$ROOT_DIR/desktop/target/release/codex-mixin-desktop"
+fi
 PACKAGE_ROOT="$ROOT_DIR/target/package/codex-mixin-app-$APP_TARGET"
 STAGING="$PACKAGE_ROOT/codex-mixin"
 
 rm -rf "$PACKAGE_ROOT"
 mkdir -p "$STAGING" "$OUT_DIR"
-install -m 0755 "$ROOT_DIR/desktop/target/release/codex-mixin-desktop" "$STAGING/codex-mixin-desktop"
+install -m 0755 "$DESKTOP_BINARY" "$STAGING/codex-mixin-desktop"
 install -m 0755 "$CLI_PATH" "$STAGING/codex-mixin"
 install -m 0755 "$ROOT_DIR/desktop/linux/install.sh" "$STAGING/install.sh"
 install -m 0644 "$ROOT_DIR/desktop/assets/app/app-icon.png" "$STAGING/codex-mixin.png"

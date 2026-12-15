@@ -12,6 +12,7 @@ on:
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/build.yml'
+      - '.github/workflows/build-platform.yml'
       - '.github/workflows/warm-intel-release.yml'
   workflow_dispatch:
 

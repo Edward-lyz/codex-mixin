@@ -6,17 +6,20 @@ param(
     [ValidateSet("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")]
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$OutDirectory = "dist/release",
-    [switch]$Installer
+    [switch]$Installer,
+    [switch]$Prebuilt
 )
 $ErrorActionPreference = "Stop"
 
 $root = Resolve-Path (Join-Path $PSScriptRoot "../..")
 Push-Location $root
 try {
-    cargo build --release --locked --target $Target --bin codex-mixin
-    if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
-    cargo build --release --locked --target $Target --manifest-path desktop/Cargo.toml
-    if ($LASTEXITCODE -ne 0) { throw "desktop build failed" }
+    if (-not $Prebuilt) {
+        cargo build --release --locked --target $Target --bin codex-mixin
+        if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
+        cargo build --release --locked --target $Target --manifest-path desktop/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { throw "desktop build failed" }
+    }
 
     $version = (cargo pkgid --package codex-mixin) -replace '.*[#@]', ''
     if ($LASTEXITCODE -ne 0) { throw "could not determine the workspace version" }
