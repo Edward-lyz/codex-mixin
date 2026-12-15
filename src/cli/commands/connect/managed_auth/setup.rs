@@ -1,4 +1,4 @@
-//! Managed DUCX install + login, isolated under `~/.codex-mixin/ducx`.
+//! Managed DUCX install + login, isolated under the Mixin state folder.
 //!
 //! Tracks Baidu's `baidu-cx` package. DUCX is only used to mint the native
 //! `comate_custom_header`; it never touches the user's own `~/.baidu-cx`
@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use codex_mixin::platform::{
-    TerminalCommand, executable_file_name, home_dir_required, make_executable,
-    open_terminal_window, package_target, set_owner_only_dir_mode, set_tokio_home_env,
+    TerminalCommand, executable_file_name, make_executable, open_terminal_window, package_target,
+    set_owner_only_dir_mode, set_tokio_home_env,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -38,9 +38,7 @@ const BUNDLED_STATE_FILES: [&str; 4] = ["config.toml", "auth.json", "hooks.json"
 
 /// Install the managed DUCX when missing and make sure it is signed in.
 pub(in crate::cli) async fn ensure_managed_ducx() -> anyhow::Result<PathBuf> {
-    let ducx_root = home_dir_required()
-        .context("a home directory is required to install managed DUCX")?
-        .join(".codex-mixin/ducx");
+    let ducx_root = crate::cli::runtime::state_dir().join("ducx");
     let install_home = ducx_root.join("home");
     let executable = install_home
         .join(".baidu-cx/baidu-cx/bin")

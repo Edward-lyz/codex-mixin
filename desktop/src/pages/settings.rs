@@ -138,6 +138,60 @@ impl SettingsPage {
         .detach();
     }
 
+    fn choose_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("settings.choose_empty")),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.first().and_then(|p| p.to_str()).map(str::to_owned) else {
+                return;
+            };
+            let _ = cx.update(move |window, cx| {
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let destination = path.clone();
+                    dialog
+                        .title(tr!("settings.change_state"))
+                        .child(div().text_sm().child(t!("settings.relocate_detail")))
+                        .child(div().text_sm().child(path.clone()))
+                        .footer(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("cancel-relocate")
+                                        .ghost()
+                                        .label(t!("common.cancel"))
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("confirm-relocate")
+                                        .primary()
+                                        .label(t!("settings.copy_switch"))
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            run_change(
+                                                Change::new(
+                                                    t!("settings.change_state"),
+                                                    ["config", "relocate", destination.as_str()],
+                                                ),
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        )
+                });
+            });
+        })
+        .detach();
+    }
+
     fn import_backup(cx: &mut App) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -374,7 +428,12 @@ impl SettingsPage {
             .interface
             .value
             .as_ref()
-            .map(|interface| interface.paths.clone());
+            .map(|interface| {
+                (
+                    interface.paths.clone(),
+                    interface.capabilities.config_relocation,
+                )
+            });
         let body = v_flex()
             .child(setting_row(
                 t!("settings.doctor"),
@@ -389,34 +448,53 @@ impl SettingsPage {
                 cx,
             ))
             .children(results)
-            .when_some(paths, |body, paths| {
-                body.child(row_divider(cx)).child(setting_row(
-                    t!("settings.files"),
-                    None,
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("open-gateway-log")
-                                .secondary()
+            .when_some(paths, |body, (paths, can_relocate)| {
+                let current = paths.state.clone();
+                body.child(row_divider(cx))
+                    .child(setting_row(
+                        t!("settings.files"),
+                        None,
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("open-gateway-log")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::FileText)
+                                    .label(t!("settings.open_log"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.reveal_path(std::path::Path::new(&paths.gateway_log));
+                                    }),
+                            )
+                            .child(
+                                Button::new("open-config-folder")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::Folder)
+                                    .label(t!("settings.open_state"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.reveal_path(std::path::Path::new(&paths.state));
+                                    }),
+                            ),
+                        cx,
+                    ))
+                    .when(can_relocate, |body| {
+                        body.child(row_divider(cx)).child(setting_row(
+                            t!("settings.open_state"),
+                            Some(current.into()),
+                            Button::new("change-config-folder")
                                 .small()
-                                .icon(IconName::FileText)
-                                .label(t!("settings.open_log"))
-                                .on_click(move |_, _, cx| {
-                                    cx.reveal_path(std::path::Path::new(&paths.gateway_log));
-                                }),
-                        )
-                        .child(
-                            Button::new("open-config-folder")
                                 .secondary()
-                                .small()
-                                .icon(IconName::Folder)
-                                .label(t!("settings.open_state"))
-                                .on_click(move |_, _, cx| {
-                                    cx.reveal_path(std::path::Path::new(&paths.state));
-                                }),
-                        ),
-                    cx,
-                ))
+                                .disabled(is_busy(cx))
+                                .label(t!("settings.change_state"))
+                                .on_click(
+                                    cx.listener(|page, _, window, cx| {
+                                        page.choose_state(window, cx)
+                                    }),
+                                ),
+                            cx,
+                        ))
+                    })
             });
         section(t!("settings.diagnostics"), None, body, cx)
     }

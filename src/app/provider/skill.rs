@@ -80,7 +80,7 @@ def _read_json_object(path: Path, label: str) -> dict:
 
 
 def _gateway_config() -> tuple[str, str]:
-    config_path = Path(os.getenv("CODEX_GATEWAY_CONFIG", "~/.codex-mixin/config.json")).expanduser()
+    config_path = Path(os.getenv("CODEX_GATEWAY_CONFIG") or __MIXIN_CONFIG__).expanduser()
     runtime_path = Path(os.getenv("CODEX_GATEWAY_RUNTIME_FILE", str(config_path.with_name("runtime.json")))).expanduser()
     config = _read_json_object(config_path, "config")
     runtime = _read_json_object(runtime_path, "runtime metadata")
@@ -192,6 +192,41 @@ if __name__ == "__main__":
 # codex-mixin managed imagegen skill v4
 "#;
 
+pub(in crate::app) fn relocated_wrapper(
+    current: &[u8],
+    source: &Path,
+    destination: &Path,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    // Only replace the generated config expression, not a user's Python file.
+    let Ok(text) = std::str::from_utf8(current) else {
+        return Ok(None);
+    };
+    if !text.contains(MANAGED_MARKER) {
+        return Ok(None);
+    }
+    let previous = format!(
+        "os.getenv(\"CODEX_GATEWAY_CONFIG\") or {}",
+        serde_json::to_string(&source.join("config.json"))?
+    );
+    let replacement = format!(
+        "os.getenv(\"CODEX_GATEWAY_CONFIG\") or {}",
+        serde_json::to_string(&destination.join("config.json"))?
+    );
+    let legacy = r#"os.getenv("CODEX_GATEWAY_CONFIG", "~/.codex-mixin/config.json")"#;
+    let expression = if text.contains(&previous) {
+        previous.as_str()
+    } else {
+        legacy
+    };
+    ensure!(
+        text.matches(expression).count() == 1,
+        "managed imagegen wrapper was edited; reconnect Codex before relocating"
+    );
+    Ok(Some(
+        text.replacen(expression, &replacement, 1).into_bytes(),
+    ))
+}
+
 pub fn reconcile_imagegen_skill(
     codex_home: &Path,
     auxiliary_provider_enabled: bool,
@@ -230,7 +265,11 @@ fn install_imagegen_skill(codex_home: &Path) -> anyhow::Result<bool> {
         skill_dir.display()
     );
 
-    let script_changed = install_managed_file(&script_path, MANAGED_WRAPPER)?;
+    let wrapper = MANAGED_WRAPPER.replace(
+        "__MIXIN_CONFIG__",
+        &serde_json::to_string(&std::path::absolute(crate::config::stored_config_path())?)?,
+    );
+    let script_changed = install_managed_file(&script_path, &wrapper)?;
     let skill_changed = match install_managed_file(&skill_path, &managed_skill) {
         Ok(changed) => changed,
         Err(error) => {

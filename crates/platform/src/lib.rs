@@ -35,7 +35,8 @@ pub use files::{
 };
 pub use package::{PackageTarget, package_target};
 pub use paths::{
-    claude_desktop_config_root, dsh_home, grok_home, home_dir, home_dir_required, os_name,
+    claude_desktop_config_root, default_mixin_home, dsh_home, grok_home, home_dir,
+    home_dir_required, load_mixin_location, mixin_config_path, mixin_location_file, os_name,
     set_home_env, set_tokio_home_env,
 };
 pub use permissions::{restrict_owner_only_dir, restrict_owner_only_file};

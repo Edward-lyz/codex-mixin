@@ -233,9 +233,17 @@ pub struct ProviderModel {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Interface {
     pub paths: InterfacePaths,
+    #[serde(default)]
+    pub capabilities: InterfaceCapabilities,
     pub provider_catalog: ProviderCatalog,
     #[serde(default)]
     pub local_usage_agents: Vec<LocalUsageAgent>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct InterfaceCapabilities {
+    #[serde(default)]
+    pub config_relocation: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

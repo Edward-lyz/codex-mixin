@@ -86,6 +86,20 @@ Open `http://127.0.0.1:8318` on the host and enter the token from the logs. On f
 
 </details>
 
+### Change the configuration folder
+
+In **Settings → Diagnostics → Config Folder → Change Folder**, choose an empty private folder. Mixin pauses an idle gateway, copies and checks settings, credentials, databases and recovery records, then switches locations. The original folder remains a recovery copy containing credentials. Codex's `CODEX_HOME` stays separate.
+
+```sh
+codex-mixin config location --json
+codex-mixin config relocate /path/to/mixin --dry-run
+codex-mixin config relocate /path/to/mixin
+```
+
+Precedence: `CODEX_GATEWAY_CONFIG` (file), `CODEX_MIXIN_HOME` (absolute folder for portable use), saved location, then `~/.codex-mixin`. Environment variables select a location without copying data; unset both before relocating. Linux stores the selection in `$XDG_CONFIG_HOME/codex-mixin/state-home.json` (default: `~/.config/codex-mixin/state-home.json`).
+
+To return to the default, check `offline` in `config location --json`. When online, move the original recovery copy aside securely, then run `codex-mixin config relocate --reset` to copy the current data back. When offline, reconnect the drive or run `--reset` to use the readable recovery copy in the default folder. That copy omits changes made on the drive after relocation.
+
 ## Supported agents
 
 **49 coding agents can use gateway models.** For Claude Desktop, use the Code tab. For Cline, use the CLI or SDK.

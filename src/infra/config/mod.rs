@@ -35,8 +35,9 @@ mod migration;
 mod storage;
 #[allow(unused_imports)] // Consumed by the provider control plane.
 pub(crate) use storage::{
-    CommitStepError, PendingOAuthWrite, mutate_stored_config_and_then,
-    mutate_stored_config_with_credential, mutate_stored_config_with_credential_and_then,
+    CommitStepError, PendingOAuthWrite, load_stored_config_from_path_unlocked,
+    mutate_stored_config_and_then, mutate_stored_config_with_credential,
+    mutate_stored_config_with_credential_and_then,
 };
 pub use storage::{
     ensure_compaction_secret, ensure_gateway_api_key, ensure_gateway_client_key,

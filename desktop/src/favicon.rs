@@ -1,6 +1,6 @@
 //! Fetches and caches website favicons for custom providers.
 //!
-//! Icons are normalized to 64x64 PNGs under `~/.codex-mixin/provider-icons/`
+//! Icons are normalized to 64x64 PNGs under the CLI state's `provider-icons/`
 //! using `v3-{provider_hash}-{origin_hash}-{content_hash}.png` so distinct
 //! provider IDs never collide and updated icons bust GPUI's path cache.
 
@@ -562,14 +562,24 @@ fn find_cached_file(provider_id: &str, origin: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+// The CLI is authoritative: wait for its first interface snapshot and
+// invalidate remembered absolute paths when a relocation completes.
+static ICONS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_state_dir(root: &str) {
+    if let Ok(mut map) = state().lock()
+        && let Ok(mut directory) = ICONS_DIR.lock()
+    {
+        let next = Path::new(root).join("provider-icons");
+        if directory.as_ref() != Some(&next) {
+            map.clear();
+            *directory = Some(next);
+        }
+    }
+}
+
 fn icons_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".codex-mixin")
-                .join("provider-icons")
-        })
+    ICONS_DIR.lock().ok()?.clone()
 }
 
 fn short_hash(bytes: &[u8], byte_len: usize) -> String {
