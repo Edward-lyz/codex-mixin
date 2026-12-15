@@ -34,7 +34,19 @@ pub fn mixin_config_path() -> PathBuf {
 /// Ordinary commands must not initialize a new tree on a missing mount.
 pub fn load_mixin_location(allow_offline: bool) -> anyhow::Result<()> {
     use anyhow::Context;
-    if std::env::var_os("CODEX_GATEWAY_CONFIG").is_some_and(|p| !p.is_empty()) {
+    if let Some(config) = std::env::var_os("CODEX_GATEWAY_CONFIG").filter(|p| !p.is_empty()) {
+        if let Some(location) = std::env::var_os("CODEX_MIXIN_SERVICE_LOCATION") {
+            let root: PathBuf = serde_json::from_slice(
+                &std::fs::read(location)
+                    .context("cannot read the gateway service location; refresh the login task")?,
+            )?;
+            anyhow::ensure!(
+                root.is_absolute()
+                    && root.join("config.json") == config
+                    && root.join(".mixin-state").is_file(),
+                "saved gateway volume is offline or the login task is stale"
+            );
+        }
         return Ok(());
     }
     if let Some(home) = std::env::var_os("CODEX_MIXIN_HOME").filter(|p| !p.is_empty()) {

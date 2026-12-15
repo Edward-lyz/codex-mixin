@@ -55,6 +55,7 @@ struct ServiceCommandLine {
     executable: PathBuf,
     log_file: PathBuf,
     config_path: PathBuf,
+    saved_location: Option<PathBuf>,
     codex_home: Option<PathBuf>,
 }
 
@@ -69,6 +70,9 @@ impl ServiceCommandLine {
             executable: std::env::current_exe().context("resolve gateway executable")?,
             log_file: crate::cli::runtime::default_log_file_path(),
             config_path: std::path::absolute(codex_mixin::config::stored_config_path())?,
+            saved_location: (codex_mixin::application::location::location_source() == "saved")
+                .then(codex_mixin::platform::mixin_location_file)
+                .transpose()?,
             codex_home,
         })
     }
@@ -88,6 +92,7 @@ impl ServiceCommandLine {
             executable: &self.executable,
             log_file: &self.log_file,
             config_path: &self.config_path,
+            saved_location: self.saved_location.as_deref(),
             codex_home: self.codex_home.as_deref(),
         }
     }

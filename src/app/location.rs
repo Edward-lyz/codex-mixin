@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::clients::{opencode, pi};
@@ -21,10 +21,140 @@ const DATABASES: &[&str] = &[
 
 // Keep the byte-for-byte original until the gateway has restarted. A
 // rollback may replace only the exact revision written by this operation.
+#[derive(Deserialize, Serialize)]
 pub struct ClientChange {
     path: PathBuf,
     before: Vec<u8>,
     after: Vec<u8>,
+}
+
+// The location file is the commit point. A crash before it changes must
+// undo client edits; after it changes, the new references are authoritative.
+#[derive(Deserialize, Serialize)]
+struct PendingSwitch {
+    source: PathBuf,
+    destination: PathBuf,
+    // Only a newly published copy has this marker. An offline reset uses
+    // the original default folder, which must never be moved aside.
+    #[serde(default)]
+    transfer: Option<uuid::Bytes>,
+    changes: Vec<ClientChange>,
+}
+
+impl PendingSwitch {
+    fn reconcile(&self, active: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        ensure!(
+            active == self.source || active == self.destination,
+            "state location changed outside the interrupted migration"
+        );
+        let mut conflicts = Vec::new();
+        for change in &self.changes {
+            let (expected, desired) = if active == self.destination {
+                (&change.before, &change.after)
+            } else {
+                (&change.after, &change.before)
+            };
+            ensure!(change.path.is_absolute(), "invalid client recovery path");
+            if change.path.is_symlink() || !change.path.is_file() {
+                conflicts.push(change.path.clone());
+                continue;
+            }
+            let current = fs::read(&change.path)?;
+            if current == *desired {
+                continue;
+            }
+            if current != *expected {
+                conflicts.push(change.path.clone());
+                continue;
+            }
+            platform::write_atomic_if_changed(&change.path, desired)?;
+        }
+        Ok(conflicts)
+    }
+
+    // A published tree may already contain new writes. Preserve rather than
+    // delete it, and never move an unrelated directory into recovery.
+    fn preserve_copy(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(marker) = self.transfer else {
+            return Ok(None);
+        };
+        if self.destination.is_symlink()
+            || !fs::read(self.destination.join(".mixin-state")).is_ok_and(|bytes| bytes == marker)
+        {
+            return Ok(None);
+        }
+        let recovery = tempfile::Builder::new()
+            .prefix(".mixin-recovery-")
+            .tempdir_in(parent_for(&self.destination)?)?;
+        platform::restrict_owner_only_dir(recovery.path())?;
+        let path = recovery.path().join("state");
+        fs::rename(&self.destination, &path)?;
+        let _ = recovery.keep();
+        Ok(Some(path))
+    }
+}
+
+/// Called at CLI bootstrap before logging or writing to a selected tree.
+/// An explicit portable configuration does not own this user's journal.
+pub fn load_location(allow_offline: bool) -> anyhow::Result<Option<String>> {
+    if std::env::var_os("CODEX_MIXIN_SERVICE_LOCATION").is_none()
+        && ["CODEX_GATEWAY_CONFIG", "CODEX_MIXIN_HOME"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|p| !p.is_empty()))
+    {
+        platform::load_mixin_location(allow_offline)?;
+        return Ok(None);
+    }
+    let location = match std::env::var_os("CODEX_MIXIN_SERVICE_LOCATION") {
+        Some(path) => PathBuf::from(path),
+        None => platform::mixin_location_file()?,
+    };
+    let journal = location.with_extension("pending");
+    if !journal.try_exists()? {
+        platform::load_mixin_location(allow_offline)?;
+        return Ok(None);
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(location.with_extension("lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .context("state relocation in progress; retry the command")?;
+    let mut notice = None;
+    if journal.try_exists()? {
+        ensure!(!journal.is_symlink(), "invalid state recovery journal");
+        let pending: PendingSwitch = serde_json::from_slice(&fs::read(&journal)?)?;
+        let selected = if location.try_exists()? {
+            serde_json::from_slice::<PathBuf>(&fs::read(&location)?)?
+        } else {
+            platform::default_mixin_home()
+        };
+        let conflicts = pending.reconcile(&selected)?;
+        if conflicts.is_empty() {
+            if selected == pending.source
+                && let Some(path) = pending.preserve_copy()?
+            {
+                notice = Some(format!(
+                    "interrupted state copy retained at {}",
+                    path.display()
+                ));
+            }
+            fs::remove_file(journal)?;
+        } else {
+            // An external edit is authoritative. Keep the private snapshots
+            // for manual comparison without blocking subsequent CLI launches.
+            let archive = location.with_extension(format!("conflict-{}", uuid::Uuid::new_v4()));
+            fs::rename(&journal, &archive)?;
+            let message = format!(
+                "preserved changed or deleted client files {conflicts:?}; review {} and retry",
+                archive.display()
+            );
+            ensure!(allow_offline, "{message}");
+            notice = Some(message);
+        }
+    }
+    platform::load_mixin_location(allow_offline)?;
+    Ok(notice)
 }
 
 #[derive(Serialize)]
@@ -77,6 +207,10 @@ impl Relocation {
                 .truncate(false)
                 .open(location.with_extension("lock"))?;
             fs2::FileExt::try_lock_exclusive(&lock).context("another relocation is in progress")?;
+            ensure!(
+                !location.with_extension("pending").try_exists()?,
+                "a previous relocation was interrupted; retry to recover it first"
+            );
             platform::load_mixin_location(path.is_none())?;
             Some(lock)
         };
@@ -284,28 +418,40 @@ impl Relocation {
 
     pub fn publish(&self, clients: &[PathBuf; 3]) -> anyhow::Result<Vec<ClientChange>> {
         ensure!(!self.dry_run, "cannot publish a dry run");
+        let publication = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(platform::mixin_location_file()?.with_extension("publish-lock"))?;
+        fs2::FileExt::try_lock_exclusive(&publication)
+            .context("configuration is being updated; retry relocation")?;
         let mut locks = Vec::new();
         let active = if self.recover_default {
             &self.destination
         } else {
             &self.source
         };
-        if active.try_exists()? {
-            for name in [
-                "agent-integration.lock",
-                "config.json.lock",
-                "ducx-report-queue.lock",
-            ] {
-                let file = fs::File::options()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(active.join(name))?;
-                fs2::FileExt::try_lock_exclusive(&file)
-                    .context("configuration is being updated")?;
-                locks.push(file);
-            }
+        if !active.try_exists()? {
+            ensure!(
+                !self.recover_default && *active == platform::default_mixin_home(),
+                "state volume is unavailable"
+            );
+            platform::ensure_owner_only_dir(active)?;
+        }
+        for name in [
+            "agent-integration.lock",
+            "config.json.lock",
+            "ducx-report-queue.lock",
+        ] {
+            let file = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(active.join(name))?;
+            fs2::FileExt::try_lock_exclusive(&file).context("configuration is being updated")?;
+            locks.push(file);
         }
         let changes = self.client_changes(clients)?;
         if self.recover_default {
@@ -401,58 +547,67 @@ impl Relocation {
         stage: Option<tempfile::TempDir>,
     ) -> anyhow::Result<Vec<ClientChange>> {
         let location = platform::mixin_location_file()?;
-        let mut applied = 0;
+        let journal = location.with_extension("pending");
+        let pending = PendingSwitch {
+            source: self.source.clone(),
+            destination: self.destination.clone(),
+            transfer: stage.as_ref().map(|_| *self.transfer.as_bytes()),
+            changes,
+        };
+        // Persist recovery information before the first visible change.
+        platform::write_owner_only(&journal, &serde_json::to_vec(&pending)?)?;
         let result = (|| -> anyhow::Result<()> {
-            for change in &changes {
-                ensure!(
-                    fs::read(&change.path)? == change.before,
-                    "client settings changed during relocation: {}",
-                    change.path.display()
-                );
-                platform::write_atomic_if_changed(&change.path, &change.after)?;
-                applied += 1;
-            }
             if let Some(stage) = &stage {
-                // Only remove an empty directory. Refuse a directory that
-                // gained files while the transfer was being prepared.
                 if self.destination.try_exists()? {
                     fs::remove_dir(&self.destination)?;
                 }
                 fs::rename(stage.path(), &self.destination)?;
             }
+            let conflicts = pending.reconcile(&self.destination)?;
+            ensure!(
+                conflicts.is_empty(),
+                "client settings changed during relocation: {conflicts:?}"
+            );
             if self.destination == platform::default_mixin_home() {
                 fs::remove_file(&location)?;
             } else {
                 platform::write_owner_only(&location, &serde_json::to_vec(&self.destination)?)?;
             }
-            platform::load_mixin_location(false)
+            platform::load_mixin_location(false)?;
+            fs::remove_file(&journal)?;
+            Ok(())
         })();
         if let Err(error) = result {
-            self.rollback(&changes[..applied])
+            self.rollback(&pending)
                 .with_context(|| format!("relocation failed: {error:#}; rollback incomplete"))?;
-            if let Some(stage) = &stage
-                && !stage.path().try_exists()?
-                && self.owns_destination()
-            {
-                // Publication never completed. Return our copy to the
-                // private temporary directory for normal TempDir cleanup.
-                fs::rename(&self.destination, stage.path())?;
+            if let Some(path) = pending.preserve_copy()? {
+                return Err(error.context(format!("state copy retained at {}", path.display())));
             }
             return Err(error);
         }
-        Ok(changes)
+        Ok(pending.changes)
     }
 
-    fn client_changes(
+    pub fn client_changes(
         &self,
         [pi_path, opencode_path, codex_home]: &[PathBuf; 3],
     ) -> anyhow::Result<Vec<ClientChange>> {
         let mut changes = Vec::new();
         // Only these two client adapters store a file reference instead of
         // an inline credential. Verify ownership against the old path first.
-        for (path, key, pointer) in [
-            (pi_path, "pi-api-key", "/providers/codex-mixin"),
-            (opencode_path, "opencode-api-key", "/provider/codex-mixin"),
+        for (path, key, pointer, hint) in [
+            (
+                pi_path,
+                "pi-api-key",
+                "/providers/codex-mixin",
+                "PI_CODING_AGENT_DIR",
+            ),
+            (
+                opencode_path,
+                "opencode-api-key",
+                "/provider/codex-mixin",
+                "OPENCODE_CONFIG",
+            ),
         ] {
             let old = self.source.join(key);
             let key_root = if self.recover_default {
@@ -460,22 +615,26 @@ impl Relocation {
             } else {
                 &self.source
             };
-            if !key_root.join(key).is_file() || !path.try_exists()? {
+            if !key_root.join(key).is_file() {
                 continue;
             }
-            let before = fs::read(path)?;
+            let before = fs::read(path).with_context(|| format!(
+                "cannot locate the client using {key}; set {hint} to its actual location or disconnect it before relocating and reconnect afterwards"
+            ))?;
             let mut document: serde_json::Value = serde_json::from_slice(&before)
                 .with_context(|| format!("inspect client config {}", path.display()))?;
-            let Some(provider) = document.pointer_mut(pointer) else {
-                continue;
-            };
+            let provider = document.pointer_mut(pointer).with_context(|| format!(
+                "cannot find the managed client using {key}; check {hint} or disconnect it before relocating"
+            ))?;
             let new = self.destination.join(key);
             if path == pi_path && pi::provider_is_managed(provider, &old) {
                 provider["apiKey"] = pi::key_reference(&new).into();
             } else if path == opencode_path && opencode::provider_is_managed(provider, &old) {
                 provider["options"]["apiKey"] = opencode::key_reference(&new).into();
             } else {
-                continue;
+                anyhow::bail!(
+                    "client does not reference {key}; check {hint} or disconnect it before relocating"
+                );
             }
             ensure!(!path.is_symlink(), "cannot update a linked client config");
             let mut after = serde_json::to_vec_pretty(&document)?;
@@ -503,50 +662,45 @@ impl Relocation {
         Ok(changes)
     }
 
-    fn owns_destination(&self) -> bool {
-        !self.destination.is_symlink()
-            && fs::read(self.destination.join(".mixin-state"))
-                .is_ok_and(|marker| marker == self.transfer.as_bytes())
+    pub fn rollback_restart(&self, changes: Vec<ClientChange>) -> anyhow::Result<Option<PathBuf>> {
+        let publication = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(platform::mixin_location_file()?.with_extension("publish-lock"))?;
+        fs2::FileExt::lock_exclusive(&publication)?;
+        let pending = PendingSwitch {
+            source: self.source.clone(),
+            destination: self.destination.clone(),
+            transfer: (!self.recover_default).then_some(*self.transfer.as_bytes()),
+            changes,
+        };
+        platform::write_owner_only(
+            &platform::mixin_location_file()?.with_extension("pending"),
+            &serde_json::to_vec(&pending)?,
+        )?;
+        self.rollback(&pending)?;
+        pending.preserve_copy()
     }
 
-    pub fn rollback_restart(&self, changes: &[ClientChange]) -> anyhow::Result<Option<PathBuf>> {
-        self.rollback(changes)?;
-        if self.recover_default || !self.owns_destination() {
-            return Ok(None);
-        }
-        // Once the gateway has run, new data may exist. Preserve it in a
-        // private sibling rather than deleting it or blocking a fresh retry.
-        let recovery = tempfile::Builder::new()
-            .prefix(".mixin-recovery-")
-            .tempdir_in(parent_for(&self.destination)?)?;
-        platform::restrict_owner_only_dir(recovery.path())?;
-        let path = recovery.path().join("state");
-        fs::rename(&self.destination, &path)?;
-        let _ = recovery.keep();
-        Ok(Some(path))
-    }
-
-    fn rollback(&self, changes: &[ClientChange]) -> anyhow::Result<()> {
+    fn rollback(&self, pending: &PendingSwitch) -> anyhow::Result<()> {
         let location = platform::mixin_location_file()?;
         if let Some(bytes) = &self.previous {
             platform::write_owner_only(&location, bytes)?;
         } else if location.try_exists()? {
-            fs::remove_file(location)?;
+            fs::remove_file(&location)?;
         }
+        let conflicts = pending.reconcile(&self.source)?;
         platform::load_mixin_location(self.recover_default)?;
-        let mut conflicts = Vec::new();
-        for change in changes.iter().rev() {
-            if !fs::read(&change.path).is_ok_and(|current| current == change.after)
-                || platform::write_atomic_if_changed(&change.path, &change.before).is_err()
-            {
-                conflicts.push(change.path.display().to_string());
-            }
+        let journal = location.with_extension("pending");
+        if !conflicts.is_empty() {
+            let archive = location.with_extension(format!("conflict-{}", self.transfer));
+            fs::rename(journal, &archive)?;
+            anyhow::bail!(
+                "client edits preserved: {conflicts:?}; review {}",
+                archive.display()
+            );
         }
-        ensure!(
-            conflicts.is_empty(),
-            "could not restore client settings: {}",
-            conflicts.join(", ")
-        );
+        fs::remove_file(journal)?;
         Ok(())
     }
 }

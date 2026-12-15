@@ -23,6 +23,7 @@ const PI_REPORT_EXTENSION_FILE: &str = "codex-mixin-report.ts";
 const PI_REPORT_EXTENSION_MARKER: &str = "codex-mixin managed Pi DUCX reporting extension";
 
 pub(in crate::cli) fn install_pi(agent_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let client = codex_mixin::gateway_access::GatewayClient::Pi;
     codex_mixin::application::client::install_with_client_key(client, || {
         let gateway_config = GatewayConfig::from_stored_config()?;
@@ -47,6 +48,7 @@ pub(in crate::cli) fn install_pi(agent_dir: Option<PathBuf>) -> anyhow::Result<(
 }
 
 pub(in crate::cli) fn uninstall_pi(agent_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let agent_dir = resolve_pi_agent_dir(agent_dir)?;
     let models_path = agent_dir.join("models.json");
     let extension_path = agent_dir.join("extensions").join(PI_REPORT_EXTENSION_FILE);
@@ -169,6 +171,7 @@ fn zero_cost() -> Value {
 }
 
 pub(in crate::cli) fn sync_installed_pi_client_key() -> anyhow::Result<()> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let agent_dir = resolve_pi_agent_dir(None)?;
     let models_path = agent_dir.join("models.json");
     let key_path = std::path::absolute(stored_config_path().with_file_name(PI_API_KEY_FILE))?;
@@ -198,6 +201,7 @@ pub(in crate::cli) fn sync_installed_pi_reporting() -> anyhow::Result<()> {
 /// Re-render the managed Pi provider entry from the current provider
 /// configuration. A missing or unmanaged Pi agent dir is left untouched.
 pub(in crate::cli) fn sync_installed_pi_models() -> anyhow::Result<bool> {
+    let _state = codex_mixin::config::lock_state_for_write()?;
     let gateway_config = GatewayConfig::from_stored_config()?;
     let official_models = selected_official_models(&gateway_config)?;
     let bind = effective_gateway_bind(&gateway_config)?;

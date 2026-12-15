@@ -98,6 +98,8 @@ codex-mixin config relocate /path/to/mixin
 
 优先级：`CODEX_GATEWAY_CONFIG`（文件）→ `CODEX_MIXIN_HOME`（绝对目录，可用于便携部署）→ 已保存目录 → `~/.codex-mixin`。两个环境变量只选择位置，不复制数据，持久迁移前请先取消设置。Linux 在 `$XDG_CONFIG_HOME/codex-mixin/state-home.json` 记录选择，未设置 XDG 时使用 `~/.config`。
 
+如果接入 Pi 或 OpenCode 时指定了自定义路径，迁移前请将 `PI_CODING_AGENT_DIR` 设为 Pi 的实际目录、`OPENCODE_CONFIG` 设为 OpenCode 的实际文件，或先断开自定义接入再迁移。迁移中断后，下次启动会按已保存的位置恢复客户端引用。若客户端文件被手动修改，先核对冲突文件再重试。
+
 回到默认目录时，先用 `config location --json` 查看 `offline`。若为 `false`，先将默认目录的原恢复副本移到安全位置，再运行 `codex-mixin config relocate --reset` 复制当前数据。若为 `true`，可重新接入原磁盘，或直接运行 `--reset` 启用默认目录中可读取的旧副本；旧副本不含迁移后在外置盘上发生的改动。
 
 ## 支持的 Agent

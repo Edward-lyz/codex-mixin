@@ -366,9 +366,14 @@ where
             ..
         })
     );
-    if let Err(error) = codex_mixin::platform::load_mixin_location(allow_offline) {
-        exit_with_command_error(error, false, true, json_errors);
-    }
+    tokio::task::spawn_blocking(move || {
+        codex_mixin::application::location::load_location(allow_offline)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result)
+    .map(|notice| notice.inspect(|message| eprintln!("warning: {message}")))
+    .unwrap_or_else(|error| exit_with_command_error(error, false, true, json_errors));
     let ducx_auth_carrier = matches!(&cli.command, Some(Command::DucxAuthCarrier));
     // The PostToolUse report hook runs after every tool call, so it skips the
     // startup log line and the Codex config migration.

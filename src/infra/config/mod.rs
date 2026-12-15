@@ -43,9 +43,10 @@ pub use storage::{
     ensure_compaction_secret, ensure_gateway_api_key, ensure_gateway_client_key,
     ensure_gateway_client_key_at_path, export_stored_config, gateway_client_key_exists,
     gateway_client_key_exists_at_path, import_stored_config, load_stored_config,
-    load_stored_config_from_path, load_stored_config_read_only, mutate_stored_config,
-    mutate_stored_config_at_path, revoke_gateway_client_key, revoke_gateway_client_key_at_path,
-    save_stored_config, save_stored_config_to_path, stored_config_path,
+    load_stored_config_from_path, load_stored_config_read_only, lock_state_for_write,
+    mutate_stored_config, mutate_stored_config_at_path, revoke_gateway_client_key,
+    revoke_gateway_client_key_at_path, save_stored_config, save_stored_config_to_path,
+    stored_config_path,
 };
 
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
