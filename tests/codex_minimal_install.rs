@@ -11,8 +11,14 @@ async fn install_needs_only_config() {
     for (mode, recovery) in ["--custom-only", "--codex-oauth-proxy"]
         .into_iter()
         .flat_map(|mode| {
-            ["normal", "missing-config", "missing-home", "auth-conflict"]
-                .map(|recovery| (mode, recovery))
+            [
+                "normal",
+                "legacy",
+                "missing-config",
+                "missing-home",
+                "auth-conflict",
+            ]
+            .map(|recovery| (mode, recovery))
         })
     {
         let directory = tempfile::tempdir().unwrap();
@@ -20,7 +26,11 @@ async fn install_needs_only_config() {
         let home = root.join("codex");
         fs::create_dir_all(&home).unwrap();
         let config = home.join("config.toml");
-        let original = "# User settings\npersonality = 'precise'\nopenai_base_url = 'https://original.example/v1'\n[model_providers.existing]\nbase_url = 'https://example.test'\n";
+        let original = if recovery == "normal" {
+            "personality = 'precise'\nmodel_providers = { existing = { name = 'mine', base_url = 'https://example.test' } }\n"
+        } else {
+            "# User settings\npersonality = 'precise'\nopenai_base_url = 'https://original.example/v1'\n[model_providers.existing]\nbase_url = 'https://example.test'\n"
+        };
         fs::write(&config, original).unwrap();
         let original_auth = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"original-fixture-key"}"#;
         fs::write(home.join("auth.json"), original_auth).unwrap();
@@ -54,6 +64,39 @@ async fn install_needs_only_config() {
             },
         )
         .unwrap();
+        if recovery == "normal" {
+            let conflict = "[model_providers.openai]\nbase_url = 'https://example.test'\n";
+            fs::write(&config, conflict).unwrap();
+            let rejected = common::tokio_cli(root)
+                .args(["--no-tui", "connect", "codex", mode, "--set-default"])
+                .env("CODEX_CLI_PATH", &unavailable_cli)
+                .output()
+                .await
+                .unwrap();
+            assert!(!rejected.status.success(), "reserved override was accepted");
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("model_providers.openai"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), conflict);
+            assert_eq!(fs::read_to_string(&catalog_path).unwrap(), original_catalog);
+            assert_eq!(
+                fs::read_to_string(home.join("auth.json")).unwrap(),
+                original_auth
+            );
+            fs::write(&config, original).unwrap();
+        }
+        if recovery == "legacy" {
+            let headers = "http_headers = { user = 'keep' }\n";
+            fs::write(
+                home.join("config.toml.codex-mixin.backup"),
+                format!("{original}[model_providers.openai]\n{headers}"),
+            )
+            .unwrap();
+            fs::write(&config, format!(
+                "# codex-mixin managed config.\nmodel_catalog_json = 'model-catalogs/mixin-models.json'\n\
+                {original}[model_providers.openai]\n{headers}name = 'OpenAI'\nbase_url = 'http://127.0.0.1:8787/v1'\n\
+                wire_api = 'responses'\nrequires_openai_auth = true\nsupports_websockets = true\n"
+            )).unwrap();
+            fs::remove_file(&catalog_path).unwrap();
+        }
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             common::tokio_cli(root)
@@ -94,6 +137,13 @@ async fn install_needs_only_config() {
             Some("https://example.test")
         );
         assert_eq!(document["model"].as_str(), Some("test-model-static"));
+        if recovery == "legacy" {
+            assert!(document["model_providers"].get("openai").is_none());
+            assert_eq!(
+                document["model_providers"]["openai-custom"]["http_headers"]["user"].as_str(),
+                Some("keep")
+            );
+        }
         if mode == "--codex-oauth-proxy" {
             assert_eq!(document["model_provider"].as_str(), Some("openai"));
             assert_eq!(

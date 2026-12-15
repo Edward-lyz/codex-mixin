@@ -9,7 +9,7 @@ pub(crate) mod titles;
 pub const MANAGED_MARKER: &str = "codex-mixin managed config";
 pub const MANAGED_HEADER: &str = "# codex-mixin managed config. Run `codex-mixin uninstall-codex` to reset to the official OpenAI config.";
 /// Matches the current and older header lines so a re-serialized file keeps one.
-const MANAGED_HEADER_PREFIX: &str = "# codex-mixin managed config.";
+pub const MANAGED_HEADER_PREFIX: &str = "# codex-mixin managed config.";
 pub const CUSTOM_ONLY_PROVIDER: &str = "codex-mixin-custom";
 const CODING_DETAIL_MODE: &str = "STEPS_COMMANDS";
 /// Older custom-only installs reused the reserved `amazon-bedrock` provider id.
@@ -50,8 +50,28 @@ fn document_has_managed_structure(document: &DocumentMut) -> bool {
     };
     document
         .get("model_providers")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .is_some_and(|providers| providers.contains_key(provider_table))
+}
+
+// Built-in OpenAI permits catalog routing, not an alternative inference
+// provider. Codex checks this even when a different provider is selected.
+fn validate_provider_overrides(document: &DocumentMut) -> anyhow::Result<()> {
+    let Some(providers) = document.get("model_providers") else {
+        return Ok(());
+    };
+    let providers = providers
+        .as_table_like()
+        .ok_or_else(|| anyhow::anyhow!("model_providers must be a TOML table"))?;
+    if let Some(openai) = providers.get("openai") {
+        anyhow::ensure!(
+            openai.as_table_like().is_some_and(|table| table
+                .iter()
+                .all(|(key, value)| { key == "model_catalog_url" && value.as_str().is_some() })),
+            "model_providers.openai overrides a reserved Codex provider; rename the custom provider and update its references, or use top-level openai_base_url"
+        );
+    }
+    Ok(())
 }
 
 pub fn serialize(document: &DocumentMut) -> String {
@@ -82,10 +102,10 @@ pub fn upsert(
     client_key: Option<&str>,
     codex_oauth_proxy: bool,
 ) -> anyhow::Result<()> {
+    validate_provider_overrides(document)?;
     let provider_id = provider_id(codex_oauth_proxy);
     if codex_oauth_proxy {
-        // Desktop suggestions require the built-in OpenAI identity. Codex
-        // ignores model_providers.openai; its supported endpoint override is here.
+        // Keep the built-in identity for Desktop suggestions.
         document["openai_base_url"] = value(base_url);
     }
     if !codex_oauth_proxy {
@@ -109,10 +129,19 @@ pub fn upsert(
     if let Some(model) = default_model {
         document["model"] = value(model);
     }
-    if !document.get("model_providers").is_some_and(Item::is_table) {
-        document["model_providers"] = Item::Table(Table::new());
+    let providers = document
+        .entry("model_providers")
+        .or_insert(Item::Table(Table::new()));
+    // Normalize inline syntax without losing existing providers. Managed
+    // entries are regular tables so key rotation and catalog sync can edit them.
+    if providers.is_inline_table() {
+        *providers = Item::Table(
+            std::mem::take(providers)
+                .into_table()
+                .map_err(|_| anyhow::anyhow!("invalid model_providers table"))?,
+        );
     }
-    let providers = document["model_providers"]
+    let providers = providers
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("model_providers must be a TOML table"))?;
     // Remove only the managed provider ids we own. The legacy custom-only id
@@ -170,9 +199,9 @@ pub fn sync_client_key(config_path: &Path, client_key: &str) -> anyhow::Result<(
     let provider_id = managed_provider_id(&document)?.to_owned();
     let provider = document
         .get_mut("model_providers")
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
         .and_then(|providers| providers.get_mut(&provider_id))
-        .and_then(Item::as_table_mut)
+        .and_then(Item::as_table_like_mut)
         .ok_or_else(|| anyhow::anyhow!("managed Codex provider table is missing"))?;
     set_client_key_header(provider, client_key)?;
     let mut serialized = document.to_string();
@@ -185,6 +214,7 @@ pub fn sync_client_key(config_path: &Path, client_key: &str) -> anyhow::Result<(
 
 /// Return the Mixin-owned table id, which is inactive with built-in OpenAI.
 pub fn managed_provider_id(document: &DocumentMut) -> anyhow::Result<&str> {
+    validate_provider_overrides(document)?;
     if let Some(provider_id) = document.get("model_provider").and_then(Item::as_str) {
         if provider_id == self::provider_id(true) && document_has_managed_structure(document) {
             return Ok(crate::CODEX_MIXIN_PROVIDER);
@@ -197,7 +227,9 @@ pub fn managed_provider_id(document: &DocumentMut) -> anyhow::Result<&str> {
         }
         anyhow::bail!("unsupported managed Codex provider: {provider_id}");
     }
-    let providers = document.get("model_providers").and_then(Item::as_table);
+    let providers = document
+        .get("model_providers")
+        .and_then(Item::as_table_like);
     for candidate in [
         CUSTOM_ONLY_PROVIDER,
         LEGACY_CUSTOM_ONLY_PROVIDER,
@@ -210,7 +242,10 @@ pub fn managed_provider_id(document: &DocumentMut) -> anyhow::Result<&str> {
     anyhow::bail!("managed Codex config has no supported provider table")
 }
 
-fn set_client_key_header(provider: &mut Table, client_key: &str) -> anyhow::Result<()> {
+fn set_client_key_header(
+    provider: &mut dyn toml_edit::TableLike,
+    client_key: &str,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         !client_key.trim().is_empty(),
         "Codex client key must not be empty"
