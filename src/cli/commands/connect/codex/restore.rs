@@ -324,15 +324,31 @@ pub(super) fn legacy_openai_proxy(
     let previous = original
         .get("model_providers")
         .and_then(|p| p.get("openai"));
-    // The original writer reused the user's table. Never drop a new or
-    // edited key just because the five Mixin fields still match.
+    // The old writer set five fields and removed env_key. All other user
+    // fields must agree both ways so a deleted field cannot reappear.
+    const WRITTEN: &[&str] = &[
+        "name",
+        "wire_api",
+        "requires_openai_auth",
+        "supports_websockets",
+        "base_url",
+    ];
+    if let Some(original) = previous {
+        let Some(fields) = original.as_table_like() else {
+            return Ok(None);
+        };
+        ensure!(
+            !fields.iter().any(|(key, _)| key != "env_key"
+                && !WRITTEN.contains(&key)
+                && !table.contains_key(key)),
+            "legacy model_providers.openai differs from its backup; reconcile removed fields before reconnecting"
+        );
+    }
     for (key, item) in table {
-        if !matches!(
-            key,
-            "name" | "wire_api" | "requires_openai_auth" | "supports_websockets" | "base_url"
-        ) && !previous
-            .and_then(|p| p.get(key))
-            .is_some_and(|v| v.to_string() == item.to_string())
+        if !WRITTEN.contains(&key)
+            && !previous
+                .and_then(|p| p.get(key))
+                .is_some_and(|v| v.to_string() == item.to_string())
         {
             return Ok(None);
         }

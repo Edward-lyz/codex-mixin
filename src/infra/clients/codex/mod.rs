@@ -64,12 +64,48 @@ fn validate_provider_overrides(document: &DocumentMut) -> anyhow::Result<()> {
         .as_table_like()
         .ok_or_else(|| anyhow::anyhow!("model_providers must be a TOML table"))?;
     if let Some(openai) = providers.get("openai") {
-        anyhow::ensure!(
-            openai.as_table_like().is_some_and(|table| table
-                .iter()
-                .all(|(key, value)| { key == "model_catalog_url" && value.as_str().is_some() })),
-            "model_providers.openai overrides a reserved Codex provider; rename the custom provider and update its references, or use top-level openai_base_url"
-        );
+        let table = openai
+            .as_table_like()
+            .ok_or_else(|| anyhow::anyhow!("model_providers.openai must be a TOML table"))?;
+        // Match Codex 0.177.4's ModelProviderInfo::default() comparison:
+        // explicitly spelling a default is not an override.
+        for (key, value) in table.iter() {
+            let default = match key {
+                "name" => value.as_str() == Some(""),
+                "wire_api" => value.as_str() == Some("responses"),
+                "requires_openai_auth"
+                | "supports_websockets"
+                | "supports_standalone_web_search" => value.as_bool() == Some(false),
+                "model_catalog_url" => {
+                    // Mirror codex-http-client's first-party host rules even
+                    // when no native CLI is available to validate credentials.
+                    let uri = value
+                        .as_str()
+                        .and_then(|s| s.parse::<axum::http::Uri>().ok());
+                    anyhow::ensure!(
+                        uri.is_some_and(|uri| {
+                            uri.scheme_str() == Some("https")
+                                && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+                                && uri.host().is_some_and(|host| {
+                                    let host = host.to_ascii_lowercase();
+                                    matches!(
+                                        host.as_str(),
+                                        "chatgpt.com" | "chat.openai.com" | "chatgpt-staging.com"
+                                    ) || host.ends_with(".chatgpt.com")
+                                        || host.ends_with(".chatgpt-staging.com")
+                                })
+                        }),
+                        "model_providers.openai.model_catalog_url must use an allowed HTTPS ChatGPT host"
+                    );
+                    continue;
+                }
+                _ => false,
+            };
+            anyhow::ensure!(
+                default,
+                "model_providers.openai overrides a reserved Codex provider; rename the custom provider and update its references, or use top-level openai_base_url"
+            );
+        }
     }
     Ok(())
 }
