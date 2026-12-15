@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 180" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="requests" x2="0" y2="1">
+      <stop stop-color="#337cf8" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#337cf8" stop-opacity=".02"/>
+    </linearGradient>
+    <linearGradient id="hits" x2="0" y2="1">
+      <stop stop-color="#17ad87" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#17ad87" stop-opacity=".04"/>
+    </linearGradient>
+  </defs>
+  <g stroke-width="2" stroke-linejoin="round">
+    <path stroke="#337cf8" fill="url(#requests)" vector-effect="non-scaling-stroke"
+      d="M0 125 10 125 30 112 50 128 70 88 90 119 110 110 130 123 150 85 170 107 190 61 210 98 230 107 250 90 270 119 290 72 310 83 330 39 350 76 370 96 390 110 410 56 430 101 450 80 470 74 490 43 510 89 530 61 550 22 570 57 590 14 600 14V182H0"/>
+    <path stroke="#17ad87" fill="url(#hits)" vector-effect="non-scaling-stroke"
+      d="M0 150 10 150 30 135 50 149 70 126 90 138 110 130 130 151 150 122 170 145 190 110 210 134 230 131 250 112 270 142 290 109 310 122 330 91 350 121 370 135 390 138 410 87 430 127 450 111 470 108 490 76 510 122 530 90 550 59 570 84 590 46 600 46V182H0"/>
+    <path stroke="#ef5755" fill="none" vector-effect="non-scaling-stroke"
+      d="M0 178H90L110 174 130 178H190L210 166 230 178H330L350 173 370 178H450L470 175 490 178H510L530 164 550 178H600"/>
+  </g>
+</svg>

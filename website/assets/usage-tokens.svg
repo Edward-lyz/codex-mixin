@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 180" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="tokens" gradientUnits="userSpaceOnUse" x2="0" y2="180">
+      <stop stop-color="#1664ec"/>
+      <stop offset="1" stop-color="#95bfff"/>
+    </linearGradient>
+  </defs>
+  <path stroke="url(#tokens)" stroke-width="14"
+    d="M10 128V180M30 115V180M50 134V180M70 90V180M90 117V180M110 114V180M130 121V180M150 78V180M170 119V180M190 65V180M210 110V180M230 115V180M250 99V180M270 130V180M290 85V180M310 76V180M330 30V180M350 71V180M370 95V180M390 118V180M410 40V180M430 108V180M450 76V180M470 80V180M490 36V180M510 110V180M530 71V180M550 10V180M570 76V180M590 22V180"/>
+</svg>
