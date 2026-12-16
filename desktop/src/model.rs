@@ -572,6 +572,8 @@ pub struct NativePluginPlan {
     #[serde(default)]
     pub required_upstream_origins: Vec<String>,
     #[serde(default)]
+    pub recommended_grants: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub added: Vec<NativePlanScope>,
     #[serde(default)]
     pub retained: Vec<NativePlanScope>,

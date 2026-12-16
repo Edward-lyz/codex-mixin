@@ -1,6 +1,6 @@
 //! Discovery and management for plugins exposed by the CLI.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -112,8 +112,23 @@ fn show_plan(
         format!("--approve-plan={}", plan.plan_digest),
     ];
     let choices = Rc::new(RefCell::new(BTreeSet::new()));
+    // Updates retain the previous grants. Expanding them requires a new choice.
+    let use_login = Rc::new(Cell::new(!update));
+    let expanded = Rc::new(Cell::new(false));
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let permission = &plan.permissions;
+        // Only preselect a single, visible sign-in origin. For any other
+        // combination, show the individual choices instead.
+        let login = match plan
+            .recommended_grants
+            .get("grant-auth-origin")
+            .map(Vec::as_slice)
+        {
+            Some([origin]) => Some(origin),
+            _ => None,
+        };
+        let recommended = login.is_some() && use_login.get();
+        let show_details = login.is_none() || expanded.get();
         let mut args = args.clone();
         let mut body = v_flex()
             .id("plugin-approval-scroll")
@@ -123,6 +138,41 @@ fn show_plan(
             .child(format!("{} · {}", plan.id, plan.version))
             .child(plan.source.clone())
             .child(tr!("plugins.host_permissions"));
+        if let Some(origin) = login {
+            let use_login = use_login.clone();
+            let expanded = expanded.clone();
+            body = body
+                .child(
+                    Checkbox::new("plugin-browser-session")
+                        .label(tr!("plugins.browser_session", origin = origin))
+                        .checked(recommended)
+                        .on_change(move |checked, window, _| {
+                            use_login.set(*checked);
+                            window.refresh();
+                        }),
+                )
+                .child(tr!("plugins.browser_session_hint"))
+                .children(
+                    plan.required_upstream_origins
+                        .iter()
+                        .map(|origin| tr!("plugins.required_upstream", origin = origin)),
+                )
+                .child(
+                    Button::new("plugin-permission-details")
+                        .small()
+                        .ghost()
+                        .icon(if show_details {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(t!("plugins.permission_details"))
+                        .on_click(move |_, window, _| {
+                            expanded.set(!show_details);
+                            window.refresh();
+                        }),
+                );
+        }
         let grants = plan
             .requires
             .iter()
@@ -149,16 +199,27 @@ fn show_plan(
                 keys.iter()
                     .map(move |key| ("grant-credential", format!("{method}:{key}"), false))
             }));
-        body = body.children(grants.map(|(flag, value, required)| {
-            if required {
+        // Only use flags and values from the declared permissions. The summary
+        // and the expanded checkboxes submit the same set on confirmation.
+        for (flag, value, required) in grants {
+            let grouped = recommended
+                && plan
+                    .recommended_grants
+                    .get(flag)
+                    .is_some_and(|values| values.contains(&value));
+            if required || grouped {
                 args.push(format!("--{flag}={value}"));
             }
-            plan_checkbox(flag, value, required, &choices)
-        }));
-        body = body
-            .child(serde_json::to_string_pretty(permission).unwrap_or_default())
-            .child(tr!("plugins.plan_artifact"))
-            .child(serde_json::to_string_pretty(&plan.artifact).unwrap_or_default());
+            if show_details {
+                body = body.child(plan_checkbox(flag, value, required || grouped, &choices));
+            }
+        }
+        if show_details {
+            body = body
+                .child(serde_json::to_string_pretty(permission).unwrap_or_default())
+                .child(tr!("plugins.plan_artifact"))
+                .child(serde_json::to_string_pretty(&plan.artifact).unwrap_or_default());
+        }
         for (title, scopes, removed) in [
             (tr!("plugins.scopes_added"), &plan.added, false),
             (tr!("plugins.scopes_retained"), &plan.retained, false),

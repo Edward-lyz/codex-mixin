@@ -71,6 +71,7 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
     let previous = state.plugins.get(&manifest.id);
     let plan = candidate.inspect(staging.path(), previous).await?;
     let mut required_upstream_origins = Vec::new();
+    let mut recommended_grants = json!({});
     if manifest.schema_version == 2 {
         let mut required = BTreeSet::new();
         if let Some(provider) = &manifest.capabilities.provider {
@@ -99,6 +100,76 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
             &manifest.permissions.auth_origins,
             &credential_specs(&manifest.permissions),
         )?;
+
+        // A regional login is one choice, not every declared origin and secret.
+        // Match the provider's site exactly; declaration order is not a region.
+        let permissions = &manifest.permissions;
+        if let Some(provider) = &manifest.capabilities.provider
+            && provider.supports_auth_login
+            && let Some(purpose) = &provider.credential_purpose
+            && let Some(site) = provider.website_url.as_deref()
+            && let Ok(site) = negotiation::origin(site, false)
+            && let Some(login) = permissions.auth_origins.iter().find(|s| {
+                negotiation::origin(s, true).is_ok_and(|origin| origin == site)
+            })
+            && manifest.ui.actions.iter().any(|action| {
+                action.primary && matches!(negotiation::auth_binding(action),
+                    Ok(Some(negotiation::AuthBinding::AuthBrowser { purpose: key, .. })) if &key == purpose)
+            })
+            && negotiation::credential_key(
+                manifest,
+                purpose,
+                &super::effective_settings(manifest, &BTreeMap::new()),
+            ).is_ok()
+        {
+            let refresh = manifest.ui.actions.iter().any(|action| {
+                matches!(negotiation::auth_binding(action),
+                    Ok(Some(negotiation::AuthBinding::AuthRefresh { purpose: key })) if &key == purpose)
+            });
+            // Bound login, renewal and sync actions run in the host and do not
+            // need permission to dispatch a general action to the plugin.
+            let grants = manifest
+                .optional
+                .iter()
+                .filter(|cap| match cap.as_str() {
+                    "auth.browser@1" => true,
+                    "auth.refresh@1" => refresh,
+                    "ui.view@1" => !manifest.ui.slots.is_empty(),
+                    "ui.action@1" => manifest.ui.actions.iter().any(|a| a.binding.is_none()),
+                    _ => false,
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let upstream = permissions.upstream_origins.iter()
+                .find(|s| negotiation::origin(s, true).is_ok_and(|origin| origin == site))
+                .filter(|s| !required_upstream_origins.contains(s))
+                .cloned().into_iter().collect::<Vec<_>>();
+            let credentials = permissions.credentials.iter()
+                .filter(|(method, keys)| keys.contains(purpose) && match method.as_str() {
+                    "auth.complete" | "provider.prepare_request" | "provider.list_models" => true,
+                    "auth.refresh" => refresh,
+                    "provider.fetch_quota" => provider.supports_quota,
+                    _ => false,
+                })
+                .map(|(method, _)| format!("{method}:{purpose}"))
+                .collect::<Vec<_>>();
+            // Only present a usable combination. This is still a dry run: the
+            // install path requires both the digest and the user's explicit flags.
+            if negotiation::offer(
+                manifest,
+                &[manifest.requires.as_slice(), &grants].concat(),
+                &[required_upstream_origins.as_slice(), &upstream].concat(),
+                std::slice::from_ref(login),
+                &credentials,
+            ).is_ok() {
+                recommended_grants = json!({
+                    "grant": grants,
+                    "grant-origin": upstream,
+                    "grant-auth-origin": [login],
+                    "grant-credential": credentials,
+                });
+            }
+        }
     }
     let old_scopes = candidate.reusable_receipt(previous).map(|old| &old.scopes);
     let retained = plan
@@ -147,6 +218,7 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
         "optional": manifest.optional,
         "permissions": manifest.permissions,
         "required_upstream_origins": required_upstream_origins,
+        "recommended_grants": recommended_grants,
         "declarative": manifest.declarative,
         "previous_permissions": candidate.reusable_receipt(previous)
             .map(|old| &old.authorization["permissions"]),

@@ -30,7 +30,11 @@ Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `a
 
 诊断命令：`interface --json` 的 `plugin_platform` 是宿主实现清单；`plugin status --json` 看每个包的有效能力、未启用原因、修订和观察事件丢弃计数；`plugin logs ID --json` 是有界的宿主生命周期记录。`plugin plan --update ID --json` 预览变更，`plugin update ID` 更新同源包。新增授权通过更新命令确认。`--grant-origin` 批准上游，`--grant-auth-origin` 独立批准浏览器授权来源，`--grant-credential '方法:键'` 按方法批准凭据。
 
-`plugin plan ID --json` 和更新预览的 `required_upstream_origins` 列出必需上游：服务商 `base_url` 和定时任务 `fetch_json` 对应的来源。按协议、主机和有效端口去重，沿用 `permissions.upstream_origins` 中的声明原文。桌面端和 Web 预选这些地址，确认后逐项传入 `--grant-origin`。其他上游、浏览器登录来源和凭据权限分开选择。
+`plugin plan ID --json` 和更新预览的 `required_upstream_origins` 列出必需上游：服务商 `base_url` 和定时任务 `fetch_json` 对应的来源。按协议、主机和有效端口去重，沿用 `permissions.upstream_origins` 中的声明原文。桌面端和 Web 预选这些地址，确认后逐项传入 `--grant-origin`。
+
+`recommended_grants` 是只读的浏览器登录建议，按 `grant`、`grant-origin`、`grant-auth-origin`、`grant-credential` 分组，叠加在必需权限上。宿主将服务商 `website_url` 与声明的登录来源精确匹配，并用主登录动作的 `auth_browser` 绑定和 `credential_purpose` 选择会话。仅推荐该会话在登录、续期、请求、模型同步和额度查询中声明的权限，不附带其他凭据或自定义动作的凭据。无匹配组合时返回 `{}`。
+
+桌面端新装时预选这组权限，可取消或展开「权限明细与其他选项」。更新时沿用同源授权，新增登录权限需主动勾选。确认后桌面端才提交 `--approve-plan` 和对应授权参数。CLI 安装不会自动应用建议。
 
 **在一个包内组合规则、指标、后台算法和展示**：见[可组合扩展](plugin-extensions.md)。扩展复用 API 1.0，额外要求 `extensions.plan@1`、内容摘要和逐项范围批准。
 

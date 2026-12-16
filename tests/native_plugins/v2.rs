@@ -254,6 +254,104 @@ async fn plan_identifies_only_the_upstream_origins_needed_for_install() {
 }
 
 #[tokio::test]
+async fn plan_recommends_one_complete_browser_session_for_the_default_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let session = "session_{region}";
+    let site = "https://account.example.test";
+    let other = "https://other.example.test";
+    let api = "https://api.example.test";
+    let mut m = manifest("login-fixture");
+    m["kinds"] = json!(["provider"]);
+    m["capabilities"] = json!({"provider":{
+        "provider_id":"fixture", "display_name":"Fixture", "base_url":api,
+        "supports_auth_login":true, "supports_quota":true, "credential_purpose":session,
+        "website_url":"https://ACCOUNT.example.test:443/profile"
+    }});
+    m["requires"] = json!(["provider.http@1", "provider.selected_credential@1"]);
+    m["optional"] = json!([
+        "auth.browser@1",
+        "auth.refresh@1",
+        "ui.view@1",
+        "unknown.future@1"
+    ]);
+    m["settings_schema"] = json!([
+        {"key":"region","label":"Region","kind":"select","default":"home",
+         "options":[{"value":"home","label":"Home"},{"value":"away","label":"Away"}]},
+        {"key":"session_home","label":"Home session","kind":"secret"},
+        {"key":"session_away","label":"Away session","kind":"secret"},
+        {"key":"api_key","label":"Key","kind":"secret"}
+    ]);
+    m["ui"]["actions"] = json!([
+        {"id":"sign-in","label":"Sign in","primary":true,
+         "binding":{"kind":"auth_browser","purpose":session,"post_sync_models":true}},
+        {"id":"renew","label":"Renew","binding":{"kind":"auth_refresh","purpose":session}},
+        {"id":"custom","label":"Custom"}
+    ]);
+    m["permissions"] = json!({
+        "secrets":"own_namespace", "upstream_origins":[other, api, site], "auth_origins":[other, site],
+        "credentials":{"auth.complete":[session], "auth.refresh":[session],
+            "provider.prepare_request":["api_key",session], "provider.list_models":["api_key",session],
+            "provider.fetch_quota":[session],"action.run/custom":[session]}
+    });
+    write(&dir, "mixin-plugin.json", &m);
+    fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
+
+    let plan = run_cli_json(root, &["plugin", "plan", path, "--json"], &[]).await;
+    assert_eq!(plan["executed"], false);
+    let recommended = &plan["recommended_grants"];
+    assert_eq!(recommended["grant-auth-origin"], json!([site]));
+    let mut args = vec![
+        "plugin",
+        "install",
+        path,
+        "--json",
+        "--approve-plan",
+        plan["plan_digest"].as_str().unwrap(),
+    ];
+    for (flag, values) in [
+        ("--grant", &plan["requires"]),
+        ("--grant-origin", &plan["required_upstream_origins"]),
+        ("--grant", &recommended["grant"]),
+        ("--grant-origin", &recommended["grant-origin"]),
+        ("--grant-credential", &recommended["grant-credential"]),
+    ] {
+        for value in values.as_array().unwrap() {
+            args.extend([flag, value.as_str().unwrap()]);
+        }
+    }
+    rejected(root, &args, "browser auth requires --grant-auth-origin").await;
+    args.extend([
+        "--grant-auth-origin",
+        recommended["grant-auth-origin"][0].as_str().unwrap(),
+    ]);
+    let installed = run_cli_json(root, &args, &[]).await;
+    let activation = &installed["activation"];
+    assert_eq!(activation["auth_origins"], json!([site]));
+    assert_eq!(activation["upstream_origins"], json!([site, api]));
+    assert_eq!(
+        activation["credentials"],
+        json!({
+            "auth.complete":[session], "auth.refresh":[session], "provider.prepare_request":[session],
+            "provider.list_models":[session], "provider.fetch_quota":[session]
+        })
+    );
+    assert_eq!(
+        activation["accepted"],
+        json!([
+            "auth.browser@1",
+            "auth.refresh@1",
+            "provider.http@1",
+            "provider.selected_credential@1",
+            "ui.view@1"
+        ])
+    );
+}
+
+#[tokio::test]
 async fn provider_replays_pristine_body_after_401() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

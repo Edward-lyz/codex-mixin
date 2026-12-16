@@ -101,6 +101,15 @@ plugins.review_update:
 plugins.host_permissions:
   en: "Host permissions"
   zh-CN: "宿主权限"
+plugins.browser_session:
+  en: "Browser sign-in: %{origin} (recommended)"
+  zh-CN: "浏览器登录：%{origin}（推荐）"
+plugins.browser_session_hint:
+  en: "After installation, sign in from the plugin details. The plugin can use your session for requests, model sync, quota checks and renewal as listed below."
+  zh-CN: "安装后在插件详情中登录。插件可按下方授权使用登录会话发送请求、同步模型、查询额度和自动续期。"
+plugins.permission_details:
+  en: "Permission details and other options"
+  zh-CN: "权限明细与其他选项"
 plugins.required_upstream:
   en: "Required upstream: %{origin}"
   zh-CN: "必需上游：%{origin}"
