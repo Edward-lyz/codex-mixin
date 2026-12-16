@@ -3749,7 +3749,10 @@ function reviewNativePlugin(source, update, chooseSource = false) {
       const choice = (flag, key, required) => {
         const check = h("input", { type: "checkbox", checked: required, disabled: required });
         choices.push({ flag, key, check });
-        return h("label", { class: "plugin-filter-check" }, check, key);
+        let label = key;
+        if (flag === "grant_origin") label = required ? t("必需上游：{0}", key) : t("可选上游：{0}", key);
+        if (flag === "grant_auth_origin") label = t("浏览器登录：{0}", key);
+        return h("label", { class: "plugin-filter-check" }, check, label);
       };
       const scopeGroup = (key, label) => {
         if (!plan[key]?.length) return null;
@@ -3766,15 +3769,16 @@ function reviewNativePlugin(source, update, chooseSource = false) {
         h("details", {}, h("summary", { text: t("插件包与来源") }),
           h("pre", { class: "output", text: JSON.stringify(plan.artifact, null, 2) })),
         h("h3", { text: t("宿主权限") }),
-        h("pre", { class: "output", text: JSON.stringify(permissions, null, 2) }),
         ...[
           ...(plan.requires || []).map((capability) => choice("grant", capability, true)),
           ...(plan.optional || []).map((capability) => choice("grant", capability, false)),
-          ...(permissions.upstream_origins || []).map((origin) => choice("grant_origin", origin, false)),
+          ...(permissions.upstream_origins || []).map((origin) =>
+            choice("grant_origin", origin, plan.required_upstream_origins?.includes(origin) ?? false)),
           ...(permissions.auth_origins || []).map((origin) => choice("grant_auth_origin", origin, false)),
           ...Object.entries(permissions.credentials || {}).flatMap(([method, keys]) =>
             keys.map((key) => choice("grant_credential", `${method}:${key}`, false))),
         ],
+        h("pre", { class: "output", text: JSON.stringify(permissions, null, 2) }),
         ...[
           scopeGroup("added", "新增范围"),
           scopeGroup("retained", "保留范围"),
@@ -3873,7 +3877,7 @@ function nativePluginCard(plugin, entry) {
   h("div", { class: "plugin-metadata" }, pluginView.tab === "installed" && installed
     ? h("span", { class: `badge plugin-chip${installed.enabled ? " badge-ok" : ""}`, text: installed.enabled ? t("已启用") : t("已停用") }) : null,
     (plugin.kinds || []).map((kind) => h("span", { class: "badge plugin-chip", text: t(PLUGIN_KINDS[kind] || kind) })),
-    h("span", { class: "mono", text: plugin.version })), inline);
+    h("span", { class: "mono", text: installed?.version ?? plugin.negotiated?.version ?? plugin.version })), inline);
 }
 
 function nativePluginHealth(records) {
@@ -4055,7 +4059,7 @@ function nativeSlot(slot, providerId, modelId) {
   const target = modelId ? { provider_id: providerId, model_id: modelId } : null;
   const show = () => {
     const plugins = (pluginView.status.data?.plugins || []).filter((plugin) =>
-      plugin.enabled && plugin.manifest?.ui?.slots?.includes(slot)
+      plugin.enabled && !plugin.unavailable_optional?.["ui.view@1"] && plugin.manifest?.ui?.slots?.includes(slot)
       && (!providerId || plugin.manifest.schema_version === 2));
     host.hidden = !plugins.length;
     const load = async (parent) => {
@@ -4216,7 +4220,7 @@ async function loadNativePluginConfig(detail, settings) {
 
 async function loadNativePluginView(detail) {
   const target = $(".plugin-detail-view", detail.root);
-  if (!target) return;
+  if (!target || detail.installed?.unavailable_optional?.["ui.view@1"]) return;
   const request = detail.viewRequest = (detail.viewRequest || 0) + 1;
   target.replaceChildren(pluginSkeleton(1));
   try {
@@ -4318,7 +4322,9 @@ function renderNativePluginDetail(detail) {
   const settings = manifest?.settings_schema?.length ? h("details", { class: "plugin-settings", open: detail.configure },
     h("summary", { text: t("配置") }), h("div", { class: "plugin-config-content" })) : null;
   const runtime = plugin.runtime === "declarative" ? t("声明式（零子进程）") : "Node.js · stdio";
-  const metadata = [[t("版本"), listing?.version || plugin.version], [t("已安装版本"), installed?.version || listing?.installed_version], [t("运行时"), runtime],
+  const availableVersion = listing?.negotiated?.version ?? listing?.version;
+  const metadata = [[installed ? t("已安装版本") : t("版本"), installed?.version ?? availableVersion],
+    [t("市场版本"), installed && installed.version !== availableVersion ? availableVersion : null], [t("运行时"), runtime],
     [t("插件类型"), (plugin.kinds || []).map((kind) => t(PLUGIN_KINDS[kind] || kind)).join(" · ")]];
   const homepage = manifest?.homepage || listing?.homepage;
   if (homepage && /^https?:\/\//i.test(homepage)) {

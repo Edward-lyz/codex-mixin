@@ -91,7 +91,7 @@ struct PluginDetail {
     page: Entity<PluginsPage>,
     id: String,
     market: Option<crate::model::NativeMarketEntry>,
-    installed_signature: Option<(String, bool)>,
+    installed_signature: Option<(String, bool, u64)>,
     config_loading: bool,
     config_error: Option<SharedString>,
     settings: Vec<SettingDraft>,
@@ -187,9 +187,13 @@ impl PluginDetail {
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let installed = self.installed(cx).cloned();
-        let signature = installed
-            .as_ref()
-            .map(|plugin| (plugin.version.clone(), plugin.enabled));
+        let signature = installed.as_ref().map(|plugin| {
+            (
+                plugin.version.clone(),
+                plugin.enabled,
+                plugin.installed_at_ms,
+            )
+        });
         if self.installed_signature == signature {
             return;
         }
@@ -465,7 +469,7 @@ impl PluginDetail {
         plugin: &NativePluginSummary,
         cx: &mut Context<Self>,
     ) {
-        if !plugin.enabled {
+        if !plugin.enabled || plugin.unavailable_optional.contains_key("ui.view@1") {
             return;
         }
         let state = if slot == "quota_wall" {
@@ -1204,7 +1208,7 @@ impl Render for PluginDetail {
             {
                 Some(CardAction::Update)
             }
-            None if matches!(page.card_action(entry), CardAction::Install) => {
+            None if matches!(page.card_action(entry, None), CardAction::Install) => {
                 Some(CardAction::Install)
             }
             _ => None,
@@ -1293,7 +1297,7 @@ impl Render for PluginDetail {
                     (
                         entry.description.as_str(),
                         entry.description_zh.as_deref(),
-                        entry.version.as_str(),
+                        entry.candidate_version(),
                         entry.kinds.as_slice(),
                         entry.runtime.as_str(),
                         entry.homepage.as_deref(),
@@ -1430,7 +1434,7 @@ impl Render for PluginDetail {
                     ))
                     .children(action.view.as_ref().map(|view| render_ui_view(view, cx)))
                 });
-            if plugin.enabled {
+            if plugin.enabled && !plugin.unavailable_optional.contains_key("ui.view@1") {
                 let view_error = self.view.error.clone().or_else(|| self.quota.error.clone());
                 body = body
                     .when(self.view.loading && self.view.value.is_none(), |body| {

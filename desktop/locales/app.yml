@@ -101,6 +101,15 @@ plugins.review_update:
 plugins.host_permissions:
   en: "Host permissions"
   zh-CN: "宿主权限"
+plugins.required_upstream:
+  en: "Required upstream: %{origin}"
+  zh-CN: "必需上游：%{origin}"
+plugins.optional_upstream:
+  en: "Optional upstream: %{origin}"
+  zh-CN: "可选上游：%{origin}"
+plugins.auth_origin:
+  en: "Browser sign-in: %{origin}"
+  zh-CN: "浏览器登录：%{origin}"
 plugins.plan_artifact:
   en: "Package and source"
   zh-CN: "插件包与来源"

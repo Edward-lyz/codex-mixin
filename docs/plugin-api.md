@@ -30,10 +30,12 @@ Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `a
 
 诊断命令：`interface --json` 的 `plugin_platform` 是宿主实现清单；`plugin status --json` 看每个包的有效能力、未启用原因、修订和观察事件丢弃计数；`plugin logs ID --json` 是有界的宿主生命周期记录。`plugin plan --update ID --json` 预览变更，`plugin update ID` 更新同源包。新增授权通过更新命令确认。`--grant-origin` 批准上游，`--grant-auth-origin` 独立批准浏览器授权来源，`--grant-credential '方法:键'` 按方法批准凭据。
 
+`plugin plan ID --json` 和更新预览的 `required_upstream_origins` 列出必需上游：服务商 `base_url` 和定时任务 `fetch_json` 对应的来源。按协议、主机和有效端口去重，沿用 `permissions.upstream_origins` 中的声明原文。桌面端和 Web 预选这些地址，确认后逐项传入 `--grant-origin`。其他上游、浏览器登录来源和凭据权限分开选择。
+
 **在一个包内组合规则、指标、后台算法和展示**：见[可组合扩展](plugin-extensions.md)。扩展复用 API 1.0，额外要求 `extensions.plan@1`、内容摘要和逐项范围批准。
 
 ## 兼容与上线顺序
 
 1. 先升级宿主。无授权选项的市场安装仍选原包；旧宿主只读旧市场字段。已有实验包和旧版 Agent 补丁不需重打包。
 2. 再合入市场配套改动。管理员明确批准所需能力后才选择新版 WorkBuddy。保留旧包、配置和有界账本；观察器首用前备份可读旧账本；参见[旧账本对照与资源测量](benchmarks/plugin-observer-migration.md)。回退稳定插件到实验包须显式 `--allow-legacy-downgrade`；同一 ID 的原有授权不会隐式扩大。
-3. Web 和 Desktop 支持 `plugin_detail`、`dashboard_card`，Web 另有 `provider_badge` 和 `model_row`，Desktop 支持 `quota_wall`。目标视图和动作需协商 `ui.target@1`。旧端可使用详情页或 CLI。
+3. Web 和 Desktop 都支持 `plugin_detail`。Web 另有 `dashboard_card`、`provider_badge` 和 `model_row`；Desktop 在插件详情中支持 `quota_wall`，菜单栏面板只展示服务商额度、网关状态和快捷操作。目标视图和动作需协商 `ui.target@1`。旧端可使用详情页或 CLI。

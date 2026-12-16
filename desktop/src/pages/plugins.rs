@@ -114,6 +114,7 @@ fn show_plan(
     let choices = Rc::new(RefCell::new(BTreeSet::new()));
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let permission = &plan.permissions;
+        let mut args = args.clone();
         let mut body = v_flex()
             .id("plugin-approval-scroll")
             .max_h(px(PLAN_REVIEW_MAX_HEIGHT))
@@ -121,10 +122,7 @@ fn show_plan(
             .gap_2()
             .child(format!("{} · {}", plan.id, plan.version))
             .child(plan.source.clone())
-            .child(tr!("plugins.plan_artifact"))
-            .child(serde_json::to_string_pretty(&plan.artifact).unwrap_or_default())
-            .child(tr!("plugins.host_permissions"))
-            .child(serde_json::to_string_pretty(permission).unwrap_or_default());
+            .child(tr!("plugins.host_permissions"));
         let grants = plan
             .requires
             .iter()
@@ -134,12 +132,13 @@ fn show_plan(
                     .iter()
                     .map(|cap| ("grant", cap.clone(), false)),
             )
-            .chain(
-                permission
-                    .upstream_origins
-                    .iter()
-                    .map(|origin| ("grant-origin", origin.clone(), false)),
-            )
+            .chain(permission.upstream_origins.iter().map(|origin| {
+                (
+                    "grant-origin",
+                    origin.clone(),
+                    plan.required_upstream_origins.contains(origin),
+                )
+            }))
             .chain(
                 permission
                     .auth_origins
@@ -150,9 +149,16 @@ fn show_plan(
                 keys.iter()
                     .map(move |key| ("grant-credential", format!("{method}:{key}"), false))
             }));
-        body = body.children(
-            grants.map(|(flag, value, required)| plan_checkbox(flag, value, required, &choices)),
-        );
+        body = body.children(grants.map(|(flag, value, required)| {
+            if required {
+                args.push(format!("--{flag}={value}"));
+            }
+            plan_checkbox(flag, value, required, &choices)
+        }));
+        body = body
+            .child(serde_json::to_string_pretty(permission).unwrap_or_default())
+            .child(tr!("plugins.plan_artifact"))
+            .child(serde_json::to_string_pretty(&plan.artifact).unwrap_or_default());
         for (title, scopes, removed) in [
             (tr!("plugins.scopes_added"), &plan.added, false),
             (tr!("plugins.scopes_retained"), &plan.retained, false),
@@ -166,12 +172,10 @@ fn show_plan(
                 );
             }
         }
-        let mut args = args.clone();
         let selected = choices.clone();
         let page = page.clone();
         let target = target.clone();
         let label = label.clone();
-        args.extend(plan.requires.iter().map(|cap| format!("--grant={cap}")));
         args.extend(
             plan.added
                 .iter()
@@ -222,8 +226,14 @@ fn plan_checkbox(
     let arg = format!("--{flag}={value}");
     let checked = required || choices.borrow().contains(&arg);
     let choices = choices.clone();
+    let label = match flag {
+        "grant-origin" if required => t!("plugins.required_upstream", origin = value).into_owned(),
+        "grant-origin" => t!("plugins.optional_upstream", origin = value).into_owned(),
+        "grant-auth-origin" => t!("plugins.auth_origin", origin = value).into_owned(),
+        _ => value,
+    };
     Checkbox::new(ElementId::Name(arg.clone().into()))
-        .label(value)
+        .label(label)
         .checked(checked)
         .disabled(required)
         .on_change(move |checked, window, _| {
@@ -513,8 +523,11 @@ impl PluginsPage {
             })
     }
 
-    fn card_action(&self, entry: &NativeMarketEntry) -> CardAction {
-        let installed = self.installed().iter().find(|plugin| plugin.id == entry.id);
+    fn card_action(
+        &self,
+        entry: &NativeMarketEntry,
+        installed: Option<&NativePluginSummary>,
+    ) -> CardAction {
         if installed.is_none() && (self.status.value.is_some() || !entry.installed) {
             return CardAction::Install;
         }
@@ -1209,7 +1222,9 @@ impl PluginsPage {
         let id = entry.id.clone();
         let detail_id = id.clone();
         let action_id = id.clone();
-        let action = self.card_action(entry);
+        let installed = self.installed().iter().find(|plugin| plugin.id == id);
+        let action = self.card_action(entry, installed);
+        let version = installed.map_or_else(|| entry.candidate_version(), |p| p.version.as_str());
         let pending = self.running.as_ref().and_then(|id| id.as_ref()) == Some(&id);
         let focus_id = ElementId::Name(format!("plugin-card-focus-{id}").into());
         let focus = window
@@ -1373,7 +1388,7 @@ impl PluginsPage {
                             .flex_none()
                             .text_size(px(11.0))
                             .text_color(colors.muted_foreground.opacity(0.78))
-                            .child(format!("v{}", entry.version)),
+                            .child(format!("v{version}")),
                     ),
             )
             .into_any_element()

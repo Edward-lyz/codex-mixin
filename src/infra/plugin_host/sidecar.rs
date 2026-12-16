@@ -127,7 +127,10 @@ impl SidecarHandle {
         apply_safe_plugin_env(&mut command);
         command
             .current_dir(&plugin.dir)
-            .arg(&entry_path)
+            // Resolve argv[1] from the child's cwd so ESM main checks agree
+            // with import.meta.url even when a parent directory is a symlink.
+            // The dot prefix also keeps a leading dash out of Node's options.
+            .arg(Path::new(".").join(entry))
             .env("MIXIN_PLUGIN_ID", &plugin.manifest.id)
             .env("MIXIN_PLUGIN_VERSION", &plugin.manifest.version)
             .env("MIXIN_PLUGIN_DATA_DIR", &plugin.data_dir)

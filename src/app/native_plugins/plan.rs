@@ -70,13 +70,32 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
     let state = load_state(&root()?)?;
     let previous = state.plugins.get(&manifest.id);
     let plan = candidate.inspect(staging.path(), previous).await?;
+    let mut required_upstream_origins = Vec::new();
     if manifest.schema_version == 2 {
-        // Exercise the host-only part of negotiation with all required permissions,
-        // without starting the runtime or implying that these permissions are granted.
+        let mut required = BTreeSet::new();
+        if let Some(provider) = &manifest.capabilities.provider {
+            required.insert(negotiation::origin(&provider.base_url, false)?);
+        }
+        for extension in &manifest.extensions {
+            if let crate::plugin::extensions::Registration::Interval {
+                fetch_json: Some(url),
+                ..
+            } = &extension.kind
+            {
+                required.insert(negotiation::origin(url, false)?);
+            }
+        }
+        // Match by canonical origin, but return the exact checkbox value from the
+        // declaration. Preview the minimum set against the actual install checks.
+        for origin in &manifest.permissions.upstream_origins {
+            if required.remove(&negotiation::origin(origin, true)?) {
+                required_upstream_origins.push(origin.clone());
+            }
+        }
         negotiation::offer(
             manifest,
             &manifest.requires,
-            &manifest.permissions.upstream_origins,
+            &required_upstream_origins,
             &manifest.permissions.auth_origins,
             &credential_specs(&manifest.permissions),
         )?;
@@ -127,6 +146,7 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
         "requires": manifest.requires,
         "optional": manifest.optional,
         "permissions": manifest.permissions,
+        "required_upstream_origins": required_upstream_origins,
         "declarative": manifest.declarative,
         "previous_permissions": candidate.reusable_receipt(previous)
             .map(|old| &old.authorization["permissions"]),

@@ -476,6 +476,9 @@ pub struct NativePluginSummary {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub installed_at_ms: u64,
+    #[serde(default)]
+    pub unavailable_optional: BTreeMap<String, String>,
     pub description: String,
     pub description_zh: Option<String>,
     #[serde(default)]
@@ -566,6 +569,8 @@ pub struct NativePluginPlan {
     pub optional: Vec<String>,
     #[serde(default)]
     pub permissions: NativePlanPermissions,
+    #[serde(default)]
+    pub required_upstream_origins: Vec<String>,
     #[serde(default)]
     pub added: Vec<NativePlanScope>,
     #[serde(default)]

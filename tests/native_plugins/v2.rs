@@ -192,6 +192,68 @@ async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     );
 }
 #[tokio::test]
+async fn plan_identifies_only_the_upstream_origins_needed_for_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let mut m = manifest("origin-fixture");
+    m["kinds"] = json!(["provider"]);
+    m["capabilities"] = json!({"provider":{
+        "provider_id":"fixture", "display_name":"Fixture", "protocol":"openai_chat",
+        "base_url":"https://api.example.test/v2", "api_path":"/chat/completions"
+    }});
+    m["requires"] = json!([
+        "provider.http@1",
+        "extensions.plan@1",
+        "task.interval@1",
+        "service.read@1"
+    ]);
+    m["extensions"] = json!([{
+        "type":"interval@1", "id":"status", "seconds":60, "fetch_json":"https://status.example.test/health"
+    }]);
+    m["permissions"] = json!({
+        "upstream_origins":["https://optional.example.test", "https://API.example.test:443/", "https://status.example.test"],
+        "auth_origins":["https://optional.example.test"]
+    });
+    write(&dir, "mixin-plugin.json", &m);
+    fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
+
+    let plan = run_cli_json(root, &["plugin", "plan", path, "--json"], &[]).await;
+    assert_eq!(
+        plan["required_upstream_origins"],
+        json!([
+            "https://API.example.test:443/",
+            "https://status.example.test"
+        ])
+    );
+    let mut args = vec![
+        "plugin",
+        "install",
+        path,
+        "--json",
+        "--approve-plan",
+        plan["plan_digest"].as_str().unwrap(),
+        "--grant-scope",
+        "status",
+    ];
+    for cap in plan["requires"].as_array().unwrap() {
+        args.extend(["--grant", cap.as_str().unwrap()]);
+    }
+    rejected(root, &args, "--grant-origin").await;
+    for origin in plan["required_upstream_origins"].as_array().unwrap() {
+        args.extend(["--grant-origin", origin.as_str().unwrap()]);
+    }
+    let installed = run_cli_json(root, &args, &[]).await;
+    assert_eq!(
+        installed["activation"]["upstream_origins"],
+        json!(["https://api.example.test", "https://status.example.test"])
+    );
+    assert_eq!(installed["activation"]["auth_origins"], json!([]));
+}
+
+#[tokio::test]
 async fn provider_replays_pristine_body_after_401() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
