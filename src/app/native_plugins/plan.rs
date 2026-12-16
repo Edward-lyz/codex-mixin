@@ -144,12 +144,26 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
                 .find(|s| negotiation::origin(s, true).is_ok_and(|origin| origin == site))
                 .filter(|s| !required_upstream_origins.contains(s))
                 .cloned().into_iter().collect::<Vec<_>>();
-            let credentials = permissions.credentials.iter()
-                .filter(|(method, keys)| keys.contains(purpose) && match method.as_str() {
+            let actions = manifest.requires.iter().chain(&grants).any(|cap| cap == "ui.action@1");
+            let credentials = permissions
+                .credentials
+                .iter()
+                .filter(|(_, keys)| keys.contains(purpose))
+                .filter(|(method, _)| match method.as_str() {
                     "auth.complete" | "provider.prepare_request" | "provider.list_models" => true,
                     "auth.refresh" => refresh,
                     "provider.fetch_quota" => provider.supports_quota,
-                    _ => false,
+                    // Only suggest the account buttons named in the approval UI.
+                    // Never pass the session to arbitrary action.run/* handlers.
+                    _ => actions && method.strip_prefix("action.run/").is_some_and(|id| {
+                        matches!(id, "test_auth" | "refresh_quota" | "daily_checkin")
+                            && manifest.ui.actions.iter().find(|a| a.id == id).is_some_and(|a| {
+                                a.binding.is_none()
+                                    && !a.dangerous
+                                    && !a.requires_target_model
+                                    && a.input_schema.is_none()
+                            })
+                    }),
                 })
                 .map(|(method, _)| format!("{method}:{purpose}"))
                 .collect::<Vec<_>>();

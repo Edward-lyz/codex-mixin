@@ -703,7 +703,9 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             existing.request_policy.session_affinity_header = cap.session_affinity_header.clone();
             existing.request_policy.request_id_headers = cap.request_id_headers.clone();
             existing.native_plugin_id = Some(id.to_owned());
-            existing.enabled = current.record.enabled;
+            // Sync also runs after login and permission updates. Only an explicit
+            // enable operation may reopen a provider the user turned off.
+            existing.enabled &= current.record.enabled;
             let _ = apply_discovered_models(existing, provider_models.clone());
             existing.models_refreshed_at_ms = Some(now_ms());
             existing.models_refresh_error = None;

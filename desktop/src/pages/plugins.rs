@@ -115,6 +115,25 @@ fn show_plan(
     // Updates retain the previous grants. Expanding them requires a new choice.
     let use_login = Rc::new(Cell::new(!update));
     let expanded = Rc::new(Cell::new(false));
+    // Show only the actions covered by this plan, using the button labels
+    // from the shared plugin catalog. This list never supplies CLI arguments.
+    let session_actions = plan
+        .recommended_grants
+        .get("grant-credential")
+        .into_iter()
+        .flatten()
+        .filter_map(|spec| spec.strip_prefix("action.run/")?.split_once(':'))
+        .map(|(id, _)| {
+            crate::sdui::plugin_text(match id {
+                "test_auth" => "Test Auth & Endpoint",
+                "refresh_quota" => "Refresh Quota",
+                "daily_checkin" => "Daily Check-in",
+                _ => id,
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let permission = &plan.permissions;
         // Only preselect a single, visible sign-in origin. For any other
@@ -144,14 +163,25 @@ fn show_plan(
             body = body
                 .child(
                     Checkbox::new("plugin-browser-session")
-                        .label(tr!("plugins.browser_session", origin = origin))
+                        .label(if update {
+                            tr!("plugins.extend_session", origin = origin)
+                        } else {
+                            tr!("plugins.browser_session", origin = origin)
+                        })
                         .checked(recommended)
                         .on_change(move |checked, window, _| {
                             use_login.set(*checked);
                             window.refresh();
                         }),
                 )
-                .child(tr!("plugins.browser_session_hint"))
+                .child(if update {
+                    tr!("plugins.extend_session_hint")
+                } else {
+                    tr!("plugins.browser_session_hint")
+                })
+                .when(!session_actions.is_empty(), |body| {
+                    body.child(tr!("plugins.session_actions", actions = &session_actions))
+                })
                 .children(
                     plan.required_upstream_origins
                         .iter()

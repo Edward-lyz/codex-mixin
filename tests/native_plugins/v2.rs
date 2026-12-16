@@ -275,6 +275,7 @@ async fn plan_recommends_one_complete_browser_session_for_the_default_provider()
     m["optional"] = json!([
         "auth.browser@1",
         "auth.refresh@1",
+        "ui.action@1",
         "ui.view@1",
         "unknown.future@1"
     ]);
@@ -289,16 +290,25 @@ async fn plan_recommends_one_complete_browser_session_for_the_default_provider()
         {"id":"sign-in","label":"Sign in","primary":true,
          "binding":{"kind":"auth_browser","purpose":session,"post_sync_models":true}},
         {"id":"renew","label":"Renew","binding":{"kind":"auth_refresh","purpose":session}},
+        {"id":"test_auth","label":"Test"},
+        {"id":"refresh_quota","label":"Quota"},
+        {"id":"daily_checkin","label":"Check in"},
         {"id":"custom","label":"Custom"}
     ]);
     m["permissions"] = json!({
         "secrets":"own_namespace", "upstream_origins":[other, api, site], "auth_origins":[other, site],
         "credentials":{"auth.complete":[session], "auth.refresh":[session],
             "provider.prepare_request":["api_key",session], "provider.list_models":["api_key",session],
-            "provider.fetch_quota":[session],"action.run/custom":[session]}
+            "provider.fetch_quota":[session],"action.run/custom":[session],
+            "action.run/test_auth":["api_key",session],"action.run/refresh_quota":[session],
+            "action.run/daily_checkin":[session]}
     });
     write(&dir, "mixin-plugin.json", &m);
-    fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
+    fs::write(
+        dir.join("main.mjs"),
+        FIXTURE.replace("p.offered.filter(c=>c!==\"ui.action@1\")", "p.offered"),
+    )
+    .unwrap();
 
     let plan = run_cli_json(root, &["plugin", "plan", path, "--json"], &[]).await;
     assert_eq!(plan["executed"], false);
@@ -320,7 +330,11 @@ async fn plan_recommends_one_complete_browser_session_for_the_default_provider()
         ("--grant-credential", &recommended["grant-credential"]),
     ] {
         for value in values.as_array().unwrap() {
-            args.extend([flag, value.as_str().unwrap()]);
+            // An existing browser installation has not approved action credentials yet.
+            let value = value.as_str().unwrap();
+            if !value.starts_with("action.run/") {
+                args.extend([flag, value]);
+            }
         }
     }
     rejected(root, &args, "browser auth requires --grant-auth-origin").await;
@@ -346,9 +360,53 @@ async fn plan_recommends_one_complete_browser_session_for_the_default_provider()
             "auth.refresh@1",
             "provider.http@1",
             "provider.selected_credential@1",
+            "ui.action@1",
             "ui.view@1"
         ])
     );
+
+    let disabled = common::tokio_cli(root)
+        .args(["--no-tui", "provider", "disable", "plugin-fixture"])
+        .output()
+        .await
+        .unwrap();
+    assert!(disabled.status.success(), "{disabled:?}");
+    let update = run_cli_json(
+        root,
+        &["plugin", "plan", "--update", "login-fixture", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(&update["recommended_grants"], recommended);
+    let mut args = vec![
+        "plugin",
+        "update",
+        "login-fixture",
+        "--json",
+        "--approve-plan",
+        update["plan_digest"].as_str().unwrap(),
+    ];
+    for spec in update["recommended_grants"]["grant-credential"]
+        .as_array()
+        .unwrap()
+    {
+        args.extend(["--grant-credential", spec.as_str().unwrap()]);
+    }
+    let updated = run_cli_json(root, &args, &[]).await;
+    assert_eq!(updated["enabled"], true);
+    let providers = run_cli_json(root, &["provider", "list", "--json"], &[]).await;
+    let provider = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "plugin-fixture")
+        .unwrap();
+    assert_eq!(provider["enabled"], false);
+    let mut expected = activation["credentials"].clone();
+    for action in ["test_auth", "refresh_quota", "daily_checkin"] {
+        expected[format!("action.run/{action}")] = json!([session]);
+    }
+    assert_eq!(updated["activation"]["credentials"], expected);
 }
 
 #[tokio::test]

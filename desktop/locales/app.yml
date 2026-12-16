@@ -96,8 +96,8 @@ plugins.review_plan:
   en: "Review plugin permissions"
   zh-CN: "审查插件权限"
 plugins.review_update:
-  en: "Review update"
-  zh-CN: "检查更新"
+  en: "Updates & permissions"
+  zh-CN: "更新与授权"
 plugins.host_permissions:
   en: "Host permissions"
   zh-CN: "宿主权限"
@@ -107,6 +107,15 @@ plugins.browser_session:
 plugins.browser_session_hint:
   en: "After installation, sign in from the plugin details. The plugin can use your session for requests, model sync, quota checks and renewal as listed below."
   zh-CN: "安装后在插件详情中登录。插件可按下方授权使用登录会话发送请求、同步模型、查询额度和自动续期。"
+plugins.extend_session:
+  en: "Add browser session permissions: %{origin}"
+  zh-CN: "补充登录授权：%{origin}"
+plugins.extend_session_hint:
+  en: "Check this option and choose Update to add the recommended permissions, even for the same version. Leave it unchecked to keep existing permissions."
+  zh-CN: "勾选后点「更新」即可补齐推荐权限，同版本也能操作。不勾选则保留原有授权。"
+plugins.session_actions:
+  en: "Check this option to let these actions use your session when you run them: %{actions}"
+  zh-CN: "勾选后，以下操作可在你点击时使用登录会话：%{actions}"
 plugins.permission_details:
   en: "Permission details and other options"
   zh-CN: "权限明细与其他选项"

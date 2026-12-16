@@ -32,9 +32,11 @@ Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `a
 
 `plugin plan ID --json` 和更新预览的 `required_upstream_origins` 列出必需上游：服务商 `base_url` 和定时任务 `fetch_json` 对应的来源。按协议、主机和有效端口去重，沿用 `permissions.upstream_origins` 中的声明原文。桌面端和 Web 预选这些地址，确认后逐项传入 `--grant-origin`。
 
-`recommended_grants` 是只读的浏览器登录建议，按 `grant`、`grant-origin`、`grant-auth-origin`、`grant-credential` 分组，叠加在必需权限上。宿主将服务商 `website_url` 与声明的登录来源精确匹配，并用主登录动作的 `auth_browser` 绑定和 `credential_purpose` 选择会话。仅推荐该会话在登录、续期、请求、模型同步和额度查询中声明的权限，不附带其他凭据或自定义动作的凭据。无匹配组合时返回 `{}`。
+`recommended_grants` 是只读的浏览器登录建议，按 `grant`、`grant-origin`、`grant-auth-origin`、`grant-credential` 分组，叠加在必需权限上。宿主将服务商 `website_url` 与声明的登录来源精确匹配，并用主登录动作的 `auth_browser` 绑定和 `credential_purpose` 选择会话。无匹配组合时返回 `{}`。
 
-桌面端新装时预选这组权限，可取消或展开「权限明细与其他选项」。更新时沿用同源授权，新增登录权限需主动勾选。确认后桌面端才提交 `--approve-plan` 和对应授权参数。CLI 安装不会自动应用建议。
+除登录、续期、请求、模型同步和额度查询外，推荐授权还可包含 `test_auth`、`refresh_quota`、`daily_checkin` 三个账号操作。插件须声明 `ui.action@1` 和各自的 `action.run/<id>` 会话权限。只有无绑定、无输入、无需目标模型且未标记为危险的操作才会列入。每项只授权该登录会话，不附带其他凭据。授权本身不会执行操作。
+
+桌面端新装时预选这组权限，可取消或展开「权限明细与其他选项」。已安装的插件在详情中选择「更新与授权」，勾选「补充登录授权」后点「更新」，同版本也能补授权。更新时沿用仍有效的同源授权，模型同步保留手动关闭的服务商。确认后桌面端才提交 `--approve-plan` 和对应授权参数。CLI 安装不会自动应用建议。
 
 **在一个包内组合规则、指标、后台算法和展示**：见[可组合扩展](plugin-extensions.md)。扩展复用 API 1.0，额外要求 `extensions.plan@1`、内容摘要和逐项范围批准。
 
