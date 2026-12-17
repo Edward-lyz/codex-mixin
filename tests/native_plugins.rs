@@ -841,16 +841,33 @@ async fn stream_redaction_official_policy_guards_opaque_requests_and_restores_sn
         output.contains("empty_reply") && !output.contains("hidden"),
         "{output}"
     );
+    // Upstream-issued reasoning ciphertext (thread-title fork replays) must pass
+    // the required policy; only plaintext-capable opaque payloads stay blocked.
+    let replayed = router
+        .clone()
+        .oneshot(request(json!({
+            "model": "gpt-5.5", "stream": true,
+            "input": [{"type":"reasoning", "encrypted_content":"opaque-replay"}],
+            "tools": [{"type":"function", "name":"send_message", "parameters": {
+                "type":"object",
+                "properties": {"message": {"type":"string", "encrypted": true}}
+            }}]
+        })))
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), StatusCode::OK);
     let blocked = router
         .oneshot(request(json!({
             "model": "gpt-5.5", "stream": true,
-            "input": [{"type":"reasoning", "encrypted_content":"opaque-replay"}]
+            "input": [{"type":"agent_message", "content": [
+                {"type":"encrypted_content", "encrypted_content":"opaque-agent-payload"}
+            ]}]
         })))
         .await
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 3);
     assert!(!seen[0].to_string().contains(secret));
 }
 

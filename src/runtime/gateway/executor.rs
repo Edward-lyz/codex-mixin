@@ -693,9 +693,16 @@ impl GatewayExecutor {
             .requires_official_plan(&endpoint.provider_id, upstream_model_id);
         let original = required.then(|| body.clone());
         let redaction = if required {
+            // `input[].type == "reasoning"` items carry upstream-issued
+            // `encrypted_content` that no rule can read (the walker skips it), and
+            // Codex forks a thread for title generation by replaying exactly these
+            // items. Rejecting them broke every new thread title, so this one shape
+            // is exempted; any other non-empty `encrypted*` payload stays fatal
+            // because `docs/collaboration-encrypted-content.md` shows plaintext can
+            // land there (agent_message content blocks).
             if body["stream"] == false
                 || body["previous_response_id"].is_string()
-                || contains_opaque_policy_input(&body)
+                || contains_uninspectable_policy_input(&body)
             {
                 return Err(GatewayError::BadRequest(
                     "required request policy cannot inspect this official Responses request".into(),
@@ -938,6 +945,65 @@ impl GatewayExecutor {
     }
 }
 
+fn contains_opaque_policy_input(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(contains_opaque_policy_input),
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            is_opaque_policy_field(key, value) || contains_opaque_policy_input(value)
+        }),
+        _ => false,
+    }
+}
+
+/// Fail-closed opaque-payload scan with one exemption: top-level `input[]` items
+/// of type `reasoning` may carry a string `encrypted_content`, which is upstream
+/// ciphertext that no rule can read and which Codex replays when it forks a thread
+/// for title generation. Every other non-empty `encrypted*` payload is still
+/// fatal, because `docs/collaboration-encrypted-content.md` shows plaintext can
+/// land there (agent_message content blocks).
+fn contains_uninspectable_policy_input(body: &serde_json::Value) -> bool {
+    let outside_input = body.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != "input")
+            .any(|(_, value)| contains_opaque_policy_input(value))
+    });
+    let inside_input = match body.get("input") {
+        Some(serde_json::Value::Array(items)) => items.iter().any(|item| {
+            let upstream_reasoning = item.as_object().is_some_and(|fields| {
+                fields.get("type").and_then(|v| v.as_str()) == Some("reasoning")
+                    && fields
+                        .get("encrypted_content")
+                        .is_some_and(|v| v.is_string())
+            });
+            item.as_object().is_none_or(|fields| {
+                fields.iter().any(|(key, value)| {
+                    !(upstream_reasoning && key == "encrypted_content")
+                        && (is_opaque_policy_field(key, value)
+                            || contains_opaque_policy_input(value))
+                })
+            })
+        }),
+        Some(input) => contains_opaque_policy_input(input),
+        None => false,
+    };
+    outside_input || inside_input
+}
+
+/// Boolean `encrypted` values are tool-schema annotations, not payloads.
+fn is_opaque_policy_field(key: &str, value: &serde_json::Value) -> bool {
+    matches!(
+        key,
+        "encrypted_content" | "encrypted_function_args" | "encrypted"
+    ) && match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => false,
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        _ => true,
+    }
+}
+
 /// The official backend is a Responses endpoint of its own, not a policy
 /// provider, but the context loop still stages Mixin's guidance in the
 /// body-level sidecar field. Folding it back here keeps that internal
@@ -946,25 +1012,6 @@ impl GatewayExecutor {
 fn restore_official_body(mut body: serde_json::Value) -> serde_json::Value {
     super::system_prompt::apply(&mut body, SystemPromptPolicy::Passthrough);
     body
-}
-
-fn contains_opaque_policy_input(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Array(items) => items.iter().any(contains_opaque_policy_input),
-        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
-            (matches!(
-                key.as_str(),
-                "encrypted_content" | "encrypted_function_args" | "encrypted"
-            ) && match value {
-                serde_json::Value::Null | serde_json::Value::Bool(false) => false,
-                serde_json::Value::String(text) => !text.is_empty(),
-                serde_json::Value::Array(items) => !items.is_empty(),
-                serde_json::Value::Object(fields) => !fields.is_empty(),
-                _ => true,
-            }) || contains_opaque_policy_input(value)
-        }),
-        _ => false,
-    }
 }
 
 /// Protocol preparation that every outbound model request needs. Kept apart
