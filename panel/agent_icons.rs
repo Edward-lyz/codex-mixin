@@ -91,7 +91,7 @@ pub(super) const AGENT_ICONS: &[(&str, &str, &[u8])] = &[
     (
         "cursor-local",
         "image/svg+xml",
-        include_bytes!("../desktop/assets/agents/cursor-local.svg"),
+        include_bytes!("../desktop/assets/agents/grok-build.svg"),
     ),
     (
         "devin",
@@ -131,7 +131,7 @@ pub(super) const AGENT_ICONS: &[(&str, &str, &[u8])] = &[
     (
         "grok",
         "image/svg+xml",
-        include_bytes!("../desktop/assets/agents/grok.svg"),
+        include_bytes!("../desktop/assets/agents/grok-build.svg"),
     ),
     (
         "hanako",

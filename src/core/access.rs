@@ -103,6 +103,11 @@ pub const AGENT_VERSION_IDS: [&str; 52] = [
     "crommacode",
 ];
 
+/// The retired Cursor id is still reserved for explicit undo, not registration.
+pub fn agent_id_reserved(id: &str) -> bool {
+    id == "cursor" || AGENT_VERSION_IDS.contains(&id)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GatewayClient {
     Codex,

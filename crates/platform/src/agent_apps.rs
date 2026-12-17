@@ -301,11 +301,17 @@ foreach ($root in $roots) {
             $item = Get-ItemProperty -LiteralPath $key.PSPath
         } catch { $errors.Add('A Windows uninstall registration could not be read'); continue }
         foreach ($query in $queries) { try {
-            if ($query.names -notcontains $item.DisplayName) { continue }
+            $isGrokPrivate = $query.app -eq 'grok-build-private-inference'
+            if ($isGrokPrivate) {
+                if ($item.DisplayName -notmatch '^Grok Build Private Inference(?: \(User\))?(?: [0-9]+(?:\.[0-9]+)+)?$') { continue }
+            } elseif ($query.names -notcontains $item.DisplayName) { continue }
             $location = [Environment]::ExpandEnvironmentVariables([string]$item.InstallLocation)
             $icon = [Environment]::ExpandEnvironmentVariables([string]$item.DisplayIcon)
             $icon = ($icon -replace ',\s*-?\d+$', '').Trim('"')
             $programs = @($query.executables) + @($query.names | ForEach-Object { "$_.exe" })
+            # This executable name is valid only under the positively matched
+            # Grok Build Private Inference Uninstall entry, not generic App Paths.
+            if ($isGrokPrivate) { $programs += 'Cursor.exe' }
             $program = $null
             if ($icon -and (Test-Path -LiteralPath $icon -PathType Leaf) -and [IO.Path]::GetExtension($icon) -eq '.exe') {
                 $program = $icon

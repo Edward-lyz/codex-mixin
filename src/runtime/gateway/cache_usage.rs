@@ -68,6 +68,7 @@ fn usage_client_from_product(user_agent: &str) -> Option<GatewayClient> {
         "mistermorph" => Some(GatewayClient::framework("morph")),
         "cline" => Some(GatewayClient::framework("cline")),
         "omp" => Some(GatewayClient::framework("omp")),
+        "grok-shell" | "grok-pager" | "xai-grok-build" => Some(GatewayClient::framework("grok")),
         _ => None,
     }
 }
@@ -125,11 +126,14 @@ fn usage_client_after_sdk(user_agent: &str) -> Option<GatewayClient> {
 /// Label new usage rows. Never use this label for access control, routing, or
 /// session identity, and never put a credential on the ledger.
 pub(crate) fn usage_client(headers: &HeaderMap, keys: &GatewayClientKeys) -> String {
-    // The managed launcher supplies a dedicated key, so we can identify AGY
-    // even when its User-Agent only identifies a generic SDK.
-    if keys.frameworks.contains_key("agy")
+    // Grok Build's unified CLI can still send a Cursor User-Agent.
+    // A dedicated key identifies the managed client without guessing from UA.
+    const KEY_IDENTIFIED_CLIENTS: &[&str] = &["agy", "grok", "cursor-local"];
+    if KEY_IDENTIFIED_CLIENTS
+        .iter()
+        .any(|id| keys.frameworks.contains_key(*id))
         && let Some(GatewayClient::Framework(id)) = keys.authenticate(headers)
-        && id == "agy"
+        && KEY_IDENTIFIED_CLIENTS.contains(&id.as_ref())
     {
         return id.into_owned();
     }
@@ -1091,5 +1095,39 @@ impl UpstreamCacheUsage {
         .into_iter()
         .flatten()
         .any(|value| value > 0)
+    }
+}
+
+#[cfg(test)]
+mod grok_usage_tests {
+    use super::*;
+
+    #[test]
+    fn managed_build_keys_disambiguate_legacy_cursor_user_agent() {
+        let mut keys = GatewayClientKeys::default();
+        keys.frameworks
+            .insert("grok".into(), Some("fixture-build-cli".into()));
+        keys.frameworks
+            .insert("cursor-local".into(), Some("fixture-build-desktop".into()));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, "Cursor/2.0.21".parse().unwrap());
+        assert_eq!(usage_client(&headers, &keys), "gateway");
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer fixture-build-cli".parse().unwrap(),
+        );
+        assert_eq!(usage_client(&headers, &keys), "grok");
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer fixture-build-desktop".parse().unwrap(),
+        );
+        assert_eq!(usage_client(&headers, &keys), "cursor-local");
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer fixture-unrecognized".parse().unwrap(),
+        );
+        assert_eq!(usage_client(&headers, &keys), "gateway");
+        headers.insert(header::USER_AGENT, "grok-pager/2.0.21".parse().unwrap());
+        assert_eq!(usage_client(&headers, &keys), "grok");
     }
 }

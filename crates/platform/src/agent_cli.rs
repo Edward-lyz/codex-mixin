@@ -283,15 +283,22 @@ fn private_inference_product(path: &Path, rebranded_install: bool) -> bool {
         })
 }
 
-fn grok_build_private_appimage(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                let name = name.to_ascii_lowercase().replace(['_', '-', ' '], "");
-                name.starts_with("grokbuildprivateinference") && name.ends_with(".appimage")
-            })
+fn is_desktop_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Find only the current desktop edition that accepts private-inference credentials.
@@ -359,27 +366,14 @@ pub fn cursor_editor_program() -> anyhow::Result<PathBuf> {
             if let Some(dir) = app.parent() {
                 candidates.push((app.clone(), dir.join("resources/app/product.json"), false));
             }
-            if grok_build_private_appimage(&app) {
-                return Ok(app);
-            }
         }
     }
     let found = candidates
         .into_iter()
         .find(|(exe, product, rebranded_install)| {
-            exe.is_file() && private_inference_product(product, *rebranded_install)
+            is_desktop_executable(exe) && private_inference_product(product, *rebranded_install)
         })
         .map(|(exe, _, _)| exe);
-    #[cfg(target_os = "linux")]
-    let found = found.or_else(|| {
-        ["Applications", "Downloads", ".local/bin"]
-            .into_iter()
-            .filter_map(|folder| std::fs::read_dir(super::home_dir().join(folder)).ok())
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| grok_build_private_appimage(path))
-    });
     found.ok_or_else(|| {
         anyhow::anyhow!("Grok Build Private Inference desktop executable is not installed")
     })
