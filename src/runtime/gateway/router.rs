@@ -17,10 +17,18 @@ pub(crate) enum ResolvedModelRoute {
         provider_id: String,
         upstream_model_id: String,
         native_responses: Option<Box<BoundResponsesEndpoint>>,
+        failover_entry: Option<String>,
     },
 }
 
 impl ResolvedModelRoute {
+    pub(super) fn with_failover_entry(mut self, entry: String) -> Self {
+        if let Self::Provider { failover_entry, .. } = &mut self {
+            *failover_entry = Some(entry);
+        }
+        self
+    }
+
     pub(crate) fn native_responses(&self) -> Option<(&BoundResponsesEndpoint, &str)> {
         match self {
             Self::Provider {
@@ -86,6 +94,7 @@ impl<'a> ModelRouter<'a> {
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
                 native_responses: None,
+                failover_entry: None,
             });
         }
         if model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)
@@ -98,6 +107,7 @@ impl<'a> ModelRouter<'a> {
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
                 native_responses: None,
+                failover_entry: None,
             });
         }
         if model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)

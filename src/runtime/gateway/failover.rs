@@ -212,22 +212,48 @@ pub(super) fn temporary_error(error: &GatewayError) -> bool {
     }
 }
 
+pub(super) fn route_by_entry<'a>(
+    routes: &'a [FailoverRoute],
+    model: &str,
+) -> Option<&'a FailoverRoute> {
+    if let Some(id) = model
+        .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
+        .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+    {
+        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+    }
+    routes
+        .iter()
+        .find(|route| route.id.is_none() && route.source == model)
+        .or_else(|| {
+            let decoded = crate::provider::unflatten_model_id(model)?;
+            routes
+                .iter()
+                .find(|route| route.id.is_none() && route.source == decoded)
+        })
+}
+
 pub(super) fn route_for<'a>(
     routes: &'a [FailoverRoute],
     executor: &GatewayExecutor,
     provider_id: &str,
     upstream_model_id: &str,
+    selected_entry: Option<&str>,
     requested: Option<&str>,
 ) -> Option<&'a FailoverRoute> {
     if routes.is_empty() {
         return None;
     }
-    if let Some(id) = requested.and_then(|model| {
-        model
-            .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
-            .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+    // Only the planner may attach an explicit failover entry. A display
+    // name can also be present on an explicitly redirected title request.
+    if let Some(entry) = selected_entry {
+        return route_by_entry(routes, entry);
+    }
+    if requested.is_some_and(|model| {
+        model.starts_with(crate::config::FUSION_MODEL_PREFIX)
+            || model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
     }) {
-        return routes.iter().find(|route| route.id.as_deref() == Some(id));
+        return None;
     }
     routes.iter().find(|route| {
         route.id.is_none()

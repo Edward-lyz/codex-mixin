@@ -162,12 +162,13 @@ impl GatewayExecutor {
                     .requires_official_plan(&endpoint.provider_id, model)
                     || (body["stream"] == true && self.plugins.observes_official())
             })
-            || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, .. }
+            || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, failover_entry, .. }
                 if super::failover::route_for(
                     &self.config.failover_routes,
                     self,
                     provider_id,
                     upstream_model_id,
+                    failover_entry.as_deref(),
                     body["model"].as_str(),
                 ).is_some())
     }
@@ -199,18 +200,18 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        let model = self
-            .config
-            .failover_routes
-            .iter()
-            .find(|route| {
-                route.entry_model() == model
-                    || route.id.as_ref().is_some_and(|id| {
-                        model == format!("{}{id}", crate::config::LEGACY_FUSION_MODEL_PREFIX)
-                    })
-            })
-            .map(|route| route.source.as_str())
-            .unwrap_or(model);
+        if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
+            let target = self
+                .resolve_model_reference(&route.source)
+                .or_else(|error| {
+                    route
+                        .fallbacks
+                        .iter()
+                        .find_map(|model| self.resolve_model_reference(model).ok())
+                        .ok_or(error)
+                })?;
+            return Ok(target.with_failover_entry(route.entry_model()));
+        }
         if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(model, upstream_model);
         }
@@ -258,6 +259,7 @@ impl GatewayExecutor {
                 provider_id: resolved.provider.id().to_owned(),
                 upstream_model_id: resolved.upstream_model_id.to_owned(),
                 native_responses: None,
+                failover_entry: None,
             });
         }
         custom_result
@@ -297,6 +299,7 @@ impl GatewayExecutor {
             provider_id: endpoint.provider_id.clone(),
             upstream_model_id: upstream_model_id.to_owned(),
             native_responses: Some(Box::new(endpoint)),
+            failover_entry: None,
         })
     }
 
@@ -307,12 +310,15 @@ impl GatewayExecutor {
         if let Some(model) = reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(reference, model);
         }
-        let resolved = self.resolved_provider_model(reference)?;
+        let resolved = self.providers.resolve(reference).ok_or_else(|| {
+            GatewayError::BadRequest(format!("model is not routable: {reference}"))
+        })?;
         self.bind_model_route(super::ResolvedModelRoute::Provider {
             catalog_slug: resolved.catalog_slug.to_owned(),
             provider_id: resolved.provider.id().to_owned(),
             upstream_model_id: resolved.upstream_model_id.to_owned(),
             native_responses: None,
+            failover_entry: None,
         })
     }
 
@@ -344,6 +350,7 @@ impl GatewayExecutor {
         }
         let resolved = self.resolve_model_route(model).await;
         if resolved.is_err()
+            && super::failover::route_by_entry(&self.config.failover_routes, model).is_none()
             && crate::provider::is_official_model_slug(model)
             && self.providers.resolve_known(model).is_none()
             && headers
@@ -503,6 +510,7 @@ impl GatewayExecutor {
             self,
             &plan.target.provider_id,
             &plan.target.upstream_model_id,
+            plan.target.failover_entry.as_deref(),
             plan.downstream_model
                 .as_deref()
                 .or_else(|| plan.body["model"].as_str()),
@@ -551,13 +559,19 @@ impl GatewayExecutor {
         loop {
             let model = name(slot);
             let last = remaining.peek().is_none();
-            let deprioritized = slot == 0
+            let source_error = (slot == 0 && plan.target.failover_entry.is_some())
+                .then(|| self.resolve_model_reference(model).err())
+                .flatten();
+            let deprioritized = source_error.is_none()
+                && slot == 0
                 && !last
                 && self.plugins.is_target_deprioritized(
                     &plan.target.provider_id,
                     &plan.target.upstream_model_id,
                 );
-            let attempt = if deprioritized {
+            let attempt = if let Some(error) = source_error {
+                Err(error)
+            } else if deprioritized {
                 Err(GatewayError::Upstream(format!(
                     "model {}/{} deprioritized by native plugin health signal",
                     plan.target.provider_id, plan.target.upstream_model_id
