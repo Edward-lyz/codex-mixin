@@ -493,7 +493,11 @@ fn plan_removal<'a>(
     let mut restores = Vec::new();
     for entry in &journal.entries {
         let current = read(&entry.path)?;
-        let restored = if current == entry.original {
+        let restored = if current.is_none() {
+            // The target file is already gone (for example, the agent was uninstalled);
+            // nothing remains to overwrite, and disconnect must not recreate it.
+            None
+        } else if current == entry.original {
             current
         } else if current.as_deref() == Some(&entry.applied) {
             entry.original.clone()
@@ -513,10 +517,12 @@ fn plan_removal<'a>(
                 );
             }
             for field in &entry.fields {
-                // agy allows native models while connected. Keep that choice.
-                // Desktop gateway selections belong to its temporary catalog.
+                // agy writes a `codex-mixin/` alias and allows native models while
+                // connected. Keep a non-Mixin choice only when Mixin applied that prefix;
+                // other agents (such as FreeHand) store raw routing IDs and must restore.
                 if field.path == ["model"]
                     && is_free(field, get(&value, &field.path), free)
+                    && field.applied_value().is_some_and(names_mixin_model)
                     && !get(&value, &field.path).is_some_and(names_mixin_model)
                 {
                     continue;

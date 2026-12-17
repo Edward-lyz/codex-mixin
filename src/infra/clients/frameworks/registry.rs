@@ -192,8 +192,13 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema_client_auth_launch("ante", "Ante"),
     FrameworkSpec::schema("minimax-code", "MiniMax Code"),
     FrameworkSpec {
-        // FreeHand snapshots the active connection during normal settings saves.
-        free_fields: &[&["connections", super::PROVIDER]],
+        // FreeHand snapshots the active connection during normal settings saves
+        // and updates the top-level model/context window when switching models.
+        free_fields: &[
+            &["connections", super::PROVIDER],
+            &["model"],
+            &["context_window"],
+        ],
         ..FrameworkSpec::schema("freehand", "FreeHand")
     },
     FrameworkSpec::schema("droid", "Droid"),
