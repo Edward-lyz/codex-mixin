@@ -1,4 +1,27 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.7
+
+插件现在可以按授权接入请求处理、用量报表和独立页面。通过 Gemini 或 Antigravity 处理工具结果时，图片也能随工具响应传给模型。
+
+### 特性新增
+
+- **插件 API 1.1**：插件可声明它需要的能力，例如观察流式响应、生成报表或在控制台提供独立页面。改写请求仍需显式授权。现有 API 1.0 保留为兼容基线。详见[插件 API](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-api.md)和[扩展能力指南](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-extensions.md)。
+- **插件安装与授权**：安装时按实际安装版本或宿主协商出的候选版本展示。插件所需的服务商和固定周期任务访问范围在确认时列出，身份验证和凭据等额外权限仍可按需授权。
+- **新版官网演示**：[官网](https://mixin.edwardlyz.top/)补充了中英文交互演示，可以先体验模型配置、Agent 接入和路由等操作。
+
+### BUG 修复
+
+- 修复 Gemini / Antigravity 请求里工具返回的内嵌图片丢失，并补齐工具结果的引用和显示名称处理。（[#236](https://github.com/Edward-lyz/codex-mixin/pull/236)）
+- 修复启用强制请求策略后，Codex 新会话可能无法生成短标题的问题。上游签发的推理密文可随标题生成请求传递，其余无法检查的载荷仍受原策略约束。
+
+### 升级说明
+
+- 旧版模型指纹插件的历史记录只在宿主能核实安装来源一致时自动迁移。无法核实来源时，旧记录保留在原处，新面板不会自动导入。
+
+### 致谢
+
+- 感谢报告 Gemini / Antigravity 工具结果问题并帮助验证的用户。
+
 ## v1.0.6
 
 现在可以直接在 Mixin 里看 Codex、Claude Code 和 Antigravity CLI 的历史用量，不用提前接入网关。也可以固定一个额度展示到菜单栏图标旁直接展示。这次还修复了模型长时间思考或输出时，一到 10 分钟就断流的问题。
@@ -596,6 +619,29 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.7
+
+外掛現在可以依授權接入請求處理、用量報表和獨立頁面。透過 Gemini 或 Antigravity 處理工具結果時，圖片也能隨工具回應傳給模型。
+
+### 新增功能
+
+- **外掛 API 1.1**：外掛可宣告所需能力，例如觀察串流回應、產生報表或在控制台提供獨立頁面。改寫請求仍需明確授權。現有 API 1.0 保留為相容基準。詳見[外掛 API](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-api.md)和[擴充能力指南](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-extensions.md)。
+- **安裝與授權**：安裝時顯示實際安裝版本或由主程式協商出的候選版本。確認畫面會列出所需的服務商與排程任務存取範圍；身分驗證和憑證等額外權限可按需授權。
+- **新版官網示範**：[官網](https://mixin.edwardlyz.top/)新增中英文互動示範，可先試用模型設定、Agent 串接和路由等操作。
+
+### 錯誤修正
+
+- 修正 Gemini / Antigravity 請求中工具回傳的內嵌圖片遺失，並補齊工具結果的參照與顯示名稱處理。（[#236](https://github.com/Edward-lyz/codex-mixin/pull/236)）
+- 修正啟用強制請求政策後，Codex 新對話可能無法產生短標題的問題。上游簽發的推理密文可隨標題請求傳遞，其他無法檢查的內容仍受原政策約束。
+
+### 升級說明
+
+- 舊版模型指紋外掛的記錄只在主程式能確認安裝來源一致時自動移轉。無法確認來源時，舊記錄保留在原處，新面板不會自動匯入。
+
+### 致謝
+
+- 感謝回報 Gemini / Antigravity 工具結果問題並協助驗證的使用者。
+
 ## v1.0.6
 
 現在可以直接在 Mixin 裡查看 Codex、Claude Code 和 Antigravity CLI 的歷史用量，不用事先接入閘道。也可以選一個額度，固定顯示在選單列圖示旁。這次還修好了模型長時間思考或輸出時，一到 10 分鐘就中斷串流的問題。
@@ -1193,6 +1239,29 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.7
+
+Plugins can now request access to request processing, usage reports, and dedicated console pages. Gemini and Antigravity requests also preserve images returned by tools.
+
+### New features
+
+- **Plugin API 1.1**: Plugins can declare capabilities such as observing streamed responses, producing reports, and opening dedicated console pages. Rewriting requests requires explicit permission. API 1.0 remains the compatibility baseline. See the [plugin API](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-api.md) and [extensions guide](https://github.com/Edward-lyz/codex-mixin/blob/v1.0.7/docs/plugin-extensions.md).
+- **Plugin installation and permissions**: The console shows the installed version or the version selected by the host. Confirmation shows required provider and scheduled-task network access; extra access, such as authentication or credentials, remains opt-in.
+- **Interactive website demos**: The [project site](https://mixin.edwardlyz.top/) now lets you preview model setup, agent connections, and routing in English and Chinese.
+
+### Fixes
+
+- Fixed missing inline tool-result images in Gemini and Antigravity requests and improved handling of tool-result references and display names. ([#236](https://github.com/Edward-lyz/codex-mixin/pull/236))
+- Fixed Codex chat title generation when a required request policy is active. The title request can carry upstream-issued encrypted reasoning without relaxing checks on other uninspectable payloads.
+
+### Upgrade notes
+
+- The model-fingerprint plugin history migrates automatically only when Mixin verifies that the old and new installations come from the same source. If the source cannot be verified, the old history stays in place and the new panel does not import it automatically.
+
+### Thanks
+
+- Thanks to everyone who reported and helped verify the Gemini and Antigravity tool-result fixes.
+
 ## v1.0.6
 
 You can now check past usage for Codex, Claude Code, and Antigravity CLI in Mixin even if you never connected them to the gateway. You can also pin one quota next to the menu bar icon. Long reasoning and output streams no longer cut out at the ten-minute mark.
