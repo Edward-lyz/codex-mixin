@@ -427,3 +427,154 @@ async fn disconnect_clears_journal_when_target_config_directory_was_removed() {
         "disconnect must leave the uninstalled agent unmanaged"
     );
 }
+
+#[tokio::test]
+async fn disconnect_preserves_user_model_after_switching_back_to_original_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let freehand_home = root.join("freehand");
+    fs::create_dir_all(&freehand_home).unwrap();
+    let config_path = freehand_home.join("config.json");
+    let original = original_config();
+    fs::write(&config_path, original).unwrap();
+    configure_gateway(root);
+    let _guard = ServiceGuard { root };
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "connect freehand",
+    );
+
+    // User switches FreeHand back to their own connection and updates its model/window.
+    let mut switched_back: Value = serde_json::from_str(original).unwrap();
+    switched_back["model"] = json!("user-model-b");
+    switched_back["context_window"] = json!(256_000);
+    switched_back["connections"]["mine"]["config"]["model"] = json!("user-model-b");
+    switched_back["connections"]["mine"]["config"]["context_window"] = json!(256_000);
+    switched_back["connections"]["codex-mixin"] =
+        read_config(&freehand_home)["connections"]["codex-mixin"].clone();
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&switched_back).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        integration_state(root, &freehand_home).await,
+        "drift",
+        "switching back to a user connection must not appear managed"
+    );
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await,
+        "disconnect after switching back to user connection",
+    );
+    let mut expected = switched_back;
+    expected["connections"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codex-mixin");
+    assert_eq!(
+        read_config(&freehand_home),
+        expected,
+        "disconnect must remove the Mixin profile without overwriting the user connection's model or window"
+    );
+    assert_eq!(integration_state(root, &freehand_home).await, "unmanaged");
+}
+
+#[tokio::test]
+async fn disconnect_refuses_ambiguous_model_edit_when_connection_and_gateway_disagree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let freehand_home = root.join("freehand");
+    fs::create_dir_all(&freehand_home).unwrap();
+    let config_path = freehand_home.join("config.json");
+    fs::write(&config_path, original_config()).unwrap();
+    configure_gateway(root);
+    let _guard = ServiceGuard { root };
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "connect freehand",
+    );
+
+    // active_connection points back to `mine`, while gateway still points to Mixin.
+    let mut ambiguous = read_config(&freehand_home);
+    ambiguous["active_connection"] = json!("mine");
+    ambiguous["model"] = json!("ambiguous-model");
+    let ambiguous_text = serde_json::to_string_pretty(&ambiguous).unwrap();
+    fs::write(&config_path, &ambiguous_text).unwrap();
+
+    let refused = run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await;
+    assert!(
+        !refused.status.success(),
+        "disconnect must fail closed when active_connection and gateway disagree"
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        ambiguous_text,
+        "a refused disconnect must leave the config untouched"
+    );
+}
+
+#[tokio::test]
+async fn disconnect_removes_empty_created_config_after_model_switch_and_keeps_user_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let freehand_home = root.join("freehand");
+    fs::create_dir_all(&freehand_home).unwrap();
+    configure_gateway(root);
+    let _guard = ServiceGuard { root };
+    let config_path = freehand_home.join("config.json");
+
+    // Case 1: no pre-existing config, user only switched models under Mixin -> file must be deleted.
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "connect without pre-existing config",
+    );
+    let mut switched = read_config(&freehand_home);
+    switched["model"] = json!("switched-model-fhup");
+    switched["context_window"] = json!(1_000_000);
+    switched["connections"]["codex-mixin"]["config"]["model"] = json!("switched-model-fhup");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&switched).unwrap(),
+    )
+    .unwrap();
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await,
+        "disconnect created config after model switch",
+    );
+    assert!(
+        !config_path.exists(),
+        "an empty config file created by Mixin must be deleted instead of left as {{}}"
+    );
+
+    // Case 2: no pre-existing config, user switched models AND added an unrelated key -> keep file with that key.
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "reconnect without pre-existing config",
+    );
+    let mut with_user_key = read_config(&freehand_home);
+    with_user_key["model"] = json!("switched-model-fhup");
+    with_user_key["reasoning_effort"] = json!("high");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&with_user_key).unwrap(),
+    )
+    .unwrap();
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await,
+        "disconnect created config with added user key",
+    );
+    assert_eq!(
+        read_config(&freehand_home),
+        json!({ "reasoning_effort": "high" }),
+        "unrelated user keys added after connect must survive disconnect"
+    );
+}

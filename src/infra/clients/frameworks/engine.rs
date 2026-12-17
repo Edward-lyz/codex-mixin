@@ -446,6 +446,19 @@ fn names_mixin_model(value: &Value) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn is_mixin_owned(field: &Field) -> bool {
+    field
+        .path
+        .iter()
+        .any(|segment| segment.starts_with(super::PROVIDER))
+}
+
+enum RestoreAction {
+    Skip,
+    Remove,
+    Write(String),
+}
+
 pub(super) fn is_managed(manifest: &Path) -> anyhow::Result<bool> {
     is_managed_except(manifest, &[])
 }
@@ -486,58 +499,97 @@ pub(super) fn verify_removable(manifest: &Path, free: &[&[&str]]) -> anyhow::Res
     plan_removal(&journal, free).map(drop)
 }
 
+fn plan_entry_removal(entry: &Entry, free: &[&[&str]]) -> anyhow::Result<RestoreAction> {
+    let Some(current) = read(&entry.path)? else {
+        // The target file is already gone (for example, the agent was uninstalled);
+        // skip it instead of scheduling a deletion that could race with a new save.
+        return Ok(RestoreAction::Skip);
+    };
+    if entry.original.as_deref() == Some(current.as_str()) {
+        return Ok(RestoreAction::Skip);
+    }
+    if current == entry.applied {
+        return Ok(match &entry.original {
+            Some(text) => RestoreAction::Write(text.clone()),
+            None => RestoreAction::Remove,
+        });
+    }
+    let mut value = parse(Some(&current), entry.format)?;
+    // The saved document distinguishes absent fields from explicit nulls
+    // even for journals that serialized both as `"before": null`.
+    let original = parse(entry.original.as_deref(), entry.format)?;
+    let all_non_free_applied = entry
+        .fields
+        .iter()
+        .filter(|field| !is_free(field, get(&value, &field.path), free))
+        .all(|field| get(&value, &field.path) == field.applied_value());
+    let all_non_free_original = !all_non_free_applied
+        && entry
+            .fields
+            .iter()
+            .filter(|field| !is_free(field, get(&value, &field.path), free))
+            .all(|field| get(&value, &field.path) == get(&original, &field.path));
+    for field in &entry.fields {
+        let actual = get(&value, &field.path);
+        let free_allowed = is_free(field, actual, free)
+            && (is_mixin_owned(field) || all_non_free_applied || all_non_free_original);
+        anyhow::ensure!(
+            actual == field.applied_value()
+                || actual == get(&original, &field.path)
+                || free_allowed,
+            "refusing to overwrite edited managed field in {}",
+            entry.path.display()
+        );
+    }
+    for field in &entry.fields {
+        let actual = get(&value, &field.path);
+        let free_field = is_free(field, actual, free);
+        // Preserve shared free fields (such as FreeHand's model/context_window)
+        // when every non-free managed field has already returned to its original
+        // state, so switching back to a user connection keeps its edits.
+        if free_field && !is_mixin_owned(field) && all_non_free_original {
+            continue;
+        }
+        // agy writes a `codex-mixin/` alias and allows native models while
+        // connected. Keep a non-Mixin choice only when Mixin applied that prefix;
+        // other agents (such as FreeHand) store raw routing IDs and must restore.
+        if field.path == ["model"]
+            && free_field
+            && field.applied_value().is_some_and(names_mixin_model)
+            && !actual.is_some_and(names_mixin_model)
+        {
+            continue;
+        }
+        set(
+            &mut value,
+            &field.path,
+            get(&original, &field.path).cloned(),
+        )?;
+    }
+    let encoded = encode(&value, entry.format)?;
+    let empty_created = entry.original.is_none()
+        && match entry.format {
+            Format::Env => encoded.is_empty(),
+            Format::Json | Format::Yaml | Format::Toml => {
+                value.as_object().is_some_and(serde_json::Map::is_empty)
+            }
+        };
+    if empty_created {
+        Ok(RestoreAction::Remove)
+    } else {
+        Ok(RestoreAction::Write(encoded))
+    }
+}
+
 fn plan_removal<'a>(
     journal: &'a Journal,
     free: &[&[&str]],
-) -> anyhow::Result<Vec<(&'a Path, Option<String>)>> {
-    let mut restores = Vec::new();
-    for entry in &journal.entries {
-        let current = read(&entry.path)?;
-        let restored = if current.is_none() {
-            // The target file is already gone (for example, the agent was uninstalled);
-            // nothing remains to overwrite, and disconnect must not recreate it.
-            None
-        } else if current == entry.original {
-            current
-        } else if current.as_deref() == Some(&entry.applied) {
-            entry.original.clone()
-        } else {
-            let mut value = parse(current.as_deref(), entry.format)?;
-            // The saved document distinguishes absent fields from explicit nulls
-            // even for journals that serialized both as `"before": null`.
-            let original = parse(entry.original.as_deref(), entry.format)?;
-            for field in &entry.fields {
-                let actual = get(&value, &field.path);
-                anyhow::ensure!(
-                    actual == field.applied_value()
-                        || actual == get(&original, &field.path)
-                        || is_free(field, actual, free),
-                    "refusing to overwrite edited managed field in {}",
-                    entry.path.display()
-                );
-            }
-            for field in &entry.fields {
-                // agy writes a `codex-mixin/` alias and allows native models while
-                // connected. Keep a non-Mixin choice only when Mixin applied that prefix;
-                // other agents (such as FreeHand) store raw routing IDs and must restore.
-                if field.path == ["model"]
-                    && is_free(field, get(&value, &field.path), free)
-                    && field.applied_value().is_some_and(names_mixin_model)
-                    && !get(&value, &field.path).is_some_and(names_mixin_model)
-                {
-                    continue;
-                }
-                set(
-                    &mut value,
-                    &field.path,
-                    get(&original, &field.path).cloned(),
-                )?;
-            }
-            Some(encode(&value, entry.format)?)
-        };
-        restores.push((entry.path.as_path(), restored));
-    }
-    Ok(restores)
+) -> anyhow::Result<Vec<(&'a Path, RestoreAction)>> {
+    journal
+        .entries
+        .iter()
+        .map(|entry| Ok((entry.path.as_path(), plan_entry_removal(entry, free)?)))
+        .collect()
 }
 
 pub(super) fn remove_except(manifest: &Path, free: &[&[&str]]) -> anyhow::Result<()> {
@@ -546,11 +598,17 @@ pub(super) fn remove_except(manifest: &Path, free: &[&[&str]]) -> anyhow::Result
     };
     let journal: Journal = serde_json::from_str(&text).context("parse framework undo journal")?;
     let restores = plan_removal(&journal, free)?;
-    for (path, contents) in restores {
-        match contents {
-            Some(text) => write_owner_only(path, text.as_bytes())?,
-            None if path.exists() => fs::remove_file(path)?,
-            None => {}
+    for (path, action) in restores {
+        match action {
+            RestoreAction::Skip => {}
+            RestoreAction::Write(text) => write_owner_only(path, text.as_bytes())?,
+            RestoreAction::Remove => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", path.display()));
+                }
+            },
         }
     }
     fs::remove_file(manifest)?;
