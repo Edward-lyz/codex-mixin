@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#quick-install"><strong>Download</strong></a> ·
   <a href="https://mixin.edwardlyz.top/en/">Website</a> ·
-  <a href="#supported-agents">52 agents</a> ·
+  <a href="#supported-agents">51 agents</a> ·
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki">Docs</a> ·
   <a href="README.md">简体中文</a>
 </p>
@@ -21,7 +21,7 @@
 
 **Tuned for performance.** From the finely tuned Rust core to the carefully crafted interface, every byte counts. Built for you, Mixin handles it all with just [3.6 MB](docs/benchmarks/2026-12-15-gateway-memory.md) of memory.
 
-**Broad support for agent frameworks.** Connect and manage [52 agent harnesses](#supported-agents) in one place, including Claude Code, Claude Desktop, ZCode, DSH, and Pi.
+**Broad support for agent frameworks.** Connect and manage [51 agent harnesses](#supported-agents) in one place, including Claude Code, Claude Desktop, ZCode, DSH, and Pi.
 
 **Smarter context management.** We started with the original [Billion Context](docs/context-engine.md#模型侧接口) algorithm and refined it over time to help models stay on track through long conversations.
 
@@ -95,7 +95,7 @@ Open `http://127.0.0.1:8318` on the host and enter the token from the logs. On f
     <td align="center" width="14%"><img src="desktop/assets/agents/codex.svg" width="30" height="30" alt=""><br><sub>Codex</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/claude.svg" width="30" height="30" alt=""><br><sub>Claude Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/opencode-dark.svg"><img src="docs/assets/agents/opencode-light.svg" width="30" height="30" alt=""></picture><br><sub>OpenCode</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-local-dark.svg"><img src="docs/assets/agents/cursor-local-light.svg" width="30" height="30" alt=""></picture><br><sub>Cursor</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-local-dark.svg"><img src="docs/assets/agents/cursor-local-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/gemini.svg" width="30" height="30" alt=""><br><sub>Gemini CLI</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-dark.svg"><img src="docs/assets/agents/vscode-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/zed-dark.svg"><img src="docs/assets/agents/zed-light.svg" width="30" height="30" alt=""></picture><br><sub>Zed</sub></td>
@@ -125,7 +125,7 @@ Open `http://127.0.0.1:8318` on the host and enter the token from the logs. On f
     <td align="center" width="14%"><img src="desktop/assets/agents/freehand.svg" width="30" height="30" alt=""><br><sub>FreeHand</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/fx-dark.svg"><img src="docs/assets/agents/fx-light.svg" width="30" height="30" alt=""></picture><br><sub>fx</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/goose-dark.svg"><img src="docs/assets/agents/goose-light.svg" width="30" height="30" alt=""></picture><br><sub>Goose</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-dark.svg"><img src="docs/assets/agents/grok-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-dark.svg"><img src="docs/assets/agents/grok-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
   </tr>
   <tr>
     <td align="center" width="14%"><img src="docs/assets/agents/hanako.svg" width="30" height="30" alt=""><br><sub>Hanako</sub></td>
@@ -157,9 +157,8 @@ Open `http://127.0.0.1:8318` on the host and enter the token from the logs. On f
 </table>
 
 <table>
-  <tr><th colspan="3">Vendor-native models only</th><th>Orchestration client</th></tr>
+  <tr><th colspan="2">Vendor-native models only</th><th>Orchestration client</th></tr>
   <tr>
-    <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-dark.svg"><img src="docs/assets/agents/cursor-light.svg" width="30" height="30" alt=""></picture><br><sub>Cursor CLI</sub></td>
     <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/copilot-dark.svg"><img src="docs/assets/agents/copilot-light.svg" width="30" height="30" alt=""></picture><br><sub>Copilot CLI</sub></td>
     <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/devin-dark.svg"><img src="docs/assets/agents/devin-light.svg" width="30" height="30" alt=""></picture><br><sub>Devin</sub></td>
     <td align="center" width="25%"><img src="desktop/assets/agents/crommacode.png" width="30" height="30" alt=""><br><sub>CrommaCode</sub></td>

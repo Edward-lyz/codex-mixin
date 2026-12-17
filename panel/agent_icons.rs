@@ -89,11 +89,6 @@ pub(super) const AGENT_ICONS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../desktop/assets/agents/crush.png"),
     ),
     (
-        "cursor",
-        "image/svg+xml",
-        include_bytes!("../desktop/assets/agents/cursor.svg"),
-    ),
-    (
         "cursor-local",
         "image/svg+xml",
         include_bytes!("../desktop/assets/agents/cursor-local.svg"),
@@ -266,7 +261,6 @@ pub(super) const TEMPLATE_AGENT_ICONS: &[&str] = &[
     "commandcode",
     "copilot",
     "copilot-jetbrains",
-    "cursor",
     "cursor-local",
     "devin",
     "droid",

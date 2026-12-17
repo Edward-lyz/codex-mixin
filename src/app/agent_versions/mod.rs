@@ -221,11 +221,7 @@ const SPECS: [AgentSpec; AGENT_VERSION_IDS.len()] = [
         desktop_app: Some(DesktopApp::Goose),
         ..agent_spec("goose", Some("goose"), &[], &["block-goose-cli"])
     },
-    agent_spec("cursor", Some("cursor-agent"), &[], &[]),
-    AgentSpec {
-        desktop_app: Some(DesktopApp::Cursor),
-        ..agent_spec("cursor-local", None, &[], &[])
-    },
+    agent_spec("cursor-local", None, &[], &[]),
     AgentSpec {
         desktop_app: Some(DesktopApp::Zed),
         ..agent_spec("zed", Some("zed"), &[], &[])
@@ -570,6 +566,19 @@ fn push_error(info: &mut AgentCliInfo, message: String) {
 
 /// What one agent's CLI is on this machine, without asking the network.
 fn inspect_local(spec: &AgentSpec) -> LocalState {
+    // Standard Cursor/Grok Build registration cannot prove Private Inference.
+    if spec.id == "cursor-local" {
+        let app_path = platform::agent_cli::cursor_editor_program()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned());
+        return LocalState {
+            info: AgentCliInfo {
+                app_path,
+                ..AgentCliInfo::default()
+            },
+            updater: None,
+        };
+    }
     let installation = spec
         .desktop_app
         .map(platform::agent_cli::desktop_app_installation);
@@ -635,9 +644,7 @@ fn locate_cli(spec: &AgentSpec, command: &str) -> Option<PathBuf> {
     if spec.id == "grok" {
         return platform::agent_cli::grok_build_cli_program();
     }
-    if let Some(bin) = platform::agent_cli::find_command(command)
-        && (spec.id != "cursor" || !platform::agent_cli::cursor_runs_grok(&bin))
-    {
+    if let Some(bin) = platform::agent_cli::find_command(command) {
         return Some(bin);
     }
     if spec.id == "codex"

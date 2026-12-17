@@ -270,19 +270,31 @@ pub fn grok_build_cli_program() -> Option<PathBuf> {
     })
 }
 
-fn private_inference_product(path: &Path) -> bool {
+fn private_inference_product(path: &Path, rebranded_install: bool) -> bool {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|product| product["nameShort"].as_str().map(str::to_owned))
         .is_some_and(|name| {
-            ["Cursor Private Inference", "Grok Build Private Inference"]
-                .iter()
-                .any(|expected| name.trim().eq_ignore_ascii_case(expected))
+            name.trim().eq_ignore_ascii_case("Grok Build Private Inference")
+                // Current Windows releases still use this metadata under the
+                // rebranded install name (yetone/magpie#9776).
+                || (rebranded_install && name.trim().eq_ignore_ascii_case("Cursor Private Inference"))
         })
 }
 
-/// Find only the desktop edition that accepts managed private-inference credentials.
+fn grok_build_private_appimage(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let name = name.to_ascii_lowercase().replace(['_', '-', ' '], "");
+                name.starts_with("grokbuildprivateinference") && name.ends_with(".appimage")
+            })
+}
+
+/// Find only the current desktop edition that accepts private-inference credentials.
 pub fn cursor_editor_program() -> anyhow::Result<PathBuf> {
     let mut candidates = Vec::new();
     if cfg!(target_os = "macos") {
@@ -303,7 +315,11 @@ pub fn cursor_editor_program() -> anyhow::Result<PathBuf> {
                     "Cursor",
                     "Electron",
                 ] {
-                    candidates.push((bundle.join("MacOS").join(name), product.clone()));
+                    candidates.push((
+                        bundle.join("MacOS").join(name),
+                        product.clone(),
+                        app == "Grok Build Private Inference.app",
+                    ));
                 }
             }
         }
@@ -320,42 +336,53 @@ pub fn cursor_editor_program() -> anyhow::Result<PathBuf> {
                             "Grok Build.exe",
                             "Cursor.exe",
                         ] {
-                            candidates.push((install.join(name), product.clone()));
+                            candidates.push((
+                                install.join(name),
+                                product.clone(),
+                                dir == "Grok Build Private Inference",
+                            ));
                         }
                     }
                 }
             }
         }
     }
-    // Linux packages may be a named AppImage or a resources/app installation.
+    #[cfg(windows)]
+    if let Ok(Some((exe, _))) = desktop_app_installation(DesktopApp::GrokBuildPrivateInference)
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push((exe.clone(), dir.join("resources/app/product.json"), true));
+    }
     for command in ["grok-build-private-inference", "cursor"] {
         if let Some(program) = find_command(command) {
             let app = real_executable(&program);
             if let Some(dir) = app.parent() {
-                candidates.push((app.clone(), dir.join("resources/app/product.json")));
+                candidates.push((app.clone(), dir.join("resources/app/product.json"), false));
             }
-            if app
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    let name = name.to_ascii_lowercase().replace(['_', '-', ' '], "");
-                    name.ends_with(".appimage")
-                        && (name.starts_with("cursorprivateinference")
-                            || name.starts_with("grokbuildprivateinference"))
-                })
-                && app.is_file()
-            {
+            if grok_build_private_appimage(&app) {
                 return Ok(app);
             }
         }
     }
-    candidates
+    let found = candidates
         .into_iter()
-        .find(|(exe, product)| exe.is_file() && private_inference_product(product))
-        .map(|(exe, _)| exe)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Grok Build Private Inference desktop executable is not installed")
+        .find(|(exe, product, rebranded_install)| {
+            exe.is_file() && private_inference_product(product, *rebranded_install)
         })
+        .map(|(exe, _, _)| exe);
+    #[cfg(target_os = "linux")]
+    let found = found.or_else(|| {
+        ["Applications", "Downloads", ".local/bin"]
+            .into_iter()
+            .filter_map(|folder| std::fs::read_dir(super::home_dir().join(folder)).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| grok_build_private_appimage(path))
+    });
+    found.ok_or_else(|| {
+        anyhow::anyhow!("Grok Build Private Inference desktop executable is not installed")
+    })
 }
 
 /// Run a prepared command to completion within `timeout`. The command never

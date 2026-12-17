@@ -69,11 +69,6 @@
     "template": true,
     "source": "magpie/internal/gui/assets/icons/goose.svg"
   },
-  "cursor": {
-    "file": "cursor.svg",
-    "template": true,
-    "source": "magpie/internal/gui/assets/icons/cursor.svg"
-  },
   "cursor-local": {
     "file": "cursor-local.svg",
     "template": true,

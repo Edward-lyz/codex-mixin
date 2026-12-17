@@ -1177,7 +1177,7 @@ pub(super) enum AgentCommand {
         #[arg(value_parser = connectable_agent_id)]
         id: String,
     },
-    /// Read or select a vendor-native model for AGY CLI, Cursor CLI, Copilot CLI or Devin.
+    /// Read or select a vendor-native model for AGY CLI, Copilot CLI or Devin.
     Model {
         #[arg(value_parser = agent_id)]
         id: String,
