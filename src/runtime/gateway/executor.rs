@@ -974,7 +974,7 @@ fn contains_uninspectable_policy_input(body: &serde_json::Value) -> bool {
                 fields.get("type").and_then(|v| v.as_str()) == Some("reasoning")
                     && fields
                         .get("encrypted_content")
-                        .is_some_and(|v| v.is_string())
+                        .is_some_and(serde_json::Value::is_string)
             });
             item.as_object().is_none_or(|fields| {
                 fields.iter().any(|(key, value)| {
