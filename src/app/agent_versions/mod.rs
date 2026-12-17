@@ -285,7 +285,7 @@ const SPECS: [AgentSpec; AGENT_VERSION_IDS.len()] = [
         desktop_app: Some(DesktopApp::QoderCn),
         ..agent_spec("qoder-cn", Some("qoderclicn"), &[], &[])
     },
-    agent_spec("grok", None, &[], &[]),
+    agent_spec("grok", Some("grok"), &[], &[]),
     AgentSpec {
         desktop_app: Some(DesktopApp::ZCode),
         ..agent_spec("zcode", None, &[], &[])
@@ -632,7 +632,12 @@ fn inspect_cli(spec: &AgentSpec, bin: PathBuf, app_version: Option<String>) -> L
 /// location under the home folder, which a terminal opened now may not have
 /// on `PATH`.
 fn locate_cli(spec: &AgentSpec, command: &str) -> Option<PathBuf> {
-    if let Some(bin) = platform::agent_cli::find_command(command) {
+    if spec.id == "grok" {
+        return platform::agent_cli::grok_build_cli_program();
+    }
+    if let Some(bin) = platform::agent_cli::find_command(command)
+        && (spec.id != "cursor" || !platform::agent_cli::cursor_runs_grok(&bin))
+    {
         return Some(bin);
     }
     if spec.id == "codex"
