@@ -115,7 +115,11 @@ pub fn route_reference_issues(
                 .map(ModelRoute::Failover),
         )
     {
-        let missing_models = missing_route_models(&route, &providers);
+        let missing_models = missing_route_models(
+            &route,
+            &providers,
+            crate::config::stored_default_openai_provider(stored),
+        );
         if !missing_models.is_empty() {
             issues.push(RouteReferenceIssue {
                 model: route.model(),
@@ -154,10 +158,22 @@ pub(crate) fn disable_unavailable_routes(
     Ok(disabled)
 }
 
-fn missing_route_models(route: &ModelRoute, providers: &ProviderRegistry) -> Vec<String> {
+fn missing_route_models(
+    route: &ModelRoute,
+    providers: &ProviderRegistry,
+    default: Option<&ProviderDefinition>,
+) -> Vec<String> {
     let references = match route {
         ModelRoute::Fusion(profile) | ModelRoute::Schedule(profile) => profile.referenced_models(),
-        ModelRoute::Failover(route) => route.models().map(String::as_str).collect::<Vec<_>>(),
+        ModelRoute::Failover(route) => {
+            return route
+                .models()
+                .filter(|reference| {
+                    crate::config::resolve_failover_target(reference, providers, default).is_none()
+                })
+                .cloned()
+                .collect();
+        }
     };
     missing_model_references(references, providers)
 }

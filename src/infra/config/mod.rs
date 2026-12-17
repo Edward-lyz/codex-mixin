@@ -22,7 +22,9 @@ pub use failover::{
     FailoverActivity, FailoverRoute, FailoverSwitch, MAX_FAILOVER_FALLBACKS,
     validate_failover_model_references, validate_failover_routes,
 };
-pub(crate) use failover::{load_failover_activity, save_failover_activity};
+pub(crate) use failover::{
+    load_failover_activity, resolve_failover_target, save_failover_activity,
+};
 pub use fusion::{
     CriticToolsConfig, FUSION_MODEL_PREFIX, FUSION_POLICY_VERSION, FusionDecisionRule,
     FusionEffort, FusionMode, FusionModelRole, FusionPolicy, FusionProfile, FusionTimeRoute,
@@ -61,6 +63,16 @@ pub(crate) fn validate_official_model_selection(
         "official model is not selected: {model}"
     );
     Ok(())
+}
+
+pub(crate) fn stored_default_openai_provider(
+    config: &StoredGatewayConfig,
+) -> Option<&ProviderDefinition> {
+    let id = config.default_openai_account.as_ref()?.instance_id()?;
+    config
+        .providers
+        .iter()
+        .find(|provider| provider.id == id && provider.is_default_account_binding())
 }
 
 /// Default listener: loopback only on port 8317, falling back to a free port

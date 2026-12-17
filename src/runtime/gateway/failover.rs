@@ -216,21 +216,18 @@ pub(super) fn route_by_entry<'a>(
     routes: &'a [FailoverRoute],
     model: &str,
 ) -> Option<&'a FailoverRoute> {
-    if let Some(id) = model
-        .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
-        .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
-    {
-        return routes.iter().find(|route| route.id.as_deref() == Some(id));
-    }
-    routes
-        .iter()
-        .find(|route| route.id.is_none() && route.source == model)
-        .or_else(|| {
-            let decoded = crate::provider::unflatten_model_id(model)?;
-            routes
-                .iter()
-                .find(|route| route.id.is_none() && route.source == decoded)
-        })
+    let exact = |model: &str| {
+        if let Some(id) = model
+            .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
+            .or_else(|| model.strip_prefix(crate::config::LEGACY_FUSION_MODEL_PREFIX))
+        {
+            return routes.iter().find(|route| route.id.as_deref() == Some(id));
+        }
+        routes
+            .iter()
+            .find(|route| route.id.is_none() && route.source == model)
+    };
+    exact(model).or_else(|| exact(&crate::provider::unflatten_model_id(model)?))
 }
 
 pub(super) fn route_for<'a>(

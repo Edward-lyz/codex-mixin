@@ -142,8 +142,9 @@ pub fn validate_failover_routes(routes: &[FailoverRoute]) -> anyhow::Result<()> 
 pub fn validate_failover_model_references(
     routes: &[FailoverRoute],
     providers: &ProviderRegistry,
+    default: Option<&crate::provider::ProviderDefinition>,
 ) -> anyhow::Result<()> {
-    validate_resolvable_targets(routes, providers, false)
+    validate_resolvable_targets(routes, providers, default, false)
 }
 
 /// A provider retirement during an upgrade is distinct from a model delisting.
@@ -151,34 +152,38 @@ pub fn validate_failover_model_references(
 pub(super) fn validate_all_failover_model_references(
     routes: &[FailoverRoute],
     providers: &ProviderRegistry,
+    default: Option<&crate::provider::ProviderDefinition>,
 ) -> anyhow::Result<()> {
-    validate_resolvable_targets(routes, providers, true)
+    validate_resolvable_targets(routes, providers, default, true)
+}
+
+/// A bound account can be routable before its model catalog has been warmed.
+pub(crate) fn resolve_failover_target<'a>(
+    reference: &'a str,
+    providers: &'a ProviderRegistry,
+    default: Option<&'a crate::provider::ProviderDefinition>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some(model) = reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
+        let default = default?;
+        super::validate_official_model_selection(default, model).ok()?;
+        return Some((&default.id, model));
+    }
+    providers
+        .resolve(reference)
+        .map(|resolved| (resolved.provider.id(), resolved.upstream_model_id))
 }
 
 fn validate_resolvable_targets(
     routes: &[FailoverRoute],
     providers: &ProviderRegistry,
+    default: Option<&crate::provider::ProviderDefinition>,
     require_all: bool,
 ) -> anyhow::Result<()> {
-    let default = providers
-        .providers()
-        .iter()
-        .find(|provider| provider.definition().is_default_account_binding());
     let mut anonymous_sources = HashSet::new();
     for route in routes {
         let mut targets = HashSet::new();
         for reference in route.models() {
-            let target = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
-                Some(model) => default
-                    .is_none_or(|provider| {
-                        super::validate_official_model_selection(provider.definition(), model)
-                            .is_ok()
-                    })
-                    .then(|| (default.map_or("official", |provider| provider.id()), model)),
-                None => providers
-                    .resolve(reference)
-                    .map(|resolved| (resolved.provider.id(), resolved.upstream_model_id)),
-            };
+            let target = resolve_failover_target(reference, providers, default);
             let Some(target) = target else {
                 anyhow::ensure!(
                     !require_all,

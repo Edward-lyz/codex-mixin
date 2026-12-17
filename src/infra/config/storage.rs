@@ -507,7 +507,11 @@ fn save_stored_config_to_path_unlocked(
         .filter(|route| !config.disabled_routes.contains(&route.entry_model()))
         .cloned()
         .collect::<Vec<_>>();
-    validate_failover_model_references(&enabled_failover_routes, &providers)?;
+    validate_failover_model_references(
+        &enabled_failover_routes,
+        &providers,
+        super::stored_default_openai_provider(config),
+    )?;
     if let Some(id) = config
         .failover_routes
         .iter()
