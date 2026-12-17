@@ -322,3 +322,108 @@ async fn connect_without_an_existing_config_leaves_no_trace_after_disconnect() {
         "a configuration Mixin created must be removed again, not left behind"
     );
 }
+
+#[tokio::test]
+async fn disconnect_restores_original_model_after_freehand_model_switch() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let freehand_home = root.join("freehand");
+    fs::create_dir_all(&freehand_home).unwrap();
+    let config_path = freehand_home.join("config.json");
+    let original = original_config();
+    fs::write(&config_path, original).unwrap();
+    configure_gateway(root);
+    let _guard = ServiceGuard { root };
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "connect freehand",
+    );
+
+    let mut edited = read_config(&freehand_home);
+    edited["model"] = json!("switched-model-fhup");
+    edited["context_window"] = json!(1_000_000);
+    edited["connections"]["codex-mixin"]["config"]["model"] = json!("switched-model-fhup");
+    edited["connections"]["codex-mixin"]["config"]["context_window"] = json!(1_000_000);
+    edited["reasoning_effort"] = json!("high");
+    fs::write(&config_path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    assert_eq!(
+        integration_state(root, &freehand_home).await,
+        "managed",
+        "switching models inside FreeHand must keep the integration managed"
+    );
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await,
+        "disconnect after switching FreeHand model",
+    );
+    let mut expected: Value = serde_json::from_str(original).unwrap();
+    expected["reasoning_effort"] = json!("high");
+    assert_eq!(
+        read_config(&freehand_home),
+        expected,
+        "disconnect must restore the original model and context window while keeping unrelated keys"
+    );
+    assert_eq!(
+        integration_state(root, &freehand_home).await,
+        "unmanaged",
+        "disconnect must clear the managed state"
+    );
+}
+
+#[tokio::test]
+async fn disconnect_clears_journal_when_target_config_directory_was_removed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let root = root.as_path();
+    let freehand_home = root.join("freehand");
+    fs::create_dir_all(&freehand_home).unwrap();
+    let config_path = freehand_home.join("config.json");
+    fs::write(&config_path, original_config()).unwrap();
+    configure_gateway(root);
+    let _guard = ServiceGuard { root };
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "connect", "freehand"]).await,
+        "connect freehand",
+    );
+
+    // Simulate uninstalling the agent and wiping its configuration directory.
+    fs::remove_dir_all(&freehand_home).unwrap();
+
+    assert_eq!(
+        integration_state(root, &freehand_home).await,
+        "drift",
+        "a deleted managed config must still report drift until disconnected"
+    );
+
+    assert_success(
+        &run_cli(root, &freehand_home, &["agent", "disconnect", "freehand"]).await,
+        "disconnect after target config directory was removed",
+    );
+    assert!(
+        !freehand_home.exists(),
+        "disconnect must not recreate a deleted agent configuration directory"
+    );
+    assert!(
+        !root
+            .join("framework-integrations")
+            .join("freehand.json")
+            .exists(),
+        "the undo journal must be removed after disconnect"
+    );
+    assert!(
+        !root
+            .join("framework-integrations")
+            .join("freehand.launch.json")
+            .exists(),
+        "the managed launch file must be removed after disconnect"
+    );
+    assert_eq!(
+        integration_state(root, &freehand_home).await,
+        "unmanaged",
+        "disconnect must leave the uninstalled agent unmanaged"
+    );
+}
