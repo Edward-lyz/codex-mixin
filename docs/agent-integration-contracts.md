@@ -1,6 +1,6 @@
 # Agent integration contracts
 
-The catalog contains 53 entries in both default and `client-auth` builds: 52 coding agents plus the CrommaCode orchestration client. These include 49 coding agents and CrommaCode using custom gateway models, and three vendor-native model managers. CrommaCode is not an agent engine; Mixin appears as one of its model providers while the user chooses a local harness.
+The catalog contains 52 entries in both default and `client-auth` builds: 51 coding agents plus the CrommaCode orchestration client. These include 49 coding agents and CrommaCode using custom gateway models, and two vendor-native model managers. CrommaCode is not an agent engine; Mixin appears as one of its model providers while the user chooses a local harness.
 
 The newly completed contracts were checked against [Magpie at 9f25de5](https://github.com/yetone/magpie/tree/9f25de56c719c67e4e331a360c0c0ee74f4f79e8/internal/agent), pinned on 2026-10-29. Magpie is an integration reference; vendor documentation linked below remains the authority where available.
 
@@ -23,13 +23,13 @@ The same connect/disconnect commands accept the IDs below. Restart the Agent aft
 - **Windows:** the native Registry provider reads per-user/system Uninstall and App Paths registrations, including 32-bit registrations. Executable version resources supply the version, with registered DisplayVersion when resources omit it. The PackageManager-backed `Get-AppxPackage` cmdlet covers matching per-user MSIX registrations. Stale registrations without an existing executable/package are ignored.
 - **Linux:** the system Python GIO binding (`python3-gi` on Debian/Ubuntu) uses `Gio.AppInfo` / `Gio.DesktopAppInfo` to resolve registered desktop entries and executable availability, respecting the desktop's XDG/Flatpak/Snap exports. There is no custom `.desktop` or `Exec` parser. Version is unknown unless the entry supplies `X-AppImage-Version` / `X-Version`. Missing GIO is reported as discovery unavailable, not a successful absent-app result.
 
-Desktop registration currently covers Codex/ChatGPT, Claude, DSH, OpenCode, OpenChamber, Goose, Cursor editor, Zed, VS Code/Insiders, VSCodium, Air, Reasonix, Qoder/CN, ZCode, WorkBuddy, CodeBuddy, Pencil, T3 Code, Hanako, Alma, Cindy and CrommaCode. Vendor names/identifiers remain an explicit catalog, not substring matching against every installed product. A plugin without a separately registered desktop application is not inferred from its host editor. Unregistered portable programs may need OS registration before they can be discovered as desktop applications.
+Desktop registration currently covers Codex/ChatGPT, Claude, DSH, OpenCode, OpenChamber, Goose, Grok Build Private Inference, Zed, VS Code/Insiders, VSCodium, Air, Reasonix, Qoder/CN, ZCode, WorkBuddy, CodeBuddy, Pencil, T3 Code, Hanako, Alma, Cindy and CrommaCode. Vendor names/identifiers remain an explicit catalog, not substring matching against every installed product. A plugin without a separately registered desktop application is not inferred from its host editor. Unregistered portable programs may need OS registration before they can be discovered as desktop applications.
 
 WorkBuddy and CodeBuddy render custom models as `name:id` unless the two values are identical. Mixin sets both to the routing ID so the native picker shows one identifier instead of repeating the model name, and puts the provider rate in the native `credits` column. Existing connections retain their captured configuration; disconnect and reconnect to regenerate their model list.
 
 For reasoning-capable Buddy models, Mixin writes native `reasoning.supportedEfforts` and `reasoning.defaultEffort` from its model capabilities. `none` and Mixin's delegated `ultra` mode are excluded from the native effort menu. `reasoning.canDisableThinking: false` selects the thinking variant directly; models without reasoning support receive no reasoning configuration.
 
-Grok Build has separate CLI and desktop connections. Use `grok` for the official CLI and for a `cursor-agent` launcher after `cursor-agent update --channel grok`: they read `$GROK_HOME/config.toml` (default `~/.grok/config.toml`), not the old Cursor CLI JSON. The `cursor` native-model adapter remains for legacy Cursor CLI. Use `cursor-local` for the Private Inference desktop edition, including its Grok Build branding. The standard desktop edition is not the target of this local environment integration. Existing agent IDs, keys, and config journals are unchanged.
+Grok Build has separate CLI and desktop connections. Use `grok` for the official CLI and for a `cursor-agent` launcher after `cursor-agent update --channel grok`: they read `$GROK_HOME/config.toml` (default `~/.grok/config.toml`), not the old Cursor CLI JSON. Use `cursor-local` for the Private Inference desktop edition, including its Grok Build branding. The standard desktop edition is not the target of this local environment integration. The retired `cursor` adapter is no longer offered; existing vendor files and journals are left in place. Run `codex-mixin agent disconnect cursor` only if you want to undo settings managed by an earlier Mixin version. The surviving desktop ID remains `cursor-local` so its managed keys and journals still work.
 
 Grok Build only enables `/effort` for a custom model entry when its config carries a non-empty `reasoning_efforts` menu. Mixin writes that menu from model capabilities and marks the resolved default level; `none` and the delegated `ultra` mode stay excluded as for Buddy. Models the provider marks as non-reasoning receive no menu. Existing connections must disconnect and reconnect to regenerate their model table.
 
@@ -74,14 +74,11 @@ For a connected AGY CLI, run `codex-mixin agent model agy --json` to see the man
 
 ## Vendor-native model management
 
-Cursor CLI (`cursor`), Copilot CLI (`copilot`) and Devin (`devin`) do not expose a verified general custom-backend endpoint. Their supported capability is explicitly `native_models`, using the vendor's account and model IDs. No gateway readiness, selected gateway model or client credential is required. Native files are `~/.cursor/cli-config.json`, `~/.copilot/settings.json`, and `$XDG_CONFIG_HOME/devin/config.json` (default `~/.config/devin/config.json`); Devin uses `%APPDATA%/devin/config.json` on Windows. Connecting captures the existing vendor-native model in a real undo journal. If no native model is configured, explicitly select one first; empty marker journals never count as managed.
+Copilot CLI (`copilot`) and Devin (`devin`) do not expose a verified general custom-backend endpoint. Their supported capability is explicitly `native_models`, using the vendor's account and model IDs. No gateway readiness, selected gateway model or client credential is required. Native files are `~/.copilot/settings.json` and `$XDG_CONFIG_HOME/devin/config.json` (default `~/.config/devin/config.json`); Devin uses `%APPDATA%/devin/config.json` on Windows. Connecting captures the existing vendor-native model in a real undo journal. If no native model is configured, explicitly select one first; empty marker journals never count as managed.
 
 ```sh
-codex-mixin agent model cursor --json
-codex-mixin agent model cursor --model VENDOR_MODEL_ID
 codex-mixin agent model copilot --model VENDOR_MODEL_ID --effort high
 codex-mixin agent model devin --model VENDOR_MODEL_VARIANT
-codex-mixin agent disconnect cursor
 ```
 
 Writes touch only native model fields and use the existing private undo journal. Repeated selections preserve unrelated user edits; disconnect restores the original model and leaves vendor credentials intact.
@@ -94,7 +91,7 @@ codex-mixin agent run agy
 codex-mixin agent launch cursor-local
 ```
 
-Terminal startup is required for agy, Cursor, Muse, Command Code, and authenticated fx/Empryo/Ante. Connecting installs reversible user zsh/bash/fish/PowerShell entries that invoke the same CLI; open a new terminal, then use the ordinary command. Entries preserve arguments and the selected Mixin configuration and contain no keys. Cursor uses `cursor`, never `cursor-agent`; fully quit existing editor processes first. Desktop entry points and Windows cmd are not intercepted. `agent run` inherits terminal I/O and `agent launch` opens a terminal explicitly. Disconnect removes only unchanged owned profile blocks, preserves unrelated edits, restores the managed configuration, and revokes that client's key. Open a new terminal after disconnecting.
+Terminal startup is required for agy, Grok Build Private Inference, Muse, Command Code, and authenticated fx/Empryo/Ante. Connecting installs reversible user zsh/bash/fish/PowerShell entries that invoke the same CLI; open a new terminal, then use the ordinary command. Entries preserve arguments and the selected Mixin configuration and contain no keys. The desktop terminal hook uses the vendor’s `cursor` command; fully quit the desktop app first. Desktop entry points and Windows cmd are not intercepted. `agent run` inherits terminal I/O and `agent launch` opens a terminal explicitly. Disconnect removes only unchanged owned profile blocks, preserves unrelated edits, restores the managed configuration, and revokes that client's key. Open a new terminal after disconnecting.
 
 Start FreeHand with `codex-mixin agent run freehand` or `codex-mixin agent launch freehand`. FreeHand uses Anthropic Messages for model IDs containing `claude-`, Chat Completions for IDs containing `gemini-`, and Responses for other IDs. The managed key reaches FreeHand through this launcher. Direct starts, including FreeHand's native desktop app, use the credentials already available to that process.
 

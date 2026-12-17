@@ -55,8 +55,9 @@ pub fn revoke_key_before_remove(id: &str) -> bool {
     registry::spec(id).is_ok_and(|spec| spec.revoke_key_before_remove)
 }
 
-pub fn limitation(_id: &str) -> Option<&'static str> {
-    None
+pub fn limitation(id: &str) -> Option<&'static str> {
+    (id == "cursor-local" && crate::platform::agent_cli::cursor_editor_program().is_err())
+        .then_some("Install Grok Build Private Inference to connect this desktop client.")
 }
 
 pub fn require_supported(id: &str) -> anyhow::Result<()> {
@@ -87,9 +88,13 @@ pub fn status(id: &str, manifest: &Path) -> anyhow::Result<IntegrationStatus> {
         );
     }
     let native = spec.is_native_models();
-    if let Some(detail) = limitation(id).filter(|_| !manifest.exists()) {
+    if let Some(detail) = limitation(id) {
         return Ok(IntegrationStatus {
-            state: "unsupported",
+            state: if manifest.exists() {
+                "drift"
+            } else {
+                "unsupported"
+            },
             mode: None,
             detail,
             error: None,
@@ -335,10 +340,9 @@ pub fn native_model(
     }
     anyhow::ensure!(spec.is_native_models(), "{id} does not support agent model");
     let path = match id {
-        "cursor" => home_path("", ".cursor/cli-config.json")?,
         "copilot" => home_path("", ".copilot/settings.json")?,
         "devin" => crate::platform::agent_cli::devin_settings_path()?,
-        _ => anyhow::bail!("native model management requires cursor, copilot or devin"),
+        _ => anyhow::bail!("native model management requires copilot or devin"),
     };
     native_model_at(id, manifest, &path, model, effort)
 }
@@ -352,7 +356,7 @@ fn native_model_at(
 ) -> anyhow::Result<Value> {
     use engine::{Format, Patch};
     anyhow::ensure!(
-        matches!(id, "cursor" | "copilot" | "devin"),
+        matches!(id, "copilot" | "devin"),
         "unsupported native model manager"
     );
     anyhow::ensure!(
@@ -375,13 +379,6 @@ fn native_model_at(
             );
         }
         let fields = match id {
-            "cursor" => vec![
-                field(
-                    &["model"],
-                    json!({"modelId":model,"displayModelId":model,"displayName":model}),
-                ),
-                field(&["hasChangedDefaultModel"], json!(true)),
-            ],
             "copilot" => {
                 let mut fields = vec![field(&["model"], json!(model))];
                 if let Some(effort) = effort {
@@ -406,7 +403,6 @@ fn native_model_at(
     }
     let value = engine::read_config(path, Format::Json)?;
     let selected = match id {
-        "cursor" => value.pointer("/model/modelId"),
         "copilot" => value.get("model"),
         _ => value.pointer("/agent/model"),
     }
@@ -415,6 +411,31 @@ fn native_model_at(
     Ok(
         json!({"id":id,"capability":"native_models","model":selected,"effort":value.get("effortLevel"),"managed":engine::is_managed(manifest)?}),
     )
+}
+
+/// Explicit one-way cleanup for the removed native Cursor adapter.
+pub fn remove_retired_cursor(state: &Path) -> anyhow::Result<()> {
+    let manifest = state.join("framework-integrations/cursor.json");
+    let Some(journal) = engine::read_record(&manifest)? else {
+        return Ok(());
+    };
+    let expected = home_path("", ".cursor/cli-config.json")?;
+    anyhow::ensure!(
+        journal["entries"].as_array().is_some_and(|entries| {
+            entries.len() == 1
+                && entries[0]["path"] == json!(expected)
+                && entries[0]["format"] == "Json"
+                && entries[0]["fields"].as_array().is_some_and(|fields| {
+                    fields.len() == 2
+                        && fields.iter().any(|field| field["path"] == json!(["model"]))
+                        && fields
+                            .iter()
+                            .any(|field| field["path"] == json!(["hasChangedDefaultModel"]))
+                })
+        }),
+        "unexpected retired Cursor undo journal; no settings were changed"
+    );
+    engine::remove(&manifest)
 }
 
 pub fn remove(id: &str, manifest: &Path) -> anyhow::Result<()> {

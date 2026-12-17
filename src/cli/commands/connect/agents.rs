@@ -64,6 +64,9 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
         AgentCommand::Run { id, arguments } => run_agent(&id, &arguments).await,
         AgentCommand::Launch { id } => {
             let title = resolve_agent_display_name(&id)?;
+            if id == "cursor-local" {
+                codex_mixin::clients::frameworks::require_supported(&id)?;
+            }
             let executable = std::env::current_exe()?;
             let directory = crate::cli::runtime::state_dir()
                 .join("agent-launchers")
@@ -400,6 +403,16 @@ fn connect_command(id: &str, mode: Option<AgentConnectMode>) -> anyhow::Result<C
 }
 
 async fn disconnect(id: &str) -> anyhow::Result<()> {
+    if id == "cursor" {
+        return tokio::task::spawn_blocking(|| {
+            let _lock = integration_lock()?;
+            codex_mixin::clients::frameworks::remove_retired_cursor(
+                &crate::cli::runtime::state_dir(),
+            )
+        })
+        .await
+        .context("retired Cursor cleanup worker failed")?;
+    }
     if agent_name(id).is_err() {
         if let Some(plugin) = find_installed_agent_plugin(id)? {
             return disconnect_plugin_agent(plugin).await;
@@ -458,7 +471,7 @@ async fn verify_integration(id: &str, expected: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::ensure!(
-        state.state == expected,
+        state.state == expected || (expected == "unmanaged" && state.state == "unsupported"),
         "{id} integration did not become {expected}: {}",
         state.error.as_deref().unwrap_or(state.detail)
     );

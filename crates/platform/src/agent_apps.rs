@@ -23,7 +23,8 @@ pub enum DesktopApp {
     OpenCode,
     OpenChamber,
     Goose,
-    Cursor,
+    #[cfg(windows)]
+    GrokBuildPrivateInference,
     Zed,
     VsCode,
     VsCodeInsiders,
@@ -52,7 +53,8 @@ impl DesktopApp {
         Self::OpenCode,
         Self::OpenChamber,
         Self::Goose,
-        Self::Cursor,
+        #[cfg(windows)]
+        Self::GrokBuildPrivateInference,
         Self::Zed,
         Self::VsCode,
         Self::VsCodeInsiders,
@@ -81,7 +83,11 @@ impl DesktopApp {
             Self::OpenCode => &["OpenCode", "opencode"],
             Self::OpenChamber => &["OpenChamber"],
             Self::Goose => &["Goose", "goose"],
-            Self::Cursor => &["Cursor"],
+            #[cfg(windows)]
+            Self::GrokBuildPrivateInference => &[
+                "Grok Build Private Inference",
+                "Grok Build Private Inference (User)",
+            ],
             Self::Zed => &["Zed", "Zed Preview"],
             Self::VsCode => &[
                 "Visual Studio Code",
@@ -120,7 +126,6 @@ impl DesktopApp {
             ],
             Self::ClaudeDesktop => &["com.anthropic.claudefordesktop", "Claude"],
             Self::Antigravity => &["com.google.antigravity", "antigravity"],
-            Self::Cursor => &["com.todesktop.230313mzl4w4u92", "cursor"],
             Self::Zed => &["dev.zed.Zed", "dev.zed.Zed-Preview", "zed"],
             Self::VsCode => &["com.microsoft.VSCode", "code"],
             Self::VsCodeInsiders => &["com.microsoft.VSCodeInsiders", "code-insiders"],
@@ -148,7 +153,6 @@ impl DesktopApp {
             Self::Antigravity => &["Antigravity.exe"],
             Self::Codex => &["Codex.exe", "ChatGPT.exe"],
             Self::Cindy => &["Cindy.exe", "CindyGlobal.exe"],
-            Self::Cursor => &["Cursor.exe"],
             Self::Zed => &["zed.exe"],
             _ => &[],
         }

@@ -22,7 +22,7 @@ pub struct NativeAppDriver {
 pub enum FrameworkKind {
     /// Declarative schema patches applied and journaled by `engine`.
     Schema,
-    /// Vendor-native model selection (`cursor`, `copilot`, `devin`) without a custom gateway URL.
+    /// Vendor-native model selection (`copilot`, `devin`) without a custom gateway URL.
     NativeVendorModels,
     /// Dedicated native desktop/editor app integration driver.
     NativeApp(NativeAppDriver),
@@ -169,7 +169,6 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::native_app("aside", "Aside", ASIDE_DRIVER, false),
     FrameworkSpec::schema("omo", "OmO"),
     FrameworkSpec::schema("goose", "Goose"),
-    FrameworkSpec::native_models("cursor", "Cursor CLI"),
     FrameworkSpec::schema_launch("cursor-local", "Grok Build Private Inference"),
     FrameworkSpec::native_app("zed", "Zed", ZED_DRIVER, false),
     FrameworkSpec::schema("vscode", "VS Code"),

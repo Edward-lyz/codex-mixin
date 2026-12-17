@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#快速安装"><strong>下载</strong></a> ·
   <a href="https://mixin.edwardlyz.top/">官网</a> ·
-  <a href="#支持的-agent">52 款 Agent</a> ·
+  <a href="#支持的-agent">51 款 Agent</a> ·
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a> ·
   <a href="README_en.md">English</a>
 </p>
@@ -21,7 +21,7 @@
 
 **极致的性能打磨**。Rust 核心反复优化，UI 层面精雕细琢，不浪费每一次内存使用。仅 [3.6MB](docs/benchmarks/2026-12-15-gateway-memory.md) 内存即可完成所有任务，为你而生。
 
-**广泛的框架支持**：Claude code 和桌面版，Zcode，DSH，Pi，等等共计 [52 款 Harness 框架](#支持的-agent)无缝接入管理。
+**广泛的框架支持**：Claude code 和桌面版，Zcode，DSH，Pi，等等共计 [51 款 Harness 框架](#支持的-agent)无缝接入管理。
 
 **合理的上下文管理**。内置 [Billion Context](docs/context-engine.md#模型侧接口) 原版算法后逐步打磨，为模型长上下文工作保驾护航。
 
@@ -95,7 +95,7 @@ docker logs codex-mixin
     <td align="center" width="14%"><img src="desktop/assets/agents/codex.svg" width="30" height="30" alt=""><br><sub>Codex</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/claude.svg" width="30" height="30" alt=""><br><sub>Claude Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/opencode-dark.svg"><img src="docs/assets/agents/opencode-light.svg" width="30" height="30" alt=""></picture><br><sub>OpenCode</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-local-dark.svg"><img src="docs/assets/agents/cursor-local-light.svg" width="30" height="30" alt=""></picture><br><sub>Cursor</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-local-dark.svg"><img src="docs/assets/agents/cursor-local-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/gemini.svg" width="30" height="30" alt=""><br><sub>Gemini CLI</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-dark.svg"><img src="docs/assets/agents/vscode-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/zed-dark.svg"><img src="docs/assets/agents/zed-light.svg" width="30" height="30" alt=""></picture><br><sub>Zed</sub></td>
@@ -125,7 +125,7 @@ docker logs codex-mixin
     <td align="center" width="14%"><img src="desktop/assets/agents/freehand.svg" width="30" height="30" alt=""><br><sub>FreeHand</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/fx-dark.svg"><img src="docs/assets/agents/fx-light.svg" width="30" height="30" alt=""></picture><br><sub>fx</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/goose-dark.svg"><img src="docs/assets/agents/goose-light.svg" width="30" height="30" alt=""></picture><br><sub>Goose</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-dark.svg"><img src="docs/assets/agents/grok-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-dark.svg"><img src="docs/assets/agents/grok-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
   </tr>
   <tr>
     <td align="center" width="14%"><img src="docs/assets/agents/hanako.svg" width="30" height="30" alt=""><br><sub>Hanako</sub></td>
@@ -157,9 +157,8 @@ docker logs codex-mixin
 </table>
 
 <table>
-  <tr><th colspan="3">仅管理厂商原生模型</th><th>编排客户端</th></tr>
+  <tr><th colspan="2">仅管理厂商原生模型</th><th>编排客户端</th></tr>
   <tr>
-    <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-dark.svg"><img src="docs/assets/agents/cursor-light.svg" width="30" height="30" alt=""></picture><br><sub>Cursor CLI</sub></td>
     <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/copilot-dark.svg"><img src="docs/assets/agents/copilot-light.svg" width="30" height="30" alt=""></picture><br><sub>Copilot CLI</sub></td>
     <td align="center" width="25%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/devin-dark.svg"><img src="docs/assets/agents/devin-light.svg" width="30" height="30" alt=""></picture><br><sub>Devin</sub></td>
     <td align="center" width="25%"><img src="desktop/assets/agents/crommacode.png" width="30" height="30" alt=""><br><sub>CrommaCode</sub></td>
