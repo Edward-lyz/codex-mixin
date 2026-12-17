@@ -645,7 +645,9 @@ impl Relocation {
                 after,
             });
         }
-        let path = codex_home.join("skills/.system/imagegen/scripts/image_gen.py");
+        // Recovery can run from a different working directory than relocation.
+        let path =
+            std::path::absolute(codex_home.join("skills/.system/imagegen/scripts/image_gen.py"))?;
         if path.is_file() {
             let before = fs::read(&path)?;
             if let Some(after) =
