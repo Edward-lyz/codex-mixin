@@ -348,7 +348,7 @@ async fn fails_over_on_upstream_model_not_found_before_catalog_refresh() {
 async fn assert_fallback_after_upstream_error(status: StatusCode) {
     let (upstream_url, requests) = spawn_failover_upstream(status).await;
     let mut config = failover_config(upstream_url);
-    // The working backup stays in configured slot 2 after catalog gaps are filtered.
+    // The working backup stays in configured slot 2 despite catalog gaps.
     config.failover_routes[0].fallbacks = vec![
         "missing-before-custom".to_owned(),
         "panel-a-custom".to_owned(),
@@ -1117,6 +1117,53 @@ async fn failover_late_backup_does_not_override_a_newer_primary_answer() {
             "DeepSeek-V4-Flash"
         ]
     );
+}
+
+#[tokio::test]
+async fn flat_failover_entries_work_for_minimax_chat_and_anthropic_messages() {
+    // Exact wire IDs exported for slash-bearing MiniMax model IDs.
+    let named_alias = "mixin-flat-v1-YXV0by90ZWFt";
+    let anonymous = "removed/source-custom";
+    let anonymous_alias = "mixin-flat-v1-cmVtb3ZlZC9zb3VyY2UtY3VzdG9t";
+    let fallback = "panel-a-custom".to_owned();
+    let (upstream_url, requests) = spawn_failover_upstream(StatusCode::NOT_FOUND).await;
+    let mut config = failover_config(upstream_url);
+    config.failover_routes = vec![
+        FailoverRoute {
+            id: Some("team".to_owned()),
+            source: anonymous.to_owned(),
+            fallbacks: vec![fallback.clone()],
+        },
+        FailoverRoute {
+            id: None,
+            source: anonymous.to_owned(),
+            fallbacks: vec![fallback],
+        },
+    ];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    for (path, model) in [
+        ("chat/completions", named_alias),
+        ("messages", anonymous),
+        ("messages", anonymous_alias),
+    ] {
+        let response = client.post(format!("{gateway}/v1/{path}"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":model,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}))
+            .send().await.unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["model"],
+            model,
+            "{path}: {body}"
+        );
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request["model"] == "panel-a"));
 }
 
 #[tokio::test]

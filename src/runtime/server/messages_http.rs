@@ -58,9 +58,14 @@ pub(super) async fn messages_body(
     if matches!(route, ResolvedModelRoute::Fusion { .. })
         || requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX)
         || requested_model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
-        || matches!(&route, ResolvedModelRoute::Provider { catalog_slug, .. }
-            if catalog_slug != requested_model
-                && state.config.failover_routes.iter().any(|route| route.entry_model() == requested_model))
+        || matches!(
+            &route,
+            ResolvedModelRoute::Provider {
+                catalog_slug,
+                failover_entry: Some(entry),
+                ..
+            } if catalog_slug != entry
+        )
     {
         // Routes speak OpenAI Responses; translate Claude requests into them.
         let request = normalize_message_request(&body, requested_model, false)?;

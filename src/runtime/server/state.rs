@@ -167,7 +167,11 @@ impl AppState {
             env_lookup,
         )?);
         crate::config::validate_fusion_model_references(&config.fusion_profiles, &providers)?;
-        crate::config::validate_failover_model_references(&config.failover_routes, &providers)?;
+        crate::config::validate_failover_model_references(
+            &config.failover_routes,
+            &providers,
+            config.default_openai_provider(),
+        )?;
         let config = Arc::new(config);
         let plugins = Arc::new(match plugin_root {
             Some(root) => crate::plugin_pipeline::PluginPipeline::load_from_root(root)?,

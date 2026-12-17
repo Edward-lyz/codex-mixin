@@ -249,6 +249,86 @@ async fn refresh_keeps_failover_enabled_until_no_members_remain() {
     assert_eq!(stored.disabled_routes, ["auto/failover-route"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_distinguishes_unbound_official_fallback_from_unwarmed_binding() {
+    use codex_mixin::provider::{OAuthCredentialSource, ProviderOAuthBinding};
+    for bound in [false, true] {
+        let models = Arc::new(Mutex::new(vec!["unrelated".to_owned()]));
+        let address = spawn_models_upstream(models).await;
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("gateway.json");
+        let mut provider = ProviderPreset::OpenRouter.create("openrouter", "fixture-key");
+        provider.base_url = format!("http://{address}");
+        provider.models_refreshed_at_ms = Some(1);
+        provider.cached_models = provider_models(&["source"]);
+        provider.selected_models = vec!["source".to_owned()];
+        let mut providers = vec![provider];
+        if bound {
+            let mut official = ProviderPreset::OpenAi.create("openai", "");
+            official.oauth = Some(ProviderOAuthBinding::new(
+                OAuthCredentialSource::Main,
+                Some("fixture-account".to_owned()),
+            ));
+            official.model_selection = codex_mixin::provider::ModelSelectionMode::All;
+            official.cached_models.clear();
+            providers.push(official);
+        }
+        save_stored_config_to_path(
+            &config_path,
+            &StoredGatewayConfig {
+                providers,
+                default_openai_account: bound
+                    .then(|| codex_mixin::provider::DefaultOpenAiAccount::new("openai")),
+                failover_routes: vec![FailoverRoute {
+                    id: Some("official-backup".to_owned()),
+                    source: "source-openrouter".to_owned(),
+                    fallbacks: vec!["official:gpt-fixture".to_owned()],
+                }],
+                ..StoredGatewayConfig::default()
+            },
+        )
+        .unwrap();
+        let routes = run_cli(
+            directory.path(),
+            &config_path,
+            &["--no-tui", "route", "list", "--json"],
+        )
+        .await;
+        assert!(
+            routes.status.success(),
+            "{}",
+            String::from_utf8_lossy(&routes.stderr)
+        );
+        let routes: Value = serde_json::from_slice(&routes.stdout).unwrap();
+        assert_eq!(
+            routes["routes"][0]["missing_models"],
+            if bound {
+                Value::Null
+            } else {
+                json!(["official:gpt-fixture"])
+            }
+        );
+        let discover = run_cli(
+            directory.path(),
+            &config_path,
+            &["--no-tui", "providers", "discover", "openrouter"],
+        )
+        .await;
+        assert!(
+            discover.status.success(),
+            "{}",
+            String::from_utf8_lossy(&discover.stderr)
+        );
+        let config = load_stored_config_from_path(&config_path).unwrap().unwrap();
+        assert_eq!(
+            config
+                .disabled_routes
+                .contains(&"auto/official-backup".to_owned()),
+            !bound
+        );
+    }
+}
+
 fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "panel-route".to_owned(),
