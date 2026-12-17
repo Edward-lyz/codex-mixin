@@ -52,7 +52,7 @@ pub(crate) fn save_failover_activity(
 }
 
 /// Explicit failover: when `source` fails before producing output (429, 5xx,
-/// connection or timeout), the gateway retries the same request against each
+/// connection, timeout, or a missing catalog entry), the gateway retries against each
 /// fallback in order. References use the same format as fusion profiles:
 /// a provider catalog slug or `official:<model>`.
 ///
@@ -143,6 +143,23 @@ pub fn validate_failover_model_references(
     routes: &[FailoverRoute],
     providers: &ProviderRegistry,
 ) -> anyhow::Result<()> {
+    validate_resolvable_targets(routes, providers, false)
+}
+
+/// A provider retirement during an upgrade is distinct from a model delisting.
+/// Keep affected legacy routes disabled rather than silently moving their traffic.
+pub(super) fn validate_all_failover_model_references(
+    routes: &[FailoverRoute],
+    providers: &ProviderRegistry,
+) -> anyhow::Result<()> {
+    validate_resolvable_targets(routes, providers, true)
+}
+
+fn validate_resolvable_targets(
+    routes: &[FailoverRoute],
+    providers: &ProviderRegistry,
+    require_all: bool,
+) -> anyhow::Result<()> {
     let default = providers
         .providers()
         .iter()
@@ -152,21 +169,23 @@ pub fn validate_failover_model_references(
         let mut targets = HashSet::new();
         for reference in route.models() {
             let target = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
-                Some(model) => {
-                    if let Some(provider) = default {
-                        super::validate_official_model_selection(provider.definition(), model)?;
-                    }
-                    (default.map_or("official", |provider| provider.id()), model)
-                }
-                None => {
-                    let resolved = providers.resolve(reference).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "failover route {} references unavailable provider model {reference}",
-                            route.source
-                        )
-                    })?;
-                    (resolved.provider.id(), resolved.upstream_model_id)
-                }
+                Some(model) => default
+                    .is_none_or(|provider| {
+                        super::validate_official_model_selection(provider.definition(), model)
+                            .is_ok()
+                    })
+                    .then(|| (default.map_or("official", |provider| provider.id()), model)),
+                None => providers
+                    .resolve(reference)
+                    .map(|resolved| (resolved.provider.id(), resolved.upstream_model_id)),
+            };
+            let Some(target) = target else {
+                anyhow::ensure!(
+                    !require_all,
+                    "failover route {} references unavailable model {reference}",
+                    route.entry_model()
+                );
+                continue;
             };
             anyhow::ensure!(
                 targets.insert(target),
@@ -180,6 +199,11 @@ pub fn validate_failover_model_references(
                 );
             }
         }
+        anyhow::ensure!(
+            !targets.is_empty(),
+            "failover route {} has no available provider models",
+            route.entry_model()
+        );
     }
     Ok(())
 }

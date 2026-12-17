@@ -12,6 +12,7 @@ pub(crate) struct UpstreamTarget {
     pub(crate) upstream_model_id: String,
     pub(crate) routing: Option<UpstreamRouting>,
     pub(crate) native_responses: Option<Box<BoundResponsesEndpoint>>,
+    pub(crate) failover_entry: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -36,12 +37,14 @@ impl RequestPlan {
                 provider_id,
                 upstream_model_id,
                 native_responses,
+                failover_entry,
             } => UpstreamTarget {
                 catalog_slug,
                 provider_id,
                 upstream_model_id,
                 routing,
                 native_responses,
+                failover_entry,
             },
             ResolvedModelRoute::Fusion { profile_id } => {
                 return Err(GatewayError::BadRequest(format!(
@@ -73,6 +76,7 @@ impl RequestPlan {
                 upstream_model_id,
                 routing,
                 native_responses: None,
+                failover_entry: None,
             },
             body,
             downstream_model,
