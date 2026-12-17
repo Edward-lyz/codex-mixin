@@ -38,7 +38,8 @@ mod common;
 #[test]
 fn ordinary_desktop_cannot_connect_or_shadow_cursor() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
+    let root = fixture.path().canonicalize().unwrap();
+    let root = root.as_path();
     let bin = root.join("bin");
     std::fs::create_dir_all(bin.join("resources/app")).unwrap();
     let executable = bin.join("cursor");
@@ -50,6 +51,13 @@ fn ordinary_desktop_cannot_connect_or_shadow_cursor() {
         r#"{"nameShort":"Grok Build"}"#,
     )
     .unwrap();
+    // A download with a branded filename is not an installed desktop client.
+    let downloads = root.join("home/Downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let download = downloads.join("Grok_Build_Private_Inference-3.33.38.AppImage");
+    std::fs::write(&download, "#!/bin/sh\nexit 98\n").unwrap();
+    std::fs::set_permissions(&download, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&download, bin.join("grok-build-private-inference")).unwrap();
     let legacy = root.join("home/.cursor/cli-config.json");
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     let original = r#"{"model":{"modelId":"existing"},"other":"untouched"}"#;
@@ -95,6 +103,31 @@ fn ordinary_desktop_cannot_connect_or_shadow_cursor() {
     assert!(!root.join("home/.bashrc").exists());
     assert!(!root.join("home/.zshrc").exists());
     assert_eq!(std::fs::read_to_string(legacy).unwrap(), original);
+
+    // The same executable becomes detectable only with the supported product identity.
+    std::fs::write(
+        bin.join("resources/app/product.json"),
+        r#"{"nameShort":"Grok Build Private Inference"}"#,
+    )
+    .unwrap();
+    let list = command()
+        .args(["--no-tui", "agent", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let desktop = payload["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "cursor-local")
+        .unwrap();
+    assert_eq!(desktop["detected"], true);
+    assert_eq!(desktop["integration"]["state"], "unmanaged", "{desktop}");
 }
 
 #[test]

@@ -95,7 +95,7 @@ docker logs codex-mixin
     <td align="center" width="14%"><img src="desktop/assets/agents/codex.svg" width="30" height="30" alt=""><br><sub>Codex</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/claude.svg" width="30" height="30" alt=""><br><sub>Claude Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/opencode-dark.svg"><img src="docs/assets/agents/opencode-light.svg" width="30" height="30" alt=""></picture><br><sub>OpenCode</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cursor-local-dark.svg"><img src="docs/assets/agents/cursor-local-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
     <td align="center" width="14%"><img src="desktop/assets/agents/gemini.svg" width="30" height="30" alt=""><br><sub>Gemini CLI</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-dark.svg"><img src="docs/assets/agents/vscode-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/zed-dark.svg"><img src="docs/assets/agents/zed-light.svg" width="30" height="30" alt=""></picture><br><sub>Zed</sub></td>
@@ -125,7 +125,7 @@ docker logs codex-mixin
     <td align="center" width="14%"><img src="desktop/assets/agents/freehand.svg" width="30" height="30" alt=""><br><sub>FreeHand</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/fx-dark.svg"><img src="docs/assets/agents/fx-light.svg" width="30" height="30" alt=""></picture><br><sub>fx</sub></td>
     <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/goose-dark.svg"><img src="docs/assets/agents/goose-light.svg" width="30" height="30" alt=""></picture><br><sub>Goose</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-dark.svg"><img src="docs/assets/agents/grok-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
+    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
   </tr>
   <tr>
     <td align="center" width="14%"><img src="docs/assets/agents/hanako.svg" width="30" height="30" alt=""><br><sub>Hanako</sub></td>

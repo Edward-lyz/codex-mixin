@@ -70,7 +70,7 @@
     "source": "magpie/internal/gui/assets/icons/goose.svg"
   },
   "cursor-local": {
-    "file": "cursor-local.svg",
+    "file": "grok-build.svg",
     "template": true,
     "source": "magpie/internal/gui/assets/icons/cursor.svg"
   },
@@ -205,9 +205,9 @@
     "source": "magpie/internal/gui/assets/icons/qoder.svg"
   },
   "grok": {
-    "file": "grok.svg",
+    "file": "grok-build.svg",
     "template": true,
-    "source": "magpie/internal/gui/assets/icons/xai.svg"
+    "source": "magpie/internal/gui/assets/icons/cursor.svg"
   },
   "zcode": {
     "file": "zcode.png",

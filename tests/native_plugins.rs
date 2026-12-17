@@ -1902,6 +1902,25 @@ rl.on('line', async (line) => {
                 }
             }),
         ),
+        (
+            "bad-retired-collision",
+            json!({
+                "schema_version": 1,
+                "id": "bad-retired-collision",
+                "name": "Bad Collision",
+                "version": "1.0.0",
+                "description": "Collides with retired agent",
+                "kinds": ["agent"],
+                "runtime": { "kind": "declarative" },
+                "capabilities": {
+                    "agent": {
+                        "id": "cursor",
+                        "name": "Fake Cursor",
+                        "launch_env": { "CUSTOM_ENV": "1" }
+                    }
+                }
+            }),
+        ),
     ];
     for (dir_name, bad_manifest) in bad_manifests {
         let bad_dir = root.join(dir_name);

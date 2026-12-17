@@ -729,8 +729,8 @@ fn validate_agent_capability(
 ) -> anyhow::Result<()> {
     validate_plugin_id(&agent.id)?;
     ensure!(
-        !crate::gateway_access::AGENT_VERSION_IDS.contains(&agent.id.as_str()),
-        "plugin agent id `{}` conflicts with a built-in agent",
+        !crate::gateway_access::agent_id_reserved(&agent.id),
+        "plugin agent id `{}` conflicts with a built-in or retired agent",
         agent.id
     );
     ensure!(

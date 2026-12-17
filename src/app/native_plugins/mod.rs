@@ -1164,11 +1164,11 @@ pub fn enabled_agent_plugins() -> anyhow::Result<Vec<LoadedPlugin>> {
         let Some(agent) = &plugin.manifest.capabilities.agent else {
             continue;
         };
-        if crate::gateway_access::AGENT_VERSION_IDS.contains(&agent.id.as_str()) {
+        if crate::gateway_access::agent_id_reserved(&agent.id) {
             tracing::warn!(
                 plugin_id = %plugin.manifest.id,
                 agent_id = %agent.id,
-                "ignoring plugin agent whose id conflicts with a built-in agent"
+                "ignoring plugin agent whose id conflicts with a built-in or retired agent"
             );
             continue;
         }
