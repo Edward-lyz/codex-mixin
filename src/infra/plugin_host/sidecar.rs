@@ -10,8 +10,8 @@ mod negotiated;
 mod observer_ledger;
 pub use negotiated::preflight;
 pub(crate) use negotiated::preflight_with_state;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,7 +21,7 @@ use anyhow::{Context, anyhow, ensure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::platform::{
     apply_safe_plugin_env, ensure_owner_only_dir, prepare_background_tokio_command,
@@ -29,7 +29,9 @@ use crate::platform::{
 use crate::plugin::PluginRuntimeKind;
 
 use super::store::{
-    LoadedPlugin, effective_settings, load_plugin_secrets, now_ms, update_plugin_secrets,
+    CredentialCommit, CredentialSnapshot, LoadedPlugin, MAX_AUTH_SESSION_BYTES,
+    credential_snapshot, effective_settings, load_plugin_secrets, now_ms, remove_credential,
+    replace_credential, try_lock_auth_transaction, update_plugin_secrets,
 };
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,8 +42,95 @@ const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+/// Bounded reverse-call (plugin -> host) diagnostics for API 1.1 connections only.
+const MAX_REVERSE_ID_BYTES: usize = 64;
+const ENDED_CALL_IDS: usize = 64;
+const PLUGIN_LOG_WINDOW_MS: u64 = 60_000;
+const PLUGIN_LOG_WINDOW_MAX: usize = 60;
+const MAX_CREDENTIAL_SLOT_BYTES: usize = 128;
+const MAX_AUTH_LEASE_ID_BYTES: usize = 64;
+/// Reporting TTL advertised to the plugin for one load payload. It bounds that
+/// payload only and does not extend or define the activation lifetime.
+const REPORT_LOAD_TTL_MS: u64 = 300_000;
+/// Bounded queue shared by host calls and reverse replies, drained by one stdin writer task.
+const STDIN_QUEUE: usize = 64;
+/// Upper bound for one complete RPC frame write so a stalled child cannot pin the writer forever.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Fixed whitelist of diagnostic codes `host.log@1` callers may record. Any other
+/// message text is never persisted; it collapses to the generic `plugin_log` code.
+const PLUGIN_LOG_CODES: &[&str] = &[
+    "auth_expired",
+    "credential_missing",
+    "plugin_log",
+    "quota_unavailable",
+    "rate_limited",
+    "request_failed",
+    "sync_failed",
+];
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// A complete line for the single plugin stdin writer. Host calls carry a liveness
+/// flag and deadline so a queued request is skipped once its caller stopped waiting.
+enum StdinItem {
+    Request {
+        line: String,
+        live: Arc<AtomicBool>,
+        deadline_ms: u64,
+    },
+    Reply(String),
+    Notification(String),
+}
+
+impl StdinItem {
+    fn into_live_line(self) -> Option<String> {
+        match self {
+            Self::Request {
+                line,
+                live,
+                deadline_ms,
+            } => (live.load(Ordering::Acquire) && now_ms() < deadline_ms).then_some(line),
+            Self::Reply(line) | Self::Notification(line) => Some(line),
+        }
+    }
+}
+
+/// Pipe state shared by the stdin writer, stdout router and reverse handlers so any
+/// fatal write or read failure marks the connection dead and wakes every pending call.
+struct Connection {
+    pending: PendingMap,
+    broken: AtomicBool,
+    child: Mutex<Child>,
+}
+
+impl Connection {
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
+    fn mark_broken(&self) {
+        let mut pending = std_lock(&self.pending);
+        self.broken.store(true, Ordering::Release);
+        pending.clear();
+    }
+
+    /// Registers a pending response slot only while the pipe is still usable, under
+    /// the same lock `mark_broken` uses so no waiter is inserted after it cleared.
+    fn register(&self, id: u64, tx: oneshot::Sender<Result<Value, String>>) -> anyhow::Result<()> {
+        let mut pending = std_lock(&self.pending);
+        if self.is_broken() {
+            anyhow::bail!("native plugin connection closed");
+        }
+        pending.insert(id, tx);
+        Ok(())
+    }
+
+    async fn fail(&self) {
+        self.mark_broken();
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+    }
+}
 
 /// Keeps a handle out of the idle reaper from `acquire` until the caller's RPC
 /// completes (or is cancelled), refreshing `last_used_ms` on drop.
@@ -66,17 +155,140 @@ impl Drop for SidecarLease {
     }
 }
 
+fn std_lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Binding for one in-flight host -> plugin call; `live` is cleared when the call ends.
+#[derive(Clone)]
+struct ActiveCall {
+    scope: String,
+    method: String,
+    deadline_ms: u64,
+    live: Arc<AtomicBool>,
+    commit_gate: Arc<StdMutex<()>>,
+    auth_key: Option<String>,
+}
+
+/// One held host auth transaction. Dropping the lease drops the OS lock file, which
+/// releases the same `auth-transactions/<plugin>.<key>` mutex `auth.refresh` uses.
+struct AuthLease {
+    call_id: String,
+    key: String,
+    snapshot: CredentialSnapshot,
+    _file: std::fs::File,
+}
+
+/// A lease is checked out of the shared map while its store write runs under the
+/// held OS lock, so the map mutex is never held across disk IO. The placeholder
+/// keeps the lease identity visible: concurrent same-lease operations conflict and
+/// cancellation or unlock cannot be followed by the write reviving the lease.
+enum AuthLeaseSlot {
+    Held(AuthLease),
+    Writing { call_id: String, key: String },
+}
+
+impl AuthLeaseSlot {
+    fn call_id(&self) -> &str {
+        match self {
+            Self::Held(lease) => &lease.call_id,
+            Self::Writing { call_id, .. } => call_id,
+        }
+    }
+}
+
+/// Per-connection state for bounded API 1.1 reverse calls. Absent on 1.0 handles.
+struct ReverseState {
+    root: PathBuf,
+    plugin: LoadedPlugin,
+    active: StdMutex<HashMap<String, ActiveCall>>,
+    ended: StdMutex<VecDeque<String>>,
+    auth_leases: StdMutex<HashMap<String, AuthLeaseSlot>>,
+    log_window: StdMutex<VecDeque<u64>>,
+    /// Current activation identity for this connection; absent unless the formal gateway activated it.
+    activation: StdMutex<Option<ActivationBinding>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    conn: Arc<Connection>,
+    replies: mpsc::Sender<StdinItem>,
+}
+
+#[derive(Clone)]
+struct ActivationBinding {
+    id: String,
+    provider_id: String,
+    install_revision: String,
+    grant_revision: String,
+}
+
+/// Unbinds the in-flight `call_id` as soon as the host call completes or is cancelled.
+struct ActiveCallGuard<'a> {
+    handle: &'a SidecarHandle,
+    call_id: String,
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        self.handle.end_call(&self.call_id);
+    }
+}
+
+/// Removes a pending response slot when the caller returns, times out or is cancelled.
+struct PendingGuard<'a> {
+    handle: &'a SidecarHandle,
+    id: u64,
+    live: Arc<AtomicBool>,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+        std_lock(&self.handle.conn.pending).remove(&self.id);
+    }
+}
+
+struct ReverseError {
+    jsonrpc_code: i64,
+    code: &'static str,
+    message: String,
+    retryable: bool,
+}
+
+impl ReverseError {
+    fn new(jsonrpc_code: i64, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc_code,
+            code,
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
 struct SidecarHandle {
     v2: bool,
     permits: tokio::sync::Semaphore,
     fingerprint: String,
-    stdin: Mutex<ChildStdin>,
-    pending: PendingMap,
+    stdin: mpsc::Sender<StdinItem>,
+    conn: Arc<Connection>,
+    reverse: Option<Arc<ReverseState>>,
     next_id: AtomicU64,
     last_used_ms: AtomicU64,
     in_flight: AtomicU64,
     stderr_tail: Arc<StdMutex<Vec<u8>>>,
-    child: Mutex<Child>,
+    writer_task: tokio::task::AbortHandle,
+    router_task: tokio::task::AbortHandle,
+}
+
+impl Drop for SidecarHandle {
+    fn drop(&mut self) {
+        // Without an explicit shutdown, abort the pipe tasks so they release the
+        // child handle and stdin pipe instead of keeping the child alive forever.
+        self.conn.mark_broken();
+        self.writer_task.abort();
+        self.router_task.abort();
+    }
 }
 
 impl SidecarHandle {
@@ -141,33 +353,57 @@ impl SidecarHandle {
         let mut child = command
             .spawn()
             .with_context(|| format!("spawn native plugin `{}`", plugin.manifest.id))?;
-        let stdin = child.stdin.take().context("plugin child missing stdin")?;
+        let stdin_io = child.stdin.take().context("plugin child missing stdin")?;
         let stdout = child.stdout.take().context("plugin child missing stdout")?;
         let stderr = child.stderr.take().context("plugin child missing stderr")?;
 
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
         let stderr_tail = Arc::new(StdMutex::new(Vec::<u8>::new()));
         spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
+        let conn = Arc::new(Connection {
+            pending,
+            broken: AtomicBool::new(false),
+            child: Mutex::new(child),
+        });
+        let (stdin, queue) = mpsc::channel::<StdinItem>(STDIN_QUEUE);
+        let writer_task = spawn_stdin_writer(stdin_io, queue, Arc::clone(&conn));
         let v2 = plugin.manifest.schema_version == 2;
-        spawn_stdout_router(stdout, Arc::clone(&pending), v2);
+        let reverse = (v2 && plugin.activation().is_ok_and(|a| a.api.minor >= 1)).then(|| {
+            Arc::new(ReverseState {
+                root: root.to_path_buf(),
+                plugin: plugin.clone(),
+                active: StdMutex::new(HashMap::new()),
+                ended: StdMutex::new(VecDeque::new()),
+                auth_leases: StdMutex::new(HashMap::new()),
+                log_window: StdMutex::new(VecDeque::new()),
+                activation: StdMutex::new(None),
+                permits: Arc::new(tokio::sync::Semaphore::new(
+                    negotiated::MAX_REVERSE_IN_FLIGHT,
+                )),
+                conn: Arc::clone(&conn),
+                replies: stdin.clone(),
+            })
+        });
+        let router_task = spawn_stdout_router(stdout, v2, reverse.clone(), Arc::clone(&conn));
 
         Ok(Arc::new(Self {
             v2,
             permits: tokio::sync::Semaphore::new(negotiated::MAX_IN_FLIGHT),
             fingerprint,
-            stdin: Mutex::new(stdin),
-            pending,
+            stdin,
+            conn,
+            reverse,
             next_id: AtomicU64::new(1),
             last_used_ms: AtomicU64::new(now_ms()),
             in_flight: AtomicU64::new(0),
             stderr_tail,
-            child: Mutex::new(child),
+            writer_task,
+            router_task,
         }))
     }
 
     async fn is_alive(&self) -> bool {
-        let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        !self.conn.is_broken() && matches!(self.conn.child.lock().await.try_wait(), Ok(None))
     }
 
     fn is_idle_expired(&self) -> bool {
@@ -175,24 +411,162 @@ impl SidecarHandle {
             && now_ms().saturating_sub(self.last_used_ms.load(Ordering::Relaxed)) > IDLE_TTL_MS
     }
 
+    fn begin_call(
+        &self,
+        call_id: &str,
+        scope: String,
+        method: String,
+        deadline_ms: u64,
+        auth_key: Option<String>,
+    ) -> ActiveCallGuard<'_> {
+        if let Some(reverse) = &self.reverse {
+            std_lock(&reverse.active).insert(
+                call_id.to_owned(),
+                ActiveCall {
+                    scope,
+                    method,
+                    deadline_ms,
+                    live: Arc::new(AtomicBool::new(true)),
+                    commit_gate: Arc::new(StdMutex::new(())),
+                    auth_key,
+                },
+            );
+        }
+        ActiveCallGuard {
+            handle: self,
+            call_id: call_id.to_owned(),
+        }
+    }
+
+    fn end_call(&self, call_id: &str) {
+        if let Some(reverse) = &self.reverse {
+            let call = std_lock(&reverse.active).remove(call_id);
+            if let Some(call) = call {
+                // Linearize cancellation with the credential commit's final liveness
+                // check and write. The gate is only taken at that commit point, never
+                // while waiting for state or secret file locks.
+                let _commit = std_lock(&call.commit_gate);
+                call.live.store(false, Ordering::Release);
+            }
+            // Releasing the lease drops its lock file, so a cancelled, timed-out or
+            // failed host call never leaves a credential transaction locked.
+            std_lock(&reverse.auth_leases).retain(|_, slot| slot.call_id() != call_id);
+            let mut ended = std_lock(&reverse.ended);
+            ended.push_back(call_id.to_owned());
+            while ended.len() > ENDED_CALL_IDS {
+                ended.pop_front();
+            }
+        }
+    }
+
     /// Kill and reap the child explicitly so evicted sidecars never linger as
     /// zombies until the whole process exits.
     async fn shutdown(&self) {
-        let mut child = self.child.lock().await;
+        if let Some(reverse) = &self.reverse {
+            *std_lock(&reverse.activation) = None;
+            std_lock(&reverse.auth_leases).clear();
+        }
+        self.conn.mark_broken();
+        let mut child = self.conn.child.lock().await;
         let _ = child.start_kill();
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await;
     }
 
-    async fn call(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
+    /// Clears the per-connection activation identity if it is still the caller's.
+    fn revoke_activation(&self, activation_id: &str) -> bool {
+        let Some(reverse) = &self.reverse else {
+            return false;
+        };
+        let mut binding = std_lock(&reverse.activation);
+        if binding
+            .as_ref()
+            .is_some_and(|current| current.id == activation_id)
+        {
+            *binding = None;
+            drop(binding);
+            std_lock(&reverse.auth_leases).clear();
+            return true;
+        }
+        false
+    }
+
+    fn activation_is_absent_or(&self, activation_id: &str) -> bool {
+        let Some(reverse) = &self.reverse else {
+            return true;
+        };
+        let binding = std_lock(&reverse.activation);
+        binding
+            .as_ref()
+            .is_none_or(|current| current.id == activation_id)
+    }
+
+    /// Synchronous fallback used when an activation is dropped without an async stop.
+    fn terminate_now(&self) {
+        self.conn.mark_broken();
+        if let Ok(mut child) = self.conn.child.try_lock() {
+            let _ = child.start_kill();
+        }
+        self.writer_task.abort();
+        self.router_task.abort();
+    }
+
+    async fn send_activation_notification(&self, params: &Value) -> anyhow::Result<()> {
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "plugin.activated",
+            "params": params,
+        }))?;
+        ensure!(
+            !self.v2 || line.len() < MAX_LINE_BYTES,
+            "plugin activation notification exceeds frame budget"
+        );
+        let sent = tokio::time::timeout(
+            STDIN_WRITE_TIMEOUT,
+            self.stdin.send(StdinItem::Notification(line)),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            self.conn.fail().await;
+            anyhow::bail!("native plugin pipe is not accepting activation");
+        }
+        Ok(())
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        binding: Option<(&str, &str)>,
+    ) -> anyhow::Result<Value> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline_ms = now_ms().saturating_add(timeout.as_millis() as u64);
+        let auth_key = params
+            .get("auth_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let _permit = if self.v2 {
             Some(
-                tokio::time::timeout(timeout, self.permits.acquire())
+                tokio::time::timeout_at(deadline, self.permits.acquire())
                     .await
                     .context("plugin call capacity timeout")??,
             )
         } else {
             None
         };
+        // Bind the reverse-call scope only once this call holds a parent permit; the
+        // guards reclaim the binding on normal return, timeout, cancel and EOF.
+        let _active = binding.and_then(|(call_id, scope)| {
+            self.reverse.as_ref().map(|_| {
+                self.begin_call(
+                    call_id,
+                    scope.to_owned(),
+                    method.to_owned(),
+                    deadline_ms,
+                    auth_key,
+                )
+            })
+        });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let line = serde_json::to_string(&json!({
@@ -205,16 +579,27 @@ impl SidecarHandle {
             !self.v2 || line.len() < MAX_LINE_BYTES,
             "plugin request exceeds frame budget"
         );
-        self.pending.lock().await.insert(id, tx);
-        {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(error) = write_rpc_line(&mut stdin, &line).await {
-                self.pending.lock().await.remove(&id);
-                return Err(error.context(format!("send RPC `{method}` to native plugin")));
-            }
+        self.conn
+            .register(id, tx)
+            .with_context(|| format!("send RPC `{method}` to native plugin"))?;
+        let live = Arc::new(AtomicBool::new(true));
+        let _pending = PendingGuard {
+            handle: self,
+            id,
+            live: Arc::clone(&live),
+        };
+        let item = StdinItem::Request {
+            line,
+            live,
+            deadline_ms,
+        };
+        match tokio::time::timeout_at(deadline, self.stdin.send(item)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => anyhow::bail!("native plugin pipe closed while sending `{method}`"),
+            Err(_) => anyhow::bail!("plugin stdin queue overloaded sending `{method}`"),
         }
         self.last_used_ms.store(now_ms(), Ordering::Relaxed);
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(value))) => {
                 self.last_used_ms.store(now_ms(), Ordering::Relaxed);
                 Ok(value)
@@ -241,13 +626,10 @@ impl SidecarHandle {
                     ))
                 }
             }
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(anyhow!(
-                    "native plugin timed out after {}s handling `{method}`",
-                    timeout.as_secs()
-                ))
-            }
+            Err(_) => Err(anyhow!(
+                "native plugin timed out after {}s handling `{method}`",
+                timeout.as_secs()
+            )),
         }
     }
 
@@ -260,11 +642,40 @@ impl SidecarHandle {
     }
 }
 
-async fn write_rpc_line(stdin: &mut ChildStdin, line: &str) -> anyhow::Result<()> {
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.write_all(b"\n").await?;
-    stdin.flush().await?;
-    Ok(())
+async fn write_rpc_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(line.len() + 1);
+    frame.extend_from_slice(line.as_bytes());
+    frame.push(b'\n');
+    stdin.write_all(&frame).await?;
+    stdin.flush().await
+}
+
+/// The only task allowed to write plugin stdin. A timed-out or failed write leaves
+/// an unknown frame boundary, so the pipe is marked broken, every pending call is
+/// released and the child is killed instead of letting another line corrupt it.
+fn spawn_stdin_writer(
+    mut stdin: ChildStdin,
+    mut queue: mpsc::Receiver<StdinItem>,
+    conn: Arc<Connection>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        while let Some(item) = queue.recv().await {
+            if conn.is_broken() {
+                break;
+            }
+            let Some(line) = item.into_live_line() else {
+                continue;
+            };
+            let written =
+                tokio::time::timeout(STDIN_WRITE_TIMEOUT, write_rpc_line(&mut stdin, &line)).await;
+            if !matches!(written, Ok(Ok(()))) {
+                conn.fail().await;
+                break;
+            }
+        }
+        conn.mark_broken();
+    })
+    .abort_handle()
 }
 
 fn spawn_stderr_drain(mut stderr: tokio::process::ChildStderr, tail: Arc<StdMutex<Vec<u8>>>) {
@@ -287,11 +698,19 @@ fn spawn_stderr_drain(mut stderr: tokio::process::ChildStderr, tail: Arc<StdMute
     });
 }
 
-fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap, v2: bool) {
+fn spawn_stdout_router(
+    stdout: tokio::process::ChildStdout,
+    v2: bool,
+    reverse: Option<Arc<ReverseState>>,
+    conn: Arc<Connection>,
+) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         loop {
+            if conn.is_broken() {
+                break;
+            }
             line.clear();
             let Ok(read) = read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES).await else {
                 break;
@@ -302,9 +721,18 @@ fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap,
             let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
+            // Plugin -> host requests carry `method`; only negotiated API 1.1 connections
+            // answer them. 1.0 and legacy schema 1 frames keep the original routing.
+            if v2 && message.get("method").is_some() {
+                if let Some(reverse) = &reverse
+                    && dispatch_reverse(Arc::clone(reverse), message)
+                {
+                    break;
+                }
+                continue;
+            }
             if v2
-                && (message.get("method").is_some()
-                    || message["jsonrpc"] != "2.0"
+                && (message["jsonrpc"] != "2.0"
                     || message.get("result").is_some() == message.get("error").is_some())
             {
                 continue;
@@ -312,7 +740,7 @@ fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap,
             let Some(id) = message.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            let tx = pending.lock().await.remove(&id);
+            let tx = std_lock(&conn.pending).remove(&id);
             if let Some(tx) = tx {
                 let outcome = if v2 && let Some(error) = message.get("error") {
                     Err(negotiated::safe_error(error))
@@ -322,9 +750,923 @@ fn spawn_stdout_router(stdout: tokio::process::ChildStdout, pending: PendingMap,
                 let _ = tx.send(outcome);
             }
         }
-        // Wake all remaining callers if the child stdout closed unexpectedly.
-        pending.lock().await.clear();
+        // Wake all remaining callers, kill an unusable child and retire reverse bindings.
+        conn.fail().await;
+        if let Some(reverse) = &reverse {
+            close_calls_on_eof(reverse);
+        }
+    })
+    .abort_handle()
+}
+
+fn close_calls_on_eof(reverse: &ReverseState) {
+    *std_lock(&reverse.activation) = None;
+    std_lock(&reverse.auth_leases).clear();
+    let calls: Vec<(String, ActiveCall)> = std_lock(&reverse.active).drain().collect();
+    for (call_id, call) in calls {
+        let _commit = std_lock(&call.commit_gate);
+        call.live.store(false, Ordering::Release);
+        drop(_commit);
+        let mut ended = std_lock(&reverse.ended);
+        ended.push_back(call_id);
+        while ended.len() > ENDED_CALL_IDS {
+            ended.pop_front();
+        }
+    }
+}
+
+/// Routes one plugin -> host request off the stdout reader task. Concurrency is
+/// bounded by reverse permits; replies flow through a bounded queue drained by a
+/// single writer task, so a busy or stalled child never spawns unbounded tasks
+/// and never blocks the stdout router. Returns true when the queue is full: the
+/// caller then fails the connection explicitly instead of dropping the reply.
+fn dispatch_reverse(reverse: Arc<ReverseState>, message: Value) -> bool {
+    let Some(id) = message
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("p:") && id.len() <= MAX_REVERSE_ID_BYTES)
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    let call_id = message["params"]["call_id"].as_str().map(str::to_owned);
+    let activation_id = message["params"]["activation_id"]
+        .as_str()
+        .map(str::to_owned);
+    let Ok(permit) = Arc::clone(&reverse.permits).try_acquire_owned() else {
+        let response = reverse_error(
+            &id,
+            &ReverseError {
+                jsonrpc_code: -32000,
+                code: "rate_limited",
+                message: "too many concurrent host calls".into(),
+                retryable: true,
+            },
+        );
+        return !try_queue_reverse_reply(&reverse.replies, &response);
+    };
+    tokio::spawn(async move {
+        let blocking_reverse = Arc::clone(&reverse);
+        let outcome =
+            tokio::task::spawn_blocking(move || handle_reverse(&blocking_reverse, &message))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ReverseError::new(
+                        -32000,
+                        "unavailable",
+                        "host call task failed",
+                    ))
+                });
+        // A successful result is only delivered while the bound host call is still
+        // waiting for it; anything else expires instead of reaching a stale caller.
+        let live = match (&call_id, &activation_id) {
+            (Some(_), None) => reverse_call_live(&reverse, call_id.as_deref()),
+            (None, Some(_)) => reverse_activation_live(&reverse, activation_id.as_deref()),
+            _ => false,
+        };
+        let outcome = match outcome {
+            Ok(result) if live => Ok(result),
+            Ok(_) => Err(ReverseError::new(
+                -32000,
+                "call_expired",
+                "plugin call has expired",
+            )),
+            Err(error) => Err(error),
+        };
+        let response = match outcome {
+            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Err(error) => reverse_error(&id, &error),
+        };
+        send_reverse_reply(&reverse, &response).await;
+        drop(permit);
     });
+    false
+}
+
+fn reverse_call_live(reverse: &ReverseState, call_id: Option<&str>) -> bool {
+    let Some(call_id) = call_id else {
+        return false;
+    };
+    let call = std_lock(&reverse.active).get(call_id).cloned();
+    call.is_some_and(|call| call.live.load(Ordering::Acquire) && now_ms() < call.deadline_ms)
+}
+
+fn reverse_activation_live(reverse: &ReverseState, activation_id: Option<&str>) -> bool {
+    let Some(activation_id) = activation_id else {
+        return false;
+    };
+    let binding = std_lock(&reverse.activation);
+    binding
+        .as_ref()
+        .is_some_and(|current| current.id == activation_id)
+}
+
+fn try_queue_reverse_reply(replies: &mpsc::Sender<StdinItem>, response: &Value) -> bool {
+    serde_json::to_string(response)
+        .ok()
+        .is_some_and(|line| replies.try_send(StdinItem::Reply(line)).is_ok())
+}
+
+async fn send_reverse_reply(reverse: &ReverseState, response: &Value) {
+    let Ok(line) = serde_json::to_string(response) else {
+        reverse.conn.fail().await;
+        return;
+    };
+    if reverse.conn.is_broken() {
+        return;
+    }
+    let sent = tokio::time::timeout(
+        STDIN_WRITE_TIMEOUT,
+        reverse.replies.send(StdinItem::Reply(line)),
+    )
+    .await;
+    if !matches!(sent, Ok(Ok(()))) {
+        reverse.conn.fail().await;
+    }
+}
+
+fn reverse_error(id: &str, error: &ReverseError) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":error.jsonrpc_code,"message":error.message,
+        "data":{"code":error.code,"retryable":error.retryable}}})
+}
+
+fn handle_reverse(reverse: &ReverseState, message: &Value) -> Result<Value, ReverseError> {
+    if message["jsonrpc"] != "2.0" {
+        return Err(ReverseError::new(
+            -32600,
+            "invalid_input",
+            "jsonrpc must be 2.0",
+        ));
+    }
+    let method = message["method"]
+        .as_str()
+        .ok_or_else(|| ReverseError::new(-32600, "invalid_input", "method must be a string"))?;
+    let params = message
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ReverseError::new(-32602, "invalid_input", "params must be an object"))?;
+    let has_call_id = params.contains_key("call_id");
+    let has_activation_id = params.contains_key("activation_id");
+    if has_call_id == has_activation_id {
+        return Err(ReverseError::new(
+            -32602,
+            "invalid_input",
+            "params must carry exactly one of call_id or activation_id",
+        ));
+    }
+    if has_activation_id {
+        return handle_activation_reverse(reverse, method, params);
+    }
+    let call_id = params
+        .get("call_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReverseError::new(-32602, "invalid_input", "missing call_id"))?;
+    let active = std_lock(&reverse.active).get(call_id).cloned();
+    let Some(call) = active else {
+        let ended = std_lock(&reverse.ended).iter().any(|id| id == call_id);
+        return Err(if ended {
+            ReverseError::new(-32000, "call_expired", "plugin call has ended")
+        } else {
+            ReverseError::new(
+                -32000,
+                "permission_denied",
+                "call_id is not an in-flight host call",
+            )
+        });
+    };
+    if !call.live.load(Ordering::Acquire) || now_ms() >= call.deadline_ms {
+        return Err(ReverseError::new(
+            -32000,
+            "call_expired",
+            "plugin call has expired",
+        ));
+    }
+    if crate::plugin::negotiation::report_capability(method).is_some() {
+        return Err(ReverseError::new(
+            -32000,
+            "permission_denied",
+            "reporting requires an activation identity",
+        ));
+    }
+    let Some(capability) = host_capability(method) else {
+        return Err(ReverseError::new(
+            -32601,
+            "missing_capability",
+            format!("host method is not available: {method}"),
+        ));
+    };
+    let accepted = reverse
+        .plugin
+        .activation()
+        .map_err(|_| ReverseError::new(-32000, "permission_denied", "plugin is not active"))?
+        .accepted
+        .contains(capability);
+    if !accepted {
+        return Err(ReverseError::new(
+            -32601,
+            "missing_capability",
+            format!("{capability} was not negotiated"),
+        ));
+    }
+    // Recheck the install and grant revision for every reverse call.
+    if reverse.plugin.check_current(&reverse.root).is_err() {
+        std_lock(&reverse.auth_leases).clear();
+        return Err(ReverseError::new(
+            -32000,
+            "permission_denied",
+            "plugin activation is stale",
+        ));
+    }
+    let result = match method {
+        "host.log" => host_log(reverse, params, &call)?,
+        "host.credentials.status" => host_credentials_status(reverse, params, &call.scope)?,
+        "host.auth.lock" => host_auth_lock(reverse, params, &call, call_id)?,
+        "host.auth.unlock" => host_auth_unlock(reverse, params, &call, call_id)?,
+        "host.auth.set" => host_auth_set(reverse, params, &call, call_id)?,
+        "host.auth.remove" => host_auth_remove(reverse, params, &call, call_id)?,
+        _ => host_read(params, &call)?,
+    };
+    if !call.live.load(Ordering::Acquire) || now_ms() >= call.deadline_ms {
+        return Err(ReverseError::new(
+            -32000,
+            "call_expired",
+            "plugin call has expired",
+        ));
+    }
+    Ok(result)
+}
+
+fn host_capability(method: &str) -> Option<&'static str> {
+    match method {
+        "host.log" => Some("host.log@1"),
+        "host.credentials.status" => Some("host.credentials.status@1"),
+        "host.read" => Some("host.read.usage_summary@1"),
+        "host.auth.lock" | "host.auth.unlock" => Some("host.auth.lock@1"),
+        "host.auth.set" => Some("host.auth.set@1"),
+        "host.auth.remove" => Some("host.auth.remove@1"),
+        _ => None,
+    }
+}
+
+fn handle_activation_reverse(
+    reverse: &ReverseState,
+    method: &str,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Value, ReverseError> {
+    let Some(capability) = crate::plugin::negotiation::report_capability(method) else {
+        return Err(ReverseError::new(
+            -32000,
+            "permission_denied",
+            "activation identity is limited to reporting methods",
+        ));
+    };
+    let activation_id = params
+        .get("activation_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ReverseError::new(-32602, "invalid_input", "activation_id must be a string")
+        })?;
+    let activation = reverse
+        .plugin
+        .activation()
+        .map_err(|_| permission_denied("plugin is not active"))?;
+    if reverse.plugin.manifest.schema_version != 2
+        || reverse.plugin.manifest.runtime.kind != PluginRuntimeKind::NodeStdio
+        || activation.api.minor < 1
+    {
+        return Err(permission_denied(
+            "plugin does not support activation reporting",
+        ));
+    }
+    let Some(provider_id) = reverse
+        .plugin
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .map(|provider| provider.provider_id.as_str())
+    else {
+        return Err(permission_denied("plugin has no provider capability"));
+    };
+    if params.get("provider").and_then(Value::as_str) != Some(provider_id) {
+        return Err(permission_denied("provider does not match this plugin"));
+    }
+    let binding = std_lock(&reverse.activation).clone();
+    let Some(binding) = binding else {
+        return Err(permission_denied("plugin activation is not active"));
+    };
+    if binding.id != activation_id
+        || binding.provider_id != provider_id
+        || binding.install_revision != activation.install_revision
+        || binding.grant_revision != activation.grant_revision
+    {
+        return Err(permission_denied("plugin activation is not active"));
+    }
+    if !activation.accepted.contains(capability) {
+        return Err(ReverseError::new(
+            -32601,
+            "missing_capability",
+            format!("{capability} was not negotiated"),
+        ));
+    }
+    if reverse.plugin.check_current(&reverse.root).is_err() {
+        return Err(permission_denied("plugin activation is stale"));
+    }
+    let params = Value::Object(params.clone());
+    super::reports::record(&reverse.root, &reverse.plugin, method, &params)
+        .map_err(|error| report_error(&error))
+}
+
+fn permission_denied(message: &'static str) -> ReverseError {
+    ReverseError::new(-32000, "permission_denied", message)
+}
+
+fn report_error(error: &anyhow::Error) -> ReverseError {
+    let text = error.to_string();
+    let code = text.split(':').next().map(str::trim).unwrap_or_default();
+    match code {
+        "invalid_input" => ReverseError::new(-32602, "invalid_input", "invalid report request"),
+        "permission_denied" => permission_denied("report was denied"),
+        "conflict" => ReverseError::new(
+            -32000,
+            "conflict",
+            "report conflicts with an existing event",
+        ),
+        "rate_limited" => ReverseError {
+            retryable: true,
+            ..ReverseError::new(-32000, "rate_limited", "report rate limit exceeded")
+        },
+        _ => ReverseError {
+            retryable: true,
+            ..ReverseError::new(-32000, "unavailable", "report storage is unavailable")
+        },
+    }
+}
+
+/// Maps caller text onto a fixed diagnostic code whitelist; arbitrary text never leaves the host.
+fn plugin_log_code(message: &str) -> &'static str {
+    PLUGIN_LOG_CODES
+        .iter()
+        .copied()
+        .find(|code| *code == message)
+        .unwrap_or("plugin_log")
+}
+
+fn host_log(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+) -> Result<Value, ReverseError> {
+    let level = params
+        .get("level")
+        .and_then(Value::as_str)
+        .filter(|level| matches!(*level, "info" | "warn" | "error"))
+        .ok_or_else(|| {
+            ReverseError::new(-32602, "invalid_input", "level must be info, warn or error")
+        })?;
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReverseError::new(-32602, "invalid_input", "message must be a string"))?;
+    if !call.live.load(Ordering::Acquire) || now_ms() >= call.deadline_ms {
+        return Err(ReverseError::new(
+            -32000,
+            "call_expired",
+            "plugin call has expired",
+        ));
+    }
+    {
+        let now = now_ms();
+        let mut window = std_lock(&reverse.log_window);
+        while window
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= PLUGIN_LOG_WINDOW_MS)
+        {
+            window.pop_front();
+        }
+        if window.len() >= PLUGIN_LOG_WINDOW_MAX {
+            return Err(ReverseError {
+                retryable: true,
+                ..ReverseError::new(-32000, "rate_limited", "plugin log rate limit exceeded")
+            });
+        }
+        window.push_back(now);
+    }
+    let code = plugin_log_code(message);
+    let id = &reverse.plugin.manifest.id;
+    let method = &call.method;
+    // Host logs and plugin diagnostics only ever carry host-controlled metadata
+    // (plugin id, handler method, level, whitelisted code), never caller text.
+    match level {
+        "info" => {
+            tracing::info!(target: "codex_mixin::plugin_log", plugin_id = %id, method = %method, code, "plugin log")
+        }
+        "warn" => {
+            tracing::warn!(target: "codex_mixin::plugin_log", plugin_id = %id, method = %method, code, "plugin log")
+        }
+        _ => {
+            tracing::error!(target: "codex_mixin::plugin_log", plugin_id = %id, method = %method, code, "plugin log")
+        }
+    }
+    super::store::record_plugin_log(&reverse.root, id, level, code, method).map_err(|_| {
+        ReverseError {
+            retryable: true,
+            ..ReverseError::new(-32000, "unavailable", "plugin diagnostics unavailable")
+        }
+    })?;
+    Ok(Value::Null)
+}
+
+fn host_credentials_status(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    scope: &str,
+) -> Result<Value, ReverseError> {
+    let slot = params
+        .get("slot")
+        .and_then(Value::as_str)
+        .filter(|slot| !slot.is_empty() && slot.len() <= MAX_CREDENTIAL_SLOT_BYTES)
+        .ok_or_else(|| {
+            ReverseError::new(-32602, "invalid_input", "slot must be a non-empty string")
+        })?;
+    let denied = || {
+        ReverseError::new(
+            -32000,
+            "permission_denied",
+            "credential slot is not granted to this handler",
+        )
+    };
+    let unavailable = || ReverseError {
+        retryable: true,
+        ..ReverseError::new(-32000, "unavailable", "credential status unavailable")
+    };
+    let key = reverse.plugin.credential_key(slot).map_err(|_| denied())?;
+    let granted = reverse
+        .plugin
+        .credential_keys(scope)
+        .map_err(|_| denied())?;
+    if !granted.contains(&key) {
+        return Err(denied());
+    }
+    let secrets = load_plugin_secrets(&reverse.root, &reverse.plugin.manifest.id)
+        .map_err(|_| unavailable())?;
+    if !secrets.get(&key).is_some_and(|value| !value.is_empty()) {
+        return Ok(json!({"configured":false}));
+    }
+    let snapshot =
+        super::store::credential_snapshot(&reverse.root, &reverse.plugin.manifest.id, &key)
+            .map_err(|_| unavailable())?;
+    let mut result = json!({"configured":true});
+    if let Some(expires_at_ms) = snapshot.expires_at_ms {
+        result["expires_at_ms"] = json!(expires_at_ms);
+    }
+    Ok(result)
+}
+
+fn auth_unavailable() -> ReverseError {
+    ReverseError {
+        retryable: true,
+        ..ReverseError::new(-32000, "unavailable", "credential store is unavailable")
+    }
+}
+
+fn auth_conflict(message: &'static str) -> ReverseError {
+    ReverseError {
+        retryable: true,
+        ..ReverseError::new(-32000, "conflict", message)
+    }
+}
+
+fn auth_call_expired() -> ReverseError {
+    ReverseError::new(-32000, "call_expired", "plugin call has expired")
+}
+
+fn auth_invalid(message: &'static str) -> ReverseError {
+    ReverseError::new(-32602, "invalid_input", message)
+}
+
+fn auth_params(
+    params: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ReverseError> {
+    if let Some(extra) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(ReverseError::new(
+            -32602,
+            "invalid_input",
+            format!("unexpected auth parameter: {extra}"),
+        ));
+    }
+    Ok(())
+}
+
+fn auth_lease_id(params: &serde_json::Map<String, Value>) -> Result<&str, ReverseError> {
+    params
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= MAX_AUTH_LEASE_ID_BYTES)
+        .ok_or_else(|| auth_invalid("lease_id must be a non-empty string"))
+}
+
+fn confirmed_action(plugin: &LoadedPlugin, action_id: &str) -> bool {
+    plugin
+        .manifest
+        .ui
+        .actions
+        .iter()
+        .any(|action| action.id == action_id && action.dangerous)
+}
+
+/// Only the unique session/slot the host resolved for this exact call may be
+/// transacted. The plugin never names a key, provider or slot. Action calls must
+/// target a declared dangerous action, which API 1.1 already required to be
+/// explicitly confirmed before the host dispatched `action.run`.
+fn auth_call_key(reverse: &ReverseState, call: &ActiveCall) -> Result<String, ReverseError> {
+    let denied = |message: &'static str| ReverseError::new(-32000, "permission_denied", message);
+    match call.scope.as_str() {
+        "provider.list_models" | "provider.fetch_quota" => {}
+        scope => {
+            let action_id = scope
+                .strip_prefix("action.run/")
+                .ok_or_else(|| denied("auth transactions are not available to this call"))?;
+            if !confirmed_action(&reverse.plugin, action_id) {
+                return Err(denied(
+                    "auth transactions require a confirmed dangerous action",
+                ));
+            }
+        }
+    }
+    let purpose = reverse
+        .plugin
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .and_then(|provider| provider.credential_purpose.as_deref())
+        .ok_or_else(|| denied("plugin has no provider credential purpose"))?;
+    let key = reverse
+        .plugin
+        .credential_key(purpose)
+        .map_err(|_| denied("credential slot is unavailable"))?;
+    let keys = reverse
+        .plugin
+        .credential_keys(&call.scope)
+        .map_err(|_| denied("credential grant is unavailable"))?;
+    if keys.len() != 1 || !keys.contains(&key) || call.auth_key.as_deref() != Some(key.as_str()) {
+        return Err(denied("call has no unique authorized auth session"));
+    }
+    Ok(key)
+}
+
+fn ensure_auth_call_live(call: &ActiveCall) -> Result<(), ReverseError> {
+    if !call.live.load(Ordering::Acquire) || now_ms() >= call.deadline_ms {
+        return Err(auth_call_expired());
+    }
+    Ok(())
+}
+
+fn auth_store_error(error: anyhow::Error) -> ReverseError {
+    let text = error.to_string();
+    let code = text.split(':').next().map(str::trim).unwrap_or_default();
+    match code {
+        "conflict" => auth_conflict("credential changed during transaction"),
+        "permission_denied" | "stale_activation" => {
+            permission_denied("credential write is not permitted")
+        }
+        "invalid_input" => auth_invalid("invalid credential value"),
+        "expired credential transaction" => auth_call_expired(),
+        _ => auth_unavailable(),
+    }
+}
+
+fn host_auth_lock(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+    call_id: &str,
+) -> Result<Value, ReverseError> {
+    auth_params(params, &["call_id"])?;
+    let key = auth_call_key(reverse, call)?;
+    ensure_auth_call_live(call)?;
+    let root = &reverse.root;
+    let id = &reverse.plugin.manifest.id;
+    let Some(file) = try_lock_auth_transaction(root, id, &key).map_err(|_| auth_unavailable())?
+    else {
+        return Err(auth_conflict("auth transaction is already locked"));
+    };
+    if reverse.plugin.check_current(root).is_err() {
+        drop(file);
+        std_lock(&reverse.auth_leases).clear();
+        return Err(permission_denied("plugin activation is stale"));
+    }
+    let snapshot = credential_snapshot(root, id, &key).map_err(|_| auth_unavailable())?;
+    let secrets = load_plugin_secrets(root, id).map_err(|_| auth_unavailable())?;
+    let stored = match secrets.get(&key).filter(|value| !value.is_empty()) {
+        Some(raw) => serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone())),
+        None => Value::Null,
+    };
+    let lease_id = uuid::Uuid::new_v4().to_string();
+    {
+        // end_call flips `live` before draining leases, so re-checking under this
+        // map lock cannot leave a lease behind for an already-ended call.
+        let mut leases = std_lock(&reverse.auth_leases);
+        if let Err(error) = ensure_auth_call_live(call) {
+            drop(file);
+            return Err(error);
+        }
+        leases.insert(
+            lease_id.clone(),
+            AuthLeaseSlot::Held(AuthLease {
+                call_id: call_id.to_owned(),
+                key,
+                snapshot,
+                _file: file,
+            }),
+        );
+    }
+    Ok(json!({"lease_id": lease_id, "stored": stored}))
+}
+
+/// Takes the caller's lease out of the shared map while its store write runs,
+/// leaving a placeholder so concurrent operations on the same lease conflict.
+fn take_auth_lease(
+    reverse: &ReverseState,
+    lease_id: &str,
+    call_id: &str,
+    key: &str,
+) -> Result<AuthLease, ReverseError> {
+    let mut leases = std_lock(&reverse.auth_leases);
+    match leases.get(lease_id) {
+        Some(AuthLeaseSlot::Held(lease)) => {
+            if lease.call_id != call_id || lease.key != key {
+                return Err(permission_denied("auth lease belongs to another call"));
+            }
+        }
+        Some(AuthLeaseSlot::Writing {
+            call_id: owner,
+            key: owner_key,
+        }) => {
+            if owner == call_id && owner_key == key {
+                return Err(auth_conflict("auth transaction is already in progress"));
+            }
+            return Err(permission_denied("auth lease belongs to another call"));
+        }
+        None => {
+            return Err(ReverseError::new(
+                -32000,
+                "call_expired",
+                "auth lease is not active",
+            ));
+        }
+    }
+    let placeholder = AuthLeaseSlot::Writing {
+        call_id: call_id.to_owned(),
+        key: key.to_owned(),
+    };
+    match leases.insert(lease_id.to_owned(), placeholder) {
+        Some(AuthLeaseSlot::Held(lease)) => Ok(lease),
+        Some(AuthLeaseSlot::Writing { .. }) | None => {
+            Err(auth_conflict("auth transaction is already in progress"))
+        }
+    }
+}
+
+/// Returns a checked-out lease to the map only while the call is still live and
+/// the placeholder is still present. Otherwise the lease is dropped, releasing its
+/// OS lock behind any cancellation, revocation or successful `host.auth.unlock`.
+fn return_auth_lease(
+    reverse: &ReverseState,
+    call: &ActiveCall,
+    call_id: &str,
+    lease_id: &str,
+    mut lease: AuthLease,
+    outcome: Result<CredentialSnapshot, ReverseError>,
+) -> Result<Value, ReverseError> {
+    if let Ok(next) = &outcome {
+        lease.snapshot = next.clone();
+    }
+    let mut leases = std_lock(&reverse.auth_leases);
+    let placeholder_current = matches!(
+        leases.get(lease_id),
+        Some(AuthLeaseSlot::Writing { call_id: owner, key })
+            if owner == call_id && key == &lease.key
+    );
+    if placeholder_current && ensure_auth_call_live(call).is_ok() {
+        leases.insert(lease_id.to_owned(), AuthLeaseSlot::Held(lease));
+    } else {
+        leases.remove(lease_id);
+        drop(leases);
+        drop(lease);
+    }
+    outcome.map(|_| json!({"data": true}))
+}
+
+fn host_auth_set(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+    call_id: &str,
+) -> Result<Value, ReverseError> {
+    auth_params(params, &["call_id", "lease_id", "body"])?;
+    let key = auth_call_key(reverse, call)?;
+    let lease_id = auth_lease_id(params)?;
+    let body = params
+        .get("body")
+        .and_then(Value::as_object)
+        .ok_or_else(|| auth_invalid("body must be a JSON object"))?;
+    let value =
+        serde_json::to_string(body).map_err(|_| auth_invalid("body is not serializable"))?;
+    if value.len() > MAX_AUTH_SESSION_BYTES {
+        return Err(auth_invalid("session exceeds the size limit"));
+    }
+    let lease = take_auth_lease(reverse, lease_id, call_id, &key)?;
+    let outcome = match ensure_auth_call_live(call) {
+        Ok(()) => replace_credential(
+            &reverse.root,
+            &reverse.plugin,
+            &key,
+            &call.scope,
+            &lease.snapshot,
+            value,
+            CredentialCommit {
+                active: || call.live.load(Ordering::Acquire) && now_ms() < call.deadline_ms,
+                gate: &call.commit_gate,
+            },
+        )
+        .map_err(auth_store_error),
+        Err(error) => Err(error),
+    };
+    return_auth_lease(reverse, call, call_id, lease_id, lease, outcome)
+}
+
+fn host_auth_remove(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+    call_id: &str,
+) -> Result<Value, ReverseError> {
+    auth_params(params, &["call_id", "lease_id"])?;
+    let key = auth_call_key(reverse, call)?;
+    let confirmed = call
+        .scope
+        .strip_prefix("action.run/")
+        .is_some_and(|action_id| confirmed_action(&reverse.plugin, action_id));
+    if !confirmed {
+        return Err(permission_denied(
+            "credential removal requires a confirmed dangerous action",
+        ));
+    }
+    let lease_id = auth_lease_id(params)?;
+    let lease = take_auth_lease(reverse, lease_id, call_id, &key)?;
+    let outcome = match ensure_auth_call_live(call) {
+        Ok(()) => remove_credential(
+            &reverse.root,
+            &reverse.plugin,
+            &key,
+            &call.scope,
+            &lease.snapshot,
+            CredentialCommit {
+                active: || call.live.load(Ordering::Acquire) && now_ms() < call.deadline_ms,
+                gate: &call.commit_gate,
+            },
+        )
+        .map_err(auth_store_error),
+        Err(error) => Err(error),
+    };
+    return_auth_lease(reverse, call, call_id, lease_id, lease, outcome)
+}
+
+fn host_auth_unlock(
+    reverse: &ReverseState,
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+    call_id: &str,
+) -> Result<Value, ReverseError> {
+    auth_params(params, &["call_id", "lease_id"])?;
+    let lease_id = auth_lease_id(params)?;
+    let Some(key) = call.auth_key.as_deref() else {
+        return Err(permission_denied("call has no authorized auth session"));
+    };
+    let removed = {
+        let mut leases = std_lock(&reverse.auth_leases);
+        match leases.get(lease_id) {
+            Some(AuthLeaseSlot::Held(lease)) if lease.call_id == call_id && lease.key == key => {
+                leases.remove(lease_id)
+            }
+            Some(AuthLeaseSlot::Writing {
+                call_id: owner,
+                key: owner_key,
+            }) if owner == call_id && owner_key == key => {
+                return Err(auth_conflict("auth transaction is already in progress"));
+            }
+            Some(_) => return Err(permission_denied("auth lease belongs to another call")),
+            None => None,
+        }
+    };
+    if removed.is_none() {
+        return Err(ReverseError::new(
+            -32000,
+            "call_expired",
+            "auth lease is not active",
+        ));
+    }
+    drop(removed);
+    Ok(Value::Null)
+}
+
+/// Period names accepted by `host.read('usage:summary')` and their UTC day counts.
+const USAGE_SUMMARY_PERIODS: [(&str, u64); 3] = [("today", 1), ("7d", 7), ("30d", 30)];
+
+fn host_read(
+    params: &serde_json::Map<String, Value>,
+    call: &ActiveCall,
+) -> Result<Value, ReverseError> {
+    if call.method != "ui.render" {
+        return Err(ReverseError::new(
+            -32000,
+            "permission_denied",
+            "host.read is only available to ui.render",
+        ));
+    }
+    if !call.live.load(Ordering::Acquire) || now_ms() >= call.deadline_ms {
+        return Err(ReverseError::new(
+            -32000,
+            "call_expired",
+            "plugin call has expired",
+        ));
+    }
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReverseError::new(-32602, "invalid_input", "name must be a string"))?;
+    if name != "usage:summary" {
+        return Err(ReverseError::new(
+            -32602,
+            "invalid_input",
+            "unsupported host.read name",
+        ));
+    }
+    let query = params
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ReverseError::new(-32602, "invalid_input", "params must be an object"))?;
+    if query.keys().any(|key| key != "period") {
+        return Err(ReverseError::new(
+            -32602,
+            "invalid_input",
+            "unknown usage:summary parameter",
+        ));
+    }
+    let (period, days) = query
+        .get("period")
+        .and_then(Value::as_str)
+        .and_then(|period| {
+            USAGE_SUMMARY_PERIODS
+                .iter()
+                .copied()
+                .find(|(name, _)| *name == period)
+        })
+        .ok_or_else(|| {
+            ReverseError::new(-32602, "invalid_input", "period must be today, 7d or 30d")
+        })?;
+    let state_dir = crate::config::stored_config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let summary =
+        crate::usage::daily_usage_summary(&state_dir, days).map_err(|_| ReverseError {
+            retryable: true,
+            ..ReverseError::new(-32000, "unavailable", "usage summary unavailable")
+        })?;
+    let models: Vec<Value> = summary
+        .models
+        .iter()
+        .map(|row| {
+            json!({
+                "model": row.model,
+                "calls": row.calls,
+                "errors": row.errors,
+                "input": row.input,
+                "output": row.output,
+                "cacheRead": row.cache_read,
+                "cost": row.cost,
+                "unpricedRequests": row.unpriced_requests
+            })
+        })
+        .collect();
+    Ok(json!({
+        "period": period,
+        "since": summary.since_ms,
+        "calls": summary.calls,
+        "errors": summary.errors,
+        "input": summary.input,
+        "output": summary.output,
+        "cacheRead": summary.cache_read,
+        "cost": summary.cost,
+        "unpricedRequests": summary.unpriced_requests,
+        "totalModels": summary.total_models,
+        "truncated": summary.truncated,
+        "models": models
+    }))
 }
 
 async fn read_bounded_line(
@@ -364,6 +1706,111 @@ fn parse_rpc_outcome(message: Value) -> Result<Value, String> {
         return Err(msg.to_owned());
     }
     Ok(message.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A formal-gateway reporting activation bound to one live sidecar connection.
+/// Holding the lease keeps the idle reaper from reclaiming the child while the
+/// activation remains valid; dropping it revokes the activation first.
+pub(crate) struct ReportActivation {
+    plugin: LoadedPlugin,
+    activation_id: String,
+    lease: SidecarLease,
+    detached: bool,
+}
+
+impl Drop for ReportActivation {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        let handle = self.lease.handle();
+        let owned = handle.revoke_activation(&self.activation_id);
+        if owned || handle.activation_is_absent_or(&self.activation_id) {
+            handle.terminate_now();
+        }
+    }
+}
+
+impl ReportActivation {
+    pub(crate) async fn is_alive(&self) -> bool {
+        self.lease.handle().is_alive().await
+    }
+}
+
+fn validate_reporting_plugin(plugin: &LoadedPlugin) -> anyhow::Result<()> {
+    ensure!(plugin.record.enabled, "plugin is disabled");
+    let activation = plugin.activation()?;
+    ensure!(
+        plugin.manifest.schema_version == 2
+            && plugin.manifest.runtime.kind == PluginRuntimeKind::NodeStdio
+            && activation.api.minor >= 1,
+        "plugin does not support API 1.1 activation reporting"
+    );
+    let provider = plugin
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .context("plugin has no provider capability")?;
+    ensure!(
+        !provider.provider_id.trim().is_empty(),
+        "plugin provider id is missing"
+    );
+    ensure!(
+        crate::plugin::negotiation::REPORT_CAPABILITIES
+            .iter()
+            .any(|capability| activation.accepted.contains(*capability)),
+        "plugin accepted no reporting capability"
+    );
+    Ok(())
+}
+
+fn report_settings(plugin: &LoadedPlugin) -> BTreeMap<String, Value> {
+    let mut settings = effective_settings(&plugin.manifest, &plugin.record.settings);
+    settings.retain(|key, _| {
+        plugin
+            .manifest
+            .settings_schema
+            .iter()
+            .any(|field| &field.key == key && field.kind != crate::plugin::SettingFieldKind::Secret)
+    });
+    settings
+}
+
+async fn attach_activation(
+    handle: &SidecarHandle,
+    plugin: &LoadedPlugin,
+    activation_id: &str,
+) -> anyhow::Result<()> {
+    let Some(reverse) = &handle.reverse else {
+        anyhow::bail!("plugin has no API 1.1 reverse channel");
+    };
+    plugin.check_current(&reverse.root)?;
+    validate_reporting_plugin(plugin)?;
+    let activation = plugin.activation()?;
+    let provider = plugin
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .context("plugin has no provider capability")?;
+    *std_lock(&reverse.activation) = Some(ActivationBinding {
+        id: activation_id.to_owned(),
+        provider_id: provider.provider_id.clone(),
+        install_revision: activation.install_revision.clone(),
+        grant_revision: activation.grant_revision.clone(),
+    });
+    let params = json!({
+        "activation_id": activation_id,
+        "provider_id": provider.provider_id,
+        "settings": report_settings(plugin),
+        "load_ttl_ms": REPORT_LOAD_TTL_MS,
+    });
+    if let Err(error) = handle.send_activation_notification(&params).await {
+        handle.revoke_activation(activation_id);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -479,7 +1926,7 @@ impl SidecarPool {
             "secrets": secrets,
             "payload": payload,
         });
-        handle.call(method, params, timeout).await
+        handle.call(method, params, timeout, None).await
     }
 
     async fn call_v2_with_refresh(
@@ -617,7 +2064,12 @@ impl SidecarPool {
         plugin.check_current(root)?;
         negotiated::authorize(plugin, method)?;
         let lease = self.acquire(root, plugin).await?;
+        let scope = negotiated::scope(method, &payload)?;
         let params = negotiated::envelope(root, plugin, method, payload)?;
+        let call_id = params["call_id"]
+            .as_str()
+            .context("missing call_id")?
+            .to_owned();
         let default_url = if method == "provider.prepare_request" {
             Some(
                 params["input"]["default_url"]
@@ -628,7 +2080,11 @@ impl SidecarPool {
         } else {
             None
         };
-        let result = lease.handle().call(method, params, timeout).await?;
+        // Bind reverse calls (API 1.1 only) once the call holds its parent permit.
+        let result = lease
+            .handle()
+            .call(method, params, timeout, Some((&call_id, &scope)))
+            .await?;
         if default_url.is_some() && plugin.allows("provider.selected_credential@1") {
             let selected = result
                 .get("uses_refresh_credential")
@@ -758,6 +2214,49 @@ impl SidecarPool {
         }
     }
 
+    pub(crate) async fn start_reporting(
+        &self,
+        root: &Path,
+        plugin: &LoadedPlugin,
+    ) -> anyhow::Result<ReportActivation> {
+        validate_reporting_plugin(plugin)?;
+        let lease = self.acquire(root, plugin).await?;
+        let activation_id = uuid::Uuid::new_v4().to_string();
+        attach_activation(lease.handle(), plugin, &activation_id).await?;
+        Ok(ReportActivation {
+            plugin: plugin.clone(),
+            activation_id,
+            lease,
+            detached: false,
+        })
+    }
+
+    pub(crate) async fn stop_reporting(&self, mut activation: ReportActivation) {
+        let handle = Arc::clone(&activation.lease.0);
+        let plugin_id = activation.plugin.manifest.id.clone();
+        let owned = handle.revoke_activation(&activation.activation_id);
+        let absent = handle.activation_is_absent_or(&activation.activation_id);
+        activation.detached = true;
+        drop(activation);
+        if !owned && !absent {
+            return;
+        }
+        let removed = {
+            let mut map = self.handles.lock().await;
+            if map
+                .get(&plugin_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &handle))
+            {
+                map.remove(&plugin_id)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = removed {
+            handle.shutdown().await;
+        }
+    }
+
     async fn acquire(&self, root: &Path, plugin: &LoadedPlugin) -> anyhow::Result<SidecarLease> {
         let fingerprint = format!(
             "{}:{}",
@@ -806,7 +2305,7 @@ impl SidecarPool {
         }
         let spawned = SidecarHandle::spawn(root, plugin, fingerprint).await?;
         if plugin.manifest.schema_version == 2 {
-            let result = negotiated::handshake(&spawned, plugin)
+            let result = negotiated::handshake(&spawned, plugin, false)
                 .await
                 .and_then(|accepted| {
                     ensure!(
@@ -884,6 +2383,7 @@ async fn refresh_workbuddy_session(
             "auth.refresh",
             json!({ "settings": settings, "secrets": { (key): previous } }),
             Duration::from_secs(10),
+            None,
         )
         .await;
     let refreshed = match response {

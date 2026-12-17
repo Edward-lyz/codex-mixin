@@ -36,6 +36,18 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Explicit formal-gateway startup hook: staging and one-shot CLI states
+    /// never enable activation-scoped plugin reporting.
+    pub(super) fn enable_plugin_reporting(&self) {
+        if let Err(error) = self.gateway.plugins.enable_report_activations() {
+            tracing::warn!(%error, "native plugin report activation unavailable");
+        }
+    }
+
+    pub(super) async fn disable_plugin_reporting(&self) {
+        self.gateway.plugins.disable_report_activations().await;
+    }
+
     /// Adapters request upstream SSE even for callers collecting a single JSON
     /// reply. Scope that choice to this request, including retries and Fusion.
     pub(super) fn with_downstream_streaming(mut self, streaming: bool) -> Self {

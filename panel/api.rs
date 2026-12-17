@@ -19,6 +19,15 @@
 //!   `GET /api/agents/versions` -> `agent versions --json` (network).
 //! - `GET /api/native-plugins` -> installed plugins and local health;
 //!   `/api/native-plugins/market` -> marketplace metadata and update status.
+//! - `GET /api/native-plugins/{id}/page` -> `plugin page <id> --json` (page
+//!   document: html/styles/scripts source, options, revision, permissions);
+//!   `GET /api/native-plugins/{id}/page-read?name=usage:summary&period=...&revision=...`
+//!   -> `plugin page-read`; `POST /api/native-plugins/{id}/page/options` with
+//!   `{revision, values}` -> `plugin page-options`. The panel serves the
+//!   sandboxed page shell at `/plugin-page.html`, which embeds its static SDK
+//!   and style under content-hash CSP; the shell is loaded in an opaque-origin
+//!   iframe (`sandbox="allow-scripts"`) and receives page data only over a
+//!   MessagePort, never the panel token.
 //! - `GET /api/context` -> `{settings, database_path, totals, sessions}` from
 //!   `context stats --json` and `context config get --json`; with `?session=key`,
 //!   returns `context export --compact --session=key` metadata on demand.
@@ -43,6 +52,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -65,6 +76,18 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; st
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+const PLUGIN_PAGE_SHELL: &str = include_str!("assets/plugin_page.html");
+const PLUGIN_PAGE_STYLE: &str = include_str!("assets/plugin_page.css");
+const PLUGIN_PAGE_SDK: &str = include_str!("assets/plugin_page_sdk.js");
+/// Strict policy for the sandboxed plugin page shell: only the hashed static
+/// bootstrap/style and in-memory blob: assets may load, and no nested frames
+/// are allowed. CSP cannot prevent an iframe from navigating itself; the
+/// parent panel revokes the page channel when a second document load appears.
+const PLUGIN_PAGE_CSP_TEMPLATE: &str = "default-src 'none'; script-src 'sha256-{script_hash}' blob:; \
+     style-src 'sha256-{style_hash}' blob:; img-src data: blob:; font-src data: blob:; \
+     media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; \
+     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+const PLUGIN_PAGE_FALLBACK_CSP: &str = "default-src 'none'; frame-ancestors 'self'";
 const I18N_JS: &str = concat!(
     "\"use strict\";\nconst PLUGIN_TEXT_ZH = ",
     include_str!("assets/plugin_text_zh.json"),
@@ -134,6 +157,15 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/native-plugins/plan", post(native_plugin_plan))
         .route("/api/native-plugins/{id}/view", get(native_plugin_view))
         .route("/api/native-plugins/{id}/config", get(native_plugin_config))
+        .route("/api/native-plugins/{id}/page", get(native_plugin_page))
+        .route(
+            "/api/native-plugins/{id}/page-read",
+            get(native_plugin_page_read),
+        )
+        .route(
+            "/api/native-plugins/{id}/page/options",
+            post(native_plugin_page_options),
+        )
         .route("/api/context", get(context_stats))
         .route("/api/ech", get(ech_status))
         .route("/api/config/export", get(export_config))
@@ -162,6 +194,11 @@ pub(super) fn router(state: Shared) -> Router {
         .route(
             "/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
+        )
+        .route("/plugin-page.html", get(plugin_page_shell))
+        .route(
+            "/plugin-page-sdk.js",
+            get(|| async { asset("text/javascript; charset=utf-8", PLUGIN_PAGE_SDK) }),
         )
         .route("/logo.png", get(|| async { binary("image/png", LOGO_PNG) }))
         .route(
@@ -236,14 +273,41 @@ async fn security_headers(request: Request, next: Next) -> Response {
         .or_insert(HeaderValue::from_static(CONTENT_SECURITY_POLICY));
     for (name, value) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
+    // The plugin page shell is framed by the panel itself (still sandboxed
+    // without allow-same-origin); every other response stays DENY.
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
     headers
         .entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+fn plugin_page_csp_hash(source: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(digest(&SHA256, source.as_bytes()).as_ref())
+}
+
+async fn plugin_page_shell() -> Response {
+    let csp = PLUGIN_PAGE_CSP_TEMPLATE
+        .replace("{script_hash}", &plugin_page_csp_hash(PLUGIN_PAGE_SDK))
+        .replace("{style_hash}", &plugin_page_csp_hash(PLUGIN_PAGE_STYLE));
+    let body = PLUGIN_PAGE_SHELL
+        .replace("__PLUGIN_PAGE_STYLE__", PLUGIN_PAGE_STYLE)
+        .replace("__PLUGIN_PAGE_SDK__", PLUGIN_PAGE_SDK);
+    let mut response = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response();
+    let headers = response.headers_mut();
+    let csp_value = HeaderValue::from_str(&csp)
+        .unwrap_or_else(|_| HeaderValue::from_static(PLUGIN_PAGE_FALLBACK_CSP));
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp_value);
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
     response
 }
 
@@ -741,6 +805,129 @@ async fn native_plugin_config(Path(id): Path<String>) -> Result<Json<Value>, Api
     Ok(Json(
         run_json(&["plugin", "config", "get", &format!("--id={id}"), "--json"]).await?,
     ))
+}
+
+fn validate_plugin_page_revision(revision: &str) -> Result<(), ApiError> {
+    if revision.is_empty()
+        || revision.len() > 128
+        || !revision
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_'))
+    {
+        return Err(ApiError::invalid("invalid plugin page revision".to_owned()));
+    }
+    Ok(())
+}
+
+async fn native_plugin_page(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    Ok(Json(run_json(&["plugin", "page", &id, "--json"]).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPageReadQuery {
+    name: Option<String>,
+    period: Option<String>,
+    revision: Option<String>,
+}
+
+async fn native_plugin_page_read(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginPageReadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    if query.name.as_deref() != Some("usage:summary") {
+        return Err(ApiError::invalid(
+            "unsupported plugin page read; expected usage:summary".to_owned(),
+        ));
+    }
+    let period = query.period.as_deref().unwrap_or("today");
+    if !matches!(period, "today" | "7d" | "30d") {
+        return Err(ApiError::invalid(
+            "invalid plugin page read period".to_owned(),
+        ));
+    }
+    let revision = query.revision.as_deref().unwrap_or("");
+    validate_plugin_page_revision(revision)?;
+    let args = [
+        "plugin",
+        "page-read",
+        &id,
+        "--name",
+        "usage:summary",
+        "--period",
+        period,
+        "--revision",
+        revision,
+        "--json",
+    ];
+    Ok(Json(run_json(&args).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPageOptionsBody {
+    revision: Option<String>,
+    values: Option<Value>,
+}
+
+async fn native_plugin_page_options(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<NativePluginPageOptionsBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    let revision = body.revision.as_deref().unwrap_or("");
+    validate_plugin_page_revision(revision)?;
+    let values = match body.values {
+        Some(Value::Object(map)) => Value::Object(map),
+        _ => {
+            return Err(ApiError::invalid(
+                "plugin page options must be an object".to_owned(),
+            ));
+        }
+    };
+    let encoded = serde_json::to_string(&values)
+        .map_err(|error| ApiError::invalid(format!("invalid plugin page options: {error}")))?;
+    if encoded.len() > MAX_BODY_BYTES {
+        return Err(ApiError::invalid(
+            "plugin page options are too large".to_owned(),
+        ));
+    }
+    let args = vec![
+        "plugin".to_owned(),
+        "page-options".to_owned(),
+        id,
+        "--revision".to_owned(),
+        revision.to_owned(),
+        "--values-json".to_owned(),
+        encoded,
+        "--json".to_owned(),
+    ];
+    let Ok(_guard) = state.action_lock.try_lock() else {
+        return Err(busy());
+    };
+    let mut cancellation = state.cancel_action.subscribe();
+    let output = tokio::select! {
+        result = run_cli(&args, &[]) => result?,
+        _ = cancellation.changed() => return Err(ApiError {
+            status: StatusCode::REQUEST_TIMEOUT,
+            failure: CliFailure::panel(
+                "cancelled",
+                "Operation cancelled; refresh to check any completed steps".to_owned(),
+                Value::Null,
+            ),
+        }),
+    };
+    let parsed: Value = serde_json::from_str(&output).map_err(|_| {
+        // Do not echo CLI args or stdout here: `--values-json` carries user
+        // option values.
+        CliFailure::panel(
+            "invalid_response",
+            "parse plugin page-options output failed".to_owned(),
+            Value::Bool(false),
+        )
+    })?;
+    Ok(Json(parsed))
 }
 
 #[derive(Debug, Deserialize)]

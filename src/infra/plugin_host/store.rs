@@ -32,6 +32,8 @@ const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
 const MAX_HEALTH_RECORDS: usize = 256;
 const MAX_RECENT_TTFT: usize = 32;
+/// Hard cap on one serialized auth session written through `host.auth.set`.
+pub const MAX_AUTH_SESSION_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PluginRegistryState {
@@ -321,6 +323,14 @@ impl LoadedPlugin {
 pub struct LifecycleEvent {
     pub timestamp_ms: u64,
     pub stage: String,
+    /// Set only for `host.log@1` events: level, whitelisted diagnostic code and the
+    /// parent handler method. Never caller-supplied free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
 }
 pub fn lifecycle_events(root: &Path, id: &str) -> anyhow::Result<Vec<LifecycleEvent>> {
     validate_plugin_id(id)?;
@@ -331,20 +341,51 @@ pub fn lifecycle_events(root: &Path, id: &str) -> anyhow::Result<Vec<LifecycleEv
         Err(e) => Err(e.into()),
     }
 }
-pub fn record_lifecycle(root: &Path, id: &str, stage: &'static str) -> anyhow::Result<()> {
+fn append_lifecycle(root: &Path, id: &str, event: LifecycleEvent) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     let path = root.join("events").join(format!("{id}.json"));
     ensure_owner_only_dir(&root.join("events"))?;
     let _guard = crate::platform::oauth::lock_oauth(&path)?;
     let mut events = lifecycle_events(root, id)?;
-    events.push(LifecycleEvent {
-        timestamp_ms: now_ms(),
-        stage: stage.into(),
-    });
+    events.push(event);
     if events.len() > 32 {
         events.drain(..events.len() - 32);
     }
     write_owner_only(&path, &serde_json::to_vec(&events)?)
+}
+pub fn record_lifecycle(root: &Path, id: &str, stage: &'static str) -> anyhow::Result<()> {
+    append_lifecycle(
+        root,
+        id,
+        LifecycleEvent {
+            timestamp_ms: now_ms(),
+            stage: stage.into(),
+            level: None,
+            code: None,
+            method: None,
+        },
+    )
+}
+/// Bounded per-install diagnostic event emitted through `host.log@1`. Only host-controlled
+/// metadata (level, whitelisted code, parent handler method) is stored; never caller text.
+pub(super) fn record_plugin_log(
+    root: &Path,
+    id: &str,
+    level: &str,
+    code: &str,
+    method: &str,
+) -> anyhow::Result<()> {
+    append_lifecycle(
+        root,
+        id,
+        LifecycleEvent {
+            timestamp_ms: now_ms(),
+            stage: "plugin_log".into(),
+            level: Some(level.into()),
+            code: Some(code.into()),
+            method: Some(method.into()),
+        },
+    )
 }
 pub fn observer_drops(root: &Path) -> anyhow::Result<u64> {
     match fs::read(root.join("observer-drops.json")) {
@@ -768,6 +809,135 @@ pub fn commit_credential(
         expires.remove(key);
     }
     save_plugin_secrets(root, id, &values, expires)
+}
+
+/// Non-blocking exclusive lock shared with `auth.refresh` for the same
+/// `auth-transactions/<plugin>.<key>` transaction file. Returns `None` while another
+/// host call or process holds it so reverse callers can report a retryable conflict.
+pub fn try_lock_auth_transaction(
+    root: &Path,
+    id: &str,
+    key: &str,
+) -> anyhow::Result<Option<fs::File>> {
+    use fs2::FileExt;
+    validate_plugin_id(id)?;
+    ensure!(
+        !key.is_empty() && key.len() <= 128,
+        "invalid credential key"
+    );
+    let path = root
+        .join("auth-transactions")
+        .join(format!("{id}.{key}"))
+        .with_extension("lock");
+    let parent = path
+        .parent()
+        .context("auth transaction lock has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    crate::platform::restrict_owner_only_dir(parent)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    crate::platform::set_owner_only_mode_on(&file)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).context("lock auth transaction"),
+    }
+}
+
+/// Pairs the owning call's liveness check with the gate its cancellation path takes.
+/// The write holds `gate` only around the final liveness check and persistence, never
+/// while waiting for the state or secret file locks.
+pub struct CredentialCommit<'a, F> {
+    pub active: F,
+    pub gate: &'a std::sync::Mutex<()>,
+}
+
+/// Replaces one granted session value under the caller's held transaction lock. The
+/// installation/grant revision and the credential revision captured at lock time must
+/// still match; expiry metadata for the key is cleared so a fresh session is not
+/// rotated by the host ahead of its own lifetime. `commit` serializes the final
+/// liveness check and write with cancellation.
+pub fn replace_credential(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    key: &str,
+    method: &str,
+    expected: &CredentialSnapshot,
+    value: String,
+    commit: CredentialCommit<'_, impl FnOnce() -> bool>,
+) -> anyhow::Result<CredentialSnapshot> {
+    ensure!(
+        plugin.credential_keys(method)?.contains(key),
+        "permission_denied: undeclared credential write"
+    );
+    ensure!(
+        !value.is_empty() && value.len() <= MAX_AUTH_SESSION_BYTES,
+        "invalid_input: credential value"
+    );
+    let _state = lock_state(root)?;
+    plugin.check_current(root)?;
+    let id = &plugin.manifest.id;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _secret = crate::platform::oauth::lock_oauth(&path)?;
+    let boxed = read_secret_box(root, id)?;
+    ensure!(
+        boxed.as_ref().map(|b| &b.nonce) == expected.revision.as_ref(),
+        "conflict: credential changed during transaction"
+    );
+    let CredentialCommit { active, gate } = commit;
+    let _commit = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure!(active(), "expired credential transaction");
+    let mut values = load_plugin_secrets(root, id)?;
+    values.insert(key.into(), value);
+    let mut expires = boxed.map(|b| b.expires_at_ms).unwrap_or_default();
+    expires.remove(key);
+    save_plugin_secrets(root, id, &values, expires)?;
+    credential_snapshot(root, id, key)
+}
+
+/// Removes one granted session value under the caller's held transaction lock with
+/// the same revision CAS as [`replace_credential`].
+pub fn remove_credential(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    key: &str,
+    method: &str,
+    expected: &CredentialSnapshot,
+    commit: CredentialCommit<'_, impl FnOnce() -> bool>,
+) -> anyhow::Result<CredentialSnapshot> {
+    ensure!(
+        plugin.credential_keys(method)?.contains(key),
+        "permission_denied: undeclared credential write"
+    );
+    let _state = lock_state(root)?;
+    plugin.check_current(root)?;
+    let id = &plugin.manifest.id;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _secret = crate::platform::oauth::lock_oauth(&path)?;
+    let boxed = read_secret_box(root, id)?;
+    ensure!(
+        boxed.as_ref().map(|b| &b.nonce) == expected.revision.as_ref(),
+        "conflict: credential changed during transaction"
+    );
+    let CredentialCommit { active, gate } = commit;
+    let _commit = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure!(active(), "expired credential transaction");
+    if let Some(boxed) = boxed {
+        let mut values = load_plugin_secrets(root, id)?;
+        values.remove(key);
+        let mut expires = boxed.expires_at_ms;
+        expires.remove(key);
+        save_plugin_secrets(root, id, &values, expires)?;
+    }
+    credential_snapshot(root, id, key)
 }
 
 pub fn update_plugin_secrets(

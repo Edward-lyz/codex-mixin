@@ -290,6 +290,12 @@ async fn prepare_probe_auth(
         .as_deref()
         .context("missing native_plugin_id")?;
     let plugin = crate::plugin_host::load_plugin(plugin_root, plugin_id)?;
+    if plugin.manifest.schema_version == 2
+        && plugin.activation().is_ok_and(|a| a.api.minor >= 1)
+        && plugin.manifest.capabilities.provider.is_none()
+    {
+        return Ok((default_url, None));
+    }
     let raw = SHARED_SIDECAR_POOL
         .call_plugin(
             plugin_root,

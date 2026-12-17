@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "plugin_api": { "major": 1, "min_minor": 1, "max_minor": 1 },
+  "id": "hello-mixin-sdk",
+  "name": "Hello Mixin (SDK)",
+  "version": "0.1.0",
+  "description": "A self-contained Node SDK example with a greeting view and an optional action. No credentials or network.",
+  "kinds": ["tools"],
+  "runtime": { "kind": "node_stdio", "entry": "index.mjs" },
+  "requires": ["ui.view@1"],
+  "optional": ["ui.action@1", "host.log@1"],
+  "settings_schema": [
+    { "key": "greeting", "label": "Greeting", "kind": "text", "default": "Hello, Mixin!" }
+  ],
+  "ui": {
+    "slots": ["plugin_detail"],
+    "actions": [{ "id": "hello", "label": "Say hello" }]
+  }
+}

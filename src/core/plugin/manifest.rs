@@ -14,6 +14,8 @@ const MAX_DISPLAY_NAME_LEN: usize = 128;
 const MAX_DESCRIPTION_LEN: usize = 1024;
 const MAX_SETTINGS_FIELDS: usize = 64;
 const MAX_UI_ACTIONS: usize = 32;
+const MAX_UI_PAGE_TITLE_LEN: usize = 128;
+const MAX_UI_PAGE_ASSETS: usize = 16;
 const MAX_RULES_PER_KIND: usize = 128;
 const MAX_NET_HOSTS: usize = 64;
 
@@ -260,6 +262,22 @@ pub struct UiSpec {
     pub slots: Vec<UiSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<UiActionSpec>,
+    /// A plugin-packaged static page shown by a controlled host panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<UiPageSpec>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct UiPageSpec {
+    pub title: String,
+    /// Relative path (inside the plugin package) to the page HTML file.
+    pub html: String,
+    /// Relative paths to package-local stylesheets, loaded in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<String>,
+    /// Relative paths to package-local scripts, loaded in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -520,8 +538,54 @@ impl PluginManifest {
         for action in &self.ui.actions {
             validate_setting_key(&action.id)?;
         }
+        if let Some(page) = &self.ui.page {
+            ensure!(
+                self.schema_version == 2
+                    && self
+                        .plugin_api
+                        .as_ref()
+                        .is_some_and(|api| api.max_minor >= 1),
+                "ui.page requires schema_version 2 and plugin API 1.1"
+            );
+            validate_ui_page(page)?;
+        }
         Ok(())
     }
+}
+
+fn validate_ui_page(page: &UiPageSpec) -> anyhow::Result<()> {
+    ensure!(
+        !page.title.trim().is_empty()
+            && page.title.len() <= MAX_UI_PAGE_TITLE_LEN
+            && !page.title.chars().any(char::is_control),
+        "ui.page.title must be 1..={MAX_UI_PAGE_TITLE_LEN} printable bytes"
+    );
+    validate_page_asset(&page.html, "html", "ui.page.html")?;
+    ensure!(
+        page.styles.len() <= MAX_UI_PAGE_ASSETS,
+        "too many ui.page.styles entries"
+    );
+    for style in &page.styles {
+        validate_page_asset(style, "css", "ui.page.styles")?;
+    }
+    ensure!(
+        page.scripts.len() <= MAX_UI_PAGE_ASSETS,
+        "too many ui.page.scripts entries"
+    );
+    for script in &page.scripts {
+        validate_page_asset(script, "js", "ui.page.scripts")?;
+    }
+    Ok(())
+}
+
+fn validate_page_asset(raw: &str, extension: &str, label: &str) -> anyhow::Result<()> {
+    validate_relative_plugin_path(raw)?;
+    let lower = raw.to_ascii_lowercase();
+    ensure!(
+        lower.len() > extension.len() + 1 && lower.ends_with(&format!(".{extension}")),
+        "{label} must reference a relative .{extension} file: {raw}"
+    );
+    Ok(())
 }
 
 pub fn validate_plugin_id(id: &str) -> anyhow::Result<()> {

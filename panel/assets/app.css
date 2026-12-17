@@ -1249,6 +1249,20 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   color: var(--c-ink);
 }
 .dialog-wide { width: min(640px, calc(100vw - 32px)); }
+.dialog-page { width: min(1120px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); overflow: hidden; }
+/* Two-class selectors: `.dialog-body` and `.sheet-head` are declared later in
+   this file with single-class specificity, so the page layout must outrank
+   them or the grid/padding rules split the dialog into two equal rows. */
+.dialog-body.plugin-page-body { display: flex; flex-direction: column; gap: 0; padding: 0; min-height: 0; height: min(820px, calc(100dvh - 32px)); }
+.plugin-page-body .plugin-page-head { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--ink-08); }
+.plugin-page-head .dialog-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-page-tools { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.plugin-page-tools .badge[hidden] { display: none; }
+.plugin-page-body .plugin-page-frame { flex: 1 1 auto; min-height: 0; display: flex; background: transparent; }
+.plugin-page-body .plugin-page-iframe { flex: 1 1 auto; width: 100%; height: 100%; min-height: 0; border: 0; display: block; background: transparent; }
+.plugin-detail-page { display: flex; flex-wrap: wrap; gap: 8px; }
+.plugin-detail-page:empty { display: none; }
+.plugin-page-clipboard { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 .dialog-body.operation-body { max-height: calc(100dvh - 64px); display: flex; flex-direction: column; }
 .dialog-body.plugin-plan-body { max-height: calc(100dvh - 64px); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
 .plugin-plan-body:has(form) { grid-template-rows: auto auto minmax(0, 1fr) auto; }

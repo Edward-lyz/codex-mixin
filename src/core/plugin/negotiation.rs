@@ -30,8 +30,26 @@ pub const SUPPORTED: &[&str] = &[
     "provider.http@1",
     "provider.selected_credential@1",
     "provider.wire_policy@1",
+    "gateway.on_request@1",
     "ui.action@1",
     "ui.view@1",
+    "ui.page@1",
+    "ui.page.options@1",
+    "host.log@1",
+    "host.credentials.status@1",
+    "host.read.usage_summary@1",
+    "host.models.load@1",
+    "host.models.tag@1",
+    "host.usage.report@1",
+    "host.auth.lock@1",
+    "host.auth.set@1",
+    "host.auth.remove@1",
+];
+/// Activation-scoped reporting capabilities available only to API 1.1 Node provider plugins.
+pub const REPORT_CAPABILITIES: [&str; 3] = [
+    "host.models.load@1",
+    "host.models.tag@1",
+    "host.usage.report@1",
 ];
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Api {
@@ -39,6 +57,9 @@ pub struct Api {
     pub minor: u32,
 }
 pub const CURRENT: Api = Api { major: 1, minor: 0 };
+/// Plugin API 1.1 adds the implementation declaration to the handshake.
+pub const API_1_1: Api = Api { major: 1, minor: 1 };
+pub const SUPPORTED_APIS: &[Api] = &[CURRENT, API_1_1];
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApiRange {
     pub major: u32,
@@ -62,11 +83,60 @@ pub struct Activation {
 pub struct HandshakeReply {
     pub api: Api,
     pub accepted: BTreeSet<String>,
+    #[serde(default)]
+    pub implemented_methods: BTreeSet<String>,
+    #[serde(default)]
+    pub implemented_actions: BTreeSet<String>,
+}
+
+/// Host-provided services advertised in the 1.1 handshake: only methods implemented by this
+/// build whose capability is in the offered set, in stable order.
+pub fn host_methods(offered: &BTreeSet<String>) -> Vec<&'static str> {
+    let mut methods = Vec::new();
+    if offered.contains("host.auth.lock@1") {
+        methods.push("host.auth.lock");
+        methods.push("host.auth.unlock");
+    }
+    if offered.contains("host.auth.remove@1") {
+        methods.push("host.auth.remove");
+    }
+    if offered.contains("host.auth.set@1") {
+        methods.push("host.auth.set");
+    }
+    if offered.contains("host.credentials.status@1") {
+        methods.push("host.credentials.status");
+    }
+    if offered.contains("host.log@1") {
+        methods.push("host.log");
+    }
+    if offered.contains("host.models.load@1") {
+        methods.push("host.models.load");
+    }
+    if offered.contains("host.models.tag@1") {
+        methods.push("host.models.tag");
+    }
+    if offered.contains("host.read.usage_summary@1") {
+        methods.push("host.read");
+    }
+    if offered.contains("host.usage.report@1") {
+        methods.push("host.usage.report");
+    }
+    methods
+}
+
+/// Report method to capability mapping. Reporting methods are only valid under an activation.
+pub fn report_capability(method: &str) -> Option<&'static str> {
+    match method {
+        "host.models.load" => Some("host.models.load@1"),
+        "host.models.tag" => Some("host.models.tag@1"),
+        "host.usage.report" => Some("host.usage.report@1"),
+        _ => None,
+    }
 }
 
 pub fn diagnostics() -> serde_json::Value {
-    serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,"plugin_apis":[CURRENT],
-        "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall","dashboard_card","provider_badge","model_row"],"runtimes":["declarative","node_stdio"],"reverse_rpc":false})
+    serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,"plugin_apis":SUPPORTED_APIS,
+        "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall","dashboard_card","provider_badge","model_row"],"runtimes":["declarative","node_stdio"],"reverse_rpc":true})
 }
 fn valid_cap(c: &str) -> bool {
     c.rsplit_once('@').is_some_and(|(name, version)| {
@@ -272,6 +342,39 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
             "probe registration requires probe.active@1"
         );
     }
+    if m.requires
+        .iter()
+        .chain(&m.optional)
+        .any(|cap| cap == "gateway.on_request@1")
+    {
+        ensure!(
+            m.runtime.kind == PluginRuntimeKind::NodeStdio
+                && m.capabilities
+                    .hooks
+                    .contains(&super::HookStage::BeforeRequest)
+                && m.permissions.read_body
+                && m.permissions.mutate_body,
+            "gateway.on_request@1 requires a node_stdio before_request hook with read_body and mutate_body"
+        );
+    }
+    let declares_page = m
+        .requires
+        .iter()
+        .chain(&m.optional)
+        .any(|cap| matches!(cap.as_str(), "ui.page@1" | "ui.page.options@1"));
+    ensure!(
+        m.ui.page.is_some() || !declares_page,
+        "ui.page@1 and ui.page.options@1 require a declared ui.page"
+    );
+    if m.ui.page.is_some() {
+        ensure!(required("ui.page@1"), "ui.page requires ui.page@1");
+    }
+    if m.capabilities.provider.is_some() {
+        ensure!(
+            !required("ui.page.options@1"),
+            "provider plugins cannot require ui.page.options@1; change provider settings through host config"
+        );
+    }
     validate_permissions(m)
 }
 
@@ -372,10 +475,17 @@ pub fn offer(
     credential_grants: &[String],
 ) -> anyhow::Result<Activation> {
     let api = m.plugin_api.as_ref().context("v2 requires plugin_api")?;
-    ensure!(
-        api.major == CURRENT.major && (api.min_minor..=api.max_minor).contains(&CURRENT.minor),
-        "unsupported_version: no common plugin API"
-    );
+    let minor = SUPPORTED_APIS
+        .iter()
+        .filter(|supported| supported.major == api.major)
+        .map(|supported| supported.minor)
+        .filter(|minor| (api.min_minor..=api.max_minor).contains(minor))
+        .max()
+        .context("unsupported_version: no common plugin API")?;
+    let negotiated = Api {
+        major: api.major,
+        minor,
+    };
     let supported = |cap: &str| {
         SUPPORTED.contains(&cap)
             && match cap {
@@ -391,6 +501,19 @@ pub fn offer(
                 "declarative.rules@1" => {
                     (m.runtime.kind == PluginRuntimeKind::Declarative || !m.extensions.is_empty())
                         && m.declarative.is_some()
+                }
+                "host.log@1" | "host.credentials.status@1" | "host.read.usage_summary@1" => {
+                    negotiated.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                }
+                "host.models.load@1" | "host.models.tag@1" | "host.usage.report@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
+                }
+                "host.auth.lock@1" | "host.auth.set@1" | "host.auth.remove@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
                 }
                 "ui.target@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
                 "service.read@1" => m.extensions.iter().any(|e| {
@@ -421,6 +544,15 @@ pub fn offer(
                             .hooks
                             .contains(&super::HookStage::OnTurnFinished)
                 }
+                "gateway.on_request@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities
+                            .hooks
+                            .contains(&super::HookStage::BeforeRequest)
+                        && m.permissions.read_body
+                        && m.permissions.mutate_body
+                }
                 "provider.selected_credential@1" => m
                     .capabilities
                     .provider
@@ -428,19 +560,32 @@ pub fn offer(
                     .is_some_and(|p| p.credential_purpose.is_some()),
                 "provider.http@1" | "provider.wire_policy@1" => m.capabilities.provider.is_some(),
                 "ui.action@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
+                "ui.page@1" => negotiated.minor >= 1 && m.ui.page.is_some(),
+                "ui.page.options@1" => {
+                    negotiated.minor >= 1
+                        && m.ui.page.is_some()
+                        && m.capabilities.provider.is_none()
+                }
                 _ => true,
             }
     };
-    let offered: BTreeSet<_> = grants
-        .iter()
-        .map(|cap| {
-            ensure!(
-                supported(cap) && m.requires.iter().chain(&m.optional).any(|c| c == cap),
-                "undeclared or unsupported grant: {cap}"
-            );
-            Ok(cap.clone())
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let mut offered: BTreeSet<_> = BTreeSet::new();
+    for cap in grants {
+        // Provider settings are changed through host config, which refreshes
+        // the provider and authorization revision; optional page-options
+        // grants are therefore not recorded on provider activations.
+        if cap == "ui.page.options@1"
+            && m.capabilities.provider.is_some()
+            && m.optional.iter().any(|declared| declared == cap)
+        {
+            continue;
+        }
+        ensure!(
+            supported(cap) && m.requires.iter().chain(&m.optional).any(|c| c == cap),
+            "undeclared or unsupported grant: {cap}"
+        );
+        offered.insert(cap.clone());
+    }
     for cap in &m.requires {
         ensure!(supported(cap), "missing_capability: {cap}");
         ensure!(
@@ -531,7 +676,7 @@ pub fn offer(
     Ok(Activation {
         auth_origins,
         credentials,
-        api: CURRENT,
+        api: negotiated,
         accepted: offered.clone(),
         offered,
         upstream_origins,
@@ -544,6 +689,7 @@ impl Activation {
         &self,
         manifest: &PluginManifest,
         reply: HandshakeReply,
+        migrating: bool,
     ) -> anyhow::Result<BTreeSet<String>> {
         ensure!(
             reply.api == self.api,
@@ -557,6 +703,133 @@ impl Activation {
             manifest.requires.iter().all(|c| reply.accepted.contains(c)),
             "missing_capability: required capability declined"
         );
+        // 1.1 declares which handlers this activation actually serves. Only accepted dynamic
+        // handlers are checked; declarations, bound host flows and static registrations are not.
+        if reply.api.minor >= 1 {
+            use super::extensions::{Event, Registration};
+            let accepted = &reply.accepted;
+            let mut required: Vec<&'static str> = Vec::new();
+            if accepted.contains("auth.browser@1") {
+                required.extend(["auth.begin", "auth.complete"]);
+            }
+            if accepted.contains("auth.refresh@1") {
+                required.push("auth.refresh");
+            }
+            if accepted.contains("provider.http@1") {
+                required.extend(["provider.prepare_request", "provider.list_models"]);
+                if manifest
+                    .capabilities
+                    .provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.supports_quota)
+                {
+                    required.push("provider.fetch_quota");
+                }
+            }
+            if accepted.contains("probe.active@1") {
+                required.extend(["probe.plan", "probe.analyze"]);
+            }
+            if accepted.contains("agent.patches@1")
+                && manifest.capabilities.agent.is_some()
+                && manifest.runtime.kind == PluginRuntimeKind::NodeStdio
+            {
+                required.push("agent.render_patches");
+            }
+            if accepted.contains("observer.health@1") {
+                required.push("observer.on_turn_finished");
+            }
+            if accepted.contains("gateway.on_request@1") {
+                required.push("gateway.on_request");
+            }
+            if accepted.contains("ui.view@1")
+                && manifest.runtime.kind == PluginRuntimeKind::NodeStdio
+                && manifest.ui.slots.iter().any(|slot| {
+                    !manifest.extensions.iter().any(|extension| {
+                        matches!(&extension.kind, Registration::View { slot: covered, .. } if covered == slot)
+                    })
+                })
+            {
+                required.push("ui.render");
+            }
+            if accepted.contains("observe.attempt@1")
+                && manifest.extensions.iter().any(|extension| {
+                    matches!(
+                        &extension.kind,
+                        Registration::Subscription {
+                            event: Event::Attempt,
+                            handler: true,
+                            ..
+                        }
+                    )
+                })
+            {
+                required.push("extension.attempt");
+            }
+            if accepted.contains("observe.turn@1")
+                && manifest.extensions.iter().any(|extension| {
+                    matches!(
+                        &extension.kind,
+                        Registration::Subscription {
+                            event: Event::Turn,
+                            handler: true,
+                            ..
+                        }
+                    )
+                })
+            {
+                required.push("extension.turn");
+            }
+            if accepted.contains("task.interval@1")
+                && manifest
+                    .extensions
+                    .iter()
+                    .any(|extension| matches!(&extension.kind, Registration::Interval { .. }))
+            {
+                required.push("extension.tick");
+            }
+            if migrating
+                && accepted.contains("state.own@1")
+                && manifest
+                    .extensions
+                    .iter()
+                    .any(|extension| matches!(&extension.kind, Registration::State { .. }))
+            {
+                required.push("extension.migrate");
+            }
+            for method in required {
+                ensure!(
+                    reply.implemented_methods.contains(method),
+                    "missing_implementation: {method}"
+                );
+            }
+            if accepted.contains("ui.action@1") {
+                let dynamic: Vec<&str> = manifest
+                    .ui
+                    .actions
+                    .iter()
+                    .filter(|action| {
+                        action.binding.is_none()
+                            && !manifest.extensions.iter().any(|extension| {
+                                extension.id == action.id
+                                    && matches!(&extension.kind, Registration::Action { .. })
+                            })
+                    })
+                    .map(|action| action.id.as_str())
+                    .collect();
+                if !dynamic.is_empty() {
+                    ensure!(
+                        reply.implemented_methods.contains("action.run"),
+                        "missing_implementation: action.run"
+                    );
+                    for id in dynamic {
+                        ensure!(
+                            reply.implemented_actions.contains(id),
+                            "missing_implementation: action.run/{id}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(reply.accepted)
     }
     pub fn permits(&self, cap: &str) -> anyhow::Result<()> {

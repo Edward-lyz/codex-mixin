@@ -3,6 +3,7 @@
 //! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
 
 mod negotiated_auth;
+mod page;
 mod plan;
 mod probe;
 mod workbuddy_login;
@@ -34,12 +35,14 @@ use crate::provider::{
 };
 
 pub use crate::plugin_host::{DEFAULT_MARKET_URL, set_market_url};
+pub use page::{page, page_options, page_read};
 pub use plan::{PlanDenial, PluginApproval, plan, plan_update};
 
 pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let plugin_root = root()?;
     let installed = load_installed_plugins(&plugin_root)?;
     let health = load_health_records(&plugin_root)?;
+    let plugin_reports = plugin_host::reports::status(&plugin_root, &installed);
     let node_ver = plugin_node().await.map(|(_, version)| version);
     let plugins = installed.into_iter().map(summary_of).collect();
     Ok(NativePluginStatus {
@@ -50,6 +53,7 @@ pub async fn status() -> anyhow::Result<NativePluginStatus> {
         node_version: node_ver,
         plugins,
         health,
+        plugin_reports,
     })
 }
 
@@ -499,6 +503,7 @@ pub async fn remove(id: &str) -> anyhow::Result<()> {
         save_state(&plugin_root, &state)?;
         remove_plugin_secrets(&plugin_root, id)?;
         clear_plugin_health(&plugin_root, id)?;
+        plugin_host::reports::clear(&plugin_root, id)?;
         let dir = installed_dir(&plugin_root, id)?;
         if dir.exists() {
             fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
@@ -527,6 +532,7 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
         }
         if !enabled {
             clear_plugin_health(&plugin_root, id)?;
+            plugin_host::reports::clear(&plugin_root, id)?;
         }
         if plugin_owns_provider(&plugin_root, id, &record)? {
             crate::config::mutate_stored_config(|config| {
@@ -739,6 +745,17 @@ pub async fn fetch_provider_quota_rows(
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, plugin_id)?;
     if !loaded.record.enabled {
+        return Ok(Vec::new());
+    }
+    if loaded.manifest.schema_version == 2
+        && loaded.activation().is_ok_and(|a| a.api.minor >= 1)
+        && !loaded
+            .manifest
+            .capabilities
+            .provider
+            .as_ref()
+            .is_some_and(|provider| provider.supports_quota)
+    {
         return Ok(Vec::new());
     }
     let raw = SHARED_SIDECAR_POOL
@@ -1013,8 +1030,17 @@ pub async fn run_confirmed_action(
             .iter()
             .find(|a| a.id == action_id)
             .context("undeclared action")?;
+        // API 1.1 always confirms dangerous actions; 1.0 legacy extension actions
+        // without extensions keep their previous behavior. Unknown activation is
+        // treated as 1.1 so it cannot bypass confirmation.
+        let requires_confirm = loaded
+            .activation()
+            .map(|a| a.api.minor >= 1)
+            .unwrap_or(true);
         ensure!(
-            !action.dangerous || loaded.manifest.extensions.is_empty() || confirmed,
+            !action.dangerous
+                || (!requires_confirm && loaded.manifest.extensions.is_empty())
+                || confirmed,
             "dangerous operation requires --confirm"
         );
         if let Some(Registration::Action { effect, targets }) = loaded
@@ -1438,6 +1464,12 @@ async fn fetch_plugin_models(
     loaded: &LoadedPlugin,
 ) -> anyhow::Result<Vec<PluginModelEntry>> {
     if loaded.manifest.runtime.kind != PluginRuntimeKind::NodeStdio {
+        return Ok(Vec::new());
+    }
+    if loaded.manifest.schema_version == 2
+        && loaded.activation().is_ok_and(|a| a.api.minor >= 1)
+        && loaded.manifest.capabilities.provider.is_none()
+    {
         return Ok(Vec::new());
     }
     let raw = SHARED_SIDECAR_POOL

@@ -491,3 +491,209 @@ async fn native_plugin_panel_routes_enforce_auth_and_trust_boundaries() {
         .unwrap();
     assert_eq!(bad_view.status(), 400);
 }
+
+#[tokio::test]
+async fn plugin_page_routes_enforce_auth_csp_and_input_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let panel = Panel::start(root.path()).await;
+
+    // Static shell: available without the bearer token (an iframe cannot send
+    // one), but locked down to a content-hash-scoped CSP and frameable only by
+    // self.
+    let shell = panel
+        .client
+        .get(format!("{}/plugin-page.html", panel.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shell.status(), 200);
+    let shell_csp = shell
+        .headers()
+        .get("content-security-policy")
+        .expect("shell must carry its own CSP")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for directive in [
+        "default-src 'none'",
+        "script-src 'sha256-",
+        "style-src 'sha256-",
+        "blob:",
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "worker-src 'none'",
+        "frame-ancestors 'self'",
+    ] {
+        assert!(
+            shell_csp.contains(directive),
+            "missing {directive} in {shell_csp}"
+        );
+    }
+    assert!(
+        !shell_csp.contains("'nonce-"),
+        "shell CSP must not use nonces: {shell_csp}"
+    );
+    assert!(
+        !shell_csp.contains("'unsafe-inline'"),
+        "shell CSP must be hash-based: {shell_csp}"
+    );
+    assert!(!shell_csp.contains("allow-same-origin"));
+    assert_eq!(
+        shell
+            .headers()
+            .get("x-frame-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    let shell_body = shell.text().await.unwrap();
+    assert!(!shell_body.contains("__PLUGIN_PAGE"));
+    assert!(!shell_body.contains("nonce="));
+    assert!(shell_body.contains("<style>"));
+    assert!(shell_body.contains("<script>"));
+    assert!(!shell_body.contains("src=\"/plugin-page-sdk.js\""));
+
+    // The SDK asset is same-origin first-party JS, not frameable.
+    let sdk = panel
+        .client
+        .get(format!("{}/plugin-page-sdk.js", panel.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sdk.status(), 200);
+    assert_eq!(
+        sdk.headers()
+            .get("x-frame-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("DENY")
+    );
+
+    // The regular panel page keeps its stricter CSP and DENY framing.
+    let index = panel
+        .client
+        .get(format!("{}/", panel.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index.status(), 200);
+    assert!(
+        index
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("default-src 'self'"))
+    );
+    assert_eq!(
+        index
+            .headers()
+            .get("x-frame-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("DENY")
+    );
+
+    // Token-bearing page routes always require the bearer token, including on
+    // malformed input: auth is checked before validation.
+    let page_url = format!("{}/api/native-plugins/usage-glance/page", panel.url);
+    let read_url = format!(
+        "{}/api/native-plugins/usage-glance/page-read?name=usage:summary&period=today&revision=abc",
+        panel.url
+    );
+    let options_url = format!("{}/api/native-plugins/usage-glance/page/options", panel.url);
+    assert_eq!(
+        panel.client.get(&page_url).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        panel.client.get(&read_url).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        panel
+            .client
+            .post(&options_url)
+            .json(&json!({"revision": "abc", "values": {"period": "7d"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Input validation stays inside the panel trust boundary.
+    assert_eq!(
+        panel
+            .client
+            .get(format!("{}/api/native-plugins/BAD!/page", panel.url))
+            .bearer_auth(&panel.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    for query in [
+        "name=other&period=today&revision=abc",
+        "name=usage:summary&period=1y&revision=abc",
+        "name=usage:summary&period=today&revision=",
+        "name=usage:summary&period=today&revision=bad%20rev",
+    ] {
+        let response = panel
+            .client
+            .get(format!(
+                "{}/api/native-plugins/usage-glance/page-read?{query}",
+                panel.url
+            ))
+            .bearer_auth(&panel.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "query {query} must be rejected");
+    }
+    for body in [
+        json!({"revision": "abc", "values": ["today"]}),
+        json!({"revision": "abc", "values": "today"}),
+        json!({"revision": "bad rev", "values": {"period": "today"}}),
+        json!({"values": {"period": "today"}}),
+    ] {
+        let response = panel
+            .post("/api/native-plugins/usage-glance/page/options")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "body {body} must be rejected");
+    }
+
+    // Well-formed requests for an unknown plugin reach the CLI and fail there
+    // (never surface a fake 2xx from the panel).
+    let missing = panel
+        .client
+        .get(format!(
+            "{}/api/native-plugins/no-such-plugin/page",
+            panel.url
+        ))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(missing.status().is_client_error() || missing.status().is_server_error());
+    let missing_read = panel
+        .client
+        .get(format!(
+            "{}/api/native-plugins/no-such-plugin/page-read?name=usage:summary&period=today&revision=abc",
+            panel.url
+        ))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(missing_read.status().is_client_error() || missing_read.status().is_server_error());
+    let missing_options = panel
+        .post("/api/native-plugins/no-such-plugin/page/options")
+        .json(&json!({"revision": "abc", "values": {"period": "today"}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        missing_options.status().is_client_error() || missing_options.status().is_server_error()
+    );
+}

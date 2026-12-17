@@ -4170,6 +4170,8 @@ function nativePluginConfigForm(plugin, config, detail) {
     "data-action-waiting": state.busy ? "" : null, text: t("保存配置") });
   const inline = h("div", { class: "plugin-inline", "aria-live": "polite" });
   form.append(inline, h("div", { class: "form-actions" }, save));
+  form.addEventListener("input", () => { detail.configDirty = true; });
+  form.addEventListener("change", () => { detail.configDirty = true; });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const values = Object.create(null);
@@ -4192,6 +4194,7 @@ function nativePluginConfigForm(plugin, config, detail) {
     updateNativePluginPage();
     if (pluginView.detail !== detail || !form.isConnected) return;
     form.replaceWith(nativePluginConfigForm(plugin, result.json, detail));
+    detail.configDirty = false;
     refreshNativePluginDetailAction(detail);
     if (plugin.enabled) void loadNativePluginView(detail);
   });
@@ -4206,6 +4209,7 @@ async function loadNativePluginConfig(detail, settings) {
     const config = await api(`/api/native-plugins/${encodeURIComponent(detail.id)}/config`);
     if (pluginView.detail !== detail || !settings.isConnected) return;
     content.replaceChildren(nativePluginConfigForm(plugin, config, detail));
+    detail.configDirty = false;
     if (pluginView.credentials.has(detail.id)) pluginView.credentials.set(detail.id, { data: config.configured_secrets || [] });
     refreshNativePluginDetailAction(detail);
     updateNativePluginPage();
@@ -4225,12 +4229,26 @@ async function loadNativePluginView(detail) {
   target.replaceChildren(pluginSkeleton(1));
   try {
     const view = await api(`/api/native-plugins/${encodeURIComponent(detail.id)}/view?slot=plugin_detail&locale=${encodeURIComponent(document.documentElement.lang)}`);
-    if (request === detail.viewRequest) target.replaceChildren(...renderUiBlocks(view));
+    if (request === detail.viewRequest) {
+      target.replaceChildren(...renderUiBlocks(view));
+      detail.viewDirty = false;
+    }
   } catch (error) {
     if (request === detail.viewRequest && error.status !== 401) {
       target.replaceChildren(pluginError(t("无法读取插件详情"), error, () => loadNativePluginView(detail)));
     }
   }
+}
+
+// A plugin page writes the same non-secret options the detail sheet shows.
+// Refresh that one open detail after a successful save, but leave any region
+// the user has edited (unsaved config form or ui.view inputs) untouched.
+function refreshNativePluginDetailAfterPageOptions(pluginId) {
+  const detail = pluginView.detail;
+  if (!detail || detail.id !== pluginId) return;
+  const settings = $(".plugin-settings", detail.root);
+  if (settings && !detail.configDirty) void loadNativePluginConfig(detail, settings);
+  if (!detail.viewDirty) void loadNativePluginView(detail);
 }
 
 function nativePluginCommands(plugin, detail, target = null) {
@@ -4317,6 +4335,13 @@ function renderNativePluginDetail(detail) {
     detail.root.replaceChildren(emptyState(t("插件已卸载")));
     return;
   }
+  const pageSlot = h("div", { class: "plugin-detail-page" });
+  detail.pageSlot = pageSlot;
+  detail.page = null;
+  detail.pageRequest = (detail.pageRequest || 0) + 1;
+  detail.configDirty = false;
+  detail.viewDirty = false;
+  const pageRequest = detail.pageRequest;
   const manifest = installed?.manifest;
   const inline = h("div", { class: "plugin-inline plugin-detail-feedback", "aria-live": "polite" });
   const settings = manifest?.settings_schema?.length ? h("details", { class: "plugin-settings", open: detail.configure },
@@ -4345,18 +4370,474 @@ function renderNativePluginDetail(detail) {
       h("div", { class: "plugin-card-who" }, h("strong", { text: plugin.name }), h("span", { text: [manifest?.author || listing?.author, plugin.id].filter(Boolean).join(" · ") })),
       h("div", { class: "plugin-detail-primary" })),
     h("p", { class: "plugin-detail-description", text: nativePluginDescription(plugin) }),
+    pageSlot,
     h("dl", { class: "plugin-facts" }, metadata.filter(([, value]) => value).map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", null, value)))),
     readme ? h("section", { class: "plugin-detail-section" }, h("h3", { text: "README" }), h("p", { class: "plugin-readme", text: readme })) : null,
     settings,
-    ...(installed?.enabled ? [h("div", { class: "plugin-detail-view" }), nativePluginCommands(installed, detail)] : []),
+    ...(installed?.enabled ? [h("div", {
+      class: "plugin-detail-view",
+      oninput: () => { detail.viewDirty = true; },
+      onchange: () => { detail.viewDirty = true; },
+    }), nativePluginCommands(installed, detail)] : []),
     inline, footer];
   detail.root.replaceChildren(...content.filter(Boolean));
   refreshNativePluginDetailAction(detail);
+  // Probe `plugin page` for every enabled plugin: a plugin without a granted
+  // page makes the probe fail, and the slot stays empty (no separate status
+  // field tells the panel which plugins have a page).
+  if (installed?.enabled) void loadNativePluginPage(detail, pageSlot, pageRequest);
   if (settings) {
     void loadNativePluginConfig(detail, settings);
     if (detail.configure) focusNativePluginConfig(detail);
   }
   if (installed?.enabled) void loadNativePluginView(detail);
+}
+
+// ---------- Plugin pages ----------
+
+// A plugin page is third-party content: it only ever runs in an opaque-origin
+// iframe (`sandbox="allow-scripts"`, no allow-same-origin) served from the
+// first-party shell `/plugin-page.html`. The panel never puts page markup in
+// its own DOM and never gives the frame the bearer token; page data arrives
+// over a MessagePort after a source-checked `mixin:hello` handshake, and every
+// page request is re-authorized here and by the CLI routes. A second iframe
+// load is treated as navigation and revokes the channel; clipboard writes
+// also require confirmation in the trusted parent document.
+const PLUGIN_PAGE_MAX_HTML = 4 * 1024 * 1024;
+const PLUGIN_PAGE_MAX_ASSET = 2 * 1024 * 1024;
+const PLUGIN_PAGE_MAX_ASSETS = 64;
+const PLUGIN_PAGE_MAX_COPY = 200000;
+const PLUGIN_PAGE_IFRAME_ALLOW =
+  "accelerometer 'none'; autoplay 'none'; bluetooth 'none'; camera 'none'; display-capture 'none'; " +
+  "encrypted-media 'none'; geolocation 'none'; gyroscope 'none'; microphone 'none'; midi 'none'; " +
+  "payment 'none'; picture-in-picture 'none'; publickey-credentials-get 'none'; screen-wake-lock 'none'; " +
+  "serial 'none'; usb 'none'; xr-spatial-tracking 'none'";
+
+const pluginPageView = {
+  dialog: null, iframe: null, port: null, doc: null,
+  id: "", title: "", revision: "", permissions: [], options: {},
+  busy: false, errorShown: false, origin: null,
+  onMessage: null, onFrameLoad: null, themeQuery: null, onTheme: null, onVisibility: null,
+  shellLoaded: false, pendingHello: false, navigated: false,
+};
+
+function panelThemeSnapshot() {
+  return {
+    dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+    lang: LANG === "zh" ? "zh" : "en",
+    locale: LANG === "zh" ? "zh-CN" : "en",
+  };
+}
+
+function cleanPluginPageDoc(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(t("插件页面数据无效"));
+  const assets = (value) => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > PLUGIN_PAGE_MAX_ASSETS) throw new Error(t("插件页面数据无效"));
+    return value.map((item) => {
+      if (typeof item !== "string" || item.length > PLUGIN_PAGE_MAX_ASSET) throw new Error(t("插件页面资源过大"));
+      return item;
+    });
+  };
+  if (typeof raw.html !== "string" || raw.html.length > PLUGIN_PAGE_MAX_HTML) throw new Error(t("插件页面内容过大"));
+  if (typeof raw.revision !== "string" || !/^[A-Za-z0-9:_-]{1,128}$/.test(raw.revision)) throw new Error(t("插件页面数据无效"));
+  const options = raw.options && typeof raw.options === "object" && !Array.isArray(raw.options) ? raw.options : {};
+  return {
+    id: typeof raw.id === "string" ? raw.id : "",
+    title: typeof raw.title === "string" ? raw.title.slice(0, 200) : "",
+    html: raw.html,
+    styles: assets(raw.styles),
+    scripts: assets(raw.scripts),
+    options: JSON.parse(JSON.stringify(options)),
+    revision: raw.revision,
+    permissions: Array.isArray(raw.permissions) ? raw.permissions.filter((item) => typeof item === "string") : [],
+  };
+}
+
+async function loadNativePluginPage(detail, slot, request) {
+  try {
+    const page = await api(`/api/native-plugins/${encodeURIComponent(detail.id)}/page`);
+    if (pluginView.detail !== detail || detail.pageRequest !== request || !slot.isConnected) return;
+    const doc = cleanPluginPageDoc(page);
+    detail.page = doc;
+    slot.replaceChildren(h("button", {
+      class: "btn btn-sm btn-primary", type: "button", text: t("打开页面"),
+      onclick: () => { void openPluginPage(detail.id); },
+    }));
+  } catch (error) {
+    if (error.status !== 401 && detail.pageRequest === request) slot.replaceChildren();
+  }
+}
+
+async function openPluginPage(id) {
+  let doc;
+  try {
+    doc = cleanPluginPageDoc(await api(`/api/native-plugins/${encodeURIComponent(id)}/page`));
+  } catch (error) {
+    if (error.status !== 401) toast("bad", t("无法打开插件页面"), error.message);
+    return;
+  }
+  showPluginPage(doc);
+}
+
+function pluginPageVisible() {
+  return Boolean(pluginPageView.dialog?.open) && document.visibilityState === "visible";
+}
+
+function updatePluginPageBusy() {
+  const badge = $("#plugin-page-busy");
+  if (badge) badge.hidden = !pluginPageView.busy;
+  const frame = $("#plugin-page-frame");
+  if (frame) frame.setAttribute("aria-busy", pluginPageView.busy ? "true" : "false");
+}
+
+function showPluginPage(doc) {
+  const dialog = $("#plugin-page");
+  const frame = $("#plugin-page-frame");
+  if (!dialog || !frame) return;
+  teardownPluginPage();
+  if (dialog.open) dialog.close();
+  const view = pluginPageView;
+  view.dialog = dialog;
+  view.doc = doc;
+  view.id = doc.id;
+  view.title = doc.title;
+  view.revision = doc.revision;
+  view.permissions = [...doc.permissions];
+  view.options = { ...doc.options };
+  view.busy = false;
+  view.errorShown = false;
+  view.origin = document.activeElement;
+  view.shellLoaded = false;
+  view.pendingHello = false;
+  view.navigated = false;
+  $("#plugin-page-title").textContent = doc.title || installedNativePlugin(doc.id)?.name || t("插件页面");
+  updatePluginPageBusy();
+
+  const iframe = document.createElement("iframe");
+  iframe.className = "plugin-page-iframe";
+  iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("referrerpolicy", "no-referrer");
+  iframe.setAttribute("allow", PLUGIN_PAGE_IFRAME_ALLOW);
+  iframe.setAttribute("title", t("插件页面"));
+  view.iframe = iframe;
+  view.onMessage = (event) => onPluginPageMessage(event);
+  window.addEventListener("message", view.onMessage);
+  view.themeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  view.onTheme = () => postPluginPage({ type: "mixin:theme", theme: panelThemeSnapshot() });
+  view.themeQuery.addEventListener("change", view.onTheme);
+  view.onVisibility = () => postPluginPage({ type: "mixin:visibility", visible: pluginPageVisible() });
+  document.addEventListener("visibilitychange", view.onVisibility);
+  view.onFrameLoad = () => onPluginPageFrameLoad(iframe);
+  iframe.addEventListener("load", view.onFrameLoad);
+  iframe.src = "/plugin-page.html";
+
+  frame.replaceChildren(iframe);
+  dialog.classList.remove("is-closing");
+  dialog.showModal();
+  $("#plugin-page-close")?.focus({ preventScroll: true });
+}
+
+function teardownPluginPage() {
+  const view = pluginPageView;
+  if (view.onMessage) window.removeEventListener("message", view.onMessage);
+  if (view.iframe && view.onFrameLoad) view.iframe.removeEventListener("load", view.onFrameLoad);
+  if (view.themeQuery && view.onTheme) view.themeQuery.removeEventListener("change", view.onTheme);
+  if (view.onVisibility) document.removeEventListener("visibilitychange", view.onVisibility);
+  if (view.port) {
+    try {
+      view.port.onmessage = null;
+      view.port.close();
+    } catch { /* port already closed */ }
+  }
+  if (view.iframe) {
+    view.iframe.src = "about:blank";
+    view.iframe.remove();
+  }
+  view.dialog = null;
+  view.iframe = null;
+  view.port = null;
+  view.doc = null;
+  view.onMessage = null;
+  view.onFrameLoad = null;
+  view.themeQuery = null;
+  view.onTheme = null;
+  view.onVisibility = null;
+  view.id = "";
+  view.title = "";
+  view.revision = "";
+  view.permissions = [];
+  view.options = {};
+  view.busy = false;
+  view.errorShown = false;
+  view.shellLoaded = false;
+  view.pendingHello = false;
+  view.navigated = false;
+  const frame = $("#plugin-page-frame");
+  if (frame) {
+    frame.replaceChildren();
+    frame.removeAttribute("aria-busy");
+  }
+  updatePluginPageBusy();
+}
+
+function dropPluginPagePort() {
+  const view = pluginPageView;
+  if (view.port) {
+    try {
+      view.port.onmessage = null;
+      view.port.close();
+    } catch { /* port already closed */ }
+  }
+  view.port = null;
+  view.pendingHello = false;
+}
+
+function invalidatePluginPageChannel() {
+  dropPluginPagePort();
+  const view = pluginPageView;
+  view.navigated = true;
+  view.doc = null;
+  view.permissions = [];
+  view.options = {};
+}
+
+function startPluginPageChannel() {
+  const view = pluginPageView;
+  if (!view.iframe || !view.doc || view.port || !view.shellLoaded || view.navigated) return;
+  view.pendingHello = false;
+  const channel = new MessageChannel();
+  view.port = channel.port1;
+  view.port.onmessage = (message) => onPluginPagePortMessage(message.data);
+  view.port.start?.();
+  const init = {
+    type: "mixin:init",
+    page: {
+      id: view.doc.id,
+      title: view.doc.title,
+      html: view.doc.html,
+      styles: view.doc.styles,
+      scripts: view.doc.scripts,
+      options: { ...view.options },
+      revision: view.revision,
+      permissions: [...view.permissions],
+    },
+    theme: panelThemeSnapshot(),
+    context: {
+      pluginId: view.id,
+      title: view.title,
+      revision: view.revision,
+      permissions: [...view.permissions],
+      visible: pluginPageVisible(),
+    },
+  };
+  view.iframe.contentWindow.postMessage(init, "*", [channel.port2]);
+}
+
+function onPluginPageFrameLoad(iframe) {
+  const view = pluginPageView;
+  if (view.iframe !== iframe) return;
+  if (!view.shellLoaded) {
+    view.shellLoaded = true;
+    if (view.pendingHello) startPluginPageChannel();
+    return;
+  }
+  // A sandboxed document can navigate itself even with connect-src 'none';
+  // CSP does not reliably stop that navigation. Never let the replacement
+  // document inherit or reopen the page channel.
+  const dialog = view.dialog;
+  invalidatePluginPageChannel();
+  teardownPluginPage();
+  if (dialog?.open) dialog.close();
+}
+
+function onPluginPageMessage(event) {
+  const view = pluginPageView;
+  if (!view.iframe || event.source !== view.iframe.contentWindow) return;
+  // The sandboxed frame has an opaque origin, which browsers report as "null".
+  if (event.origin !== "null" || view.port || view.navigated) return;
+  const data = event.data;
+  if (!data || typeof data !== "object" || data.type !== "mixin:hello") return;
+  if (!view.shellLoaded) {
+    view.pendingHello = true;
+    return;
+  }
+  startPluginPageChannel();
+}
+
+function onPluginPagePortMessage(message) {
+  if (!message || typeof message !== "object") return;
+  const view = pluginPageView;
+  switch (message.type) {
+    case "mixin:request":
+      void handlePluginPageRequest(message);
+      break;
+    case "mixin:busy":
+      view.busy = Boolean(message.busy);
+      updatePluginPageBusy();
+      break;
+    case "mixin:pageError":
+      if (!view.errorShown) {
+        view.errorShown = true;
+        toast("bad", t("插件页面脚本出错"), String(message.message || "").slice(0, 300));
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+function postPluginPage(message) {
+  const port = pluginPageView.port;
+  if (!port) return;
+  try {
+    port.postMessage(message);
+  } catch { /* port closed */ }
+}
+
+async function copyPluginPageText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fall back to a temporary host textarea */ }
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.className = "plugin-page-clipboard";
+  document.body.append(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    copied = false;
+  }
+  area.remove();
+  if (!copied) throw new Error(t("无法写入剪贴板"));
+  return true;
+}
+
+async function handlePluginPageRequest(message) {
+  const view = pluginPageView;
+  const port = view.port;
+  if (!port) return;
+  const { id, method } = message;
+  if (typeof id !== "number" && typeof id !== "string") return;
+  const params = message.params && typeof message.params === "object" ? message.params : {};
+  const reply = (ok, value) => {
+    if (view.port !== port) return;
+    try {
+      port.postMessage(ok
+        ? { type: "mixin:result", id, ok: true, result: value }
+        : { type: "mixin:result", id, ok: false, error: value });
+    } catch { /* port closed */ }
+  };
+  const fail = (code, detail) => reply(false, { code, message: detail });
+  const pluginId = view.id;
+  try {
+    switch (method) {
+      case "options.get":
+        reply(true, { ...view.options });
+        break;
+      case "options.set": {
+        if (!view.permissions.includes("ui.page.options@1")) {
+          fail("capability_denied", "ui.page.options@1 is not granted");
+          break;
+        }
+        const values = params.values;
+        if (!values || typeof values !== "object" || Array.isArray(values)) {
+          fail("invalid_arguments", "options must be an object");
+          break;
+        }
+        const keys = Object.keys(values);
+        if (keys.length === 0 || keys.length > 64) {
+          fail("invalid_arguments", "plugin options must contain 1 to 64 keys");
+          break;
+        }
+        const next = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page/options`, {
+          method: "POST", body: { revision: view.revision, values },
+        });
+        if (view.port !== port) return;
+        if (next && typeof next === "object" && !Array.isArray(next)) view.options = { ...next };
+        refreshNativePluginDetailAfterPageOptions(pluginId);
+        reply(true, { ...view.options });
+        break;
+      }
+      case "read": {
+        if (params.name !== "usage:summary") {
+          fail("unsupported", "unsupported page read");
+          break;
+        }
+        if (!view.permissions.includes("host.read.usage_summary@1")) {
+          fail("capability_denied", "host.read.usage_summary@1 is not granted");
+          break;
+        }
+        const period = params.period == null ? "today" : params.period;
+        if (!["today", "7d", "30d"].includes(period)) {
+          fail("invalid_arguments", "invalid period");
+          break;
+        }
+        const query = new URLSearchParams({ name: "usage:summary", period, revision: view.revision });
+        const result = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page-read?${query.toString()}`);
+        reply(true, result);
+        break;
+      }
+      case "copy": {
+        const text = params.text;
+        if (typeof text !== "string" || text.length > PLUGIN_PAGE_MAX_COPY) {
+          fail("invalid_arguments", "invalid copy text");
+          break;
+        }
+        // The SDK's gesture check runs in the plugin's realm. Require a
+        // separate confirmation owned by the trusted parent document.
+        const approved = await confirmAction(
+          t("允许插件页面写入剪贴板？"),
+          t("请确认插件页面请求复制的内容来自可信来源。"),
+          t("允许复制"),
+        );
+        if (view.port !== port) return;
+        if (!approved) {
+          fail("user_gesture_required", "copy was not confirmed by the user");
+          break;
+        }
+        reply(true, await copyPluginPageText(text));
+        break;
+      }
+      case "openPlugin": {
+        const target = params.pluginId;
+        if (typeof target !== "string" || !/^[a-z0-9_-]{1,64}$/.test(target)) {
+          fail("invalid_arguments", "invalid plugin id");
+          break;
+        }
+        const installed = installedNativePlugin(target);
+        if (!installed) {
+          fail("not_found", "plugin is not installed");
+          break;
+        }
+        reply(true, true);
+        setTimeout(() => {
+          if (view.port !== port) return;
+          const dialog = $("#plugin-page");
+          if (dialog?.open) dialog.close();
+          const entry = pluginView.market.data?.plugins?.find((item) => item.id === target) || installed;
+          closeSheet();
+          navigate("plugins");
+          openNativePluginDetail(target, entry);
+        }, 0);
+        break;
+      }
+      default:
+        fail("unsupported", "unsupported page request");
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      fail("unauthorized", "panel authorization failed");
+      return;
+    }
+    reply(false, { code: error.code || "request_failed", message: error.message || "plugin page request failed" });
+  }
 }
 
 function updateNativePluginProvider() {
@@ -4986,6 +5467,10 @@ function boot() {
     if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   });
   $("#sheet-close").addEventListener("click", closeSheet);
+  $("#plugin-page-close").addEventListener("click", () => closeDialog($("#plugin-page")));
+  $("#plugin-page").addEventListener("close", () => {
+    if (!$("#plugin-page").open) teardownPluginPage();
+  });
   $("#sheet").addEventListener("cancel", (event) => {
     event.preventDefault();
     closeSheet();

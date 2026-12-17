@@ -6,6 +6,7 @@ pub mod declarative;
 pub(crate) mod extensions;
 pub mod market;
 mod node_runtime;
+pub(crate) mod reports;
 pub mod sidecar;
 pub mod store;
 

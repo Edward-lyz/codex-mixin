@@ -85,6 +85,21 @@
     </div>
   </dialog>
 
+  <dialog class="dialog dialog-page" id="plugin-page" aria-labelledby="plugin-page-title">
+    <div class="dialog-body plugin-page-body">
+      <header class="sheet-head plugin-page-head">
+        <h2 class="dialog-title" id="plugin-page-title"></h2>
+        <div class="plugin-page-tools">
+          <span class="badge" id="plugin-page-busy" role="status" hidden>处理中…</span>
+          <button class="btn btn-ghost btn-icon" id="plugin-page-close" type="button" aria-label="关闭插件页面">
+            <span class="icon icon-close" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+      <div class="plugin-page-frame" id="plugin-page-frame"></div>
+    </div>
+  </dialog>
+
   <dialog class="dialog dialog-wide" id="operation" aria-labelledby="operation-title" aria-describedby="operation-status">
     <div class="dialog-body operation-body">
       <header class="operation-head">

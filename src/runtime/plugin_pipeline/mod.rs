@@ -8,12 +8,13 @@
 
 mod extensions;
 mod health;
+mod request_hook;
 mod stream;
 mod telemetry;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use crate::plugin::extensions::{Event, Registration};
 use crate::plugin::{
     HookStage, PluginRuntimeKind, PreparedUpstreamRequest, RedactionSession, TurnTelemetry,
 };
+use crate::plugin_host::sidecar::ReportActivation;
 use crate::plugin_host::{
     CompiledDeclarative, LoadedPlugin, SHARED_SIDECAR_POOL, ensure_redaction_key,
     load_installed_plugins, now_ms, read_health_generation, read_pipeline_generation,
@@ -44,8 +46,12 @@ const FLAG_OBSERVER: u64 = 1 << 3;
 const FLAG_TURN: u64 = 1 << 4;
 const FLAG_HINTS: u64 = 1 << 5;
 const FLAG_SUBSCRIPTIONS: u64 = 1 << 6;
+const FLAG_REQUEST_HOOK: u64 = 1 << 7;
 const AUTH_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const REPORT_ACTIVATION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const REPORT_ACTIVATION_RESTART_LIMIT: u32 = 3;
+const REPORT_ACTIVATION_RESTART_BACKOFF_MS: u64 = 250;
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct AuthCacheKey {
@@ -64,6 +70,7 @@ struct PipelineSnapshot {
     compiled: CompiledDeclarative,
     redaction_key: [u8; 32],
     enabled_plugins: HashMap<String, LoadedPlugin>,
+    request_hooks: Vec<LoadedPlugin>,
     telemetry: Option<Arc<TelemetryHub>>,
 }
 
@@ -73,10 +80,58 @@ struct SharedState {
     snapshot: RwLock<Arc<PipelineSnapshot>>,
     health_store: Arc<HealthStore>,
     auth_cache: Mutex<HashMap<AuthCacheKey, CachedPrepared>>,
+    report_activations: std::sync::Mutex<HashMap<String, ActiveReportActivation>>,
+    report_activation_enabled: AtomicBool,
+    report_reconcile: Mutex<()>,
 }
 
 pub struct PluginPipeline {
     shared: Arc<SharedState>,
+}
+
+struct ActiveReportActivation {
+    revision: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveReportActivation {
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(8), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        let tasks: Vec<ActiveReportActivation> = self
+            .report_activations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, task)| task)
+            .collect();
+        for task in tasks {
+            let _ = task.stop.send(());
+            task.task.abort();
+        }
+    }
+}
+
+impl SharedState {
+    fn current_snapshot(&self) -> Arc<PipelineSnapshot> {
+        self.snapshot
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+    }
 }
 
 impl PluginPipeline {
@@ -96,11 +151,55 @@ impl PluginPipeline {
             snapshot: RwLock::new(Arc::new(snapshot)),
             health_store,
             auth_cache: Mutex::new(HashMap::new()),
+            report_activations: std::sync::Mutex::new(HashMap::new()),
+            report_activation_enabled: AtomicBool::new(false),
+            report_reconcile: Mutex::new(()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             spawn_live_reload_watcher(Arc::clone(&shared), initial_gen, initial_health_gen);
         }
         Ok(Self { shared })
+    }
+
+    /// The formal gateway explicitly enables reporting activation after its
+    /// pipeline is loaded; staging and one-shot CLI callers never call this.
+    pub(crate) fn enable_report_activations(&self) -> anyhow::Result<()> {
+        let handle = tokio::runtime::Handle::try_current()
+            .context("plugin report activation requires a tokio runtime")?;
+        if self
+            .shared
+            .report_activation_enabled
+            .swap(true, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        let state = Arc::clone(&self.shared);
+        handle.spawn(async move {
+            reconcile_report_activations(&state).await;
+        });
+        Ok(())
+    }
+
+    /// Stop reporting for this gateway generation before a reload starts the next
+    /// one. In-flight requests may keep the old pipeline alive, so relying on
+    /// Drop to abort report tasks would let old and new generations race for the
+    /// same shared sidecar activation binding.
+    pub(crate) async fn disable_report_activations(&self) {
+        self.shared
+            .report_activation_enabled
+            .store(false, Ordering::Release);
+        let tasks: Vec<ActiveReportActivation> = {
+            let _reconcile = self.shared.report_reconcile.lock().await;
+            let mut active = self
+                .shared
+                .report_activations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.drain().map(|(_, task)| task).collect()
+        };
+        for task in tasks {
+            task.stop().await;
+        }
     }
 
     pub fn health_store(&self) -> &Arc<HealthStore> {
@@ -117,12 +216,34 @@ impl PluginPipeline {
         (self.shared.flags.load(Ordering::Relaxed) & FLAG_BEFORE_REQUEST) != 0
     }
 
+    pub(crate) fn has_gateway_request_hooks(&self) -> bool {
+        (self.shared.flags.load(Ordering::Relaxed) & FLAG_REQUEST_HOOK) != 0
+    }
+
+    /// Run accepted API 1.1 `gateway.on_request` hooks in plugin-id order.
+    /// The flag check keeps the hook-free hot path free of allocation and serialization.
+    pub(crate) async fn apply_gateway_request_hooks(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        body: &mut Value,
+    ) -> Result<(), GatewayError> {
+        if !self.has_gateway_request_hooks() {
+            return Ok(());
+        }
+        let snapshot = self.current_snapshot();
+        request_hook::apply(
+            &self.shared.root,
+            &snapshot.request_hooks,
+            provider_id,
+            model_id,
+            body,
+        )
+        .await
+    }
+
     fn current_snapshot(&self) -> Arc<PipelineSnapshot> {
-        self.shared
-            .snapshot
-            .read()
-            .map(|guard| Arc::clone(&guard))
-            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+        self.shared.current_snapshot()
     }
 
     /// Whether native Messages must use the shared data path or only best-effort telemetry.
@@ -131,8 +252,9 @@ impl PluginPipeline {
         if flags == 0 {
             return (false, false);
         }
+        let snapshot = self.current_snapshot();
         (
-            self.current_snapshot().compiled.changes(provider, model),
+            flags & FLAG_REQUEST_HOOK != 0 || snapshot.compiled.changes(provider, model),
             flags & FLAG_OBSERVER != 0,
         )
     }
@@ -182,14 +304,18 @@ impl PluginPipeline {
     }
 
     pub(crate) fn requires_request_policy(&self, provider: &str) -> bool {
-        self.has_before_request_hooks()
-            && self
-                .current_snapshot()
-                .compiled
-                .has_required_policy(provider)
+        self.has_gateway_request_hooks()
+            || (self.has_before_request_hooks()
+                && self
+                    .current_snapshot()
+                    .compiled
+                    .has_required_policy(provider))
     }
 
     pub(crate) fn requires_official_plan(&self, provider: &str, model: &str) -> bool {
+        if self.has_gateway_request_hooks() {
+            return true;
+        }
         self.shared.flags.load(Ordering::Relaxed) & (FLAG_BEFORE_REQUEST | FLAG_STREAM_FILTER) != 0
             && self
                 .current_snapshot()
@@ -416,6 +542,14 @@ impl PluginPipeline {
                     "native plugin `{plugin_id}` is not installed or is disabled"
                 ))
             })?;
+        if plugin.manifest.schema_version == 2
+            && plugin.activation().is_ok_and(|a| a.api.minor >= 1)
+            && plugin.manifest.capabilities.provider.is_none()
+        {
+            return Err(GatewayError::Upstream(format!(
+                "plugin `{plugin_id}` does not declare provider capability"
+            )));
+        }
         let key = AuthCacheKey {
             plugin_id: plugin_id.to_owned(),
             provider_id: provider_id.to_owned(),
@@ -496,6 +630,12 @@ fn build_snapshot(
         })
         .cloned()
         .collect();
+    let mut request_hooks: Vec<LoadedPlugin> = plugins
+        .iter()
+        .filter(|plugin| request_hook::is_active(plugin))
+        .cloned()
+        .collect();
+    request_hooks.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
     let enabled_plugins: HashMap<String, LoadedPlugin> = plugins
         .into_iter()
         .filter(|plugin| plugin.record.enabled)
@@ -556,6 +696,9 @@ fn build_snapshot(
     if compiled.has_stream_filters() {
         flags |= FLAG_STREAM_FILTER;
     }
+    if !request_hooks.is_empty() {
+        flags |= FLAG_REQUEST_HOOK;
+    }
     if telemetry.is_some() {
         flags |= FLAG_TELEMETRY;
     }
@@ -564,10 +707,207 @@ fn build_snapshot(
             compiled,
             redaction_key,
             enabled_plugins,
+            request_hooks,
             telemetry,
         },
         flags,
     ))
+}
+
+fn report_activation_revision(plugin: &LoadedPlugin) -> Option<String> {
+    if !plugin.record.enabled
+        || plugin.manifest.schema_version != 2
+        || plugin.manifest.runtime.kind != PluginRuntimeKind::NodeStdio
+    {
+        return None;
+    }
+    let activation = plugin.activation().ok()?;
+    if activation.api.minor < 1
+        || !plugin
+            .manifest
+            .capabilities
+            .provider
+            .as_ref()
+            .is_some_and(|provider| !provider.provider_id.trim().is_empty())
+        || !crate::plugin::negotiation::REPORT_CAPABILITIES
+            .iter()
+            .any(|capability| activation.accepted.contains(*capability))
+    {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        activation.install_revision, activation.grant_revision
+    ))
+}
+
+async fn reconcile_report_activations(shared: &Arc<SharedState>) {
+    if !shared.report_activation_enabled.load(Ordering::Acquire) {
+        return;
+    }
+    // Serialize reconciliation so an older snapshot can never insert an
+    // activation over a newer one; read the snapshot only after locking.
+    let _reconcile = shared.report_reconcile.lock().await;
+    if !shared.report_activation_enabled.load(Ordering::Acquire) {
+        return;
+    }
+    let snapshot = shared.current_snapshot();
+    let desired: HashMap<String, (LoadedPlugin, String)> = snapshot
+        .enabled_plugins
+        .iter()
+        .filter_map(|(id, plugin)| {
+            report_activation_revision(plugin)
+                .map(|revision| (id.clone(), (plugin.clone(), revision)))
+        })
+        .collect();
+    let stop: Vec<ActiveReportActivation> = {
+        let mut active = shared
+            .report_activations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale: Vec<String> = active
+            .iter()
+            .filter(|(id, task)| {
+                task.task.is_finished()
+                    || desired
+                        .get(*id)
+                        .is_none_or(|(_, revision)| task.revision != *revision)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|id| active.remove(&id))
+            .collect()
+    };
+    for task in stop {
+        task.stop().await;
+    }
+    for (id, (plugin, revision)) in desired {
+        let mut active = shared
+            .report_activations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Vacant(entry) = active.entry(id) {
+            let (stop, stop_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(run_report_activation(shared.root.clone(), plugin, stop_rx));
+            entry.insert(ActiveReportActivation {
+                revision,
+                stop,
+                task,
+            });
+        }
+    }
+}
+
+fn report_activation_still_current(root: &Path, plugin: &LoadedPlugin) -> bool {
+    plugin.check_current(root).is_ok()
+}
+
+fn report_activation_restart_delay(restarts: u32) -> Duration {
+    let shift = restarts.saturating_sub(1).min(3);
+    Duration::from_millis(REPORT_ACTIVATION_RESTART_BACKOFF_MS.saturating_mul(1u64 << shift))
+}
+
+enum ActiveReportExit {
+    Stopped,
+    ProcessExited,
+}
+
+enum ReportActivationStep {
+    Stopped,
+    Restart,
+}
+
+async fn monitor_report_activation(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    activation: &ReportActivation,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+) -> ActiveReportExit {
+    let mut check = tokio::time::interval(REPORT_ACTIVATION_CHECK_INTERVAL);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    check.tick().await;
+    loop {
+        tokio::select! {
+            _ = &mut *stop => return ActiveReportExit::Stopped,
+            _ = check.tick() => {
+                if !activation.is_alive().await {
+                    return ActiveReportExit::ProcessExited;
+                }
+                let current_root = root.to_path_buf();
+                let current_plugin = plugin.clone();
+                let current = tokio::task::spawn_blocking(move || {
+                    current_plugin.check_current(&current_root)
+                })
+                .await;
+                if !matches!(current, Ok(Ok(()))) {
+                    return ActiveReportExit::Stopped;
+                }
+            }
+        }
+    }
+}
+
+async fn run_report_activation_once(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+) -> ReportActivationStep {
+    if !report_activation_still_current(root, plugin) {
+        return ReportActivationStep::Stopped;
+    }
+    let activation = match SHARED_SIDECAR_POOL.start_reporting(root, plugin).await {
+        Ok(activation) => activation,
+        Err(error) => {
+            tracing::warn!(
+                plugin_id = %plugin.manifest.id,
+                error = %error,
+                "native plugin reporting activation failed"
+            );
+            return if report_activation_still_current(root, plugin) {
+                ReportActivationStep::Restart
+            } else {
+                ReportActivationStep::Stopped
+            };
+        }
+    };
+    let exit = monitor_report_activation(root, plugin, &activation, stop).await;
+    let stale = !report_activation_still_current(root, plugin);
+    SHARED_SIDECAR_POOL.stop_reporting(activation).await;
+    if stale || matches!(exit, ActiveReportExit::Stopped) {
+        // Stopped by shutdown or superseded by a newer installation/grant
+        // revision: never restart over newer state.
+        ReportActivationStep::Stopped
+    } else {
+        // Same installation and grant revision, but the child exited:
+        // restart the activation a bounded number of times with backoff.
+        ReportActivationStep::Restart
+    }
+}
+
+async fn run_report_activation(
+    root: PathBuf,
+    plugin: LoadedPlugin,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut restarts: u32 = 0;
+    loop {
+        if matches!(
+            run_report_activation_once(&root, &plugin, &mut stop).await,
+            ReportActivationStep::Stopped
+        ) {
+            break;
+        }
+        restarts = restarts.saturating_add(1);
+        if restarts > REPORT_ACTIVATION_RESTART_LIMIT {
+            break;
+        }
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(report_activation_restart_delay(restarts)) => {}
+        }
+    }
 }
 
 fn spawn_live_reload_watcher(
@@ -638,4 +978,5 @@ async fn commit_reloaded_snapshot(
     }
     state.flags.store(flags, Ordering::Relaxed);
     state.auth_cache.lock().await.clear();
+    reconcile_report_activations(state).await;
 }

@@ -266,6 +266,11 @@ impl LiveGateway {
         );
         let old = self.state.clone();
         let next = tokio::task::spawn_blocking(move || old.reconfigured(config)).await??;
+        // Stop the old generation's report tasks before the replacement starts.
+        // In-flight requests from the old router may keep its AppState alive for a
+        // long time, but they must not race the new generation on the shared
+        // sidecar activation binding.
+        self.state.disable_plugin_reporting().await;
         drop(self.routes.send_replace(router(next.clone())));
         // No lock or request drain: only the superseded maintenance jobs stop.
         let auth = self.tasks.as_mut().and_then(|tasks| {
@@ -274,6 +279,7 @@ impl LiveGateway {
                 .flatten()
         });
         self.state = next;
+        self.state.enable_plugin_reporting();
         if let Some(tasks) = self.tasks.take() {
             tasks.shutdown().await;
         }
@@ -290,6 +296,7 @@ pub async fn serve_with_reloads(
     let bind = listener.local_addr()?;
     config.bind = bind;
     let state = AppState::new(config)?;
+    state.enable_plugin_reporting();
     let mut shutdown = crate::platform::ShutdownSignal::install()?;
     let (routes, active) = watch::channel(router(state.clone()));
     let mut live = LiveGateway {

@@ -628,7 +628,13 @@ impl GatewayExecutor {
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
-        let body = prepare_body(body, target).await?;
+        let mut body = prepare_body(body, target).await?;
+        // Mixin 1.1 dynamic request hook runs once per dispatched target on the
+        // canonical request body, before protocol conversion and before any
+        // 413 retry so a rewritten body is never rewritten twice.
+        self.plugins
+            .apply_gateway_request_hooks(&target.provider_id, &target.upstream_model_id, &mut body)
+            .await?;
         match &target.native_responses {
             Some(endpoint) => {
                 let catalog_slug = plan

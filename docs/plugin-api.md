@@ -1,6 +1,62 @@
-# 插件 API 1.0：首个稳定契约
+# 插件 API：稳定版 1.0 和协商版 1.1
 
-插件包版本、清单格式、插件 API、CLI 的 JSON 协议是四个独立版本。清单 1 是实验协议：没有协商，首帧继续是业务调用，原设置、凭据、返回形状都不变。清单 2 必须声明 `plugin_api: {"major":1,"min_minor":0,"max_minor":0}`，并使用 SemVer 包版本。不要用包版本判断宿主能力。
+插件包版本、清单格式、插件 API、CLI 的 JSON 协议是四个独立版本。清单 1 是实验协议：没有协商，首帧继续是业务调用，原设置、凭据、返回形状都不变。清单 2 必须声明 `plugin_api` 范围并使用 SemVer 包版本。宿主在相同主版本的交集中选最高次版本。只支持 1.0 的包写 `{"major":1,"min_minor":0,"max_minor":0}`；同时实现两个版本的包把 `max_minor` 设为 `1`。握手失败不会自动降级。`interface --json` 的 `plugin_platform.plugin_apis` 列出可协商版本，`stable_api` 是稳定基线。
+
+## 1.1：插件如何调用宿主
+
+使用 Node SDK 时，处理器接收 `{ mixin, input }`。`mixin.option("region")` 读一个选项，`mixin.options()` 取得当前调用的非密钥配置；供应商也可用 `mixin.option(providerId, "region")` 显式指定当前作用域。不要把本次调用的 `mixin` 存为进程全局变量。
+
+```js
+async function checkAccount({ mixin, input }) {
+  const region = mixin.option("region")
+  const { configured } = await mixin.credentials.status("session")
+  if (!configured) await mixin.app.log("warn", "credential_missing")
+  return { ok: true, data: { region, configured, action: input.action_id } }
+}
+```
+
+这个动作需要 `ui.action@1`、`host.credentials.status@1` 和 `host.log@1`。`session` 要在清单中声明为密钥字段，并单独授权给 `action.run/<动作 ID>`。状态查询返回 `configured` 和可用时的 `expires_at_ms`。它复用处理器原有的凭据授权，不是独立的只读元数据授权。1.1 的所有 `dangerous` 动作都需要 `--confirm`。
+
+| 作者写法 | 作用域和结果 |
+|---|---|
+| `mixin.config.get()` | 本包非密钥选项快照，包含默认值。不能读取全局配置。 |
+| `mixin.auth.get()` | 宿主从 `provider.credential_purpose` 解析出当前会话，且它是本次调用里唯一的非空凭据时，返回只读 JSON 会话副本。无绑定返回 `undefined`，绑定的内容不是 JSON 对象则报 `invalid_input`。 |
+| `mixin.account(providerId)` | 与上述会话一起下发的本次安装的槽位引用，不是用户 ID。相同安装、相同槽位的令牌轮换不改变引用；重新安装后不能沿用。插件自行选择凭据的 `provider.prepare_request` 在返回前无法确认选择，宿主省略会话与引用。 |
+| `await mixin.app.log("warn", "credential_missing")` | 每个子进程每 60 秒最多 60 条。只记录级别、父方法和诊断码。`auth_expired`、`credential_missing`、`quota_unavailable`、`rate_limited`、`request_failed`、`sync_failed` 之外的文本统一记为 `plugin_log`。 |
+| `await mixin.read("usage:summary", {period: "7d"})` | 需要 `host.read.usage_summary@1`。Node 处理器限 `ui.render`；Web 插件页面通过页面桥读取。按 UTC 日读取已提交的 `today`、`7d` 或 `30d` 汇总。 |
+
+用量结果包含 `since`（毫秒）、`calls`（有用量的请求数）、`errors`（独立失败数）、`input`、`output`、`cacheRead`、`cost`（已计价部分的美元金额，无计价时为 `null`）、`unpricedRequests`、`models`、`totalModels`、`truncated`。同名模型跨供应商合并；总计覆盖全部模型，明细按调用数、输入量降序及模型名升序取前 100 个，不含供应商、会话或账号。尚无账本时返回空汇总，账本损坏时报 `unavailable`。
+
+协议实现者须处理以下差异：
+
+1. **握手。** 1.1 的 `plugin.handshake` 参数增加 `host_methods`。插件按 `offered` 选择 `accepted`，并在结果中提供 `implemented_methods` 和 `implemented_actions`，例如 `{"api":{"major":1,"minor":1},"accepted":["ui.action@1"],"implemented_methods":["action.run"],"implemented_actions":["check"]}`。后者只列动态 RPC 动作 ID，不列宿主绑定或声明式动作。缺少已接受能力需要的入口会报 `missing_implementation`。声明式运行时没有 Node 握手。
+2. **业务调用。** 宿主用数字 `id` 调用处理器。插件反向请求使用 `p:` 开头的字符串 `id`，并且只带一种身份：本次业务的 `params.call_id` 或后台上报的 `params.activation_id`。例如 `{"jsonrpc":"2.0","id":"p:1","method":"host.credentials.status","params":{"call_id":"<当前调用 ID>","slot":"session"}}`。宿主回复 `{"jsonrpc":"2.0","id":"p:1","result":{"configured":false}}`。两端都要持续读取消息，不能等处理器返回后才读管道。
+3. **权限和时限。** 只有 1.1 声明、获批且接受的反调能力可用。`host.log` 参数为 `{call_id,level,message}`，`level` 取 `info`、`warn`、`error`。握手、迁移和业务调用结束后都不能借用调用权限。按 `error.data.code` 区分 `missing_capability`、`permission_denied`、`call_expired`、`rate_limited` 等错误。
+
+### 账号轮换：拿到锁之后再兑换
+
+`provider.list_models`、`provider.fetch_quota` 和已确认的危险动作可以使用 `host.auth.lock@1`。当前处理器必须只获准访问一个凭据键，并且它是宿主选定的会话。用 `mixin.auth.lock({ path: { id: providerId } }, async stored => …)` 在锁内重读；若其他进程已更新会话就直接复用。竞争锁失败会返回可重试的 `conflict`。
+
+在回调中用 `await mixin.auth.set({ path: { id: providerId }, body: nextSession })` 写回 JSON 对象，还需 `host.auth.set@1`。`await mixin.auth.remove({ path: { id: providerId } })` 另需 `host.auth.remove@1`，只允许已确认的危险动作。SDK 在回调结束时释放锁；若单独调用 `set` 或 `remove`，SDK 只在写入期间持锁，不能保护先前的兑换步骤。
+
+### 后台上报：网关激活，按事件去重
+
+对已实现供应商处理器的 Node 插件，在 `serve` 选项中注册 `activate({ mixin, signal })`。正式网关通过 `plugin.activated` 启动它，安装预检和一次性 CLI 不启动。这里的 `mixin` 只能读取配置和上报，不能调用账号接口。收到 `signal` 的终止通知时停止本次激活的后台工作。
+
+| 作者调用 | 需批准的能力 | 行为 |
+|---|---|---|
+| `await mixin.load("demo", {"model-a": 120})` | `host.models.load@1` | 非负负载值，5 分钟未更新即过期；`null` 撤销。 |
+| `await mixin.tag("demo", {"model-a": "排队中"})` | `host.models.tag@1` | 标签最多 64 字节，`null` 清除。 |
+| `await mixin.usage("demo", {eventId: "job-42", model: "model-a", kind: "keepalive", input: 40, output: 1})` | `host.usage.report@1` | 同一事件重试返回 `duplicate: true`，同 ID 不同内容报 `conflict`。 |
+
+将示例中的 `demo` 和 `model-a` 换成本插件的供应商和已同步、选中的模型。`codex-mixin plugin status --json` 的 `plugin_reports` 单列自报数据，不计入网关实测用量。同一安装与授权修订下保留最多 512 个不同事件 ID；子进程重启不清空。为防止迟到的重试重复计量，写满后拒绝新事件并返回 `rate_limited`。禁用或卸载会清除报告。
+
+### 网关请求和 Web 页面
+
+- **请求改写**：Node 插件声明 `gateway.on_request@1`、`capabilities.hooks: ["before_request"]` 和 `permissions.read_body: true`、`permissions.mutate_body: true`。`gateway.on_request` 收到 `input.body`、`input.provider_id`、`input.model_id`；返回 `{}` 放行、`{deny: true}` 拒绝，或 `{body: replacement}` 提交完整替换体。只能改变 `input`、`instructions`、`messages`、`system` 四个顶层字段。原始和替换请求体均限 3 MiB，给 4 MiB 通信帧留出封装空间。
+- **插件页面**：清单 `requires` 加入 `ui.page@1`，并声明 `ui.page`，例如 `{"title":"Usage","html":"page/index.html","styles":["page/style.css"],"scripts":["page/app.js"]}`。路径相对包根，UTF-8 资源合计最多 256 KiB。Web 面板在独立的沙箱 iframe 内加载页面；页面脚本通过 `await window.mixin.ready` 等待初始化，再用 `window.mixin.options.get()` 读取本包非密钥设置。用量读取需单独授权。
+- **页面设置**：非供应商插件可申请 `ui.page.options@1`，用 `await window.mixin.options.set({period: "7d"})` 保存已声明的普通选项，传 `null` 恢复默认值。凭据选择器、声明式策略绑定和供应商设置由宿主配置界面管理，以便重新检查授权并刷新模型。页面复制文本还需要用户在宿主面板确认。
+- **页面调试**：安装并启用插件后，运行 `codex-mixin plugin page ID --json` 获取资源和 `revision`。用 `codex-mixin plugin page-read ID --name usage:summary --period 7d --revision REV --json` 读取数据，或 `codex-mixin plugin page-options ID --revision REV --values-json '{"period":"7d"}' --json` 更新已声明的选项。将 `ID`、`REV` 替换为实际值。收到 `stale_revision` 后重新打开页面获取当前授权。
 
 ## 最小示例与授权
 
@@ -13,7 +69,7 @@
 
 先用 `codex-mixin plugin validate ./example --json` 查清单（不会运行代码），再用 `codex-mixin plugin install ./example --grant ui.view@1`。Node 插件是**可信本地代码，不是 OS 沙箱**；授权限制宿主提供的能力，不能把下载的任意脚本变成不可信代码沙箱。声明式插件不启动进程，安装时由宿主静态检查清单，并编译规则。
 
-Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `api`、`offered`、`grants` 和 `limits`；插件返回同一 `api` 和其接受的子集。每次启动新进程都重新验证，先在临时目录试运行再原子替换。未知必需能力、未批准的必需能力、缺少批准来源、不兼容版本或实现拒绝必需能力都拒绝安装。可选能力不影响其他功能。业务请求为 `{call_id,input,settings,credentials?}`；不会广播所有凭据。方法及独立 action 只能取得批准给自己的键。错误保留 JSON-RPC 数字编码及受限 `code/retryable/committed/stage`，不回显脚本异常或标准错误。
+Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `api`、`offered`、`grants` 和 `limits`；插件返回同一 `api` 和其接受的子集。每次启动新进程都重新验证，先在临时目录试运行再原子替换。未知必需能力、未批准的必需能力、缺少批准来源、不兼容版本或实现拒绝必需能力都拒绝安装。可选能力不影响其他功能。业务请求为 `{call_id,input,settings,credentials?}`；1.1 另有按作用域提供的 `provider_id`、`auth_key` 和 `account_ref`。方法及独立 action 只能取得批准给自己的键。错误保留 JSON-RPC 数字编码及受限 `code/retryable/committed/stage`，不回显脚本异常或标准错误。
 
 | 能力 | 稳定边界 |
 |---|---|

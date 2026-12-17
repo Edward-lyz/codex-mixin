@@ -333,6 +333,65 @@ pub struct NativePluginStatus {
     pub node_version: Option<String>,
     pub plugins: Vec<InstalledPluginSummary>,
     pub health: Vec<HealthRecord>,
+    /// Plug-in self-reported model load, tags and extra usage keyed by plug-in
+    /// id. Only enabled plug-ins with current activations are listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_reports: BTreeMap<String, PluginReportSummary>,
+}
+
+/// Self-reported model hints and usage for one active plug-in. These values
+/// come from the plug-in and are separate from gateway observed telemetry.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PluginReportSummary {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loads: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    pub usage: PluginReportUsage,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PluginReportUsage {
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub errors: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, PluginReportModelUsage>,
+}
+
+impl PluginReportUsage {
+    pub fn is_empty(&self) -> bool {
+        self.calls == 0
+            && self.errors == 0
+            && self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.ms == 0
+            && self.models.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PluginReportModelUsage {
+    pub calls: u64,
+    pub errors: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

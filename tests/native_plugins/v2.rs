@@ -20,7 +20,7 @@ fn write(dir: &Path, name: &str, body: &Value) {
     fs::write(dir.join(name), serde_json::to_vec_pretty(body).unwrap()).unwrap();
 }
 fn manifest(id: &str) -> Value {
-    json!({"schema_version":2,"plugin_api":{"major":1,"min_minor":0,"max_minor":2},"id":id,"name":"Fixture","version":"1.0.0","description":"Local fixture","kinds":["tools"],
+    json!({"schema_version":2,"plugin_api":{"major":1,"min_minor":0,"max_minor":0},"id":id,"name":"Fixture","version":"1.0.0","description":"Local fixture","kinds":["tools"],
         "runtime":{"kind":"node_stdio","entry":"main.mjs"},"requires":["ui.view@1"],"optional":["unknown.future@1","ui.action@1"],
         "ui":{"slots":["plugin_detail"],"actions":[{"id":"refresh_models","label":"A generic action"}]}})
 }
@@ -67,7 +67,7 @@ async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     let interface = run_cli_json(root, &["interface", "--json"], &[]).await;
     assert_eq!(
         interface["plugin_platform"]["plugin_apis"],
-        json!([{"major":1,"minor":0}])
+        json!([{"major":1,"minor":0},{"major":1,"minor":1}])
     );
     assert_eq!(
         interface["plugin_platform"]["manifest_schemas"],
@@ -906,4 +906,900 @@ async fn shipped_hello_package_retains_legacy_interface() {
     )
     .await;
     assert_eq!(action["ok"], true);
+}
+
+const REV_FIXTURE: &str = r#"
+import readline from 'node:readline';
+const pending=new Map();let next=1;let handshake=null;let planCallId=null;
+function send(m){process.stdout.write(JSON.stringify(m)+'\n');}
+function host(method,params){return new Promise(resolve=>{const id='p:'+(next++);pending.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});}
+const declared={implemented_methods:["ui.render","action.run","probe.plan","probe.analyze","provider.list_models","provider.prepare_request"],implemented_actions:["check"]};
+readline.createInterface({input:process.stdin}).on('line',async line=>{
+  let msg;try{msg=JSON.parse(line);}catch{return;}
+  if(!msg.method){const resolve=pending.get(msg.id);if(resolve){pending.delete(msg.id);resolve(msg);}return;}
+  const {id,method,params:p}=msg;
+  if(method==='plugin.handshake'){
+    handshake=p;
+    send({jsonrpc:'2.0',id,result:{api:p.api,accepted:p.offered,...declared}});
+    return;
+  }
+  let result,error;
+  try{
+    if(method==='ui.render'){
+      const log=await host('host.log',{call_id:p.call_id,level:'warn',message:'quota_unavailable'});
+      const status=await host('host.credentials.status',{call_id:p.call_id,slot:'token'});
+      result={title:'rev',blocks:[{type:'text',body:JSON.stringify({host_methods:handshake&&handshake.host_methods,provider_id:p.provider_id,log,status})}]};
+    }else if(method==='action.run'){
+      const status=await host('host.credentials.status',{call_id:p.call_id,slot:'token'});
+      const log=await host('host.log',{call_id:p.call_id,level:'info',message:'SECRET-TOKEN-VALUE leaked?'});
+      const unknownMethod=await host('host.http.request',{call_id:p.call_id});
+      result={ok:true,message:'checked',data:{status,log,unknownMethod,provider_id:p.provider_id}};
+    }else if(method==='probe.plan'){
+      planCallId=p.call_id;
+      result={challenges:[{id:'basic',prompt:'hello',max_tokens:16}]};
+    }else if(method==='probe.analyze'){
+      const stale=await host('host.log',{call_id:planCallId,level:'info',message:'late'});
+      result={summary:'probed',data:{stale},health_suggestion:{status:'healthy',confidence:1,ttl_secs:10,signals:['rev_probe']}};
+    }else if(method==='provider.list_models'){
+      result={models:[{id:'m1',display_name:'m1'}]};
+    }else if(method==='provider.prepare_request'){
+      result={headers:{}};
+    }
+  }catch(e){error={code:-32000,message:'fixture failure'};}
+  send({jsonrpc:'2.0',id,...(error?{error}:{result})});
+});
+"#;
+
+#[tokio::test]
+async fn api_1_1_negotiation_reverse_calls_and_implementation_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let addr = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({"model":"m1","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}))
+        }),
+    ))
+    .await;
+    let url = format!("http://{addr}");
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let m = json!({
+        "schema_version": 2,
+        "plugin_api": {"major":1,"min_minor":0,"max_minor":2},
+        "id": "rev-fixture", "name": "Rev Fixture", "version": "1.0.0",
+        "description": "Local API 1.1 reverse-call fixture",
+        "kinds": ["provider", "probe", "tools"],
+        "runtime": {"kind":"node_stdio","entry":"main.mjs"},
+        "requires": ["provider.http@1","probe.active@1","ui.view@1","ui.action@1","host.log@1","host.credentials.status@1"],
+        "optional": [],
+        "capabilities": {
+            "provider": {"provider_id":"rev","display_name":"Rev","protocol":"openai_chat","base_url":format!("{url}/v1"),"api_path":"/chat/completions"},
+            "probe": {"enabled":true,"max_daily_probes":2}
+        },
+        "permissions": {
+            "secrets": "own_namespace",
+            "upstream_origins": [url],
+            "credentials": {"action.run/check":["token"],"provider.prepare_request":["token"],"provider.list_models":["token"]}
+        },
+        "settings_schema": [{"key":"token","label":"Token","kind":"secret"}],
+        "ui": {"slots":["plugin_detail"],"actions":[{"id":"check","label":"Check"}]}
+    });
+    write(&dir, "mixin-plugin.json", &m);
+    fs::write(dir.join("main.mjs"), REV_FIXTURE).unwrap();
+    let path = dir.to_str().unwrap();
+    let install: Vec<&str> = vec![
+        "plugin",
+        "install",
+        path,
+        "--json",
+        "--grant",
+        "provider.http@1",
+        "--grant",
+        "probe.active@1",
+        "--grant",
+        "ui.view@1",
+        "--grant",
+        "ui.action@1",
+        "--grant",
+        "host.log@1",
+        "--grant",
+        "host.credentials.status@1",
+        "--grant-origin",
+        url.as_str(),
+        "--grant-credential",
+        "action.run/check:token",
+    ];
+    let installed = run_cli_json(root, &install, &[]).await;
+    assert_eq!(installed["plugin_api"], json!({"major":1,"minor":1}));
+    assert_eq!(installed["activation"]["api"], json!({"major":1,"minor":1}));
+    let install_revision = installed["activation"]["install_revision"].clone();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            "rev-fixture",
+            "--secrets-json",
+            r#"{"token":"SECRET-TOKEN-VALUE"}"#,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+
+    let view = run_cli_json(root, &["plugin", "view", "rev-fixture", "--json"], &[]).await;
+    assert_eq!(view["title"], "rev");
+    let body: Value = serde_json::from_str(view["blocks"][0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body["host_methods"],
+        json!(["host.credentials.status", "host.log"])
+    );
+    assert_eq!(body["provider_id"], json!("rev"));
+    assert!(body["log"]["result"].is_null(), "{body}");
+    assert_eq!(body["status"]["error"]["data"]["code"], "permission_denied");
+
+    let action = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "action",
+            "--id",
+            "rev-fixture",
+            "--action",
+            "check",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(action["ok"], true);
+    assert_eq!(action["data"]["provider_id"], json!("rev"));
+    assert_eq!(
+        action["data"]["status"]["result"],
+        json!({"configured": true})
+    );
+    assert!(action["data"]["log"]["result"].is_null());
+    assert_eq!(
+        action["data"]["unknownMethod"]["error"]["data"]["code"],
+        "missing_capability"
+    );
+
+    let probe = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "probe",
+            "--id",
+            "rev-fixture",
+            "--provider",
+            "plugin-rev",
+            "--model",
+            "m1",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(probe["message"], "probed");
+    assert_eq!(
+        probe["data"]["stale"]["error"]["data"]["code"],
+        "call_expired"
+    );
+
+    let logs = run_cli_json(root, &["plugin", "logs", "rev-fixture", "--json"], &[]).await;
+    let entries = logs.as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["stage"] == "plugin_log"
+            && e["level"] == "warn"
+            && e["code"] == "quota_unavailable"
+            && e["method"] == "ui.render"),
+        "{logs}"
+    );
+    assert!(
+        entries.iter().any(|e| e["stage"] == "plugin_log"
+            && e["level"] == "info"
+            && e["code"] == "plugin_log"
+            && e["method"] == "action.run"),
+        "{logs}"
+    );
+    assert!(entries.iter().all(|e| e.get("message").is_none()));
+    assert!(!logs.to_string().contains("SECRET-TOKEN-VALUE"));
+
+    fs::write(
+        dir.join("main.mjs"),
+        REV_FIXTURE.replace(",...declared}", "}"),
+    )
+    .unwrap();
+    rejected(
+        root,
+        &["plugin", "update", "rev-fixture", "--json"],
+        "missing_implementation: provider.prepare_request",
+    )
+    .await;
+    fs::write(
+        dir.join("main.mjs"),
+        REV_FIXTURE.replace("implemented_actions:[\"check\"]", "implemented_actions:[]"),
+    )
+    .unwrap();
+    rejected(
+        root,
+        &["plugin", "update", "rev-fixture", "--json"],
+        "missing_implementation: action.run/check",
+    )
+    .await;
+    let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+    let row = status["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "rev-fixture")
+        .unwrap();
+    assert_eq!(row["activation"]["install_revision"], install_revision);
+    assert_eq!(
+        run_cli_json(root, &["plugin", "view", "rev-fixture", "--json"], &[]).await["title"],
+        "rev"
+    );
+}
+
+const USAGE_FIXTURE: &str = r#"
+import readline from 'node:readline';
+const pending=new Map();let next=1;let handshake=null;
+function send(m){process.stdout.write(JSON.stringify(m)+'\n');}
+function host(method,params){return new Promise(resolve=>{const id='p:'+(next++);pending.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});}
+const declared={implemented_methods:["ui.render","action.run"],implemented_actions:["run"]};
+readline.createInterface({input:process.stdin}).on('line',async line=>{
+  let msg;try{msg=JSON.parse(line);}catch{return;}
+  if(!msg.method){const resolve=pending.get(msg.id);if(resolve){pending.delete(msg.id);resolve(msg);}return;}
+  const {id,method,params:p}=msg;
+  if(method==='plugin.handshake'){
+    handshake=p;
+    send({jsonrpc:'2.0',id,result:{api:p.api,accepted:p.offered,...declared}});
+    return;
+  }
+  let result,error;
+  try{
+    if(method==='ui.render'){
+      const read=(period)=>host('host.read',{call_id:p.call_id,name:'usage:summary',params:{period}});
+      const today=await read('today');
+      const week=await read('7d');
+      const month=await read('30d');
+      const badName=await host('host.read',{call_id:p.call_id,name:'usage:other',params:{period:'today'}});
+      const badPeriod=await host('host.read',{call_id:p.call_id,name:'usage:summary',params:{period:'90d'}});
+      const badExtra=await host('host.read',{call_id:p.call_id,name:'usage:summary',params:{period:'today',provider:'x'}});
+      const badCall=await host('host.read',{call_id:'stale-call-id',name:'usage:summary',params:{period:'today'}});
+      result={title:'usage',blocks:[{type:'text',body:JSON.stringify({host_methods:handshake&&handshake.host_methods,today,week,month,badName,badPeriod,badExtra,badCall})}]};
+    }else if(method==='action.run'){
+      const summary=await host('host.read',{call_id:p.call_id,name:'usage:summary',params:{period:'today'}});
+      const bogus=await host('host.read',{call_id:'not-in-flight',name:'usage:summary',params:{period:'today'}});
+      result={ok:true,message:'read',data:{summary,bogus}};
+    }
+  }catch(e){error={code:-32000,message:'fixture failure'};}
+  send({jsonrpc:'2.0',id,...(error?{error}:{result})});
+});
+"#;
+
+const USAGE_OPTIONAL_FIXTURE: &str = r#"
+import readline from 'node:readline';
+const pending=new Map();let next=1;let handshake=null;
+function send(m){process.stdout.write(JSON.stringify(m)+'\n');}
+function host(method,params){return new Promise(resolve=>{const id='p:'+(next++);pending.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});}
+readline.createInterface({input:process.stdin}).on('line',async line=>{
+  let msg;try{msg=JSON.parse(line);}catch{return;}
+  if(!msg.method){const resolve=pending.get(msg.id);if(resolve){pending.delete(msg.id);resolve(msg);}return;}
+  const {id,method,params:p}=msg;
+  if(method==='plugin.handshake'){
+    handshake=p;
+    send({jsonrpc:'2.0',id,result:{api:p.api,accepted:p.offered,implemented_methods:['ui.render']}});
+    return;
+  }
+  let result,error;
+  try{
+    if(method==='ui.render'){
+      const read=await host('host.read',{call_id:p.call_id,name:'usage:summary',params:{period:'today'}});
+      result={title:'opt',blocks:[{type:'text',body:JSON.stringify({host_methods:handshake&&handshake.host_methods,read})}]};
+    }
+  }catch(e){error={code:-32000,message:'fixture failure'};}
+  send({jsonrpc:'2.0',id,...(error?{error}:{result})});
+});
+"#;
+
+const USAGE_DAILY_SCHEMA: &str = "
+CREATE TABLE token_usage_daily (
+    day INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    request_count INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_creation_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    observed_cache_read_tokens INTEGER NOT NULL,
+    observed_uncached_input_tokens INTEGER NOT NULL,
+    timing_sample_count INTEGER NOT NULL DEFAULT 0,
+    total_ttft_micros INTEGER NOT NULL DEFAULT 0,
+    total_generation_micros INTEGER NOT NULL DEFAULT 0,
+    timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tps REAL NOT NULL DEFAULT 0,
+    tps_sample_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL,
+    unpriced_request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, provider_id, model_id)
+);";
+
+fn utc_day() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        / 86_400_000
+}
+
+async fn usage_view(root: &Path, id: &str) -> Value {
+    let view = run_cli_json(root, &["plugin", "view", id, "--json"], &[]).await;
+    serde_json::from_str(view["blocks"][0]["body"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn api_1_1_host_read_usage_summary_and_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let today = utc_day();
+    let day_ms = 86_400_000u64;
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let manifest = json!({
+        "schema_version": 2,
+        "plugin_api": {"major": 1, "min_minor": 0, "max_minor": 1},
+        "id": "usage-fixture",
+        "name": "Usage Fixture",
+        "version": "1.0.0",
+        "description": "Local API 1.1 host.read fixture",
+        "kinds": ["tools"],
+        "runtime": {"kind": "node_stdio", "entry": "main.mjs"},
+        "requires": ["ui.view@1", "ui.action@1", "host.read.usage_summary@1"],
+        "optional": [],
+        "ui": {"slots": ["plugin_detail"], "actions": [{"id": "run", "label": "Run"}]}
+    });
+    write(&dir, "mixin-plugin.json", &manifest);
+    fs::write(dir.join("main.mjs"), USAGE_FIXTURE).unwrap();
+
+    rejected(
+        root,
+        &[
+            "plugin",
+            "install",
+            path,
+            "--json",
+            "--grant",
+            "ui.view@1",
+            "--grant",
+            "ui.action@1",
+        ],
+        "permission_denied: host.read.usage_summary@1 requires explicit --grant",
+    )
+    .await;
+
+    let old_dir = root.join("old");
+    fs::create_dir(&old_dir).unwrap();
+    let mut old_manifest = manifest.clone();
+    old_manifest["plugin_api"] = json!({"major": 1, "min_minor": 0, "max_minor": 0});
+    old_manifest["id"] = json!("usage-old");
+    old_manifest["requires"] = json!(["ui.view@1", "host.read.usage_summary@1"]);
+    old_manifest["ui"] = json!({"slots": ["plugin_detail"]});
+    write(&old_dir, "mixin-plugin.json", &old_manifest);
+    fs::write(old_dir.join("main.mjs"), USAGE_OPTIONAL_FIXTURE).unwrap();
+    rejected(
+        root,
+        &[
+            "plugin",
+            "install",
+            old_dir.to_str().unwrap(),
+            "--json",
+            "--grant",
+            "ui.view@1",
+            "--grant",
+            "host.read.usage_summary@1",
+        ],
+        "undeclared or unsupported grant: host.read.usage_summary@1",
+    )
+    .await;
+    rejected(
+        root,
+        &[
+            "plugin",
+            "install",
+            old_dir.to_str().unwrap(),
+            "--json",
+            "--grant",
+            "ui.view@1",
+        ],
+        "missing_capability: host.read.usage_summary@1",
+    )
+    .await;
+
+    let installed = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            path,
+            "--json",
+            "--grant",
+            "ui.view@1",
+            "--grant",
+            "ui.action@1",
+            "--grant",
+            "host.read.usage_summary@1",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(installed["plugin_api"], json!({"major": 1, "minor": 1}));
+    assert_eq!(
+        installed["activation"]["accepted"],
+        json!(["host.read.usage_summary@1", "ui.action@1", "ui.view@1"])
+    );
+
+    let db_path = root.join("usage.sqlite3");
+    assert!(!db_path.exists());
+    let body = usage_view(root, "usage-fixture").await;
+    assert_eq!(body["host_methods"], json!(["host.read"]));
+    let empty = &body["today"]["result"];
+    assert_eq!(empty["period"], "today");
+    assert_eq!(empty["since"], json!(today * day_ms));
+    assert_eq!(empty["calls"], 0);
+    assert_eq!(empty["errors"], 0);
+    assert_eq!(empty["input"], 0);
+    assert_eq!(empty["output"], 0);
+    assert_eq!(empty["cacheRead"], 0);
+    assert!(empty["cost"].is_null(), "{empty}");
+    assert_eq!(empty["unpricedRequests"], 0);
+    assert_eq!(empty["models"], json!([]));
+    assert_eq!(empty["totalModels"], 0);
+    assert_eq!(empty["truncated"], false);
+    assert!(!db_path.exists(), "host.read must not create the ledger");
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(USAGE_DAILY_SCHEMA).unwrap();
+    let insert = "INSERT INTO token_usage_daily (day, provider_id, model_id, request_count, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, observed_cache_read_tokens, observed_uncached_input_tokens, error_count, estimated_cost_usd, unpriced_request_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, 0, ?8, ?9, ?10)";
+    db.execute(
+        insert,
+        rusqlite::params![
+            today as i64,
+            "prov-alpha",
+            "model-a",
+            3i64,
+            100i64,
+            20i64,
+            50i64,
+            1i64,
+            0.5f64,
+            0i64
+        ],
+    )
+    .unwrap();
+    db.execute(
+        insert,
+        rusqlite::params![
+            (today - 1) as i64,
+            "prov-beta",
+            "model-b",
+            2i64,
+            40i64,
+            0i64,
+            10i64,
+            2i64,
+            None::<f64>,
+            2i64
+        ],
+    )
+    .unwrap();
+    db.execute(
+        insert,
+        rusqlite::params![
+            (today - 10) as i64,
+            "prov-gamma",
+            "model-a",
+            5i64,
+            500i64,
+            5i64,
+            60i64,
+            0i64,
+            1.25f64,
+            0i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let body = usage_view(root, "usage-fixture").await;
+    let raw = body.to_string();
+    for hidden in ["prov-alpha", "prov-beta", "prov-gamma"] {
+        assert!(!raw.contains(hidden), "{raw}");
+    }
+    assert_eq!(
+        body["today"]["result"],
+        json!({
+            "period": "today",
+            "since": today * day_ms,
+            "calls": 3,
+            "errors": 1,
+            "input": 100,
+            "output": 50,
+            "cacheRead": 20,
+            "cost": 0.5,
+            "unpricedRequests": 0,
+            "totalModels": 1,
+            "truncated": false,
+            "models": [{
+                "model": "model-a",
+                "calls": 3,
+                "errors": 1,
+                "input": 100,
+                "output": 50,
+                "cacheRead": 20,
+                "cost": 0.5,
+                "unpricedRequests": 0
+            }]
+        }),
+        "{body}"
+    );
+    assert_eq!(
+        body["week"]["result"],
+        json!({
+            "period": "7d",
+            "since": (today - 6) * day_ms,
+            "calls": 5,
+            "errors": 3,
+            "input": 140,
+            "output": 60,
+            "cacheRead": 20,
+            "cost": 0.5,
+            "unpricedRequests": 2,
+            "totalModels": 2,
+            "truncated": false,
+            "models": [
+                {"model": "model-a", "calls": 3, "errors": 1, "input": 100, "output": 50, "cacheRead": 20, "cost": 0.5, "unpricedRequests": 0},
+                {"model": "model-b", "calls": 2, "errors": 2, "input": 40, "output": 10, "cacheRead": 0, "cost": null, "unpricedRequests": 2}
+            ]
+        }),
+        "{body}"
+    );
+    assert_eq!(
+        body["month"]["result"],
+        json!({
+            "period": "30d",
+            "since": (today - 29) * day_ms,
+            "calls": 10,
+            "errors": 3,
+            "input": 640,
+            "output": 120,
+            "cacheRead": 25,
+            "cost": 1.75,
+            "unpricedRequests": 2,
+            "totalModels": 2,
+            "truncated": false,
+            "models": [
+                {"model": "model-a", "calls": 8, "errors": 1, "input": 600, "output": 110, "cacheRead": 25, "cost": 1.75, "unpricedRequests": 0},
+                {"model": "model-b", "calls": 2, "errors": 2, "input": 40, "output": 10, "cacheRead": 0, "cost": null, "unpricedRequests": 2}
+            ]
+        }),
+        "{body}"
+    );
+    assert_eq!(body["badName"]["error"]["data"]["code"], "invalid_input");
+    assert_eq!(body["badPeriod"]["error"]["data"]["code"], "invalid_input");
+    assert_eq!(body["badExtra"]["error"]["data"]["code"], "invalid_input");
+    assert_eq!(
+        body["badCall"]["error"]["data"]["code"],
+        "permission_denied"
+    );
+
+    let action = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "action",
+            "--id",
+            "usage-fixture",
+            "--action",
+            "run",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(action["ok"], true);
+    assert_eq!(
+        action["data"]["summary"]["error"]["data"]["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        action["data"]["bogus"]["error"]["data"]["code"],
+        "permission_denied"
+    );
+
+    let corrupt = b"not a sqlite database".to_vec();
+    fs::write(&db_path, &corrupt).unwrap();
+    let body = usage_view(root, "usage-fixture").await;
+    assert_eq!(
+        body["today"]["error"]["data"]["code"], "unavailable",
+        "{body}"
+    );
+    assert_eq!(
+        body["week"]["error"]["data"]["code"], "unavailable",
+        "{body}"
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), corrupt);
+
+    fs::remove_file(&db_path).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE token_usage_daily (
+            day INTEGER NOT NULL, provider_id TEXT NOT NULL, model_id TEXT NOT NULL,
+            request_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL, cache_creation_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            PRIMARY KEY (day, provider_id, model_id));",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO token_usage_daily VALUES (?1, 'legacy-provider', 'legacy-model', 4, 30, 2, 0, 7)",
+        rusqlite::params![today as i64],
+    )
+    .unwrap();
+    drop(db);
+    let body = usage_view(root, "usage-fixture").await;
+    assert!(!body.to_string().contains("legacy-provider"), "{body}");
+    assert_eq!(
+        body["today"]["result"],
+        json!({
+            "period": "today",
+            "since": today * day_ms,
+            "calls": 4,
+            "errors": 0,
+            "input": 30,
+            "output": 7,
+            "cacheRead": 2,
+            "cost": null,
+            "unpricedRequests": 0,
+            "totalModels": 1,
+            "truncated": false,
+            "models": [{
+                "model": "legacy-model",
+                "calls": 4,
+                "errors": 0,
+                "input": 30,
+                "output": 7,
+                "cacheRead": 2,
+                "cost": null,
+                "unpricedRequests": 0
+            }]
+        }),
+        "{body}"
+    );
+
+    fs::remove_file(&db_path).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE token_usage_daily (
+            day INTEGER NOT NULL, provider_id TEXT NOT NULL,
+            request_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            error_count INTEGER NOT NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO token_usage_daily VALUES (?1, 'hidden-provider', 2, 9, 1, 3, 1)",
+        rusqlite::params![today as i64],
+    )
+    .unwrap();
+    drop(db);
+    let body = usage_view(root, "usage-fixture").await;
+    assert!(!body.to_string().contains("hidden-provider"), "{body}");
+    assert_eq!(
+        body["today"]["result"],
+        json!({
+            "period": "today",
+            "since": today * day_ms,
+            "calls": 2,
+            "errors": 1,
+            "input": 9,
+            "output": 3,
+            "cacheRead": 1,
+            "cost": null,
+            "unpricedRequests": 0,
+            "totalModels": 1,
+            "truncated": false,
+            "models": [{
+                "model": "unknown",
+                "calls": 2,
+                "errors": 1,
+                "input": 9,
+                "output": 3,
+                "cacheRead": 1,
+                "cost": null,
+                "unpricedRequests": 0
+            }]
+        }),
+        "{body}"
+    );
+
+    fs::remove_file(&db_path).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE token_usage_daily (
+            provider_id TEXT NOT NULL, model_id TEXT NOT NULL,
+            request_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL);
+         INSERT INTO token_usage_daily VALUES ('hidden-provider', 'model-x', 1, 1, 1);",
+    )
+    .unwrap();
+    drop(db);
+    let body = usage_view(root, "usage-fixture").await;
+    assert_eq!(
+        body["today"]["error"]["data"]["code"], "unavailable",
+        "{body}"
+    );
+    assert_eq!(
+        body["week"]["error"]["data"]["code"], "unavailable",
+        "{body}"
+    );
+
+    fs::remove_file(&db_path).unwrap();
+    let mut db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(USAGE_DAILY_SCHEMA).unwrap();
+    let tx = db.transaction().unwrap();
+    for i in 0..101i64 {
+        tx.execute(
+            "INSERT INTO token_usage_daily (day, provider_id, model_id, request_count, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, observed_cache_read_tokens, observed_uncached_input_tokens, error_count, estimated_cost_usd, unpriced_request_count) VALUES (?1, 'trunc-provider', ?2, ?3, 10, 0, 0, 1, 0, 0, 0, NULL, ?3)",
+            rusqlite::params![today as i64, format!("model-{i}"), i + 1],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    let body = usage_view(root, "usage-fixture").await;
+    let res = &body["today"]["result"];
+    assert!(!body.to_string().contains("trunc-provider"), "{body}");
+    assert_eq!(res["calls"], 5151);
+    assert_eq!(res["errors"], 0);
+    assert_eq!(res["input"], 1010);
+    assert_eq!(res["output"], 101);
+    assert_eq!(res["cacheRead"], 0);
+    assert!(res["cost"].is_null(), "{res}");
+    assert_eq!(res["unpricedRequests"], 5151);
+    assert_eq!(res["totalModels"], 101);
+    assert_eq!(res["truncated"], true);
+    let models = res["models"].as_array().unwrap();
+    assert_eq!(models.len(), 100);
+    assert_eq!(models[0]["model"], "model-100");
+    assert_eq!(models[0]["calls"], 101);
+    assert_eq!(models[99]["model"], "model-1");
+    assert_eq!(models[99]["calls"], 2);
+
+    let temp2 = tempfile::tempdir().unwrap();
+    let root2 = temp2.path();
+    let dir2 = root2.join("opt");
+    fs::create_dir(&dir2).unwrap();
+    let opt_manifest = json!({
+        "schema_version": 2,
+        "plugin_api": {"major": 1, "min_minor": 0, "max_minor": 1},
+        "id": "usage-opt",
+        "name": "Usage Opt",
+        "version": "1.0.0",
+        "description": "Optional host.read fixture",
+        "kinds": ["tools"],
+        "runtime": {"kind": "node_stdio", "entry": "main.mjs"},
+        "requires": ["ui.view@1"],
+        "optional": ["host.read.usage_summary@1"],
+        "ui": {"slots": ["plugin_detail"]}
+    });
+    write(&dir2, "mixin-plugin.json", &opt_manifest);
+    fs::write(dir2.join("main.mjs"), USAGE_OPTIONAL_FIXTURE).unwrap();
+    run_cli_json(
+        root2,
+        &[
+            "plugin",
+            "install",
+            dir2.to_str().unwrap(),
+            "--json",
+            "--grant",
+            "ui.view@1",
+        ],
+        &[],
+    )
+    .await;
+    let body = usage_view(root2, "usage-opt").await;
+    assert_eq!(body["host_methods"], json!([]));
+    assert_eq!(body["read"]["error"]["data"]["code"], "missing_capability");
+    assert!(
+        body["read"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("host.read.usage_summary@1 was not negotiated"),
+        "{body}"
+    );
+}
+
+const REVERSE_BURST_FIXTURE: &str = r#"
+import readline from 'node:readline';
+const pending=new Map();let next=1;
+function send(m){process.stdout.write(JSON.stringify(m)+'\n');}
+function host(method,params){return new Promise(resolve=>{const id='p:'+(next++);pending.set(id,resolve);send({jsonrpc:'2.0',id,method,params});});}
+readline.createInterface({input:process.stdin}).on('line',async line=>{
+  let msg;try{msg=JSON.parse(line);}catch{return;}
+  if(!msg.method){const resolve=pending.get(msg.id);if(resolve){pending.delete(msg.id);resolve(msg);}return;}
+  const {id,method,params:p}=msg;
+  if(method==='plugin.handshake'){
+    send({jsonrpc:'2.0',id,result:{api:p.api,accepted:p.offered,implemented_methods:['ui.render']}});
+    return;
+  }
+  if(method==='ui.render'){
+    const outcomes=await Promise.all(Array.from({length:40},()=>host('host.log',{call_id:p.call_id,level:'info',message:'plugin_log'})));
+    const ok=outcomes.filter(m=>m&&m.result===null).length;
+    const rateLimited=outcomes.filter(m=>m&&m.error&&m.error.data&&m.error.data.code==='rate_limited').length;
+    send({jsonrpc:'2.0',id,result:{title:'burst',blocks:[{type:'text',body:JSON.stringify({total:outcomes.length,ok,rateLimited})}]}});
+    return;
+  }
+  send({jsonrpc:'2.0',id,error:{code:-32000,message:'invalid call'}});
+});
+"#;
+
+#[tokio::test]
+async fn api_1_1_reverse_burst_exceeding_old_32_limit_never_hangs() {
+    if codex_mixin::platform::agent_cli::find_command("node").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let manifest = json!({
+        "schema_version": 2,
+        "plugin_api": {"major":1,"min_minor":0,"max_minor":1},
+        "id":"burst-fixture","name":"Burst Fixture","version":"1.0.0",
+        "description":"Local API 1.1 reverse burst fixture",
+        "kinds":["tools"],
+        "runtime":{"kind":"node_stdio","entry":"main.mjs"},
+        "requires":["ui.view@1","host.log@1"],
+        "optional":[],
+        "ui":{"slots":["plugin_detail"]}
+    });
+    write(&dir, "mixin-plugin.json", &manifest);
+    fs::write(dir.join("main.mjs"), REVERSE_BURST_FIXTURE).unwrap();
+    let path = dir.to_str().unwrap();
+    let installed = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            path,
+            "--json",
+            "--grant",
+            "ui.view@1",
+            "--grant",
+            "host.log@1",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(installed["plugin_api"], json!({"major":1,"minor":1}));
+    let view = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_cli_json(root, &["plugin", "view", "burst-fixture", "--json"], &[]),
+    )
+    .await
+    .expect("reverse burst must not hang");
+    assert_eq!(view["title"], "burst");
+    let body: Value = serde_json::from_str(view["blocks"][0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["total"], 40, "{body}");
+    let ok = body["ok"].as_u64().unwrap();
+    let rate_limited = body["rateLimited"].as_u64().unwrap();
+    assert_eq!(ok + rate_limited, 40, "{body}");
+    assert!(ok >= 1, "{body}");
 }

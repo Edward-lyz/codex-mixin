@@ -160,6 +160,44 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read a plugin's packaged static page sources and effective non-secret options.
+    Page(PluginIdArg),
+    /// Read host data approved for a plugin page (for example usage:summary).
+    PageRead {
+        #[arg(
+            value_name = "ID",
+            conflicts_with = "id",
+            required_unless_present = "id"
+        )]
+        id_positional: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        period: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update declared non-secret option values from an approved plugin page.
+    PageOptions {
+        #[arg(
+            value_name = "ID",
+            conflicts_with = "id",
+            required_unless_present = "id"
+        )]
+        id_positional: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        values_json: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -394,6 +432,31 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
                 }
                 Ok(())
             }
+        }
+        NativePluginCommand::Page(arg) => {
+            let id = arg.id.or(arg.id_positional).unwrap_or_default();
+            print_json(&native_plugins::page(&id)?)
+        }
+        NativePluginCommand::PageRead {
+            id_positional,
+            id,
+            name,
+            period,
+            revision,
+            json: _,
+        } => {
+            let id = id.or(id_positional).unwrap_or_default();
+            print_json(&native_plugins::page_read(&id, &name, &period, &revision)?)
+        }
+        NativePluginCommand::PageOptions {
+            id_positional,
+            id,
+            revision,
+            values_json,
+            json: _,
+        } => {
+            let id = id.or(id_positional).unwrap_or_default();
+            print_json(&native_plugins::page_options(&id, &revision, &values_json)?)
         }
     }
 }

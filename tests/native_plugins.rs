@@ -1,6 +1,16 @@
+#[path = "native_plugins/account_projection.rs"]
+mod account_projection;
+#[path = "native_plugins/auth_transactions.rs"]
+mod auth_transactions;
 mod common;
+#[path = "native_plugins/page.rs"]
+mod page;
 #[path = "native_plugins/plan.rs"]
 mod plan;
+#[path = "native_plugins/reports.rs"]
+mod reports;
+#[path = "native_plugins/request_hook.rs"]
+mod request_hook;
 #[path = "native_plugins/selected_credential.rs"]
 mod selected_credential;
 #[path = "native_plugins/v2.rs"]

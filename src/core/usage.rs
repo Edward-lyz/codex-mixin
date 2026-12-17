@@ -264,6 +264,189 @@ pub(crate) fn first_day_start_ms(days: u64) -> u64 {
     today.saturating_sub(days.saturating_sub(1)) * DAY_MS
 }
 
+/// Largest number of model rows one [`daily_usage_summary`] returns.
+pub(crate) const MAX_SUMMARY_MODELS: usize = 100;
+/// Longest model label kept in a summary row; pathological ids are truncated on a char boundary.
+const MAX_SUMMARY_MODEL_BYTES: usize = 200;
+
+/// One model's metered counters over the requested UTC days.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UsageSummaryRow {
+    pub(crate) model: String,
+    pub(crate) calls: u64,
+    pub(crate) errors: u64,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    /// Priced replies' list-price USD; `None` when none of them has a price.
+    pub(crate) cost: Option<f64>,
+    /// Replies left out of `cost` because their model has no price.
+    pub(crate) unpriced_requests: u64,
+}
+
+/// Daily aggregate totals for a `days`-long UTC range ending today.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UsageSummary {
+    pub(crate) since_ms: u64,
+    pub(crate) calls: u64,
+    pub(crate) errors: u64,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) cost: Option<f64>,
+    pub(crate) unpriced_requests: u64,
+    pub(crate) total_models: usize,
+    pub(crate) truncated: bool,
+    pub(crate) models: Vec<UsageSummaryRow>,
+}
+
+fn truncate_model(mut model: String) -> String {
+    if model.len() <= MAX_SUMMARY_MODEL_BYTES {
+        return model;
+    }
+    let mut end = MAX_SUMMARY_MODEL_BYTES;
+    while !model.is_char_boundary(end) {
+        end -= 1;
+    }
+    model.truncate(end);
+    model
+}
+
+/// Reads the daily aggregates for a `days`-long UTC range ending today without writing.
+///
+/// `calls` counts replies that reported usage and `errors` counts failed upstream replies
+/// separately, matching the ledger's write path. Rows are grouped by model across providers;
+/// ledgers predating optional columns (or rows without a model) still work, with missing
+/// models grouped under `unknown`. A missing ledger or daily table is an empty summary; an
+/// unreadable or corrupt ledger, or one lacking the core columns (`day`, `request_count`,
+/// `input_tokens`, `output_tokens`), is an error. Model rows are ordered by calls, then
+/// input tokens, then name, and capped at [`MAX_SUMMARY_MODELS`] while totals stay complete.
+pub(crate) fn daily_usage_summary(state_dir: &Path, days: u64) -> anyhow::Result<UsageSummary> {
+    let since_ms = first_day_start_ms(days);
+    let today = unix_millis() / DAY_MS;
+    let mut summary = UsageSummary {
+        since_ms,
+        ..UsageSummary::default()
+    };
+    let path = state_dir.join(USAGE_LEDGER_FILENAME);
+    if !path
+        .try_exists()
+        .with_context(|| format!("inspect usage ledger {}", path.display()))?
+    {
+        return Ok(summary);
+    }
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open usage ledger {}", path.display()))?;
+    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+    configure_usage_connection(&connection)?;
+    let has_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage_daily')",
+            [],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("inspect usage ledger {}", path.display()))?;
+    if !has_table {
+        return Ok(summary);
+    }
+    let columns = table_columns(&connection, "token_usage_daily")?;
+    let has = |name: &str| columns.iter().any(|column| column == name);
+    for required in ["day", "request_count", "input_tokens", "output_tokens"] {
+        anyhow::ensure!(
+            has(required),
+            "usage ledger table token_usage_daily is missing column {required}"
+        );
+    }
+    let model_expr = if has("model_id") {
+        "COALESCE(NULLIF(TRIM(model_id), ''), 'unknown')"
+    } else {
+        "'unknown'"
+    };
+    let sum_column = |name: &str| {
+        if has(name) {
+            format!("COALESCE({name}, 0)")
+        } else {
+            "0".to_owned()
+        }
+    };
+    let calls_expr = sum_column("request_count");
+    let errors_expr = sum_column("error_count");
+    let input_expr = sum_column("input_tokens");
+    let output_expr = sum_column("output_tokens");
+    let cache_read_expr = sum_column("cache_read_tokens");
+    let cost_expr = if has("estimated_cost_usd") {
+        "estimated_cost_usd".to_owned()
+    } else {
+        "NULL".to_owned()
+    };
+    let unpriced_expr = sum_column("unpriced_request_count");
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {model_expr} AS model,
+                    SUM({calls_expr}) AS calls,
+                    SUM({errors_expr}) AS errors,
+                    SUM({input_expr}) AS input,
+                    SUM({output_expr}) AS output,
+                    SUM({cache_read_expr}) AS cache_read,
+                    SUM({cost_expr}) AS cost,
+                    SUM({unpriced_expr}) AS unpriced
+             FROM token_usage_daily
+             WHERE day >= ?1 AND day <= ?2
+             GROUP BY model
+             ORDER BY calls DESC, input DESC, model ASC"
+        ))
+        .with_context(|| format!("query usage ledger {}", path.display()))?;
+    let mut rows = statement.query(params![
+        (since_ms / DAY_MS).min(i64::MAX as u64) as i64,
+        today.min(i64::MAX as u64) as i64
+    ])?;
+    let mut models: Vec<UsageSummaryRow> = Vec::new();
+    let mut total_cost: Option<f64> = None;
+    let mut total_models = 0usize;
+    while let Some(row) = rows.next()? {
+        let model: String = row.get(0)?;
+        let calls = row.get::<_, i64>(1)?.max(0) as u64;
+        let errors = row.get::<_, i64>(2)?.max(0) as u64;
+        let input = row.get::<_, i64>(3)?.max(0) as u64;
+        let output = row.get::<_, i64>(4)?.max(0) as u64;
+        let cache_read = row.get::<_, i64>(5)?.max(0) as u64;
+        let cost = row.get::<_, Option<f64>>(6)?;
+        if let Some(value) = cost
+            && (!value.is_finite() || value < 0.0)
+        {
+            anyhow::bail!("usage ledger contains an invalid estimated cost");
+        }
+        let unpriced_requests = row.get::<_, i64>(7)?.max(0) as u64;
+        total_models = total_models.saturating_add(1);
+        summary.calls = summary.calls.saturating_add(calls);
+        summary.errors = summary.errors.saturating_add(errors);
+        summary.input = summary.input.saturating_add(input);
+        summary.output = summary.output.saturating_add(output);
+        summary.cache_read = summary.cache_read.saturating_add(cache_read);
+        summary.unpriced_requests = summary.unpriced_requests.saturating_add(unpriced_requests);
+        if let Some(value) = cost {
+            total_cost = Some(total_cost.unwrap_or(0.0) + value);
+        }
+        if models.len() < MAX_SUMMARY_MODELS {
+            models.push(UsageSummaryRow {
+                model: truncate_model(model),
+                calls,
+                errors,
+                input,
+                output,
+                cache_read,
+                cost,
+                unpriced_requests,
+            });
+        }
+    }
+    summary.cost = total_cost;
+    summary.total_models = total_models;
+    summary.truncated = total_models > MAX_SUMMARY_MODELS;
+    summary.models = models;
+    Ok(summary)
+}
+
 /// Session id for requests that carry no conversation identity. They are
 /// grouped under one label so the usage page still lists them.
 pub(crate) const ANONYMOUS_SESSION: &str = "anonymous-api";
