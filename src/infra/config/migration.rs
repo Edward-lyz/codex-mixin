@@ -278,7 +278,13 @@ fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
     };
     let mut unavailable_routes = Vec::new();
     for profile in &config.fusion_profiles {
-        if validate_fusion_model_references(std::slice::from_ref(profile), &providers).is_err() {
+        if validate_fusion_model_references(
+            std::slice::from_ref(profile),
+            &providers,
+            super::stored_default_openai_provider(config),
+        )
+        .is_err()
+        {
             unavailable_routes.push(profile.model_slug());
         }
     }

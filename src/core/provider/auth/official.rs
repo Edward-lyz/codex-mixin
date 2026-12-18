@@ -10,13 +10,14 @@ use tokio::sync::Mutex;
 const MAX_AUTH_BYTES: u64 = 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const REFRESH_WINDOW_SECONDS: i64 = 300;
+const OFFICIAL_AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
 const CODEX_VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 type CodexVersionCache = Option<(Option<String>, Instant)>;
 static CODEX_VERSION_CACHE: LazyLock<Mutex<CodexVersionCache>> = LazyLock::new(|| Mutex::new(None));
 pub(crate) type OfficialAuthHeaders = (HeaderValue, Option<HeaderValue>);
 pub(crate) struct CachedOfficialAuth {
     path: PathBuf,
-    modified: Option<(SystemTime, u64)>,
+    modified: (SystemTime, u64),
     expires: Instant,
     authorization: HeaderValue,
     account: Option<HeaderValue>,
@@ -63,6 +64,73 @@ pub fn available(path: &Path) -> anyhow::Result<bool> {
 
 pub fn account_id(path: &Path) -> anyhow::Result<Option<String>> {
     account_id_at(&effective_path(path))
+}
+
+/// Non-secret metadata observed from a local ChatGPT OAuth credential file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OfficialLoginMetadata {
+    pub(crate) account_id: Option<String>,
+    pub(crate) plan_type: Option<String>,
+    pub(crate) email: Option<String>,
+}
+
+/// Return a non-secret fingerprint of the active ChatGPT OAuth login at `path`
+/// (`Ok(None)` when absent or API-key-only; `Err` on unreadable file / Keychain
+/// error). Covers account-less workspace logins and access-token refreshes.
+pub(crate) fn login_fingerprint_at(path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(document) = read_document(path)? else {
+        return Ok(None);
+    };
+    let Some(access_token) = document
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let account_id = document_account(&document).unwrap_or_default();
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(account_id.as_bytes());
+    ctx.update(&[0]);
+    ctx.update(access_token.as_bytes());
+    let digest = ctx.finish();
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(Some(hex))
+}
+
+/// Inspect non-secret metadata of an active ChatGPT OAuth login at `path`.
+///
+/// Returns `Ok(None)` when no ChatGPT OAuth login exists (missing file,
+/// API-key-only file, or empty `access_token`).
+pub(crate) fn login_metadata_at(path: &Path) -> anyhow::Result<Option<OfficialLoginMetadata>> {
+    let Some(document) = read_document(path)? else {
+        return Ok(None);
+    };
+    let has_token = document
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    if !has_token {
+        return Ok(None);
+    }
+    let account_id = document_account(&document);
+    let tokens = &document["tokens"];
+    let plan_type = ["access_token", "id_token"].into_iter().find_map(|key| {
+        let claims = super::oauth::decode_jwt_payload(tokens[key].as_str()?)?;
+        super::oauth::plan_type_from_claims(&claims).map(str::to_owned)
+    });
+    let email = ["id_token", "access_token"].into_iter().find_map(|key| {
+        let claims = super::oauth::decode_jwt_payload(tokens[key].as_str()?)?;
+        super::oauth::email_from_claims(&claims).map(str::to_owned)
+    });
+    Ok(Some(OfficialLoginMetadata {
+        account_id,
+        plan_type,
+        email,
+    }))
 }
 
 /// Read the account ID of exactly `path`.
@@ -116,7 +184,26 @@ pub(crate) async fn headers_at(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    headers_checked(path.to_owned(), AccountExpectation::Any, cache).await
+    headers_checked(path.to_owned(), AccountExpectation::Any, cache, false)
+        .await
+        .map(|(headers, _)| headers)
+}
+
+/// Read authorization headers from exactly `path`, reporting whether the result
+/// came from the in-memory cache so callers can decide whether to force a single
+/// re-read on token mismatch.
+pub(crate) async fn headers_at_cached(
+    path: &Path,
+    cache: &Mutex<Option<CachedOfficialAuth>>,
+    bypass_cache: bool,
+) -> anyhow::Result<(OfficialAuthHeaders, bool)> {
+    headers_checked(
+        path.to_owned(),
+        AccountExpectation::Any,
+        cache,
+        bypass_cache,
+    )
+    .await
 }
 
 /// Headers for an instance whose binding names no ChatGPT account.
@@ -128,7 +215,9 @@ pub(crate) async fn headers_unbound(
     path: &Path,
     cache: &Mutex<Option<CachedOfficialAuth>>,
 ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    headers_checked(path.to_owned(), AccountExpectation::None, cache).await
+    headers_checked(path.to_owned(), AccountExpectation::None, cache, false)
+        .await
+        .map(|(headers, _)| headers)
 }
 
 /// Account identity a caller is willing to spend from.
@@ -199,16 +288,24 @@ async fn headers_checked(
     path: PathBuf,
     expectation: AccountExpectation<'_>,
     cache: &Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+    bypass_cache: bool,
+) -> anyhow::Result<(OfficialAuthHeaders, bool)> {
     let modified = match tokio::fs::metadata(&path).await {
         Ok(metadata) => Some((metadata.modified()?, metadata.len())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("read official OAuth metadata"),
     };
     let mut cache = cache.lock().await;
-    if let Some(cached) = cache.as_ref().filter(|cached| {
-        cached.path == path && cached.modified == modified && cached.expires > Instant::now()
-    }) {
+    // Keychain-backed logins have no file metadata (`modified == None`), so
+    // skip the 30-second cache there to reflect Codex account switches immediately.
+    if !bypass_cache
+        && let Some(file_modified) = modified
+        && let Some(cached) = cache.as_ref().filter(|cached| {
+            cached.path == path
+                && cached.modified == file_modified
+                && cached.expires > Instant::now()
+        })
+    {
         ensure_expected_account(
             cached
                 .account
@@ -216,7 +313,7 @@ async fn headers_checked(
                 .and_then(|account| account.to_str().ok()),
             expectation,
         )?;
-        return Ok((cached.authorization.clone(), cached.account.clone()));
+        return Ok(((cached.authorization.clone(), cached.account.clone()), true));
     }
     let mut document = read_owned_document(&path)
         .await?
@@ -238,14 +335,14 @@ async fn headers_checked(
         ensure_expected_account(document_account(&document).as_deref(), expectation)?;
     }
     let (authorization, account) = auth_pair(&document)?;
-    *cache = Some(CachedOfficialAuth {
+    *cache = modified.map(|file_modified| CachedOfficialAuth {
         path,
-        modified,
-        expires: Instant::now() + Duration::from_secs(30),
+        modified: file_modified,
+        expires: Instant::now() + OFFICIAL_AUTH_CACHE_TTL,
         authorization: authorization.clone(),
         account: account.clone(),
     });
-    Ok((authorization, account))
+    Ok(((authorization, account), false))
 }
 
 /// Headers for an instance whose binding pinned `account_id`.
@@ -262,8 +359,10 @@ pub(crate) async fn headers_for_account(
         path.to_owned(),
         AccountExpectation::Exact(account_id),
         cache,
+        false,
     )
     .await
+    .map(|(headers, _)| headers)
 }
 
 fn expires_within(document: &Value, seconds: i64) -> bool {
@@ -497,15 +596,27 @@ pub(crate) fn fetch_openai_account_resource_with_client<'a>(
                     let path = binding.path(&definition.id);
                     match binding.account_id.as_deref() {
                         Some(account_id) => {
-                            headers_checked(path, AccountExpectation::Exact(account_id), &cache)
-                                .await?
+                            headers_checked(
+                                path,
+                                AccountExpectation::Exact(account_id),
+                                &cache,
+                                false,
+                            )
+                            .await?
+                            .0
                         }
-                        None => headers_checked(path, AccountExpectation::None, &cache).await?,
+                        None => {
+                            headers_checked(path, AccountExpectation::None, &cache, false)
+                                .await?
+                                .0
+                        }
                     }
                 }
                 None => {
                     let path = crate::platform::oauth::account_oauth_path(&definition.id);
-                    headers_checked(path, AccountExpectation::Any, &cache).await?
+                    headers_checked(path, AccountExpectation::Any, &cache, false)
+                        .await?
+                        .0
                 }
             }
         };

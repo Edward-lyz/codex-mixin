@@ -301,6 +301,9 @@ impl ProvidersPage {
                             .when(provider.is_official(), |title| {
                                 title.child(pill(t!("providers.official"), colors.muted_foreground))
                             })
+                            .when(provider.codex_primary_account, |title| {
+                                title.child(pill(t!("providers.codex_primary"), colors.primary))
+                            })
                             .when(provider.plugin_managed, |title| {
                                 title.child(pill(t!("providers.plugin_managed"), colors.primary))
                             })

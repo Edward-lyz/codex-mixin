@@ -442,14 +442,29 @@ impl GatewayExecutor {
         let Some(actual) = bearer_token(headers) else {
             return false;
         };
-        let Ok((authorization, _)) = self.upstream.official_inbound_auth().await else {
+        let matches = |authorization: axum::http::HeaderValue| {
+            authorization
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|expected| bool::from(actual.as_bytes().ct_eq(expected.as_bytes())))
+        };
+        let Ok(((authorization, _), from_cache)) =
+            self.upstream.official_inbound_auth_cached(false).await
+        else {
             return false;
         };
-        authorization
-            .to_str()
-            .ok()
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|expected| bool::from(actual.as_bytes().ct_eq(expected.as_bytes())))
+        if matches(authorization) {
+            return true;
+        }
+        // Only bypass the cache when the first check served a cached entry;
+        // cold reads and Keychain lookups already read fresh credentials.
+        from_cache
+            && self
+                .upstream
+                .official_inbound_auth_cached(true)
+                .await
+                .is_ok_and(|((authorization, _), _)| matches(authorization))
     }
 
     pub(crate) async fn require_managed_client(

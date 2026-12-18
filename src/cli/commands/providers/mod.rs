@@ -68,16 +68,25 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
     config.providers = codex_mixin::application::provider::runtime_providers(std::mem::take(
         &mut config.providers,
     ))?;
-    // Routes still resolve against the default account instance, so compute the
-    // warnings before its row is split off below.
+    // Routes still resolve against the active primary account instance, so
+    // compute the warnings before its row is split off below.
     let route_issues = route_reference_issues(&config)?;
-    // The default account keeps its published single row, so its instance is
-    // not listed as a configured provider.
-    let official_provider = config
-        .providers
-        .iter()
-        .position(ProviderDefinition::is_default_account_binding)
-        .map(|index| config.providers.remove(index));
+    let primary_openai_id = config
+        .default_openai_account
+        .as_ref()
+        .and_then(codex_mixin::provider::DefaultOpenAiAccount::instance_id)
+        .map(str::to_owned);
+    // When the active primary account is a legacy/external Codex binding, keep
+    // its published single `official` row. A named Mixin-owned `Account`
+    // passively marked as the Codex primary stays in the configured list with
+    // `codex_primary_account: true`.
+    let official_provider = primary_openai_id.as_deref().and_then(|primary_id| {
+        config
+            .providers
+            .iter()
+            .position(|provider| provider.id == primary_id && provider.is_default_account_binding())
+            .map(|index| config.providers.remove(index))
+    });
     let official_available = official_provider.is_some();
     let runtime_config = (!config.providers.is_empty())
         .then(GatewayConfig::from_stored_config)
@@ -99,9 +108,13 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             .map(|provider| {
                 let readiness = provider.readiness();
                 let auth_configured = if provider.preset_id.as_deref() == Some("openai") {
-                    match provider.oauth_credential_path() {
-                        Some(path) => codex_mixin::provider::official_auth_available(&path)?,
-                        None => false,
+                    if let Some(state) = provider.oauth_binding_state() {
+                        state.is_ready()
+                    } else {
+                        match provider.oauth_credential_path() {
+                            Some(path) => codex_mixin::provider::official_auth_available_at(&path)?,
+                            None => false,
+                        }
                     }
                 } else {
                     provider.auth.is_configured()
@@ -192,6 +205,21 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                         json!(provider.native_plugin_id),
                     );
                     obj.insert("model_selection".to_owned(), json!(provider.model_selection));
+                    let is_codex_primary =
+                        primary_openai_id.as_deref() == Some(provider.id.as_str());
+                    obj.insert("codex_primary_account".to_owned(), json!(is_codex_primary));
+                    if let Some(binding) = provider.oauth.as_ref() {
+                        obj.insert(
+                            "oauth_binding_source".to_owned(),
+                            json!(binding.source.as_str()),
+                        );
+                        let binding_state = match provider.oauth_binding_state() {
+                            Some(OAuthBindingState::Ready { .. }) => "ready",
+                            Some(OAuthBindingState::ReauthRequired(issue)) => issue.as_str(),
+                            None => "unavailable",
+                        };
+                        obj.insert("binding_state".to_owned(), json!(binding_state));
+                    }
                     let actions = [
                         "test",
                         "refresh_catalog",
@@ -233,9 +261,14 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         .iter()
         .map(|provider| {
             let readiness = provider.readiness();
+            let display_name = if primary_openai_id.as_deref() == Some(provider.id.as_str()) {
+                format!("{} [codex]", provider.display_name)
+            } else {
+                provider.display_name.clone()
+            };
             (
                 provider.id.clone(),
-                provider.display_name.clone(),
+                display_name,
                 if provider.enabled {
                     "enabled"
                 } else {
@@ -454,6 +487,7 @@ fn official_provider_view(
                     .map(|binding| binding.source.as_str())
             ),
         );
+        object.insert("codex_primary_account".to_owned(), json!(true));
         object.insert("binding_state".to_owned(), json!(binding_state));
         object.insert("available_actions".to_owned(), json!(available_actions));
     }

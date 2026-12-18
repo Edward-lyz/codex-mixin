@@ -308,6 +308,7 @@ const EN = {
  "新增服务商": "Add provider",
  "官方": "Official",
  "配置就绪": "Ready",
+ "Codex 主账户": "Codex Primary",
  "上次刷新 {0}": "Last refreshed {0}",
  "尚未刷新": "Not refreshed yet",
  "官方服务商 · 只读": "Official provider · read-only",

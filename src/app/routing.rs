@@ -175,23 +175,19 @@ fn missing_route_models(
                 .collect();
         }
     };
-    missing_model_references(references, providers)
+    missing_model_references(references, providers, default)
 }
 
 fn missing_model_references<'a>(
     references: impl IntoIterator<Item = &'a str>,
     providers: &ProviderRegistry,
+    default: Option<&ProviderDefinition>,
 ) -> Vec<String> {
     let mut missing = Vec::new();
-    let default = providers
-        .providers()
-        .iter()
-        .find(|provider| provider.definition().is_default_account_binding());
     for reference in references {
         let available = match reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
             Some(model) => default.is_none_or(|provider| {
-                crate::config::validate_official_model_selection(provider.definition(), model)
-                    .is_ok()
+                crate::config::validate_official_model_selection(provider, model).is_ok()
             }),
             None => providers.resolve(reference).is_some(),
         };
@@ -401,6 +397,7 @@ fn upsert_route(
             }
         }
         ModelRoute::Failover(route) => {
+            let default_openai = crate::config::stored_default_openai_provider(config).cloned();
             let routes = &mut config.failover_routes;
             let index = routes
                 .iter()
@@ -410,7 +407,12 @@ fn upsert_route(
                         current.id.is_none() && route.id.is_none() && current.source == route.source
                     })
                 });
-            validate_failover_edit(&route, index.map(|i| &routes[i]), &config.providers)?;
+            validate_failover_edit(
+                &route,
+                index.map(|i| &routes[i]),
+                &config.providers,
+                default_openai.as_ref(),
+            )?;
             config
                 .fusion_profiles
                 .retain(|profile| profile.model_slug() != previous);
@@ -430,6 +432,7 @@ fn validate_failover_edit(
     route: &FailoverRoute,
     previous: Option<&FailoverRoute>,
     providers: &[ProviderDefinition],
+    default: Option<&ProviderDefinition>,
 ) -> anyhow::Result<()> {
     let changed_source = previous
         .is_none_or(|old| old.source != route.source)
@@ -446,7 +449,7 @@ fn validate_failover_edit(
     }
 
     let registry = ProviderRegistry::new(providers.to_vec())?;
-    let missing = missing_model_references(selected, &registry);
+    let missing = missing_model_references(selected, &registry, default);
     anyhow::ensure!(
         missing.is_empty(),
         "failover route {} cannot select unavailable models: {}",

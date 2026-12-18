@@ -819,6 +819,10 @@ impl ProviderDefinition {
         let mut issues = Vec::new();
         if !self.has_configured_credentials() {
             issues.push("credentials_missing".to_owned());
+        } else if let Some(super::OAuthBindingState::ReauthRequired(issue)) =
+            self.oauth_binding_state()
+        {
+            issues.push(issue.as_str().to_owned());
         }
         if routable_model_count == 0 {
             issues.push("no_routable_models".to_owned());

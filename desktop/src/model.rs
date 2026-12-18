@@ -153,6 +153,9 @@ pub struct Provider {
     pub model_selection: Option<String>,
     pub oauth_binding_source: Option<String>,
     pub binding_state: Option<String>,
+    /// Whether this OpenAI provider currently matches the active Codex login.
+    #[serde(default)]
+    pub codex_primary_account: bool,
     /// Actions the backend supports for this row. Empty from older CLIs.
     #[serde(default)]
     pub available_actions: Vec<String>,

@@ -34,7 +34,7 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
         .iter()
         .enumerate()
         .filter(|(_, provider)| {
-            !provider.definition().is_default_account_binding()
+            default_id != Some(provider.id())
                 && provider.definition().enabled
                 && provider_filter.is_none_or(|filter| filter == provider.id())
         })

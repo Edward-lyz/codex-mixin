@@ -82,14 +82,47 @@ async fn authorize_openai(
     show_device: impl Fn(&str, &str),
 ) -> anyhow::Result<()> {
     let provider = draft.as_ref().map(|(provider, _)| provider).or(provider);
-    let default_account = provider.is_none_or(ProviderDefinition::is_default_account_binding);
-    let path = if default_account {
+    let has_other_main = crate::config::effective_stored_config()
+        .ok()
+        .is_some_and(|config| {
+            config.providers.iter().any(|existing| {
+                provider.is_none_or(|target| existing.id != target.id)
+                    && existing
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|binding| binding.source == OAuthCredentialSource::Main)
+            })
+        });
+    let is_primary_target = match provider {
+        None => !has_other_main,
+        Some(provider) => {
+            draft.is_none()
+                && !has_other_main
+                && super::default_account_provider()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|primary| {
+                        primary.id == provider.id && primary.is_default_account_binding()
+                    })
+        }
+    };
+    let path = if is_primary_target {
         crate::platform::oauth::oauth_path("official")
     } else {
-        provider
-            .context("missing OpenAI provider")?
-            .oauth_credential_path()
-            .context("provider has no owned OAuth path")?
+        let provider = provider.context("missing OpenAI provider")?;
+        if provider
+            .oauth
+            .as_ref()
+            .is_some_and(|binding| binding.source == OAuthCredentialSource::ExternalCodex)
+        {
+            // Upgrading an offline external Codex provider creates an
+            // independent Mixin-owned account login without touching Codex.
+            crate::platform::oauth::account_oauth_path(&provider.id)
+        } else {
+            provider
+                .oauth_credential_path()
+                .context("provider has no owned OAuth path")?
+        }
     };
     anyhow::ensure!(
         path != crate::platform::oauth::codex_auth_path(),
@@ -123,7 +156,7 @@ async fn authorize_openai(
                     draft,
                     &path,
                     account_id.as_deref(),
-                    default_account,
+                    is_primary_target,
                 )
             },
         )
@@ -154,9 +187,23 @@ fn bind_openai_account(
             .iter()
             .position(|provider| provider.id == id),
         None => config
-            .providers
-            .iter()
-            .position(ProviderDefinition::is_default_account_binding),
+            .default_openai_account
+            .as_ref()
+            .and_then(DefaultOpenAiAccount::instance_id)
+            .and_then(|id| {
+                config
+                    .providers
+                    .iter()
+                    .position(|provider| provider.id == id)
+            })
+            .or_else(|| {
+                config.providers.iter().position(|provider| {
+                    provider
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|binding| binding.source == OAuthCredentialSource::Main)
+                })
+            }),
     };
     if let Some((provider, _)) = draft.as_ref() {
         anyhow::ensure!(index.is_none(), "provider {} already exists", provider.id);
@@ -164,18 +211,17 @@ fn bind_openai_account(
     if let Some(index) = index {
         let provider = &config.providers[index];
         anyhow::ensure!(
-            provider.preset_id.as_deref() == Some(ProviderPreset::OpenAi.as_str())
-                && provider.is_default_account_binding() == default_account,
+            provider.preset_id.as_deref() == Some(ProviderPreset::OpenAi.as_str()),
             "provider {} changed while authorizing; retry",
             provider.id
         );
-        // Explicit default sign-in can obtain an independent login for the
-        // same account without changing the Codex CLI credential.
-        let replaces_external = default_account
-            && provider
-                .oauth
-                .as_ref()
-                .is_some_and(|binding| binding.source == OAuthCredentialSource::ExternalCodex);
+        // Explicit sign-in can upgrade an ExternalCodex provider to a
+        // Mixin-owned credential (Main for the active primary, Account for an
+        // offline external entry) without changing Codex's auth file.
+        let replaces_external = provider
+            .oauth
+            .as_ref()
+            .is_some_and(|binding| binding.source == OAuthCredentialSource::ExternalCodex);
         anyhow::ensure!(
             replaces_external
                 || provider.oauth_credential_path().as_deref() == Some(credential_path),
@@ -207,10 +253,15 @@ fn bind_openai_account(
             let provider = &mut config.providers[index];
             // An explicit sign-in confirms who owns the login: pin that identity
             // on the instance, so a later login swap is detected as a change
-            // instead of being served silently. An explicit default sign-in
-            // binds the newly obtained credentials in Mixin's own file.
+            // instead of being served silently.
             let source = if default_account {
                 OAuthCredentialSource::Main
+            } else if provider
+                .oauth
+                .as_ref()
+                .is_some_and(|binding| binding.source == OAuthCredentialSource::ExternalCodex)
+            {
+                OAuthCredentialSource::Account
             } else {
                 provider
                     .oauth
@@ -254,13 +305,13 @@ fn bind_openai_account(
         }
         (Some(_), Some(_)) => anyhow::bail!("provider was added while authorizing"),
     };
-    if config
-        .providers
-        .iter()
-        .any(|provider| provider.id == provider_id && provider.is_default_account_binding())
-    {
-        // An explicit sign-in of the default account is the only way to clear
-        // the removal tombstone.
+    let matches_codex_active = account_id.is_some()
+        && crate::provider::current_external_codex_account_id().as_deref() == account_id;
+    let clears_suppression = config
+        .default_openai_account
+        .as_ref()
+        .is_some_and(|mapping| mapping.is_suppressed_for(account_id));
+    if default_account || matches_codex_active || clears_suppression {
         config.default_openai_account = Some(DefaultOpenAiAccount::new(&provider_id));
     }
     Ok(provider_id)

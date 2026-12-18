@@ -352,10 +352,16 @@ pub(crate) async fn select_models(
             // and the managed Codex catalog read that instance. Keep the legacy
             // view and the instance in one commit so they cannot drift apart; an
             // absent instance (removed account) is never recreated here.
-            if let Some(provider) = config
-                .providers
-                .iter_mut()
-                .find(|provider| provider.is_default_account_binding())
+            let primary_id = config
+                .default_openai_account
+                .as_ref()
+                .and_then(codex_mixin::provider::DefaultOpenAiAccount::instance_id)
+                .map(str::to_owned);
+            if let Some(primary_id) = primary_id
+                && let Some(provider) = config
+                    .providers
+                    .iter_mut()
+                    .find(|provider| provider.id == primary_id)
             {
                 provider.model_order = config.official_model_order;
                 provider.model_context_overrides = config.official_model_contexts.clone();

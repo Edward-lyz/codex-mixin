@@ -160,13 +160,35 @@ impl AppState {
                     });
                 }
             }
-            runtime_providers.push(default);
+            // A named Mixin-owned account passively marked as the active Codex
+            // primary already lives in `runtime_providers`; update it in place
+            // instead of inserting a duplicate provider ID.
+            if let Some(existing) = runtime_providers
+                .iter_mut()
+                .find(|provider| provider.id == default.id)
+            {
+                for model in default.cached_models {
+                    if !existing
+                        .cached_models
+                        .iter()
+                        .any(|cached| cached.id == model.id)
+                    {
+                        existing.cached_models.push(model);
+                    }
+                }
+            } else {
+                runtime_providers.push(default);
+            }
         }
         let providers = Arc::new(ProviderRegistry::new_with_env(
             runtime_providers,
             env_lookup,
         )?);
-        crate::config::validate_fusion_model_references(&config.fusion_profiles, &providers)?;
+        crate::config::validate_fusion_model_references(
+            &config.fusion_profiles,
+            &providers,
+            config.default_openai_provider(),
+        )?;
         crate::config::validate_failover_model_references(
             &config.failover_routes,
             &providers,

@@ -725,3 +725,106 @@ async fn official_route_never_sends_context_bookkeeping_fields() {
         "context guidance must still reach the model: {instructions}"
     );
 }
+
+#[tokio::test]
+async fn inbound_codex_auth_tracks_token_rotation_and_bare_model_requires_primary() {
+    let (upstream_url, _) = spawn_mock_upstream(MockMode::Text).await;
+    let (official_url, _, auth_headers, account_headers, _, _) =
+        spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let codex_auth = temp.path().join("codex-auth.json");
+    std::fs::write(
+        &codex_auth,
+        r#"{"tokens":{"access_token":"codex-token-v1","account_id":"acct-b"}}"#,
+    )
+    .unwrap();
+    let owned_account_auth = temp.path().join("gpt-pro.json");
+    std::fs::write(
+        &owned_account_auth,
+        r#"{"tokens":{"access_token":"owned-pro-token","account_id":"acct-b"}}"#,
+    )
+    .unwrap();
+
+    // Case 1: Named `gpt-pro` exists, but Codex is signed out (no primary):
+    // bare `gpt-5.4` must fail explicitly without silently spending `gpt-pro`.
+    let mut no_primary_config = test_config(upstream_url.clone());
+    no_primary_config.official_responses_url = format!("{official_url}/v1/responses");
+    no_primary_config.codex_auth_path = codex_auth.clone();
+    no_primary_config.default_openai_provider = None;
+    no_primary_config.default_openai_auth_path = None;
+    let no_primary_url = spawn_gateway_with_config(no_primary_config).await;
+    let client = reqwest::Client::new();
+    let mut bare_req = responses_request();
+    bare_req["model"] = json!("gpt-5.4");
+    let bare_res = client
+        .post(format!("{no_primary_url}/v1/responses"))
+        .bearer_auth("codex-token-v1")
+        .json(&bare_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_res.status(), StatusCode::BAD_REQUEST);
+
+    // Case 2: `gpt-pro` is passively marked as primary (present in both
+    // `providers` and `default_openai_provider`) and Codex rotates its inbound
+    // token inside the 30-second cache window.
+    let mut primary_config = test_config(upstream_url);
+    primary_config.official_responses_url = format!("{official_url}/v1/responses");
+    primary_config.codex_auth_path = codex_auth.clone();
+    let mut gpt_pro = codex_mixin::provider::ProviderPreset::OpenAi.create("gpt-pro", "GPT Pro");
+    gpt_pro.base_url = official_url.clone();
+    gpt_pro.oauth = Some(codex_mixin::provider::ProviderOAuthBinding::new(
+        codex_mixin::provider::OAuthCredentialSource::Account,
+        Some("acct-b".to_owned()),
+    ));
+    gpt_pro.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gpt-5.4".to_owned(),
+        ..Default::default()
+    }];
+    gpt_pro.selected_models = vec!["gpt-5.4".to_owned()];
+    primary_config.providers.push(gpt_pro.clone());
+    primary_config.default_openai_provider = Some(gpt_pro);
+    primary_config.default_openai_auth_path = Some(owned_account_auth);
+
+    let gateway_url = spawn_gateway_with_config(primary_config).await;
+    // Prime inbound cache with v1 token.
+    let res1 = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("codex-token-v1")
+        .json(&bare_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+
+    // Rotate codex auth token to v2 immediately (within the 30s cache window).
+    std::fs::write(
+        &codex_auth,
+        r#"{"tokens":{"access_token":"codex-token-v2","account_id":"acct-b"}}"#,
+    )
+    .unwrap();
+    let res2 = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("codex-token-v2")
+        .json(&bare_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+
+    // Outbound used `gpt-pro`'s own independent credential, not Codex's token.
+    let sent_auth = auth_headers.lock().unwrap().clone();
+    assert_eq!(
+        sent_auth,
+        vec![
+            Some("Bearer owned-pro-token".to_owned()),
+            Some("Bearer owned-pro-token".to_owned()),
+        ]
+    );
+    let sent_accounts = account_headers.lock().unwrap().clone();
+    assert_eq!(
+        sent_accounts,
+        vec![Some("acct-b".to_owned()), Some("acct-b".to_owned())]
+    );
+}

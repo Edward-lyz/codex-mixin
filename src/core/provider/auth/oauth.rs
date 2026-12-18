@@ -716,3 +716,20 @@ pub(crate) fn account_id_from_claims(claims: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .filter(|account| !account.is_empty())
 }
+
+pub(crate) fn plan_type_from_claims(claims: &Value) -> Option<&str> {
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+}
+
+pub(crate) fn email_from_claims(claims: &Value) -> Option<&str> {
+    claims
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+}

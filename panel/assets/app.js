@@ -2005,11 +2005,14 @@ function serviceHeader(provider) {
     items.push("-");
     items.push({ label: provider.enabled ? t("停用服务商") : t("启用服务商"), run: () => runAction(null, provider.enabled ? "provider_disable" : "provider_enable", { id: provider.id }, { ok: provider.enabled ? t("已停用") : t("已启用") }) });
   }
+  const primaryBadge = provider.codex_primary_account
+    ? h("span", { class: "badge badge-ok", text: t("Codex 主账户") })
+    : null;
   return h(
     "header",
     { class: "svc-head" },
     providerIcon(provider, 36),
-    h("div", { class: "svc-head-main", title: sub }, h("div", { class: "svc-head-title" }, h("span", { text: providerName(provider) }), badge),
+    h("div", { class: "svc-head-main", title: sub }, h("div", { class: "svc-head-title" }, h("span", { text: providerName(provider) }), badge, primaryBadge),
       nativeSlot("provider_badge", provider.id)),
     tabs,
     h("div", { class: "svc-head-actions" }, popoverMenu(t("更多服务商操作"), items)),

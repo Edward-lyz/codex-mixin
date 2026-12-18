@@ -13,8 +13,9 @@ pub use claude_code::fetch_claude_code_quota;
 mod default_account;
 pub use default_account::{
     DefaultOpenAiAccount, LegacyDefaultAccount, allocate_default_provider_id,
-    backfill_named_openai_bindings, default_openai_instance, inspect_legacy_default_account,
-    project_default_openai_account, validate_default_openai_account,
+    backfill_named_openai_bindings, current_external_codex_account_id, default_openai_instance,
+    inspect_legacy_default_account, probe_external_codex_fingerprint,
+    reconcile_default_openai_account, validate_default_openai_account,
 };
 pub use kiro::fetch_kiro_quota;
 mod adapter;

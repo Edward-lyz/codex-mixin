@@ -362,6 +362,9 @@ providers.ready:
 providers.official:
   en: "Official"
   zh-CN: "官方"
+providers.codex_primary:
+  en: "Codex Primary"
+  zh-CN: "Codex 主账户"
 providers.state.healthy:
   en: "Healthy"
   zh-CN: "正常"

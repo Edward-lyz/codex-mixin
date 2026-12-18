@@ -87,7 +87,11 @@ impl UpstreamAccess {
         &self,
         provider: &crate::provider::ProviderRuntime,
     ) -> anyhow::Result<BoundResponsesEndpoint> {
-        if provider.definition().is_default_account_binding() {
+        if self
+            .config
+            .default_openai_provider()
+            .is_some_and(|default| default.id == provider.id())
+        {
             return self.default_responses_endpoint();
         }
         let path = provider
@@ -168,13 +172,20 @@ impl UpstreamAccess {
 
     /// Read the inbound Codex CLI login used to authenticate loopback clients.
     ///
-    /// This keeps the legacy lookup (Mixin's own login first, then the Codex
-    /// CLI path) and is deliberately separate from outbound auth: a client
-    /// presenting the local Codex bearer still works after its account moves.
-    pub(crate) async fn official_inbound_auth(
+    /// Reads `codex_auth_path` directly (never redirected to Mixin's own
+    /// `oauth/official.json`), so a Codex account switch or token refresh on
+    /// disk is never shadowed by a separate Mixin login. Returns `(headers,
+    /// from_cache)` so callers only bypass cache when a cached entry mismatched.
+    pub(crate) async fn official_inbound_auth_cached(
         &self,
-    ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-        read_codex_official_auth(&self.config.codex_auth_path, &self.official_auth_cache).await
+        bypass_cache: bool,
+    ) -> anyhow::Result<((HeaderValue, Option<HeaderValue>), bool)> {
+        crate::provider::auth::official::headers_at_cached(
+            &self.config.codex_auth_path,
+            &self.official_auth_cache,
+            bypass_cache,
+        )
+        .await
     }
 
     /// Send an official Responses request with auth and forwarded client
@@ -426,11 +437,4 @@ fn is_foreign_reasoning(item: &Value) -> bool {
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_some_and(is_gateway_thinking)
-}
-
-pub(crate) async fn read_codex_official_auth(
-    auth_path: &std::path::Path,
-    cache: &tokio::sync::Mutex<Option<CachedOfficialAuth>>,
-) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
-    crate::provider::auth::official::headers(auth_path, cache).await
 }

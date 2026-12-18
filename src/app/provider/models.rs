@@ -126,6 +126,11 @@ pub fn select_provider_models(
     commit_provider_change(|config| {
         require_providers(config)?;
         let id = super::resolved_provider_id(config, id)?;
+        let default_account = config
+            .default_openai_account
+            .as_ref()
+            .and_then(crate::provider::DefaultOpenAiAccount::instance_id)
+            == Some(id.as_str());
         let provider = provider_mut(config, &id)?;
         let context_only = models.is_empty()
             && (!model_contexts.is_empty()
@@ -143,7 +148,6 @@ pub fn select_provider_models(
             provider.model_selection = ModelSelectionMode::Selected;
             models
         };
-        let default_account = provider.is_default_account_binding();
         let models_to_probe =
             apply_model_selection(provider, selection, &model_contexts, &clear_model_contexts)?;
         let retained: HashSet<_> = provider.effective_selected_models().into_iter().collect();

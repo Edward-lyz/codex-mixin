@@ -96,7 +96,11 @@ impl WebSearchCapabilities {
         for provider in config
             .providers
             .iter()
-            .chain(config.default_openai_provider())
+            .chain(
+                config
+                    .default_openai_provider()
+                    .filter(|default| !config.providers.iter().any(|p| p.id == default.id)),
+            )
             .filter(|provider| provider.enabled)
         {
             let selected: HashSet<_> = provider

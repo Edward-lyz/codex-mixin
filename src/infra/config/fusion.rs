@@ -757,11 +757,8 @@ pub fn validate_fusion_profiles(profiles: &[FusionProfile]) -> anyhow::Result<()
 pub fn validate_fusion_model_references(
     profiles: &[FusionProfile],
     providers: &ProviderRegistry,
+    default: Option<&crate::provider::ProviderDefinition>,
 ) -> anyhow::Result<()> {
-    let default = providers
-        .providers()
-        .iter()
-        .find(|provider| provider.definition().is_default_account_binding());
     for profile in profiles {
         for reference in profile.referenced_models() {
             if let Some(official_model) = reference.strip_prefix(OFFICIAL_MODEL_PREFIX) {
@@ -771,10 +768,7 @@ pub fn validate_fusion_model_references(
                     profile.id
                 );
                 if let Some(provider) = default {
-                    super::validate_official_model_selection(
-                        provider.definition(),
-                        official_model,
-                    )?;
+                    super::validate_official_model_selection(provider, official_model)?;
                 }
                 continue;
             }

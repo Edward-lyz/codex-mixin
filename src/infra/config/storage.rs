@@ -161,12 +161,65 @@ pub(crate) fn load_stored_config_from_path_unlocked(
         // next to this configuration file, never from the process-wide path.
         crate::provider::backfill_named_openai_bindings(&mut parsed.providers, path);
     }
-    // The default ChatGPT account is projected from its login on read so every
-    // reader sees the same instance. Reading never writes, encrypts or upgrades
-    // anything: the first explicit commit persists the projection.
-    super::apply_default_account_projection(&mut parsed, path)?;
+    // Reconcile the passive Codex primary account in memory so every reader
+    // sees the same state. Reading never writes, encrypts or upgrades anything.
+    let _ = super::apply_default_account_projection(&mut parsed, path)?;
     Ok(Some(parsed))
 }
+/// Persist passive Codex primary account changes when a stored configuration
+/// already exists.
+///
+/// Returns `Ok(true)` when the stored file changed and was saved. When no
+/// configuration file exists yet, returns `Ok(false)` without creating one.
+pub fn reconcile_stored_codex_primary() -> anyhow::Result<bool> {
+    let path = stored_config_path();
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = lock_stored_config(&path, LockPurpose::Write)?;
+    // Re-check inside the write lock in case the config was removed concurrently.
+    if !path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let (plaintext, _encrypted) = decrypt_config_if_needed(&path, &raw)?;
+    let text = std::str::from_utf8(&plaintext)
+        .with_context(|| format!("decode {} as UTF-8", path.display()))?;
+    let stored_version = super::migration::stored_config_version(text);
+    let mut parsed = parse_stored_config(text)
+        .map_err(|error| anyhow!("parse {}: {error:#}", path.display()))?;
+    if stored_version == Some(2) {
+        crate::provider::backfill_named_openai_bindings(&mut parsed.providers, &path);
+    }
+    let changed = super::apply_default_account_projection(&mut parsed, &path)?;
+    if !changed {
+        return Ok(false);
+    }
+    // If Codex signed out and an enabled failover route only targeted
+    // `official:*`, disable that route so saving the sign-out succeeds cleanly.
+    if let Ok(providers) = ProviderRegistry::new(parsed.providers.clone()) {
+        let default = super::stored_default_openai_provider(&parsed);
+        let unavailable: Vec<String> = parsed
+            .failover_routes
+            .iter()
+            .filter(|route| !parsed.disabled_routes.contains(&route.entry_model()))
+            .filter(|route| {
+                validate_failover_model_references(std::slice::from_ref(route), &providers, default)
+                    .is_err()
+            })
+            .map(super::FailoverRoute::entry_model)
+            .collect();
+        for model in unavailable {
+            if !parsed.disabled_routes.contains(&model) {
+                parsed.disabled_routes.push(model);
+            }
+        }
+    }
+    backup_legacy_config_if_needed(&path)?;
+    save_stored_config_to_path_unlocked(&path, &parsed)?;
+    Ok(true)
+}
+
 pub fn save_stored_config(config: &StoredGatewayConfig) -> anyhow::Result<PathBuf> {
     let path = stored_config_path();
     save_stored_config_to_path(&path, config)?;
@@ -490,7 +543,11 @@ fn save_stored_config_to_path_unlocked(
         .filter(|profile| !config.disabled_routes.contains(&profile.model_slug()))
         .cloned()
         .collect::<Vec<_>>();
-    validate_fusion_model_references(&enabled_fusion_profiles, &providers)?;
+    validate_fusion_model_references(
+        &enabled_fusion_profiles,
+        &providers,
+        super::stored_default_openai_provider(config),
+    )?;
     validate_failover_routes(&config.failover_routes)?;
     let enabled_failover_routes = config
         .failover_routes

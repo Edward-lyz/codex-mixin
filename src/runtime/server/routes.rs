@@ -362,7 +362,10 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     let mut healthy = 0;
     let mut degraded = 0;
     for provider in state.providers.providers() {
-        if provider.definition().is_default_account_binding()
+        if state
+            .config
+            .default_openai_provider()
+            .is_some_and(|default| default.id == provider.id())
             && crate::catalog::official_models::default_account_ready(&state.config)
         {
             healthy += 1;

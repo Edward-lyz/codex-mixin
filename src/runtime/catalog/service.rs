@@ -232,7 +232,12 @@ impl CatalogService {
     pub(crate) fn provider_models(&self) -> Result<Vec<ModelInfo>, GatewayError> {
         let mut models = Vec::new();
         for provider in self.providers.providers() {
-            let selected = if provider.definition().is_default_account_binding() {
+            let selected = if self
+                .config
+                .default_openai_provider()
+                .is_some_and(|default| {
+                    default.id == provider.id() && default.is_default_account_binding()
+                }) {
                 super::official_models::selected_official_models(&self.config)?
                     .into_iter()
                     .map(|model| model.id)

@@ -117,7 +117,11 @@ impl UpstreamAccess {
         let provider_ech = config
             .providers
             .iter()
-            .chain(config.default_openai_provider())
+            .chain(
+                config
+                    .default_openai_provider()
+                    .filter(|default| !config.providers.iter().any(|p| p.id == default.id)),
+            )
             .map(|provider| {
                 let settings = config.provider_ech.get(&provider.id).unwrap_or(&legacy_ech);
                 (

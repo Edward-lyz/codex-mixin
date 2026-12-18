@@ -188,3 +188,292 @@ fn discovers_official_login_without_installation_or_config_writes() {
         "owned-model"
     );
 }
+
+fn fake_jwt(payload: Value) -> String {
+    use base64::Engine;
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&payload).unwrap());
+    format!("{header}.{body}.sig")
+}
+
+fn write_codex_auth(root: &std::path::Path, account_id: &str, plan: Option<&str>, token: &str) {
+    let mut auth_claim = json!({ "chatgpt_account_id": account_id });
+    if let Some(plan) = plan {
+        auth_claim["chatgpt_plan_type"] = json!(plan);
+    }
+    let jwt = fake_jwt(json!({
+        "exp": 4_102_444_800i64,
+        "https://api.openai.com/auth": auth_claim,
+    }));
+    let access = if token.contains('.') {
+        token.to_owned()
+    } else {
+        jwt.clone()
+    };
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    std::fs::write(
+        root.join("codex/auth.json"),
+        serde_json::to_vec(&json!({
+            "tokens": {
+                "access_token": access,
+                "id_token": jwt,
+                "account_id": account_id,
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_cli_ok(root: &std::path::Path, args: &[&str]) -> String {
+    let output = common::cli(root)
+        .args(["--no-tui"])
+        .args(args)
+        .env("CODEX_GATEWAY_CONFIG", root.join("mixin/config.json"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "args={args:?}\nstderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn seed_gpt_pro_account(
+    root: &std::path::Path,
+    account_id: &str,
+) -> codex_mixin::provider::ProviderDefinition {
+    use codex_mixin::provider::{
+        OAuthCredentialSource, ProviderModel, ProviderOAuthBinding, ProviderPreset,
+    };
+
+    std::fs::create_dir_all(root.join("mixin/oauth/accounts")).unwrap();
+    let mut gpt_pro = ProviderPreset::OpenAi.create("gpt-pro", "GPT Pro");
+    gpt_pro.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::Account,
+        Some(account_id.to_owned()),
+    ));
+    gpt_pro.cached_models = vec![ProviderModel {
+        id: "gpt-5.4".to_owned(),
+        ..Default::default()
+    }];
+    gpt_pro.selected_models = vec!["gpt-5.4".to_owned()];
+    std::fs::write(
+        root.join("mixin/oauth/accounts/gpt-pro.json"),
+        serde_json::to_vec(&json!({
+            "tokens": {
+                "access_token": fake_jwt(json!({
+                    "exp": 4_102_444_800i64,
+                    "https://api.openai.com/auth": { "chatgpt_account_id": account_id }
+                })),
+                "account_id": account_id
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    gpt_pro
+}
+
+fn find_provider<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn codex_primary_switches_between_existing_account_and_auto_adopted_account() {
+    use codex_mixin::config::StoredGatewayConfig;
+    use codex_mixin::provider::{
+        DefaultOpenAiAccount, OAuthCredentialSource, ProviderOAuthBinding, ProviderPreset,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+
+    // Seed stored config with an adopted ExternalCodex account A (`openai`)
+    // and an independent Mixin-owned OAuth account B (`gpt-pro`).
+    let mut openai_a = ProviderPreset::OpenAi.create("openai", "");
+    openai_a.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::ExternalCodex,
+        Some("acct-a".to_owned()),
+    ));
+    let gpt_pro = seed_gpt_pro_account(root, "acct-b");
+    let stored = StoredGatewayConfig {
+        default_openai_account: Some(DefaultOpenAiAccount::new("openai")),
+        providers: vec![openai_a, gpt_pro],
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join("mixin/config.json"),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+
+    // 1) Codex signed into A: `openai` is primary (`official` row).
+    write_codex_auth(root, "acct-a", Some("plus"), "token-a");
+    let list_a = query(root, &["providers", "list", "--json"]);
+    let rows_a = list_a["providers"].as_array().unwrap();
+    assert_eq!(rows_a.len(), 2, "{list_a}");
+    assert_eq!(rows_a[0]["kind"], "official");
+    assert_eq!(rows_a[0]["instance_id"], "openai");
+    assert_eq!(rows_a[0]["codex_primary_account"], true);
+    assert_eq!(
+        find_provider(&list_a, "gpt-pro")["codex_primary_account"],
+        false
+    );
+
+    // 2) Codex switches to B (already present as Mixin-owned `gpt-pro`):
+    //    `gpt-pro` passively gets `codex_primary_account: true` while keeping
+    //    its `account` credential source, and `openai` stays offline/degraded.
+    write_codex_auth(root, "acct-b", Some("pro"), "token-b");
+    let list_b = query(root, &["providers", "list", "--json"]);
+    assert_eq!(list_b["providers"].as_array().unwrap().len(), 2, "{list_b}");
+    let row_pro = find_provider(&list_b, "gpt-pro");
+    assert_eq!(row_pro["codex_primary_account"], true);
+    assert_eq!(row_pro["oauth_binding_source"], "account");
+    assert_eq!(row_pro["binding_state"], "ready");
+    let row_a = find_provider(&list_b, "openai");
+    assert_eq!(row_a["codex_primary_account"], false);
+    assert_eq!(row_a["oauth_binding_source"], "external_codex");
+    assert_eq!(row_a["binding_state"], "account_changed");
+    assert_eq!(row_a["readiness"], "degraded");
+
+    // 3) Codex switches to unseen account C (team plan): C is auto-adopted
+    //    silently without prompting, while `gpt-pro` drops the primary badge
+    //    and remains healthy.
+    write_codex_auth(root, "acct-c", Some("team"), "token-c");
+    let list_c = query(root, &["providers", "list", "--json"]);
+    let rows_c = list_c["providers"].as_array().unwrap();
+    assert_eq!(rows_c.len(), 3, "{list_c}");
+    assert_eq!(rows_c[0]["kind"], "official");
+    assert_eq!(rows_c[0]["instance_id"], "openai-team");
+    assert_eq!(rows_c[0]["codex_primary_account"], true);
+    let row_pro_c = find_provider(&list_c, "gpt-pro");
+    assert_eq!(row_pro_c["codex_primary_account"], false);
+    assert_eq!(row_pro_c["readiness"], "healthy");
+
+    // 4) Codex switches back to A: existing `openai` re-activates without
+    //    creating a duplicate provider.
+    write_codex_auth(root, "acct-a", Some("plus"), "token-a-2");
+    let list_back = query(root, &["providers", "list", "--json"]);
+    let rows_back = list_back["providers"].as_array().unwrap();
+    assert_eq!(rows_back.len(), 2, "{list_back}");
+    assert_eq!(rows_back[0]["kind"], "official");
+    assert_eq!(rows_back[0]["instance_id"], "openai");
+    assert_eq!(rows_back[0]["codex_primary_account"], true);
+    assert_eq!(rows_back[0]["binding_state"], "ready");
+}
+
+#[test]
+fn removing_primary_suppresses_current_session_only_and_heals_legacy_tombstone() {
+    use codex_mixin::config::StoredGatewayConfig;
+    use codex_mixin::provider::DefaultOpenAiAccount;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+
+    // Start with Codex signed into A and an independent `gpt-pro` (acct-b).
+    write_codex_auth(root, "acct-a", Some("plus"), "token-a");
+    let gpt_pro = seed_gpt_pro_account(root, "acct-b");
+    let stored = StoredGatewayConfig {
+        providers: vec![gpt_pro],
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join("mixin/config.json"),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+
+    // First remove the active primary A (`official`).
+    let _ = run_cli_ok(root, &["providers", "remove", "official"]);
+
+    // While Codex stays on A, A stays suppressed and does not resurrect.
+    let suppressed_list = query(root, &["providers", "list", "--json"]);
+    let rows = suppressed_list["providers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{suppressed_list}");
+    assert_eq!(rows[0]["id"], "gpt-pro");
+    assert_eq!(rows[0]["codex_primary_account"], false);
+
+    // Switching Codex to B clears suppression and marks `gpt-pro` as primary.
+    write_codex_auth(root, "acct-b", Some("pro"), "token-b");
+    let list_b = query(root, &["providers", "list", "--json"]);
+    let rows_b = list_b["providers"].as_array().unwrap();
+    assert_eq!(rows_b.len(), 1, "{list_b}");
+    assert_eq!(rows_b[0]["id"], "gpt-pro");
+    assert_eq!(rows_b[0]["codex_primary_account"], true);
+
+    // Commit B's active state via an unrelated read-write cycle (enable gpt-pro)
+    // so the cleared suppression is persisted just like the gateway watcher does.
+    let _ = run_cli_ok(root, &["providers", "enable", "gpt-pro"]);
+
+    // Switching Codex back to A re-adopts A cleanly instead of keeping it blocked.
+    write_codex_auth(root, "acct-a", Some("plus"), "token-a-back");
+    let list_a_again = query(root, &["providers", "list", "--json"]);
+    let rows_a_again = list_a_again["providers"].as_array().unwrap();
+    assert_eq!(rows_a_again.len(), 2, "{list_a_again}");
+    assert_eq!(rows_a_again[0]["kind"], "official");
+    assert_eq!(rows_a_again[0]["codex_primary_account"], true);
+
+    // Legacy v1.0.8 tombstone (`suppressed: true`, `suppressed_account_id: None`)
+    // self-heals automatically once a concrete Codex account is observed.
+    let mut legacy_tombstone = DefaultOpenAiAccount::new("openai");
+    legacy_tombstone.suppress();
+    let mut legacy_cfg =
+        codex_mixin::config::load_stored_config_from_path(&root.join("mixin/config.json"))
+            .unwrap()
+            .unwrap();
+    legacy_cfg.providers.retain(|p| p.id != "openai");
+    legacy_cfg.default_openai_account = Some(legacy_tombstone);
+    codex_mixin::config::save_stored_config_to_path(&root.join("mixin/config.json"), &legacy_cfg)
+        .unwrap();
+    let healed = query(root, &["providers", "list", "--json"]);
+    let healed_rows = healed["providers"].as_array().unwrap();
+    assert_eq!(healed_rows.len(), 2, "{healed}");
+    assert_eq!(healed_rows[0]["kind"], "official");
+    assert_eq!(healed_rows[0]["codex_primary_account"], true);
+}
+
+#[test]
+fn codex_signout_detaches_primary_while_preserving_independent_account() {
+    use codex_mixin::config::StoredGatewayConfig;
+    use codex_mixin::provider::DefaultOpenAiAccount;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+
+    let gpt_pro = seed_gpt_pro_account(root, "acct-b");
+    let stored = StoredGatewayConfig {
+        default_openai_account: Some(DefaultOpenAiAccount::new("gpt-pro")),
+        providers: vec![gpt_pro],
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join("mixin/config.json"),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+
+    // Codex signs out (API-key-only file).
+    std::fs::write(
+        root.join("codex/auth.json"),
+        r#"{"OPENAI_API_KEY":"sk-only"}"#,
+    )
+    .unwrap();
+    let listed = query(root, &["providers", "list", "--json"]);
+    let rows = listed["providers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], "gpt-pro");
+    assert_eq!(rows[0]["codex_primary_account"], false);
+    assert_eq!(rows[0]["readiness"], "healthy");
+}

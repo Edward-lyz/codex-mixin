@@ -558,14 +558,13 @@ pub fn resolve_provider_id(config: &StoredGatewayConfig, id: &str) -> Option<Str
         return config
             .providers
             .iter()
-            .any(|provider| provider.id == mapped && provider.is_default_account_binding())
+            .any(|provider| {
+                provider.id == mapped
+                    && provider.preset_id.as_deref() == Some(ProviderPreset::OpenAi.as_str())
+            })
             .then(|| mapped.to_owned());
     }
-    config
-        .providers
-        .iter()
-        .find(|provider| provider.is_default_account_binding())
-        .map(|provider| provider.id.clone())
+    None
 }
 
 fn resolved_provider_id(config: &StoredGatewayConfig, id: &str) -> anyhow::Result<String> {
@@ -576,10 +575,8 @@ fn resolved_provider_id(config: &StoredGatewayConfig, id: &str) -> anyhow::Resul
 /// still holds one. Read-only: it projects the account when the configuration
 /// predates the migration, exactly like the runtime does.
 pub fn default_account_provider() -> anyhow::Result<Option<ProviderDefinition>> {
-    Ok(crate::config::effective_stored_config()?
-        .providers
-        .into_iter()
-        .find(ProviderDefinition::is_default_account_binding))
+    let config = crate::config::effective_stored_config()?;
+    Ok(crate::config::stored_default_openai_provider(&config).cloned())
 }
 
 /// Whether an operator-supplied provider ID names the default ChatGPT account.
@@ -637,14 +634,24 @@ pub fn remove_provider_config(config: &mut StoredGatewayConfig, id: &str) -> any
         .iter()
         .position(|provider| provider.id == id)
         .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
+    let was_primary = config
+        .default_openai_account
+        .as_ref()
+        .and_then(DefaultOpenAiAccount::instance_id)
+        == Some(id);
     let removed = config.providers.remove(index);
     config.provider_ech.remove(id);
-    if removed.is_default_account_binding() {
-        // Record the removal in the same commit, so the next read does not
-        // project the account back from its still untouched login file. The
-        // credential itself is not ours to delete.
+    if was_primary {
+        // Scope the removal tombstone to the active account so staying on the
+        // same Codex login keeps it suppressed, while switching accounts or
+        // signing out clears the suppression.
+        let suppressed_account = removed
+            .oauth
+            .as_ref()
+            .and_then(|binding| binding.account_id.clone())
+            .or_else(crate::provider::current_external_codex_account_id);
         let mut mapping = DefaultOpenAiAccount::new(removed.id.clone());
-        mapping.suppress();
+        mapping.suppress_account(suppressed_account);
         config.default_openai_account = Some(mapping);
     }
     Ok(())

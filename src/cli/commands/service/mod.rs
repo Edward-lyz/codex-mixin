@@ -390,6 +390,9 @@ const AGY_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const PROVIDER_MODEL_REFRESH_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 /// How often the client-credential watch checks the stored configuration timestamp.
 const RUNTIME_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+// When ~/.codex/auth.json is absent, poll Keychain-backed Codex login changes
+// every 5 watcher ticks (10 seconds) to avoid spawning `security` every 2s.
+const CODEX_KEYCHAIN_POLL_EVERY_TICKS: u32 = 5;
 
 /// `mtime + len` of one input file. Missing files stay `None`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,6 +478,45 @@ async fn async_config_fingerprint() -> anyhow::Result<Option<u64>> {
     Ok(Some(nanos))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CodexAuthFingerprint {
+    File(u64, u64),
+    Keychain(Option<String>),
+}
+
+async fn async_codex_auth_fingerprint(
+    previous: Option<&CodexAuthFingerprint>,
+    keychain_tick: &mut u32,
+) -> anyhow::Result<CodexAuthFingerprint> {
+    let path = codex_mixin::platform::oauth::codex_auth_path();
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) => {
+            *keychain_tick = 0;
+            let modified = metadata.modified()?;
+            let nanos = u64::try_from(modified.duration_since(UNIX_EPOCH)?.as_nanos())
+                .map_err(|_| anyhow::anyhow!("codex auth modification time is out of range"))?;
+            Ok(CodexAuthFingerprint::File(nanos, metadata.len()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            *keychain_tick = keychain_tick.saturating_add(1);
+            let should_probe = previous.is_none()
+                || matches!(previous, Some(CodexAuthFingerprint::File(_, _)))
+                || *keychain_tick >= CODEX_KEYCHAIN_POLL_EVERY_TICKS;
+            if should_probe {
+                *keychain_tick = 0;
+                let fingerprint =
+                    blocking(codex_mixin::provider::probe_external_codex_fingerprint).await?;
+                Ok(CodexAuthFingerprint::Keychain(fingerprint))
+            } else {
+                Ok(previous
+                    .cloned()
+                    .unwrap_or(CodexAuthFingerprint::Keychain(None)))
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn watch_runtime_config(
     live: &mut LiveGateway,
     config: GatewayConfig,
@@ -484,6 +526,8 @@ async fn watch_runtime_config(
     let mut served = serving_view(config);
     // An initial read catches a save that raced with startup.
     let mut observed = None;
+    let mut observed_codex: Option<CodexAuthFingerprint> = None;
+    let mut keychain_tick = 0u32;
     let mut pending_official = false;
     let mut catalog_task_running = true;
     let mut interval = tokio::time::interval(RUNTIME_CONFIG_WATCH_INTERVAL);
@@ -501,20 +545,63 @@ async fn watch_runtime_config(
             }
         }
         let applied = async {
-            let stamp = async_config_fingerprint().await?;
-            if observed == Some(stamp) && !pending_official {
+            let mut stamp = async_config_fingerprint().await?;
+            let codex_stamp =
+                async_codex_auth_fingerprint(observed_codex.as_ref(), &mut keychain_tick).await?;
+            let codex_changed = observed_codex.as_ref() != Some(&codex_stamp);
+            if observed == Some(stamp) && !codex_changed && !pending_official {
                 return Ok(());
+            }
+            let mut reconciled = false;
+            if codex_changed {
+                // Persist passive primary-account switches/adoptions when a
+                // stored config already exists; refresh the config stamp afterwards.
+                reconciled = blocking(codex_mixin::config::reconcile_stored_codex_primary).await?;
+                if reconciled {
+                    stamp = async_config_fingerprint().await?;
+                }
             }
             let bind = metadata.bind;
             let next =
                 blocking(move || codex_mixin::application::lifecycle::reload_for_listener(bind))
                     .await?;
             let effective = serving_view(next.clone());
+            let catalog_refresh_config =
+                (reconciled || (codex_changed && effective != served)).then(|| next.clone());
             if effective != served || pending_official {
                 live.apply(next).await?;
                 served = effective;
                 pending_official = false;
                 tracing::info!(%bind, "gateway state reloaded from stored configuration");
+            }
+            if let Some(refresh_config) = catalog_refresh_config
+                && let Err(error) = blocking(move || {
+                    let codex_config = resolve_codex_config_path(None)?;
+                    if !codex_config_is_managed(&codex_config) {
+                        return Ok(());
+                    }
+                    let supported = WebSearchCapabilities::from_default_path(&refresh_config)?
+                        .supported_model_ids();
+                    let auto_review = codex_mixin::provider::auxiliary_auto_review_slug(
+                        &refresh_config.providers,
+                    );
+                    let primary_id = refresh_config
+                        .default_openai_provider()
+                        .map(|provider| provider.id.as_str());
+                    let _ = refresh_managed_codex_catalog_with_capabilities(
+                        &codex_config,
+                        Some(&supported),
+                        auto_review.as_deref(),
+                        primary_id,
+                    )?;
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "failed to refresh managed Codex catalog after Codex account change"
+                );
             }
             // Record the revision we actually read. A concurrent write gets
             // another pass; a rejected candidate never claims to be applied.
@@ -522,6 +609,7 @@ async fn watch_runtime_config(
             let saved = metadata.clone();
             blocking(move || save_runtime_metadata(&saved)).await?;
             observed = Some(stamp);
+            observed_codex = Some(codex_stamp);
             anyhow::Ok(())
         }
         .await;

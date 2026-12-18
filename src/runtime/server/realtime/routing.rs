@@ -83,7 +83,11 @@ pub(super) async fn resolve_realtime_route<'a>(
         .providers()
         .iter()
         .filter(|provider| {
-            provider.definition().enabled && !provider.definition().is_default_account_binding()
+            provider.definition().enabled
+                && !state
+                    .config
+                    .default_openai_provider()
+                    .is_some_and(|default| default.id == provider.id())
         })
         .filter_map(|provider| {
             provider
