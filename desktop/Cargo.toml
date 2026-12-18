@@ -60,3 +60,10 @@ winresource = "0.1.34"
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# gpui-fast-windows 0.1.23 loses VSync wakeups for a window that requests a
+# frame while hidden, minimized or cloaked, so later clicks and notifies never
+# repaint it (longbridge/gpui-fast#268). Ship the upstream fix until gpui-kit
+# releases a gpui-fast version that contains it.
+[patch.crates-io]
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
