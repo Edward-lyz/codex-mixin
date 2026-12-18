@@ -1,4 +1,19 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.8
+
+Windows 与 Linux 桌面端现默认使用 Zed 官方 GPUI 后端，修复 Windows 最小化或隐藏后界面卡死无响应的问题；同时支持在 CLI 与桌面端迁移 Mixin 加密数据目录。
+
+### 特性新增
+
+- **数据目录迁移**：支持通过 CLI 与桌面端将 Mixin 加密状态目录迁移到自定义位置，迁移期间使用写入锁保护并保留恢复副本，支持中断后恢复。
+- **Grok Build 识别与集成**：区分 Grok Build CLI、Cursor 与 Private Inference，加固发现流程并统一桌面端产品图标。
+
+### BUG 修复
+
+- **修复 Windows 桌面端 UI 卡死**：Windows 与 Linux 桌面端默认切回 Zed 官方稳定版 GPUI 后端（`gpui 0.3.0`），规避 `gpui-fast-windows 0.1.23` 在窗口隐藏、最小化或遮蔽后丢失 VSync 唤醒导致点击与刷新无响应的问题；macOS 保持 `gpui-fast` 后端以保留 AccessKit KVO 关窗修复，同时保留 `--features gpui-fast` 编译选项。
+- **修复 Agent 断开阻塞**：修复目标客户端配置已删除（如卸载 VS Code）或 FreeHand 切换模型后无法断开连接的问题，并细化恢复策略以保留用户自行修改的字段。
+- **路由与故障转移**：修复缺失模型槽位未走既有故障转移策略的问题，并保留编码后的故障转移路由与显式官方回退绑定。
+
 ## v1.0.7
 
 插件现在可以按授权接入请求处理、用量报表和独立页面。通过 Gemini 或 Antigravity 处理工具结果时，图片也能随工具响应传给模型。
@@ -619,6 +634,21 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.8
+
+Windows 與 Linux 桌面端現預設使用 Zed 官方 GPUI 後端，修正 Windows 最小化或隱藏後介面卡死無回應的問題；同時支援透過 CLI 與桌面端移轉 Mixin 加密資料目錄。
+
+### 新增功能
+
+- **資料目錄移轉**：支援透過 CLI 與桌面端將 Mixin 加密狀態目錄移轉至自訂位置，移轉期間以寫入鎖保護並保留復原副本，支援中斷後復原。
+- **Grok Build 辨識與整合**：區分 Grok Build CLI、Cursor 與 Private Inference，強化探索流程並統一桌面端產品圖示。
+
+### 錯誤修正
+
+- **修正 Windows 桌面端介面卡死**：Windows 與 Linux 桌面端預設切回 Zed 官方穩定版 GPUI 後端（`gpui 0.3.0`），避開 `gpui-fast-windows 0.1.23` 在視窗隱藏、最小化或遮蔽後遺失 VSync 喚醒導致點擊與重繪無回應的問題；macOS 維持 `gpui-fast` 後端以保留 AccessKit KVO 關窗修正，同時保留 `--features gpui-fast` 編譯選項。
+- **修正 Agent 中斷連線受阻**：修正目標用戶端設定檔已刪除（如解除安裝 VS Code）或 FreeHand 切換模型後無法中斷連線的問題，並細化還原策略以保留使用者自行修改的欄位。
+- **路由與容錯移轉**：修正缺少模型槽位未走既有容錯移轉策略的問題，並保留編碼後的容錯移轉路由與明確的官方回退繫結。
+
 ## v1.0.7
 
 外掛現在可以依授權接入請求處理、用量報表和獨立頁面。透過 Gemini 或 Antigravity 處理工具結果時，圖片也能隨工具回應傳給模型。
@@ -1239,6 +1269,21 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.8
+
+Windows and Linux desktop builds now default to Zed's upstream GPUI backend to fix Windows UI freezes after minimizing or hiding the window, and Mixin now supports relocating its encrypted state directory from both the CLI and desktop console.
+
+### New features
+
+- **Encrypted state relocation**: Relocate Mixin's encrypted state directory from the CLI or desktop console with writer-lock serialization, recovery copies, and interrupted-switch recovery.
+- **Grok Build support**: Distinguish Grok Build CLI from Cursor and Private Inference, harden discovery, and unify desktop product icons.
+
+### Fixes
+
+- **Windows desktop UI freeze**: Default Windows and Linux desktop builds to Zed's upstream GPUI backend (`gpui 0.3.0`), avoiding the `gpui-fast-windows 0.1.23` lost VSync frame-wakeup regression when a window is hidden, minimized, or cloaked. macOS remains on `gpui-fast` to retain the AccessKit KVO teardown fix, and `--features gpui-fast` remains available as an opt-in build feature.
+- **Agent disconnect reliability**: Allow disconnecting agents when target config files have been removed (such as an uninstalled VS Code) or after FreeHand switches models, while preserving user-edited fields on restore.
+- **Routing and failover**: Route missing model slots through the existing failover policy and preserve encoded failover routes and explicit official fallback bindings.
+
 ## v1.0.7
 
 Plugins can now request access to request processing, usage reports, and dedicated console pages. Gemini and Antigravity requests also preserve images returned by tools.
