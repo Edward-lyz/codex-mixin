@@ -1694,7 +1694,6 @@ async fn run_critic_model(
     routing: Option<&UpstreamRouting>,
 ) -> Result<CritiqueReview, String> {
     let mut body = critique_review_request(
-        profile,
         model,
         task,
         draft_summary,
@@ -1753,7 +1752,6 @@ async fn run_critic_model(
             || calls >= profile.critic_tools.max_calls_per_model
         {
             body = critique_conclusion_request(
-                profile,
                 model,
                 task,
                 draft_summary,

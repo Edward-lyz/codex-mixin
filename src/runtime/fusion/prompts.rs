@@ -33,7 +33,6 @@ pub(super) fn cascade_judge_request(
 }
 
 pub(super) fn critique_review_request(
-    profile: &FusionProfile,
     critic_model: &str,
     task: &str,
     draft_summary: &str,
@@ -56,7 +55,6 @@ pub(super) fn critique_review_request(
             "role": "user",
             "content": [{"type": "input_text", "text": prompt}]
         }],
-        "max_output_tokens": profile.max_completion_tokens,
         "tools": tools,
         "tool_choice": "auto",
         "parallel_tool_calls": true
@@ -69,21 +67,14 @@ pub(super) fn critique_review_request(
 }
 
 pub(super) fn critique_conclusion_request(
-    profile: &FusionProfile,
     critic_model: &str,
     task: &str,
     draft_summary: &str,
     tool_evidence: &[String],
     critic_effort: Option<&str>,
 ) -> Value {
-    let mut request = critique_review_request(
-        profile,
-        critic_model,
-        task,
-        draft_summary,
-        false,
-        critic_effort,
-    );
+    let mut request =
+        critique_review_request(critic_model, task, draft_summary, false, critic_effort);
     let evidence = tool_evidence.join("\n\n---\n\n");
     request["input"] = json!([{
         "type": "message",
