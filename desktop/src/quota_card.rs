@@ -603,6 +603,15 @@ pub fn render_quota_card(
         .filter(|summary| summary.has_activity())
         .map(|summary| render_spend_footer(summary, compact, cx));
 
+    // OpenType `tnum=1` keeps quota figures aligned; gpui-fast and gpui-pre
+    // expose different FontFeatures constructors.
+    #[cfg(any(target_os = "macos", feature = "gpui-fast"))]
+    let tabular_figures =
+        gpui_kit::FontFeatures::new([(gpui_kit::FontFeatureTag::expect_valid(*b"tnum"), 1)]);
+    #[cfg(not(any(target_os = "macos", feature = "gpui-fast")))]
+    let tabular_figures =
+        gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]));
+
     v_flex()
         .min_w_0()
         .gap(px(if compact { 8.0 } else { 12.0 }))
@@ -621,10 +630,7 @@ pub fn render_quota_card(
                 .bg(colors.group_box)
                 .shadow_xs()
         })
-        .font_features(gpui_kit::FontFeatures::new([(
-            gpui_kit::FontFeatureTag::expect_valid(*b"tnum"),
-            1,
-        )]))
+        .font_features(tabular_figures)
         .child(header)
         .when(!rows.is_empty(), |card| {
             card.child(

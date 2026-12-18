@@ -807,16 +807,19 @@ impl Render for StatusPanel {
         let quotas = quotas.flex_none().max_h(MAX_QUOTA_HEIGHT);
         #[cfg(not(target_os = "macos"))]
         let quotas = quotas.flex_1().min_h_0();
+        #[cfg(any(target_os = "macos", feature = "gpui-fast"))]
+        let tabular_figures =
+            gpui_kit::FontFeatures::new([(gpui_kit::FontFeatureTag::expect_valid(*b"tnum"), 1)]);
+        #[cfg(not(any(target_os = "macos", feature = "gpui-fast")))]
+        let tabular_figures =
+            gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]));
         let content = v_flex()
             .w_full()
             .when(!cfg!(target_os = "macos"), gpui_kit::Styled::h_full)
             .p_3()
             .gap_1()
             // Tabular figures keep percentages and reset times aligned.
-            .font_features(gpui_kit::FontFeatures::new([(
-                gpui_kit::FontFeatureTag::expect_valid(*b"tnum"),
-                1,
-            )]))
+            .font_features(tabular_figures)
             .bg(colors.popover)
             .text_color(colors.popover_foreground)
             .when(!cfg!(target_os = "macos"), |panel| {

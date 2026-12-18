@@ -17,10 +17,16 @@ unsafe_code = "forbid"
 name = "codex-mixin-desktop"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt into GPUI Fast on Windows/Linux (`--features gpui-fast`).
+# macOS always enables `gpui-fast` below to keep `accesskit_macos >= 0.27.2`.
+gpui-fast = ["gpui-kit/gpui-fast"]
+
 [dependencies]
 # Keep GPUI upgrades explicit: Kit minors can change the underlying window APIs.
-# Fast retains the macOS AccessKit KVO fix. Keep X11 alongside Wayland on Linux.
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+# Keep X11 alongside Wayland on Linux. Backend selection is target-specific below.
+gpui-kit = { version = "~1.0", default-features = false, features = ["component", "assets", "x11"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
@@ -43,11 +49,18 @@ sha2 = "0.11.1"
 base64 = "0.23.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# macOS stays on GPUI Fast to retain the accesskit_macos >= 0.27.2 KVO fix.
+gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSScreen", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSGeometry", "NSString", "NSUserDefaults", "NSUUID"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc2 = "0.6"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Windows and Linux default to Zed's upstream GPUI (`gpui-pre` / gpui 0.3.0),
+# avoiding the Windows lost VSync wakeup regression in gpui-fast-windows 0.1.23.
+gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
 
 # Build scripts run on the host; Windows packages are built on Windows.
 [target.'cfg(windows)'.dependencies]
