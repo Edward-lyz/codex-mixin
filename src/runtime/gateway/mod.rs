@@ -37,7 +37,9 @@ pub(crate) use responses::{
 pub(crate) use router::{
     AUTO_REVIEW_MODEL_SLUG, ModelRouter, ResolvedModelRoute, stable_session_routing,
 };
-pub(crate) use system_prompt::{INTERNAL_INSTRUCTIONS_FIELD, internal_message};
+pub(crate) use system_prompt::{
+    INTERNAL_INSTRUCTIONS_FIELD, INTERNAL_SYSTEM_MARKER, internal_message,
+};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UpstreamRouting {
     pub session_id: String,

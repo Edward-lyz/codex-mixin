@@ -342,6 +342,7 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     let body = client
         .post(format!("{gateway_url}/v1/responses"))
         .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-deferred-final-gate")
         .json(&hard_request)
         .send()
         .await
@@ -350,7 +351,7 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
         .await
         .unwrap();
     assert!(
-        body.contains("Read-only probe; skipping critics."),
+        body.contains("Tool execution step; deferring critics until final answer."),
         "{body}"
     );
     assert!(
@@ -358,6 +359,42 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
         "probe should not wait for critics"
     );
     assert_eq!(requests.lock().unwrap().len(), 8);
+
+    // Follow-up continuation on the deferred turn: once root emits a final answer
+    // (no tool calls), the final-answer gate fires Critique with applied edits
+    // and command/test outputs in <TURN_EXECUTION_EVIDENCE>.
+    let mut final_gate_req = hard_request.clone();
+    final_gate_req["input"] = json!([
+        {"type":"message","role":"user","content":"Fix parser"},
+        {"type":"custom_tool_call","name":"apply_patch","call_id":"edit","input":"*** Begin Patch\n*** Update File: parser.rs\n@@\n-old\n+patched_parser\n*** End Patch"},
+        {"type":"custom_tool_call_output","call_id":"edit","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM parser.rs"},
+        {"type":"function_call","name":"exec_command","call_id":"test","arguments":"{\"cmd\":\"rtk cargo test\"}"},
+        {"type":"function_call_output","call_id":"test","output":"Process exited with code 101\nOutput:\nassertion failed: empty_parser"}
+    ]);
+    let body = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-deferred-final-gate")
+        .json(&final_gate_req)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("Critique Review"), "{body}");
+    {
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 11);
+        for req in &captured[9..11] {
+            let messages = req["messages"].to_string();
+            assert!(
+                messages.contains("+patched_parser")
+                    && messages.contains("assertion failed: empty_parser"),
+                "{messages}"
+            );
+        }
+    }
 
     let task = hard_request.pointer_mut("/input/0/content/0/text").unwrap();
     *task = json!(task.as_str().unwrap().replace("PROBE_ONLY", "CUT_SHORT"));
@@ -374,35 +411,6 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     assert!(body.contains("No valid reviews (0/2)"), "{body}");
     assert!(body.contains("max_output_tokens"), "{body}");
     assert!(!body.contains("Draft accepted"), "{body}");
-
-    hard_request["input"] = json!([
-        {"type":"message","role":"user","content":"Fix parser"},
-        {"type":"custom_tool_call","name":"apply_patch","call_id":"edit","input":"*** Begin Patch\n*** Update File: parser.rs\n@@\n-old\n+patched_parser\n*** End Patch"},
-        {"type":"custom_tool_call_output","call_id":"edit","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM parser.rs"},
-        {"type":"function_call","name":"exec_command","call_id":"test","arguments":"{\"cmd\":\"rtk cargo test\"}"},
-        {"type":"function_call_output","call_id":"test","output":"Process exited with code 101\nOutput:\nassertion failed: empty_parser"}
-    ]);
-    let body = client
-        .post(format!("{gateway_url}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&hard_request)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(body.contains("Critique Review"), "{body}");
-    let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 14);
-    for req in &captured[12..14] {
-        let messages = req["messages"].to_string();
-        assert!(
-            messages.contains("+patched_parser")
-                && messages.contains("assertion failed: empty_parser"),
-            "{messages}"
-        );
-    }
 }
 
 #[tokio::test]

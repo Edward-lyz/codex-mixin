@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::analysis::{WORKSPACE_CONTEXT_PREFIXES, extract_message_text};
-use super::routing::input_items;
+use super::routing::{input_items, is_message_item};
 
 /// Number of recent non-workspace user messages inspected when scoring a turn.
 /// Routing on the recent conversation instead of only the final message avoids
@@ -267,21 +267,21 @@ pub(super) fn score_turn(body: &Value, archived_input: Option<&[Value]>) -> Turn
                 has_images = true;
             }
             match item.get("type").and_then(Value::as_str) {
-                Some("message") => {
-                    if item.get("role").and_then(Value::as_str) == Some("user") {
-                        let text = extract_message_text(item);
-                        let trimmed = text.trim_start();
-                        if !trimmed.is_empty() && !is_workspace_context(trimmed) {
-                            user_messages.push(text);
-                        }
-                    }
-                }
                 Some("function_call" | "custom_tool_call" | "tool_search_call") => {
                     recent_tool_calls += 1;
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     if let Some(output) = item.get("output").and_then(Value::as_str) {
                         tool_outputs.push(output.to_owned());
+                    }
+                }
+                _ if is_message_item(item) => {
+                    if item.get("role").and_then(Value::as_str) == Some("user") {
+                        let text = extract_message_text(item);
+                        let trimmed = text.trim_start();
+                        if !trimmed.is_empty() && !is_workspace_context(trimmed) {
+                            user_messages.push(text);
+                        }
                     }
                 }
                 _ => {}
@@ -532,10 +532,7 @@ fn is_plan_collaboration_mode(body: &Value) -> bool {
 }
 
 fn has_workspace_cwd_marker(body: &Value) -> bool {
-    input_items(body).any(|item| {
-        item.get("type").and_then(Value::as_str) == Some("message")
-            && extract_message_text(item).contains("<cwd>")
-    })
+    input_items(body).any(|item| is_message_item(item) && extract_message_text(item).contains("<cwd>"))
 }
 
 fn looks_like_code_or_paths(text: &str) -> bool {
@@ -590,7 +587,6 @@ fn estimate_header_bytes(body: &Value) -> usize {
 
 fn estimate_item_bytes(item: &Value) -> usize {
     match item.get("type").and_then(Value::as_str) {
-        Some("message") => extract_message_text(item).len(),
         Some("function_call" | "custom_tool_call") => {
             item.get("arguments")
                 .and_then(Value::as_str)
@@ -603,6 +599,7 @@ fn estimate_item_bytes(item: &Value) -> usize {
                 .map_or(0, str::len)
                 + 32
         }
+        _ if is_message_item(item) => extract_message_text(item).len(),
         _ => 64,
     }
 }

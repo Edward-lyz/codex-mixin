@@ -1,12 +1,15 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
 use serde::Serialize;
 
-use crate::config::FusionWorkflowPattern;
+use crate::config::{FusionEffort, FusionWorkflowPattern};
+
+use super::policy::TurnPlan;
+use super::scorer::TurnSignals;
 
 /// Maximum concurrent sessions tracked for prompt-cache root stickiness.
 const MAX_TRACKED_SESSIONS: usize = 128;
@@ -20,6 +23,147 @@ const PROMPT_CACHE_WARM_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_INITIAL_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_COOLDOWN: Duration = Duration::from_secs(120);
 
+const GATE_PENDING: u8 = 0;
+const GATE_EVALUATING: u8 = 1;
+const GATE_DONE: u8 = 2;
+
+/// RAII guard holding an in-flight final-gate evaluation claim. If the stream
+/// is cancelled or dropped before [`Self::complete`] is called, the gate rolls
+/// back to `GATE_PENDING` so a retried final-answer continuation is still
+/// reviewed rather than silently bypassed.
+pub(super) struct GateClaimGuard {
+    gate: Arc<DeferredTurnGate>,
+    completed: bool,
+}
+
+impl GateClaimGuard {
+    pub(super) fn complete(mut self) {
+        self.gate.state.store(GATE_DONE, Ordering::Release);
+        self.completed = true;
+    }
+}
+
+impl Drop for GateClaimGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.gate.state.compare_exchange(
+                GATE_EVALUATING,
+                GATE_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
+/// Deferred Cascade Judge or Critique panel plan carried across intermediate
+/// tool-calling steps of a single user turn and evaluated once when the model
+/// emits its final answer (no further tool calls).
+#[derive(Debug)]
+pub(super) struct DeferredTurnGate {
+    pub(super) policy_version: u32,
+    pub(super) effort: FusionEffort,
+    pub(super) rule_id: String,
+    pub(super) pattern: FusionWorkflowPattern,
+    pub(super) signals: TurnSignals,
+    pub(super) root_model: String,
+    pub(super) root_effort: Option<String>,
+    pub(super) draft_model: Option<String>,
+    pub(super) draft_effort: Option<String>,
+    pub(super) judge_model: Option<String>,
+    pub(super) judge_effort: Option<String>,
+    pub(super) critic_models: Vec<String>,
+    pub(super) critic_effort: Option<String>,
+    pub(super) cascade_accept_score: u8,
+    pub(super) sticky_kept: bool,
+    pub(super) switched_from: Option<String>,
+    pub(super) fallback_reason: Option<String>,
+    pub(super) image_capabilities: HashMap<String, bool>,
+    /// Original Turn-1 user task preserved for sessionless/delta continuations
+    /// whose trailing `input` only contains tool outputs.
+    pub(super) task_snapshot: String,
+    /// Lifecycle state: `GATE_PENDING` -> `GATE_EVALUATING` -> `GATE_DONE`.
+    state: AtomicU8,
+}
+
+impl DeferredTurnGate {
+    pub(super) fn from_plan(plan: &TurnPlan, task_snapshot: String) -> Self {
+        Self {
+            policy_version: plan.policy_version,
+            effort: plan.effort,
+            rule_id: plan.rule_id.clone(),
+            pattern: plan.pattern,
+            signals: plan.signals,
+            root_model: plan.root_model.clone(),
+            root_effort: plan.root_effort.clone(),
+            draft_model: plan.draft_model.clone(),
+            draft_effort: plan.draft_effort.clone(),
+            judge_model: plan.judge_model.clone(),
+            judge_effort: plan.judge_effort.clone(),
+            critic_models: plan.critic_models.clone(),
+            critic_effort: plan.critic_effort.clone(),
+            cascade_accept_score: plan.cascade_accept_score,
+            sticky_kept: plan.sticky_kept,
+            switched_from: plan.switched_from.clone(),
+            fallback_reason: plan.fallback_reason.clone(),
+            image_capabilities: plan.image_capabilities.clone(),
+            task_snapshot,
+            state: AtomicU8::new(GATE_PENDING),
+        }
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GATE_PENDING
+    }
+
+    /// Atomically transitions `GATE_PENDING -> GATE_EVALUATING` and returns a
+    /// rollback-on-drop guard. Returns `None` if already evaluating or done.
+    pub(super) fn try_begin_eval(self: &Arc<Self>) -> Option<GateClaimGuard> {
+        self.state
+            .compare_exchange(
+                GATE_PENDING,
+                GATE_EVALUATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| GateClaimGuard {
+                gate: Arc::clone(self),
+                completed: false,
+            })
+    }
+
+    /// Permanently marks this gate done on terminal failure/escalation paths.
+    pub(super) fn mark_done(&self) {
+        self.state.store(GATE_DONE, Ordering::Release);
+    }
+
+    pub(super) fn to_final_plan(&self) -> TurnPlan {
+        TurnPlan {
+            policy_version: self.policy_version,
+            effort: self.effort,
+            rule_id: format!("{}+final_gate", self.rule_id),
+            pattern: self.pattern,
+            signals: self.signals,
+            root_model: self.root_model.clone(),
+            root_effort: self.root_effort.clone(),
+            draft_model: self.draft_model.clone(),
+            draft_effort: self.draft_effort.clone(),
+            judge_model: self.judge_model.clone(),
+            judge_effort: self.judge_effort.clone(),
+            critic_models: self.critic_models.clone(),
+            critic_effort: self.critic_effort.clone(),
+            cascade_accept_score: self.cascade_accept_score,
+            sticky_kept: self.sticky_kept,
+            switched_from: self.switched_from.clone(),
+            skipped_models: Vec::new(),
+            fallback_reason: self.fallback_reason.clone(),
+            image_capabilities: self.image_capabilities.clone(),
+            _probe_guards: Vec::new(),
+        }
+    }
+}
+
 /// Remembered session state used to preserve prompt-cache prefixes across turns.
 #[derive(Clone, Debug)]
 pub(super) struct FusionSessionState {
@@ -30,6 +174,7 @@ pub(super) struct FusionSessionState {
     pub(super) last_complexity: u8,
     pub(super) last_context_tokens: usize,
     pub(super) last_updated: Instant,
+    pub(super) deferred_gate: Option<Arc<DeferredTurnGate>>,
 }
 
 impl FusionSessionState {
@@ -55,6 +200,7 @@ struct SessionTable {
 struct OwnerEntry {
     seq: u64,
     model: String,
+    deferred_gate: Option<Arc<DeferredTurnGate>>,
 }
 
 #[derive(Default)]
@@ -275,7 +421,8 @@ impl FusionRuntime {
             .map(|state| state.root_model)
     }
 
-    pub(super) fn record_session_turn(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_session_turn_with_gate(
         &self,
         profile_id: &str,
         session_id: &str,
@@ -283,6 +430,7 @@ impl FusionRuntime {
         pattern: FusionWorkflowPattern,
         complexity: u8,
         context_tokens: usize,
+        deferred_gate: Option<Arc<DeferredTurnGate>>,
     ) {
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         table.next_seq = table.next_seq.saturating_add(1);
@@ -304,6 +452,7 @@ impl FusionRuntime {
                 last_complexity: complexity,
                 last_context_tokens: context_tokens,
                 last_updated: now,
+                deferred_gate,
             },
         );
         if table.entries.len() > MAX_TRACKED_SESSIONS
@@ -317,6 +466,16 @@ impl FusionRuntime {
         }
     }
 
+    pub(super) fn clear_session_gate(&self, profile_id: &str, session_id: &str) {
+        let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = table
+            .entries
+            .get_mut(&(profile_id.to_owned(), session_id.to_owned()))
+        {
+            state.deferred_gate = None;
+        }
+    }
+
     /// Associates a response ID and any emitted tool `call_id`s with the exact
     /// model that produced them, so interleaved or sessionless continuations
     /// return to their originating model.
@@ -326,6 +485,17 @@ impl FusionRuntime {
         model: &str,
         response_id: Option<&str>,
         call_ids: &[String],
+    ) {
+        self.record_turn_owners_with_gate(profile_id, model, response_id, call_ids, None);
+    }
+
+    pub(super) fn record_turn_owners_with_gate(
+        &self,
+        profile_id: &str,
+        model: &str,
+        response_id: Option<&str>,
+        call_ids: &[String],
+        deferred_gate: Option<Arc<DeferredTurnGate>>,
     ) {
         let response_id = response_id.filter(|id| !id.trim().is_empty());
         if response_id.is_none() && call_ids.is_empty() {
@@ -347,6 +517,7 @@ impl FusionRuntime {
                 OwnerEntry {
                     seq,
                     model: model.to_owned(),
+                    deferred_gate: deferred_gate.clone(),
                 },
             );
         }
@@ -361,6 +532,46 @@ impl FusionRuntime {
             };
             table.entries.remove(&oldest);
         }
+    }
+
+    /// Looks up a pending (un-evaluated) final-answer review gate for an ongoing
+    /// tool continuation, checking exact `call_id` / `previous_response_id`
+    /// bindings before falling back to the session's active gate.
+    /// Entries without a gate (`deferred_gate: None`) do not short-circuit
+    /// lookup of earlier IDs or the session fallback; an explicitly finished
+    /// gate (`!is_pending()`) stops lookup so a completed turn is not re-gated.
+    pub(super) fn deferred_gate_for_continuation(
+        &self,
+        profile_id: &str,
+        previous_response_id: Option<&str>,
+        call_ids: &[String],
+        session_id: Option<&str>,
+    ) -> Option<Arc<DeferredTurnGate>> {
+        {
+            let table = self
+                .call_owners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for call_id in call_ids.iter().rev() {
+                if let Some(entry) = table.entries.get(&(profile_id.to_owned(), call_id.clone()))
+                    && let Some(gate) = entry.deferred_gate.as_ref()
+                {
+                    return gate.is_pending().then(|| Arc::clone(gate));
+                }
+            }
+            if let Some(resp_id) = previous_response_id
+                && let Some(entry) = table
+                    .entries
+                    .get(&(profile_id.to_owned(), resp_id.to_owned()))
+                && let Some(gate) = entry.deferred_gate.as_ref()
+            {
+                return gate.is_pending().then(|| Arc::clone(gate));
+            }
+        }
+        session_id
+            .and_then(|sid| self.session_state(profile_id, sid))
+            .and_then(|state| state.deferred_gate)
+            .filter(|gate| gate.is_pending())
     }
 
     /// Resolves the originating model for a tool continuation by checking tool
