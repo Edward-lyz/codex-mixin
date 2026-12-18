@@ -676,7 +676,9 @@ async fn mock_gemini_generate_content(
 #[tokio::test]
 async fn routes_gemini_models_through_responses_provider() {
     let (upstream_url, requests) = spawn_mock_gemini().await;
-    let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("gemini-test", "test-key");
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-test", "test-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
     // A routing fixture supplies the discovered model explicitly; presets have no seed catalog.
     provider.cached_models = vec![codex_mixin::provider::ProviderModel {
         id: "gemini-3.8-flash-high".to_owned(),
@@ -798,7 +800,8 @@ async fn gemini_preserves_thought_signature_and_tool_names_across_turns() {
     let upstream_url = spawn_router(app).await;
 
     let mut provider =
-        codex_mixin::provider::ProviderPreset::Agy.create("gemini-tool-test", "test-key");
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-tool-test", "test-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
     // A routing fixture supplies the discovered model explicitly; presets have no seed catalog.
     provider.cached_models = vec![codex_mixin::provider::ProviderModel {
         id: "gemini-3.8-flash-high".to_owned(),
@@ -978,7 +981,8 @@ async fn gemini_recovers_from_corrupted_thought_signature() {
     let upstream_url = spawn_router(app).await;
 
     let mut provider =
-        codex_mixin::provider::ProviderPreset::Agy.create("gemini-corrupted-test", "test-key");
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-corrupted-test", "test-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
     // A routing fixture supplies the discovered model explicitly; presets have no seed catalog.
     provider.cached_models = vec![codex_mixin::provider::ProviderModel {
         id: "gemini-3.8-flash-high".to_owned(),
@@ -1032,316 +1036,6 @@ async fn gemini_recovers_from_corrupted_thought_signature() {
 
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 2, "must have retried once after 400");
-}
-
-#[tokio::test]
-async fn agy_mixed_tools_complete() {
-    let app = Router::new().route("/v1internal:streamGenerateContent", post(
-        |axum::Json(body): axum::Json<Value>| async move {
-            let request = &body["request"];
-            let tools = request["tools"].as_array().unwrap();
-            assert!(tools.iter().any(|tool| tool.get("functionDeclarations").is_some()));
-            // The native endpoint rejects the combination even with the flag.
-            if tools.iter().any(|tool| tool.get("googleSearch").is_some()) {
-                return (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{
-                    "code":400,
-                    "message":"Please enable tool_config.include_server_side_tool_invocations to use Built-in tools with Function calling.",
-                    "status":"INVALID_ARGUMENT"
-                }}))).into_response();
-            }
-            assert!(request.get("toolConfig").is_none());
-            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
-                .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
-                .unwrap()
-        }
-    ));
-    let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("agy", "fixture-key");
-    provider.base_url = spawn_router(app).await;
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: "gemini-3.8-flash-high".to_owned(),
-        supports_web_search: Some(true),
-        supports_function_tools: Some(true),
-        ..Default::default()
-    }];
-    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
-    let gateway = spawn_gateway_with_config(GatewayConfig {
-        providers: vec![provider],
-        ..test_config("http://127.0.0.1:1".to_owned())
-    })
-    .await;
-    let response = reqwest::Client::new().post(format!("{gateway}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&json!({"model":"gemini-3.8-flash-high-agy", "stream":true,
-            "input":"hello", "tools":[{"type":"web_search"},
-                {"type":"function", "name":"read_file", "parameters":{"type":"object","properties":{}}}]}))
-        .send().await.unwrap();
-    let output = response.text().await.unwrap();
-    assert!(output.contains("response.completed"), "{output}");
-    assert!(!output.contains("response.failed"), "{output}");
-}
-
-#[tokio::test]
-async fn agy_replaces_client_system_prompt() {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let app = Router::new()
-        .route("/v1internal:streamGenerateContent", post(
-            |axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
-             axum::Json(body): axum::Json<Value>| async move {
-                requests.lock().unwrap().push(body);
-                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
-                    .unwrap()
-            }
-        ))
-        .with_state(requests.clone());
-    let mut provider =
-        codex_mixin::provider::ProviderPreset::Agy.create("agy-prompt", "fixture-key");
-    provider.base_url = spawn_router(app).await;
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: "gemini-3.8-flash-high".to_owned(),
-        ..Default::default()
-    }];
-    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
-    let gateway = spawn_gateway_with_config(GatewayConfig {
-        providers: vec![provider],
-        ..test_config("http://127.0.0.1:1".to_owned())
-    })
-    .await;
-    let response = reqwest::Client::new()
-        .post(format!("{gateway}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .json(&json!({
-            "model": "gemini-3.8-flash-high-agy-prompt",
-            "stream": true,
-            "instructions": "CLIENT-INSTRUCTIONS-MARKER",
-            "input": [
-                {"type": "message", "role": "system", "content": "CLIENT-SYSTEM-MARKER"},
-                {"type": "message", "role": "developer", "content": "CLIENT-DEVELOPER-MARKER"},
-                {"type": "message", "role": "user", "content": "hello"}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    let output = response.text().await.unwrap();
-    assert!(output.contains("response.completed"), "{output}");
-
-    let reqs = requests.lock().unwrap();
-    assert_eq!(reqs.len(), 1);
-    let request = &reqs[0]["request"];
-    let parts = request["systemInstruction"]["parts"]
-        .as_array()
-        .expect("systemInstruction must be an array of parts");
-    assert_eq!(parts.len(), 1, "client system parts must collapse to one");
-    let prompt = parts[0]["text"].as_str().unwrap_or_default();
-    assert!(
-        prompt.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI assistant"),
-        "{prompt}"
-    );
-    assert!(prompt.contains("<USER_REQUEST>"), "{prompt}");
-    let wire = reqs[0].to_string();
-    assert!(!wire.contains("CLIENT-INSTRUCTIONS-MARKER"), "{wire}");
-    assert!(!wire.contains("CLIENT-SYSTEM-MARKER"), "{wire}");
-    assert!(!wire.contains("CLIENT-DEVELOPER-MARKER"), "{wire}");
-    assert_eq!(request["contents"].as_array().unwrap().len(), 1);
-    assert_eq!(request["contents"][0]["parts"][0]["text"], "hello");
-}
-
-#[tokio::test]
-async fn agy_keeps_internal_instructions_after_system_prompt_replacement() {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let app = Router::new()
-        .route("/v1internal:streamGenerateContent", post(
-            |axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
-             axum::Json(body): axum::Json<Value>| async move {
-                requests.lock().unwrap().push(body);
-                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"title\\\":\\\"T\\\",\\\"description\\\":\\\"D\\\"}\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
-                    .unwrap()
-            }
-        ))
-        .with_state(requests.clone());
-    let mut provider =
-        codex_mixin::provider::ProviderPreset::Agy.create("agy-title", "fixture-key");
-    provider.base_url = spawn_router(app).await;
-    provider.codex_thread_title_model = Some("gemini-3.8-flash-high".to_owned());
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: "gemini-3.8-flash-high".to_owned(),
-        ..Default::default()
-    }];
-    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
-    let gateway = spawn_gateway_with_config(GatewayConfig {
-        providers: vec![provider],
-        ..test_config("http://127.0.0.1:1".to_owned())
-    })
-    .await;
-    let response = reqwest::Client::new()
-        .post(format!("{gateway}/v1/responses"))
-        .bearer_auth("gateway-key")
-        .header(
-            "x-codex-turn-metadata",
-            r#"{"thread_source":"thread_title"}"#,
-        )
-        .json(&json!({
-            "model": "gemini-3.8-flash-high-agy-title",
-            "stream": true,
-            "instructions": "CLIENT-INSTRUCTIONS-MARKER",
-            "input": [
-                {"type": "message", "role": "developer", "content": "CLIENT-DEVELOPER-MARKER"},
-                {"type": "message", "role": "user", "content": "summarize the thread"}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    let output = response.text().await.unwrap();
-    assert!(output.contains("response.completed"), "{output}");
-
-    let reqs = requests.lock().unwrap();
-    assert_eq!(reqs.len(), 1);
-    let request = &reqs[0]["request"];
-    let parts = request["systemInstruction"]["parts"]
-        .as_array()
-        .expect("systemInstruction must be an array of parts");
-    assert_eq!(
-        parts.len(),
-        1,
-        "the packaged prompt alone owns the system block: {}",
-        reqs[0]
-    );
-    let prompt = parts[0]["text"].as_str().unwrap_or_default();
-    assert!(
-        prompt.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI assistant"),
-        "{prompt}"
-    );
-    // Mixin's own instruction survives as an appended message, which extends the
-    // upstream prefix instead of rewriting the system block every round.
-    let contents = request["contents"].as_array().expect("contents");
-    let wire_message = contents
-        .iter()
-        .flat_map(|content| content["parts"].as_array().into_iter().flatten())
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        wire_message.contains("For this metadata task"),
-        "{wire_message}"
-    );
-    assert!(
-        wire_message.contains("Follow this JSON schema"),
-        "{wire_message}"
-    );
-    let wire = reqs[0].to_string();
-    assert!(!wire.contains("CLIENT-INSTRUCTIONS-MARKER"), "{wire}");
-    assert!(!wire.contains("CLIENT-DEVELOPER-MARKER"), "{wire}");
-}
-
-#[tokio::test]
-async fn agy_keeps_the_wire_system_block_stable_across_rounds() {
-    // An upstream prompt cache only survives while the prefix is byte
-    // identical. The context engine injects a per-round <context_state> note,
-    // so nothing that changes between rounds may reach systemInstruction; the
-    // note has to extend the appended messages instead.
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let app = Router::new()
-        .route("/v1internal:streamGenerateContent", post(
-            |axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
-             axum::Json(body): axum::Json<Value>| async move {
-                requests.lock().unwrap().push(body);
-                Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))
-                    .unwrap()
-            }
-        ))
-        .with_state(requests.clone());
-    let mut provider =
-        codex_mixin::provider::ProviderPreset::Agy.create("agy-cache", "fixture-key");
-    provider.base_url = spawn_router(app).await;
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: "gemini-3.8-flash-high".to_owned(),
-        ..Default::default()
-    }];
-    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
-    let context = codex_mixin::config::ContextSettings {
-        enabled: true,
-        context_window_tokens: Some(1_000_000),
-        ..Default::default()
-    };
-    let gateway = spawn_gateway_with_config(GatewayConfig {
-        providers: vec![provider],
-        context,
-        ..test_config("http://127.0.0.1:1".to_owned())
-    })
-    .await;
-    let client = reqwest::Client::new();
-    let mut input = vec![json!({"type": "message", "role": "user", "content": "first turn"})];
-    for round in 0..2 {
-        let response = client
-            .post(format!("{gateway}/v1/responses"))
-            .bearer_auth("gateway-key")
-            .header("thread-id", "cache-thread")
-            .json(&json!({
-                "model": "gemini-3.8-flash-high-agy-cache",
-                "stream": true,
-                // The client prompt differs every round; it must not reach the wire.
-                "instructions": format!("CLIENT-INSTRUCTIONS-{round}"),
-                "input": input.clone(),
-            }))
-            .send()
-            .await
-            .unwrap();
-        let output = response.text().await.unwrap();
-        assert!(output.contains("response.completed"), "{output}");
-        input.push(json!({"type": "message", "role": "assistant", "content": "ok"}));
-        input.push(json!({"type": "message", "role": "user", "content": format!("turn {round}")}));
-    }
-
-    let reqs = requests.lock().unwrap();
-    assert_eq!(reqs.len(), 2, "two rounds must reach the provider");
-    let system_text = |request: &Value| -> String {
-        let parts = request["request"]["systemInstruction"]["parts"]
-            .as_array()
-            .cloned()
-            .expect("systemInstruction must be an array of parts");
-        assert_eq!(
-            parts.len(),
-            1,
-            "Mixin's per-round notes must stay out of the system block: {request}"
-        );
-        parts[0]["text"].as_str().unwrap_or_default().to_owned()
-    };
-    let first = system_text(&reqs[0]);
-    let second = system_text(&reqs[1]);
-    assert!(
-        first.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI assistant"),
-        "{first}"
-    );
-    assert_eq!(
-        first, second,
-        "a system block that changes between rounds voids the upstream cache"
-    );
-    let contents = |request: &Value| -> String {
-        request["request"]["contents"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let second_contents = contents(&reqs[1]);
-    assert!(
-        second_contents.contains("current view:"),
-        "the context note rides with the messages: {second_contents}"
-    );
-    assert!(
-        contents(&reqs[0]).len() < second_contents.len(),
-        "the message region must only grow between rounds"
-    );
-    let wire = reqs[1].to_string();
-    assert!(!wire.contains("CLIENT-INSTRUCTIONS-"), "{wire}");
 }
 
 #[tokio::test]

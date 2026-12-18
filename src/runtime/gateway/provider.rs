@@ -326,10 +326,9 @@ pub(crate) async fn stream_provider_response(
         body["tool_choice"] = json!("none");
         body["parallel_tool_calls"] = json!(false);
     }
-    // The provider may replace the client system prompt; do it after every
-    // internal instruction above has been marked, and before the protocol
-    // conversion so all wire protocols share the decision.
-    super::system_prompt::apply(body, wire_policy.system_prompt);
+    // Fold Mixin's own instructions in after every internal instruction above
+    // has been marked, and before the protocol conversion.
+    super::system_prompt::apply(body);
     let session_id = routing
         .map(|routing| routing.session_id.as_str())
         .unwrap_or("default");
@@ -1159,17 +1158,15 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         .pointer("/reasoning/effort")
         .and_then(Value::as_str)
         .filter(|_| advertised_thinking != Some(false));
-    let resume =
-        wire_policy.resume_conversation && !needs_gemini_http(&converted.request, body, effort);
-    if wire_policy.resume_conversation && !resume {
-        tracing::debug!(
-            provider_id = provider.id(),
-            "using Gemini HTTP for CLI-incompatible request options"
-        );
-    }
-    let request = build_gemini_payload(provider, upstream_model_id, converted.request, resume);
+    let cli_transport = wire_policy.resume_conversation;
+    let request = if cli_transport {
+        validate_agy_cli_request(body, &converted.request)?;
+        converted.request
+    } else {
+        build_gemini_payload(provider, upstream_model_id, converted.request, false)
+    };
     let started_at = Instant::now();
-    let transport = if resume {
+    let transport = if cli_transport {
         super::warmup::AgyWarmupTransport::Cli
     } else {
         super::warmup::AgyWarmupTransport::Http
@@ -1198,10 +1195,16 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         &usage_client(headers, &executor.config.gateway_client_keys),
         CacheShape::from_gemini(request.get("request").unwrap_or(&request)),
     );
-    let upstream = if resume {
+    let upstream = if cli_transport {
         executor
             .upstream
-            .send_resumed_gemini(provider, upstream_model_id, request, effort)
+            .send_resumed_gemini(
+                provider,
+                upstream_model_id,
+                request,
+                effort,
+                routing.map(|routing| routing.session_id.as_str()),
+            )
             .await?
     } else {
         executor
@@ -1228,40 +1231,37 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
     Ok(executor.warmup.track_real_stream(response, real_request))
 }
 
-fn needs_gemini_http(request: &Value, body: &Value, effort: Option<&str>) -> bool {
-    // Preserve Gemini request options that the resumed CLI cannot enforce.
-    body.get("max_output_tokens").is_some()
-        || matches!(effort, Some("none" | "off"))
-        || request["generationConfig"]
-            .get("responseMimeType")
-            .is_some()
-        || body
-            .get("__mixin_gemini_generation_config")
-            .and_then(Value::as_object)
-            .is_some_and(|fields| !fields.is_empty())
-        || ["temperature", "top_p", "top_k"]
-            .iter()
-            .any(|key| body.get(key).is_some())
-        || request["contents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|content| content["parts"].as_array())
-            .flatten()
-            .any(|part| {
-                // CLI resume reads text only, including inside tool results.
-                part.get("inlineData").is_some()
-                    || part.get("fileData").is_some()
-                    || part["functionResponse"]["parts"]
-                        .as_array()
-                        .is_some_and(|parts| !parts.is_empty())
-            })
-        || request["tools"].as_array().is_some_and(|tools| {
-            tools.iter().any(|tool| tool.get("googleSearch").is_some())
-                && !tools
-                    .iter()
-                    .any(|tool| tool.get("functionDeclarations").is_some())
-        })
+/// Generation options the personal Antigravity CLI decides itself. The CLI
+/// has no switch for them, so reject them instead of dropping them silently.
+fn validate_agy_cli_request(body: &Value, converted: &Value) -> Result<(), GatewayError> {
+    let mut unsupported = Vec::new();
+    for key in ["max_output_tokens", "temperature", "top_p", "top_k"] {
+        if body.get(key).is_some() {
+            unsupported.push(key);
+        }
+    }
+    if converted["generationConfig"]
+        .get("responseMimeType")
+        .is_some()
+    {
+        unsupported.push("responseMimeType");
+    }
+    if let Some(config) = body
+        .get("__mixin_gemini_generation_config")
+        .and_then(Value::as_object)
+        && config
+            .keys()
+            .any(|key| !matches!(key.as_str(), "thinkingConfig" | "candidateCount"))
+    {
+        unsupported.push("generationConfig");
+    }
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayError::BadRequest(format!(
+        "the personal Antigravity CLI chooses its own generation options; unsupported: {}",
+        unsupported.join(", ")
+    )))
 }
 
 fn response_metadata_request(body: &Value, downstream_model: &str) -> Value {

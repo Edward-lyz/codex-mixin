@@ -78,6 +78,7 @@ pub(crate) struct UpstreamAccess {
     responses_websockets: Arc<tokio::sync::Mutex<responses_websocket::ResponsesWebSockets>>,
     proxy_selection: crate::platform::proxy::ProxySelection,
     claude_code: Arc<claude_code::ClaudeCodeSessions>,
+    agy: Arc<agy::AgySessions>,
     agy_workers: Arc<tokio::sync::Semaphore>,
     plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
 }
@@ -145,6 +146,7 @@ impl UpstreamAccess {
             responses_websockets: Arc::default(),
             proxy_selection,
             claude_code: Arc::default(),
+            agy: Arc::default(),
             agy_workers: Arc::new(tokio::sync::Semaphore::new(agy::MAX_WORKERS)),
             plugins,
         })
@@ -178,6 +180,18 @@ impl UpstreamAccess {
             } else {
                 Arc::new(old.claude_code.without_idle_sessions())
             };
+        fn agy_owners(config: &GatewayConfig) -> impl Iterator<Item = impl PartialEq + '_> {
+            config
+                .providers
+                .iter()
+                .filter(|p| p.enabled && p.preset_id.as_deref() == Some("agy"))
+                .map(|p| (&p.id, &p.auth, &p.oauth, &p.discovered_credential))
+        }
+        self.agy = if agy_owners(&self.config).eq(agy_owners(&old.config)) {
+            old.agy.clone()
+        } else {
+            Arc::new(old.agy.without_idle_sessions())
+        };
         // Idle Responses sockets already key endpoint, provider, auth, account,
         // client headers and session. A changed connection policy must reconnect.
         if self.config.official_ech_proxy == old.config.official_ech_proxy
@@ -481,14 +495,6 @@ impl UpstreamAccess {
         .await
     }
 
-    pub(crate) async fn agy_native_project(
-        &self,
-        provider: &ProviderRuntime,
-        headers: &reqwest::header::HeaderMap,
-    ) -> anyhow::Result<String> {
-        crate::provider::agy::project_id(&self.client, provider, headers).await
-    }
-
     pub(crate) async fn official_account_headers(
         &self,
         provider: &ProviderRuntime,
@@ -532,22 +538,6 @@ impl UpstreamAccess {
             headers.insert("chatgpt-account-id", account_id);
         }
         Ok(Some(headers))
-    }
-
-    pub(crate) async fn agy_native_headers(
-        &self,
-        provider: &ProviderRuntime,
-    ) -> anyhow::Result<Option<reqwest::header::HeaderMap>> {
-        if provider.definition().preset_id.as_deref() == Some("agy")
-            && provider.definition().auth.api_key.trim().is_empty()
-        {
-            crate::provider::agy::require_native_account(provider.definition())?;
-            crate::provider::auth::agy::get_agy_headers(provider.definition())
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
-        }
     }
 
     pub(crate) async fn request(

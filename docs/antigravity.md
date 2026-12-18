@@ -9,51 +9,47 @@ own credentials and its model slugs end in its provider ID.
 
 Install the official `agy` CLI on the machine running the gateway. The gateway
 looks for it on `PATH` and in standard user and system executable directories.
-The conversation store and headless stream were verified with AGY CLI 1.5.20.
+The terminal UI transport and conversation store were verified with AGY CLI 1.6.0.
 [Antigravity CLI installation](https://antigravity.google/docs/install/)
 
-For personal OAuth text requests, Mixin writes prior messages, client tool
-calls and their results to a private temporary AGY conversation database. It
-starts `agy --resume` with its ID and sends the latest user input over stdin.
-The gateway translates AGY's streamed text, token counts and tool calls to the
-client's API format. The client executes its own tools and sends their results
-in the next request.
-[Antigravity CLI headless mode](https://antigravity.google/docs/cli/headless/)
+Each provider account gets an isolated HOME under Mixin's profile directory that
+holds the CLI login file, settings, onboarding state and one workspace per
+instructions text. The client's system instructions are scrubbed (framework
+names replaced, wrapper blocks removed) and written to the workspace's
+`AGENTS.md` (plus `GEMINI.md` for overflow); the CLI loads them as its user
+rules and builds the rest of the request itself: native system prompt, tools,
+labels, session id and generation config. Mixin never sends a model HTTP request
+for this provider.
 
-## System prompt
+Every client thread keeps one resident terminal UI process (`agy --resume
+<cascade>`), driven through a PTY with a fixed terminal size and the account's
+environment. The gateway writes the client's normalized history into the CLI's
+SQLite conversation store, submits the latest user input through the terminal,
+and polls the store for planner rows. Text deltas, function calls, token usage
+and finish reason are translated to the client's API format. The client's tools
+are exposed to the model through a loopback MCP server whose tool names and
+descriptions are neutral; the CLI prefixes them with `mcp_devtools_`. When the
+model calls a client tool the response ends with that function call, the process
+stays parked inside the MCP request, and the next client request's tool result
+answers it so the same process continues. Idle processes are reused per thread
+and reaped after 20 minutes or when more than four are idle.
 
-Every request sent to the AGY provider drops the client's system prompt and
-carries the Antigravity agent prompt instead, on both the resume and the Gemini
-HTTP path and for personal OAuth accounts as well as explicit keys. The
-snapshot lives in `src/core/provider/agy/prompts/agent.txt` and is attached
-through the provider adapter's wire policy, so no client instructions reach the
-model and the conversation database records the replaced text. Refresh the
-snapshot when the CLI prompt changes; both transports pick it up. The file is
-trimmed to the sections that hold for any client, so the model is never pointed
-at Antigravity-only facilities (artifacts, subagents, slash commands, skills,
-per-machine MCP servers) that the gateway does not provision.
+The gateway runs up to four AGY CLI turns at a time and allows three minutes
+per turn. A changed toolset, instructions, model or history starts a new
+conversation. A thread's conversation database is removed when its process is
+stopped.
 
-Mixin's own instructions still reach the model: thread-title requests, context
-management guidance and fusion analysis ride with the request instead of being
-discarded, and the CLI's tool bridge paragraph is appended to the conversation
-database as before. Only the packaged prompt may occupy the system block,
-because an upstream prompt cache survives only while that block stays byte
-identical and Mixin's per-round notes change every turn; the notes therefore
-extend the appended messages, where a longer conversation still reuses the
-cached prefix. Token counting for the native Gemini endpoint counts the packaged
-prompt, not the client's replaced instructions.
+## Request parameters
 
-Each turn has a separate profile and workspace. Mixin passes the selected
-account's short-lived access token to the CLI, keeps refresh credentials in
-its OAuth store, and cleans up the profile after the CLI exits. The gateway
-runs up to four AGY CLI turns at a time and allows up to three minutes per turn.
-
-Explicit keys use Gemini HTTP. Personal requests also use Gemini HTTP for
-image or file inputs, standalone Google Search, explicit token caps or sampling
-settings, structured output, explicit `none` or `off` reasoning, and native
-Gemini generation settings. This path preserves the requested settings and
-search citations. Messages API calls carry a required `max_tokens` and use the
-HTTP path.
+The CLI chooses `generationConfig`; requests that ask for explicit
+`max_output_tokens`, `temperature`, `top_p`, `top_k`, structured output
+(`responseMimeType`), `none`/`off` reasoning or images/file inputs fail with a
+clear 400 instead of being silently dropped. `reasoning.effort` maps to the
+CLI's effort selection: a suffixed model id and a matching effort are passed as
+the model alone, a different effort uses the base model plus `--effort` only
+when the catalogue has that variant. Standalone Google Search requests use the
+CLI's native search tool. Explicit provider API keys are not supported for this
+personal provider; they fail with an explicit error.
 
 ## Models and refresh
 
@@ -113,12 +109,12 @@ that provider from the catalog and disables routes that reference its models.
 
 ## Network
 
-Login, token refresh, model discovery, catalog, quota and Gemini HTTP requests use the proxy
+Login, token refresh, model discovery, catalog, quota and non-AGY Gemini HTTP requests use the proxy
 order: environment variable for the scheme, `ALL_PROXY`, the operating system's
 static proxy (macOS and Windows), then direct. Loopback addresses never use the
 system proxy. PAC/WPAD scripts and system SOCKS proxies are not supported, and a
-system proxy change takes effect after the gateway restarts. The CLI uses its
-own network stack for resumed turns.
+system proxy change takes effect after the gateway restarts. The AGY CLI uses its
+own network stack for model turns.
 
 Browser login uses PKCE, a random state and a loopback callback. It defaults
 to 120 seconds and supports `--oauth-timeout-seconds` (1–300). Cancel in the
@@ -136,9 +132,11 @@ stable account identifier. Explicit-key probe caches include the key fingerprint
 
 ## Search
 
-For Gemini models, standalone Responses `web_search` and `web_search_preview`
-requests use Gemini HTTP `googleSearch`. Requests with both search and client
-functions use the client functions. Grounding sources become Responses URL
+For the personal AGY provider, web search runs through the CLI's native search
+tool. For the other Gemini-protocol providers, standalone Responses
+`web_search` and `web_search_preview` requests use Gemini HTTP
+`googleSearch`; requests with both search and client functions use the client
+functions. Grounding sources become Responses URL
 citation annotations and completed
 `web_search_call` output. UTF-8 grounding byte offsets become character offsets.
 Unsupported search options fail explicitly rather than silently losing filters.
@@ -149,10 +147,14 @@ a successful HTTP status alone is inconclusive.
 
 ## Validation
 
-`cargo test --locked --test agy_dynamic` covers configuration compatibility,
-dynamic additions/removals, metadata updates, explicit-key discovery, CLI quota
-rows and preservation after refresh failure. `cargo test --locked --test
-gemini_regressions` covers search translation and grounding citations.
+`cargo test --locked --test agy_resume` covers the terminal UI transport:
+history injection, rule scrubbing, resident process reuse, the client tool
+bridge, incremental streaming, conversation rebuilds and explicit rejection of
+unsupported generation options. `cargo test --locked --test agy_dynamic` covers
+configuration compatibility, dynamic additions/removals, metadata updates,
+explicit-key discovery, CLI quota rows and preservation after refresh failure.
+`cargo test --locked --test gemini_regressions` covers search translation and
+grounding citations for the HTTP Gemini path.
 
 The ignored `live_agy_account_reports` test directly queries read-only HTTP
 endpoints with saved OAuth credentials. It is opt-in and does not establish

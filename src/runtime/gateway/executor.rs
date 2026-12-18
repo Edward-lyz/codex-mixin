@@ -23,7 +23,7 @@ use crate::protocol::ResponseStream;
 use crate::protocol::sse::{
     SseDecoder, encode_event, encode_raw_event, event_contains_response_metadata,
 };
-use crate::provider::{ProviderRegistry, ProviderRuntime, SystemPromptPolicy};
+use crate::provider::{ProviderRegistry, ProviderRuntime};
 use crate::upstream::UpstreamAccess;
 use crate::web_search::WebSearchCapabilities;
 
@@ -396,22 +396,6 @@ impl GatewayExecutor {
         self.providers
             .resolve_native_model(model)
             .ok_or_else(|| GatewayError::BadRequest(format!("model is not routable: {model}")))
-    }
-
-    /// System prompt the routed provider sends instead of the client's, when
-    /// its policy replaces it. Used by estimates that must count what actually
-    /// leaves the gateway.
-    pub(crate) fn provider_system_prompt(&self, model: &str) -> Option<&'static str> {
-        let resolved = self.providers.resolve_native_model(model)?;
-        match resolved
-            .provider
-            .endpoint_for_model(resolved.upstream_model_id)
-            .policy
-            .system_prompt
-        {
-            crate::provider::SystemPromptPolicy::Replace(prompt) => Some(prompt),
-            crate::provider::SystemPromptPolicy::Passthrough => None,
-        }
     }
 
     pub(crate) fn web_search_enabled_for_custom_request(&self, body: &serde_json::Value) -> bool {
@@ -1039,7 +1023,7 @@ fn is_opaque_policy_field(key: &str, value: &serde_json::Value) -> bool {
 /// bookkeeping off the wire, where the upstream rejects it as an unknown
 /// parameter.
 fn restore_official_body(mut body: serde_json::Value) -> serde_json::Value {
-    super::system_prompt::apply(&mut body, SystemPromptPolicy::Passthrough);
+    super::system_prompt::apply(&mut body);
     body
 }
 

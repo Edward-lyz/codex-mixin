@@ -12,14 +12,19 @@ use portable_pty::{ChildKiller, CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 
 pub struct InteractiveChild {
-    stopped: Arc<AtomicBool>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    pub(super) stopped: Arc<AtomicBool>,
+    pub(super) killer: Box<dyn ChildKiller + Send + Sync>,
+    /// Driver thread; joined on drop so the process and its PTY end first.
+    pub(super) driver: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for InteractiveChild {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         let _ = self.killer.kill();
+        if let Some(driver) = self.driver.take() {
+            let _ = driver.join();
+        }
     }
 }
 
@@ -172,7 +177,7 @@ pub fn spawn(
     let stop = stopped.clone();
     let (input, mut incoming) = tokio::sync::mpsc::channel::<Vec<Value>>(8);
     let (sender, events) = tokio::sync::mpsc::channel(512);
-    std::thread::spawn(move || {
+    let driver = std::thread::spawn(move || {
         // These owners must outlive the terminal and its streaming files.
         let _master = pair.master;
         let result = (|| -> anyhow::Result<()> {
@@ -354,7 +359,15 @@ pub fn spawn(
                 .try_send(json!({"type":"result", "is_error":true, "result":error.to_string()}));
         }
     });
-    Ok((InteractiveChild { stopped, killer }, input, events))
+    Ok((
+        InteractiveChild {
+            stopped,
+            killer,
+            driver: Some(driver),
+        },
+        input,
+        events,
+    ))
 }
 
 /// Wait for the terminal to acknowledge each piece before submitting the turn.

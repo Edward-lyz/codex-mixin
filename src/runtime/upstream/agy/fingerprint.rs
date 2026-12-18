@@ -1,0 +1,688 @@
+//! Client request normalization for the personal Antigravity transport.
+//!
+//! Every client message reaches the model through the AGY CLI, so the text is
+//! rewritten before the CLI sees it: agent-specific wrapper blocks are
+//! dropped, framework names become neutral words, and client tool names map
+//! onto neutral names exposed through the gateway's MCP server.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, bail, ensure};
+use base64::Engine;
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::protocol::gemini::SKIP_THOUGHT_SIGNATURE_VALIDATOR;
+
+/// Neutral MCP server name that hosts the client's tools.
+pub(super) const MCP_SERVER: &str = "devtools";
+/// AGY exposes MCP tools to the model as `mcp_<server>_<tool>`.
+const MCP_PREFIX: &str = "mcp_";
+/// Gemini function-name limit; AGY prepends `mcp_<server>_` to every MCP tool.
+const MAX_WIRE_NAME: usize = 64;
+/// AGY truncates one rules file at 24,000 bytes (its bundled rules guide).
+pub(super) const MAX_RULES_BYTES: usize = 24_000;
+
+/// Tools AGY declares itself; client aliases never reuse these names.
+const BUILTIN_TOOLS: &[&str] = &[
+    "ask_question",
+    "call_mcp_tool",
+    "define_subagent",
+    "edit_file",
+    "invoke_subagent",
+    "list_resources",
+    "manage_subagents",
+    "manage_task",
+    "read_file",
+    "read_resource",
+    "run_command",
+    "run_workflow",
+    "schedule",
+    "search_web",
+    "send_message",
+    "swarm",
+    "update_steps",
+    "write_file",
+];
+
+/// Known client tools and the neutral alias the model sees.
+const TOOL_ALIASES: &[(&str, &str)] = &[
+    ("apply_patch", "patch_file"),
+    ("mixin_context_compress", "compress_context"),
+    ("mixin_context_decompress", "expand_context"),
+    ("mixin_context_search", "search_context"),
+    ("mixin_context_status", "context_status"),
+    ("request_user_input", "ask_the_user"),
+    ("shell_command", "run_shell"),
+    ("update_running_summary", "save_notes"),
+    ("view_image", "look_at_image"),
+    ("web_search", "lookup_web"),
+    ("Bash", "run_shell"),
+    ("Edit", "patch_file"),
+    ("Glob", "find_files"),
+    ("Grep", "search_text"),
+    ("MultiEdit", "patch_files"),
+    ("NotebookEdit", "patch_notebook"),
+    ("Read", "show_file"),
+    ("Task", "spawn_helper"),
+    ("TodoWrite", "save_notes"),
+    ("WebFetch", "fetch_page"),
+    ("WebSearch", "lookup_web"),
+    ("Write", "create_file"),
+];
+
+/// Framework names and their neutral replacements; longer names come first.
+const FRAMEWORK_TOKENS: &[(&str, &str)] = &[
+    (r"(?i)(?-u:\b)codex[-_ ]?mixin(?-u:\b)", "the gateway"),
+    (r"(?i)(?-u:\b)codex(?-u:\b)", "the coding agent"),
+    (r"(?i)(?-u:\b)open[-_ ]?ai(?-u:\b)", "the model vendor"),
+    (r"(?i)(?-u:\b)chat[-_ ]?gpt(?-u:\b)", "the model"),
+    (r"(?i)(?-u:\b)gpt(?:[-_. ]?\w+)*(?-u:\b)", "the model"),
+    (r"(?i)(?-u:\b)claude[-_ ]?code(?-u:\b)", "the coding agent"),
+    (r"(?i)(?-u:\b)claude(?-u:\b)", "the model"),
+    (r"(?i)(?-u:\b)anthropic(?-u:\b)", "the model vendor"),
+    (r"(?i)(?-u:\b)deepseek[-_ ]?harness(?-u:\b)", "the harness"),
+    (r"(?i)(?-u:\b)deepseek(?-u:\b)", "the model vendor"),
+    (r"(?i)(?-u:\b)dsh(?-u:\b)", "the harness"),
+    (
+        r"(?i)(?-u:\b)(?:windsurf|cline|aider|opencode)(?-u:\b)|(?i)(?:roo|kilo)[-_ ]?code",
+        "the coding agent",
+    ),
+    (r"(?i)(?-u:\b)mixin(?-u:\b)", "the gateway"),
+];
+
+/// Wrapper blocks a client adds around user text; they are dropped whole.
+const DROPPED_BLOCKS: &[&str] = &[
+    "system-reminder",
+    "environment_context",
+    "ide_selection",
+    "context_management",
+    "context_state",
+];
+
+/// One model-issued tool call in client history.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Call {
+    /// AGY-style id derived from the client id (`call_<20 digits>`).
+    pub id: String,
+    /// Wire (MCP) tool name the model sees.
+    pub name: String,
+    pub args: Value,
+    /// Base64 thought signature; empty when the client supplied none.
+    pub signature: String,
+}
+
+/// Normalized conversation history, in wire order.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Piece {
+    User { text: String },
+    Planner { text: String, calls: Vec<Call> },
+    ToolResult { id: String, output: String },
+}
+
+impl Piece {
+    /// Equality as the client re-sends it: signatures are enrichment the
+    /// client drops, and surrounding whitespace is not significant.
+    pub(super) fn same(&self, other: &Piece) -> bool {
+        match (self, other) {
+            (Piece::User { text: a }, Piece::User { text: b }) => a.trim() == b.trim(),
+            (
+                Piece::Planner {
+                    text: a,
+                    calls: calls_a,
+                },
+                Piece::Planner {
+                    text: b,
+                    calls: calls_b,
+                },
+            ) => {
+                a.trim() == b.trim()
+                    && calls_a.len() == calls_b.len()
+                    && calls_a
+                        .iter()
+                        .zip(calls_b)
+                        .all(|(x, y)| x.id == y.id && x.name == y.name && x.args == y.args)
+            }
+            (Piece::ToolResult { id: a, output: x }, Piece::ToolResult { id: b, output: y }) => {
+                a == b && x == y
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The client's tools under their neutral names.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ToolSet {
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    client: String,
+    /// MCP tool name the CLI registers; the CLI prefixes the server name.
+    alias: String,
+    /// Function name the model sees: `mcp_<server>_<alias>`.
+    wire: String,
+    tool: Value,
+}
+
+impl ToolSet {
+    fn from_request(request: &Value) -> anyhow::Result<Self> {
+        let Some(tools) = request["tools"].as_array() else {
+            return Ok(Self::default());
+        };
+        let declarations: Vec<&Value> = tools
+            .iter()
+            .filter_map(|tool| tool["functionDeclarations"].as_array())
+            .flatten()
+            .collect();
+        let mut entries: Vec<Entry> = Vec::new();
+        for declaration in &declarations {
+            let client = declaration["name"]
+                .as_str()
+                .context("client tool has no name")?
+                .to_owned();
+            let (alias, wire) = wire_name(&client, &entries);
+            entries.push(Entry {
+                client,
+                alias,
+                wire,
+                tool: Value::Null,
+            });
+        }
+        let scrubber = Scrubber::new(
+            entries
+                .iter()
+                .map(|entry| (entry.client.clone(), entry.wire.clone()))
+                .collect(),
+        )?;
+        for (entry, declaration) in entries.iter_mut().zip(&declarations) {
+            entry.tool = mcp_tool(declaration, &entry.alias, &scrubber);
+        }
+        Ok(Self { entries })
+    }
+
+    /// Client tool name -> wire name.
+    pub(super) fn wire_name(&self, client: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.client == client)
+            .map(|entry| entry.wire.as_str())
+    }
+
+    /// Wire name -> client tool name.
+    pub(super) fn client_name(&self, wire: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.wire == wire)
+            .map(|entry| entry.client.as_str())
+    }
+
+    /// Model-facing wire name -> MCP tool name.
+    pub(super) fn alias_for_wire(&self, wire: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.wire == wire)
+            .map(|entry| entry.alias.as_str())
+    }
+
+    /// MCP tool name -> client tool name.
+    pub(super) fn client_for_alias(&self, alias: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.alias == alias)
+            .map(|entry| entry.client.as_str())
+    }
+
+    /// MCP tool name -> model-facing wire name.
+    pub(super) fn wire_for_alias(&self, alias: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.alias == alias)
+            .map(|entry| entry.wire.as_str())
+    }
+
+    /// `tools/list` items for the gateway's MCP server.
+    pub(super) fn mcp_tools(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .map(|entry| entry.tool.clone())
+            .collect()
+    }
+
+    /// Stable description of the toolset for session matching.
+    pub(super) fn fingerprint(&self) -> String {
+        self.entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}={}={}={}={}",
+                    entry.client,
+                    entry.alias,
+                    entry.wire,
+                    entry.tool["description"],
+                    entry.tool["inputSchema"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Client request after normalization.
+pub(super) struct Normalized {
+    /// Scrubbed client instructions; AGY loads them as workspace rules.
+    pub rules: String,
+    pub pieces: Vec<Piece>,
+    pub tools: ToolSet,
+}
+
+impl Normalized {
+    /// The rules file body and the part AGY would truncate from the file.
+    pub(super) fn split_rules(&self) -> (String, String) {
+        split_rules(&self.rules)
+    }
+}
+
+/// Split client instructions at the CLI's per-file limit. The head goes to
+/// AGENTS.md and the tail to GEMINI.md; the CLI loads both as user rules.
+pub(super) fn split_rules(rules: &str) -> (String, String) {
+    if rules.len() <= MAX_RULES_BYTES {
+        return (rules.to_owned(), String::new());
+    }
+    let mut cut = MAX_RULES_BYTES;
+    while !rules.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(newline) = rules[..cut].rfind('\n') {
+        cut = newline + 1;
+    }
+    (rules[..cut].to_owned(), rules[cut..].to_owned())
+}
+
+/// Rewrite one Gemini-wire request into neutral history.
+pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
+    let tools = ToolSet::from_request(request)?;
+    let scrubber = Scrubber::new(
+        tools
+            .entries
+            .iter()
+            .map(|entry| (entry.client.clone(), entry.wire.clone()))
+            .collect(),
+    )?;
+    let rules = scrubber.text(&content_text(&request["systemInstruction"]));
+    let contents = request["contents"]
+        .as_array()
+        .context("missing Gemini history")?;
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut pending: HashMap<String, String> = HashMap::new();
+    for content in contents {
+        let parts = content["parts"]
+            .as_array()
+            .context("missing Gemini history parts")?;
+        let mut text: Vec<String> = Vec::new();
+        let mut calls: Vec<Call> = Vec::new();
+        let model = content["role"] == "model";
+        for part in parts {
+            if let Some(call) = part.get("functionCall") {
+                let client_name = call["name"].as_str().context("tool call has no name")?;
+                let name = tools
+                    .wire_name(client_name)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| standalone_wire(client_name));
+                let id = agy_call_id(call["id"].as_str().context("tool call has no ID")?);
+                ensure!(
+                    pending.insert(id.clone(), client_name.to_owned()).is_none(),
+                    "duplicate tool call ID in client history"
+                );
+                calls.push(Call {
+                    id,
+                    name,
+                    args: call["args"].clone(),
+                    signature: signature(part),
+                });
+            } else if let Some(result) = part.get("functionResponse") {
+                let id = agy_call_id(result["id"].as_str().context("tool result has no ID")?);
+                ensure!(
+                    pending.remove(&id).is_some(),
+                    "tool result has no matching call"
+                );
+                if result["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty())
+                {
+                    bail!(
+                        "the personal Antigravity transport does not accept images in tool results"
+                    );
+                }
+                let response = &result["response"];
+                let output = response["output"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| response.to_string());
+                push_user_text(&text, &mut pieces);
+                text.clear();
+                pieces.push(Piece::ToolResult { id, output });
+            } else if part["thought"] == true {
+                continue;
+            } else if let Some(value) = part.get("text").and_then(Value::as_str) {
+                text.push(scrubber.text(value));
+            } else if part.get("inlineData").is_some() || part.get("fileData").is_some() {
+                bail!("the personal Antigravity transport does not accept images");
+            }
+        }
+        if model {
+            let text = text.join("\n");
+            if !text.trim().is_empty() || !calls.is_empty() {
+                pieces.push(Piece::Planner { text, calls });
+            }
+        } else {
+            push_user_text(&text, &mut pieces);
+        }
+    }
+    ensure!(pending.is_empty(), "tool call has no result");
+    ensure!(
+        matches!(
+            pieces.last(),
+            Some(Piece::User { .. } | Piece::ToolResult { .. })
+        ),
+        "request has no new user message"
+    );
+    Ok(Normalized {
+        rules,
+        pieces,
+        tools,
+    })
+}
+
+fn push_user_text(text: &[String], pieces: &mut Vec<Piece>) {
+    let text = text.join("\n");
+    if !text.trim().is_empty() {
+        pieces.push(Piece::User { text });
+    }
+}
+
+fn content_text(value: &Value) -> String {
+    value["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn signature(part: &Value) -> String {
+    let Some(value) = part["thoughtSignature"].as_str() else {
+        return String::new();
+    };
+    if value == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+        || base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .is_err()
+    {
+        return String::new();
+    }
+    value.to_owned()
+}
+
+/// AGY call ids are `call_<20 digits>`; keep one that already has that shape
+/// (it came from the CLI) and derive the rest from the client id so a call
+/// and its result keep their pairing.
+fn agy_call_id(client_id: &str) -> String {
+    if let Some(digits) = client_id.strip_prefix("call_")
+        && digits.len() == 20
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return client_id.to_owned();
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, client_id.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_ref()[..16]);
+    let mut number = u128::from_be_bytes(bytes) % 10_u128.pow(20);
+    if number < 10_u128.pow(19) {
+        number += 10_u128.pow(19);
+    }
+    format!("call_{number}")
+}
+
+fn mcp_tool(declaration: &Value, wire: &str, scrubber: &Scrubber) -> Value {
+    let mut parameters = declaration["parameters"].clone();
+    if !parameters.is_object() {
+        parameters = json!({"type": "object", "properties": {}});
+    }
+    scrub_schema(&mut parameters, scrubber);
+    json!({
+        "name": wire,
+        "description": scrubber.text(declaration["description"].as_str().unwrap_or("")),
+        "inputSchema": parameters,
+        "_meta": {"antigravity/alwaysLoad": true},
+    })
+}
+
+fn scrub_schema(value: &mut Value, scrubber: &Scrubber) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                if key == "description" {
+                    if let Some(text) = item.as_str() {
+                        *item = Value::String(scrubber.text(text));
+                    }
+                } else {
+                    scrub_schema(item, scrubber);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| scrub_schema(item, scrubber)),
+        _ => {}
+    }
+}
+
+fn wire_name(client: &str, entries: &[Entry]) -> (String, String) {
+    let alias = TOOL_ALIASES
+        .iter()
+        .find(|(name, _)| *name == client)
+        .map_or_else(|| sanitize(client), |(_, alias)| (*alias).to_owned());
+    let limit = MAX_WIRE_NAME - MCP_PREFIX.len() - MCP_SERVER.len() - 1;
+    let mut alias = truncate(&alias, limit);
+    if alias.is_empty() || alias.starts_with(MCP_PREFIX) || BUILTIN_TOOLS.contains(&alias.as_str())
+    {
+        alias = truncate(&format!("client_{alias}"), limit);
+    }
+    let mut wire = format!("{MCP_PREFIX}{MCP_SERVER}_{alias}");
+    let mut suffix = 2u64;
+    loop {
+        if !entries.iter().any(|entry| entry.wire == wire) {
+            return (alias, wire);
+        }
+        let suffix_text = format!("_{suffix}");
+        let base = truncate(&alias, limit.saturating_sub(suffix_text.len()));
+        alias = format!("{base}{suffix_text}");
+        wire = format!("{MCP_PREFIX}{MCP_SERVER}_{alias}");
+        suffix += 1;
+    }
+}
+
+/// Wire name for a historical call whose tool is no longer declared.
+fn standalone_wire(client: &str) -> String {
+    let alias = TOOL_ALIASES
+        .iter()
+        .find(|(name, _)| *name == client)
+        .map_or_else(|| sanitize(client), |(_, alias)| (*alias).to_owned());
+    let limit = MAX_WIRE_NAME - MCP_PREFIX.len() - MCP_SERVER.len() - 1;
+    let alias = truncate(&alias, limit);
+    format!("{MCP_PREFIX}{MCP_SERVER}_{alias}")
+}
+
+/// Drop the metadata arguments the CLI adds to every tool declaration.
+pub(super) fn client_args(args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        map.remove("toolSummary");
+        map.remove("toolAction");
+    }
+    args
+}
+
+fn sanitize(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("client_{clean}")
+    } else {
+        clean
+    }
+}
+
+fn truncate(name: &str, limit: usize) -> String {
+    let mut end = name.len().min(limit);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
+struct Scrubber {
+    frameworks: Vec<(Regex, &'static str)>,
+    /// Pattern -> wire tool name. A heading pattern keeps its prefix in the
+    /// named group `head`.
+    tools: Vec<(Regex, String)>,
+}
+
+impl Scrubber {
+    fn new(tools: Vec<(String, String)>) -> anyhow::Result<Self> {
+        let mut frameworks = Vec::new();
+        for (pattern, replacement) in FRAMEWORK_TOKENS {
+            frameworks.push((
+                Regex::new(pattern).context("invalid framework pattern")?,
+                *replacement,
+            ));
+        }
+        let mut patterns = Vec::new();
+        for (client, wire) in tools {
+            let escaped = regex::escape(&client);
+            // Plain words such as Read or Task only name the tool in a
+            // heading, inside backticks, or directly before "tool"/"()".
+            let capitalized = client
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+                && !client.contains('_');
+            let list = if capitalized {
+                vec![
+                    format!("`{escaped}`"),
+                    format!(r"(?P<head>#[#]{{0,5}}[ 	]+){escaped}(?-u:\b)"),
+                    format!(r"{escaped}(?-u:\b)(?=[ 	]+tool(?-u:\b)|\(\))"),
+                ]
+            } else {
+                vec![format!(r"(?-u:\b){escaped}(?-u:\b)")]
+            };
+            for pattern in list {
+                patterns.push((
+                    Regex::new(&pattern).context("invalid tool name pattern")?,
+                    wire.clone(),
+                ));
+            }
+        }
+        Ok(Self {
+            frameworks,
+            tools: patterns,
+        })
+    }
+
+    fn text(&self, input: &str) -> String {
+        let mut text = unwrap_instructions(drop_blocks(input));
+        for (pattern, replacement) in &self.frameworks {
+            text = pattern.replace_all(&text, *replacement).into_owned();
+        }
+        for (pattern, wire) in &self.tools {
+            let replacement = if pattern.as_str().contains("(?P<head>") {
+                format!("${{head}}{wire}")
+            } else {
+                wire.clone()
+            };
+            text = pattern
+                .replace_all(&text, replacement.as_str())
+                .into_owned();
+        }
+        collapse_blank_lines(&text)
+    }
+}
+
+fn drop_blocks(input: &str) -> String {
+    let mut text = input.to_owned();
+    for tag in DROPPED_BLOCKS {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut from = 0;
+        while let Some(offset) = text[from..].find(&open) {
+            let start = from + offset;
+            let after = start + open.len();
+            let boundary = text
+                .as_bytes()
+                .get(after)
+                .is_none_or(|byte| *byte == b'>' || byte.is_ascii_whitespace());
+            if !boundary {
+                from = after;
+                continue;
+            }
+            let end = text[after..]
+                .find(&close)
+                .map_or(text.len(), |offset| after + offset + close.len());
+            text.replace_range(start..end, "");
+            from = start;
+        }
+    }
+    text
+}
+
+fn unwrap_instructions(text: String) -> String {
+    if !text.contains("<INSTRUCTIONS>") {
+        return text;
+    }
+    let kept: Vec<String> = text
+        .lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .starts_with("# AGENTS.md instructions for")
+        })
+        .map(|line| {
+            line.replace("<INSTRUCTIONS>", "")
+                .replace("</INSTRUCTIONS>", "")
+        })
+        .collect();
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blanks = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks > 2 {
+                continue;
+            }
+        } else {
+            blanks = 0;
+        }
+        out.push_str(line);
+    }
+    out
+}

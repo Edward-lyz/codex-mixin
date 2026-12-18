@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::{AnthropicByteStream, UpstreamAccess};
 use crate::anthropic::{ContentBlock, Message, MessageRequest};
@@ -65,23 +65,48 @@ pub(super) struct Bridge {
     desks: Desks,
 }
 
-/// Registration for a CLI that reads the caller's tools and resumes tool
-/// results from disk. It does not execute the MCP request on the gateway.
-pub(super) struct HistoryTools {
+/// Registration for a CLI that executes the caller's tools live: the MCP
+/// handler waits inside `tools/call` until the client's next request returns
+/// the tool result. Caller: the personal Antigravity session table.
+pub(super) struct LiveTools {
     port: u16,
     token: String,
     desks: Desks,
-    _turn: watch::Sender<()>,
+    desk: Arc<ToolDesk>,
 }
 
-impl HistoryTools {
+impl LiveTools {
     pub(super) fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp/{}", self.port, self.token)
     }
+
+    /// Announce one model tool call so its MCP request can be paired with it.
+    pub(super) fn announce(&self, id: String, name: String, input: Value) {
+        self.desk.announce(id, name, input);
+    }
+
+    /// Ids of announced calls that still wait for the client's result.
+    pub(super) fn pending(&self) -> Vec<String> {
+        self.desk.pending()
+    }
+
+    /// Hand the client's results to the waiting MCP calls.
+    pub(super) fn deliver(&self, results: Vec<(String, Value)>) {
+        self.desk.deliver(results);
+    }
 }
 
-impl Drop for HistoryTools {
+impl Drop for LiveTools {
     fn drop(&mut self) {
+        {
+            let mut state = self
+                .desk
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.waiters.clear();
+            state.results.clear();
+        }
         self.desks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -90,25 +115,27 @@ impl Drop for HistoryTools {
 }
 
 impl Bridge {
-    pub(super) fn register_history_tools(&self, tools: &[Value]) -> anyhow::Result<HistoryTools> {
+    /// Register MCP `tools/list` items for a live CLI process.
+    pub(super) fn register_live_tools(
+        &self,
+        tools: &[Value],
+        server_name: &'static str,
+    ) -> anyhow::Result<LiveTools> {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let (turn, wait_for_turn) = watch::channel(());
+        let desk = Arc::new(ToolDesk {
+            tools: tools.to_vec(),
+            server_name,
+            ..Default::default()
+        });
         self.desks
             .lock()
             .map_err(|_| anyhow::anyhow!("CLI tool bridge lock failed"))?
-            .insert(
-                token.clone(),
-                Arc::new(ToolDesk {
-                    tools: tools.to_vec(),
-                    wait_for_turn: Some(wait_for_turn),
-                    ..Default::default()
-                }),
-            );
-        Ok(HistoryTools {
+            .insert(token.clone(), desk.clone());
+        Ok(LiveTools {
             port: self.port,
             token,
             desks: self.desks.clone(),
-            _turn: turn,
+            desk,
         })
     }
 }
@@ -118,7 +145,8 @@ impl Bridge {
 #[derive(Default)]
 struct ToolDesk {
     tools: Vec<Value>,
-    wait_for_turn: Option<watch::Receiver<()>>,
+    /// Name reported in MCP `initialize`; never a product name.
+    server_name: &'static str,
     client_names: HashMap<String, String>,
     state: Mutex<DeskState>,
     announced: Notify,
@@ -765,26 +793,22 @@ async fn mcp_call(
         Some("initialize") => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(MCP_PROTOCOL_VERSION),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "codex-mixin", "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {
+                "name": if desk.server_name.is_empty() { "codex-mixin" } else { desk.server_name },
+                "version": env!("CARGO_PKG_VERSION"),
+            },
         }),
         Some("ping") => json!({}),
-        Some("server/discover") if desk.wait_for_turn.is_some() => json!({}),
+        Some("server/discover") => json!({}),
         Some("tools/list") => json!({"tools": desk.tools}),
         Some("tools/call") => {
-            let result = if let Some(turn) = &desk.wait_for_turn {
-                // Let the CLI report the call and exit while it is pending.
-                // The next CLI process gets the result from its history.
-                let _ = turn.clone().changed().await;
-                None
-            } else {
-                let name = params["name"].as_str().unwrap_or_default();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let use_id = params["_meta"]["claudecode/toolUseId"].as_str();
-                desk.call(name, &arguments, use_id).await
-            };
+            let name = params["name"].as_str().unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let use_id = params["_meta"]["claudecode/toolUseId"].as_str();
+            let result = desk.call(name, &arguments, use_id).await;
             match result {
                 Some(result) => result,
                 None => {

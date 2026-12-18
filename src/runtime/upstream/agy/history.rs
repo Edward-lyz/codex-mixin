@@ -1,27 +1,36 @@
-//! The AGY CLI 1.5 trajectory store (SQLite user_version 1). AGY itself
-//! loads these rows through --resume. Only the fields needed for replay are
-//! written, so the CLI supplies defaults for its own executor settings.
+//! The AGY CLI trajectory store (SQLite user_version 1). AGY itself loads
+//! these rows through --resume. A store written here follows the layout the
+//! CLI writes for its default agent, so a resumed conversation keeps the
+//! native prompt, tools and request labels.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use base64::Engine;
 use prost::Message;
-use prost::encoding::{bool, bytes, string};
+use prost::encoding::{bytes, int32, int64, string};
 use rusqlite::{Connection, OpenFlags, params};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::{AGENT, MCP_SERVER};
-use crate::protocol::gemini::SKIP_THOUGHT_SIGNATURE_VALIDATOR;
+use super::fingerprint::{Call, Piece};
 
 const USER_INPUT: i32 = 14;
-const PLANNER_RESPONSE: i32 = 15;
+pub(super) const PLANNER_RESPONSE: i32 = 15;
+/// Step type the CLI writes when a turn fails before the planner responds.
+pub(super) const ERROR_STEP: i32 = 17;
 const GENERIC_TOOL: i32 = 132;
-const DONE: i32 = 3;
-const CALL_MCP_TOOL: &str = "call_mcp_tool";
-const CONTINUE_PROMPT: &str = "Continue from where the conversation above left off.";
+/// Step status the CLI records for a finished step.
+pub(super) const DONE: i32 = 3;
+/// Step status the CLI records while a planner response streams.
+pub(super) const GENERATING: i32 = 8;
+/// Trajectory row type (Cascade) and source (Antigravity CLI).
+const TRAJECTORY_TYPE: i32 = 4;
+const TRAJECTORY_SOURCE: i32 = 17;
+/// Project label the CLI writes for its default local project.
+const PROJECT_ID: &str = "default-cli-project";
 
 const SCHEMA: &str = "
     PRAGMA user_version = 1;
@@ -44,8 +53,325 @@ const SCHEMA: &str = "
     CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
 ";
 
+/// Stable identity of one client thread conversation.
+#[derive(Clone)]
+pub(super) struct Ids {
+    /// Conversation id; also the store file name and the --resume argument.
+    pub cascade: String,
+    pub trajectory: String,
+    session: String,
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        Self {
+            cascade: Uuid::new_v4().to_string(),
+            trajectory: Uuid::new_v4().to_string(),
+            session: Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+/// One trajectory row as the CLI wrote it.
+pub(super) struct Step {
+    pub idx: usize,
+    pub kind: i32,
+    pub status: i32,
+    pub planner: Option<Planner>,
+    pub error: Option<String>,
+}
+
+pub(super) struct Planner {
+    pub text: String,
+    pub calls: Vec<Call>,
+    pub usage: Option<Usage>,
+}
+
+pub(super) struct Usage {
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub thoughts: i64,
+    pub candidates: i64,
+}
+
+/// Create the conversation store for "pieces", the finished history of a
+/// thread. Returns the number of steps written.
+pub(super) fn create(
+    path: &Path,
+    ids: &Ids,
+    workspace: &str,
+    pieces: &[Piece],
+) -> anyhow::Result<usize> {
+    let mut db = Connection::open(path).context("create private AGY conversation")?;
+    db.execute_batch(SCHEMA)?;
+    let workspace_uri = url::Url::from_file_path(workspace)
+        .map_err(|()| anyhow::anyhow!("invalid AGY workspace path"))?
+        .to_string();
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO trajectory_meta VALUES (?1, ?2, ?3, ?4)",
+        params![
+            ids.trajectory,
+            ids.cascade,
+            TRAJECTORY_TYPE,
+            TRAJECTORY_SOURCE
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO trajectory_metadata_blob (data) VALUES (?1)",
+        [metadata_blob(ids, &workspace_uri)],
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut calls: HashMap<String, Call> = HashMap::new();
+    let mut turns: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut index = 0usize;
+    for piece in pieces {
+        let step = match piece {
+            Piece::User { text } => {
+                turns.push((index, Vec::new()));
+                StepProto {
+                    kind: USER_INPUT,
+                    status: DONE,
+                    user_input: Some(UserInput {
+                        text: text.clone(),
+                        query: Some(Query { text: text.clone() }),
+                    }),
+                    ..Default::default()
+                }
+            }
+            Piece::Planner { text, calls: new } => {
+                for call in new {
+                    calls.insert(call.id.clone(), call.clone());
+                }
+                StepProto {
+                    kind: PLANNER_RESPONSE,
+                    status: DONE,
+                    planner_response: Some(PlannerResponse {
+                        text: text.clone(),
+                        display_text: text.clone(),
+                        calls: new.iter().cloned().map(tool_call).collect(),
+                        stop_reason: 2,
+                    }),
+                    ..Default::default()
+                }
+            }
+            Piece::ToolResult { id, output } => {
+                let call = calls
+                    .remove(id)
+                    .context("tool result has no matching call")?;
+                StepProto {
+                    kind: GENERIC_TOOL,
+                    status: DONE,
+                    metadata: Some(StepMetadata {
+                        tool_call: Some(tool_call(call)),
+                        ..Default::default()
+                    }),
+                    generic_tool: Some(GenericTool {
+                        result: Some(ToolResult {
+                            output: output.clone(),
+                        }),
+                    }),
+                    ..Default::default()
+                }
+            }
+        };
+        let kind = u8::try_from(step.kind).context("AGY step type out of range")?;
+        let kinds = &mut turns
+            .last_mut()
+            .context("AGY history starts without a user message")?
+            .1;
+        kinds.push(kind);
+        insert.execute(params![index as i64, step.kind, DONE, step.encode_to_vec()])?;
+        index += 1;
+    }
+    drop(insert);
+    for (turn, (_, kinds)) in turns.iter().enumerate() {
+        let execution = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO executor_metadata (idx, data) VALUES (?1, ?2)",
+            params![turn as i64, execution_metadata(turn, &execution)],
+        )?;
+        tx.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
+            params![
+                turn as i64,
+                generation_metadata(kinds, &execution),
+                kinds.len() as i64
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(index)
+}
+
+/// One read-only connection reused by the output tap between polls.
+pub(super) struct Reader {
+    db: Connection,
+}
+
+impl Reader {
+    pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            db: open_readonly(path)?,
+        })
+    }
+
+    pub(super) fn steps_since(&self, first: usize) -> anyhow::Result<Vec<Step>> {
+        let mut query = self.db.prepare(
+            "SELECT idx, step_type, status, step_payload, metadata FROM steps
+             WHERE idx >= ?1 ORDER BY idx",
+        )?;
+        let rows = query.query_map(params![first as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i32>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+            ))
+        })?;
+        let mut steps = Vec::new();
+        for row in rows {
+            let (idx, kind, status, payload, metadata) = row?;
+            let idx = usize::try_from(idx).context("AGY step index out of range")?;
+            let planner = if kind == PLANNER_RESPONSE {
+                planner_view(&payload, metadata.as_deref())?
+            } else {
+                None
+            };
+            let error = if kind == ERROR_STEP {
+                error_view(&payload)?
+            } else {
+                None
+            };
+            steps.push(Step {
+                idx,
+                kind,
+                status,
+                planner,
+                error,
+            });
+        }
+        Ok(steps)
+    }
+}
+
+fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("open private AGY conversation")?;
+    db.busy_timeout(Duration::from_secs(1))
+        .context("set AGY conversation busy timeout")?;
+    Ok(db)
+}
+
+fn planner_view(payload: &[u8], metadata: Option<&[u8]>) -> anyhow::Result<Option<Planner>> {
+    let step = StepProto::decode(payload)?;
+    let Some(response) = step.planner_response else {
+        return Ok(None);
+    };
+    let usage = match metadata {
+        Some(metadata) => StepMetadata::decode(metadata)?.usage.map(|usage| Usage {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            thoughts: usage.thoughts,
+            candidates: usage.candidates,
+        }),
+        None => None,
+    };
+    Ok(Some(Planner {
+        text: response.text,
+        calls: response
+            .calls
+            .into_iter()
+            .map(|call| {
+                let signature = if call.thought_signature.is_empty() {
+                    String::new()
+                } else {
+                    base64::engine::general_purpose::STANDARD.encode(&call.thought_signature)
+                };
+                Call {
+                    id: call.id,
+                    name: call.name,
+                    args: serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null),
+                    signature,
+                }
+            })
+            .collect(),
+        usage,
+    }))
+}
+
+fn error_view(payload: &[u8]) -> anyhow::Result<Option<String>> {
+    let step = StepProto::decode(payload)?;
+    let Some(detail) = step.error.and_then(|error| error.detail) else {
+        return Ok(None);
+    };
+    let message = if detail.message.trim().is_empty() {
+        detail.title
+    } else {
+        detail.message
+    };
+    Ok((!message.trim().is_empty()).then_some(message))
+}
+
+fn tool_call(call: Call) -> ToolCall {
+    ToolCall {
+        id: call.id,
+        name: call.name,
+        arguments_json: call.args.to_string(),
+        thought_signature: base64::engine::general_purpose::STANDARD
+            .decode(&call.signature)
+            .unwrap_or_default(),
+    }
+}
+
+/// Trajectory metadata in the shape the CLI writes for its default agent,
+/// without the opaque server-issued field the CLI never requires.
+fn metadata_blob(ids: &Ids, workspace: &str) -> Vec<u8> {
+    let mut location = Vec::new();
+    string::encode(1, &workspace.to_owned(), &mut location);
+    bytes::encode(3, &Vec::new(), &mut location);
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut created = Vec::new();
+    int64::encode(1, &(elapsed.as_secs() as i64), &mut created);
+    int32::encode(2, &(elapsed.subsec_nanos() as i32), &mut created);
+    let mut blob = Vec::new();
+    bytes::encode(1, &location, &mut blob);
+    bytes::encode(2, &created, &mut blob);
+    string::encode(3, &ids.session.clone(), &mut blob);
+    string::encode(6, &ids.cascade.clone(), &mut blob);
+    string::encode(7, &workspace.to_owned(), &mut blob);
+    string::encode(18, &PROJECT_ID.to_owned(), &mut blob);
+    int32::encode(25, &2, &mut blob);
+    blob
+}
+
+/// One execution (user turn) as the CLI records it.
+fn execution_metadata(turn: usize, execution: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    int32::encode(1, &4, &mut data);
+    int32::encode(2, &(turn as i32 + 1), &mut data);
+    int32::encode(3, &(turn as i32 + 1), &mut data);
+    string::encode(9, &execution.to_owned(), &mut data);
+    data
+}
+
+/// One generation (user turn) with the step kinds it covered.
+fn generation_metadata(kinds: &[u8], execution: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    bytes::encode(2, &kinds.to_vec(), &mut data);
+    string::encode(4, &execution.to_owned(), &mut data);
+    data
+}
+
 #[derive(Message)]
-struct Step {
+struct StepProto {
     #[prost(int32, tag = "1")]
     kind: i32,
     #[prost(int32, tag = "4")]
@@ -58,6 +384,22 @@ struct Step {
     planner_response: Option<PlannerResponse>,
     #[prost(message, optional, tag = "140")]
     generic_tool: Option<GenericTool>,
+    #[prost(message, optional, tag = "24")]
+    error: Option<StepError>,
+}
+
+#[derive(Message)]
+struct StepError {
+    #[prost(message, optional, tag = "3")]
+    detail: Option<StepErrorDetail>,
+}
+
+#[derive(Message)]
+struct StepErrorDetail {
+    #[prost(string, tag = "1")]
+    title: String,
+    #[prost(string, tag = "2")]
+    message: String,
 }
 
 #[derive(Message)]
@@ -100,8 +442,40 @@ struct ToolCall {
 
 #[derive(Message)]
 struct StepMetadata {
+    #[prost(message, optional, tag = "1")]
+    created: Option<Timestamp>,
+    #[prost(int32, tag = "3")]
+    status: i32,
     #[prost(message, optional, tag = "4")]
     tool_call: Option<ToolCall>,
+    #[prost(message, optional, tag = "9")]
+    usage: Option<TokenUsage>,
+    #[prost(string, tag = "12")]
+    execution_id: String,
+}
+
+#[derive(Message)]
+struct Timestamp {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+/// Token counts the CLI stores per planner step. Field 3 counts every output
+/// token; fields 9 and 10 split it into thoughts and candidates.
+#[derive(Message)]
+struct TokenUsage {
+    #[prost(int64, tag = "2")]
+    input: i64,
+    #[prost(int64, tag = "3")]
+    output: i64,
+    #[prost(int64, tag = "5")]
+    cache_read: i64,
+    #[prost(int64, tag = "9")]
+    thoughts: i64,
+    #[prost(int64, tag = "10")]
+    candidates: i64,
 }
 
 #[derive(Message)]
@@ -114,253 +488,4 @@ struct GenericTool {
 struct ToolResult {
     #[prost(string, tag = "1")]
     output: String,
-}
-
-pub(super) fn write(
-    path: &Path,
-    session: Uuid,
-    agent_file: &Path,
-    request: &Value,
-    tools: &[Value],
-) -> anyhow::Result<(String, usize)> {
-    let contents = request["contents"]
-        .as_array()
-        .context("missing Gemini history")?;
-    let mut system = content_text(&request["systemInstruction"]);
-    if !tools.is_empty() {
-        use std::fmt::Write;
-        write!(
-            system,
-            "\n\nThe client executes these tools. Use call_mcp_tool with ServerName {MCP_SERVER}, the tool's name as ToolName, and its input as Arguments. Tool schemas: {}",
-            serde_json::to_string(tools)?,
-        )?;
-    }
-    let session = session.to_string();
-    let mut db = Connection::open(path).context("open private AGY conversation")?;
-    db.execute_batch(SCHEMA)?;
-    let tx = db.transaction()?;
-    // Local Cascade trajectory (4), Antigravity CLI source (17).
-    tx.execute(
-        "INSERT INTO trajectory_meta VALUES (?1, ?2, 4, 17)",
-        params![Uuid::new_v4().to_string(), session],
-    )?;
-    tx.execute(
-        "INSERT INTO trajectory_metadata_blob (data) VALUES (?1)",
-        [trajectory_settings(&session, &system, agent_file)?],
-    )?;
-    let mut insert = tx.prepare(
-        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    let mut pending = HashMap::new();
-    let mut index = 0;
-    let mut latest = CONTINUE_PROMPT.to_owned();
-    for (position, content) in contents.iter().enumerate() {
-        if position + 1 == contents.len()
-            && content["role"] == "user"
-            && content["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().all(|part| part["text"].is_string()))
-        {
-            latest = content_text(content);
-            continue;
-        }
-        for step in content_steps(content, &mut pending)? {
-            insert.execute(params![index, step.kind, DONE, step.encode_to_vec()])?;
-            index += 1;
-        }
-    }
-    ensure!(pending.is_empty(), "AGY history is missing a tool result");
-    drop(insert);
-    tx.commit()?;
-    Ok((latest, index))
-}
-
-fn content_text(content: &Value) -> String {
-    content["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn content_steps(
-    content: &Value,
-    pending: &mut HashMap<String, ToolCall>,
-) -> anyhow::Result<Vec<Step>> {
-    let parts = content["parts"]
-        .as_array()
-        .context("missing Gemini history parts")?;
-    let text = content_text(content);
-    if content["role"] == "model" {
-        let calls = parts
-            .iter()
-            .filter(|part| part.get("functionCall").is_some())
-            .map(history_call)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        for call in &calls {
-            ensure!(
-                pending.insert(call.id.clone(), call.clone()).is_none(),
-                "duplicate tool call ID in AGY history"
-            );
-        }
-        return Ok(vec![Step {
-            kind: PLANNER_RESPONSE,
-            status: DONE,
-            planner_response: Some(PlannerResponse {
-                display_text: text.clone(),
-                text,
-                calls,
-                stop_reason: 2,
-            }),
-            ..Default::default()
-        }]);
-    }
-    let mut steps = Vec::new();
-    for result in parts.iter().filter_map(|part| part.get("functionResponse")) {
-        let id = result["id"]
-            .as_str()
-            .context("missing AGY tool result ID")?;
-        let call = pending
-            .remove(id)
-            .context("AGY tool result has no matching call")?;
-        steps.push(Step {
-            kind: GENERIC_TOOL,
-            status: DONE,
-            metadata: Some(StepMetadata {
-                tool_call: Some(call),
-            }),
-            generic_tool: Some(GenericTool {
-                result: Some(ToolResult {
-                    output: result["response"]["output"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| result["response"].to_string()),
-                }),
-            }),
-            ..Default::default()
-        });
-    }
-    if !text.is_empty() {
-        steps.push(Step {
-            kind: USER_INPUT,
-            status: DONE,
-            user_input: Some(UserInput {
-                text: text.clone(),
-                query: Some(Query { text }),
-            }),
-            ..Default::default()
-        });
-    }
-    Ok(steps)
-}
-
-fn history_call(part: &Value) -> anyhow::Result<ToolCall> {
-    let call = &part["functionCall"];
-    let signature = part["thoughtSignature"]
-        .as_str()
-        .filter(|signature| *signature != SKIP_THOUGHT_SIGNATURE_VALIDATOR)
-        .and_then(|signature| {
-            base64::engine::general_purpose::STANDARD
-                .decode(signature)
-                .ok()
-        })
-        .unwrap_or_default();
-    Ok(ToolCall {
-        id: call["id"]
-            .as_str()
-            .context("missing AGY tool call ID")?
-            .to_owned(),
-        name: CALL_MCP_TOOL.to_owned(),
-        arguments_json: json!({
-            "ServerName": MCP_SERVER, "ToolName": call["name"],
-            "Arguments": call["args"],
-        })
-        .to_string(),
-        thought_signature: signature,
-    })
-}
-
-/// Recover the complete call batch, including native IDs and signatures. The
-/// CLI commits the planner response before it dispatches any MCP call.
-pub(super) fn model_calls(path: &Path, first_live_step: usize) -> anyhow::Result<Vec<Value>> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_secs(1))?;
-    let payload: Vec<u8> = db.query_row(
-        "SELECT step_payload FROM steps
-         WHERE idx >= ?1 AND step_type = ?2 ORDER BY idx DESC LIMIT 1",
-        params![first_live_step, PLANNER_RESPONSE],
-        |row| row.get(0),
-    )?;
-    let step = Step::decode(payload.as_slice())?;
-    let plan = step.planner_response.context("missing AGY planning step")?;
-    ensure!(
-        !plan.calls.is_empty(),
-        "AGY planning step has no tool calls"
-    );
-    plan.calls.into_iter().map(call_part).collect()
-}
-
-fn call_part(call: ToolCall) -> anyhow::Result<Value> {
-    ensure!(
-        call.name == CALL_MCP_TOOL,
-        "AGY requested an unmanaged tool"
-    );
-    let wrapper: Value = serde_json::from_str(&call.arguments_json)?;
-    ensure!(
-        wrapper["ServerName"] == MCP_SERVER,
-        "AGY requested an unmanaged MCP server"
-    );
-    let name = wrapper["ToolName"]
-        .as_str()
-        .context("missing AGY MCP tool name")?;
-    let args = wrapper["Arguments"]
-        .as_object()
-        .context("missing AGY MCP arguments")?;
-    let mut part = json!({"functionCall":{"id":call.id,"name":name,"args":args}});
-    if !call.thought_signature.is_empty() {
-        part["thoughtSignature"] =
-            json!(base64::engine::general_purpose::STANDARD.encode(call.thought_signature));
-    }
-    Ok(part)
-}
-
-/// A resumed CLI restores its main agent from trajectory metadata. Supplying
-/// --agent alone would restore the default agent and expose its built-in tools.
-fn trajectory_settings(session: &str, system: &str, agent_file: &Path) -> anyhow::Result<Vec<u8>> {
-    let file = url::Url::from_file_path(agent_file)
-        .map_err(|()| anyhow::anyhow!("invalid AGY agent path"))?;
-
-    let mut section = Vec::new();
-    string::encode(1, &"System Prompt".to_owned(), &mut section);
-    string::encode(2, &system.to_owned(), &mut section);
-    let mut instruction = Vec::new();
-    bytes::encode(1, &section, &mut instruction);
-    let mut prompts = Vec::new();
-    bytes::encode(2, &instruction, &mut prompts);
-
-    // These oneof flags replace default prompt components, skills, and tools
-    // with the explicit agent configuration.
-    let mut restrictions = Vec::new();
-    bytes::encode(1, &vec![0x10, 0x01], &mut restrictions);
-    for field in [2, 4, 7, 9] {
-        bytes::encode(field, &vec![0x08, 0x01], &mut restrictions);
-    }
-    string::encode(8, &file.to_string(), &mut restrictions);
-
-    let mut agent_config = Vec::new();
-    bytes::encode(1, &prompts, &mut agent_config);
-    bytes::encode(4, &restrictions, &mut agent_config);
-    let mut run_config = Vec::new();
-    bytes::encode(18, &agent_config, &mut run_config);
-    let mut agent = Vec::new();
-    string::encode(1, &AGENT.to_owned(), &mut agent);
-    bytes::encode(7, &run_config, &mut agent);
-    bool::encode(13, &true, &mut agent);
-    let mut trajectory = Vec::new();
-    bytes::encode(4, &agent, &mut trajectory);
-    string::encode(6, &session.to_owned(), &mut trajectory);
-    bytes::encode(10, &run_config, &mut trajectory);
-    Ok(trajectory)
 }

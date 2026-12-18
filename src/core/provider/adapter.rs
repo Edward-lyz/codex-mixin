@@ -130,7 +130,6 @@ pub(super) fn base_wire_policy(def: &ProviderDefinition, model: &str) -> WirePol
         unsigned_thinking_replay: false,
         retry_without_opaque_history: false,
         resume_conversation: false,
-        system_prompt: super::SystemPromptPolicy::Passthrough,
         pre_serialized_body: true,
         manages_prompt_cache: false,
     }

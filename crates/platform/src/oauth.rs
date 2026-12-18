@@ -161,6 +161,53 @@ fn config_path() -> PathBuf {
     super::mixin_config_path()
 }
 
+/// Private AGY CLI profile: a HOME-like directory owned by one configured
+/// provider instance, so the CLI's login, settings, and conversations stay
+/// away from the user's own AGY state and from other Mixin accounts. The path
+/// carries no gateway name because the CLI reports its app-data directory to
+/// the model.
+pub fn agy_profile_home(provider_id: &str) -> PathBuf {
+    super::home_dir().join(".agy-profiles").join(provider_id)
+}
+
+/// Create the private AGY CLI profile directory with owner-only access.
+pub fn ensure_agy_profile_home(provider_id: &str) -> anyhow::Result<PathBuf> {
+    let path = agy_profile_home(provider_id);
+    std::fs::create_dir_all(&path).context("create the isolated AGY CLI profile")?;
+    super::restrict_owner_only_dir(&path).context("restrict the isolated AGY CLI profile")?;
+    Ok(path)
+}
+
+/// Onboarding record of the AGY terminal UI: colour scheme, terms, and the
+/// usage-mode pages are complete.
+const AGY_ONBOARDING_PRESET: &[u8] =
+    br#"{"consumerOnboardingComplete": true, "enterpriseOnboardingComplete": false, "onboardingComplete": true}"#;
+
+/// Mark a private AGY CLI profile as onboarded.
+///
+/// Without this record the terminal UI opens three first-run pages before
+/// its prompt. An existing record belongs to the CLI; it is never
+/// overwritten.
+pub fn ensure_agy_onboarding(home: &Path) -> anyhow::Result<()> {
+    let folder = home.join(".gemini").join("antigravity-cli").join("cache");
+    std::fs::create_dir_all(&folder).context("create the isolated AGY CLI cache")?;
+    let path = folder.join("onboarding.json");
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => {
+            return Err(error).context("create the isolated AGY CLI onboarding state");
+        }
+    };
+    std::io::Write::write_all(&mut file, AGY_ONBOARDING_PRESET)
+        .context("write the isolated AGY CLI onboarding state")?;
+    super::restrict_owner_only_file(&path).context("restrict the isolated AGY CLI onboarding state")
+}
+
 pub fn codex_auth_path() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)

@@ -16,7 +16,6 @@ pub struct WirePolicy {
     pub unsigned_thinking_replay: bool,
     pub retry_without_opaque_history: bool,
     pub(crate) resume_conversation: bool,
-    pub(crate) system_prompt: SystemPromptPolicy,
     /// The upstream transport accepts a pre-serialized Messages body. `false`
     /// keeps the typed `MessageRequest` path because the provider rejects
     /// opaque JSON blocks.
@@ -24,17 +23,6 @@ pub struct WirePolicy {
     /// The provider manages prompt caching on its own, so the gateway must not
     /// add `cache_control` breakpoints to its requests.
     pub(crate) manages_prompt_cache: bool,
-}
-
-/// How a provider treats the system prompt carried by an inbound request.
-///
-/// `Replace` swaps the client's instructions for the provider's own prompt
-/// before the request is sent upstream; the client prompt is not forwarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SystemPromptPolicy {
-    #[default]
-    Passthrough,
-    Replace(&'static str),
 }
 
 impl WirePolicy {

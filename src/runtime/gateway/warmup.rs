@@ -1026,6 +1026,7 @@ impl WarmupManager {
                                 job.key.model.as_str(),
                                 replay.clone(),
                                 job.effort.as_deref(),
+                                None,
                                 permit,
                             )
                             .await

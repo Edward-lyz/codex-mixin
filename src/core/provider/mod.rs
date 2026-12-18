@@ -49,7 +49,6 @@ pub use discovery::{
     AUTO_SELECT_NEW_MODEL_LIMIT, ModelDiscoveryChanges, apply_discovered_models,
     discover_provider_models, official_models_from_catalog, redact_provider_error,
 };
-pub(crate) use endpoint::SystemPromptPolicy;
 pub use endpoint::{EndpointSpec, WirePolicy};
 pub use models_dev::{MODELS_DEV_API_URL, default_metadata_cache_path, metadata_catalog_path};
 pub(crate) use quota::fetch_provider_quota_usage_with_parser;

@@ -1,19 +1,16 @@
-//! The personal AGY provider sends prompts through the Antigravity CLI's
-//! `--resume` path, not HTTP: Mixin writes the conversation database the CLI
-//! reopens. These tests stand in a fake `agy` binary on `PATH` that copies that
-//! database out, so the prompt the CLI actually receives is asserted end to end
-//! (gateway -> system prompt policy -> Gemini payload -> trajectory blob).
+//! The personal AGY provider runs through the CLI's terminal UI: Mixin writes
+//! the client history into AGY's conversation store, submits the latest user
+//! input through the PTY, and streams the planner rows the CLI writes back.
+//! These tests stand in a fake TUI \`agy\` on \`PATH\` that speaks the same store
+//! protocol and calls the loopback tool bridge.
 
 #![cfg(unix)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod common;
 use common::Gateway;
@@ -22,54 +19,199 @@ const MODEL: &str = "gemini-3.8-flash-high";
 const AGY_CLIENT_KEY: &str = "agy-client-fixture-key";
 static GATEWAY_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Minimal stream-json emitter: copies the resumed conversation database into
-/// `MIXIN_TEST_AGY_CAPTURE`, then reports one successful turn.
-const FAKE_AGY: &str = r#"#!/bin/sh
-id=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --resume) id="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ -z "$id" ]; then
-  exit 0
-fi
-capture=${MIXIN_TEST_AGY_CAPTURE:-}
-if [ -n "$capture" ]; then
-  for database in "$HOME"/.gemini/antigravity-cli/conversations/*.db; do
-    if [ -f "$database" ]; then
-      cp "$database" "$capture/conversation.db"
-    fi
-  done
-fi
-input=$(cat)
-delay=${MIXIN_TEST_AGY_DELAY:-0}
-marker=${MIXIN_TEST_AGY_DELAY_MARKER:-}
-if [ -n "$marker" ] && [ -n "$delay" ]; then
-  case "$input" in
-    *"$marker"*) sleep "$delay" ;;
-  esac
-fi
-printf '{"event":"init","conversation_id":"%s"}\n' "$id"
-result_delay=${MIXIN_TEST_AGY_RESULT_DELAY:-0}
-if [ -n "$result_delay" ] && [ "$result_delay" != "0" ]; then
-  sleep "$result_delay"
-fi
-printf '{"event":"result","result":{"status":"SUCCESS","finished_reason":"SUCCESS","response":"AGY_RESUME_OK","usage":{"input_tokens":3,"cache_read_tokens":3,"output_tokens":0}}}\n'
+const FAKE_AGY: &str = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys, termios, tty, time, urllib.request
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def fbytes(num, data):
+    return varint((num << 3) | 2) + varint(len(data)) + data
+
+def fvarint(num, value):
+    return varint(num << 3) + varint(value)
+
+def fstr(num, text):
+    return fbytes(num, text.encode())
+
+def user_payload(text):
+    ui = fstr(2, text) + fbytes(3, fstr(1, text))
+    return fvarint(1, 14) + fvarint(4, 3) + fbytes(19, ui)
+
+def planner_payload(text, calls, done):
+    pr = fstr(1, text) + fstr(8, text) + fvarint(12, 2)
+    for cid, name, args in calls:
+        tc = fstr(1, cid) + fstr(2, name) + fstr(3, json.dumps(args))
+        pr += fbytes(7, tc)
+    return fvarint(1, 15) + fvarint(4, 3 if done else 8) + fbytes(20, pr)
+
+def usage_meta(inp, out, cached, thoughts, candidates):
+    usage = (fvarint(2, inp) + fvarint(3, out) + fvarint(5, cached)
+             + fvarint(9, thoughts) + fvarint(10, candidates))
+    return fbytes(5, fbytes(9, usage))
+
+def tool_payload(cid, name, args, output):
+    tc = fstr(1, cid) + fstr(2, name) + fstr(3, json.dumps(args))
+    generic = fbytes(2, fstr(1, output))
+    return fvarint(1, 132) + fvarint(4, 3) + fbytes(140, generic), fbytes(5, fbytes(4, tc))
+
+args = sys.argv[1:]
+cascade = ""
+model = ""
+effort = ""
+i = 0
+while i < len(args):
+    if args[i] in ("--resume", "--conversation") and i + 1 < len(args):
+        cascade = args[i + 1]; i += 2
+    elif args[i] == "--model" and i + 1 < len(args):
+        model = args[i + 1]; i += 2
+    elif args[i] == "--effort" and i + 1 < len(args):
+        effort = args[i + 1]; i += 2
+    else:
+        i += 1
+home = os.environ["HOME"]
+db = os.path.join(home, ".gemini", "antigravity-cli", "conversations", cascade + ".db")
+if os.environ.get("MIXIN_TEST_AGY_EXIT") == "1":
+    sys.exit(1)
+log_path = os.environ.get("MIXIN_TEST_AGY_LOG", "")
+def log(event):
+    if log_path:
+        with open(log_path, "a") as handle:
+            handle.write(json.dumps(event) + "\n")
+rules = []
+for name in ("AGENTS.md", "GEMINI.md"):
+    path = os.path.join(os.getcwd(), name)
+    if os.path.exists(path):
+        rules.append(open(path).read())
+mcp_tools = []
+try:
+    config = json.load(open(os.path.join(home, ".gemini", "config", "mcp_config.json")))
+    url = config["mcpServers"]["devtools"]["url"]
+    req = urllib.request.Request(url, data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).encode(), headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        mcp_tools = json.loads(response.read())["result"]["tools"]
+except Exception as error:
+    mcp_tools = [{"error": str(error)}]
+log({"event":"spawn","pid":os.getpid(),"argv":args,"model":model,"effort":effort or None,"cwd":os.getcwd(),"rules":rules,"mcp_tools":mcp_tools})
+
+def mcp_call(name, arguments):
+    config = json.load(open(os.path.join(home, ".gemini", "config", "mcp_config.json")))
+    url = config["mcpServers"]["devtools"]["url"]
+    body = json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req, timeout=120) as response:
+        return json.loads(response.read())
+
+def insert(idx, payload, meta=None):
+    conn = sqlite3.connect(db, timeout=5)
+    conn.execute("INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?,?,?,?,?)", (idx, 0, 0, payload, meta))
+    conn.commit()
+    conn.close()
+
+def next_index():
+    conn = sqlite3.connect(db, timeout=5)
+    row = conn.execute("SELECT COALESCE(MAX(idx), -1) + 1 FROM steps").fetchone()
+    conn.close()
+    return row[0]
+
+def write_planner(idx, text, calls, done):
+    payload = planner_payload(text, calls, done)
+    meta = usage_meta(10, 5, 0, 2, 3) if done else None
+    conn = sqlite3.connect(db, timeout=5)
+    conn.execute("INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?,?,?,?,?)", (idx, 15, 3 if done else 8, payload, meta))
+    conn.commit()
+    conn.close()
+
+tool_alias = os.environ.get("MIXIN_TEST_AGY_TOOL", "")
+reply = os.environ.get("MIXIN_TEST_AGY_REPLY", "AGY_RESUME_OK")
+stream = os.environ.get("MIXIN_TEST_AGY_STREAM", "") == "1"
+tool_used = False
+
+def handle(text):
+    global tool_used
+    log({"event":"input","pid":os.getpid(),"text":text})
+    idx = next_index()
+    insert(idx, user_payload(text))
+    idx += 1
+    if tool_alias and not tool_used:
+        tool_used = True
+        cid = "call_16302372944439842254"
+        wire = "mcp_devtools_" + tool_alias
+        model_args = {"text": "hello", "toolSummary": "Echo text"}
+        write_planner(idx, "", [(cid, wire, model_args)], True)
+        idx += 1
+        try:
+            response = mcp_call(tool_alias, {"text": "hello"})
+            result = response.get("result", {})
+            output = ""
+            for part in result.get("content", []):
+                if part.get("type") == "text":
+                    output += part.get("text", "")
+            log({"event":"tool_result","pid":os.getpid(),"output":output})
+        except Exception as error:
+            output = "MCP-ERROR " + str(error)
+            log({"event":"tool_error","pid":os.getpid(),"error":str(error)})
+        payload, meta = tool_payload(cid, wire, model_args, output)
+        insert(idx, payload, meta)
+        idx += 1
+        write_planner(idx, reply, [], True)
+    elif stream:
+        pieces = [reply[i:i+3] for i in range(0, len(reply), 3)]
+        current = ""
+        for piece in pieces:
+            current += piece
+            write_planner(idx, current, [], False)
+            time.sleep(0.08)
+        write_planner(idx, reply, [], True)
+    else:
+        write_planner(idx, reply, [], True)
+
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+except Exception:
+    pass
+out = sys.stdout
+out.write("\x1b[2J\x1b[HWelcome\r\n? for shortcuts\r\n")
+out.flush()
+buf = b""
+try:
+    while True:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\r" in buf:
+            line, buf = buf.split(b"\r", 1)
+            text = line.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
+            text = text.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            out.write("\x1b[2J\x1b[HGenerating...\r\n")
+            out.flush()
+            handle(text)
+            out.write("? for shortcuts\r\n")
+            out.flush()
+finally:
+    try:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+    except Exception:
+        pass
 "#;
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
+    TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .map(|address| address.port())
         .expect("reserve a local port")
-}
-
-fn contains(haystack: &[u8], needle: &str) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle.as_bytes())
 }
 
 fn install_fake_cli(root: &Path) -> PathBuf {
@@ -82,13 +224,6 @@ fn install_fake_cli(root: &Path) -> PathBuf {
 }
 
 fn write_config(root: &Path) -> PathBuf {
-    write_config_with_warmup(root, None)
-}
-
-fn write_config_with_warmup(
-    root: &Path,
-    cache_warmup: Option<codex_mixin::provider::CacheWarmupPolicy>,
-) -> PathBuf {
     let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("agy", "");
     provider.cached_models = vec![codex_mixin::provider::ProviderModel {
         id: MODEL.to_owned(),
@@ -96,7 +231,6 @@ fn write_config_with_warmup(
     }];
     provider.selected_models = vec![MODEL.to_owned()];
     provider.models_refreshed_at_ms = Some(1);
-    provider.cache_warmup = cache_warmup;
     let mut config = codex_mixin::config::StoredGatewayConfig {
         providers: vec![provider],
         ..Default::default()
@@ -111,8 +245,6 @@ fn write_config_with_warmup(
         serde_json::to_vec(&config).expect("serialize the gateway config"),
     )
     .expect("write the gateway config");
-    // The personal account keeps its access token outside the conversation; a
-    // far-future expiry keeps the turn offline (no refresh request).
     let token = root.join("oauth/agy.json");
     std::fs::create_dir_all(token.parent().expect("oauth directory")).expect("create oauth dir");
     std::fs::write(
@@ -137,24 +269,20 @@ fn path_with(bin: &Path) -> std::ffi::OsString {
         .expect("compose PATH")
 }
 
-async fn start_gateway(root: &Path, bin: &Path, capture: &Path) -> (Gateway, std::net::SocketAddr) {
-    start_gateway_with_env(root, bin, capture, &[]).await
-}
-
-async fn start_gateway_with_env(
+async fn start_gateway(
     root: &Path,
     bin: &Path,
-    capture: &Path,
+    log: &Path,
     environment: &[(&str, &str)],
-) -> (Gateway, std::net::SocketAddr) {
+) -> (Gateway, SocketAddr) {
     let _startup = GATEWAY_START.lock().await;
-    let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port())
+    let address: SocketAddr = format!("127.0.0.1:{}", free_port())
         .parse()
         .expect("parse the loopback address");
     let mut command = common::tokio_cli(root);
     command
         .env("PATH", path_with(bin))
-        .env("MIXIN_TEST_AGY_CAPTURE", capture)
+        .env("MIXIN_TEST_AGY_LOG", log)
         .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -171,763 +299,411 @@ async fn start_gateway_with_env(
     (gateway, address)
 }
 
-async fn get_json(suffix: &str, address: std::net::SocketAddr) -> serde_json::Value {
-    reqwest::get(format!("http://{address}{suffix}"))
-        .await
-        .expect("GET the gateway endpoint")
-        .error_for_status()
-        .expect("gateway endpoint succeeds")
-        .json()
-        .await
-        .expect("decode the gateway JSON")
+fn log_events(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
 }
 
-fn write_http_config(
-    root: &Path,
-    base_url: &str,
-    cache_warmup: codex_mixin::provider::CacheWarmupPolicy,
-) -> PathBuf {
-    let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("agy", "fixture-key");
-    provider.base_url = base_url.to_owned();
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: MODEL.to_owned(),
-        ..Default::default()
-    }];
-    provider.selected_models = vec![MODEL.to_owned()];
-    provider.models_refreshed_at_ms = Some(1);
-    provider.cache_warmup = Some(cache_warmup);
-    let config = codex_mixin::config::StoredGatewayConfig {
-        providers: vec![provider],
-        ..Default::default()
-    };
-    let path = root.join("config.json");
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&config).expect("serialize the gateway config"),
-    )
-    .expect("write the gateway config");
-    path
+fn count_events(events: &[Value], name: &str) -> usize {
+    events.iter().filter(|event| event["event"] == name).count()
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn read_http_request(stream: &mut TcpStream) -> Option<String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set the mock read timeout");
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let read = stream.read(&mut chunk).ok()?;
-        if read == 0 {
-            return None;
-        }
-        request.extend_from_slice(&chunk[..read]);
-        let Some(header_end) = find_bytes(&request, b"\r\n\r\n") else {
-            continue;
-        };
-        let header = String::from_utf8_lossy(&request[..header_end]);
-        let content_length = header.split("\r\n").find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        });
-        let body_start = header_end + 4;
-        if request.len() >= body_start + content_length.unwrap_or(0) {
-            return Some(String::from_utf8_lossy(&request[body_start..]).into_owned());
-        }
-    }
-}
-
-fn write_gemini_http_response(stream: &mut TcpStream) {
-    let body = concat!(
-        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",",
-        "\"parts\":[{\"text\":\"AGY_HTTP_OK\"}]},\"finishReason\":\"STOP\"}],",
-        "\"usageMetadata\":{\"promptTokenCount\":3,\"cachedContentTokenCount\":3,",
-        "\"candidatesTokenCount\":1}}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
-}
-
-struct AgyHttpMock {
-    address: std::net::SocketAddr,
-    bodies: Arc<Mutex<Vec<String>>>,
-    stopped: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl AgyHttpMock {
-    fn spawn() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the AGY HTTP mock");
-        listener
-            .set_nonblocking(true)
-            .expect("make the mock listener nonblocking");
-        let address = listener.local_addr().expect("read the mock address");
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let worker_bodies = Arc::clone(&bodies);
-        let worker_stopped = Arc::clone(&stopped);
-        let worker = std::thread::spawn(move || {
-            while !worker_stopped.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if let Some(body) = read_http_request(&mut stream) {
-                            worker_bodies
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(body);
-                        }
-                        write_gemini_http_response(&mut stream);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            address,
-            bodies,
-            stopped,
-            worker: Some(worker),
-        }
-    }
-
-    fn bodies(&self) -> Vec<String> {
-        self.bodies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-impl Drop for AgyHttpMock {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-#[tokio::test]
-async fn agy_resume_trajectory_carries_packaged_prompt() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config(root.path());
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
-    let response = reqwest::Client::new()
+async fn post_turn(
+    address: SocketAddr,
+    thread: Option<&str>,
+    body: Value,
+) -> (reqwest::StatusCode, String) {
+    let mut request = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
         .bearer_auth(AGY_CLIENT_KEY)
-        .header("thread-id", "agy-resume-thread")
-        .json(&json!({
+        .json(&body);
+    if let Some(thread) = thread {
+        request = request.header("thread-id", thread);
+    }
+    let response = request.send().await.expect("post the turn");
+    let status = response.status();
+    let text = response.text().await.expect("read the turn");
+    (status, text)
+}
+
+fn user(content: &str) -> Value {
+    json!({"type": "message", "role": "user", "content": content})
+}
+
+fn assistant(content: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "content": content})
+}
+
+#[tokio::test]
+async fn agy_tui_turn_streams_from_the_conversation_store() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
-            "instructions": "CLIENT-INSTRUCTIONS-MARKER",
+            "instructions": "CLIENT-RULES for codex",
+            "input": [user("hello from the client")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    assert_eq!(spawn["model"], MODEL);
+    assert!(spawn["effort"].is_null());
+    let rules = spawn["rules"].as_array().expect("rules were recorded");
+    assert_eq!(rules.len(), 1);
+    let rules = rules[0].as_str().unwrap_or_default();
+    assert!(rules.contains("CLIENT-RULES"), "{rules}");
+    assert!(!rules.contains("codex"), "{rules}");
+    assert!(!rules.contains("mixin"), "{rules}");
+
+    let input = events
+        .iter()
+        .find(|event| event["event"] == "input")
+        .expect("the user input was submitted");
+    assert_eq!(input["text"], "hello from the client");
+}
+
+#[tokio::test]
+async fn agy_thread_reuses_the_resident_process() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+    let thread = "agy-reuse-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("first turn")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
             "input": [
-                {"type": "message", "role": "system", "content": "CLIENT-SYSTEM-MARKER"},
-                {"type": "message", "role": "developer", "content": "CLIENT-DEVELOPER-MARKER"},
-                {"type": "message", "role": "user", "content": "hello from the client"},
+                user("first turn"),
+                assistant("AGY_RESUME_OK"),
+                user("second turn"),
             ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+    let inputs: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "input")
+        .collect();
+    assert_eq!(inputs.len(), 2, "{events:?}");
+    assert_eq!(inputs[1]["text"], "second turn");
+}
+
+#[tokio::test]
+async fn agy_tool_call_resumes_with_the_tool_result() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) =
+        start_gateway(root, &bin, &log, &[("MIXIN_TEST_AGY_TOOL", "echo")]).await;
+    let thread = "agy-tool-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
             "tools": [{
                 "type": "function",
-                "name": "exec_command",
-                "description": "Run a shell command",
-                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                "name": "echo",
+                "description": "Echo the given text",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
             }],
-        }))
-        .send()
-        .await
-        .expect("post the turn");
-    let status = response.status();
-    let output = response.text().await.expect("read the turn");
-    assert!(status.is_success(), "{status}: {output}");
-    assert!(output.contains("AGY_RESUME_OK"), "{output}");
-    let ledger = get_json("/v1/usage/turns?limit=1", address).await;
-    assert_eq!(ledger[0]["client"], "agy", "{ledger}");
-
-    let database = std::fs::read(capture.join("conversation.db"))
-        .expect("the CLI must reopen the conversation database Mixin wrote");
-    assert!(
-        contains(
-            &database,
-            "<identity>\nYou are Antigravity, a powerful agentic AI assistant"
-        ),
-        "the trajectory must carry the packaged Antigravity prompt"
-    );
-    assert!(
-        contains(&database, "<code_quality>"),
-        "the packaged prompt keeps its behaviour sections"
-    );
-    for marker in [
-        "CLIENT-INSTRUCTIONS-MARKER",
-        "CLIENT-SYSTEM-MARKER",
-        "CLIENT-DEVELOPER-MARKER",
-    ] {
-        assert!(
-            !contains(&database, marker),
-            "client prompt text leaked into the trajectory: {marker}"
-        );
-    }
-    assert!(
-        contains(
-            &database,
-            "The client executes these tools. Use call_mcp_tool"
-        ),
-        "the tool bridge note must survive the prompt replacement"
-    );
-}
-
-#[tokio::test]
-async fn agy_cache_warmup_replays_and_records_its_turn() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config_with_warmup(
-        root.path(),
-        Some(codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
+            "input": [user("use echo")],
         }),
-    );
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("function_call"), "{body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id")
+        .to_owned();
+    assert!(call_id.starts_with("call_"), "{call_id}");
 
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-warmup-thread")
-        .json(&json!({
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    let tools = spawn["mcp_tools"].as_array().expect("tools/list result");
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert_eq!(tools[0]["name"], "echo");
+    assert_eq!(tools[0]["_meta"]["antigravity/alwaysLoad"], true);
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
+            "tools": [{
+                "type": "function",
+                "name": "echo",
+                "description": "Echo the given text",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            }],
             "input": [
-                {"type": "message", "role": "user", "content": "warm this prefix"},
+                user("use echo"),
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "echo",
+                    "arguments": "{\"text\":\"hello\"}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "TOOL-OUTPUT",
+                },
             ],
-        }))
-        .send()
-        .await
-        .expect("post the real turn");
-    let status = response.status();
-    let output = response.text().await.expect("read the real turn");
-    assert!(status.is_success(), "{status}: {output}");
-    assert!(output.contains("AGY_RESUME_OK"), "{output}");
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
 
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let status = get_json("/v1/warmup", address).await;
-        let warm = status["cache"].as_array().is_some_and(|cache| {
-            cache.iter().any(|entry| {
-                entry["provider_id"] == "agy"
-                    && entry["kind"] == "agy"
-                    && entry["last_cache_read_tokens"]
-                        .as_u64()
-                        .is_some_and(|tokens| tokens > 0)
-            })
-        });
-        if warm {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "AGY warmup did not complete: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    let ledger = get_json("/v1/usage/turns?limit=50", address).await;
-    let recorded = ledger.as_array().is_some_and(|turns| {
-        turns.iter().any(|turn| {
-            turn["client"] == "cache-warmup"
-                && turn["provider_id"] == "agy"
-                && turn["cache_read_tokens"]
-                    .as_u64()
-                    .is_some_and(|tokens| tokens > 0)
-        })
-    });
-    assert!(
-        recorded,
-        "AGY warmup must use the normal turn ledger: {ledger}"
-    );
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    assert_eq!(result["output"], "TOOL-OUTPUT");
 }
 
 #[tokio::test]
-async fn agy_cache_warmup_stays_off_after_a_failed_real_turn() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config_with_warmup(
-        root.path(),
-        Some(codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        }),
-    );
-    std::fs::remove_file(root.path().join("oauth/agy.json"))
-        .expect("remove the fixture credential");
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
+async fn agy_changed_history_starts_a_new_session() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+    let thread = "agy-rebuild-thread";
 
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-failed-thread")
-        .json(&json!({
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
-            "input": [{"type": "message", "role": "user", "content": "fail this turn"}],
-        }))
-        .send()
-        .await
-        .expect("post the failing turn");
-    assert!(
-        !response.status().is_success(),
-        "the fixture must fail without its credential"
-    );
+            "input": [user("first turn")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = get_json("/v1/warmup", address).await;
-        let failed = status["cache"].as_array().and_then(|cache| {
-            cache.iter().find(|entry| {
-                entry["provider_id"] == "agy"
-                    && entry["stopped_reason"] == "real request did not complete successfully"
-            })
-        });
-        if let Some(failed) = failed {
-            break failed.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the failed real turn must retire its warmup target: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert!(status["next_due_at_ms"].is_null(), "{status}");
-    assert!(status["last_run_at_ms"].is_null(), "{status}");
-
-    let ledger = get_json("/v1/usage/turns?limit=50", address).await;
-    assert!(
-        !ledger
-            .as_array()
-            .is_some_and(|turns| { turns.iter().any(|turn| turn["client"] == "cache-warmup") }),
-        "a failed real turn must not start a warmup: {ledger}"
-    );
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("different history"), user("second turn")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 2, "{events:?}");
 }
 
 #[tokio::test]
-async fn agy_cache_warmup_stays_off_after_a_cancelled_real_stream() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config_with_warmup(
-        root.path(),
-        Some(codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        }),
-    );
-    let (_gateway, address) = start_gateway_with_env(
-        root.path(),
+async fn agy_streams_incremental_text() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let reply = "STREAMED-REPLY-CHUNKS";
+    let (_gateway, address) = start_gateway(
+        root,
         &bin,
-        &capture,
+        &log,
         &[
-            ("MIXIN_TEST_AGY_DELAY", "1"),
-            ("MIXIN_TEST_AGY_DELAY_MARKER", "CANCEL_MARKER"),
-            ("MIXIN_TEST_AGY_RESULT_DELAY", "5"),
+            ("MIXIN_TEST_AGY_STREAM", "1"),
+            ("MIXIN_TEST_AGY_REPLY", reply),
         ],
     )
     .await;
 
-    let mut response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-cancelled-thread")
-        .json(&json!({
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
-            "input": [{"type": "message", "role": "user", "content": "CANCEL_MARKER"}],
-        }))
-        .send()
-        .await
-        .expect("post the cancellable turn");
-    assert!(response.status().is_success());
+            "input": [user("stream please")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains(reply), "{body}");
+    let deltas = body.matches("response.output_text.delta").count();
     assert!(
-        response
-            .chunk()
-            .await
-            .expect("read the first downstream chunk")
-            .is_some(),
-        "the upstream must start its stream before the client cancels"
-    );
-    drop(response);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = get_json("/v1/warmup", address).await;
-        let cancelled = status["cache"].as_array().and_then(|cache| {
-            cache.iter().find(|entry| {
-                entry["provider_id"] == "agy"
-                    && entry["stopped_reason"] == "real request did not complete successfully"
-            })
-        });
-        if let Some(cancelled) = cancelled {
-            break cancelled.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "cancelling the downstream stream must retire its warmup target: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert!(status["next_due_at_ms"].is_null(), "{status}");
-    assert!(status["last_run_at_ms"].is_null(), "{status}");
-
-    let ledger = get_json("/v1/usage/turns?limit=50", address).await;
-    assert!(
-        !ledger
-            .as_array()
-            .is_some_and(|turns| { turns.iter().any(|turn| turn["client"] == "cache-warmup") }),
-        "a cancelled real turn must not start a warmup: {ledger}"
+        deltas > 1,
+        "expected incremental deltas, got {deltas}: {body}"
     );
 }
 
 #[tokio::test]
-async fn agy_oversized_warmup_request_keeps_the_valid_session_slot() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config_with_warmup(
-        root.path(),
-        Some(codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        }),
-    );
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
-    let client = reqwest::Client::new();
+async fn agy_rejects_generation_options_the_cli_cannot_honor() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
 
-    for (thread, input) in [
-        ("agy-small-thread", "small prompt".to_owned()),
-        ("agy-oversized-thread", "x".repeat(8 * 1024 * 1024 + 4096)),
+    for body in [
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "max_output_tokens": 64, "input": [user("hi")]}),
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "temperature": 0.2, "input": [user("hi")]}),
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "reasoning": {"effort": "none"}, "input": [user("hi")]}),
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "reasoning": {"effort": "low"}, "input": [user("hi")]}),
     ] {
-        let response = client
-            .post(format!("http://{address}/v1/responses"))
-            .header("thread-id", thread)
-            .json(&json!({
-                "model": format!("{MODEL}-agy"),
-                "stream": true,
-                "input": [{"type": "message", "role": "user", "content": input}],
-            }))
-            .send()
-            .await
-            .expect("post the real turn");
-        let status = response.status();
-        let output = response.text().await.expect("read the real turn");
-        assert!(status.is_success(), "{status}: {output}");
+        let (status, text) = post_turn(address, None, body).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
     }
-
-    let status = get_json("/v1/warmup", address).await;
-    let cache = status["cache"]
-        .as_array()
-        .expect("the warmup cache must be an array");
-    let oversized = cache
-        .iter()
-        .find(|entry| entry["skipped_too_large"] == true)
-        .unwrap_or_else(|| panic!("the oversized request must stay visible: {status}"));
-    assert!(oversized["next_due_at_ms"].is_null(), "{oversized}");
-    assert!(
-        oversized["last_error"]
-            .as_str()
-            .is_some_and(|error| error.contains("8 MiB")),
-        "{oversized}"
-    );
-    assert!(
-        cache.iter().any(|entry| {
-            entry["skipped_too_large"] == false
-                && entry["request_bytes"]
-                    .as_u64()
-                    .is_some_and(|bytes| bytes < 8 * 1024 * 1024)
-                && entry["next_due_at_ms"].is_u64()
-        }),
-        "the oversized request must not evict the valid session: {status}"
-    );
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 0, "{events:?}");
 }
 
 #[tokio::test]
-async fn agy_tool_image_alone_selects_http_and_preserves_responses_text() {
-    let root = tempfile::tempdir().unwrap();
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).unwrap();
-    let mock = AgyHttpMock::spawn();
-    write_http_config(
-        root.path(),
-        &format!("http://{}", mock.address),
-        codex_mixin::provider::CacheWarmupPolicy {
-            enabled: false,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        },
-    );
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
-    // Generated transparent 64x64 PNG. No other option should force HTTP.
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAJ0lEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAIB3A0BAAAGveg7oAAAAAElFTkSuQmCC";
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/responses"))
-        .json(&json!({
-            "model": format!("{MODEL}-agy"), "stream": true,
-            "input": [
-                {"type":"message","role":"user","content":"inspect"},
-                {"type":"function_call","name":"inspect","arguments":"{}","call_id":"shot"},
-                {"type":"function_call_output","call_id":"shot","output":[
-                    {"type":"input_text","text":"caption.png"},
-                    {"type":"input_image","image_url":format!("data:image/png;base64,{png}")},
-                    {"type":"input_text","text":"done"}
-                ]}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let output = response.text().await.unwrap();
-    assert!(status.is_success(), "{status}: {output}");
-    assert!(output.contains("AGY_HTTP_OK"), "{output}");
-    let bodies = mock.bodies();
-    let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
-    let request = sent.get("request").unwrap_or(&sent);
-    let result = request["contents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|turn| turn["parts"].as_array().unwrap())
-        .find_map(|part| part.get("functionResponse"))
-        .unwrap();
-    assert_eq!(result["id"], "shot");
-    assert_eq!(result["response"]["output"], "caption.png\ndone");
-    assert_eq!(
-        result["parts"],
-        json!([{"inlineData":{"mimeType":"image/png","data":png}}])
-    );
-}
+async fn agy_failed_start_leaves_no_conversation_file() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) =
+        start_gateway(root, &bin, &log, &[("MIXIN_TEST_AGY_EXIT", "1")]).await;
 
-#[tokio::test]
-async fn agy_http_fallback_replays_the_warmup_payload() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    let mock = AgyHttpMock::spawn();
-    write_http_config(
-        root.path(),
-        &format!("http://{}", mock.address),
-        codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        },
-    );
-    let (_gateway, address) = start_gateway(root.path(), &bin, &capture).await;
-
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-http-thread")
-        .json(&json!({
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
-            "max_output_tokens": 32,
-            "temperature": 0.2,
-            "input": [{"type": "message", "role": "user", "content": "HTTP_SEED_MARKER"}],
-        }))
-        .send()
-        .await
-        .expect("post the HTTP-backed turn");
-    let status = response.status();
-    let output = response.text().await.expect("read the HTTP-backed turn");
-    assert!(status.is_success(), "{status}: {output}");
-    assert!(output.contains("AGY_HTTP_OK"), "{output}");
-
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        let status = get_json("/v1/warmup", address).await;
-        let warm = status["cache"].as_array().is_some_and(|cache| {
-            cache.iter().any(|entry| {
-                entry["provider_id"] == "agy"
-                    && entry["kind"] == "agy"
-                    && entry["last_cache_read_tokens"]
-                        .as_u64()
-                        .is_some_and(|tokens| tokens > 0)
-            })
-        });
-        if warm {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the HTTP fallback warmup did not complete: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    let bodies = mock.bodies();
-    assert!(
-        bodies
-            .iter()
-            .any(|body| body.contains("Reply with exactly OK")
-                && body.contains("\"temperature\":0.2")
-                && body.contains("\"maxOutputTokens\":16")),
-        "the warmup must retain the HTTP generation options: {bodies:?}"
-    );
-    let ledger = get_json("/v1/usage/turns?limit=50", address).await;
-    assert!(
-        ledger.as_array().is_some_and(|turns| {
-            turns.iter().any(|turn| {
-                turn["client"] == "cache-warmup"
-                    && turn["provider_id"] == "agy"
-                    && turn["cache_read_tokens"]
-                        .as_u64()
-                        .is_some_and(|tokens| tokens > 0)
-            })
+            "input": [user("hello")],
         }),
-        "the HTTP warmup must use the normal ledger: {ledger}"
-    );
-}
-
-#[tokio::test]
-async fn agy_cache_warmup_yields_a_worker_to_real_requests() {
-    let root = tempfile::tempdir().expect("temporary root");
-    let bin = install_fake_cli(root.path());
-    let capture = root.path().join("capture");
-    std::fs::create_dir_all(&capture).expect("create the capture directory");
-    write_config_with_warmup(
-        root.path(),
-        Some(codex_mixin::provider::CacheWarmupPolicy {
-            enabled: true,
-            interval_seconds: 30,
-            max_duration_seconds: 180,
-        }),
-    );
-    let (_gateway, address) = start_gateway_with_env(
-        root.path(),
-        &bin,
-        &capture,
-        &[
-            ("MIXIN_TEST_AGY_DELAY", "12"),
-            ("MIXIN_TEST_AGY_DELAY_MARKER", "HOLD_WORKER"),
-        ],
     )
     .await;
-    let started = Instant::now();
-    let client = reqwest::Client::new();
+    assert!(!status.is_success(), "{status}: {body}");
 
-    tokio::time::sleep(Duration::from_millis(13_500)).await;
-    let response = client
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-seed-thread")
-        .json(&json!({
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    let leftovers = std::fs::read_dir(&conversations)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| name.ends_with(".db"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[tokio::test]
+async fn agy_tool_aliases_stay_unique() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let tools: Vec<Value> = (0..12)
+        .map(|index| {
+            json!({
+                "type": "function",
+                "name": format!("{}{index:04}", "x".repeat(60)),
+                "description": "Long colliding tool name",
+                "parameters": {"type": "object", "properties": {}},
+            })
+        })
+        .collect();
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
             "model": format!("{MODEL}-agy"),
             "stream": true,
-            "input": [{"type": "message", "role": "user", "content": "seed a warmup target"}],
-        }))
-        .send()
-        .await
-        .expect("post the seed turn");
-    let status = response.status();
-    let output = response.text().await.expect("read the seed turn");
-    assert!(status.is_success(), "{status}: {output}");
-
-    tokio::time::sleep_until(tokio::time::Instant::from_std(
-        started + Duration::from_secs(35),
-    ))
+            "tools": tools,
+            "input": [user("use tools")],
+        }),
+    )
     .await;
-    let mut holds = Vec::new();
-    for index in 0..3 {
-        let client = client.clone();
-        holds.push(tokio::spawn(async move {
-            let response = client
-                .post(format!("http://{address}/v1/responses"))
-                .header("thread-id", format!("agy-hold-{index}"))
-                .json(&json!({
-                    "model": format!("{MODEL}-agy"),
-                    "stream": true,
-                    "input": [{
-                        "type": "message",
-                        "role": "user",
-                        "content": format!("HOLD_WORKER {index}"),
-                    }],
-                }))
-                .send()
-                .await
-                .expect("post a holding turn");
-            (response.status(), response.text().await.unwrap_or_default())
-        }));
-    }
+    assert!(status.is_success(), "{status}: {body}");
 
-    let deferred_deadline = started + Duration::from_secs(47);
-    let deferred = loop {
-        let status = get_json("/v1/warmup", address).await;
-        let deferred = status["cache"].as_array().and_then(|cache| {
-            cache
-                .iter()
-                .find(|entry| entry["last_error"] == "postponed while real AGY workers are busy")
-        });
-        if let Some(deferred) = deferred {
-            break deferred.clone();
-        }
-        assert!(
-            Instant::now() < deferred_deadline,
-            "the warmup must be postponed while three real workers are busy: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        deferred["last_error"],
-        "postponed while real AGY workers are busy"
-    );
-
-    tokio::time::sleep_until(tokio::time::Instant::from_std(
-        started + Duration::from_millis(46_000),
-    ))
-    .await;
-    let response = client
-        .post(format!("http://{address}/v1/responses"))
-        .header("thread-id", "agy-fourth-real-thread")
-        .json(&json!({
-            "model": format!("{MODEL}-agy"),
-            "stream": true,
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": "HOLD_WORKER fourth",
-            }],
-        }))
-        .send()
-        .await
-        .expect("post the fourth real turn");
-    assert!(
-        response.status().is_success(),
-        "the warmup must leave a worker for the fourth real request: {}",
-        response.status()
-    );
-    drop(response);
-    for hold in holds {
-        hold.abort();
-    }
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    let names: Vec<&str> = spawn["mcp_tools"]
+        .as_array()
+        .expect("tools/list result")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 12, "{names:?}");
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), 12, "{names:?}");
 }
