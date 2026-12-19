@@ -532,7 +532,8 @@ fn is_plan_collaboration_mode(body: &Value) -> bool {
 }
 
 fn has_workspace_cwd_marker(body: &Value) -> bool {
-    input_items(body).any(|item| is_message_item(item) && extract_message_text(item).contains("<cwd>"))
+    input_items(body)
+        .any(|item| is_message_item(item) && extract_message_text(item).contains("<cwd>"))
 }
 
 fn looks_like_code_or_paths(text: &str) -> bool {

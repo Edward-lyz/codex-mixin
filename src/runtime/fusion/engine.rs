@@ -94,12 +94,10 @@ impl FusionEngine {
                         context,
                         Some(gate),
                     ),
-                    FusionWorkflowPattern::Single => self.clone().stream_single_workflow(
-                        plan,
-                        body,
-                        routing.cloned(),
-                        context,
-                    ),
+                    FusionWorkflowPattern::Single => {
+                        self.clone()
+                            .stream_single_workflow(plan, body, routing.cloned(), context)
+                    }
                 };
                 return Ok((stream, returned_body));
             }
@@ -150,11 +148,7 @@ impl FusionEngine {
         self.profile.active_model_now().to_owned()
     }
 
-    fn finish_gate(
-        &self,
-        gate: Option<&Arc<DeferredTurnGate>>,
-        routing: Option<&UpstreamRouting>,
-    ) {
+    fn finish_gate(&self, gate: Option<&Arc<DeferredTurnGate>>, routing: Option<&UpstreamRouting>) {
         if let Some(gate) = gate {
             gate.mark_done();
         }
@@ -175,7 +169,8 @@ impl FusionEngine {
         if let Some(r) = routing.as_ref() {
             // Always clear any leftover deferred gate from a previously aborted
             // or failed turn before planning a new user turn.
-            self.runtime.clear_session_gate(&self.profile.id, &r.session_id);
+            self.runtime
+                .clear_session_gate(&self.profile.id, &r.session_id);
         }
         let stream = async_stream::stream! {
             let context = match FusionContextTurn::prepare(&self.executor, &body, &self.headers).await {

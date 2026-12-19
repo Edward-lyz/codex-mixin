@@ -197,12 +197,7 @@ const FINAL_REVIEW_COMMAND_LABEL_MAX_CHARS: usize = 200;
 fn is_edit_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "apply_patch"
-            | "functions.apply_patch"
-            | "edit"
-            | "write"
-            | "edit_file"
-            | "write_file"
+        "apply_patch" | "functions.apply_patch" | "edit" | "write" | "edit_file" | "write_file"
     )
 }
 
@@ -309,10 +304,7 @@ fn extract_edit_payload(item: &Value) -> Option<String> {
 }
 
 fn extract_command_label(item: &Value) -> String {
-    let name = item
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
     if let Some(raw_args) = item.get("arguments").and_then(Value::as_str)
         && let Ok(args) = serde_json::from_str::<Value>(raw_args)
         && let Some(cmd) = args
@@ -335,7 +327,10 @@ fn push_bounded<T>(ring: &mut std::collections::VecDeque<T>, item: T, limit: usi
     ring.push_back(item);
 }
 
-fn fit_recent_within_budget(items: std::collections::VecDeque<String>, max_chars: usize) -> Vec<String> {
+fn fit_recent_within_budget(
+    items: std::collections::VecDeque<String>,
+    max_chars: usize,
+) -> Vec<String> {
     let mut kept = Vec::new();
     let mut remaining = max_chars;
     for entry in items.into_iter().rev() {
@@ -389,7 +384,11 @@ pub(super) fn extract_turn_execution_evidence(items: &[Value]) -> Option<String>
                 }
             }
             Some("function_call_output" | "custom_tool_call_output") => {
-                let output = item.get("output").and_then(Value::as_str).unwrap_or("").trim();
+                let output = item
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 if output.is_empty() {
                     continue;
                 }
@@ -582,7 +581,9 @@ pub(super) fn extract_user_task(body: &Value, history: Option<&[Value]>) -> Stri
             Some("user") => "user",
             // Skip transitional commentary messages emitted during an ongoing
             // tool loop so they do not split the active turn's <CURRENT_REQUEST>.
-            Some("assistant") if item.get("phase").and_then(Value::as_str) == Some("commentary") => {
+            Some("assistant")
+                if item.get("phase").and_then(Value::as_str) == Some("commentary") =>
+            {
                 continue;
             }
             Some("assistant") => "assistant",
