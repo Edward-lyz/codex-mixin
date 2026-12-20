@@ -27,7 +27,7 @@ use sessions::Plan;
 /// reservation keeps one slot free for real requests.
 pub(super) const MAX_WORKERS: usize = 4;
 /// Model id suffixes that select a reasoning effort in the AGY catalogue.
-const EFFORT_SUFFIXES: [(&str, &str); 8] = [
+pub(super) const EFFORT_SUFFIXES: [(&str, &str); 8] = [
     ("-low", "low"),
     ("-medium", "medium"),
     ("-high", "high"),
@@ -91,12 +91,6 @@ impl UpstreamAccess {
                 "the personal Antigravity CLI cannot represent this request: {error}"
             ))
         })?;
-        let (_, overflow) = normalized.split_rules();
-        if overflow.len() > fingerprint::MAX_RULES_BYTES {
-            return Err(GatewayError::BadRequest(
-                "client instructions exceed the two AGY rules files".to_owned(),
-            ));
-        }
         let (model_arg, effort_arg) = cli_model_flags(provider, model, effort)?;
         let fingerprint = session_fingerprint(model, effort, &normalized);
         let bridge = self.claude_code.bridge().await?;

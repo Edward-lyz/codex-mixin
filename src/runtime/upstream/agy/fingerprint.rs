@@ -22,6 +22,9 @@ const MCP_PREFIX: &str = "mcp_";
 const MAX_WIRE_NAME: usize = 64;
 /// AGY truncates one rules file at 24,000 bytes (its bundled rules guide).
 pub(super) const MAX_RULES_BYTES: usize = 24_000;
+/// Combined size of the two workspace rules files; instructions beyond it
+/// ride in an extra conversation turn instead of being rejected.
+pub(super) const RULES_HEAD_BYTES: usize = 2 * MAX_RULES_BYTES;
 
 /// Tools AGY declares itself; client aliases never reuse these names.
 const BUILTIN_TOOLS: &[&str] = &[
@@ -325,9 +328,10 @@ pub(super) struct Normalized {
 }
 
 impl Normalized {
-    /// The rules file body and the part AGY would truncate from the file.
-    pub(super) fn split_rules(&self) -> (String, String) {
-        split_rules(&self.rules)
+    /// The two rules files plus the remainder that must travel as an extra
+    /// conversation turn.
+    pub(super) fn split_instructions(&self) -> (String, String) {
+        split_at(&self.rules, RULES_HEAD_BYTES)
     }
 }
 
@@ -341,8 +345,16 @@ pub(super) fn split_rules(rules: &str) -> (String, String) {
     while !rules.is_char_boundary(cut) {
         cut -= 1;
     }
-    if let Some(newline) = rules[..cut].rfind('\n') {
-        cut = newline + 1;
+    (rules[..cut].to_owned(), rules[cut..].to_owned())
+}
+
+fn split_at(rules: &str, limit: usize) -> (String, String) {
+    if rules.len() <= limit {
+        return (rules.to_owned(), String::new());
+    }
+    let mut cut = limit;
+    while !rules.is_char_boundary(cut) {
+        cut -= 1;
     }
     (rules[..cut].to_owned(), rules[cut..].to_owned())
 }

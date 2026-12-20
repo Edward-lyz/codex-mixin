@@ -101,6 +101,7 @@ pub(super) fn create(
     path: &Path,
     ids: &Ids,
     workspace: &str,
+    model_config: Option<&[u8]>,
     pieces: &[Piece],
 ) -> anyhow::Result<usize> {
     let mut db = Connection::open(path).context("create private AGY conversation")?;
@@ -198,7 +199,7 @@ pub(super) fn create(
             "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
             params![
                 turn as i64,
-                generation_metadata(kinds, &execution),
+                generation_metadata(kinds, &execution, model_config),
                 kinds.len() as i64
             ],
         )?;
@@ -265,6 +266,90 @@ fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     db.busy_timeout(Duration::from_secs(1))
         .context("set AGY conversation busy timeout")?;
     Ok(db)
+}
+
+/// Model configuration from the newest conversation store for `model`.
+/// The CLI's context summarization hook requires it in the generator
+/// metadata; a new store copies it from an existing store.
+pub(super) fn generation_template(conversations: &Path, model: &str) -> Option<Vec<u8>> {
+    let mut entries = std::fs::read_dir(conversations)
+        .ok()?
+        .flatten()
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok());
+    let mut family_match = None;
+    for entry in entries.into_iter().rev() {
+        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("db") {
+            continue;
+        }
+        let Ok(db) = open_readonly(&entry.path()) else {
+            continue;
+        };
+        let Ok(mut query) = db.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
+        else {
+            continue;
+        };
+        let Ok(data) = query.query_row([], |row| row.get::<_, Vec<u8>>(0)) else {
+            continue;
+        };
+        let Ok(view) = GenerationView::decode(&data[..]) else {
+            continue;
+        };
+        let Some(config) = view.config else {
+            continue;
+        };
+        let Ok(model_view) = ModelConfigView::decode(&config[..]) else {
+            continue;
+        };
+        let Some(name) = model_view.model.as_deref() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(model) {
+            return Some(data);
+        }
+        if family_match.is_none() && model_family(name) == model_family(model) {
+            family_match = Some(data);
+        }
+    }
+    family_match
+}
+
+fn model_family(model: &str) -> String {
+    let lower = model.to_ascii_lowercase();
+    for (suffix, _) in super::EFFORT_SUFFIXES {
+        if let Some(family) = lower.strip_suffix(suffix) {
+            return family.to_owned();
+        }
+    }
+    lower
+}
+
+#[derive(Message)]
+struct GenerationView {
+    #[prost(bytes, optional, tag = "1")]
+    prompt: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "3")]
+    config: Option<Vec<u8>>,
+    #[prost(bytes, optional, tag = "8")]
+    timestamps: Option<Vec<u8>>,
+}
+
+#[derive(Message)]
+struct ModelConfigView {
+    #[prost(string, optional, tag = "28")]
+    model: Option<String>,
+}
+
+#[derive(Message)]
+struct PromptView {
+    #[prost(int32, optional, tag = "3")]
+    model_enum: Option<i32>,
+    #[prost(bytes, optional, tag = "4")]
+    config: Option<Vec<u8>>,
+    #[prost(string, optional, tag = "19")]
+    model_family: Option<String>,
+    #[prost(string, optional, tag = "21")]
+    model_name: Option<String>,
 }
 
 fn planner_view(payload: &[u8], metadata: Option<&[u8]>) -> anyhow::Result<Option<Planner>> {
@@ -363,9 +448,37 @@ fn execution_metadata(turn: usize, execution: &str) -> Vec<u8> {
 }
 
 /// One generation (user turn) with the step kinds it covered.
-fn generation_metadata(kinds: &[u8], execution: &str) -> Vec<u8> {
+fn generation_metadata(kinds: &[u8], execution: &str, model_config: Option<&[u8]>) -> Vec<u8> {
     let mut data = Vec::new();
     bytes::encode(2, &kinds.to_vec(), &mut data);
+    if let Some(config) = model_config
+        && let Ok(template) = GenerationView::decode(config)
+    {
+        if let Some(prompt) = template.prompt
+            && let Ok(view) = PromptView::decode(&prompt[..])
+        {
+            let mut prompt = Vec::new();
+            if let Some(model_enum) = view.model_enum {
+                int32::encode(3, &model_enum, &mut prompt);
+            }
+            if let Some(config) = view.config {
+                bytes::encode(4, &config, &mut prompt);
+            }
+            if let Some(family) = view.model_family {
+                string::encode(19, &family, &mut prompt);
+            }
+            if let Some(name) = view.model_name {
+                string::encode(21, &name, &mut prompt);
+            }
+            bytes::encode(1, &prompt, &mut data);
+        }
+        if let Some(config) = template.config {
+            bytes::encode(3, &config, &mut data);
+        }
+        if let Some(timestamps) = template.timestamps {
+            bytes::encode(8, &timestamps, &mut data);
+        }
+    }
     string::encode(4, &execution.to_owned(), &mut data);
     data
 }

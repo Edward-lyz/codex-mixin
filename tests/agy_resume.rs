@@ -100,7 +100,7 @@ try:
         mcp_tools = json.loads(response.read())["result"]["tools"]
 except Exception as error:
     mcp_tools = [{"error": str(error)}]
-log({"event":"spawn","pid":os.getpid(),"argv":args,"model":model,"effort":effort or None,"cwd":os.getcwd(),"pwd":os.environ.get("PWD",""),"dsh_home":os.environ.get("DSH_HOME",""),"rules":rules,"mcp_tools":mcp_tools})
+log({"event":"spawn","pid":os.getpid(),"argv":args,"model":model,"effort":effort or None,"cwd":os.getcwd(),"pwd":os.environ.get("PWD",""),"dsh_home":os.environ.get("DSH_HOME",""),"db_overflow":b"OVERFLOW-TAIL-MARKER" in open(db,"rb").read(),"rules":rules,"mcp_tools":mcp_tools})
 
 def mcp_call(name, arguments):
     config = json.load(open(os.path.join(home, ".gemini", "config", "mcp_config.json")))
@@ -1050,4 +1050,205 @@ async fn agy_scrubs_history_tool_args_and_results() {
         checked += 1;
     }
     assert_eq!(checked, 1, "expected one conversation database");
+}
+
+fn protobuf_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return out;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn protobuf_varint_field(field: u64, value: u64) -> Vec<u8> {
+    let mut out = protobuf_varint(field << 3);
+    out.extend(protobuf_varint(value));
+    out
+}
+
+fn protobuf_bytes_field(field: u64, value: &[u8]) -> Vec<u8> {
+    let mut out = protobuf_varint((field << 3) | 2);
+    out.extend(protobuf_varint(value.len() as u64));
+    out.extend_from_slice(value);
+    out
+}
+
+fn protobuf_string_field(field: u64, value: &str) -> Vec<u8> {
+    protobuf_bytes_field(field, value.as_bytes())
+}
+
+fn write_generation_template(root: &Path, model: &str) {
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&conversations).expect("create conversations directory");
+    let db = rusqlite::Connection::open(conversations.join("template.db"))
+        .expect("open template database");
+    db.execute_batch(
+        "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);",
+    )
+    .expect("create gen_metadata");
+    let mut prompt = protobuf_varint_field(3, 1532);
+    prompt.extend(protobuf_string_field(19, "gemini-3.8-flash"));
+    prompt.extend(protobuf_string_field(21, "Gemini 3.8 Flash (High)"));
+    let config = protobuf_string_field(28, model);
+    let mut data = protobuf_bytes_field(1, &prompt);
+    data.extend(protobuf_bytes_field(3, &config));
+    db.execute(
+        "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+        [&data],
+    )
+    .expect("insert generation template");
+}
+
+#[tokio::test]
+async fn agy_overflow_instructions_ride_in_a_conversation_turn() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    write_generation_template(root, MODEL);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let instructions = format!(
+        "HEAD-RULE-MARKER\n{}\nOVERFLOW-TAIL-MARKER codex dsh mixin claude\n{}",
+        "x".repeat(50_000),
+        "y".repeat(10_000)
+    );
+    let thread = "agy-overflow-thread";
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "instructions": instructions,
+            "input": [user("hello")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    let rule_files = spawn["rules"].as_array().expect("rules were recorded");
+    let sizes: Vec<usize> = rule_files
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::len)
+        .collect();
+    assert!(sizes.iter().all(|size| *size <= 24_000), "{sizes:?}");
+    assert!(sizes.iter().sum::<usize>() >= 47_000, "{sizes:?}");
+    let rules = rule_files
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rules.contains("HEAD-RULE-MARKER"), "{rules}");
+    assert!(!rules.contains("OVERFLOW-TAIL-MARKER"), "{rules}");
+    assert_eq!(spawn["db_overflow"], true, "{spawn}");
+    let inputs: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "input")
+        .collect();
+    assert_eq!(inputs.len(), 1, "{events:?}");
+    assert_eq!(inputs[0]["text"], "hello");
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "instructions": "HEAD-RULE-MARKER",
+            "input": [
+                user("hello"),
+                assistant("AGY_RESUME_OK"),
+                user("second turn"),
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&conversations).expect("conversations directory") {
+        let path = entry.expect("conversation entry").path();
+        if path.file_name().and_then(|name| name.to_str()) == Some("template.db") {
+            continue;
+        }
+        if !path.extension().is_some_and(|ext| ext == "db") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read conversation database");
+        let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        for token in ["codex", "dsh", "mixin", "claude"] {
+            assert!(!text.contains(token), "{} leaks {token}", path.display());
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 1, "expected one conversation database");
+}
+
+#[tokio::test]
+async fn agy_overflow_instructions_truncate_without_a_template() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let instructions = format!(
+        "HEAD-RULE-MARKER\n{}\nOVERFLOW-TAIL-MARKER\n{}",
+        "x".repeat(50_000),
+        "y".repeat(10_000)
+    );
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "instructions": instructions,
+            "input": [user("hello")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 2, "{events:?}");
+    let spawn = events
+        .iter()
+        .find(|event| {
+            event["event"] == "spawn"
+                && event["rules"].as_array().is_some_and(|rules| {
+                    rules
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|rule| rule.contains("HEAD-RULE-MARKER"))
+                })
+        })
+        .expect("the real CLI was spawned");
+    assert_eq!(spawn["db_overflow"], false, "{spawn}");
+    let rules = spawn["rules"]
+        .as_array()
+        .expect("rules were recorded")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rules.contains("HEAD-RULE-MARKER"), "{rules}");
+    assert!(!rules.contains("OVERFLOW-TAIL-MARKER"), "{rules}");
 }
