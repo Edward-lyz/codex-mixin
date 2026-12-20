@@ -23,7 +23,7 @@ const MAX_WIRE_NAME: usize = 64;
 /// AGY truncates one rules file at 24,000 bytes (its bundled rules guide).
 pub(super) const MAX_RULES_BYTES: usize = 24_000;
 /// Combined size of the two workspace rules files; instructions beyond it
-/// ride in an extra conversation turn instead of being rejected.
+/// ride as a prefix of the first user message instead of being rejected.
 pub(super) const RULES_HEAD_BYTES: usize = 2 * MAX_RULES_BYTES;
 
 /// Tools AGY declares itself; client aliases never reuse these names.
@@ -333,6 +333,17 @@ impl Normalized {
     pub(super) fn split_instructions(&self) -> (String, String) {
         split_at(&self.rules, RULES_HEAD_BYTES)
     }
+}
+
+/// Chat model family name the CLI stores in generation metadata: the model id
+/// without its effort suffix.
+pub(super) fn model_family(model: &str) -> String {
+    for (suffix, _) in super::EFFORT_SUFFIXES {
+        if let Some(family) = model.strip_suffix(suffix) {
+            return family.to_owned();
+        }
+    }
+    model.to_owned()
 }
 
 /// Split client instructions at the CLI's per-file limit. The head goes to

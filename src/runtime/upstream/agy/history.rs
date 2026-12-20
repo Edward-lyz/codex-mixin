@@ -11,7 +11,7 @@ use anyhow::Context;
 use base64::Engine;
 use prost::Message;
 use prost::encoding::{bytes, int32, int64, string};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -101,7 +101,6 @@ pub(super) fn create(
     path: &Path,
     ids: &Ids,
     workspace: &str,
-    model_config: Option<&[u8]>,
     pieces: &[Piece],
 ) -> anyhow::Result<usize> {
     let mut db = Connection::open(path).context("create private AGY conversation")?;
@@ -179,17 +178,18 @@ pub(super) fn create(
                 }
             }
         };
-        let kind = u8::try_from(step.kind).context("AGY step type out of range")?;
-        let kinds = &mut turns
-            .last_mut()
-            .context("AGY history starts without a user message")?
-            .1;
-        kinds.push(kind);
+        if !matches!(piece, Piece::User { .. }) {
+            let indices = &mut turns
+                .last_mut()
+                .context("AGY history starts without a user message")?
+                .1;
+            encode_varint(index as u64, indices);
+        }
         insert.execute(params![index as i64, step.kind, DONE, step.encode_to_vec()])?;
         index += 1;
     }
     drop(insert);
-    for (turn, (_, kinds)) in turns.iter().enumerate() {
+    for (turn, (_, indices)) in turns.iter().enumerate() {
         let execution = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO executor_metadata (idx, data) VALUES (?1, ?2)",
@@ -197,22 +197,7 @@ pub(super) fn create(
         )?;
         tx.execute(
             "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
-            params![
-                turn as i64,
-                generation_metadata(kinds, &execution, model_config),
-                kinds.len() as i64
-            ],
-        )?;
-    }
-    if turns.is_empty() && model_config.is_some() {
-        let execution = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO executor_metadata (idx, data) VALUES (0, ?1)",
-            params![execution_metadata(0, &execution)],
-        )?;
-        tx.execute(
-            "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
-            params![generation_metadata(&[], &execution, model_config)],
+            params![turn as i64, generation_metadata(indices, &execution), 0],
         )?;
     }
     tx.commit()?;
@@ -279,90 +264,123 @@ fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     Ok(db)
 }
 
-/// Model configuration from the newest conversation store for `model`.
-/// The CLI's context summarization hook requires it in the generator
-/// metadata; a new store copies it from an existing store.
-pub(super) fn generation_template(conversations: &Path, model: &str) -> Option<Vec<u8>> {
-    let mut entries = std::fs::read_dir(conversations)
-        .ok()?
-        .flatten()
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok());
-    let mut family_match = None;
-    for entry in entries.into_iter().rev() {
-        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("db") {
-            continue;
-        }
-        let Ok(db) = open_readonly(&entry.path()) else {
-            continue;
-        };
-        let Ok(mut query) = db.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
-        else {
-            continue;
-        };
-        let Ok(data) = query.query_row([], |row| row.get::<_, Vec<u8>>(0)) else {
-            continue;
-        };
-        let Ok(view) = GenerationView::decode(&data[..]) else {
-            continue;
-        };
-        let Some(config) = view.config else {
-            continue;
-        };
-        let Ok(model_view) = ModelConfigView::decode(&config[..]) else {
-            continue;
-        };
-        let Some(name) = model_view.model.as_deref() else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case(model) {
-            return Some(data);
-        }
-        if family_match.is_none() && model_family(name) == model_family(model) {
-            family_match = Some(data);
+/// Ensure the last generation metadata carries the chat model family the CLI
+/// stores in field 19 of the prompt. Some intermediate generations omit it,
+/// and the checkpointer refuses to summarize without it.
+pub(super) fn ensure_model_family(database: &Path, family: &str) -> anyhow::Result<()> {
+    let db = Connection::open(database).context("open private AGY conversation")?;
+    db.busy_timeout(Duration::from_secs(1))
+        .context("set AGY conversation busy timeout")?;
+    let row = db
+        .query_row(
+            "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()
+        .context("read AGY generation metadata")?;
+    let Some((idx, data)) = row else {
+        return Ok(());
+    };
+    let ranges = field_ranges(&data);
+    let Some((_, start, end)) = ranges.iter().find(|(field, _, _)| *field == 1) else {
+        return Ok(());
+    };
+    let Some(prompt) = length_delimited(&data, *start, *end) else {
+        return Ok(());
+    };
+    if field_ranges(prompt)
+        .iter()
+        .any(|(field, _, _)| *field == 19)
+    {
+        return Ok(());
+    }
+    let mut patched = prompt.to_vec();
+    string::encode(19, &family.to_owned(), &mut patched);
+    let mut new_data = Vec::with_capacity(data.len() + family.len() + 4);
+    for (field, start, end) in &ranges {
+        if *field == 1 {
+            bytes::encode(1, &patched, &mut new_data);
+        } else {
+            new_data.extend_from_slice(&data[*start..*end]);
         }
     }
-    family_match
+    db.execute(
+        "UPDATE gen_metadata SET data = ?1 WHERE idx = ?2",
+        params![new_data, idx],
+    )
+    .context("update AGY generation metadata")?;
+    Ok(())
 }
 
-fn model_family(model: &str) -> String {
-    let lower = model.to_ascii_lowercase();
-    for (suffix, _) in super::EFFORT_SUFFIXES {
-        if let Some(family) = lower.strip_suffix(suffix) {
-            return family.to_owned();
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
         }
     }
-    lower
 }
 
-#[derive(Message)]
-struct GenerationView {
-    #[prost(bytes, optional, tag = "1")]
-    prompt: Option<Vec<u8>>,
-    #[prost(bytes, optional, tag = "3")]
-    config: Option<Vec<u8>>,
-    #[prost(bytes, optional, tag = "8")]
-    timestamps: Option<Vec<u8>>,
+fn field_ranges(data: &[u8]) -> Vec<(u32, usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let start = pos;
+        let Some(key) = read_varint(data, &mut pos) else {
+            break;
+        };
+        let field = (key >> 3) as u32;
+        let wire = key & 7;
+        let ok = match wire {
+            0 => read_varint(data, &mut pos).is_some(),
+            1 => {
+                pos += 8;
+                pos <= data.len()
+            }
+            2 => {
+                let Some(len) = read_varint(data, &mut pos) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                pos = pos.saturating_add(len);
+                pos <= data.len()
+            }
+            5 => {
+                pos += 4;
+                pos <= data.len()
+            }
+            _ => false,
+        };
+        if !ok {
+            break;
+        }
+        ranges.push((field, start, pos));
+    }
+    ranges
 }
 
-#[derive(Message)]
-struct ModelConfigView {
-    #[prost(string, optional, tag = "28")]
-    model: Option<String>,
+fn length_delimited(data: &[u8], start: usize, end: usize) -> Option<&[u8]> {
+    let mut pos = start;
+    let _key = read_varint(data, &mut pos)?;
+    let len = usize::try_from(read_varint(data, &mut pos)?).ok()?;
+    let value_start = pos;
+    let value_end = value_start.checked_add(len)?;
+    if value_end != end {
+        return None;
+    }
+    data.get(value_start..value_end)
 }
-
-#[derive(Message)]
-struct PromptView {
-    #[prost(int32, optional, tag = "3")]
-    model_enum: Option<i32>,
-    #[prost(bytes, optional, tag = "4")]
-    config: Option<Vec<u8>>,
-    #[prost(string, optional, tag = "19")]
-    model_family: Option<String>,
-    #[prost(string, optional, tag = "21")]
-    model_name: Option<String>,
-}
-
 fn planner_view(payload: &[u8], metadata: Option<&[u8]>) -> anyhow::Result<Option<Planner>> {
     let step = StepProto::decode(payload)?;
     let Some(response) = step.planner_response else {
@@ -458,40 +476,24 @@ fn execution_metadata(turn: usize, execution: &str) -> Vec<u8> {
     data
 }
 
-/// One generation (user turn) with the step kinds it covered.
-fn generation_metadata(kinds: &[u8], execution: &str, model_config: Option<&[u8]>) -> Vec<u8> {
+/// One generation (user turn) with the packed step indices it covered.
+fn generation_metadata(indices: &[u8], execution: &str) -> Vec<u8> {
     let mut data = Vec::new();
-    bytes::encode(2, &kinds.to_vec(), &mut data);
-    if let Some(config) = model_config
-        && let Ok(template) = GenerationView::decode(config)
-    {
-        if let Some(prompt) = template.prompt
-            && let Ok(view) = PromptView::decode(&prompt[..])
-        {
-            let mut prompt = Vec::new();
-            if let Some(model_enum) = view.model_enum {
-                int32::encode(3, &model_enum, &mut prompt);
-            }
-            if let Some(config) = view.config {
-                bytes::encode(4, &config, &mut prompt);
-            }
-            if let Some(family) = view.model_family {
-                string::encode(19, &family, &mut prompt);
-            }
-            if let Some(name) = view.model_name {
-                string::encode(21, &name, &mut prompt);
-            }
-            bytes::encode(1, &prompt, &mut data);
-        }
-        if let Some(config) = template.config {
-            bytes::encode(3, &config, &mut data);
-        }
-        if let Some(timestamps) = template.timestamps {
-            bytes::encode(8, &timestamps, &mut data);
-        }
-    }
+    bytes::encode(2, &indices.to_vec(), &mut data);
     string::encode(4, &execution.to_owned(), &mut data);
     data
+}
+
+fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
 }
 
 #[derive(Message)]

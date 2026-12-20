@@ -49,11 +49,11 @@ const READY_TIMEOUT: Duration = Duration::from_secs(50);
 const CONTINUE_PROMPT: &str = "Continue from where the conversation above left off.";
 /// Header for client instructions that did not fit in the two rules files.
 const OVERFLOW_HEADER: &str = "[Client instructions continued]\n";
-/// Prompt for the template turn that lets the CLI record its generator
-/// metadata when no conversation store exists yet.
-const TEMPLATE_PROMPT: &str = "Reply with exactly OK and do not use any tools.";
-/// Upper bound for the template turn.
-const TEMPLATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Keep the CLI from auto-compacting injected histories: the gateway writes
+/// conversation stores itself and the CLI's summarization hook expects native
+/// per-turn generator metadata once it triggers. The model context window is
+/// far larger than the conversations the gateway injects.
+const AUTO_COMPACT_OVERRIDE: &str = "95%";
 /// Default terminal identity used when the gateway has no terminal of its
 /// own; these are only telemetry inputs and never reach the model request.
 const DEFAULT_TERM_PROGRAM: &str = "ghostty";
@@ -147,6 +147,7 @@ pub(super) struct Session {
     events: Option<mpsc::Receiver<TuiEvent>>,
     desk: Arc<LiveTools>,
     database: PathBuf,
+    model_family: String,
     fingerprint: u64,
     accepted: Vec<Piece>,
     next_step: usize,
@@ -178,6 +179,33 @@ impl Session {
             GatewayError::Upstream("Personal Antigravity CLI is not running".to_owned())
         })
     }
+
+    /// Add the chat model family to the last generation metadata when the
+    /// CLI omitted it, so the checkpointer can summarize the conversation.
+    pub(super) async fn ensure_model_family(&self) -> anyhow::Result<()> {
+        let database = self.database.clone();
+        let family = self.model_family.clone();
+        tokio::task::spawn_blocking(move || history::ensure_model_family(&database, &family))
+            .await?
+    }
+}
+
+/// Apply the next plan to a live session after patching its generation
+/// metadata so the CLI's checkpointer sees the chat model family.
+pub(super) async fn continue_session(
+    session: &mut Session,
+    plan: Option<Plan>,
+) -> Result<(), GatewayError> {
+    if let Some(plan) = plan {
+        if let Err(error) = session.ensure_model_family().await {
+            tracing::warn!(error = %error, "AGY generation metadata patch failed");
+        }
+        match plan {
+            Plan::Resume(results) => session.deliver(results),
+            Plan::Submit(text) => session.submit(&text).await?,
+        }
+    }
+    Ok(())
 }
 
 /// Decide how a live session continues, or None when its history no longer
@@ -287,50 +315,16 @@ pub(super) async fn spawn(
     let pieces = normalized.pieces.clone();
     let url = desk.url();
     let model = model.to_owned();
+    let model_family = fingerprint::model_family(&model);
+    let family_for_prepare = model_family.clone();
     let effort = effort.map(str::to_owned);
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Prepared> {
-        let mut overflow = overflow;
         let profile = Profile::open(&provider_id, &login)?;
         let workspace = profile.workspace(&rules)?;
         profile.set_mcp_server(&url)?;
         let ids = Ids::default();
         let database = profile.database(&ids.cascade);
         let (mut history_pieces, mut input) = opening(&pieces);
-        let resolved = effort.as_ref().map_or_else(
-            || model.clone(),
-            |effort| format!("{model}-{effort}"),
-        );
-        let template = if overflow.is_empty() {
-            None
-        } else {
-            let mut template = history::generation_template(&profile.conversations, &resolved)
-                .or_else(|| history::generation_template(&profile.conversations, &model));
-            if template.is_none() {
-                if let Err(error) = warm_template(
-                    &program,
-                    &profile,
-                    &model,
-                    effort.as_deref(),
-                    &resolved,
-                ) {
-                    tracing::warn!(
-                        error = %error,
-                        model = %resolved,
-                        "AGY template turn failed"
-                    );
-                }
-                template = history::generation_template(&profile.conversations, &resolved)
-                    .or_else(|| history::generation_template(&profile.conversations, &model));
-            }
-            if template.is_none() {
-                tracing::warn!(
-                    model = %resolved,
-                    "no AGY conversation store for this model; truncating client instructions to the rules budget"
-                );
-                overflow.clear();
-            }
-            template
-        };
         if !overflow.is_empty() {
             let header = format!("{OVERFLOW_HEADER}{overflow}\n\n");
             if let Some(Piece::User { text }) = history_pieces.first_mut() {
@@ -343,9 +337,9 @@ pub(super) async fn spawn(
             &database,
             &ids,
             &workspace.to_string_lossy(),
-            template.as_deref(),
             &history_pieces,
         )?;
+        history::ensure_model_family(&database, &family_for_prepare)?;
         let command = command(
             &program,
             &profile.home,
@@ -384,6 +378,7 @@ pub(super) async fn spawn(
         events: Some(events),
         desk,
         database: prepared.database,
+        model_family,
         fingerprint,
         accepted: normalized.pieces.clone(),
         next_step: prepared.steps,
@@ -465,6 +460,7 @@ fn command(
     command.env_remove("OLDPWD");
     command.env_remove("_");
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true");
+    command.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", AUTO_COMPACT_OVERRIDE);
     command.env_remove("GIT_DIR");
     command.env_remove("GIT_WORK_TREE");
     command.args(["--model", model]);
@@ -482,79 +478,6 @@ fn command(
         }
     }
     command
-}
-
-/// Run one small turn in a separate store when a client sends more
-/// instructions than the rules budget and no conversation store exists yet.
-/// The CLI records its generator metadata on that turn; later stores copy it.
-fn warm_template(
-    program: &Path,
-    profile: &Profile,
-    model: &str,
-    effort: Option<&str>,
-    resolved: &str,
-) -> anyhow::Result<()> {
-    let workspace = profile.workspace("")?;
-    let ids = Ids::default();
-    let database = profile.database(&ids.cascade);
-    history::create(&database, &ids, &workspace.to_string_lossy(), None, &[])?;
-    let cleanup = ConversationFile::new(database.clone());
-    let command = command(program, &profile.home, &workspace, model, effort);
-    let (child, input, mut events) =
-        crate::platform::agy_interactive::spawn_tui(&command, Some(&ids.cascade))?;
-    let deadline = Instant::now() + READY_TIMEOUT;
-    loop {
-        match events.try_recv() {
-            Ok(TuiEvent::Ready) => break,
-            Ok(TuiEvent::Failed(reason)) => {
-                anyhow::bail!("AGY template turn failed: {reason}");
-            }
-            Ok(TuiEvent::Answered(_)) => {}
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                anyhow::ensure!(
-                    Instant::now() < deadline,
-                    "AGY template turn did not become ready"
-                );
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                anyhow::bail!("AGY template turn stopped before becoming ready");
-            }
-        }
-    }
-    input
-        .blocking_send(TEMPLATE_PROMPT.to_owned())
-        .map_err(|_| anyhow::anyhow!("AGY template turn stopped before accepting input"))?;
-    let reader = history::Reader::open(&database)?;
-    let deadline = Instant::now() + TEMPLATE_TIMEOUT;
-    loop {
-        let steps = reader.steps_since(0)?;
-        if steps
-            .iter()
-            .any(|step| step.kind == history::PLANNER_RESPONSE && step.status == history::DONE)
-        {
-            break;
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "AGY template turn did not finish"
-        );
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if history::generation_template(&profile.conversations, resolved).is_some() {
-            drop(child);
-            std::mem::forget(cleanup);
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    drop(child);
-    anyhow::bail!("AGY CLI did not record generator metadata");
 }
 
 /// Turn the CLI's tool result text into an MCP CallToolResult.

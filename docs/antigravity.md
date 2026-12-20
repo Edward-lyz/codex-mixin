@@ -60,10 +60,13 @@ thinking level and returns a single candidate.
 Client instructions that fit in the two workspace rules files are written to
 `AGENTS.md` and `GEMINI.md`. A longer instruction set keeps the first 48,000
 bytes there and prepends the remainder to the first user message so the CLI's
-rules budget does not truncate it. The store carries a model configuration
-from an existing conversation in the profile; when none exists, Mixin runs one
-small template turn to record it, and only truncates the remainder if that
-turn fails.
+rules budget does not truncate it. The gateway raises the CLI's auto-compaction
+threshold to 95% of the model context window (`AGY_CLI_AUTO_COMPACT_OVERRIDE`),
+because the CLI's summarization hook expects native per-turn generator
+metadata that injected conversation stores do not carry. Before resuming or
+submitting a turn, the gateway adds the chat model family to the last
+generation metadata when the CLI omitted it, so a tool-result continuation
+does not trigger the same hook.
 
 ## Models and refresh
 

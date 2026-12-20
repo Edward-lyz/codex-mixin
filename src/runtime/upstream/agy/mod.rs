@@ -21,7 +21,6 @@ use super::UpstreamAccess;
 use crate::error::GatewayError;
 use crate::provider::{ProviderRuntime, agy, auth};
 pub(crate) use sessions::AgySessions;
-use sessions::Plan;
 
 /// Concurrent model turns across all personal AGY sessions. The warmup
 /// reservation keeps one slot free for real requests.
@@ -121,11 +120,7 @@ impl UpstreamAccess {
             }
         };
         session.accept(&normalized.pieces);
-        match plan {
-            Some(Plan::Resume(results)) => session.deliver(results),
-            Some(Plan::Submit(text)) => session.submit(&text).await?,
-            None => {}
-        }
+        sessions::continue_session(&mut session, plan).await?;
         let tools = normalized.tools;
         let (sender, receiver) = tokio::sync::mpsc::channel(sessions::EVENT_QUEUE);
         let sessions = self.agy.clone();
