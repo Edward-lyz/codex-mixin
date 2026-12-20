@@ -27,14 +27,19 @@ use sessions::Plan;
 /// reservation keeps one slot free for real requests.
 pub(super) const MAX_WORKERS: usize = 4;
 /// Model id suffixes that select a reasoning effort in the AGY catalogue.
-const EFFORT_SUFFIXES: [(&str, &str); 6] = [
+const EFFORT_SUFFIXES: [(&str, &str); 8] = [
     ("-low", "low"),
     ("-medium", "medium"),
     ("-high", "high"),
     ("-xhigh", "xhigh"),
     ("-max", "max"),
     ("-none", "none"),
+    ("-minimal", "low"),
+    ("-ultra", "max"),
 ];
+/// Effort variants tried when a client asks for `off`/`none` and the model
+/// has no none variant; the first catalogue match wins.
+const EFFORT_FALLBACK_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 impl UpstreamAccess {
     pub(crate) fn reserve_agy_warmup(&self) -> Option<OwnedSemaphorePermit> {
@@ -321,28 +326,67 @@ fn cli_model_flags(
             "unknown personal Antigravity model: {model}"
         )));
     }
+    let canonical = known
+        .iter()
+        .find(|id| id.eq_ignore_ascii_case(model))
+        .copied()
+        .unwrap_or(model);
     let Some(effort) = effort else {
-        return Ok((model.to_owned(), None));
+        return Ok((canonical.to_owned(), None));
     };
     let mapped = cli_effort(effort)?;
+    let lower = canonical.to_ascii_lowercase();
     let suffix = EFFORT_SUFFIXES
         .iter()
-        .find(|(suffix, _)| model.ends_with(suffix));
+        .find(|(suffix, _)| lower.ends_with(suffix));
     let base = suffix.map_or_else(
-        || model.to_owned(),
-        |(suffix, _)| model[..model.len() - suffix.len()].to_owned(),
+        || canonical.to_owned(),
+        |(suffix, _)| canonical[..canonical.len() - suffix.len()].to_owned(),
     );
-    let variant = match suffix {
-        Some((_, level)) if *level == mapped => None,
-        _ => Some(format!("{base}-{mapped}")),
+    let has_variant = |level: &str| {
+        let names: &[&str] = match level {
+            "low" => &["low", "minimal"],
+            "max" => &["max", "ultra"],
+            other => &[other],
+        };
+        names.iter().any(|name| {
+            let variant = format!("{base}-{name}");
+            known.iter().any(|id| id.eq_ignore_ascii_case(&variant))
+        })
     };
-    if let Some(variant) = variant.as_deref()
-        && !known.iter().any(|id| id.eq_ignore_ascii_case(variant))
-    {
+    if known.is_empty() {
+        if mapped == "none" {
+            return Ok((canonical.to_owned(), None));
+        }
+        let effort_arg = match suffix {
+            Some((_, level)) if *level == mapped => None,
+            _ => Some(mapped),
+        };
+        let model_arg = if effort_arg.is_some() {
+            base
+        } else {
+            canonical.to_owned()
+        };
+        return Ok((model_arg, effort_arg));
+    }
+    let mapped = if mapped == "none" && !has_variant("none") {
+        // The CLI cannot disable thinking. Clients such as DSH send "off" for
+        // title requests; use the lowest effort the catalogue offers, or the
+        // model's own default when it has no effort variants.
+        match EFFORT_FALLBACK_ORDER
+            .into_iter()
+            .find(|level| has_variant(level))
+        {
+            Some(level) => level,
+            None => return Ok((canonical.to_owned(), None)),
+        }
+    } else if suffix.is_none_or(|(_, level)| *level != mapped) && !has_variant(mapped) {
         return Err(GatewayError::BadRequest(format!(
             "model {model} does not offer reasoning effort {mapped}"
         )));
-    }
+    } else {
+        mapped
+    };
     let effort_arg = match suffix {
         Some((_, level)) if *level == mapped => None,
         _ => Some(mapped),
@@ -350,7 +394,7 @@ fn cli_model_flags(
     let model_arg = if effort_arg.is_some() {
         base
     } else {
-        model.to_owned()
+        canonical.to_owned()
     };
     Ok((model_arg, effort_arg))
 }

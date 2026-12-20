@@ -149,8 +149,9 @@ CLI 路径下 `generationConfig` 由 CLI 决定。下表是各类参数的处理
 
 | 参数 | 处理 |
 | --- | --- |
-| `reasoning.effort` | 映射为 CLI 的 `--effort` |
-| `max_output_tokens`、`temperature`、`top_p`、`top_k`、`responseMimeType`、原生 generationConfig 字段 | CLI 无法执行：返回明确的错误，不静默丢弃 |
+| `reasoning.effort` | 映射为 CLI 的 `--effort`；`none`/`off` 取目录中最低档，无档位时用模型默认 |
+| `max_output_tokens` | 作为参考上限接受（CLI 决定实际预算） |
+| `temperature`、`top_p`、`top_k`、`responseMimeType`、原生 generationConfig 字段 | CLI 无法执行：返回明确的错误，不静默丢弃 |
 | `googleSearch` | 交给 CLI 原生的网页搜索工具 |
 | 图片与文件 | 写入会话媒体后由 CLI 读取；实现前返回明确错误 |
 | 多段 `functionResponse.parts` | 规范化为文本结果 |
@@ -191,6 +192,8 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 
 实现说明：非 AGY 的 Gemini 协议 provider（gemini-cli 与自定义 Gemini 端点）仍走 HTTP，并保留 `AgyWarmupTransport::Http`；AGY 自身不再构造模型 HTTP 请求。隔离环境用真实 CLI 1.6.0 与抓包回放验证了首轮、客户端工具回合与同线程续接（同一 `cascade_id`、单个常驻进程）。
 
+真实客户端补充（DSH）：DSH 的请求固定携带 `max_output_tokens`，标题请求还带 `reasoning.effort=off`。网关把 `max_output_tokens` 作为参考上限接受（实际预算由 CLI 决定）；`off`/`none` 在模型没有 none 档位时取目录中最低档，目录无档位时保留模型默认。工具名与工具结果也做同样的框架名替换。
+
 ## 8. 常量清单
 
 下列数值进入代码时必须是具名常量，并注明来源。
@@ -202,6 +205,16 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 | 步骤类型 | 用户输入 14、规划响应 15、通用工具 132、系统消息 101 | CLI 1.6.0 写出的会话库 |
 | 步骤状态 | 完成 3 | 同上 |
 | 会话类型与来源 | `trajectory_type=4`、`source=17` | 同上 |
+| effort 后缀与顺序 | `EFFORT_SUFFIXES`（low/medium/high/xhigh/max/none，minimal→low、ultra→max）、`EFFORT_FALLBACK_ORDER` | CLI 目录暴露的变体后缀 |
+| 框架名标识符替换 | `FRAMEWORK_IDENTIFIERS`（agent/model/vendor/harness/gateway/coding_agent） | 替换词不含框架 token，重写可终止 |
+| 客户端包装标签 | `WRAPPER_TAGS`（system-reminder、skill_*、available_skills、usermedia、agent-name 与 DROPPED_BLOCKS） | DSH/Codex 实际包装 |
+| CLI 环境前缀 | AGY_/ANTIGRAVITY_/GEMINI_/GOOGLE_/DSH_/CODEX_/MIXIN_/CODE_MIXIN_/CLAUDE_/ANTHROPIC_/OPENAI_/GROK_/WORKBUDDY_/CURSOR_/WINDSURF_/CLINE_/AIDER_/OPENCODE_ | 客户端与网关环境，避免来源泄漏 |
+| MCP server 与工具名上限 | `devtools`、`MAX_WIRE_NAME=64` | AGY 的 `mcp_<server>_` 前缀与 CLI 工具名上限 |
+| 空闲会话 | `MAX_IDLE_SESSIONS=4`、`IDLE_TTL=20min`、`SWEEP_INTERVAL=60s` | 与 Claude Code 传输一致；单进程约 220 MB |
+| 回合与队列 | `TURN_TIMEOUT=180s`、`EVENT_QUEUE=16`、`POLL_INTERVAL=20ms`、`READY_TIMEOUT=50s` | 原 print 模式上限与终端启动上限 |
+| PTY 尺寸与弹窗 | 45x140、`DIALOG_COOLDOWN=1s`、`MAX_INTERRUPTS=3` | 常见终端分桶与有界弹窗处理 |
+| 并发 | `MAX_WORKERS=4`，预热保留 2 个许可 | 保持 worker-yield 契约 |
+| 终端默认值 | ghostty、1.0.0、truecolor、en_US.UTF-8 | 网关无终端时的遥测默认 |
 
 CLI 自己生成的值（请求 id、标签、`sessionId`、`generationConfig`、User-Agent）一律不由 Mixin 写死。
 

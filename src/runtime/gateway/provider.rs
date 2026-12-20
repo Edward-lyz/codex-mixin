@@ -1235,26 +1235,34 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
 /// has no switch for them, so reject them instead of dropping them silently.
 fn validate_agy_cli_request(body: &Value, converted: &Value) -> Result<(), GatewayError> {
     let mut unsupported = Vec::new();
-    for key in ["max_output_tokens", "temperature", "top_p", "top_k"] {
-        if body.get(key).is_some() {
+    // Clients routinely send an output cap; the CLI owns the real budget, so
+    // the cap is accepted as advisory instead of rejecting the whole turn.
+    for key in ["temperature", "top_p", "top_k"] {
+        if body.get(key).is_some_and(|value| !value.is_null()) {
             unsupported.push(key);
         }
     }
     if converted["generationConfig"]
         .get("responseMimeType")
-        .is_some()
+        .is_some_and(|value| !value.is_null())
     {
         unsupported.push("responseMimeType");
     }
     if let Some(config) = body
         .get("__mixin_gemini_generation_config")
         .and_then(Value::as_object)
-        && config
-            .keys()
-            .any(|key| !matches!(key.as_str(), "thinkingConfig" | "candidateCount"))
+        && config.iter().any(|(key, value)| {
+            !value.is_null()
+                && !matches!(
+                    key.as_str(),
+                    "thinkingConfig" | "candidateCount" | "maxOutputTokens"
+                )
+        })
     {
         unsupported.push("generationConfig");
     }
+    unsupported.sort_unstable();
+    unsupported.dedup();
     if unsupported.is_empty() {
         return Ok(());
     }

@@ -41,15 +41,21 @@ stopped.
 
 ## Request parameters
 
-The CLI chooses `generationConfig`; requests that ask for explicit
-`max_output_tokens`, `temperature`, `top_p`, `top_k`, structured output
-(`responseMimeType`), `none`/`off` reasoning or images/file inputs fail with a
-clear 400 instead of being silently dropped. `reasoning.effort` maps to the
-CLI's effort selection: a suffixed model id and a matching effort are passed as
-the model alone, a different effort uses the base model plus `--effort` only
-when the catalogue has that variant. Standalone Google Search requests use the
-CLI's native search tool. Explicit provider API keys are not supported for this
-personal provider; they fail with an explicit error.
+The CLI chooses `generationConfig`. `max_output_tokens` is accepted as an
+advisory cap (the CLI still owns the real budget); explicit `temperature`,
+`top_p`, `top_k`, structured output (`responseMimeType`) or images/file inputs
+fail with a clear 400 instead of being silently dropped. `reasoning.effort`
+maps to the CLI's effort selection: a suffixed model id and a matching effort
+are passed as the model alone, a different effort uses the base model plus
+`--effort` only when the catalogue has that variant. `none`/`off` cannot
+disable thinking in the CLI, so Mixin picks the lowest effort variant the
+catalogue offers (or the model's default when it has no variants). Standalone
+Google Search requests use the CLI's native search tool. Explicit provider API
+keys are not supported for this personal provider; they fail with an explicit
+error.
+
+`thinkingConfig` and `candidateCount` are accepted but the CLI decides the
+thinking level and returns a single candidate.
 
 ## Models and refresh
 

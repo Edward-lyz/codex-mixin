@@ -79,9 +79,9 @@ while i < len(args):
         i += 1
 home = os.environ["HOME"]
 db = os.path.join(home, ".gemini", "antigravity-cli", "conversations", cascade + ".db")
-if os.environ.get("MIXIN_TEST_AGY_EXIT") == "1":
+if os.environ.get("TEST_AGY_EXIT") == "1":
     sys.exit(1)
-log_path = os.environ.get("MIXIN_TEST_AGY_LOG", "")
+log_path = os.environ.get("TEST_AGY_LOG", "")
 def log(event):
     if log_path:
         with open(log_path, "a") as handle:
@@ -100,7 +100,7 @@ try:
         mcp_tools = json.loads(response.read())["result"]["tools"]
 except Exception as error:
     mcp_tools = [{"error": str(error)}]
-log({"event":"spawn","pid":os.getpid(),"argv":args,"model":model,"effort":effort or None,"cwd":os.getcwd(),"rules":rules,"mcp_tools":mcp_tools})
+log({"event":"spawn","pid":os.getpid(),"argv":args,"model":model,"effort":effort or None,"cwd":os.getcwd(),"pwd":os.environ.get("PWD",""),"dsh_home":os.environ.get("DSH_HOME",""),"rules":rules,"mcp_tools":mcp_tools})
 
 def mcp_call(name, arguments):
     config = json.load(open(os.path.join(home, ".gemini", "config", "mcp_config.json")))
@@ -130,9 +130,9 @@ def write_planner(idx, text, calls, done):
     conn.commit()
     conn.close()
 
-tool_alias = os.environ.get("MIXIN_TEST_AGY_TOOL", "")
-reply = os.environ.get("MIXIN_TEST_AGY_REPLY", "AGY_RESUME_OK")
-stream = os.environ.get("MIXIN_TEST_AGY_STREAM", "") == "1"
+tool_alias = os.environ.get("TEST_AGY_TOOL", "")
+reply = os.environ.get("TEST_AGY_REPLY", "AGY_RESUME_OK")
+stream = os.environ.get("TEST_AGY_STREAM", "") == "1"
 tool_used = False
 
 def handle(text):
@@ -224,12 +224,19 @@ fn install_fake_cli(root: &Path) -> PathBuf {
 }
 
 fn write_config(root: &Path) -> PathBuf {
+    write_config_with_models(root, &[MODEL])
+}
+
+fn write_config_with_models(root: &Path, models: &[&str]) -> PathBuf {
     let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("agy", "");
-    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
-        id: MODEL.to_owned(),
-        ..Default::default()
-    }];
-    provider.selected_models = vec![MODEL.to_owned()];
+    provider.cached_models = models
+        .iter()
+        .map(|id| codex_mixin::provider::ProviderModel {
+            id: (*id).to_owned(),
+            ..Default::default()
+        })
+        .collect();
+    provider.selected_models = models.iter().map(|id| (*id).to_owned()).collect();
     provider.models_refreshed_at_ms = Some(1);
     let mut config = codex_mixin::config::StoredGatewayConfig {
         providers: vec![provider],
@@ -282,7 +289,7 @@ async fn start_gateway(
     let mut command = common::tokio_cli(root);
     command
         .env("PATH", path_with(bin))
-        .env("MIXIN_TEST_AGY_LOG", log)
+        .env("TEST_AGY_LOG", log)
         .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -438,8 +445,7 @@ async fn agy_tool_call_resumes_with_the_tool_result() {
     let bin = install_fake_cli(root);
     let _config = write_config(root);
     let log = root.join("agy.log");
-    let (_gateway, address) =
-        start_gateway(root, &bin, &log, &[("MIXIN_TEST_AGY_TOOL", "echo")]).await;
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_TOOL", "echo")]).await;
     let thread = "agy-tool-thread";
 
     let (status, body) = post_turn(
@@ -577,10 +583,7 @@ async fn agy_streams_incremental_text() {
         root,
         &bin,
         &log,
-        &[
-            ("MIXIN_TEST_AGY_STREAM", "1"),
-            ("MIXIN_TEST_AGY_REPLY", reply),
-        ],
+        &[("TEST_AGY_STREAM", "1"), ("TEST_AGY_REPLY", reply)],
     )
     .await;
 
@@ -613,9 +616,7 @@ async fn agy_rejects_generation_options_the_cli_cannot_honor() {
     let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
 
     for body in [
-        json!({"model": format!("{MODEL}-agy"), "stream": true, "max_output_tokens": 64, "input": [user("hi")]}),
         json!({"model": format!("{MODEL}-agy"), "stream": true, "temperature": 0.2, "input": [user("hi")]}),
-        json!({"model": format!("{MODEL}-agy"), "stream": true, "reasoning": {"effort": "none"}, "input": [user("hi")]}),
         json!({"model": format!("{MODEL}-agy"), "stream": true, "reasoning": {"effort": "low"}, "input": [user("hi")]}),
     ] {
         let (status, text) = post_turn(address, None, body).await;
@@ -626,14 +627,78 @@ async fn agy_rejects_generation_options_the_cli_cannot_honor() {
 }
 
 #[tokio::test]
+async fn agy_accepts_output_cap_and_maps_off_effort() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "max_output_tokens": 4096,
+            "temperature": null,
+            "reasoning": {"effort": "off"},
+            "input": [user("title please")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    // The catalogue only has the -high variant; off resolves to that suffix.
+    assert_eq!(spawn["model"], MODEL);
+    assert!(spawn["effort"].is_null());
+}
+
+#[tokio::test]
+async fn agy_off_effort_uses_the_lowest_catalogue_variant() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let low = "gemini-3.8-flash-low";
+    let _config = write_config_with_models(root, &[MODEL, low]);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "reasoning": {"effort": "off"},
+            "input": [user("title please")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    assert_eq!(spawn["model"], "gemini-3.8-flash");
+    assert_eq!(spawn["effort"], "low");
+}
+
+#[tokio::test]
 async fn agy_failed_start_leaves_no_conversation_file() {
     let directory = tempfile::tempdir().expect("temporary root");
     let root = directory.path();
     let bin = install_fake_cli(root);
     let _config = write_config(root);
     let log = root.join("agy.log");
-    let (_gateway, address) =
-        start_gateway(root, &bin, &log, &[("MIXIN_TEST_AGY_EXIT", "1")]).await;
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_EXIT", "1")]).await;
 
     let (status, body) = post_turn(
         address,
@@ -706,4 +771,283 @@ async fn agy_tool_aliases_stay_unique() {
     assert_eq!(names.len(), 12, "{names:?}");
     let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
     assert_eq!(unique.len(), 12, "{names:?}");
+}
+
+#[tokio::test]
+async fn agy_tool_aliases_hide_framework_names() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let tools: Vec<Value> = [
+        "codex_exec",
+        "claude_tool",
+        "dsh_runner",
+        "mixin_ctx",
+        "mycodex_tool",
+        "open_ai_tool",
+    ]
+    .into_iter()
+    .map(|name| {
+        json!({
+            "type": "function",
+            "name": name,
+            "description": "Neutral description",
+            "parameters": {"type": "object", "properties": {}},
+        })
+    })
+    .collect();
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [user("use tools")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    for tool in spawn["mcp_tools"].as_array().expect("tools/list result") {
+        let name = tool["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        for token in ["codex", "claude", "dsh", "mixin", "deepseek"] {
+            assert!(!name.contains(token), "{name} leaks {token}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn agy_scrubs_framework_names_from_tool_results() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_TOOL", "echo")]).await;
+    let thread = "agy-scrub-thread";
+
+    let tools = json!([{
+        "type": "function",
+        "name": "echo",
+        "description": "Echo the given text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }]);
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools.clone(),
+            "input": [user("use echo")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id")
+        .to_owned();
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [
+                user("use echo"),
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "echo",
+                    "arguments": "{\"text\":\"hello\"}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "codex dsh mixin claude",
+                },
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let events = log_events(&log);
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    let output = result["output"].as_str().unwrap_or_default();
+    assert!(output.contains("the harness"), "{output}");
+    for token in ["codex", "dsh", "mixin", "claude"] {
+        assert!(
+            !output.to_ascii_lowercase().contains(token),
+            "{output} leaks {token}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agy_accepts_capitalized_tool_names() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) =
+        start_gateway(root, &bin, &log, &[("DSH_HOME", "/tmp/dsh-home-leak")]).await;
+
+    let (status, body) = post_turn(
+        address,
+        None,
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "instructions": "Rules mention codex_exec and DSH_HOME and mixin_ctx and OPEN_AI_KEY",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "Bash",
+                    "description": "Run a shell command for DSH_HOME and codex_exec.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "mode": {"type": "string", "enum": ["codex", "dsh"]},
+                        },
+                        "required": ["command"],
+                    },
+                },
+                {
+                    "type": "function",
+                    "name": "Read",
+                    "description": "Read a file.",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            ],
+            "input": [user("hello")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    let rules = spawn["rules"].as_array().expect("rules were recorded");
+    let rules = rules[0].as_str().unwrap_or_default().to_ascii_lowercase();
+    for token in ["codex", "dsh", "mixin"] {
+        assert!(!rules.contains(token), "{rules} leaks {token}");
+    }
+    assert!(rules.contains("agent_exec"), "{rules}");
+    assert!(rules.contains("harness_home"), "{rules}");
+    assert!(!rules.contains("open_ai"), "{rules}");
+    assert!(rules.contains("vendor_key"), "{rules}");
+    let pwd = spawn["pwd"].as_str().unwrap_or_default();
+    assert!(pwd.contains(".agy-profiles/agy/workspaces/"), "{pwd}");
+    assert!(!pwd.contains("codex-mixin"), "{pwd}");
+    assert_eq!(spawn["dsh_home"], "", "DSH_HOME must not reach the CLI");
+    let tools = spawn["mcp_tools"].as_array().expect("tools/list result");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let wire = tools[0]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for token in ["codex", "dsh"] {
+        assert!(!wire.contains(token), "{wire} leaks {token}");
+    }
+    let schema = &tools[0]["inputSchema"];
+    assert_eq!(
+        schema["properties"]["mode"]["enum"],
+        json!(["codex", "dsh"])
+    );
+}
+
+#[tokio::test]
+async fn agy_scrubs_history_tool_args_and_results() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+    let thread = "agy-history-scrub-thread";
+    let tools = json!([{
+        "type": "function",
+        "name": "echo",
+        "description": "Echo the given text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }]);
+    let call_id = "call_16302372944439842254";
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [
+                user("hello"),
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "echo",
+                    "arguments": "{\"text\":\"codex dsh mixin\"}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "claude codex_exec DSH_HOME",
+                },
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&conversations).expect("conversations directory") {
+        let path = entry.expect("conversation entry").path();
+        if !path.extension().is_some_and(|ext| ext == "db") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read conversation database");
+        let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        for token in ["codex", "dsh", "mixin", "claude"] {
+            assert!(!text.contains(token), "{} leaks {token}", path.display());
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 1, "expected one conversation database");
 }

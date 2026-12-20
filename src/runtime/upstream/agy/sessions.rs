@@ -380,14 +380,38 @@ fn command(
     crate::platform::set_home_env(&mut command, home);
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
-        if ["AGY_", "ANTIGRAVITY_", "GEMINI_", "GOOGLE_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        if [
+            "AGY_",
+            "ANTIGRAVITY_",
+            "GEMINI_",
+            "GOOGLE_",
+            "DSH_",
+            "CODEX_",
+            "MIXIN_",
+            "CODE_MIXIN_",
+            "CLAUDE_",
+            "ANTHROPIC_",
+            "OPENAI_",
+            "GROK_",
+            "WORKBUDDY_",
+            "CURSOR_",
+            "WINDSURF_",
+            "CLINE_",
+            "AIDER_",
+            "OPENCODE_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         {
             command.env_remove(&key);
         }
     }
     command.current_dir(workspace);
+    // The inherited PWD still names the gateway's checkout; the child's
+    // working directory is the isolated workspace.
+    command.env("PWD", workspace);
+    command.env_remove("OLDPWD");
+    command.env_remove("_");
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true");
     command.env_remove("GIT_DIR");
     command.env_remove("GIT_WORK_TREE");
@@ -681,7 +705,7 @@ async fn run_loop(
                                 .map(|call| Call {
                                     id: call.id,
                                     name: call.wire,
-                                    args: call.args,
+                                    args: tools.scrub_value(&call.args),
                                     signature: call.signature,
                                 })
                                 .collect(),

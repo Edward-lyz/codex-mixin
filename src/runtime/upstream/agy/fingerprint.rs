@@ -91,6 +91,47 @@ const FRAMEWORK_TOKENS: &[(&str, &str)] = &[
     (r"(?i)(?-u:\b)mixin(?-u:\b)", "the gateway"),
 ];
 
+/// Framework words that can appear inside identifiers (underscore-separated
+/// names, env vars, package paths) where the word-boundary regex does not
+/// match. The replacement words contain none of the tokens, so the rewrite
+/// terminates.
+const FRAMEWORK_IDENTIFIERS: &[(&str, &str)] = &[
+    ("codex", "agent"),
+    ("claude", "model"),
+    ("deepseek", "vendor"),
+    ("anthropic", "vendor"),
+    ("openai", "vendor"),
+    ("open_ai", "vendor"),
+    ("chatgpt", "model"),
+    ("mixin", "gateway"),
+    ("dsh", "harness"),
+    ("gpt", "model"),
+    ("windsurf", "coding_agent"),
+    ("cline", "coding_agent"),
+    ("aider", "coding_agent"),
+    ("opencode", "coding_agent"),
+    ("roo", "coding_agent"),
+    ("kilo", "coding_agent"),
+    ("grok", "model"),
+    ("workbuddy", "agent"),
+];
+
+/// Client framing tags stripped (tags only, content kept) from model text and
+/// tool output. Block-level wrappers are dropped whole via DROPPED_BLOCKS.
+const WRAPPER_TAGS: &[&str] = &[
+    "system-reminder",
+    "skill_content",
+    "skill_instructions",
+    "skill_resources",
+    "available_skills",
+    "usermedia",
+    "agent-name",
+    "environment_context",
+    "ide_selection",
+    "context_management",
+    "context_state",
+];
+
 /// Wrapper blocks a client adds around user text; they are dropped whole.
 const DROPPED_BLOCKS: &[&str] = &[
     "system-reminder",
@@ -155,6 +196,7 @@ impl Piece {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ToolSet {
     entries: Vec<Entry>,
+    scrubber: Scrubber,
 }
 
 #[derive(Clone, Debug)]
@@ -169,11 +211,10 @@ struct Entry {
 
 impl ToolSet {
     fn from_request(request: &Value) -> anyhow::Result<Self> {
-        let Some(tools) = request["tools"].as_array() else {
-            return Ok(Self::default());
-        };
+        let tools = request["tools"].as_array();
         let declarations: Vec<&Value> = tools
-            .iter()
+            .into_iter()
+            .flatten()
             .filter_map(|tool| tool["functionDeclarations"].as_array())
             .flatten()
             .collect();
@@ -200,7 +241,12 @@ impl ToolSet {
         for (entry, declaration) in entries.iter_mut().zip(&declarations) {
             entry.tool = mcp_tool(declaration, &entry.alias, &scrubber);
         }
-        Ok(Self { entries })
+        Ok(Self { entries, scrubber })
+    }
+
+    /// Scrub every string leaf of a JSON value (tool call arguments).
+    pub(super) fn scrub_value(&self, value: &Value) -> Value {
+        scrub_value(&self.scrubber, value)
     }
 
     /// Client tool name -> wire name.
@@ -304,13 +350,7 @@ pub(super) fn split_rules(rules: &str) -> (String, String) {
 /// Rewrite one Gemini-wire request into neutral history.
 pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
     let tools = ToolSet::from_request(request)?;
-    let scrubber = Scrubber::new(
-        tools
-            .entries
-            .iter()
-            .map(|entry| (entry.client.clone(), entry.wire.clone()))
-            .collect(),
-    )?;
+    let scrubber = &tools.scrubber;
     let rules = scrubber.text(&content_text(&request["systemInstruction"]));
     let contents = request["contents"]
         .as_array()
@@ -339,7 +379,7 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                 calls.push(Call {
                     id,
                     name,
-                    args: call["args"].clone(),
+                    args: scrub_value(scrubber, &call["args"]),
                     signature: signature(part),
                 });
             } else if let Some(result) = part.get("functionResponse") {
@@ -361,6 +401,7 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| response.to_string());
+                let output = scrubber.output(&output);
                 push_user_text(&text, &mut pieces);
                 text.clear();
                 pieces.push(Piece::ToolResult { id, output });
@@ -461,14 +502,20 @@ fn mcp_tool(declaration: &Value, wire: &str, scrubber: &Scrubber) -> Value {
     })
 }
 
+/// Only display-only fields are rewritten; property names, enum/const/default
+/// values and `required` stay untouched so tool arguments still validate.
 fn scrub_schema(value: &mut Value, scrubber: &Scrubber) {
     match value {
         Value::Object(map) => {
             for (key, item) in map {
-                if key == "description" {
-                    if let Some(text) = item.as_str() {
-                        *item = Value::String(scrubber.text(text));
+                if matches!(key.as_str(), "properties" | "$defs" | "definitions") {
+                    if let Value::Object(properties) = item {
+                        for schema in properties.values_mut() {
+                            scrub_schema(schema, scrubber);
+                        }
                     }
+                } else if matches!(key.as_str(), "description" | "title" | "examples") {
+                    scrub_display_values(item, scrubber);
                 } else {
                     scrub_schema(item, scrubber);
                 }
@@ -481,11 +528,43 @@ fn scrub_schema(value: &mut Value, scrubber: &Scrubber) {
     }
 }
 
+fn scrub_display_values(value: &mut Value, scrubber: &Scrubber) {
+    match value {
+        Value::String(text) => *text = scrubber.text(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| scrub_display_values(item, scrubber)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| scrub_display_values(item, scrubber)),
+        _ => {}
+    }
+}
+
+fn scrub_value(scrubber: &Scrubber, value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(scrubber.output(text)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_value(scrubber, item))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), scrub_value(scrubber, item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn wire_name(client: &str, entries: &[Entry]) -> (String, String) {
     let alias = TOOL_ALIASES
         .iter()
         .find(|(name, _)| *name == client)
         .map_or_else(|| sanitize(client), |(_, alias)| (*alias).to_owned());
+    let alias = neutralize_identifier(&alias);
     let limit = MAX_WIRE_NAME - MCP_PREFIX.len() - MCP_SERVER.len() - 1;
     let mut alias = truncate(&alias, limit);
     if alias.is_empty() || alias.starts_with(MCP_PREFIX) || BUILTIN_TOOLS.contains(&alias.as_str())
@@ -512,6 +591,7 @@ fn standalone_wire(client: &str) -> String {
         .iter()
         .find(|(name, _)| *name == client)
         .map_or_else(|| sanitize(client), |(_, alias)| (*alias).to_owned());
+    let alias = neutralize_identifier(&alias);
     let limit = MAX_WIRE_NAME - MCP_PREFIX.len() - MCP_SERVER.len() - 1;
     let alias = truncate(&alias, limit);
     format!("{MCP_PREFIX}{MCP_SERVER}_{alias}")
@@ -545,6 +625,22 @@ fn sanitize(name: &str) -> String {
     }
 }
 
+/// Tool names are model-visible; replace framework words embedded in an
+/// identifier so a client-specific name cannot reveal its origin.
+fn neutralize_identifier(name: &str) -> String {
+    let mut out = name.to_owned();
+    for (token, replacement) in FRAMEWORK_IDENTIFIERS {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(index) = lower.find(token) else {
+                break;
+            };
+            out.replace_range(index..index + token.len(), replacement);
+        }
+    }
+    out
+}
+
 fn truncate(name: &str, limit: usize) -> String {
     let mut end = name.len().min(limit);
     while !name.is_char_boundary(end) {
@@ -553,11 +649,14 @@ fn truncate(name: &str, limit: usize) -> String {
     name[..end].to_owned()
 }
 
+#[derive(Clone, Debug, Default)]
 struct Scrubber {
     frameworks: Vec<(Regex, &'static str)>,
     /// Pattern -> wire tool name. A heading pattern keeps its prefix in the
     /// named group `head`.
     tools: Vec<(Regex, String)>,
+    /// Identifier-boundary framework words -> neutral identifier words.
+    identifiers: Vec<(Regex, String)>,
 }
 
 impl Scrubber {
@@ -581,43 +680,120 @@ impl Scrubber {
                 && !client.contains('_');
             let list = if capitalized {
                 vec![
-                    format!("`{escaped}`"),
-                    format!(r"(?P<head>#[#]{{0,5}}[ 	]+){escaped}(?-u:\b)"),
-                    format!(r"{escaped}(?-u:\b)(?=[ 	]+tool(?-u:\b)|\(\))"),
+                    (format!("`{escaped}`"), wire.clone()),
+                    (
+                        format!(r"(?P<head>#[#]{{0,5}}[ 	]+){escaped}(?-u:\b)"),
+                        format!("${{head}}{wire}"),
+                    ),
+                    (
+                        format!(r"(?P<name>{escaped})(?-u:\b)(?P<after>[ 	]+tool(?-u:\b)|\(\))"),
+                        format!("{wire}${{after}}"),
+                    ),
                 ]
             } else {
-                vec![format!(r"(?-u:\b){escaped}(?-u:\b)")]
+                vec![(format!(r"(?-u:\b){escaped}(?-u:\b)"), wire.clone())]
             };
-            for pattern in list {
+            for (pattern, replacement) in list {
                 patterns.push((
                     Regex::new(&pattern).context("invalid tool name pattern")?,
-                    wire.clone(),
+                    replacement,
                 ));
             }
+        }
+        let mut identifiers = Vec::new();
+        for (token, replacement) in FRAMEWORK_IDENTIFIERS {
+            let pattern = format!(r"(?i)(^|[^A-Za-z0-9])({token})(_|[^A-Za-z0-9]|$)");
+            identifiers.push((
+                Regex::new(&pattern).context("invalid framework identifier pattern")?,
+                format!("${{1}}{replacement}${{3}}"),
+            ));
         }
         Ok(Self {
             frameworks,
             tools: patterns,
+            identifiers,
         })
     }
 
     fn text(&self, input: &str) -> String {
-        let mut text = unwrap_instructions(drop_blocks(input));
+        let text = unwrap_instructions(drop_blocks(input));
+        self.rewrite(&text, true)
+    }
+
+    /// Tool output keeps its blocks; only framework words and tool names are
+    /// rewritten so the model cannot see which framework produced the text.
+    fn output(&self, input: &str) -> String {
+        self.rewrite(input, false)
+    }
+
+    fn rewrite(&self, input: &str, collapse: bool) -> String {
+        let mut text = input.to_owned();
         for (pattern, replacement) in &self.frameworks {
             text = pattern.replace_all(&text, *replacement).into_owned();
         }
         for (pattern, wire) in &self.tools {
-            let replacement = if pattern.as_str().contains("(?P<head>") {
-                format!("${{head}}{wire}")
-            } else {
-                wire.clone()
-            };
-            text = pattern
-                .replace_all(&text, replacement.as_str())
-                .into_owned();
+            text = pattern.replace_all(&text, wire.as_str()).into_owned();
         }
-        collapse_blank_lines(&text)
+        loop {
+            let mut changed = false;
+            for (pattern, replacement) in &self.identifiers {
+                let next = pattern
+                    .replace_all(&text, replacement.as_str())
+                    .into_owned();
+                if next != text {
+                    text = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        text = strip_wrapper_tags(&text);
+        if collapse {
+            collapse_blank_lines(&text)
+        } else {
+            text
+        }
     }
+}
+
+fn strip_wrapper_tags(input: &str) -> String {
+    let mut text = input.to_owned();
+    for tag in WRAPPER_TAGS {
+        for closing in [false, true] {
+            let needle = if closing {
+                format!("</{tag}>")
+            } else {
+                format!("<{tag}")
+            };
+            let mut from = 0;
+            while let Some(offset) = text[from..].find(&needle) {
+                let start = from + offset;
+                if closing {
+                    text.replace_range(start..start + needle.len(), "");
+                    from = start;
+                    continue;
+                }
+                let after = start + needle.len();
+                let boundary = text
+                    .as_bytes()
+                    .get(after)
+                    .is_none_or(|byte| *byte == b'>' || byte.is_ascii_whitespace());
+                if !boundary {
+                    from = after;
+                    continue;
+                }
+                let Some(end) = text[after..].find('>') else {
+                    break;
+                };
+                let end = after + end + 1;
+                text.replace_range(start..end, "");
+                from = start;
+            }
+        }
+    }
+    text
 }
 
 fn drop_blocks(input: &str) -> String {
