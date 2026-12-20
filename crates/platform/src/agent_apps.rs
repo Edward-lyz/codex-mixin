@@ -302,8 +302,12 @@ foreach ($root in $roots) {
         } catch { $errors.Add('A Windows uninstall registration could not be read'); continue }
         foreach ($query in $queries) { try {
             $isGrokPrivate = $query.app -eq 'grok-build-private-inference'
+            $isWorkBuddy = $query.app -eq 'work-buddy'
             if ($isGrokPrivate) {
                 if ($item.DisplayName -notmatch '^Grok Build Private Inference(?: \(User\))?(?: [0-9]+(?:\.[0-9]+)+)?$') { continue }
+            } elseif ($isWorkBuddy) {
+                # WorkBuddy's installer appends its version to the uninstall DisplayName.
+                if ($item.DisplayName -notmatch '^WorkBuddy(?: [0-9]+(?:\.[0-9]+)+)?$') { continue }
             } elseif ($query.names -notcontains $item.DisplayName) { continue }
             $location = [Environment]::ExpandEnvironmentVariables([string]$item.InstallLocation)
             $icon = [Environment]::ExpandEnvironmentVariables([string]$item.DisplayIcon)
