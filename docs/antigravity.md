@@ -9,7 +9,7 @@ own credentials and its model slugs end in its provider ID.
 
 Install the official `agy` CLI on the machine running the gateway. The gateway
 looks for it on `PATH` and in standard user and system executable directories.
-The terminal UI transport and conversation store were verified with AGY CLI 1.6.0.
+The terminal UI transport and conversation store were verified with AGY CLI 1.6.0 and 1.6.1.
 [Antigravity CLI installation](https://antigravity.google/docs/install/)
 
 Each provider account gets an isolated HOME under Mixin's profile directory that

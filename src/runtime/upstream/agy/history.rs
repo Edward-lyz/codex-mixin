@@ -11,7 +11,7 @@ use anyhow::Context;
 use base64::Engine;
 use prost::Message;
 use prost::encoding::{bytes, int32, int64, string};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -31,6 +31,14 @@ const TRAJECTORY_TYPE: i32 = 4;
 const TRAJECTORY_SOURCE: i32 = 17;
 /// Project label the CLI writes for its default local project.
 const PROJECT_ID: &str = "default-cli-project";
+/// Generation metadata top-level prompt field.
+const PROMPT_FIELD: u32 = 1;
+/// Prompt sub-field carrying the chat model family.
+const CHAT_MODEL_FIELD: u32 = 19;
+/// Protobuf wire type for length-delimited fields.
+const WIRE_LENGTH_DELIMITED: u8 = 2;
+/// Lock wait while patching metadata beside the live CLI process.
+const METADATA_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 const SCHEMA: &str = "
     PRAGMA user_version = 1;
@@ -126,22 +134,21 @@ pub(super) fn create(
         "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
     )?;
     let mut calls: HashMap<String, Call> = HashMap::new();
-    let mut turns: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut turns: Vec<(String, usize)> = Vec::new();
+    let mut generations: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut current_execution: Option<String> = None;
     let mut index = 0usize;
     for piece in pieces {
         let step = match piece {
-            Piece::User { text } => {
-                turns.push((index, Vec::new()));
-                StepProto {
-                    kind: USER_INPUT,
-                    status: DONE,
-                    user_input: Some(UserInput {
-                        text: text.clone(),
-                        query: Some(Query { text: text.clone() }),
-                    }),
-                    ..Default::default()
-                }
-            }
+            Piece::User { text } => StepProto {
+                kind: USER_INPUT,
+                status: DONE,
+                user_input: Some(UserInput {
+                    text: text.clone(),
+                    query: Some(Query { text: text.clone() }),
+                }),
+                ..Default::default()
+            },
             Piece::Planner { text, calls: new } => {
                 for call in new {
                     calls.insert(call.id.clone(), call.clone());
@@ -178,26 +185,51 @@ pub(super) fn create(
                 }
             }
         };
-        if !matches!(piece, Piece::User { .. }) {
-            let indices = &mut turns
-                .last_mut()
-                .context("AGY history starts without a user message")?
-                .1;
-            encode_varint(index as u64, indices);
+        match piece {
+            Piece::User { .. } => {
+                let execution = Uuid::new_v4().to_string();
+                current_execution = Some(execution.clone());
+                turns.push((execution, index));
+            }
+            Piece::Planner { .. } => {
+                let execution = current_execution
+                    .clone()
+                    .context("AGY history starts without a user message")?;
+                generations.push((Vec::new(), execution));
+                let indices = &mut generations
+                    .last_mut()
+                    .context("AGY generation has no step")?
+                    .0;
+                encode_varint(index as u64, indices);
+                if let Some(turn) = turns.last_mut() {
+                    turn.1 = index;
+                }
+            }
+            Piece::ToolResult { .. } => {
+                let indices = &mut generations
+                    .last_mut()
+                    .context("AGY tool result has no planner response")?
+                    .0;
+                encode_varint(index as u64, indices);
+                if let Some(turn) = turns.last_mut() {
+                    turn.1 = index;
+                }
+            }
         }
         insert.execute(params![index as i64, step.kind, DONE, step.encode_to_vec()])?;
         index += 1;
     }
     drop(insert);
-    for (turn, (_, indices)) in turns.iter().enumerate() {
-        let execution = Uuid::new_v4().to_string();
+    for (turn, (execution, last_step)) in turns.iter().enumerate() {
         tx.execute(
             "INSERT INTO executor_metadata (idx, data) VALUES (?1, ?2)",
-            params![turn as i64, execution_metadata(turn, &execution)],
+            params![turn as i64, execution_metadata(turn, execution, *last_step)],
         )?;
+    }
+    for (generation, (indices, execution)) in generations.iter().enumerate() {
         tx.execute(
-            "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
-            params![turn as i64, generation_metadata(indices, &execution), 0],
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, 0)",
+            params![generation as i64, generation_metadata(indices, execution)],
         )?;
     }
     tx.commit()?;
@@ -259,58 +291,126 @@ impl Reader {
 fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("open private AGY conversation")?;
-    db.busy_timeout(Duration::from_secs(1))
+    db.busy_timeout(METADATA_BUSY_TIMEOUT)
         .context("set AGY conversation busy timeout")?;
     Ok(db)
 }
 
-/// Ensure the last generation metadata carries the chat model family the CLI
-/// stores in field 19 of the prompt. Some intermediate generations omit it,
-/// and the checkpointer refuses to summarize without it.
+/// Ensure every generation metadata row carries the chat model family the CLI
+/// stores in prompt field 19. Some intermediate generations omit it, and the
+/// checkpointer refuses to summarize without it.
 pub(super) fn ensure_model_family(database: &Path, family: &str) -> anyhow::Result<()> {
-    let db = Connection::open(database).context("open private AGY conversation")?;
-    db.busy_timeout(Duration::from_secs(1))
+    let mut db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .context("open private AGY conversation")?;
+    db.busy_timeout(METADATA_BUSY_TIMEOUT)
         .context("set AGY conversation busy timeout")?;
-    let row = db
-        .query_row(
-            "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
-        )
-        .optional()
-        .context("read AGY generation metadata")?;
-    let Some((idx, data)) = row else {
-        return Ok(());
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .context("begin AGY generation metadata transaction")?;
+    let rows = {
+        let mut query = tx
+            .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+            .context("read AGY generation metadata")?;
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .context("read AGY generation metadata")?
+            .collect::<Result<Vec<_>, _>>()
+            .context("read AGY generation metadata")?
     };
-    let ranges = field_ranges(&data);
-    let Some((_, start, end)) = ranges.iter().find(|(field, _, _)| *field == 1) else {
-        return Ok(());
-    };
-    let Some(prompt) = length_delimited(&data, *start, *end) else {
-        return Ok(());
-    };
-    if field_ranges(prompt)
-        .iter()
-        .any(|(field, _, _)| *field == 19)
-    {
+    if rows.is_empty() {
+        tx.commit().context("commit AGY generation metadata")?;
         return Ok(());
     }
-    let mut patched = prompt.to_vec();
-    string::encode(19, &family.to_owned(), &mut patched);
-    let mut new_data = Vec::with_capacity(data.len() + family.len() + 4);
-    for (field, start, end) in &ranges {
-        if *field == 1 {
-            bytes::encode(1, &patched, &mut new_data);
-        } else {
-            new_data.extend_from_slice(&data[*start..*end]);
+    let mut native_family: Option<String> = None;
+    for (_, data) in &rows {
+        let Some(ranges) = field_ranges(data) else {
+            continue;
+        };
+        for (field, wire, start, end) in &ranges {
+            if *field != PROMPT_FIELD || *wire != WIRE_LENGTH_DELIMITED {
+                continue;
+            }
+            let Some(prompt) = length_delimited(data, *start, *end) else {
+                continue;
+            };
+            if let Some(existing) = chat_model(prompt) {
+                native_family = Some(existing.to_owned());
+            }
         }
     }
-    db.execute(
-        "UPDATE gen_metadata SET data = ?1 WHERE idx = ?2",
-        params![new_data, idx],
-    )
-    .context("update AGY generation metadata")?;
+    let family = native_family.as_deref().unwrap_or(family);
+    for (idx, data) in &rows {
+        let Some(ranges) = field_ranges(data) else {
+            continue;
+        };
+        let prompt = ranges
+            .iter()
+            .find(|(field, wire, _, _)| *field == PROMPT_FIELD && *wire == WIRE_LENGTH_DELIMITED)
+            .and_then(|(_, _, start, end)| length_delimited(data, *start, *end));
+        if let Some(prompt) = prompt
+            && chat_model(prompt).is_some()
+        {
+            continue;
+        }
+        let patched = match prompt {
+            Some(prompt) => {
+                let Some(prompt_ranges) = field_ranges(prompt) else {
+                    continue;
+                };
+                let mut patched = Vec::with_capacity(prompt.len() + family.len() + 4);
+                let mut inserted = false;
+                for (field, _wire, start, end) in &prompt_ranges {
+                    if !inserted && *field > CHAT_MODEL_FIELD {
+                        string::encode(CHAT_MODEL_FIELD, &family.to_owned(), &mut patched);
+                        inserted = true;
+                    }
+                    patched.extend_from_slice(&prompt[*start..*end]);
+                }
+                if !inserted {
+                    string::encode(CHAT_MODEL_FIELD, &family.to_owned(), &mut patched);
+                }
+                patched
+            }
+            None => {
+                let mut prompt = Vec::new();
+                string::encode(CHAT_MODEL_FIELD, &family.to_owned(), &mut prompt);
+                prompt
+            }
+        };
+        let mut new_data = Vec::with_capacity(data.len() + family.len() + 8);
+        let mut wrote_prompt = false;
+        for (field, wire, start, end) in &ranges {
+            if *field == PROMPT_FIELD && *wire == WIRE_LENGTH_DELIMITED && !wrote_prompt {
+                bytes::encode(PROMPT_FIELD, &patched, &mut new_data);
+                wrote_prompt = true;
+            } else {
+                new_data.extend_from_slice(&data[*start..*end]);
+            }
+        }
+        if !wrote_prompt {
+            bytes::encode(PROMPT_FIELD, &patched, &mut new_data);
+        }
+        tx.execute(
+            "UPDATE gen_metadata SET data = ?1 WHERE idx = ?2",
+            params![new_data, idx],
+        )
+        .context("update AGY generation metadata")?;
+    }
+    tx.commit().context("commit AGY generation metadata")?;
     Ok(())
+}
+
+fn chat_model(prompt: &[u8]) -> Option<&str> {
+    let ranges = field_ranges(prompt)?;
+    ranges.iter().find_map(|(field, wire, start, end)| {
+        if *field == CHAT_MODEL_FIELD && *wire == WIRE_LENGTH_DELIMITED {
+            std::str::from_utf8(length_delimited(prompt, *start, *end)?).ok()
+        } else {
+            None
+        }
+    })
 }
 
 fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -330,49 +430,50 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-fn field_ranges(data: &[u8]) -> Vec<(u32, usize, usize)> {
+fn field_ranges(data: &[u8]) -> Option<Vec<(u32, u8, usize, usize)>> {
     let mut ranges = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
         let start = pos;
-        let Some(key) = read_varint(data, &mut pos) else {
-            break;
-        };
+        let key = read_varint(data, &mut pos)?;
         let field = (key >> 3) as u32;
-        let wire = key & 7;
-        let ok = match wire {
-            0 => read_varint(data, &mut pos).is_some(),
+        let wire = (key & 7) as u8;
+        match wire {
+            0 => {
+                read_varint(data, &mut pos)?;
+            }
             1 => {
-                pos += 8;
-                pos <= data.len()
+                pos = pos.checked_add(8)?;
+                if pos > data.len() {
+                    return None;
+                }
             }
             2 => {
-                let Some(len) = read_varint(data, &mut pos) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                pos = pos.saturating_add(len);
-                pos <= data.len()
+                let len = usize::try_from(read_varint(data, &mut pos)?).ok()?;
+                pos = pos.checked_add(len)?;
+                if pos > data.len() {
+                    return None;
+                }
             }
             5 => {
-                pos += 4;
-                pos <= data.len()
+                pos = pos.checked_add(4)?;
+                if pos > data.len() {
+                    return None;
+                }
             }
-            _ => false,
-        };
-        if !ok {
-            break;
+            _ => return None,
         }
-        ranges.push((field, start, pos));
+        ranges.push((field, wire, start, pos));
     }
-    ranges
+    Some(ranges)
 }
 
 fn length_delimited(data: &[u8], start: usize, end: usize) -> Option<&[u8]> {
     let mut pos = start;
-    let _key = read_varint(data, &mut pos)?;
+    let key = read_varint(data, &mut pos)?;
+    if key & 7 != u64::from(WIRE_LENGTH_DELIMITED) {
+        return None;
+    }
     let len = usize::try_from(read_varint(data, &mut pos)?).ok()?;
     let value_start = pos;
     let value_end = value_start.checked_add(len)?;
@@ -467,16 +568,17 @@ fn metadata_blob(ids: &Ids, workspace: &str) -> Vec<u8> {
 }
 
 /// One execution (user turn) as the CLI records it.
-fn execution_metadata(turn: usize, execution: &str) -> Vec<u8> {
+fn execution_metadata(turn: usize, execution: &str, last_step: usize) -> Vec<u8> {
     let mut data = Vec::new();
     int32::encode(1, &4, &mut data);
     int32::encode(2, &(turn as i32 + 1), &mut data);
-    int32::encode(3, &(turn as i32 + 1), &mut data);
+    int32::encode(3, &(last_step as i32), &mut data);
     string::encode(9, &execution.to_owned(), &mut data);
     data
 }
 
-/// One generation (user turn) with the packed step indices it covered.
+/// One generation (planner response and its tool steps) with the packed step
+/// indices it covered.
 fn generation_metadata(indices: &[u8], execution: &str) -> Vec<u8> {
     let mut data = Vec::new();
     bytes::encode(2, &indices.to_vec(), &mut data);

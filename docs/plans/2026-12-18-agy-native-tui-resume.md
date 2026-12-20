@@ -194,7 +194,7 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 
 真实客户端补充（DSH）：DSH 的请求固定携带 `max_output_tokens`，标题请求还带 `reasoning.effort=off`。网关把 `max_output_tokens` 作为参考上限接受（实际预算由 CLI 决定）；`off`/`none` 在模型没有 none 档位时取目录中最低档，目录无档位时保留模型默认。工具名与工具结果也做同样的框架名替换。
 
-真实客户端补充（DSH 指令长度）：DSH 的系统指令约 131 KB，超过两个规则文件（48,000 字节）。前 48,000 字节写入 AGENTS.md/GEMINI.md，余下部分作为首条 user 消息的前缀提交，绕开 CLI 的规则预算；会话库复用 profile 中已有会话的 generation metadata（模型配置与提示），没有已有会话时先跑一个模板回合，模板回合失败才截断并记录警告。
+真实客户端补充（DSH 指令长度）：DSH 的系统指令约 131 KB，超过两个规则文件（48,000 字节）。前 48,000 字节写入 AGENTS.md/GEMINI.md，余下部分作为首条 user 消息的前缀提交，绕开 CLI 的规则预算；恢复/提交前补齐最后一条 generation metadata 的模型族（prompt field 19），避免 CLI 摘要钩子报 "last generator metadata has no chat model"。
 
 自动压缩补充：注入的会话库不携带 CLI 原生的逐回合 generation metadata；CLI 的中间 generation 有时省略 prompt 的模型族字段（field 19），触发摘要钩子时报 "last generator metadata has no chat model"。网关为 CLI 设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%`，并在恢复/提交前把模型族写回最后一条 generation metadata 的 prompt（`ensure_model_family`）。另修正 gen_metadata 的 step 索引编码（改为 packed step indices，size 写 0），与原生库一致。
 
@@ -205,10 +205,10 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 | 常量 | 值 | 来源 |
 | --- | --- | --- |
 | 规则文件单文件上限 | 24,000 字节 | CLI 内置文档（F12） |
-| 规则文件总预算 | 48,000 字节（`RULES_HEAD_BYTES`） | 两个规则文件的合计；超出部分走额外会话回合 |
+| 规则文件总预算 | 48,000 字节（`RULES_HEAD_BYTES`） | 两个规则文件的合计；超出部分作为首条 user 消息前缀 |
 | 指令溢出与自动压缩 | 首条 user 消息前缀 + `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%` + 恢复前补齐 generation metadata 的模型族（field 19） | 避免 CLI 摘要钩子读取注入库的 generation metadata |
-| 会话库结构版本 | `user_version = 1` | CLI 1.6.0 写出的会话库 |
-| 步骤类型 | 用户输入 14、规划响应 15、通用工具 132、系统消息 101 | CLI 1.6.0 写出的会话库 |
+| 会话库结构版本 | `user_version = 1` | CLI 1.6.0/1.6.1 写出的会话库 |
+| 步骤类型 | 用户输入 14、规划响应 15、通用工具 132、系统消息 101 | CLI 1.6.0/1.6.1 写出的会话库 |
 | 步骤状态 | 完成 3 | 同上 |
 | 会话类型与来源 | `trajectory_type=4`、`source=17` | 同上 |
 | effort 后缀与顺序 | `EFFORT_SUFFIXES`（low/medium/high/xhigh/max/none，minimal→low、ultra→max）、`EFFORT_FALLBACK_ORDER` | CLI 目录暴露的变体后缀 |

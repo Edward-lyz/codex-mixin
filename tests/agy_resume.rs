@@ -1134,9 +1134,6 @@ async fn agy_overflow_instructions_ride_in_a_conversation_turn() {
     let mut checked = 0;
     for entry in std::fs::read_dir(&conversations).expect("conversations directory") {
         let path = entry.expect("conversation entry").path();
-        if path.file_name().and_then(|name| name.to_str()) == Some("template.db") {
-            continue;
-        }
         if !path.extension().is_some_and(|ext| ext == "db") {
             continue;
         }
@@ -1148,4 +1145,163 @@ async fn agy_overflow_instructions_ride_in_a_conversation_turn() {
         checked += 1;
     }
     assert_eq!(checked, 1, "expected one conversation database");
+}
+
+fn pb_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+fn pb_fields(data: &[u8]) -> Vec<(u32, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let Some(key) = pb_varint(data, &mut pos) else {
+            break;
+        };
+        let field = (key >> 3) as u32;
+        match key & 7 {
+            0 => {
+                let Some(value) = pb_varint(data, &mut pos) else {
+                    break;
+                };
+                out.push((field, value, Vec::new()));
+            }
+            2 => {
+                let Some(len) = pb_varint(data, &mut pos) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                if pos + len > data.len() {
+                    break;
+                }
+                out.push((field, 0, data[pos..pos + len].to_vec()));
+                pos += len;
+            }
+            1 => {
+                if pos + 8 > data.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            5 => {
+                if pos + 4 > data.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn pb_varints(data: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let Some(value) = pb_varint(data, &mut pos) else {
+            break;
+        };
+        out.push(value);
+    }
+    out
+}
+
+#[tokio::test]
+async fn agy_injected_history_metadata_matches_native() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    let (status, body) = post_turn(
+        address,
+        Some("metadata-thread"),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("one"), assistant("AGY_RESUME_OK"), user("two")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    let path = std::fs::read_dir(&conversations)
+        .expect("conversations directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("conversation database");
+    let db = rusqlite::Connection::open(&path).expect("open conversation database");
+    let (data, size): (Vec<u8>, i64) = db
+        .query_row(
+            "SELECT data, size FROM gen_metadata WHERE idx = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("injected generation row");
+    assert_eq!(size, 0);
+    let fields = pb_fields(&data);
+    let indices = fields
+        .iter()
+        .find(|(field, _, _)| *field == 2)
+        .map(|(_, _, value)| pb_varints(value))
+        .expect("packed step indices");
+    assert_eq!(indices, vec![1], "planner step index");
+    let execution = fields
+        .iter()
+        .find(|(field, _, _)| *field == 4)
+        .and_then(|(_, _, value)| std::str::from_utf8(value).ok())
+        .expect("execution id");
+    let prompt = fields
+        .iter()
+        .find(|(field, _, _)| *field == 1)
+        .map(|(_, _, value)| value.clone())
+        .expect("generation prompt");
+    let model = pb_fields(&prompt)
+        .iter()
+        .find(|(field, _, _)| *field == 19)
+        .and_then(|(_, _, value)| std::str::from_utf8(value).ok())
+        .map(str::to_owned);
+    assert_eq!(model.as_deref(), Some("gemini-3.8-flash"));
+    let exec_data: Vec<u8> = db
+        .query_row(
+            "SELECT data FROM executor_metadata WHERE idx = 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("executor row");
+    let exec_fields = pb_fields(&exec_data);
+    assert_eq!(
+        exec_fields
+            .iter()
+            .find(|(field, _, _)| *field == 3)
+            .map(|(_, value, _)| *value),
+        Some(1)
+    );
+    assert_eq!(
+        exec_fields
+            .iter()
+            .find(|(field, _, _)| *field == 9)
+            .and_then(|(_, _, value)| std::str::from_utf8(value).ok()),
+        Some(execution)
+    );
 }

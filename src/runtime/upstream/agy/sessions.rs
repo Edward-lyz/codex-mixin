@@ -339,7 +339,9 @@ pub(super) async fn spawn(
             &workspace.to_string_lossy(),
             &history_pieces,
         )?;
-        history::ensure_model_family(&database, &family_for_prepare)?;
+        if let Err(error) = history::ensure_model_family(&database, &family_for_prepare) {
+            tracing::warn!(error = %error, "AGY generation metadata patch failed");
+        }
         let command = command(
             &program,
             &profile.home,
@@ -446,6 +448,7 @@ fn command(
             "CLINE_",
             "AIDER_",
             "OPENCODE_",
+            "CASCADE_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))

@@ -32,8 +32,9 @@ const AGY_GEMINI_3_8_FLASH: &str = "gemini-3-8-flash";
 const AGY_GEMINI_3_8_FLASH_RATE_CHANGE_SECS: u64 = 1_798_761_600;
 /// Effort suffixes accepted by the AGY transport (runtime/upstream/agy
 /// `cli_effort`), stripped before matching a published model family.
-const AGY_EFFORT_SUFFIXES: [&str; 7] =
-    ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const AGY_EFFORT_SUFFIXES: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 /// First-party catalogs, used when no listing names its canonical vendor.
 const VENDOR_ORDER: [&str; 10] = [
     "openai",
