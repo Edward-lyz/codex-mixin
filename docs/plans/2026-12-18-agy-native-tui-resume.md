@@ -194,7 +194,7 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 
 真实客户端补充（DSH）：DSH 的请求固定携带 `max_output_tokens`，标题请求还带 `reasoning.effort=off`。网关把 `max_output_tokens` 作为参考上限接受（实际预算由 CLI 决定）；`off`/`none` 在模型没有 none 档位时取目录中最低档，目录无档位时保留模型默认。工具名与工具结果也做同样的框架名替换。
 
-真实客户端补充（DSH 指令长度）：DSH 的系统指令约 131 KB，超过两个规则文件（48,000 字节）。前 48,000 字节写入 AGENTS.md/GEMINI.md，余下部分作为额外的一轮 user 消息（后接 "Understood." 的 assistant 回复）写入会话库，绕开 CLI 的规则预算；该轮复用 profile 中已完成会话的 generation metadata（模型配置与提示），没有已完成会话时截断并记录警告。
+真实客户端补充（DSH 指令长度）：DSH 的系统指令约 131 KB，超过两个规则文件（48,000 字节）。前 48,000 字节写入 AGENTS.md/GEMINI.md，余下部分作为首条 user 消息的前缀提交，绕开 CLI 的规则预算；会话库复用 profile 中已有会话的 generation metadata（模型配置与提示），没有已有会话时先跑一个模板回合，模板回合失败才截断并记录警告。
 
 模板补充：若 profile 中还没有该模型（或同模型族）的会话库，网关先以空规则工作区跑一个 "Reply with exactly OK" 的模板回合，让 CLI 写出 generation metadata，再创建带溢出指令的真实会话；模板回合失败时才截断溢出并记录警告。
 
@@ -206,7 +206,7 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 | --- | --- | --- |
 | 规则文件单文件上限 | 24,000 字节 | CLI 内置文档（F12） |
 | 规则文件总预算 | 48,000 字节（`RULES_HEAD_BYTES`） | 两个规则文件的合计；超出部分走额外会话回合 |
-| 指令溢出与模型模板 | 额外 user 回合 + 已完成会话的 generation metadata（按模型族匹配） | CLI 的上下文摘要钩子需要 chat model 配置 |
+| 指令溢出与模型模板 | 首条 user 消息前缀 + 已有会话的 generation metadata（按模型族匹配） | CLI 的上下文摘要钩子需要 chat model 配置 |
 | 会话库结构版本 | `user_version = 1` | CLI 1.6.0 写出的会话库 |
 | 步骤类型 | 用户输入 14、规划响应 15、通用工具 132、系统消息 101 | CLI 1.6.0 写出的会话库 |
 | 步骤状态 | 完成 3 | 同上 |

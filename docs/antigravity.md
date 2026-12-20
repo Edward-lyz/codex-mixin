@@ -59,11 +59,11 @@ thinking level and returns a single candidate.
 
 Client instructions that fit in the two workspace rules files are written to
 `AGENTS.md` and `GEMINI.md`. A longer instruction set keeps the first 48,000
-bytes there and carries the remainder as an extra user turn (acknowledged by
-an assistant reply) so the CLI's rules budget does not truncate it. That turn
-reuses the model configuration from an existing conversation in the profile;
-when none exists, Mixin runs one small template turn to record it, and only
-truncates the remainder if that turn fails.
+bytes there and prepends the remainder to the first user message so the CLI's
+rules budget does not truncate it. The store carries a model configuration
+from an existing conversation in the profile; when none exists, Mixin runs one
+small template turn to record it, and only truncates the remainder if that
+turn fails.
 
 ## Models and refresh
 

@@ -49,8 +49,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(50);
 const CONTINUE_PROMPT: &str = "Continue from where the conversation above left off.";
 /// Header for client instructions that did not fit in the two rules files.
 const OVERFLOW_HEADER: &str = "[Client instructions continued]\n";
-/// Neutral acknowledgement that closes the overflow instruction turn.
-const OVERFLOW_ACK: &str = "Understood.";
 /// Prompt for the template turn that lets the CLI record its generator
 /// metadata when no conversation store exists yet.
 const TEMPLATE_PROMPT: &str = "Reply with exactly OK and do not use any tools.";
@@ -297,7 +295,7 @@ pub(super) async fn spawn(
         profile.set_mcp_server(&url)?;
         let ids = Ids::default();
         let database = profile.database(&ids.cascade);
-        let (history_pieces, input) = opening(&pieces);
+        let (mut history_pieces, mut input) = opening(&pieces);
         let resolved = effort.as_ref().map_or_else(
             || model.clone(),
             |effort| format!("{model}-{effort}"),
@@ -333,23 +331,20 @@ pub(super) async fn spawn(
             }
             template
         };
-        let mut history = Vec::with_capacity(history_pieces.len() + 2);
         if !overflow.is_empty() {
-            history.push(Piece::User {
-                text: format!("{OVERFLOW_HEADER}{overflow}"),
-            });
-            history.push(Piece::Planner {
-                text: OVERFLOW_ACK.to_owned(),
-                calls: Vec::new(),
-            });
+            let header = format!("{OVERFLOW_HEADER}{overflow}\n\n");
+            if let Some(Piece::User { text }) = history_pieces.first_mut() {
+                *text = format!("{header}{text}");
+            } else {
+                input = format!("{header}{input}");
+            }
         }
-        history.extend(history_pieces);
         let steps = history::create(
             &database,
             &ids,
             &workspace.to_string_lossy(),
             template.as_deref(),
-            &history,
+            &history_pieces,
         )?;
         let command = command(
             &program,

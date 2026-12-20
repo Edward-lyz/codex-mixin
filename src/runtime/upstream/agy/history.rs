@@ -204,6 +204,17 @@ pub(super) fn create(
             ],
         )?;
     }
+    if turns.is_empty() && model_config.is_some() {
+        let execution = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO executor_metadata (idx, data) VALUES (0, ?1)",
+            params![execution_metadata(0, &execution)],
+        )?;
+        tx.execute(
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?1, 0)",
+            params![generation_metadata(&[], &execution, model_config)],
+        )?;
+    }
     tx.commit()?;
     Ok(index)
 }

@@ -1154,13 +1154,14 @@ async fn agy_overflow_instructions_ride_in_a_conversation_turn() {
         .join("\n");
     assert!(rules.contains("HEAD-RULE-MARKER"), "{rules}");
     assert!(!rules.contains("OVERFLOW-TAIL-MARKER"), "{rules}");
-    assert_eq!(spawn["db_overflow"], true, "{spawn}");
     let inputs: Vec<&Value> = events
         .iter()
         .filter(|event| event["event"] == "input")
         .collect();
     assert_eq!(inputs.len(), 1, "{events:?}");
-    assert_eq!(inputs[0]["text"], "hello");
+    let input_text = inputs[0]["text"].as_str().unwrap_or_default();
+    assert!(input_text.contains("OVERFLOW-TAIL-MARKER"), "{input_text}");
+    assert!(input_text.contains("hello"), "{input_text}");
 
     let (status, body) = post_turn(
         address,
