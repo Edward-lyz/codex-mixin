@@ -5,8 +5,11 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::{DateTime, Days, FixedOffset, LocalResult, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::{
+    Timestamp, ToSpan,
+    civil::Time,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -15,7 +18,8 @@ use super::{
     store::{checkin_account_ref, credential_snapshot, load_plugin_secrets},
 };
 
-const BEIJING_UTC_OFFSET: i32 = 8 * 60 * 60;
+// Check-in ledger days use Beijing's fixed billing offset.
+const BEIJING_UTC_OFFSET_HOURS: i8 = 8;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Entry {
@@ -97,44 +101,42 @@ impl Schedule {
             at.len() == 5 && at.as_bytes()[2] == b':',
             "check-in time requires HH:MM"
         );
-        NaiveTime::parse_from_str(at, "%H:%M").context("invalid check-in time")?;
-        zone.parse::<Tz>()
-            .map_err(|_| anyhow::anyhow!("invalid IANA time zone"))?;
+        Time::strptime("%H:%M", at).context("invalid check-in time")?;
+        TimeZone::get(zone).context("invalid IANA time zone")?;
+        anyhow::ensure!(
+            jiff::tz::db().available().any(|name| name.as_str() == zone),
+            "invalid IANA time zone"
+        );
         Ok(Self {
             time: at.to_owned(),
             timezone: zone.to_owned(),
         })
     }
 
-    pub(crate) fn gate_open(
-        &self,
-        now: DateTime<Utc>,
-        beijing: FixedOffset,
-    ) -> anyhow::Result<bool> {
-        let time =
-            NaiveTime::parse_from_str(&self.time, "%H:%M").context("invalid check-in time")?;
-        let timezone = self
-            .timezone
-            .parse::<Tz>()
-            .map_err(|_| anyhow::anyhow!("invalid IANA time zone"))?;
-        let day = now.with_timezone(&beijing).date_naive();
+    fn gate_open(&self, now: Timestamp, beijing: Offset) -> anyhow::Result<bool> {
+        let time = Time::strptime("%H:%M", &self.time).context("invalid check-in time")?;
+        let timezone = TimeZone::get(&self.timezone).context("invalid IANA time zone")?;
+        anyhow::ensure!(
+            jiff::tz::db()
+                .available()
+                .any(|name| name.as_str() == self.timezone),
+            "invalid IANA time zone"
+        );
+        let day = beijing.to_datetime(now).date();
         let start = beijing
-            .from_local_datetime(&day.and_time(NaiveTime::MIN))
-            .single()
-            .context("cannot determine check-in day start")?
-            .with_timezone(&Utc);
-        let next = start + chrono::TimeDelta::days(1);
-        let local = start.with_timezone(&timezone).date_naive();
+            .to_timestamp(day.to_datetime(Time::MIN))
+            .context("cannot determine check-in day start")?;
+        let next = beijing.to_timestamp(day.tomorrow()?.to_datetime(Time::MIN))?;
+        let local = timezone.to_datetime(start).date();
         for offset in 0..=1 {
             let date = local
-                .checked_add_days(Days::new(offset))
+                .checked_add(offset.days())
                 .context("invalid check-in date")?;
-            let at = match timezone.from_local_datetime(&date.and_time(time)) {
-                LocalResult::Single(at) => at,
-                LocalResult::Ambiguous(first, _) => first,
-                LocalResult::None => continue,
+            let candidate = timezone.to_ambiguous_timestamp(date.to_datetime(time));
+            if matches!(candidate.offset(), AmbiguousOffset::Gap { .. }) {
+                continue;
             }
-            .with_timezone(&Utc);
+            let at = candidate.earlier()?;
             if (start..next).contains(&at) {
                 return Ok(now >= at);
             }
@@ -146,21 +148,17 @@ impl Schedule {
 }
 
 pub(crate) fn day_and_gate(now_ms: u64, controls: &Controls) -> anyhow::Result<(String, bool)> {
-    let offset = FixedOffset::east_opt(BEIJING_UTC_OFFSET).context("invalid check-in time zone")?;
-    let now = Utc
-        .timestamp_millis_opt(i64::try_from(now_ms)?)
-        .single()
-        .context("invalid check-in time")?;
+    let offset =
+        Offset::from_hours(BEIJING_UTC_OFFSET_HOURS).context("invalid check-in time zone")?;
+    let now =
+        Timestamp::from_millisecond(i64::try_from(now_ms)?).context("invalid check-in time")?;
     let open = controls
         .schedule
         .as_ref()
         .map(|schedule| schedule.gate_open(now, offset))
         .transpose()?
         .unwrap_or(true);
-    Ok((
-        now.with_timezone(&offset).format("%Y-%m-%d").to_string(),
-        open,
-    ))
+    Ok((offset.to_datetime(now).date().to_string(), open))
 }
 
 pub(crate) fn controls_path(root: &Path, id: &str) -> PathBuf {

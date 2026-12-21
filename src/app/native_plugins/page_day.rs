@@ -3,15 +3,20 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
-use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
-use chrono_tz::Tz;
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, date},
+    tz::TimeZone,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::usage::{self, DailyUsageMetrics as Metrics};
 
 const DAY_MS: i64 = 86_400_000;
-const HISTORY_DAYS: u64 = 53 * 7;
+// The usage store indexes days from the Unix epoch in UTC.
+const USAGE_EPOCH_DAY: Date = date(1970, 1, 1);
+const HISTORY_DAYS: i32 = 53 * 7;
 const MAX_GROUPS: usize = 12;
 
 #[derive(Default)]
@@ -108,10 +113,9 @@ fn display_currency(
     }
 }
 
-fn date_param(date: &str) -> anyhow::Result<NaiveDate> {
+fn date_param(date: &str) -> anyhow::Result<Date> {
     ensure!(date.len() == 10, "usage day date must use YYYY-MM-DD");
-    let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .context("usage day date must use YYYY-MM-DD")?;
+    let parsed: Date = date.parse().context("usage day date must use YYYY-MM-DD")?;
     ensure!(
         parsed.to_string() == date,
         "usage day date must use YYYY-MM-DD"
@@ -119,11 +123,8 @@ fn date_param(date: &str) -> anyhow::Result<NaiveDate> {
     Ok(parsed)
 }
 
-fn day_index(date: NaiveDate) -> i64 {
-    date.and_time(NaiveTime::MIN)
-        .and_utc()
-        .timestamp_millis()
-        .div_euclid(DAY_MS)
+fn day_index(day: Date) -> i64 {
+    i64::from((day - USAGE_EPOCH_DAY).get_days())
 }
 
 pub(super) fn usage_day(
@@ -134,12 +135,15 @@ pub(super) fn usage_day(
     rate: Option<&Value>,
 ) -> anyhow::Result<Value> {
     let (currency, rate) = display_currency(currency, rate)?;
-    let zone: Tz = tz
-        .filter(|zone| !zone.is_empty())
-        .unwrap_or("UTC")
-        .parse()
-        .map_err(|_| anyhow::anyhow!("usage day tz must be an IANA time zone"))?;
-    let today = Utc::now().with_timezone(&zone).date_naive();
+    let zone_name = tz.filter(|zone| !zone.is_empty()).unwrap_or("UTC");
+    let zone = TimeZone::get(zone_name).context("usage day tz must be an IANA time zone")?;
+    ensure!(
+        jiff::tz::db()
+            .available()
+            .any(|name| name.as_str() == zone_name),
+        "usage day tz must be an IANA time zone"
+    );
+    let today = zone.to_datetime(Timestamp::now()).date();
     let date = date
         .filter(|date| !date.is_empty())
         .map(date_param)
@@ -153,9 +157,7 @@ pub(super) fn usage_day(
         .transpose()?
         .unwrap_or(date);
     ensure!(from <= date, "usage day from is after date");
-    let history_start = date
-        .checked_sub_days(Days::new(HISTORY_DAYS - 1))
-        .unwrap_or(NaiveDate::MIN);
+    let history_start = date.saturating_sub((HISTORY_DAYS - 1).days());
     let low = if all {
         0
     } else {
@@ -164,7 +166,7 @@ pub(super) fn usage_day(
     let high = day_index(date);
     let path = crate::config::stored_config_path();
     let state_dir = path.parent().context("missing usage state directory")?;
-    let utc = zone == chrono_tz::UTC;
+    let utc = zone_name == "UTC";
     let mut names = crate::gateway_access::AGENT_VERSION_IDS
         .into_iter()
         .filter_map(|id| {
@@ -181,20 +183,20 @@ pub(super) fn usage_day(
         }
     }
     let mut agents = BTreeMap::new();
-    let mut daily = BTreeMap::<NaiveDate, Metrics>::new();
+    let mut daily = BTreeMap::<Date, Metrics>::new();
     let mut recent_utc = BTreeMap::<(i64, String, String), Metrics>::new();
     let mut earliest_retained = None;
     // Give local zones a day on either side of the requested boundaries.
     usage::scan_daily_usage_turns(state_dir, (low - 1) * DAY_MS, (high + 2) * DAY_MS, |turn| {
-        let Some(at) = DateTime::<Utc>::from_timestamp_millis(turn.at_ms) else {
+        let Ok(at) = Timestamp::from_millisecond(turn.at_ms) else {
             return;
         };
-        let local_date = at.with_timezone(&zone).date_naive();
+        let local_date = zone.to_datetime(at).date();
         if local_date > date {
             return;
         }
         earliest_retained =
-            Some(earliest_retained.map_or(local_date, |first: NaiveDate| first.min(local_date)));
+            Some(earliest_retained.map_or(local_date, |first: Date| first.min(local_date)));
         let usage::DailyUsageTurn {
             provider,
             model,
@@ -226,11 +228,10 @@ pub(super) fn usage_day(
 
     if utc {
         usage::scan_daily_usage(state_dir, low, high, |day, provider, model, metrics| {
-            let Some(day_date) = DateTime::<Utc>::from_timestamp_millis(day.saturating_mul(DAY_MS))
-                .map(|at| at.date_naive())
-            else {
+            let Ok(at) = Timestamp::from_millisecond(day.saturating_mul(DAY_MS)) else {
                 return;
             };
+            let day_date = TimeZone::UTC.to_datetime(at).date();
             if all {
                 from = from.min(day_date);
             }
@@ -321,7 +322,7 @@ pub(super) fn usage_day(
     result["icons"] = json!(icons);
     result["currency"] = json!(currency);
     result["rate"] = json!(rate);
-    result["zone"] = json!(zone.name());
+    result["zone"] = json!(zone_name);
     result["retainedTurnsOnly"] = json!(!utc);
     result["retainedFrom"] = json!(earliest_retained.map(|day| day.to_string()));
     Ok(result)
