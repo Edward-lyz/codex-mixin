@@ -1,4 +1,21 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.9
+
+### 主要更新
+
+- **AGY 作为模型提供商优化**：整体优化了 AGY 作为模型提供商时暴露出的风控因素。接入 Mixin 后，使用任意 Agent Harness 均不会暴露原本的指纹。
+- **GPT 账号与 Codex App 联动**：在 Mixin 登录 GPT 后，Mixin 会与 Codex App 当前登录的账号联动，并在界面中标识该账号。在 Codex App 内切换账号时，Mixin 也会同步更新，修复切换后账号缺失的问题。
+- **插件 API 1.1**：兼容 API 1.0，新增模型映射、故障切换、账号轮换、定时签到、MCP、搜索和插件页面等能力。新增能力按插件声明和授权启用。
+- **Fusion 多步任务审查**：Cascade 和 Critique 在给出最终答复前，结合实际代码改动和命令输出进行审查；发现问题时，可继续调用工具修正。
+
+### 问题修复
+
+- **Kiro**：推理请求和能力探测现在都会携带客户端标识，修复推理请求因缺少该标识而被拒绝的问题。
+- **WorkBuddy**：修复 Windows 上带版本号的 WorkBuddy 安装项无法被识别的问题。
+- **Alma**：应用未运行时，连接提示会明确指引用户打开 Alma 后重试。
+
+感谢 @zpan26 修复 Kiro 接入问题，感谢 @BlackSmithM 修复 Windows 下的 WorkBuddy 安装检测。
+
 ## v1.0.8
 
 Windows 与 Linux 桌面端现默认使用 Zed 官方 GPUI 后端，修复 Windows 最小化或隐藏后界面卡死无响应的问题；同时支持在 CLI 与桌面端迁移 Mixin 加密数据目录。
@@ -634,6 +651,25 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.9
+
+本次更新擴充外掛 API 1.1、改善 AGY 模型接入與 Fusion 多步驟任務，並強化 Mixin 與 Codex App 的帳號連動。
+
+### 主要更新
+
+- **外掛 API 1.1**：相容 API 1.0，新增模型對應、容錯移轉、帳號輪替、定時簽到、MCP、搜尋與外掛頁面等功能。新功能依外掛宣告與授權啟用。
+- **AGY 模型供應商接入改善**：整體改善 AGY 作為模型供應商時涉及的風險控管因素。接入 Mixin 後，使用任何 Agent Harness 都不會暴露原有指紋。
+- **Fusion 多步驟任務**：Cascade 和 Critique 在產生最終回覆前，依實際修改與指令輸出進行審查；發現問題後可繼續呼叫工具修正。
+- **GPT 帳號與 Codex App 連動**：GPT 登入 Mixin 後，會與 Codex App 目前的帳號連動並顯示標記；在 Codex App 切換帳號後，Mixin 會同步更新，修正切換後帳號缺失的問題。由 Mixin 自行管理的 OpenAI 帳號保留原有憑證。
+
+### 錯誤修正
+
+- 修正 Kiro 請求和能力探測因缺少用戶端識別資訊而遭拒絕的問題。
+- 修正 Windows 無法辨識含版本號碼的 WorkBuddy 安裝項目。
+- Alma 未執行時，提示開啟應用程式後再試一次。
+
+感謝 @zpan26 修正 Kiro 請求問題，以及 @BlackSmithM 修正 WorkBuddy 安裝偵測。
+
 ## v1.0.8
 
 Windows 與 Linux 桌面端現預設使用 Zed 官方 GPUI 後端，修正 Windows 最小化或隱藏後介面卡死無回應的問題；同時支援透過 CLI 與桌面端移轉 Mixin 加密資料目錄。
@@ -1269,6 +1305,25 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.9
+
+This release expands Plugin API 1.1, improves AGY integration and multi-step Fusion tasks, and keeps Mixin in sync with the active Codex App account.
+
+### Highlights
+
+- **Plugin API 1.1**: Adds model mapping, failover, account rotation, scheduled check-ins, MCP, search, and plugin pages while retaining API 1.0 compatibility. New capabilities require the corresponding plugin declarations and grants.
+- **AGY provider improvements**: Improves how Mixin handles risk-control factors when AGY is used as a model provider. With AGY connected through Mixin, any agent harness can use it without exposing its original fingerprint.
+- **Multi-step Fusion tasks**: Cascade and Critique review actual edits and command output before the final answer. They can call tools again to fix problems found during review.
+- **Codex App account sync**: Mixin tracks and labels the active Codex App account. Switching accounts in the Codex App now updates Mixin and fixes an issue where accounts could disappear after a switch. OpenAI accounts managed by Mixin retain their own credentials.
+
+### Fixes
+
+- Fixed Kiro inference and capability probes being rejected when client identification was missing.
+- Fixed detection of versioned WorkBuddy installations on Windows.
+- When Alma is not running, Mixin now asks you to open it and try again.
+
+Thanks to @zpan26 for the Kiro fix and @BlackSmithM for fixing WorkBuddy detection.
+
 ## v1.0.8
 
 Windows and Linux desktop builds now default to Zed's upstream GPUI backend to fix Windows UI freezes after minimizing or hiding the window, and Mixin now supports relocating its encrypted state directory from both the CLI and desktop console.
