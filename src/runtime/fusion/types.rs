@@ -25,12 +25,43 @@ pub(super) enum CritiqueVerdict {
     Revise,
 }
 
+/// Only successful reads from byte zero can establish a source line number.
+pub(super) struct CriticObservation {
+    pub(super) label: String,
+    pub(super) read_path: Option<String>,
+    pub(super) output: String,
+}
+
+/// Keep a counterexample and its proposed correction together. Only the
+/// gateway can mark a quote as matched against a successful read_file result.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct CritiqueFinding {
+    #[serde(default, alias = "location")]
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) symbol: String,
+    #[serde(default)]
+    pub(super) quote: String,
+    #[serde(default, alias = "input")]
+    pub(super) trigger: String,
+    #[serde(default)]
+    pub(super) expected: String,
+    #[serde(default, alias = "observed")]
+    pub(super) actual: String,
+    #[serde(default, alias = "suggestion")]
+    pub(super) fix: String,
+    #[serde(skip)]
+    pub(super) source_line: Option<usize>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct CritiqueReview {
     pub(super) verdict: CritiqueVerdict,
     #[serde(default)]
-    pub(super) issues: Vec<String>,
+    pub(super) findings: Vec<CritiqueFinding>,
     #[serde(default)]
+    pub(super) issues: Vec<String>,
+    #[serde(default, alias = "recommendations")]
     pub(super) suggestions: Vec<String>,
     #[serde(default)]
     pub(super) evidence: Vec<String>,
@@ -41,6 +72,7 @@ pub(super) struct CritiqueReview {
 impl CritiqueReview {
     pub(super) fn is_clean_approval(&self) -> bool {
         self.verdict == CritiqueVerdict::Approve
+            && self.findings.is_empty()
             && self.issues.iter().all(|issue| issue.trim().is_empty())
             && self.suggestions.iter().all(|item| item.trim().is_empty())
     }

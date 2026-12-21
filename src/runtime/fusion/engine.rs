@@ -1244,6 +1244,7 @@ impl FusionEngine {
                             draft_ref,
                             tool_exec,
                             critic_effort,
+                            index,
                             headers,
                             routing_ref,
                         ),
@@ -1836,6 +1837,7 @@ async fn run_critic_model(
     draft_summary: &str,
     critic_tool_executor: Option<&CriticToolExecutor>,
     critic_effort: Option<&str>,
+    index: usize,
     headers: &HeaderMap,
     routing: Option<&UpstreamRouting>,
 ) -> Result<CritiqueReview, String> {
@@ -1845,6 +1847,7 @@ async fn run_critic_model(
         draft_summary,
         critic_tool_executor.is_some(),
         critic_effort,
+        index,
     );
     let mut rounds = 0usize;
     let mut calls = 0usize;
@@ -1872,7 +1875,7 @@ async fn run_critic_model(
         let tool_calls = extract_function_calls(&collected);
         if tool_calls.is_empty() {
             let output_text = collected.output_text();
-            return parse_critique_review(&output_text)
+            return parse_critique_review(&output_text, &tool_evidence)
                 .map_err(|error| format!("critic {model} {error}"));
         }
         if conclusion_attempted {
@@ -1903,6 +1906,7 @@ async fn run_critic_model(
                 draft_summary,
                 &tool_evidence,
                 critic_effort,
+                index,
             );
             conclusion_attempted = true;
         }
@@ -1942,7 +1946,7 @@ async fn execute_critic_tool_round(
     critic_tool_executor: &CriticToolExecutor,
     max_calls_per_model: usize,
     calls: &mut usize,
-    tool_evidence: &mut Vec<String>,
+    tool_evidence: &mut Vec<CriticObservation>,
 ) -> Result<(), String> {
     let input = body
         .get_mut("input")
@@ -1963,26 +1967,44 @@ async fn execute_critic_tool_round(
         }
         let critic_tool_executor = critic_tool_executor.clone();
         tasks.push(async move {
-            let evidence_prefix = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
+            let label = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
+            let path = if name == "read_file" {
+                serde_json::from_str::<Value>(&arguments)
+                    .ok()
+                    .filter(|args| args["offset"].as_u64().unwrap_or(0) == 0)
+                    .and_then(|args| args["path"].as_str().map(str::to_owned))
+            } else {
+                None
+            };
             let output = if allowed {
                 tokio::task::spawn_blocking(move || critic_tool_executor.execute(&name, &arguments))
                     .await
                     .map_err(|error| format!("critic tool task failed: {error}"))?
-                    .unwrap_or_else(|error| format!("tool error: {error}"))
             } else {
-                "tool error: per-model call limit reached".to_owned()
+                Err("per-model call limit reached".to_owned())
             };
-            Ok::<_, String>((call_id, evidence_prefix, output))
+            let (read_path, output) = match output {
+                Ok(content) => (path, content),
+                Err(error) => (None, format!("tool error: {error}")),
+            };
+            Ok::<_, String>((
+                call_id,
+                CriticObservation {
+                    label,
+                    read_path,
+                    output,
+                },
+            ))
         });
     }
     for result in join_all(tasks).await {
-        let (call_id, evidence_prefix, output) = result?;
-        tool_evidence.push(format!("{evidence_prefix}{output}"));
+        let (call_id, observation) = result?;
         input.push(json!({
             "type": "function_call_output",
             "call_id": call_id,
-            "output": output
+            "output": observation.output
         }));
+        tool_evidence.push(observation);
     }
     Ok(())
 }

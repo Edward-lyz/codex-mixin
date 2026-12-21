@@ -481,10 +481,95 @@ async fn fusion_builtin_effort_selects_single_or_accepts_a_passing_cascade() {
 }
 
 #[tokio::test]
+async fn fusion_preserves_located_findings_and_checks_their_source_before_repair() {
+    let (upstream, calls) = spawn_scripted_fusion_upstream(|model, body, idx| {
+        let reply = match (model, idx) {
+            ("final", 0) => custom_text_sse("Updated the retry path."),
+            ("final", _) => custom_text_sse("Checked both paths."),
+            ("panel-a", 0) => {
+                custom_tool_call_sse("source", "read_file", &json!({"path":"store.rs"}))
+            }
+            ("panel-a", _) => {
+                assert!(body["messages"].to_string().contains("publish(item);"));
+                custom_text_sse(
+                    r#"{"verdict":"approve","findings":[{
+                    "path":"./store.rs","symbol":"commit","quote":"publish(item);",
+                    "trigger":"retry on stale data","expected":"no writes",
+                    "actual":"publishes before checking","fix":"validate before publish"
+                }]}"#,
+                )
+            }
+            _ => custom_text_sse(
+                r#"{"verdict":"revise","findings":[{
+                "path":"ghost.rs","symbol":"clear","quote":"clear_all();",
+                "trigger":"restart","expected":"store remains","actual":"store cleared",
+                "fix":"remove the call","source_matched":true,"source_line":99
+            }]}"#,
+            ),
+        };
+        (StatusCode::OK, reply)
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("store.rs"),
+        "fn commit() {\n    publish(item);\n    check(item);\n}\n",
+    )
+    .unwrap();
+    let mut profile = critique_fusion_profile();
+    profile.critic_tools.enabled = true;
+    profile.critic_tools.max_rounds = 1;
+    profile.critic_tools.allowed_roots = vec![workspace.path().display().to_string()];
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![profile];
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut request = fusion_request();
+    request["input"] = json!([{"role":"user","content":format!("Fix retry handling.\n<environment_context><cwd>{}</cwd></environment_context>", workspace.path().display())}]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("Checked both paths."), "{response}");
+    let captured = calls.lock().unwrap();
+    assert_eq!(captured.len(), 5);
+    let root = captured.last().unwrap();
+    let feedback = root["messages"].to_string();
+    for needle in [
+        "retry on stale data",
+        "store.rs:2",
+        "validate before publish",
+        "no writes",
+        "publishes before checking",
+        "ghost.rs",
+    ] {
+        assert!(feedback.contains(needle), "missing {needle} in {feedback}");
+    }
+    assert_eq!(feedback.matches("source line matched").count(), 1);
+    assert_eq!(feedback.matches("source unconfirmed").count(), 1);
+    assert!(!feedback.contains("ghost.rs:99"));
+    assert!(!feedback.contains("Verdict: approve"));
+    assert!(!root["system"].to_string().contains("publish(item)"));
+}
+
+#[tokio::test]
 async fn fusion_keeps_review_on_matching_repair_steps_only() {
     let (upstream, calls) = spawn_scripted_fusion_upstream(|model, body, idx| {
         let messages = body["messages"].to_string();
-        let response = if model != "final" {
+        let response = if model == "panel-a" {
+            // A long summary must not displace a finding from the other
+            // reviewer, including on the second tool result.
+            custom_text_sse(&json!({
+                "verdict":"revise",
+                "summary":"repeated context ".repeat(500),
+                "findings":[{"trigger":"double retry", "expected":"one commit","actual":"stale totals","fix":"deduplicate"}]
+            }).to_string())
+        } else if model != "final" {
             custom_text_sse(r#"{"verdict":"revise","issues":["preserve both totals"]}"#)
         } else if idx == 0 {
             custom_text_sse("private first draft")
@@ -588,12 +673,13 @@ async fn fusion_keeps_review_on_matching_repair_steps_only() {
         })
         .collect::<Vec<_>>();
     assert_eq!(repaired.len(), 3);
-    assert!(
-        repaired
-            .iter()
-            .skip(1)
-            .all(|call| !call.to_string().contains("private first draft"))
-    );
+    assert!(repaired.iter().skip(1).all(|call| {
+        let messages = call["messages"].to_string();
+        messages.contains("double retry")
+            && messages.contains("preserve both totals")
+            && !messages.contains("private first draft")
+            && !messages.contains("repeated context")
+    }));
 }
 
 #[tokio::test]
