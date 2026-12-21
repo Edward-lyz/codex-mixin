@@ -16,7 +16,13 @@ fn request(
     path: &str,
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    native_http::request(method, &format!("{endpoint}{path}"), None, body)
+    native_http::request(method, &format!("{endpoint}{path}"), None, body).map_err(|error| {
+        if native_http::unavailable(&error) {
+            anyhow::anyhow!("Alma is not running; open Alma and retry")
+        } else {
+            error
+        }
+    })
 }
 
 fn providers(endpoint: &str) -> anyhow::Result<Vec<Value>> {
