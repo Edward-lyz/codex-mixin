@@ -25,15 +25,26 @@ pub(super) enum CritiqueVerdict {
     Revise,
 }
 
-/// Only successful reads from byte zero can establish a source line number.
+/// The result's origin is known to the gateway, never taken from model text.
+pub(super) enum ObservationOrigin {
+    FileFromStart(String),
+    Diff,
+    Other,
+}
+
 pub(super) struct CriticObservation {
     pub(super) label: String,
-    pub(super) read_path: Option<String>,
+    pub(super) origin: ObservationOrigin,
     pub(super) output: String,
 }
 
-/// Keep a counterexample and its proposed correction together. Only the
-/// gateway can mark a quote as matched against a successful read_file result.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum QuoteMatch {
+    SourceLine(usize),
+    AddedLine,
+}
+
+/// Keep a counterexample and its proposed correction together.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct CritiqueFinding {
     #[serde(default, alias = "location")]
@@ -50,8 +61,10 @@ pub(super) struct CritiqueFinding {
     pub(super) actual: String,
     #[serde(default, alias = "suggestion")]
     pub(super) fix: String,
+    #[serde(default, alias = "verification")]
+    pub(super) check: String,
     #[serde(skip)]
-    pub(super) source_line: Option<usize>,
+    pub(super) quote_match: Option<QuoteMatch>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

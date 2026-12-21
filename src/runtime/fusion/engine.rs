@@ -1968,13 +1968,19 @@ async fn execute_critic_tool_round(
         let critic_tool_executor = critic_tool_executor.clone();
         tasks.push(async move {
             let label = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
-            let path = if name == "read_file" {
-                serde_json::from_str::<Value>(&arguments)
+            let origin = match name.as_str() {
+                "read_file" => serde_json::from_str::<Value>(&arguments)
                     .ok()
                     .filter(|args| args["offset"].as_u64().unwrap_or(0) == 0)
                     .and_then(|args| args["path"].as_str().map(str::to_owned))
-            } else {
-                None
+                    .map_or(ObservationOrigin::Other, ObservationOrigin::FileFromStart),
+                "git_inspect"
+                    if serde_json::from_str::<Value>(&arguments)
+                        .is_ok_and(|args| args["subcommand"] == "diff") =>
+                {
+                    ObservationOrigin::Diff
+                }
+                _ => ObservationOrigin::Other,
             };
             let output = if allowed {
                 tokio::task::spawn_blocking(move || critic_tool_executor.execute(&name, &arguments))
@@ -1983,15 +1989,15 @@ async fn execute_critic_tool_round(
             } else {
                 Err("per-model call limit reached".to_owned())
             };
-            let (read_path, output) = match output {
-                Ok(content) => (path, content),
-                Err(error) => (None, format!("tool error: {error}")),
+            let (origin, output) = match output {
+                Ok(content) => (origin, content),
+                Err(error) => (ObservationOrigin::Other, format!("tool error: {error}")),
             };
             Ok::<_, String>((
                 call_id,
                 CriticObservation {
                     label,
-                    read_path,
+                    origin,
                     output,
                 },
             ))

@@ -499,11 +499,23 @@ async fn fusion_preserves_located_findings_and_checks_their_source_before_repair
                 }]}"#,
                 )
             }
+            ("panel-b", 0) => custom_tool_call_sse(
+                "changes",
+                "git_inspect",
+                &json!({"subcommand":"diff","args":["--","store.rs"]}),
+            ),
             _ => custom_text_sse(
                 r#"{"verdict":"revise","findings":[{
                 "path":"ghost.rs","symbol":"clear","quote":"clear_all();",
                 "trigger":"restart","expected":"store remains","actual":"store cleared",
                 "fix":"remove the call","source_matched":true,"source_line":99
+            },{
+                "path":"store.rs","symbol":"commit","quote":"publish(item);",
+                "trigger":"invalid item","actual":"writes early","expected":"reject","fix":"defer",
+                "check":"observe the publication count"
+            },{
+                "path":"store.rs","symbol":"commit","quote":"old_write(item);",
+                "trigger":"invalid item","actual":"removed code","expected":"reject","fix":"check"
             }]}"#,
             ),
         };
@@ -511,20 +523,37 @@ async fn fusion_preserves_located_findings_and_checks_their_source_before_repair
     })
     .await;
     let workspace = tempfile::tempdir().unwrap();
+    let nested = workspace.path().join("component");
+    std::fs::create_dir(&nested).unwrap();
     std::fs::write(
-        workspace.path().join("store.rs"),
+        nested.join("store.rs"),
+        "fn commit() {\n    old_write(item);\n}\n",
+    )
+    .unwrap();
+    for args in [["init", "-q"], ["add", "component/store.rs"]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(workspace.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(
+        nested.join("store.rs"),
         "fn commit() {\n    publish(item);\n    check(item);\n}\n",
     )
     .unwrap();
     let mut profile = critique_fusion_profile();
     profile.critic_tools.enabled = true;
     profile.critic_tools.max_rounds = 1;
-    profile.critic_tools.allowed_roots = vec![workspace.path().display().to_string()];
+    profile.critic_tools.allowed_roots = vec![nested.display().to_string()];
     let mut config = test_config(upstream);
     config.fusion_profiles = vec![profile];
     let gateway = spawn_gateway_with_config(config).await;
     let mut request = fusion_request();
-    request["input"] = json!([{"role":"user","content":format!("Fix retry handling.\n<environment_context><cwd>{}</cwd></environment_context>", workspace.path().display())}]);
+    request["input"] = json!([{"role":"user","content":format!("Fix retry handling.\n<environment_context><cwd>{}</cwd></environment_context>", nested.display())}]);
     let response = reqwest::Client::new()
         .post(format!("{gateway}/v1/responses"))
         .bearer_auth("gateway-key")
@@ -537,7 +566,7 @@ async fn fusion_preserves_located_findings_and_checks_their_source_before_repair
         .unwrap();
     assert!(response.contains("Checked both paths."), "{response}");
     let captured = calls.lock().unwrap();
-    assert_eq!(captured.len(), 5);
+    assert_eq!(captured.len(), 6);
     let root = captured.last().unwrap();
     let feedback = root["messages"].to_string();
     for needle in [
@@ -551,7 +580,10 @@ async fn fusion_preserves_located_findings_and_checks_their_source_before_repair
         assert!(feedback.contains(needle), "missing {needle} in {feedback}");
     }
     assert_eq!(feedback.matches("source line matched").count(), 1);
-    assert_eq!(feedback.matches("source unconfirmed").count(), 1);
+    assert_eq!(feedback.matches("added line matched in diff").count(), 1);
+    assert!(feedback.contains("observe the publication count"));
+    assert!(feedback.contains("Discriminating check: Replay retry on stale data"));
+    assert_eq!(feedback.matches("source unconfirmed").count(), 2);
     assert!(!feedback.contains("ghost.rs:99"));
     assert!(!feedback.contains("Verdict: approve"));
     assert!(!root["system"].to_string().contains("publish(item)"));

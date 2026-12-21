@@ -35,7 +35,7 @@ impl CriticToolExecutor {
         vec![
             function_schema(
                 "read_file",
-                "Read a file inside the workspace. Results are truncated to 32 KiB.",
+                "Read a workspace file by relative path. Offset and limit are byte counts. Use offset 0 and null limit for up to 32 KiB from the start.",
                 json!({
                     "type":"object",
                     "properties":{
@@ -283,8 +283,13 @@ impl CriticToolExecutor {
             .env("PAGER", "cat")
             .env_remove("GIT_EXTERNAL_DIFF")
             .arg("--no-pager")
-            .arg(subcommand)
-            .args(&args);
+            .arg(subcommand);
+        // Reviewers give workspace-relative locations. A nested checkout
+        // should not show siblings from the surrounding repository by default.
+        if subcommand == "diff" && !args.iter().any(|arg| arg.starts_with("--relative=")) {
+            command.arg("--relative");
+        }
+        command.args(&args);
         let output = command_output_with_timeout(&mut command)
             .map_err(|error| format!("run git {subcommand}: {error}"))?;
         if !output.status.success() {
