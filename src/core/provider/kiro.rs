@@ -5,6 +5,9 @@ use super::auth::kiro::KiroSession;
 use super::{ProviderModel, ProviderRuntime};
 
 pub(super) const PRESET_ID: &str = "kiro";
+/// Kiro runtime inference rejects requests without a Kiro client identifier
+/// in User-Agent (403 AccessDeniedException), while management endpoints do not.
+pub(crate) const RUNTIME_USER_AGENT: &str = "aws-sdk-js/1.0.0 KiroIDE-1.0.0";
 
 /// Kiro signs every request with SigV4 and rejects opaque Messages blocks, so
 /// conversions keep the typed request instead of a pre-serialized body.
