@@ -42,6 +42,10 @@ impl UpstreamAccess {
                     "application/vnd.amazon.eventstream",
                 )
                 .header("x-amzn-codewhisperer-optout", "true")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    crate::provider::kiro::RUNTIME_USER_AGENT,
+                )
                 .json(&body);
             if let Some(kind) = session.token_type {
                 call = call.header("tokentype", kind);
