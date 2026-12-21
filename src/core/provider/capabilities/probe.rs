@@ -466,6 +466,10 @@ async fn probe_kiro(client: &Client, target: &ProbeTarget<'_>, body: Value) -> a
             "KiroRuntimeService.GenerateAssistantResponse",
         )
         .header(reqwest::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+        .header(
+            reqwest::header::USER_AGENT,
+            crate::provider::kiro::RUNTIME_USER_AGENT,
+        )
         .json(&payload);
     if let Some(kind) = session.token_type {
         call = call.header("tokentype", kind);
