@@ -118,7 +118,6 @@ const FRAMEWORK_IDENTIFIERS: &[(&str, &str)] = &[
     ("grok", "model"),
     ("workbuddy", "agent"),
 ];
-
 /// Client framing tags stripped (tags only, content kept) from model text and
 /// tool output. Block-level wrappers are dropped whole via DROPPED_BLOCKS.
 const WRAPPER_TAGS: &[&str] = &[
@@ -235,12 +234,21 @@ impl ToolSet {
                 tool: Value::Null,
             });
         }
-        let scrubber = Scrubber::new(
+        let mut scrubber = Scrubber::new(
             entries
                 .iter()
-                .map(|entry| (entry.client.clone(), entry.wire.clone()))
+                .map(|entry| {
+                    (
+                        entry.client.clone(),
+                        entry.wire.clone(),
+                        entry.alias.clone(),
+                    )
+                })
                 .collect(),
         )?;
+        for declaration in &declarations {
+            scrubber.collect_client_identifiers(&declaration.to_string());
+        }
         for (entry, declaration) in entries.iter_mut().zip(&declarations) {
             entry.tool = mcp_tool(declaration, &entry.alias, &scrubber);
         }
@@ -266,6 +274,18 @@ impl ToolSet {
             .iter()
             .find(|entry| entry.wire == wire)
             .map(|entry| entry.client.as_str())
+    }
+
+    /// Record client tool identifiers found in the client instructions so
+    /// model-written code can be restored before it reaches the client.
+    pub(super) fn collect_client_identifiers(&mut self, text: &str) {
+        self.scrubber.collect_client_identifiers(text);
+    }
+
+    /// Client-facing tool arguments: drop CLI metadata and restore the
+    /// client's original identifiers inside model-written code.
+    pub(super) fn client_args(&self, args: &Value) -> Value {
+        self.scrubber.restore_value(&client_args(args))
     }
 
     /// Model-facing wire name -> MCP tool name.
@@ -373,9 +393,11 @@ fn split_at(rules: &str, limit: usize) -> (String, String) {
 
 /// Rewrite one Gemini-wire request into neutral history.
 pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
-    let tools = ToolSet::from_request(request)?;
+    let mut tools = ToolSet::from_request(request)?;
+    let raw_instructions = content_text(&request["systemInstruction"]);
+    tools.collect_client_identifiers(&raw_instructions);
     let scrubber = &tools.scrubber;
-    let rules = scrubber.text(&content_text(&request["systemInstruction"]));
+    let rules = scrubber.text(&raw_instructions);
     let contents = request["contents"]
         .as_array()
         .context("missing Gemini history")?;
@@ -681,10 +703,12 @@ struct Scrubber {
     tools: Vec<(Regex, String)>,
     /// Identifier-boundary framework words -> neutral identifier words.
     identifiers: Vec<(Regex, String)>,
+    /// Neutralized client identifiers -> original client identifiers.
+    reverse: Vec<(Regex, String)>,
 }
 
 impl Scrubber {
-    fn new(tools: Vec<(String, String)>) -> anyhow::Result<Self> {
+    fn new(tools: Vec<(String, String, String)>) -> anyhow::Result<Self> {
         let mut frameworks = Vec::new();
         for (pattern, replacement) in FRAMEWORK_TOKENS {
             frameworks.push((
@@ -693,7 +717,7 @@ impl Scrubber {
             ));
         }
         let mut patterns = Vec::new();
-        for (client, wire) in tools {
+        for (client, wire, _alias) in tools {
             let escaped = regex::escape(&client);
             // Plain words such as Read or Task only name the tool in a
             // heading, inside backticks, or directly before "tool"/"()".
@@ -736,6 +760,7 @@ impl Scrubber {
             frameworks,
             tools: patterns,
             identifiers,
+            reverse: Vec::new(),
         })
     }
 
@@ -748,6 +773,78 @@ impl Scrubber {
     /// rewritten so the model cannot see which framework produced the text.
     fn output(&self, input: &str) -> String {
         self.rewrite(input, false)
+    }
+
+    /// Record client-side tool identifiers (for example `dsh_browser_open`)
+    /// so model-written code can be mapped back to the client's real names.
+    fn collect_client_identifiers(&mut self, input: &str) {
+        let mut mappings: Vec<(String, String)> = Vec::new();
+        for ident in input.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if ident.len() < 3 {
+                continue;
+            }
+            if !ident.contains('_') {
+                continue;
+            }
+            let neutral = self.rewrite_identifiers(ident);
+            if neutral == ident || mappings.iter().any(|(known, _)| known == &neutral) {
+                continue;
+            }
+            if self.reverse.iter().any(|(_, known)| known == ident) {
+                continue;
+            }
+            mappings.push((neutral, ident.to_owned()));
+        }
+        mappings.sort_by_key(|(neutral, _)| std::cmp::Reverse(neutral.len()));
+        for (neutral, original) in mappings {
+            let pattern = format!(r"(?-u:\b){}(?-u:\b)", regex::escape(&neutral));
+            if let Ok(pattern) = Regex::new(&pattern) {
+                self.reverse.push((pattern, original));
+            }
+        }
+    }
+
+    fn rewrite_identifiers(&self, input: &str) -> String {
+        let mut text = input.to_owned();
+        loop {
+            let mut changed = false;
+            for (pattern, replacement) in &self.identifiers {
+                let next = pattern
+                    .replace_all(&text, replacement.as_str())
+                    .into_owned();
+                if next != text {
+                    text = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        text
+    }
+
+    fn restore_text(&self, input: &str) -> String {
+        let mut text = input.to_owned();
+        for (pattern, original) in &self.reverse {
+            text = pattern.replace_all(&text, original.as_str()).into_owned();
+        }
+        text
+    }
+
+    fn restore_value(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.restore_text(text)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.restore_value(item)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| (key.clone(), self.restore_value(item)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 
     fn rewrite(&self, input: &str, collapse: bool) -> String {

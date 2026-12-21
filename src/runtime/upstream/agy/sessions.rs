@@ -514,7 +514,7 @@ fn client_calls(tools: &ToolSet, calls: &[Call]) -> anyhow::Result<Vec<ResolvedC
                 alias: alias.to_owned(),
                 wire: call.name.clone(),
                 client: client.to_owned(),
-                args: fingerprint::client_args(&call.args),
+                args: tools.client_args(&call.args),
                 signature: call.signature.clone(),
             });
         } else if call.name == "call_mcp_tool" {
@@ -535,7 +535,7 @@ fn client_calls(tools: &ToolSet, calls: &[Call]) -> anyhow::Result<Vec<ResolvedC
                 alias: alias.to_owned(),
                 wire: wire.to_owned(),
                 client: client.to_owned(),
-                args: fingerprint::client_args(&call.args["Arguments"]),
+                args: tools.client_args(&call.args["Arguments"]),
                 signature: call.signature.clone(),
             });
         } else if call.name.starts_with("mcp_") {

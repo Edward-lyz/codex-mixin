@@ -195,6 +195,9 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 真实客户端补充（DSH）：DSH 的请求固定携带 `max_output_tokens`，标题请求还带 `reasoning.effort=off`。网关把 `max_output_tokens` 作为参考上限接受（实际预算由 CLI 决定）；`off`/`none` 在模型没有 none 档位时取目录中最低档，目录无档位时保留模型默认。工具名与工具结果也做同样的框架名替换。
 
 真实客户端补充（DSH 指令长度）：DSH 的系统指令约 131 KB，超过两个规则文件（48,000 字节）。前 48,000 字节写入 AGENTS.md/GEMINI.md，余下部分作为首条 user 消息的前缀提交，绕开 CLI 的规则预算；恢复/提交前补齐最后一条 generation metadata 的模型族（prompt field 19），避免 CLI 摘要钩子报 "last generator metadata has no chat model"。
+原生规则目录补充：CLI 1.6.1 支持 `.agents/rules/*.md`，但文件需要带 `---\ntrigger: always_on\n---` 前置元数据；规则总预算为 20,000 tokens。实测在 48 KB AGENTS/GEMINI 之上放 24 KB 规则文件会被丢弃，2 KB 仍可内联，因此继续使用 48 KB 规则文件 + 首条 user 消息溢出，避免指令丢失。
+原生元数据补充：`executor_metadata` 的 field 1 为执行类型（正常用户执行为 4，系统触发的执行可能为 1/2）、field 2 为该 user turn 的 generation 数量、field 3 为最后 step idx；`gen_metadata` 每个 planner response 一行（含其后的工具 step），field 2 为 packed step indices，同一 user turn 的 generation 共用 field 4 execution id。
+客户端内部工具标识补充：系统提示里的 `dsh_browser_*` 等标识符会中性化为 `harness_browser_*` 后再发给模型；模型在 `run_code` 代码里使用的这些中性名，在回传客户端前还原为客户端原始标识符（`ToolSet::client_args`）。
 
 自动压缩补充：注入的会话库不携带 CLI 原生的逐回合 generation metadata；CLI 的中间 generation 有时省略 prompt 的模型族字段（field 19），触发摘要钩子时报 "last generator metadata has no chat model"。网关为 CLI 设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%`，并在恢复/提交前把模型族写回最后一条 generation metadata 的 prompt（`ensure_model_family`）。另修正 gen_metadata 的 step 索引编码（改为 packed step indices，size 写 0），与原生库一致。
 
@@ -205,7 +208,7 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 | 常量 | 值 | 来源 |
 | --- | --- | --- |
 | 规则文件单文件上限 | 24,000 字节 | CLI 内置文档（F12） |
-| 规则文件总预算 | 48,000 字节（`RULES_HEAD_BYTES`） | 两个规则文件的合计；超出部分作为首条 user 消息前缀 |
+| 规则文件总预算 | 48,000 字节（`RULES_HEAD_BYTES`） | 两个规则文件的合计；CLI 的聚合规则预算为 20,000 tokens，超出部分作为首条 user 消息前缀 |
 | 指令溢出与自动压缩 | 首条 user 消息前缀 + `AGY_CLI_AUTO_COMPACT_OVERRIDE=95%` + 恢复前补齐 generation metadata 的模型族（field 19） | 避免 CLI 摘要钩子读取注入库的 generation metadata |
 | 会话库结构版本 | `user_version = 1` | CLI 1.6.0/1.6.1 写出的会话库 |
 | 步骤类型 | 用户输入 14、规划响应 15、通用工具 132、系统消息 101 | CLI 1.6.0/1.6.1 写出的会话库 |
@@ -214,7 +217,8 @@ M1 前置验证结论（隔离环境，CLI 1.6.0，全部离线）：
 | effort 后缀与顺序 | `EFFORT_SUFFIXES`（low/medium/high/xhigh/max/none，minimal→low、ultra→max）、`EFFORT_FALLBACK_ORDER` | CLI 目录暴露的变体后缀 |
 | 框架名标识符替换 | `FRAMEWORK_IDENTIFIERS`（agent/model/vendor/harness/gateway/coding_agent） | 替换词不含框架 token，重写可终止 |
 | 客户端包装标签 | `WRAPPER_TAGS`（system-reminder、skill_*、available_skills、usermedia、agent-name 与 DROPPED_BLOCKS） | DSH/Codex 实际包装 |
-| CLI 环境前缀 | AGY_/ANTIGRAVITY_/GEMINI_/GOOGLE_/DSH_/CODEX_/MIXIN_/CODE_MIXIN_/CLAUDE_/ANTHROPIC_/OPENAI_/GROK_/WORKBUDDY_/CURSOR_/WINDSURF_/CLINE_/AIDER_/OPENCODE_ | 客户端与网关环境，避免来源泄漏 |
+| CLI 环境前缀 | AGY_/ANTIGRAVITY_/GEMINI_/GOOGLE_/DSH_/CODEX_/MIXIN_/CODE_MIXIN_/CLAUDE_/ANTHROPIC_/OPENAI_/GROK_/WORKBUDDY_/CURSOR_/WINDSURF_/CLINE_/AIDER_/OPENCODE_/CASCADE_ | 客户端与网关环境，避免来源泄漏 |
+| 原生元数据字段 | executor field 1=4（正常执行；系统触发可为 1/2）、field 2=generation 数、field 3=最后 step idx；gen field 2=packed step indices、field 4=execution id | CLI 1.6.1 原生会话库抽样 |
 | MCP server 与工具名上限 | `devtools`、`MAX_WIRE_NAME=64` | AGY 的 `mcp_<server>_` 前缀与 CLI 工具名上限 |
 | 空闲会话 | `MAX_IDLE_SESSIONS=4`、`IDLE_TTL=20min`、`SWEEP_INTERVAL=60s` | 与 Claude Code 传输一致；单进程约 220 MB |
 | 回合与队列 | `TURN_TIMEOUT=180s`、`EVENT_QUEUE=16`、`POLL_INTERVAL=20ms`、`READY_TIMEOUT=50s` | 原 print 模式上限与终端启动上限 |

@@ -1293,6 +1293,14 @@ async fn agy_injected_history_metadata_matches_native() {
     assert_eq!(
         exec_fields
             .iter()
+            .find(|(field, _, _)| *field == 2)
+            .map(|(_, value, _)| *value),
+        Some(1),
+        "generation count in the user turn"
+    );
+    assert_eq!(
+        exec_fields
+            .iter()
             .find(|(field, _, _)| *field == 3)
             .map(|(_, value, _)| *value),
         Some(1)

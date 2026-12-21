@@ -134,7 +134,7 @@ pub(super) fn create(
         "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
     )?;
     let mut calls: HashMap<String, Call> = HashMap::new();
-    let mut turns: Vec<(String, usize)> = Vec::new();
+    let mut turns: Vec<(String, usize, usize)> = Vec::new();
     let mut generations: Vec<(Vec<u8>, String)> = Vec::new();
     let mut current_execution: Option<String> = None;
     let mut index = 0usize;
@@ -189,7 +189,7 @@ pub(super) fn create(
             Piece::User { .. } => {
                 let execution = Uuid::new_v4().to_string();
                 current_execution = Some(execution.clone());
-                turns.push((execution, index));
+                turns.push((execution, 0, index));
             }
             Piece::Planner { .. } => {
                 let execution = current_execution
@@ -202,7 +202,8 @@ pub(super) fn create(
                     .0;
                 encode_varint(index as u64, indices);
                 if let Some(turn) = turns.last_mut() {
-                    turn.1 = index;
+                    turn.1 += 1;
+                    turn.2 = index;
                 }
             }
             Piece::ToolResult { .. } => {
@@ -212,7 +213,7 @@ pub(super) fn create(
                     .0;
                 encode_varint(index as u64, indices);
                 if let Some(turn) = turns.last_mut() {
-                    turn.1 = index;
+                    turn.2 = index;
                 }
             }
         }
@@ -220,10 +221,13 @@ pub(super) fn create(
         index += 1;
     }
     drop(insert);
-    for (turn, (execution, last_step)) in turns.iter().enumerate() {
+    for (turn, (execution, generations, last_step)) in turns.iter().enumerate() {
         tx.execute(
             "INSERT INTO executor_metadata (idx, data) VALUES (?1, ?2)",
-            params![turn as i64, execution_metadata(turn, execution, *last_step)],
+            params![
+                turn as i64,
+                execution_metadata(execution, *generations, *last_step)
+            ],
         )?;
     }
     for (generation, (indices, execution)) in generations.iter().enumerate() {
@@ -568,10 +572,10 @@ fn metadata_blob(ids: &Ids, workspace: &str) -> Vec<u8> {
 }
 
 /// One execution (user turn) as the CLI records it.
-fn execution_metadata(turn: usize, execution: &str, last_step: usize) -> Vec<u8> {
+fn execution_metadata(execution: &str, generations: usize, last_step: usize) -> Vec<u8> {
     let mut data = Vec::new();
     int32::encode(1, &4, &mut data);
-    int32::encode(2, &(turn as i32 + 1), &mut data);
+    int32::encode(2, &(generations as i32), &mut data);
     int32::encode(3, &(last_step as i32), &mut data);
     string::encode(9, &execution.to_owned(), &mut data);
     data
