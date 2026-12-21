@@ -155,12 +155,28 @@ pub(super) struct Call {
     pub signature: String,
 }
 
+/// One image returned by a client tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Media {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
 /// Normalized conversation history, in wire order.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Piece {
-    User { text: String },
-    Planner { text: String, calls: Vec<Call> },
-    ToolResult { id: String, output: String },
+    User {
+        text: String,
+    },
+    Planner {
+        text: String,
+        calls: Vec<Call>,
+    },
+    ToolResult {
+        id: String,
+        output: String,
+        media: Vec<Media>,
+    },
 }
 
 impl Piece {
@@ -186,9 +202,18 @@ impl Piece {
                         .zip(calls_b)
                         .all(|(x, y)| x.id == y.id && x.name == y.name && x.args == y.args)
             }
-            (Piece::ToolResult { id: a, output: x }, Piece::ToolResult { id: b, output: y }) => {
-                a == b && x == y
-            }
+            (
+                Piece::ToolResult {
+                    id: a,
+                    output: x,
+                    media: media_a,
+                },
+                Piece::ToolResult {
+                    id: b,
+                    output: y,
+                    media: media_b,
+                },
+            ) => a == b && x == y && media_a == media_b,
             _ => false,
         }
     }
@@ -434,23 +459,59 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                     pending.remove(&id).is_some(),
                     "tool result has no matching call"
                 );
-                if result["parts"]
-                    .as_array()
-                    .is_some_and(|parts| !parts.is_empty())
-                {
-                    bail!(
-                        "the personal Antigravity transport does not accept images in tool results"
-                    );
+                let mut media = Vec::new();
+                let mut part_text = Vec::new();
+                if let Some(parts) = result["parts"].as_array() {
+                    for part in parts {
+                        if let Some(inline) = part.get("inlineData") {
+                            let mime_type = inline["mimeType"]
+                                .as_str()
+                                .unwrap_or("application/octet-stream");
+                            let data = inline["data"]
+                                .as_str()
+                                .context("AGY tool result image has no data")?;
+                            let data = base64::engine::general_purpose::STANDARD
+                                .decode(data)
+                                .context("AGY tool result image is not valid base64")?;
+                            media.push(Media {
+                                mime_type: mime_type.to_owned(),
+                                data,
+                            });
+                        } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            part_text.push(text.to_owned());
+                        } else if part.get("fileData").is_some() {
+                            bail!(
+                                "the personal Antigravity transport does not accept file URIs in tool results"
+                            );
+                        } else {
+                            bail!(
+                                "the personal Antigravity transport does not accept this tool result part"
+                            );
+                        }
+                    }
                 }
                 let response = &result["response"];
-                let output = response["output"]
+                let mut output = response["output"]
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| response.to_string());
+                if output.is_empty() && !media.is_empty() {
+                    output = media
+                        .iter()
+                        .map(|image| format!("Showing binary file of type {}", image.mime_type))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                if !part_text.is_empty() {
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str(&part_text.join("\n"));
+                }
                 let output = scrubber.output(&output);
                 push_user_text(&text, &mut pieces);
                 text.clear();
-                pieces.push(Piece::ToolResult { id, output });
+                pieces.push(Piece::ToolResult { id, output, media });
             } else if part["thought"] == true {
                 continue;
             } else if let Some(value) = part.get("text").and_then(Value::as_str) {

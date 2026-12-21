@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::fingerprint::{Call, Piece};
+use super::fingerprint::{Call, Media as PieceMedia, Piece};
 
 const USER_INPUT: i32 = 14;
 pub(super) const PLANNER_RESPONSE: i32 = 15;
@@ -165,7 +165,7 @@ pub(super) fn create(
                     ..Default::default()
                 }
             }
-            Piece::ToolResult { id, output } => {
+            Piece::ToolResult { id, output, media } => {
                 let call = calls
                     .remove(id)
                     .context("tool result has no matching call")?;
@@ -179,6 +179,7 @@ pub(super) fn create(
                     generic_tool: Some(GenericTool {
                         result: Some(ToolResult {
                             output: output.clone(),
+                            media: media.iter().map(media_message).collect(),
                         }),
                     }),
                     ..Default::default()
@@ -720,4 +721,92 @@ struct GenericTool {
 struct ToolResult {
     #[prost(string, tag = "1")]
     output: String,
+    #[prost(message, repeated, tag = "4")]
+    media: Vec<Media>,
+}
+
+#[derive(Message)]
+struct Media {
+    #[prost(string, tag = "1")]
+    mime_type: String,
+    #[prost(bytes, tag = "2")]
+    data: Vec<u8>,
+    #[prost(message, optional, tag = "23")]
+    metadata: Option<MediaMetadata>,
+}
+
+#[derive(Message)]
+struct MediaMetadata {
+    #[prost(int64, tag = "2")]
+    size: i64,
+    #[prost(int32, tag = "3")]
+    width: i32,
+    #[prost(int32, tag = "4")]
+    height: i32,
+}
+
+fn media_message(image: &PieceMedia) -> Media {
+    let (width, height) = image_dimensions(&image.data).unwrap_or((0, 0));
+    Media {
+        mime_type: image.mime_type.clone(),
+        data: image.data.clone(),
+        metadata: Some(MediaMetadata {
+            size: image.data.len() as i64,
+            width,
+            height,
+        }),
+    }
+}
+
+/// Read the pixel size from the formats native screenshot tools return.
+fn image_dimensions(data: &[u8]) -> Option<(i32, i32)> {
+    if data.len() >= 24 && data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        let width = i32::try_from(u32::from_be_bytes(data[16..20].try_into().ok()?)).ok()?;
+        let height = i32::try_from(u32::from_be_bytes(data[20..24].try_into().ok()?)).ok()?;
+        return Some((width, height));
+    }
+    if data.len() >= 10 && data.starts_with(b"GIF8") {
+        let width = i32::from(u16::from_le_bytes(data[6..8].try_into().ok()?));
+        let height = i32::from(u16::from_le_bytes(data[8..10].try_into().ok()?));
+        return Some((width, height));
+    }
+    if data.len() >= 4 && data.starts_with(&[0xff, 0xd8]) {
+        let mut index = 2usize;
+        while index + 9 <= data.len() {
+            if data[index] != 0xff {
+                index += 1;
+                continue;
+            }
+            let marker = data[index + 1];
+            if marker == 0xd8 || marker == 0xd9 {
+                index += 2;
+                continue;
+            }
+            let length = usize::from(u16::from_be_bytes(
+                data[index + 2..index + 4].try_into().ok()?,
+            ));
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                let height = i32::from(u16::from_be_bytes(
+                    data[index + 5..index + 7].try_into().ok()?,
+                ));
+                let width = i32::from(u16::from_be_bytes(
+                    data[index + 7..index + 9].try_into().ok()?,
+                ));
+                return Some((width, height));
+            }
+            index = index.checked_add(length.max(2))?;
+        }
+    }
+    if data.len() >= 30
+        && data.starts_with(b"RIFF")
+        && &data[8..12] == b"WEBP"
+        && &data[12..16] == b"VP8X"
+    {
+        let width =
+            1 + i32::from(data[24]) + (i32::from(data[25]) << 8) + (i32::from(data[26]) << 16);
+        let height =
+            1 + i32::from(data[27]) + (i32::from(data[28]) << 8) + (i32::from(data[29]) << 16);
+        return Some((width, height));
+    }
+    None
 }

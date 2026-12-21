@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream};
 use serde_json::{Value, json};
@@ -242,10 +243,19 @@ pub(super) fn plan(session: &Session, pieces: &[Piece], fingerprint: u64) -> Opt
                 Piece::ToolResult {
                     id: result_id,
                     output,
+                    media,
                 } if result_id == id => Some(output),
                 _ => None,
             })?;
-            out.push((id.clone(), mcp_result(output)));
+            let media = tail.iter().find_map(|piece| match piece {
+                Piece::ToolResult {
+                    id: result_id,
+                    media,
+                    ..
+                } if result_id == id => Some(media),
+                _ => None,
+            })?;
+            out.push((id.clone(), mcp_result(output, media)));
         }
         return Some(Plan::Resume(out));
     }
@@ -483,10 +493,18 @@ fn command(
     command
 }
 
-/// Turn the CLI's tool result text into an MCP CallToolResult.
-fn mcp_result(output: &str) -> Value {
+/// Turn the client's tool result text and images into an MCP CallToolResult.
+fn mcp_result(output: &str, media: &[super::fingerprint::Media]) -> Value {
+    let mut content = vec![json!({"type": "text", "text": output})];
+    for image in media {
+        content.push(json!({
+            "type": "image",
+            "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+            "mimeType": image.mime_type,
+        }));
+    }
     json!({
-        "content": [{"type": "text", "text": output}],
+        "content": content,
         "isError": false,
     })
 }
