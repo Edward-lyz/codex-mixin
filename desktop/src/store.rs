@@ -605,7 +605,7 @@ pub fn query<T: serde::de::DeserializeOwned + Send + 'static>(
 
 /// Runs CLI work on a plain OS thread. Executor threads carry a background
 /// QoS that child processes inherit, which throttles the CLI on macOS.
-fn cli_thread<T: Send + 'static>(
+pub(crate) fn cli_thread<T: Send + 'static>(
     work: impl FnOnce() -> CliResult<T> + Send + 'static,
 ) -> impl std::future::Future<Output = CliResult<T>> + Send + 'static {
     let (sender, receiver) = smol::channel::bounded(1);

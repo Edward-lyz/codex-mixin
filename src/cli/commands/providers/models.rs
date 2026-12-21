@@ -33,6 +33,7 @@ pub(crate) async fn discover_models(id: &str) -> anyhow::Result<()> {
         // ProviderModel, so it can change without a model-list delta.
         refresh_default_managed_codex_catalog().await?;
         crate::cli::sync_installed_client_models()?;
+        crate::cli::commands::connect::agents::sync_plugin_agents(None).await?;
         return Ok(());
     }
     if !changes.added.is_empty() || !changes.removed.is_empty() || !changes.updated.is_empty() {
@@ -234,6 +235,11 @@ pub(super) async fn sync_model_clients() -> anyhow::Result<()> {
             "{client} models refreshed; restart {client} to reload"
         ));
     }
+    codex_mixin::application::provider::after_provider_commit_async(
+        "plugin agent model synchronization",
+        crate::cli::commands::connect::agents::sync_plugin_agents(None),
+    )
+    .await?;
     Ok(())
 }
 

@@ -114,6 +114,10 @@ pub enum ProviderQuotaParser {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ProviderRequestPolicy {
+    /// Per-model sampling exclusions advertised by the plugin. Unknown means
+    /// preserve client values, so old providers keep their wire behavior.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub plugin_no_sampling: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plugin_model_endpoints: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -9,6 +9,21 @@
       "items": {
         "type": "object",
         "properties": {
+          "aliases": {"type": "array", "items": {"type": "string"}},
+          "user_agents": {"type": "array", "items": {"type": "string"}},
+          "icon": {"type": ["null", "string"]},
+          "notice": {"type": ["null", "string"]},
+          "selectable_model": {"type": "boolean"},
+          "own_models": {"type": "boolean"},
+          "library": {
+            "type": ["null", "object"],
+            "properties": {
+              "instructions": {"type": ["null", "string"]},
+              "mcp": {"type": ["null", "string"]},
+              "mcp_format": {"type": ["null", "string"]},
+              "skills": {"type": ["null", "string"]}
+            }
+          },
           "cli": {
             "type": "object",
             "properties": {

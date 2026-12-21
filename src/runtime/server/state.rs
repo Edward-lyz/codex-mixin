@@ -14,6 +14,8 @@ pub use crate::upstream::AnthropicByteStream;
 #[derive(Clone)]
 pub struct AppState {
     pub(super) activity: Arc<super::activity::RequestActivity>,
+    pub(super) plugin_mcp_permits: Arc<tokio::sync::Semaphore>,
+    pub(super) plugin_mcp_sessions: Arc<super::plugin_mcp::Sessions>,
     pub(crate) config: Arc<GatewayConfig>,
     pub(crate) providers: Arc<ProviderRegistry>,
     /// Shared upstream transport and auth runtimes (official + DUCX).
@@ -50,7 +52,12 @@ impl AppState {
 
     /// Adapters request upstream SSE even for callers collecting a single JSON
     /// reply. Scope that choice to this request, including retries and Fusion.
-    pub(super) fn with_downstream_streaming(mut self, streaming: bool) -> Self {
+    pub(super) fn with_downstream(mut self, protocol: ClientProtocol, streaming: bool) -> Self {
+        if self.gateway.plugins.exposes_client_context() {
+            let gateway = Arc::make_mut(&mut self.gateway);
+            gateway.client_protocol = protocol;
+            gateway.client_streaming = streaming;
+        }
         if !streaming {
             Arc::make_mut(&mut self.upstream).use_total_response_deadline();
             Arc::make_mut(&mut self.gateway).upstream = Arc::clone(&self.upstream);
@@ -238,6 +245,7 @@ impl AppState {
                     .with_providers(&config.providers)?,
             )),
         };
+        cache_shapes.usage().bind_usage_plugins(&plugins);
         let context = match context_database {
             Some(path) => match previous
                 .and_then(|old| old.gateway.context_engine())
@@ -290,6 +298,16 @@ impl AppState {
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {
             activity: previous.map(|old| old.activity.clone()).unwrap_or_default(),
+            plugin_mcp_permits: previous
+                .map(|old| Arc::clone(&old.plugin_mcp_permits))
+                .unwrap_or_else(|| {
+                    Arc::new(tokio::sync::Semaphore::new(
+                        super::plugin_mcp::MAX_IN_FLIGHT,
+                    ))
+                }),
+            plugin_mcp_sessions: previous
+                .map(|old| Arc::clone(&old.plugin_mcp_sessions))
+                .unwrap_or_default(),
             config,
             providers,
             upstream,

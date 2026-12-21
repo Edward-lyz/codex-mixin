@@ -230,7 +230,7 @@ async function api(path, options = {}) {
 // ---------- Toasts ----------
 
 function toast(kind, title, detail) {
-  const tone = kind === "ok" ? "is-ok" : kind === "bad" ? "is-bad" : "";
+  const tone = kind === "ok" ? "is-ok" : kind === "bad" ? "is-bad" : kind === "warning" ? "is-warn" : "";
   const node = h(
     "div",
     { class: "toast", role: kind === "bad" ? "alert" : null },
@@ -566,8 +566,8 @@ function readHash() {
   const raw = window.location.hash.replace(/^#/, "");
   const parts = raw.split("&");
   const page = parts[0] && !parts[0].includes("=") ? parts[0] : null;
-  const token = new URLSearchParams(parts.filter((part) => part.includes("=")).join("&")).get("token");
-  return { page, token };
+  const params = new URLSearchParams(parts.filter((part) => part.includes("=")).join("&"));
+  return { page, token: params.get("token"), pluginPage: params.get("plugin-page") };
 }
 
 function showGate(message) {
@@ -576,6 +576,8 @@ function showGate(message) {
   clearFaviconCache();
   clearTimeout(state.timer);
   if (pluginView.detail) $("#sheet").close();
+  if (pluginPageView.dialog?.open) pluginPageView.dialog.close();
+  for (const view of livePluginPanels) view.close();
   $("#shell").hidden = true;
   $("#gate").hidden = false;
   const error = $("#gate-error");
@@ -584,13 +586,17 @@ function showGate(message) {
   $("#gate-token").focus();
 }
 
-function enterPanel(token) {
+function enterPanel(token, pluginPage) {
   state.token = token;
   sessionStorage.setItem(TOKEN_KEY, token);
   $("#gate").hidden = true;
   $("#shell").hidden = false;
   navigate(state.page, { replace: true, focus: false });
   refresh(true);
+  void loadPluginWindowParts(Boolean(pluginPage));
+  if (typeof pluginPage === "string" && /^[a-z0-9_-]{1,64}$/.test(pluginPage)) {
+    void openPluginPage(pluginPage);
+  }
 }
 
 // ---------- Navigation ----------
@@ -614,6 +620,7 @@ function buildNav() {
     ),
   );
   const indicator = $("#nav-indicator");
+  drawPluginPageNav();
   const horizontal = () => window.matchMedia("(max-width: 760px)").matches;
   navSpring = new Spring((value) => {
     indicator.style.transform = horizontal() ? `translateX(${value}px)` : `translateY(${value}px)`;
@@ -663,6 +670,10 @@ function navigate(pageId, options = {}) {
   document.title = `${page.title} · Codex Mixin`;
   placeIndicator();
   render({ animate: true });
+  if (!options.skipReplacement) {
+    const replacement = pluginWindowParts.pages.find((entry) => entry.replaces === page.id);
+    if (replacement && pluginPageView.id !== replacement.id) void openPluginPage(replacement.id);
+  }
   if (changed && options.focus !== false) $("#main").focus({ preventScroll: true });
   if (page.id === "logs" && !state.logs) loadLogs();
   if (page.id === "plugins") reloadPlugins();
@@ -697,6 +708,7 @@ function sameSnapshot(left, right, root = true) {
 async function refresh(force = false) {
   clearTimeout(state.timer);
   if (!state.token) return;
+  if (performance.now() - pluginWindowParts.loadedAt > 30000) void loadPluginWindowParts();
   const sequence = ++state.refreshSequence;
   const button = $("#refresh");
   button.classList.add("is-spinning");
@@ -762,6 +774,10 @@ function render({ animate }) {
     content = [errorCard(state.loadError)];
   } else {
     content = [state.loadError ? errorCard(state.loadError) : null, RENDERERS[state.page]()];
+  }
+  const panelSlot = { apps: "agents", usage: "usage", advanced: "settings" }[state.page];
+  if (panelSlot) {
+    content = [content, pluginPanelSlot(panelSlot)].flat();
   }
   view.replaceChildren(...content.flat().filter(Boolean));
   view.classList.toggle("enter", animate && !reduceMotion.matches);
@@ -1462,26 +1478,39 @@ function finiteAmount(value) {
 function quotaEntry(row) {
   const used = finiteAmount(row.used ?? row.value);
   const limit = finiteAmount(row.limit);
-  const remaining = finiteAmount(row.remaining);
+  const remaining = finiteAmount(row.balance ?? row.remaining);
   const percent = row.unit === "percent";
   let ratio = null;
   if (limit && used !== null) ratio = used / limit;
   else if (limit && remaining !== null) ratio = (limit - remaining) / limit;
   const id = row.quota_id || "quota";
   const label = QUOTA_LABELS[id] || row.label || row.display_name || id;
-  const currency = percent ? "" : str(row.currency, "");
+  const currency = percent ? "" : str(row.currency ?? row.unit, "");
   let value = t("额度未知");
   if (row.error) value = t("查询失败");
   else if (percent && used !== null) value = t("剩余 {0}%", amountFormat.format(Math.max(100 - used, 0)));
   else if (used !== null && limit) value = `${amountFormat.format(used)} / ${amountFormat.format(limit)} ${currency}`.trim();
   else if (remaining !== null) value = t("余额 {0} {1}", amountFormat.format(remaining), currency).trim();
   else if (used !== null) value = t("已用 {0} {1}", amountFormat.format(used), currency).trim();
-  const detail = !row.error && !percent && remaining !== null && limit ? t("剩余 {0} {1}", amountFormat.format(remaining), currency).trim() : "";
+  const detail = [];
+  if (!percent && remaining !== null && limit) detail.push(t("剩余 {0} {1}", amountFormat.format(remaining), currency).trim());
+  if (row.credits === true) detail.push(t("额度用完后继续使用积分"));
+  if (row.free === true) detail.push(t("免费额度"));
+  if (finiteAmount(row.outlasts) !== null && row.outlasts > 0) detail.push(t("重置后保留 {0} {1}", amountFormat.format(row.outlasts), currency).trim());
+  if (row.sessions && finiteAmount(row.sessions.used) !== null && finiteAmount(row.sessions.limit) !== null) {
+    detail.push(t("会话 {0} / {1}", amountFormat.format(row.sessions.used), amountFormat.format(row.sessions.limit)));
+  }
   const reset = row.reset_at ? new Date(row.reset_at) : null;
+  const expires = row.runs_out_at ? new Date(row.runs_out_at) : null;
+  if (expires && !Number.isNaN(expires.getTime()) && finiteAmount(row.runs_out) !== null) {
+    detail.push(t("{0} {1} 于 {2} 到期", amountFormat.format(row.runs_out), currency,
+      expires.toLocaleString(document.documentElement.lang || undefined)));
+  }
   return {
     label,
     value,
-    detail,
+    detail: detail.join(" · "),
+    marker: finiteAmount(row.marker),
     error: row.error ? String(row.error) : "",
     ratio: ratio === null || !Number.isFinite(ratio) ? null : Math.max(ratio, 0),
     reset: reset && !Number.isNaN(reset.getTime()) ? t("{0} 重置", reset.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })) : "",
@@ -1540,7 +1569,8 @@ function quotaLegend(entries, view) {
     const swatch = view === "ring" ? h("span", { class: `quota-swatch ${index < RING_MAX ? `ring-${index + 1}` : "is-extra"}`, "aria-hidden": "true" }) : null;
     const bar = view === "bar" && entry.ratio !== null && !entry.error
       ? h("div", { class: "progress quota-bar", role: "progressbar", "aria-label": t("{0}已用", entry.label), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(Math.min(entry.ratio, 1) * 100)) },
-        h("div", { class: `progress-bar ${tone}`.trim(), style: { transform: `scaleX(${Math.min(entry.ratio, 1)})` } }))
+        h("div", { class: `progress-bar ${tone}`.trim(), style: { transform: `scaleX(${Math.min(entry.ratio, 1)})` } }),
+        entry.marker === null ? null : h("span", { class: "quota-marker", "aria-hidden": "true", style: { left: `${Math.min(entry.marker, 100)}%` } }))
       : null;
     return h("li", { class: `quota-entry ${tone}`.trim(), title: entry.error || null },
       h("div", { class: "quota-entry-head" },
@@ -2583,7 +2613,9 @@ RENDERERS.providers = () => {
       issue.length || selected.last_model_refresh_error
         ? h("div", { class: "svc-issues" }, ...issue.map((text) => h("span", { class: "badge badge-bad", text })), selected.last_model_refresh_error ? h("span", { class: "issue issue-clamp", title: selected.last_model_refresh_error, text: selected.last_model_refresh_error }) : null)
         : null,
-      h("div", { class: "svc-body" }, body),
+      h("div", { class: "svc-body" }, body,
+        ...pluginRowActionButtons("provider", selected.id, providerName(selected)),
+        pluginPanelSlot("provider", selected)),
     ),
   );
 };
@@ -3433,7 +3465,8 @@ function agentRow(agent, templates) {
   const status = agentStatus(agent);
   const cli = { ...(agent.cli || {}), ...(agentView.versions[agent.id] || {}) };
   const versions = [cli.version ? (cli.app_version ? `CLI ${cli.version}` : cli.version) : null, cli.app_version ? `App ${cli.app_version}` : null].filter(Boolean).join("  ");
-  const icon = h("img", { class: `agent-icon ${templates.has(agent.id) ? "is-template" : ""}`.trim(), src: `/agent-icons/${encodeURIComponent(agent.id)}`, alt: "", width: "32", height: "32", loading: "lazy" });
+  const iconId = typeof agent.icon === "string" && /^[a-z0-9_-]{1,64}$/.test(agent.icon) ? agent.icon : agent.id;
+  const icon = h("img", { class: `agent-icon ${templates.has(iconId) ? "is-template" : ""}`.trim(), src: `/agent-icons/${encodeURIComponent(iconId)}`, alt: "", width: "32", height: "32", loading: "lazy" });
   icon.addEventListener("error", () => icon.replaceWith(h("span", { class: "agent-icon agent-icon-fallback", "aria-hidden": "true", text: agent.name.slice(0, 1) })), { once: true });
   const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
   toggle.addEventListener("change", async () => {
@@ -3466,10 +3499,11 @@ function agentRow(agent, templates) {
       ? actionButton(t("更新到 {0}", cli.latest), "agent_upgrade", { id: agent.id }, { ok: t("{0} 已更新", agent.name) }, "btn-sm")
       : null,
     toggle,
+    ...pluginRowActionButtons("agent", agent.id, agent.name),
   );
   return h(
     "div",
-    { class: "agent-row", role: "listitem", "data-search": `${agent.id} ${agent.name}`.toLowerCase() },
+    { class: "agent-row", role: "listitem", "data-search": [agent.id, agent.name, ...(agent.aliases || [])].join(" ").toLowerCase() },
     mainLine,
     codexOverrides,
   );
@@ -3581,6 +3615,7 @@ const pluginView = {
   status: {}, market: {}, search: null, searchTimer: 0,
   credentials: new Map(), quotas: new Map(), cardErrors: new Map(), detail: null, pagePending: false,
 };
+const seenPluginToasts = new Set();
 
 function pluginError(title, error, retry) {
   return h("div", { class: "notice plugin-error", role: "alert" },
@@ -3601,12 +3636,27 @@ function installedNativePlugin(id) {
   return pluginView.status.data?.plugins?.find((plugin) => plugin.id === id);
 }
 
+function showNativePluginToasts(status) {
+  if (!Array.isArray(status?.toasts)) return;
+  const names = new Map((status.plugins || []).map((plugin) => [plugin.id, plugin.name]));
+  const variants = new Map([["success", "ok"], ["warning", "warning"], ["error", "bad"]]);
+  for (const notice of status.toasts) {
+    if (typeof notice?.id !== "string" || !notice.id || typeof notice.plugin_id !== "string" || seenPluginToasts.has(notice.id)) continue;
+    seenPluginToasts.add(notice.id);
+    const name = names.get(notice.plugin_id) || notice.plugin_id;
+    const title = typeof notice.title === "string" ? notice.title.slice(0, 160) : "";
+    const message = typeof notice.message === "string" ? notice.message.slice(0, 1600) : "";
+    toast(variants.get(notice.variant) || "info", title ? `${name} · ${title}` : name, message);
+  }
+}
+
 async function loadNativePluginStatus() {
   const status = { data: pluginView.status.data, loading: true };
   pluginView.status = status;
   updateNativePluginPage();
   try {
     status.data = await api("/api/native-plugins");
+    if (pluginView.status === status) showNativePluginToasts(status.data);
   } catch (error) {
     if (error.status !== 401) status.error = error;
   } finally {
@@ -3682,6 +3732,7 @@ function searchNativePlugins(delay = 220) {
 
 function reloadPlugins() {
   void loadNativePluginStatus();
+  void loadPluginWindowParts();
   const market = { data: pluginView.market.data };
   pluginView.market = market;
   void loadNativePluginMarket(market);
@@ -3748,13 +3799,25 @@ function reviewNativePlugin(source, update, chooseSource = false) {
       if (!dialog.open) return;
       if (!plan.plan_digest) throw new Error(t("授权预览缺少摘要"));
       const permissions = plan.permissions || {};
+      const prior = update ? installedNativePlugin(value)?.activation : null;
       const choices = [];
       const choice = (flag, key, required) => {
-        const check = h("input", { type: "checkbox", checked: required, disabled: required });
-        choices.push({ flag, key, check });
+        const [method, ...slot] = key.split(":");
+        const retained = (flag === "grant" && (prior?.offered || prior?.accepted)?.includes(key))
+          || (flag === "grant_origin" && prior?.upstream_origins?.includes(key))
+          || (flag === "grant_auth_origin" && prior?.auth_origins?.includes(key))
+          || (flag === "grant_credential" && prior?.credentials?.[method]?.includes(slot.join(":")));
+        const check = h("input", { type: "checkbox", checked: required || retained, disabled: required || retained });
+        if (!retained) choices.push({ flag, key, check });
         let label = key;
+        const grantKey = flag === "grant_credential" ? method : key;
+        const grant = Object.hasOwn(PLUGIN_GRANTS, grantKey) ? PLUGIN_GRANTS[grantKey][LANG === "zh" ? 1 : 0] : null;
+        if ((flag === "grant" || flag === "grant_credential" || flag === "grant_scope") && grant) {
+          label = `${grant} · ${key}`;
+        }
         if (flag === "grant_origin") label = required ? t("必需上游：{0}", key) : t("可选上游：{0}", key);
         if (flag === "grant_auth_origin") label = t("浏览器登录：{0}", key);
+        if (retained) label = t("保留已有授权 · {0}", label);
         return h("label", { class: "plugin-filter-check" }, check, label);
       };
       const scopeGroup = (key, label) => {
@@ -3781,7 +3844,8 @@ function reviewNativePlugin(source, update, chooseSource = false) {
           ...Object.entries(permissions.credentials || {}).flatMap(([method, keys]) =>
             keys.map((key) => choice("grant_credential", `${method}:${key}`, false))),
         ],
-        h("pre", { class: "output", text: JSON.stringify(permissions, null, 2) }),
+        h("details", {}, h("summary", { text: t("技术权限详情") }),
+          h("pre", { class: "output", text: JSON.stringify(permissions, null, 2) })),
         ...[
           scopeGroup("added", "新增范围"),
           scopeGroup("retained", "保留范围"),
@@ -4227,7 +4291,8 @@ async function loadNativePluginConfig(detail, settings) {
 
 async function loadNativePluginView(detail) {
   const target = $(".plugin-detail-view", detail.root);
-  if (!target || detail.installed?.unavailable_optional?.["ui.view@1"]) return;
+  const canCheckIn = detail.installed?.activation?.accepted?.includes("auth.checkin@1");
+  if (!target || (!canCheckIn && detail.installed?.unavailable_optional?.["ui.view@1"])) return;
   const request = detail.viewRequest = (detail.viewRequest || 0) + 1;
   target.replaceChildren(pluginSkeleton(1));
   try {
@@ -4241,6 +4306,85 @@ async function loadNativePluginView(detail) {
       target.replaceChildren(pluginError(t("无法读取插件详情"), error, () => loadNativePluginView(detail)));
     }
   }
+}
+
+async function loadNativePluginAccounts(detail, target) {
+  const plugin = detail.installed;
+  const grants = plugin?.activation?.accepted || [];
+  const hasCheckin = grants.includes("auth.checkin@1");
+  const canRefresh = grants.includes("auth.refresh@1");
+  const encoded = encodeURIComponent(detail.id);
+  const selectedPurpose = detail.accountPurpose || "";
+  const purpose = new URLSearchParams();
+  if (selectedPurpose) purpose.set("purpose", selectedPurpose);
+  const refresh = () => {
+    void loadNativePluginAccounts(detail, target);
+    void loadNativePluginView(detail);
+  };
+  try {
+    const checkin = hasCheckin ? await api(`/api/native-plugins/${encoded}/checkins`) : null;
+    const purposes = [...new Set(["", ...(checkin?.accounts || []).map(account => account.slot)])];
+    const profiles = await api(`/api/native-plugins/${encoded}/accounts?${purpose}`).catch(error => {
+      if (error.status === 401 || (!hasCheckin && !grants.includes("auth.vendor_cli@1"))) throw error;
+      return { profiles: [] };
+    });
+    const [actionData, vendor] = await Promise.all([
+      grants.includes("auth.actions@1") && profiles.profiles.length
+        ? api(`/api/native-plugins/${encoded}/account-actions?${purpose}`) : null,
+      grants.includes("auth.vendor_cli@1")
+        ? api(`/api/native-plugins/${encoded}/vendor-cli`) : null,
+    ]);
+    if (!target.isConnected) return;
+    const output = h("div", { "aria-live": "polite" });
+    const button = (text, operation, params = {}, confirm) => nativePluginAction(text, "account", {
+      id: detail.id, purpose: selectedPurpose || undefined, operation, ...params,
+    }, { ok: t("操作已完成"), onSuccess: refresh, confirm }, "btn-sm", output);
+    const selector = purposes.length > 1 ? h("select", {
+      "aria-label": t("账号凭据"), onchange: event => {
+        detail.accountPurpose = event.target.value;
+        refresh();
+      },
+    }, purposes.map(slot => h("option", { value: slot, selected: slot === selectedPurpose, text: slot || t("默认凭据") }))) : null;
+    const entries = profiles.profiles.map(profile => h("div", { class: "row" },
+      h("div", { class: "row-main" }, h("strong", { text: profile.name }),
+        profile.expires_at_ms ? h("p", { text: t("到期时间 {0}", new Date(profile.expires_at_ms).toLocaleString()) }) : null),
+      profile.selected ? h("span", { text: t("当前账号") }) : button(t("切换"), "use", { name: profile.name }),
+      profile.selected && canRefresh ? button(t("续签"), "refresh", { purpose: selectedPurpose || undefined }) : null));
+    const checkinOptions = checkin ? nativePluginCheckinOptions(detail, checkin, button) : null;
+    const accountActions = (actionData?.actions || []).map(action => button(pluginText(action.label),
+      "run", { action_id: action.id, confirmed: true, confirmation: action.confirmation },
+      [t("执行账号操作？"), pluginText(action.confirm || action.label), t("继续")]));
+    const vendorAction = vendor ? vendor.installed ? h("span", { text: t("厂商 CLI 已安装") })
+      : button(t("安装厂商 CLI"), "install_vendor_cli", { confirmed: true },
+        [t("安装厂商 CLI？"), t("插件会运行其厂商 CLI 安装程序。"), t("安装")]) : null;
+    target.replaceChildren(card(t("账户与签到"), null, h("div", {}, selector, ...entries,
+      checkinOptions, ...accountActions, vendorAction, output)));
+  } catch (error) {
+    if (error.status !== 401 && target.isConnected) {
+      target.replaceChildren(pluginError(t("无法读取插件账户"), error, refresh));
+    }
+  }
+}
+
+function nativePluginCheckinOptions(detail, checkin, button) {
+  const time = h("input", { type: "time", value: checkin.schedule?.time || "", "aria-label": t("签到时刻") });
+  const zone = h("input", { type: "text", value: checkin.schedule?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+    maxlength: "64", "aria-label": t("签到时区") });
+  const status = h("div", { "aria-live": "polite" });
+  const schedule = h("button", { class: "btn btn-sm", type: "button", text: t("保存签到时刻"),
+    onclick: event => void runAction(event.currentTarget, "native_plugin_account", {
+      id: detail.id, operation: "schedule", at: time.value, timezone: zone.value,
+    }, { ok: t("操作已完成"), inline: status }).then(result => {
+      const target = $(".plugin-detail-accounts", detail.root);
+      if (result && target) void loadNativePluginAccounts(detail, target);
+    }) });
+  return h("div", {},
+    h("p", { text: checkin.auto_checkin ? t("自动签到已开启") : t("自动签到已关闭") }),
+    time, zone, schedule, checkin.schedule ? button(t("清除签到时刻"), "clear_schedule") : null, status,
+    ...(checkin.accounts || []).map(account => h("div", { class: "row" },
+      h("span", { class: "row-main", text: [account.slot, account.outcome].filter(Boolean).join(" · ") }),
+      button(account.enabled ? t("暂停签到") : t("恢复签到"),
+        account.enabled ? "disable_checkin" : "enable_checkin", { purpose: account.slot }))));
 }
 
 // A plugin page writes the same non-secret options the detail sheet shows.
@@ -4360,7 +4504,7 @@ function renderNativePluginDetail(detail) {
   }
   const readme = listing?.readme || manifest?.readme;
   const footer = installed ? h("footer", { class: "plugin-detail-footer" },
-    h("button", { class: "btn btn-sm", type: "button", text: t("检查更新"), onclick: () => reviewNativePlugin(detail.id, true) }),
+    h("button", { class: "btn btn-sm", type: "button", text: t("检查更新与授权"), onclick: () => reviewNativePlugin(detail.id, true) }),
     installed.enabled ? nativePluginAction(t("停用插件"), "disable", { id: detail.id }, { ok: t("原生插件已停用"), onSuccess: reloadPlugins }, "btn-sm", inline)
       : nativePluginAction(t("启用"), "enable", { id: detail.id }, { ok: t("原生插件已启用"), onSuccess: reloadPlugins }, "btn-sm", inline),
     installed.enabled && installed.mixin_provider_id ? nativePluginAction(t("同步模型"), "sync", { id: detail.id }, { ok: t("插件模型已同步") }, "btn-sm", inline) : null,
@@ -4377,6 +4521,9 @@ function renderNativePluginDetail(detail) {
     h("dl", { class: "plugin-facts" }, metadata.filter(([, value]) => value).map(([label, value]) => h("div", null, h("dt", { text: label }), h("dd", null, value)))),
     readme ? h("section", { class: "plugin-detail-section" }, h("h3", { text: "README" }), h("p", { class: "plugin-readme", text: readme })) : null,
     settings,
+    installed?.enabled && installed.activation?.accepted?.some(grant =>
+      ["auth.checkin@1", "auth.refresh@1", "auth.interactive@1", "auth.import@1", "auth.calls@1", "auth.browser@1", "auth.actions@1", "auth.vendor_cli@1"].includes(grant))
+      ? h("div", { class: "plugin-detail-accounts" }) : null,
     ...(installed?.enabled ? [h("div", {
       class: "plugin-detail-view",
       oninput: () => { detail.viewDirty = true; },
@@ -4394,6 +4541,8 @@ function renderNativePluginDetail(detail) {
     if (detail.configure) focusNativePluginConfig(detail);
   }
   if (installed?.enabled) void loadNativePluginView(detail);
+  const accounts = $(".plugin-detail-accounts", detail.root);
+  if (accounts) void loadNativePluginAccounts(detail, accounts);
 }
 
 // ---------- Plugin pages ----------
@@ -4410,6 +4559,13 @@ const PLUGIN_PAGE_MAX_HTML = 4 * 1024 * 1024;
 const PLUGIN_PAGE_MAX_ASSET = 2 * 1024 * 1024;
 const PLUGIN_PAGE_MAX_ASSETS = 64;
 const PLUGIN_PAGE_MAX_COPY = 200000;
+const PLUGIN_PAGE_MAX_PNG = 16 * 1024 * 1024;
+const PLUGIN_PAGE_OPEN_DELAY_MS = 1500;
+const PLUGIN_PAGE_READ_CAPABILITIES = new Map([
+  ["usage:summary", "host.read.usage_summary@1"],
+  ["usage:day", "host.read.usage_day@1"],
+  ["providers:list", "host.read.providers_list@1"],
+]);
 const PLUGIN_PAGE_IFRAME_ALLOW =
   "accelerometer 'none'; autoplay 'none'; bluetooth 'none'; camera 'none'; display-capture 'none'; " +
   "encrypted-media 'none'; geolocation 'none'; gyroscope 'none'; microphone 'none'; midi 'none'; " +
@@ -4423,12 +4579,136 @@ const pluginPageView = {
   onMessage: null, onFrameLoad: null, themeQuery: null, onTheme: null, onVisibility: null,
   shellLoaded: false, pendingHello: false, navigated: false,
 };
+const pluginWindowParts = { pages: [], panels: [], request: 0, loadedAt: 0 };
+const livePluginPanels = new Set();
+const pluginPageOptionWrites = new Map();
+const pluginPageKey = /^[a-z0-9_-]{1,64}$/;
+
+function drawPluginPageNav() {
+  const list = $("#nav-list");
+  if (!list) return;
+  for (const node of list.querySelectorAll("[data-plugin-page-nav]")) node.remove();
+  for (const entry of pluginWindowParts.pages) {
+    if (entry.replaces) continue;
+    list.append(h("li", { "data-plugin-page-nav": "" }, h("button", {
+      class: "nav-item", type: "button", text: entry.title, onclick: () => void openPluginPage(entry.id),
+    })));
+  }
+}
+
+async function loadPluginWindowParts(skipReplacement = false) {
+  pluginWindowParts.loadedAt = performance.now();
+  const request = ++pluginWindowParts.request;
+  try {
+    const data = await api("/api/plugin-pages");
+    if (request !== pluginWindowParts.request) return;
+    const pages = (data.pages || []).filter((entry) => pluginPageKey.test(entry.id));
+    const panels = (data.panels || []).filter((entry) => pluginPageKey.test(entry.id) && pluginPageKey.test(entry.panel));
+    const changed = !sameSnapshot(pluginWindowParts.pages, pages) || !sameSnapshot(pluginWindowParts.panels, panels);
+    pluginWindowParts.pages = pages;
+    pluginWindowParts.panels = panels;
+    const view = pluginPageView;
+    if (view.dialog?.open && !pluginWindowParts.pages.some((entry) => entry.id === view.id && entry.revision === view.revision)) view.dialog.close();
+    if (changed) {
+      drawPluginPageNav();
+      if (["apps", "usage", "advanced", "providers"].includes(state.page)) render({ animate: false });
+      const replacement = pages.find((entry) => entry.replaces === state.page);
+      if (!skipReplacement && replacement && !view.dialog?.open) void openPluginPage(replacement.id);
+    }
+  } catch { /* Keep the last observed registry if the host is temporarily unavailable. */ }
+}
+
+function pluginPanelSlot(slot, provider) {
+  const matches = pluginWindowParts.panels.filter((panel) => panel.slot === slot &&
+    (!provider || !panel.provider || [provider.id, provider.native_plugin_id].includes(panel.provider) || provider.native_plugin_id === panel.id));
+  if (!matches.length) return null;
+  return h("section", { class: "plugin-inline-panels" }, ...matches.map((panel) => {
+    const mount = h("div", { class: "plugin-inline-panel" });
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting) || !mount.isConnected) return;
+      observer.disconnect();
+      void mountPluginPanel(mount, panel, provider);
+    });
+    observer.observe(mount);
+    return mount;
+  }));
+}
+
+async function mountPluginPanel(mount, panel, provider) {
+  try {
+    const query = new URLSearchParams({ panel: panel.panel });
+    const doc = cleanPluginPageDoc(await api(`/api/native-plugins/${encodeURIComponent(panel.id)}/page/panel?${query}`));
+    if (!mount.isConnected || doc.revision !== panel.revision) return;
+    const iframe = h("iframe", {
+      class: "plugin-inline-frame", title: doc.title, sandbox: "allow-scripts",
+      referrerpolicy: "no-referrer", allow: PLUGIN_PAGE_IFRAME_ALLOW, height: "160",
+    });
+    const view = {
+      doc, iframe, id: doc.id, panel: panel.panel, revision: doc.revision,
+      options: { ...doc.options }, permissions: [...doc.permissions], lastOpenAt: -Infinity,
+      context: provider ? { provider: { id: provider.id, name: provider.name || provider.display_name || provider.id } } : {},
+    };
+    view.close = () => {
+      window.removeEventListener("message", onMessage);
+      view.port?.close();
+      view.port = null;
+      livePluginPanels.delete(view);
+    };
+    const onMessage = (event) => {
+      if (event.source !== iframe.contentWindow || event.origin !== "null" || event.data?.type !== "mixin:hello") return;
+      view.pendingHello = true;
+      startPluginPageChannel(view);
+    };
+    iframe.addEventListener("load", () => {
+      if (view.shellLoaded) { view.close(); mount.replaceChildren(); return; }
+      view.shellLoaded = true;
+      if (view.pendingHello) startPluginPageChannel(view);
+    });
+    window.addEventListener("message", onMessage);
+    livePluginPanels.add(view);
+    iframe.src = "/plugin-page.html";
+    mount.replaceChildren(iframe);
+  } catch {
+    if (mount.isConnected) mount.replaceChildren(h("p", { text: t("无法打开插件页面"), role: "alert" }));
+  }
+}
+
+function onPluginPanelPortMessage(view, message) {
+  if (!message || typeof message !== "object" || !view.iframe.isConnected) return;
+  if (message.type === "mixin:request") void handlePluginPageRequest(message, view);
+  if (message.type === "mixin:size" && Number.isFinite(message.height)) {
+    view.iframe.height = String(Math.min(2400, Math.max(0, Math.ceil(message.height))));
+  }
+  if (message.type === "mixin:pageError") {
+    view.iframe.replaceWith(h("p", { text: t("无法打开插件页面"), role: "alert" }));
+    view.close();
+  }
+}
+
+function pluginRowActionButtons(menu, id, name) {
+  return pluginWindowParts.pages.flatMap((page) => (page.actions || [])
+    .filter((action) => action.menu === menu)
+    .map((action) => h("button", {
+      class: "btn btn-sm btn-ghost", type: "button", text: action.title,
+      onclick: () => void openPluginPage(page.id, { id: action.id, [menu]: { id, name } }),
+    })));
+}
 
 function panelThemeSnapshot() {
+  const css = getComputedStyle(document.documentElement);
+  const readToken = (name) => css.getPropertyValue(`--${name}`).trim();
+  const tokens = Object.fromEntries(Object.entries({
+    bg: "c-base", card: "material-solid", pane: "material-solid", fg: "c-ink",
+    "fg-2": "ink-90", muted: "ink-64", faint: "ink-54", line: "ink-16",
+    accent: "c-accent", "accent-soft": "accent-12", "accent-fg": "on-accent",
+    green: "c-ok", red: "c-alert", amber: "c-warn", font: "font-sans", code: "font-mono",
+  }).map(([name, property]) => [name, readToken(property)]));
   return {
     dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
     lang: LANG === "zh" ? "zh" : "en",
     locale: LANG === "zh" ? "zh-CN" : "en",
+    tokens,
+    wall: false,
   };
 }
 
@@ -4454,6 +4734,8 @@ function cleanPluginPageDoc(raw) {
     options: JSON.parse(JSON.stringify(options)),
     revision: raw.revision,
     permissions: Array.isArray(raw.permissions) ? raw.permissions.filter((item) => typeof item === "string") : [],
+    actions: Array.isArray(raw.actions) ? raw.actions : [],
+    service: Array.isArray(raw.service) ? raw.service : [],
   };
 }
 
@@ -4472,7 +4754,7 @@ async function loadNativePluginPage(detail, slot, request) {
   }
 }
 
-async function openPluginPage(id) {
+async function openPluginPage(id, action) {
   let doc;
   try {
     doc = cleanPluginPageDoc(await api(`/api/native-plugins/${encodeURIComponent(id)}/page`));
@@ -4480,11 +4762,12 @@ async function openPluginPage(id) {
     if (error.status !== 401) toast("bad", t("无法打开插件页面"), error.message);
     return;
   }
-  showPluginPage(doc);
+  showPluginPage(doc, action);
 }
 
-function pluginPageVisible() {
-  return Boolean(pluginPageView.dialog?.open) && document.visibilityState === "visible";
+function pluginPageVisible(view = pluginPageView) {
+  return (view.panel ? Boolean(view.iframe?.isConnected && view.iframe.offsetParent) : Boolean(view.dialog?.open)) &&
+    !view.covered && document.visibilityState === "visible";
 }
 
 function updatePluginPageBusy() {
@@ -4494,7 +4777,7 @@ function updatePluginPageBusy() {
   if (frame) frame.setAttribute("aria-busy", pluginPageView.busy ? "true" : "false");
 }
 
-function showPluginPage(doc) {
+function showPluginPage(doc, action) {
   const dialog = $("#plugin-page");
   const frame = $("#plugin-page-frame");
   if (!dialog || !frame) return;
@@ -4514,6 +4797,9 @@ function showPluginPage(doc) {
   view.shellLoaded = false;
   view.pendingHello = false;
   view.navigated = false;
+  view.lastOpenAt = -Infinity;
+  view.covered = false;
+  view.action = action;
   $("#plugin-page-title").textContent = doc.title || installedNativePlugin(doc.id)?.name || t("插件页面");
   updatePluginPageBusy();
 
@@ -4605,13 +4891,14 @@ function invalidatePluginPageChannel() {
   view.options = {};
 }
 
-function startPluginPageChannel() {
-  const view = pluginPageView;
+function startPluginPageChannel(view = pluginPageView) {
   if (!view.iframe || !view.doc || view.port || !view.shellLoaded || view.navigated) return;
   view.pendingHello = false;
   const channel = new MessageChannel();
   view.port = channel.port1;
-  view.port.onmessage = (message) => onPluginPagePortMessage(message.data);
+  view.port.onmessage = (message) => view.panel
+    ? onPluginPanelPortMessage(view, message.data)
+    : onPluginPagePortMessage(message.data);
   view.port.start?.();
   const init = {
     type: "mixin:init",
@@ -4624,6 +4911,8 @@ function startPluginPageChannel() {
       options: { ...view.options },
       revision: view.revision,
       permissions: [...view.permissions],
+      service: view.panel ? [] : view.doc.service,
+      panel: Boolean(view.panel),
     },
     theme: panelThemeSnapshot(),
     context: {
@@ -4631,10 +4920,12 @@ function startPluginPageChannel() {
       title: view.title,
       revision: view.revision,
       permissions: [...view.permissions],
-      visible: pluginPageVisible(),
+      visible: pluginPageVisible(view),
+      ...view.context,
     },
   };
   view.iframe.contentWindow.postMessage(init, "*", [channel.port2]);
+  if (view.action) view.port.postMessage({ type: "mixin:action", action: view.action });
 }
 
 function onPluginPageFrameLoad(iframe) {
@@ -4722,8 +5013,46 @@ async function copyPluginPageText(text) {
   return true;
 }
 
-async function handlePluginPageRequest(message) {
-  const view = pluginPageView;
+async function pluginPageImage(method, params, port, view) {
+  const png = params.png;
+  if (!(png instanceof Blob) || png.type !== "image/png" || png.size < 8 || png.size > PLUGIN_PAGE_MAX_PNG) {
+    throw new Error("image must be a PNG of at most 16 MiB");
+  }
+  const signature = new Uint8Array(await png.slice(0, 8).arrayBuffer());
+  if (signature.join(",") !== "137,80,78,71,13,10,26,10") throw new Error("invalid PNG");
+  const save = method === "image.save";
+  const accepted = await confirmPluginPageEffect(view, port, save ? "允许插件页面下载图片？" : "允许插件页面复制图片？");
+  if (!accepted) throw new Error("image request was not confirmed");
+  if (!save) {
+    if (!navigator.clipboard?.write || typeof ClipboardItem !== "function") throw new Error("image clipboard is unavailable");
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    return { ok: true };
+  }
+  const filename = (typeof params.name === "string" ? params.name : "").slice(0, 120)
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/\.png$/i, "").trim();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(png);
+  link.download = `${filename || "mixin"}.png`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  return { path: "" };
+}
+
+function pluginPageUnobstructed(view = pluginPageView) {
+  const page = view.dialog;
+  const sheet = $("#sheet");
+  return pluginPageVisible(view) && ![...document.querySelectorAll("dialog[open]")].some((dialog) =>
+    dialog !== page && (view.panel || dialog !== sheet || !sheet.classList.contains("plugin-dialog")));
+}
+
+async function confirmPluginPageEffect(view, port, title, detail = "") {
+  if (view.port !== port || !pluginPageUnobstructed(view)) return false;
+  if (!document.hasFocus() || document.activeElement !== view.iframe || navigator.userActivation?.isActive === false) return false;
+  const approved = await confirmAction(t(title), detail, t("确认"));
+  return approved && view.port === port && pluginPageVisible(view);
+}
+
+async function handlePluginPageRequest(message, view = pluginPageView) {
   const port = view.port;
   if (!port) return;
   const { id, method } = message;
@@ -4741,9 +5070,14 @@ async function handlePluginPageRequest(message) {
   const pluginId = view.id;
   try {
     switch (method) {
-      case "options.get":
+      case "options.get": {
+        const query = new URLSearchParams({ revision: view.revision });
+        const next = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page/options?${query}`);
+        if (view.port !== port) return;
+        view.options = { ...next };
         reply(true, { ...view.options });
         break;
+      }
       case "options.set": {
         if (!view.permissions.includes("ui.page.options@1")) {
           fail("capability_denied", "ui.page.options@1 is not granted");
@@ -4759,6 +5093,12 @@ async function handlePluginPageRequest(message) {
           fail("invalid_arguments", "plugin options must contain 1 to 64 keys");
           break;
         }
+        const now = performance.now();
+        if (now - (pluginPageOptionWrites.get(pluginId) ?? -Infinity) < 1000) {
+          fail("rate_limited", "a page can set options once per second");
+          break;
+        }
+        pluginPageOptionWrites.set(pluginId, now);
         const next = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page/options`, {
           method: "POST", body: { revision: view.revision, values },
         });
@@ -4769,25 +5109,71 @@ async function handlePluginPageRequest(message) {
         break;
       }
       case "read": {
-        if (params.name !== "usage:summary") {
+        const capability = PLUGIN_PAGE_READ_CAPABILITIES.get(params.name);
+        if (!capability) {
           fail("unsupported", "unsupported page read");
           break;
         }
-        if (!view.permissions.includes("host.read.usage_summary@1")) {
-          fail("capability_denied", "host.read.usage_summary@1 is not granted");
+        if (!view.permissions.includes(capability)) {
+          fail("capability_denied", `${capability} is not granted`);
           break;
         }
-        const period = params.period == null ? "today" : params.period;
-        if (!["today", "7d", "30d"].includes(period)) {
-          fail("invalid_arguments", "invalid period");
-          break;
+        const query = new URLSearchParams({ name: params.name, revision: view.revision });
+        const fields = params.name === "usage:summary" ? ["period"] : params.name === "usage:day" ? ["date", "from", "tz", "currency"] : [];
+        for (const field of fields) {
+          const value = params.params?.[field];
+          if (value == null) continue;
+          if (typeof value !== "string" || value.length > 128) throw new TypeError(`invalid ${field}`);
+          query.set(field, value);
         }
-        const query = new URLSearchParams({ name: "usage:summary", period, revision: view.revision });
-        const result = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page-read?${query.toString()}`);
+        if (params.name === "usage:day" && params.params?.rate != null) {
+          const rate = params.params.rate;
+          if (!Number.isFinite(rate) || rate <= 0) throw new TypeError("invalid exchange rate");
+          query.set("rate", String(rate));
+        }
+        const result = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page-read?${query}`);
         reply(true, result);
         break;
       }
-      case "copy": {
+      case "asset": {
+        const path = params.path;
+        if (typeof path !== "string" || path.length > 256) throw new TypeError("invalid asset path");
+        const query = new URLSearchParams({ path, revision: view.revision });
+        if (view.panel) query.set("panel", view.panel);
+        const asset = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page/asset?${query}`);
+        const data = Uint8Array.from(atob(asset.base64), (byte) => byte.charCodeAt(0)).buffer;
+        reply(true, { type: asset.type, data });
+        break;
+      }
+      case "service": {
+        if (view.panel || !view.doc?.service.includes(params.method)) {
+          fail("capability_denied", "page service method is not granted");
+          break;
+        }
+        const result = await api(`/api/native-plugins/${encodeURIComponent(pluginId)}/page/service`, {
+          method: "POST", body: { revision: view.revision, method: params.method, params: params.params || {} },
+        });
+        reply(true, result);
+        break;
+      }
+      case "image.copy":
+      case "image.save":
+        reply(true, await pluginPageImage(method, params, port, view));
+        break;
+      case "url.open": {
+        if (typeof params.url !== "string" || params.url.length > 4096) throw new TypeError("invalid URL");
+        const url = new URL(params.url);
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.origin === location.origin) throw new TypeError("external HTTP(S) URL required");
+        if (!await confirmPluginPageEffect(view, port, "允许插件页面打开此链接？", url.href)) {
+          fail("user_gesture_required", "link opening was not confirmed");
+          break;
+        }
+        window.open(url.href, "_blank", "noopener,noreferrer");
+        reply(true, { ok: true });
+        break;
+      }
+      case "copy":
+      case "text.copy": {
         const text = params.text;
         if (typeof text !== "string" || text.length > PLUGIN_PAGE_MAX_COPY) {
           fail("invalid_arguments", "invalid copy text");
@@ -4795,40 +5181,54 @@ async function handlePluginPageRequest(message) {
         }
         // The SDK's gesture check runs in the plugin's realm. Require a
         // separate confirmation owned by the trusted parent document.
-        const approved = await confirmAction(
-          t("允许插件页面写入剪贴板？"),
+        const approved = await confirmPluginPageEffect(view, port,
+          "允许插件页面写入剪贴板？",
           t("请确认插件页面请求复制的内容来自可信来源。"),
-          t("允许复制"),
         );
         if (view.port !== port) return;
         if (!approved) {
           fail("user_gesture_required", "copy was not confirmed by the user");
           break;
         }
-        reply(true, await copyPluginPageText(text));
+        const copied = await copyPluginPageText(text);
+        reply(true, method === "copy" ? copied : { ok: copied });
         break;
       }
-      case "openPlugin": {
-        const target = params.pluginId;
+      case "openPlugin":
+      case "plugin.open": {
+        if (!pluginPageUnobstructed(view) || performance.now() - view.lastOpenAt < PLUGIN_PAGE_OPEN_DELAY_MS) {
+          fail("unavailable", "plugin details cannot be opened right now");
+          break;
+        }
+        view.lastOpenAt = performance.now();
+        const target = method === "openPlugin" ? params.pluginId : params.name;
         if (typeof target !== "string" || !/^[a-z0-9_-]{1,64}$/.test(target)) {
           fail("invalid_arguments", "invalid plugin id");
           break;
         }
-        const installed = installedNativePlugin(target);
-        if (!installed) {
-          fail("not_found", "plugin is not installed");
+        let entry = [pluginView.market.data, pluginView.search?.data].flatMap((market) => market?.plugins || [])
+          .find((item) => item.id === target) || installedNativePlugin(target);
+        if (!entry) {
+          const query = new URLSearchParams({ q: target, limit: "20" });
+          const market = await api(`/api/native-plugins/market?${query}`, { signal: AbortSignal.timeout(15000) });
+          if (view.port !== port) return;
+          entry = market?.plugins?.find((item) => item.id === target);
+        }
+        if (!entry) {
+          fail("not_found", "plugin is not installed or listed in the market");
           break;
         }
-        reply(true, true);
-        setTimeout(() => {
-          if (view.port !== port) return;
-          const dialog = $("#plugin-page");
-          if (dialog?.open) dialog.close();
-          const entry = pluginView.market.data?.plugins?.find((item) => item.id === target) || installed;
-          closeSheet();
-          navigate("plugins");
-          openNativePluginDetail(target, entry);
-        }, 0);
+        if (!pluginPageUnobstructed(view)) {
+          fail("unavailable", "plugin details cannot be opened right now");
+          break;
+        }
+        if ($("#sheet").open) $("#sheet").close();
+        openNativePluginDetail(target, entry);
+        if (!view.panel) {
+          view.covered = true;
+          view.onVisibility();
+        }
+        reply(true, method === "openPlugin" ? true : { opened: true });
         break;
       }
       default:
@@ -5459,7 +5859,17 @@ RENDERERS.context = () => {
 function boot() {
   installSprings();
   buildNav();
-  const { page, token } = readHash();
+  new MutationObserver(() => {
+    for (const view of livePluginPanels) if (!view.iframe.isConnected) view.close();
+  }).observe($("#view"), { childList: true, subtree: true });
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    const theme = panelThemeSnapshot();
+    for (const view of livePluginPanels) view.port?.postMessage({ type: "mixin:theme", theme });
+  });
+  document.addEventListener("visibilitychange", () => {
+    for (const view of livePluginPanels) view.port?.postMessage({ type: "mixin:visibility", visible: pluginPageVisible(view) });
+  });
+  const { page, token, pluginPage } = readHash();
   if (page && PAGES.some((candidate) => candidate.id === page)) state.page = page;
   // Drop the token from the address bar and history right away.
   history.replaceState(null, "", `#${state.page}`);
@@ -5482,6 +5892,11 @@ function boot() {
     if (pluginView.detail && event.target === event.currentTarget) closeSheet();
   });
   $("#sheet").addEventListener("close", (event) => {
+    if (event.currentTarget.open) return;
+    if (pluginPageView.covered) {
+      pluginPageView.covered = false;
+      pluginPageView.onVisibility?.();
+    }
     const detail = pluginView.detail;
     if (!detail) return;
     pluginView.detail = null;
@@ -5506,14 +5921,14 @@ function boot() {
     if (!next.token) return;
     if (next.page && PAGES.some((candidate) => candidate.id === next.page)) state.page = next.page;
     history.replaceState(null, "", `#${state.page}`);
-    enterPanel(next.token);
+    enterPanel(next.token, next.pluginPage);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && state.token) refresh(false);
     else clearTimeout(state.timer);
   });
   const saved = token || sessionStorage.getItem(TOKEN_KEY);
-  if (saved) enterPanel(saved);
+  if (saved) enterPanel(saved, pluginPage);
   else showGate();
 }
 

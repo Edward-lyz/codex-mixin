@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 
 use super::cache_usage::usage_client;
 use super::context_loop::ContextRun;
+use super::provider::stream_provider_attempt;
 use super::router::stable_session_routing;
 use super::{RequestPlan, UpstreamTarget};
 use crate::config::GatewayConfig;
@@ -14,12 +15,14 @@ use crate::context::ContextEngine;
 use crate::error::GatewayError;
 use crate::gateway::{
     CacheShape, CacheShapeTracker, PrefixObservation, ProviderResponseRequest,
-    record_provider_prefix, stream_provider_response,
+    record_provider_prefix,
 };
 use crate::images::{
     ImageRouteRegistry, normalize_provider_images_blocking, normalize_provider_images_for_fallback,
 };
+use crate::plugin_pipeline::AttemptDecision;
 use crate::protocol::ResponseStream;
+use crate::protocol::openai_events::UpstreamAttemptMetadata;
 use crate::protocol::sse::{
     SseDecoder, encode_event, encode_raw_event, event_contains_response_metadata,
 };
@@ -43,6 +46,8 @@ struct ProviderStreamPlan<'a> {
 pub(crate) struct GatewayExecutor {
     // Set on the request-local clone only. Never add private fields to a tool result.
     pub(crate) gemini_ingress: bool,
+    pub(crate) client_protocol: super::ClientProtocol,
+    pub(crate) client_streaming: bool,
     pub(crate) config: Arc<GatewayConfig>,
     pub(crate) providers: Arc<ProviderRegistry>,
     pub(crate) upstream: Arc<UpstreamAccess>,
@@ -102,6 +107,8 @@ impl GatewayExecutor {
         });
         Self {
             gemini_ingress: false,
+            client_protocol: super::ClientProtocol::Responses,
+            client_streaming: true,
             config,
             providers,
             upstream,
@@ -158,8 +165,10 @@ impl GatewayExecutor {
     ) -> bool {
         self.context_required(body)
             || route.native_responses().is_some_and(|(endpoint, model)| {
-                self.plugins
-                    .requires_official_plan(&endpoint.provider_id, model)
+                self.plugins.has_gateway_hooks()
+                    || self
+                        .plugins
+                        .requires_official_plan(&endpoint.provider_id, model)
                     || (body["stream"] == true && self.plugins.observes_official())
             })
             || matches!(route, super::ResolvedModelRoute::Provider { provider_id, upstream_model_id, failover_entry, .. }
@@ -194,6 +203,27 @@ impl GatewayExecutor {
             .authenticate(headers)
             .map(|client| client.display_name().to_owned())
             .unwrap_or_else(|| "gateway".to_owned())
+    }
+
+    pub(crate) fn usage_agent(&self, headers: &HeaderMap) -> String {
+        let keys = &self.config.gateway_client_keys;
+        if !self.plugins.has_usage_agents() {
+            return usage_client(headers, keys);
+        }
+        let authenticated = keys.authenticate(headers);
+        if let Some(crate::gateway_access::GatewayClient::Framework(id)) = &authenticated
+            && let Some(agent) = self.plugins.usage_agent(Some(id), None)
+        {
+            return agent;
+        }
+        let identified = usage_client(headers, keys);
+        if identified == "gateway" && authenticated.is_none() {
+            let ua = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|header| header.to_str().ok());
+            return self.plugins.usage_agent(None, ua).unwrap_or(identified);
+        }
+        identified
     }
 
     pub(crate) async fn resolve_model_route(
@@ -504,6 +534,50 @@ impl GatewayExecutor {
         plan: &mut RequestPlan,
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        let mut chain = self.plugins.gateway_hooks();
+        if let Some(hooks) = chain.as_mut().filter(|h| h.needs_client_context()) {
+            let mut client = self.plugin_client_context(&plan.target, headers, &plan.body);
+            client["model"] = plan.body["model"].clone();
+            hooks.bind_client_context(client);
+        }
+        let Some(hooks) = chain.as_mut().filter(|h| h.observes_round()) else {
+            return self.route_round(plan, headers, chain.as_ref()).await;
+        };
+        let context =
+            self.plugin_round_context(headers, &plan.body, hooks.client_context().clone());
+        let requested = plan.body["model"].clone();
+        let round = hooks.begin(context, &mut plan.body).await?;
+        let (stream, body) = if plan.body["model"] != requested {
+            // Resolve again through the enabled catalogue. Do not let a
+            // mapping select a different credential owner, bypass a privacy
+            // scope, recurse into another route or change the client alias.
+            let denied = || GatewayError::Forbidden("plugin model mapping is not permitted".into());
+            let name = plan.body["model"].as_str().ok_or_else(denied)?.to_owned();
+            let body = plan.body.take();
+            let mut mapped = super::failover::fallback_plan(self, &name, body, plan, headers)
+                .map_err(|_| denied())?;
+            if mapped.target.provider_id != plan.target.provider_id {
+                return Err(denied());
+            }
+            mapped.downstream_model = plan
+                .downstream_model
+                .clone()
+                .or_else(|| requested.as_str().map(str::to_owned));
+            let body = mapped.body.take();
+            self.dispatch_round(&mapped, body, headers, Some(hooks), false)
+                .await?
+        } else {
+            self.route_round(plan, headers, Some(hooks)).await?
+        };
+        Ok((round.observe(stream), body))
+    }
+
+    async fn route_round(
+        &self,
+        plan: &mut RequestPlan,
+        headers: &HeaderMap,
+        hooks: Option<&crate::plugin_pipeline::GatewayHooks>,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let route = super::failover::route_for(
             &self.config.failover_routes,
             self,
@@ -516,7 +590,7 @@ impl GatewayExecutor {
         );
         let mut body = std::mem::take(&mut plan.body);
         let Some(route) = route else {
-            return self.dispatch_round(plan, body, headers).await;
+            return self.dispatch_round(plan, body, headers, hooks, false).await;
         };
         let primary_model = route
             .source
@@ -537,7 +611,7 @@ impl GatewayExecutor {
             .plugins
             .preferred_fallback(&route.source, &route.fallbacks)
             .filter(|i| *i != first);
-        let mut remaining = preference
+        let remaining = preference
             .into_iter()
             .chain(
                 (0..=route.fallbacks.len())
@@ -551,7 +625,21 @@ impl GatewayExecutor {
                 &route.fallbacks[slot - 1]
             }
         };
-        let mut slot = first;
+        let mut slots = std::iter::once(first).chain(remaining).collect::<Vec<_>>();
+        if let Some(hooks) = hooks
+            && hooks.routes()
+        {
+            let seats = std::iter::once(&route.source)
+                .chain(&route.fallbacks)
+                .map(|model| self.routing_seat(model))
+                .collect::<Vec<_>>();
+            hooks
+                .order(&route.source, &route.fallbacks, &mut slots, &seats)
+                .await?;
+        }
+        super::failover::enforce_privacy_scope(self, &plan.target.provider_id, route, &mut slots)?;
+        let mut remaining = slots.into_iter().peekable();
+        let mut slot = remaining.next().unwrap_or(first);
         let mut changed: Option<crate::config::FailoverSwitch> = None;
         let mut last_error = None;
         let mut remember = false;
@@ -583,12 +671,14 @@ impl GatewayExecutor {
                     if let Some(model) = primary_model {
                         input["model"] = serde_json::Value::String(model.to_owned());
                     }
-                    self.dispatch_round(plan, input, headers).await
+                    self.dispatch_round(plan, input, headers, hooks, !last)
+                        .await
                 } else {
                     match super::failover::fallback_plan(self, model, input, plan, headers) {
                         Ok(mut backup) => {
                             let body = std::mem::take(&mut backup.body);
-                            self.dispatch_round(&backup, body, headers).await
+                            self.dispatch_round(&backup, body, headers, hooks, !last)
+                                .await
                         }
                         Err(error) => Err(error),
                     }
@@ -611,6 +701,7 @@ impl GatewayExecutor {
                     super::failover::record(entry, Some(model.clone()), changed).await;
                     return Ok((stream, body));
                 }
+                Err(error @ GatewayError::Forbidden(_)) => return Err(error),
                 Err(error) => {
                     if slot != 0 && slot == first {
                         self.recent_fallbacks.withdraw(&entry, &turn);
@@ -634,13 +725,112 @@ impl GatewayExecutor {
         }
     }
 
+    fn routing_seat(&self, name: &str) -> serde_json::Value {
+        let Ok(super::ResolvedModelRoute::Provider {
+            provider_id,
+            upstream_model_id,
+            ..
+        }) = self.resolve_model_reference(name)
+        else {
+            return serde_json::json!({"target":name,"known":false});
+        };
+        let health = self
+            .plugins
+            .health_store()
+            .status_for(&provider_id, &upstream_model_id);
+        serde_json::json!({"target":name,"known":true,"provider_id":provider_id,"model_id":upstream_model_id,
+            "health":health.as_ref().map(|row|row.status.as_str()),"expires_at_ms":health.as_ref().map(|row|row.expires_at_ms)})
+    }
+
+    async fn scoped_transport(
+        &self,
+        target: &UpstreamTarget,
+        body: &mut serde_json::Value,
+        headers: &HeaderMap,
+        hooks: Option<&crate::plugin_pipeline::GatewayHooks>,
+        has_fallback: bool,
+        account: Option<String>,
+    ) -> Result<Option<Self>, GatewayError> {
+        let provider = self.providers.provider(&target.provider_id);
+        let owns_fetch = provider
+            .and_then(|p| p.definition().native_plugin_id.as_deref())
+            .is_some_and(|id| self.plugins.has_custom_fetch(id));
+        if account.is_none()
+            && !owns_fetch
+            && !hooks.is_some_and(crate::plugin_pipeline::GatewayHooks::wants_provider)
+        {
+            return Ok(None);
+        }
+        let origin = target
+            .native_responses
+            .as_ref()
+            .map(|e| e.url.origin().ascii_serialization())
+            .or_else(|| {
+                provider.map(|p| {
+                    p.api_url_for_model(&target.upstream_model_id)
+                        .origin()
+                        .ascii_serialization()
+                })
+            });
+        let mut context = match hooks.filter(|h| h.client_context().is_object()) {
+            Some(hooks) => hooks.client_context().clone(),
+            None => self.plugin_client_context(target, headers, body),
+        };
+        context["model_id"] = serde_json::json!(target.upstream_model_id);
+        context["provider_id"] = serde_json::json!(target.provider_id);
+        context["request_id"] = serde_json::json!(
+            hooks
+                .map(|h| h.id().to_owned())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        );
+        context["origin"] = serde_json::json!(origin);
+        context["has_fallback"] = serde_json::json!(has_fallback);
+        let additions = if let Some(hooks) = hooks {
+            hooks.provider(&context, body).await?
+        } else {
+            HeaderMap::new()
+        };
+        if owns_fetch {
+            context["headers"] = serde_json::json!(
+                additions
+                    .iter()
+                    .filter_map(|(name, v)| v.to_str().ok().map(|v| (name.as_str(), v)))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            );
+        }
+        let mut scoped = self.clone();
+        Arc::make_mut(&mut scoped.upstream).bind_plugin_request(context, additions, account);
+        Ok(Some(scoped))
+    }
+
     async fn dispatch_round(
         &self,
         plan: &RequestPlan,
         body: serde_json::Value,
         headers: &HeaderMap,
+        hooks: Option<&crate::plugin_pipeline::GatewayHooks>,
+        has_fallback: bool,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        let account = if let Some(hooks) = hooks.filter(|h| h.selects_account()) {
+            let owner = self
+                .providers
+                .provider(&target.provider_id)
+                .and_then(|p| p.definition().native_plugin_id.as_deref());
+            let seats = match owner {
+                Some(plugin_id) => {
+                    self.plugins
+                        .account_seats(plugin_id, &target.provider_id)
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            hooks
+                .select_account(&target.provider_id, &target.upstream_model_id, &seats)
+                .await?
+        } else {
+            None
+        };
         let mut body = prepare_body(body, target).await?;
         // Mixin 1.1 dynamic request hook runs once per dispatched target on the
         // canonical request body, before protocol conversion and before any
@@ -648,6 +838,77 @@ impl GatewayExecutor {
         self.plugins
             .apply_gateway_request_hooks(&target.provider_id, &target.upstream_model_id, &mut body)
             .await?;
+        let scoped = self
+            .scoped_transport(target, &mut body, headers, hooks, has_fallback, account)
+            .await?;
+        let executor = scoped.as_ref().unwrap_or(self);
+        // Preserve the prepared request only when a guard can request a
+        // replay. Never run a request mutation twice or reuse a signed body.
+        let guarded = hooks.is_some_and(crate::plugin_pipeline::GatewayHooks::guards_attempt);
+        let mut replay = guarded.then(|| body.clone());
+        let (mut stream, body) = loop {
+            let metadata = (guarded && target.native_responses.is_none())
+                .then(UpstreamAttemptMetadata::guarded);
+            // A transport future contains all provider protocols. Keep one
+            // heap allocation at the attempt boundary instead of embedding
+            // it in every enclosing route, context turn and Fusion step.
+            // Otherwise a nested tool continuation exceeds the worker stack.
+            let (stream, returned) =
+                Box::pin(executor.dispatch_attempt(plan, body, headers, metadata.clone())).await?;
+            let Some(guard) = hooks.filter(|_| guarded) else {
+                break (stream, returned);
+            };
+            let (stream, reported) =
+                super::failover::inspect_prefix(stream, metadata.as_ref()).await?;
+            let decision = guard
+                .attempt(
+                    &target.provider_id,
+                    &target.upstream_model_id,
+                    reported.as_deref(),
+                    replay.is_none(),
+                )
+                .await?;
+            match decision {
+                AttemptDecision::Accept => break (stream, returned),
+                AttemptDecision::Reject => {
+                    return Err(GatewayError::Forbidden(
+                        "upstream response rejected by plugin policy".into(),
+                    ));
+                }
+                AttemptDecision::Failover => {
+                    return Err(GatewayError::Upstream("plugin requested failover".into()));
+                }
+                AttemptDecision::Retry => {
+                    drop(stream);
+                    body = replay.take().ok_or_else(|| {
+                        GatewayError::Upstream("plugin response retry limit reached".into())
+                    })?;
+                    tracing::info!(provider_id=%target.provider_id,model_id=%target.upstream_model_id,"retrying before response delivery");
+                }
+            }
+        };
+        if target.native_responses.is_some()
+            && let Some(model) = plan.downstream_model.as_deref()
+            && model != target.upstream_model_id
+        {
+            stream = rewrite_response_model(stream, model.to_owned());
+        }
+        if let Some(hooks) = hooks {
+            stream = hooks
+                .clone()
+                .wrap(stream, &target.provider_id, &target.upstream_model_id);
+        }
+        Ok((stream, body))
+    }
+
+    async fn dispatch_attempt(
+        &self,
+        plan: &RequestPlan,
+        body: serde_json::Value,
+        headers: &HeaderMap,
+        metadata: Option<UpstreamAttemptMetadata>,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        let target = &plan.target;
         match &target.native_responses {
             Some(endpoint) => {
                 let catalog_slug = plan
@@ -665,12 +926,6 @@ impl GatewayExecutor {
                     .stream_official(endpoint, &target.upstream_model_id, headers, body)
                     .await?;
                 let stream = self.warmup.track_real_stream(stream, real_request);
-                let stream = match plan.downstream_model.as_deref() {
-                    Some(model) if model != target.upstream_model_id => {
-                        rewrite_response_model(stream, model.to_owned())
-                    }
-                    _ => stream,
-                };
                 Ok((stream, body))
             }
             None => {
@@ -685,6 +940,7 @@ impl GatewayExecutor {
                         native_messages: plan.native_messages.as_ref(),
                     },
                     headers,
+                    metadata,
                 )
                 .await
             }
@@ -726,7 +982,8 @@ impl GatewayExecutor {
                 .as_ref()
                 .map_or("default", |route| route.session_id.as_str());
             self.plugins
-                .before_official_request(&endpoint.provider_id, session, &mut body)?
+                .before_official_request(&endpoint.provider_id, session, &mut body)
+                .await?
         } else {
             None
         };
@@ -894,7 +1151,7 @@ impl GatewayExecutor {
             model,
             model,
             routing.as_ref(),
-            &usage_client(headers, &self.config.gateway_client_keys),
+            &self.usage_agent(headers),
             CacheShape::from_openai_responses(body),
         ))
     }
@@ -904,8 +1161,9 @@ impl GatewayExecutor {
         mut body: serde_json::Value,
         plan: ProviderStreamPlan<'_>,
         headers: &HeaderMap,
+        metadata: Option<UpstreamAttemptMetadata>,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
-        let first = stream_provider_response(
+        let first = stream_provider_attempt(
             self,
             ProviderResponseRequest {
                 body: &mut body,
@@ -918,6 +1176,7 @@ impl GatewayExecutor {
                 native_messages: plan.native_messages,
                 authorized_control_plane: false,
             },
+            metadata.clone(),
         )
         .await;
         let Err(error @ GatewayError::UpstreamStatus { status, .. }) = first else {
@@ -939,7 +1198,7 @@ impl GatewayExecutor {
             saved_image_bytes = stats.saved_bytes,
             "retrying provider request after 413 with aggressively compressed images"
         );
-        stream_provider_response(
+        stream_provider_attempt(
             self,
             ProviderResponseRequest {
                 body: &mut fallback_body,
@@ -952,6 +1211,7 @@ impl GatewayExecutor {
                 native_messages: plan.native_messages,
                 authorized_control_plane: false,
             },
+            metadata,
         )
         .await
         .map(|stream| (stream, body))

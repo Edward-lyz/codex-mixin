@@ -5,6 +5,8 @@ description: Author, migrate, install and test local native Codex Mixin plugins.
 
 # Develop a Codex Mixin plugin
 
+Use the [capability map](../../docs/plugin-parity.md) in a source checkout or the [bundled contract](references/stable-api.md) in an app. Check the installed CLI and running gateway independently. A shared API minor does not imply identical callbacks. Verify the desired effect using a local provider before declaring a plugin compatible.
+
 Check the **target host**, not its application version number or a draft RFC: run `codex-mixin --no-tui interface --json`. Use `plugin_platform.plugin_apis`, `stable_api`, `manifest_schemas` and `implemented_capabilities` to choose what the package may rely on; extension capabilities such as `extensions.plan@1` appear in `implemented_capabilities`.
 
 - **New plugin targeting API 1.1:** use manifest `schema_version: 2`, `plugin_api: {"major":1,"min_minor":1,"max_minor":1}`, and the self-contained [SDK example](assets/hello-mixin-sdk/mixin-plugin.json). Copy `mixin-sdk.mjs` beside the entry so release archives remain self-contained. The package's own `version` is independent SemVer.
@@ -15,6 +17,8 @@ Check the **target host**, not its application version number or a draft RFC: ru
 Use `declarative` for host-executed rules with no executable entry or handshake. Use trusted `node_stdio` for application code: relative `runtime.entry`, one JSON-RPC 2.0 message per line, and stdout reserved for protocol messages.
 
 ## Node plugins
+
+New handlers can use nested camelCase under `serve({ mixin: { ... } })`. For example, register `mixin.gateway.onAttempt` to make a decision before client delivery and return `mixin.gateway.retry()` to request one replay. Declare and approve the grant `gateway.on_attempt@1` separately. Use the host's `plugin_platform.callback_methods` and the SDK's `pluginApi.callbacks` to check exact mappings. The old flat `handlers` form below remains supported. Do not register both forms for one method.
 
 Use the included SDK instead of implementing handshake, concurrent reverse RPC, cancellation, credential redaction and error normalization again:
 

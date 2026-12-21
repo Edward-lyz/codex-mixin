@@ -262,6 +262,22 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
     assert_eq!(error["error"]["code"], "permission_denied");
     assert_eq!(error["error"]["stage"], "query");
+
+    // A new plugin with no schema-1 equivalent must have a usable market
+    // entry without fabricating a legacy artifact or exposing it to old hosts.
+    *index.lock().unwrap() = json!({"schema_version":1,"plugins":[],"negotiated_plugins":[{
+        "id":ID,"name":"Fixture","version":"1.0.0","description":"Negotiated only",
+        "kinds":[],"runtime":"declarative","download_url":format!("http://{addr}/modern.tar.gz"),"sha256":modern_digest
+    }]});
+    let fresh = tempfile::tempdir().unwrap();
+    let plan = run_cli_json(fresh.path(), &args, &[(env, &original)]).await;
+    assert_eq!(plan["schema_version"], 2);
+    assert_eq!(plan["artifact"]["negotiated"], true);
+    assert!(plan["artifact"]["legacy"].is_null());
+    let mut approved = install;
+    approved[4] = plan["plan_digest"].as_str().unwrap();
+    let installed = run_cli_json(fresh.path(), &approved, &[(env, &original)]).await;
+    assert_eq!(installed["manifest"]["schema_version"], 2);
 }
 
 #[tokio::test]
@@ -494,4 +510,309 @@ async fn approved_aggregates_keep_paired_samples_and_private_resets() {
     .await;
     assert_eq!(stale["read_status"], "stale");
     assert_eq!(stale["values"]["share"], json!(0.17));
+}
+
+#[tokio::test]
+async fn external_plugin_sources_validate_artifacts_without_executing_install_hooks() {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NPM_ENV: &str = "CODEX_MIXIN_PLUGIN_NPM_REGISTRY";
+    const GITHUB_ENV: &str = "CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN";
+    const COMMIT_ONE: &str = "0123456789012345678901234567890123456789";
+    const COMMIT_TWO: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registry = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", registry.local_addr().unwrap());
+    let hit_redirect = Arc::new(AtomicUsize::new(0));
+    let artifact = |id, version, prefix: &str| {
+        let manifest = json!({
+            "schema_version":2,"plugin_api":{"major":1,"min_minor":0,"max_minor":0},
+            "id":id,"name":"Native source fixture","description":"Local registry fixture","version":version,
+            "kinds":["middleware"],"runtime":{"kind":"declarative"}
+        }).to_string();
+        let path = format!("{prefix}/mixin-plugin.json");
+        let metadata_path = format!("{prefix}/package.json");
+        build_tar_gz(&[
+            (path.as_str(), manifest.as_bytes()),
+            (
+                metadata_path.as_str(),
+                br#"{"scripts":{"postinstall":"exit 11"}}"#,
+            ),
+        ])
+    };
+    let npm_1 = artifact("npm-fixture", "1.0.0", "package");
+    let npm_2 = artifact("npm-fixture", "1.1.0", "package");
+    let gh_1 = artifact("github-fixture", "1.0.0", "local-GitHub");
+    let gh_2 = artifact("github-fixture", "1.1.0", "local-GitHub");
+    let mut invalid_gzip = gh_1.clone();
+    invalid_gzip.push(1);
+    let plain = build_tar_gz(&[("package/package.json", br#"{"name":"some-opencode"}"#)]);
+    let nonportable = build_tar_gz(&[("package/NUL.txt", b"file")]);
+    let archive = BTreeMap::from([
+        ("/npm-old.tgz", npm_1),
+        ("/npm-new.tgz", npm_2),
+        ("/github-old.tgz", gh_1),
+        ("/github-new.tgz", gh_2),
+        ("/plain.tgz", plain),
+        ("/nonportable.tgz", nonportable),
+        ("/invalid-gzip.tgz", invalid_gzip),
+    ]);
+    let digest = |file: &str| {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(ring::digest::digest(&ring::digest::SHA512, &archive[file]).as_ref())
+        )
+    };
+    let old = digest("/npm-old.tgz");
+    let new = digest("/npm-new.tgz");
+    let plain = digest("/plain.tgz");
+    let redirects = Arc::clone(&hit_redirect);
+    let origin = base.clone();
+    let app = Router::new().fallback(get(move |uri: axum::extract::OriginalUri| {
+        let response = match uri.0.path() {
+            "/fixture/1.0.0" => Json(json!({"name":"fixture","version":"1.0.0","dist":{
+                "tarball":format!("{origin}/npm-old.tgz"),"integrity":old
+            }}))
+            .into_response(),
+            "/@scope%2Ffixture/1.0.0" => {
+                Json(json!({"name":"@scope/fixture","version":"1.0.0","dist":{
+                    "tarball":format!("{origin}/npm-old.tgz"),"integrity":old
+                }}))
+                .into_response()
+            }
+            "/fixture/1.1.0" | "/fixture/latest" => {
+                Json(json!({"name":"fixture","version":"1.1.0","dist":{
+                    "tarball":format!("{origin}/npm-new.tgz"),"integrity":new
+                }}))
+                .into_response()
+            }
+            "/fixture/1.2.0" => Json(json!({"name":"fixture","version":"1.2.0","dist":{
+                "tarball":format!("{origin}/npm-new.tgz"),"integrity":old
+            }}))
+            .into_response(),
+            "/fixture/1.3.0" => Json(json!({"name":"fixture","version":"1.3.0","dist":{
+                "tarball":"http://127.0.0.1:9/foreign.tgz","integrity":new
+            }}))
+            .into_response(),
+            "/opencode/1.0.0" => Json(json!({"name":"opencode","version":"1.0.0","dist":{
+                "tarball":format!("{origin}/plain.tgz"),"integrity":plain
+            }}))
+            .into_response(),
+            path if path == format!("/demo/repo/tar.gz/{COMMIT_ONE}") => {
+                archive["/github-old.tgz"].clone().into_response()
+            }
+            path if path == format!("/demo/repo/tar.gz/{COMMIT_TWO}") => {
+                archive["/github-new.tgz"].clone().into_response()
+            }
+            path if path.starts_with("/demo/redirect/tar.gz/") => (
+                StatusCode::FOUND,
+                [(
+                    axum::http::header::LOCATION,
+                    format!("{origin}/destination"),
+                )],
+            )
+                .into_response(),
+            "/destination" => {
+                redirects.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK.into_response()
+            }
+            path if path.starts_with("/demo/unsafe/tar.gz/") => {
+                archive["/nonportable.tgz"].clone().into_response()
+            }
+            path if path.starts_with("/demo/invalid-gzip/tar.gz/") => {
+                archive["/invalid-gzip.tgz"].clone().into_response()
+            }
+            path => archive.get(path).map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |bytes| bytes.clone().into_response(),
+            ),
+        };
+        async move { response }
+    }));
+    let task = tokio::spawn(async move { axum::serve(registry, app).await.unwrap() });
+    let env = [(NPM_ENV, base.as_str()), (GITHUB_ENV, base.as_str())];
+
+    let npm = "npm:fixture@1.0.0";
+    let before = run_cli_json(root, &["plugin", "plan", npm, "--json"], &env).await;
+    let scoped = run_cli_json(
+        root,
+        &["plugin", "plan", "npm:@scope/fixture@1.0.0", "--json"],
+        &env,
+    )
+    .await;
+    assert_eq!(scoped["artifact"]["package"], "@scope/fixture");
+    assert_eq!(before["artifact"]["version"], "1.0.0");
+    assert_eq!(before["executed"], false);
+    assert!(!root.join("native-plugins/state.json").exists());
+    let fail = |args: &[&str]| {
+        let mut cmd = common::tokio_cli(root);
+        cmd.args(["--no-tui", "--json-errors"]).args(args).envs(env);
+        async move {
+            let output = cmd.output().await.unwrap();
+            assert!(!output.status.success());
+            String::from_utf8(output.stderr).unwrap()
+        }
+    };
+    assert!(
+        fail(&["plugin", "install", npm, "--json"])
+            .await
+            .contains("--approve-plan")
+    );
+    assert!(
+        fail(&["plugin", "plan", "npm:fixture@latest", "--json"])
+            .await
+            .contains("exact SemVer")
+    );
+    assert!(
+        fail(&["plugin", "plan", "npm:fixture@1.2.0", "--json"])
+            .await
+            .contains("SHA-512 integrity mismatch")
+    );
+    assert!(
+        fail(&["plugin", "plan", "npm:fixture@1.3.0", "--json"])
+            .await
+            .contains("registry origin")
+    );
+    assert!(
+        fail(&["plugin", "plan", "npm:opencode@1.0.0", "--json"])
+            .await
+            .contains("valid native Mixin plugin")
+    );
+    let stale = before["plan_digest"].as_str().unwrap();
+    let receipt = run_cli_json(
+        root,
+        &["plugin", "install", npm, "--approve-plan", stale, "--json"],
+        &env,
+    )
+    .await;
+    assert_eq!(receipt["source"], npm);
+    let source = run_cli_json(root, &["plugin", "source", "npm-fixture", "--json"], &env).await;
+    assert_eq!(source["details"]["origin_matches_receipt"], true);
+    let check = run_cli_json(
+        root,
+        &["plugin", "update-check", "npm-fixture", "--json"],
+        &env,
+    )
+    .await;
+    assert_eq!(check["status"], "candidate");
+    assert_eq!(check["candidate"]["source"], "npm:fixture@1.1.0");
+    assert!(
+        fail(&["plugin", "update", "npm-fixture", "--json"])
+            .await
+            .contains("pinned")
+    );
+    let next = "npm:fixture@1.1.0";
+    let plan = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "plan",
+            "--update",
+            "npm-fixture",
+            "--source",
+            next,
+            "--json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(plan["plan_digest"], check["candidate"]["plan_digest"]);
+    assert!(
+        fail(&[
+            "plugin",
+            "update",
+            "npm-fixture",
+            "--source",
+            next,
+            "--approve-plan",
+            stale,
+            "--json"
+        ])
+        .await
+        .contains("stale_plan")
+    );
+    let updated = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "update",
+            "npm-fixture",
+            "--source",
+            next,
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+            "--json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(updated["source"], next);
+
+    let github = format!("github:demo/repo@{COMMIT_ONE}");
+    let pinned = run_cli_json(root, &["plugin", "plan", &github, "--json"], &env).await;
+    assert_eq!(pinned["artifact"]["commit"], COMMIT_ONE);
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            &github,
+            "--approve-plan",
+            pinned["plan_digest"].as_str().unwrap(),
+            "--json",
+        ],
+        &env,
+    )
+    .await;
+    let check = run_cli_json(
+        root,
+        &["plugin", "update-check", "github-fixture", "--json"],
+        &env,
+    )
+    .await;
+    assert_eq!(check["status"], "pinned");
+    let next = format!("github:demo/repo@{COMMIT_TWO}");
+    let check = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "update-check",
+            "github-fixture",
+            "--source",
+            &next,
+            "--json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(check["candidate"]["artifact"]["commit"], COMMIT_TWO);
+    assert!(
+        fail(&["plugin", "plan", "github:demo/repo@main", "--json"])
+            .await
+            .contains("full 40-digit commit")
+    );
+    let redirect = format!("github:demo/redirect@{COMMIT_ONE}");
+    assert!(
+        fail(&["plugin", "plan", &redirect, "--json"])
+            .await
+            .contains("redirects are disabled")
+    );
+    assert_eq!(hit_redirect.load(Ordering::Relaxed), 0);
+    let unsafe_path = format!("github:demo/unsafe@{COMMIT_ONE}");
+    assert!(
+        fail(&["plugin", "plan", &unsafe_path, "--json"])
+            .await
+            .contains("nonportable path")
+    );
+    let invalid_gzip = format!("github:demo/invalid-gzip@{COMMIT_ONE}");
+    assert!(
+        fail(&["plugin", "plan", &invalid_gzip, "--json"])
+            .await
+            .contains("unexpected data after plugin gzip stream")
+    );
+    task.abort();
 }

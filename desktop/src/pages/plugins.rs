@@ -3,12 +3,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{
@@ -28,7 +30,8 @@ use crate::cli::{CliError, CliResult};
 use crate::console::SIDEBAR_WIDTH;
 use crate::model::{
     NativeActionResult, NativeHealthRecord, NativeMarketEntry, NativePlanScope,
-    NativePluginConfigView, NativePluginPlan, NativePluginStatus, NativePluginSummary,
+    NativePluginActivation, NativePluginConfigView, NativePluginPlan, NativePluginStatus,
+    NativePluginSummary,
 };
 use crate::store::{Change, Snapshot, Store, query};
 use crate::tr;
@@ -42,6 +45,10 @@ const CARD_GAP: f32 = 14.0;
 const CARD_HEIGHT: f32 = 148.0;
 const PLAN_REVIEW_MAX_HEIGHT: f32 = 350.0;
 const SEARCH_DELAY: Duration = Duration::from_millis(350);
+static PLUGIN_GRANTS: LazyLock<BTreeMap<String, [String; 2]>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../panel/assets/plugin_grants.json"))
+        .unwrap_or_default()
+});
 const KINDS: [&str; 6] = [
     "provider",
     "middleware",
@@ -59,6 +66,11 @@ enum Tab {
 }
 
 impl Global for Tab {}
+
+#[derive(Default)]
+struct SeenPluginToasts(BTreeSet<String>);
+
+impl Global for SeenPluginToasts {}
 
 struct FailedChange {
     error: SharedString,
@@ -90,6 +102,7 @@ fn show_plan(
     source: String,
     target: Option<String>,
     update: bool,
+    prior: Option<NativePluginActivation>,
     page: WeakEntity<PluginsPage>,
     window: &mut Window,
     cx: &mut App,
@@ -232,7 +245,21 @@ fn show_plan(
         // Only use flags and values from the declared permissions. The summary
         // and the expanded checkboxes submit the same set on confirmation.
         for (flag, value, required) in grants {
+            let standalone = value == "auth.checkin@1" || value.starts_with("auth.checkin:");
+            let retained = prior.as_ref().is_some_and(|prior| match flag {
+                "grant" => prior.offered.contains(&value) || prior.accepted.contains(&value),
+                "grant-origin" => prior.upstream_origins.contains(&value),
+                "grant-auth-origin" => prior.auth_origins.contains(&value),
+                "grant-credential" => value.split_once(':').is_some_and(|(method, slot)| {
+                    prior
+                        .credentials
+                        .get(method)
+                        .is_some_and(|slots| slots.iter().any(|entry| entry == slot))
+                }),
+                _ => false,
+            });
             let grouped = recommended
+                && !standalone
                 && plan
                     .recommended_grants
                     .get(flag)
@@ -240,8 +267,14 @@ fn show_plan(
             if required || grouped {
                 args.push(format!("--{flag}={value}"));
             }
-            if show_details {
-                body = body.child(plan_checkbox(flag, value, required || grouped, &choices));
+            if show_details || standalone {
+                body = body.child(plan_checkbox(
+                    flag,
+                    value,
+                    required || grouped || retained,
+                    retained,
+                    &choices,
+                ));
             }
         }
         if show_details {
@@ -302,6 +335,7 @@ fn plan_scope(
                 "grant-scope",
                 scope.scope_id.clone(),
                 scope.required,
+                false,
                 choices,
             ))
         })
@@ -312,6 +346,7 @@ fn plan_checkbox(
     flag: &str,
     value: String,
     required: bool,
+    retained: bool,
     choices: &Rc<RefCell<BTreeSet<String>>>,
 ) -> impl IntoElement {
     let arg = format!("--{flag}={value}");
@@ -321,7 +356,28 @@ fn plan_checkbox(
         "grant-origin" if required => t!("plugins.required_upstream", origin = value).into_owned(),
         "grant-origin" => t!("plugins.optional_upstream", origin = value).into_owned(),
         "grant-auth-origin" => t!("plugins.auth_origin", origin = value).into_owned(),
+        "grant" | "grant-credential" | "grant-scope" => {
+            let lookup = if flag == "grant-credential" {
+                value
+                    .split_once(':')
+                    .map_or(value.as_str(), |(method, _)| method)
+            } else {
+                value.as_str()
+            };
+            PLUGIN_GRANTS.get(lookup).map_or_else(
+                || value.clone(),
+                |text| {
+                    let language = usize::from(rust_i18n::locale().starts_with("zh"));
+                    format!("{} · {value}", text[language])
+                },
+            )
+        }
         _ => value,
+    };
+    let label = if retained {
+        t!("plugins.retained_grant", permission = label).into_owned()
+    } else {
+        label
     };
     Checkbox::new(ElementId::Name(arg.clone().into()))
         .label(label)
@@ -680,7 +736,24 @@ impl PluginsPage {
                     page.reviewing = false;
                     match result {
                         Ok(plan) => {
-                            show_plan(plan, source, target, update, cx.weak_entity(), window, cx)
+                            let prior = update
+                                .then(|| {
+                                    page.installed()
+                                        .iter()
+                                        .find(|plugin| plugin.id == source)
+                                        .and_then(|plugin| plugin.activation.clone())
+                                })
+                                .flatten();
+                            show_plan(
+                                plan,
+                                source,
+                                target,
+                                update,
+                                prior,
+                                cx.weak_entity(),
+                                window,
+                                cx,
+                            )
                         }
                         Err(error) => {
                             page.changes.insert(
@@ -1717,6 +1790,50 @@ impl PluginsPage {
 
 impl Render for PluginsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(status) = self
+            .status
+            .value
+            .as_ref()
+            .filter(|status| !status.toasts.is_empty())
+        {
+            let plugin_names: BTreeMap<_, _> = status
+                .plugins
+                .iter()
+                .map(|plugin| (&plugin.id, &plugin.name))
+                .collect();
+            let mut notifications = Vec::new();
+            let seen = cx.default_global::<SeenPluginToasts>();
+            for toast in &status.toasts {
+                if toast.id.is_empty() || !seen.0.insert(toast.id.clone()) {
+                    continue;
+                }
+                let name = plugin_names
+                    .get(&toast.plugin_id)
+                    .copied()
+                    .unwrap_or(&toast.plugin_id);
+                let message: String = toast.message.chars().take(1600).collect();
+                let title: String = toast.title.chars().take(160).collect();
+                let heading = if title.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} · {title}")
+                };
+                let notification = match toast.variant.as_str() {
+                    "success" => Notification::success(message),
+                    "warning" => Notification::warning(message),
+                    "error" => Notification::error(message),
+                    _ => Notification::info(message),
+                };
+                notifications.push(notification.title(heading));
+            }
+            if !notifications.is_empty() {
+                window.defer(cx, move |window, cx| {
+                    for notification in notifications {
+                        window.push_notification(notification, cx);
+                    }
+                });
+            }
+        }
         let viewport_width =
             (f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - 48.0).min(CONTENT_MAX_WIDTH);
         let columns = if viewport_width >= CARD_MIN_WIDTH * 2.0 + CARD_GAP {

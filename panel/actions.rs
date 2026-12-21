@@ -159,6 +159,12 @@ pub(super) enum PanelAction {
         #[serde(default)]
         secrets: BTreeMap<String, Option<String>>,
     },
+    NativePluginAccount {
+        id: String,
+        purpose: Option<String>,
+        #[serde(flatten)]
+        operation: NativePluginAccountOperation,
+    },
     NativePluginAction {
         id: String,
         action_id: String,
@@ -174,6 +180,30 @@ pub(super) enum PanelAction {
     },
     NativePluginMarketUrl {
         url: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub(super) enum NativePluginAccountOperation {
+    Use {
+        name: String,
+    },
+    Refresh,
+    Schedule {
+        at: String,
+        timezone: String,
+    },
+    ClearSchedule,
+    EnableCheckin,
+    DisableCheckin,
+    Run {
+        action_id: String,
+        confirmed: bool,
+        confirmation: String,
+    },
+    InstallVendorCli {
+        confirmed: bool,
     },
 }
 
@@ -434,6 +464,7 @@ impl PanelAction {
                 | Self::NativePluginDisable { .. }
                 | Self::NativePluginSync { .. }
                 | Self::NativePluginConfigSet { .. }
+                | Self::NativePluginAccount { .. }
                 | Self::NativePluginAction { .. }
                 | Self::NativePluginProbe { .. }
                 | Self::NativePluginMarketUrl { .. }
@@ -660,6 +691,11 @@ impl PanelAction {
                 values,
                 secrets,
             } => native_plugin_config_set_command(id, values, secrets),
+            Self::NativePluginAccount {
+                id,
+                purpose,
+                operation,
+            } => native_plugin_account_command(id, purpose.as_deref(), operation),
             Self::NativePluginAction {
                 id,
                 action_id,
@@ -736,6 +772,72 @@ impl PluginApproval {
         }
         Ok(())
     }
+}
+
+fn native_plugin_account_command(
+    id: &str,
+    purpose: Option<&str>,
+    operation: &NativePluginAccountOperation,
+) -> Result<CliInvocation, String> {
+    let mut invocation = CliInvocation::fixed(&["plugin", "account", "--json"]);
+    plugin_identifier(&mut invocation, "id", id, b"-_")?;
+    if let Some(purpose) = purpose {
+        plugin_identifier(&mut invocation, "purpose", purpose, b"-_")?;
+    }
+    match operation {
+        NativePluginAccountOperation::Use { name } => {
+            validate_positional("account name", name)?;
+            invocation.push("use");
+            invocation.push(name);
+        }
+        NativePluginAccountOperation::Refresh => invocation.push("refresh"),
+        NativePluginAccountOperation::Schedule { at, timezone } => {
+            invocation.push("checkin");
+            invocation.push("schedule");
+            invocation.push_value("at", at)?;
+            invocation.push_value("timezone", timezone)?;
+        }
+        NativePluginAccountOperation::ClearSchedule => {
+            invocation.push("checkin");
+            invocation.push("clear-schedule");
+        }
+        NativePluginAccountOperation::EnableCheckin => {
+            invocation.push("checkin");
+            invocation.push("enable");
+        }
+        NativePluginAccountOperation::DisableCheckin => {
+            invocation.push("checkin");
+            invocation.push("disable");
+        }
+        NativePluginAccountOperation::Run {
+            action_id,
+            confirmed,
+            confirmation,
+        } => {
+            validate_positional("account action", action_id)?;
+            if !confirmed {
+                return Err("account action requires confirmation".to_owned());
+            }
+            invocation.push("action");
+            invocation.push(action_id);
+            invocation.push("--confirm");
+            if confirmation.len() != 64
+                || !confirmation.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err("invalid account action confirmation".to_owned());
+            }
+            invocation.push_value("confirmation", confirmation)?;
+        }
+        NativePluginAccountOperation::InstallVendorCli { confirmed } => {
+            if !confirmed {
+                return Err("vendor CLI installation requires confirmation".to_owned());
+            }
+            invocation.push("vendor-cli");
+            invocation.push("install");
+            invocation.push("--confirm");
+        }
+    }
+    Ok(invocation)
 }
 
 fn native_plugin_config_set_command(

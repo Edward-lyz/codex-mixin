@@ -95,6 +95,12 @@ fn main() {
                 return;
             }
         };
+        let panel = cli.clone();
+        cx.on_app_quit(move |_| {
+            panel.close_browser_panel();
+            async {}
+        })
+        .detach();
         store::Store::init(cli, background && !preview, update_relaunch, preview, cx);
         if preview {
             console::Console::open(Some(console::Page::Usage), cx);

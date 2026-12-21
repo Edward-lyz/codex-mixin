@@ -484,6 +484,207 @@ async fn native_plugin_panel_routes_enforce_auth_and_trust_boundaries() {
 }
 
 #[tokio::test]
+async fn native_plugin_account_panel_reads_and_mutates_through_cli() {
+    if codex_mixin::platform::agent_cli::find_command("node").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    let source = base.join("fixture");
+    std::fs::create_dir(&source).unwrap();
+    let fixture = json!({
+        "schema_version":2,"id":"panel-accounts","name":"Panel accounts","version":"1.0.0",
+        "description":"Local panel account fixture","kinds":["provider"],
+        "runtime":{"kind":"node_stdio","entry":"main.mjs"},
+        "plugin_api":{"major":1,"min_minor":1,"max_minor":1},
+        "requires":["provider.http@1","auth.checkin@1","auth.refresh@1"],
+        "capabilities":{"provider":{"provider_id":"panel-accounts","display_name":"Panel accounts",
+            "protocol":"openai_chat","base_url":"https://fixture.invalid/v1","credential_purpose":"token"}},
+        "permissions":{"upstream_origins":["https://fixture.invalid"],"secrets":"own_namespace",
+            "credentials":{"auth.checkin":["token"],"auth.refresh":["token"]}},
+        "settings_schema":[{"key":"token","label":"Credential","kind":"secret"}]
+    });
+    std::fs::write(source.join("mixin-plugin.json"), fixture.to_string()).unwrap();
+    std::fs::write(source.join("main.mjs"),r#"
+import readline from 'node:readline';
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const {id,method,params:p}=JSON.parse(line);
+  const result=method==='plugin.handshake'?{api:p.api,accepted:p.offered,implemented_actions:[],
+    implemented_methods:['provider.prepare_request','provider.list_models','auth.checkin','auth.refresh']}
+    :method==='auth.refresh'?{credential_update:{key:p.input.purpose,value:'SYNTHETIC-REFRESHED',
+      expected_revision:p.input.credential_revision,expires_at_ms:Date.now()+300000}}:{models:[]};
+  console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+}
+"#).unwrap();
+    let install = common::tokio_cli(base)
+        .args([
+            "--no-tui",
+            "plugin",
+            "install",
+            source.to_str().unwrap(),
+            "--grant",
+            "provider.http@1",
+            "--grant",
+            "auth.checkin@1",
+            "--grant",
+            "auth.refresh@1",
+            "--grant-origin",
+            "https://fixture.invalid",
+            "--grant-credential",
+            "auth.checkin:token",
+            "--grant-credential",
+            "auth.refresh:token",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let seed = common::tokio_cli(base)
+        .args([
+            "--no-tui",
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            "panel-accounts",
+            "--secrets-json=@env:ACCOUNT_FIXTURE",
+            "--json",
+        ])
+        .env("ACCOUNT_FIXTURE", r#"{"token":"SYNTHETIC-DEFAULT"}"#)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let file = base.join("alternate");
+    std::fs::write(&file, "SYNTHETIC-ALTERNATE").unwrap();
+    let imported = common::tokio_cli(base)
+        .args([
+            "--no-tui",
+            "plugin",
+            "account",
+            "import",
+            "alternate",
+            "--id",
+            "panel-accounts",
+            "--file",
+            file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let panel = Panel::start(base).await;
+    let endpoint = format!("{}/api/native-plugins/panel-accounts/accounts", panel.url);
+    assert_eq!(
+        panel.client.get(&endpoint).send().await.unwrap().status(),
+        401
+    );
+    let get_profiles = || panel.client.get(&endpoint).bearer_auth(&panel.token);
+    let original = get_profiles().send().await.unwrap().text().await.unwrap();
+    assert!(!original.contains("SYNTHETIC"));
+    let original: Value = serde_json::from_str(&original).unwrap();
+    assert!(
+        original["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "default" && entry["selected"] == true)
+    );
+    for params in [
+        json!({"id":"panel-accounts","operation":"use","name":"alternate"}),
+        json!({"id":"panel-accounts","operation":"refresh"}),
+        json!({"id":"panel-accounts","operation":"schedule","at":"10:12","timezone":"Asia/Shanghai"}),
+        json!({"id":"panel-accounts","operation":"disable_checkin","purpose":"token"}),
+    ] {
+        let response = panel
+            .post("/api/actions")
+            .json(&json!({
+                "action":"native_plugin_account","params":params
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("SYNTHETIC"), "{body}");
+    }
+    let profiles: Value = get_profiles().send().await.unwrap().json().await.unwrap();
+    assert!(
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "alternate"
+                && entry["selected"] == true
+                && entry["expires_at_ms"].is_u64())
+    );
+    let checkins: Value = panel
+        .client
+        .get(format!(
+            "{}/api/native-plugins/panel-accounts/checkins",
+            panel.url
+        ))
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(checkins["schedule"]["time"], "10:12");
+    assert_eq!(checkins["accounts"][0]["enabled"], false);
+}
+
+#[tokio::test]
+async fn plugin_page_desktop_panel_launch_record_and_child_shutdown() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = common::tokio_cli(root.path());
+    codex_mixin::platform::isolate_tokio_process_group(&mut command);
+    let mut child = command
+        .args(["panel", "--bind", "127.0.0.1:0", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(ACTION_TIMEOUT, stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let record: Value = serde_json::from_str(&line).unwrap();
+    let urls = record["urls"].as_array().unwrap();
+    assert_eq!(urls.len(), 1);
+    let access = urls[0].as_str().unwrap();
+    let (origin, fragment) = access.split_once("/#").unwrap();
+    assert!(origin.starts_with("http://127.0.0.1:"));
+    let token = fragment.strip_prefix("home&token=").unwrap();
+    assert_eq!(token.len(), 64);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client.get(origin).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    child.kill().await.unwrap();
+    assert!(client.get(origin).send().await.is_err());
+}
+
+#[tokio::test]
 async fn plugin_page_routes_enforce_auth_csp_and_input_boundaries() {
     let root = tempfile::tempdir().unwrap();
     let panel = Panel::start(root.path()).await;
@@ -589,12 +790,75 @@ async fn plugin_page_routes_enforce_auth_csp_and_input_boundaries() {
         panel.url
     );
     let options_url = format!("{}/api/native-plugins/usage-glance/page/options", panel.url);
+    let asset_url = format!(
+        "{}/api/native-plugins/usage-glance/page/asset?revision=abc&path=page%2Fextra.json",
+        panel.url
+    );
+    let panels_url = format!("{}/api/plugin-pages", panel.url);
+    let embedded_url = format!(
+        "{}/api/native-plugins/usage-glance/page/panel?panel=summary",
+        panel.url
+    );
+    assert_eq!(
+        panel.client.get(&panels_url).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        panel
+            .client
+            .get(&embedded_url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        panel
+            .client
+            .post(format!(
+                "{}/api/native-plugins/usage-glance/page/service",
+                panel.url
+            ))
+            .json(&json!({"revision":"abc","method":"echo","params":{}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let listed = panel
+        .client
+        .get(&panels_url)
+        .bearer_auth(&panel.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 200);
+    assert_eq!(
+        listed.json::<Value>().await.unwrap(),
+        json!({"pages":[],"panels":[]})
+    );
     assert_eq!(
         panel.client.get(&page_url).send().await.unwrap().status(),
         401
     );
     assert_eq!(
         panel.client.get(&read_url).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        panel.client.get(&asset_url).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        panel
+            .client
+            .get(format!("{options_url}?revision=abc"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         401
     );
     assert_eq!(
@@ -626,6 +890,8 @@ async fn plugin_page_routes_enforce_auth_csp_and_input_boundaries() {
         "name=usage:summary&period=1y&revision=abc",
         "name=usage:summary&period=today&revision=",
         "name=usage:summary&period=today&revision=bad%20rev",
+        "name=usage:day&tz=UTC&revision=bad%20rev",
+        "name=providers:list&revision=",
     ] {
         let response = panel
             .client

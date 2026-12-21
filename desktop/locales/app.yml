@@ -80,6 +80,42 @@ console.page.routing:
 console.page.settings:
   en: "Settings"
   zh-CN: "设置"
+plugins.account.title:
+  en: "Accounts and check-in"
+  zh-CN: "账户与签到"
+plugins.account.change:
+  en: "Update plugin account"
+  zh-CN: "更新插件账户"
+plugins.account.select:
+  en: "Switch"
+  zh-CN: "切换"
+plugins.account.current:
+  en: "Current account"
+  zh-CN: "当前账户"
+plugins.account.refresh:
+  en: "Renew"
+  zh-CN: "续签"
+plugins.account.save_schedule:
+  en: "Save check-in time"
+  zh-CN: "保存签到时刻"
+plugins.account.clear_schedule:
+  en: "Clear time"
+  zh-CN: "清除签到时刻"
+plugins.account.pause:
+  en: "Pause check-in"
+  zh-CN: "暂停签到"
+plugins.account.resume:
+  en: "Resume check-in"
+  zh-CN: "恢复签到"
+plugins.account.cli_install:
+  en: "Install vendor CLI"
+  zh-CN: "安装厂商 CLI"
+plugins.account.cli_installed:
+  en: "Vendor CLI installed"
+  zh-CN: "厂商 CLI 已安装"
+plugins.account.cli_confirm:
+  en: "The plugin will run the vendor CLI installer."
+  zh-CN: "插件会运行厂商 CLI 安装程序。"
 plugins.discover:
   en: "Discover"
   zh-CN: "发现"
@@ -101,12 +137,15 @@ plugins.review_update:
 plugins.host_permissions:
   en: "Host permissions"
   zh-CN: "宿主权限"
+plugins.retained_grant:
+  en: "Retained permission · %{permission}"
+  zh-CN: "保留已有授权 · %{permission}"
 plugins.browser_session:
   en: "Browser sign-in: %{origin} (recommended)"
   zh-CN: "浏览器登录：%{origin}（推荐）"
 plugins.browser_session_hint:
-  en: "After installation, sign in from the plugin details. The plugin can use your session for requests, model sync, quota checks and renewal as listed below."
-  zh-CN: "安装后在插件详情中登录。插件可按下方授权使用登录会话发送请求、同步模型、查询额度和自动续期。"
+  en: "After installation, sign in from the plugin details. Expand permission details to see the selected uses of the session. Scheduled check-in has separate permissions and controls."
+  zh-CN: "安装后在插件详情中登录。展开权限详情可核对会话的已选用途。自动签到另有权限和开关。"
 plugins.extend_session:
   en: "Add browser session permissions: %{origin}"
   zh-CN: "补充登录授权：%{origin}"
@@ -164,6 +203,9 @@ plugins.disabled:
 plugins.configure:
   en: "Configure"
   zh-CN: "配置"
+plugins.open_page:
+  en: "Open page"
+  zh-CN: "打开页面"
 plugins.credentials_missing:
   en: "Credentials required"
   zh-CN: "缺少凭据"

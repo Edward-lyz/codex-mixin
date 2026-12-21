@@ -1,5 +1,9 @@
 # 插件 API：稳定版 1.0 和协商版 1.1
 
+先查[第三方插件接口核查与唯一授权表](plugin-parity.md)，再按任务阅读[网关拦截与重试](plugin-gateway-hooks.md)、[后台签到和账号](plugin-checkin.md)、[工具与搜索](plugin-tools.md)、[页面与面板](plugin-pages.md)、[Agent](plugin-agents.md)、[隐私识别](plugin-privacy.md)和[来源管理](plugin-sources.md)。
+
+新插件使用 `serve({mixin:{gateway:{onAttempt}}})` 注册回调，处理器内调用 `mixin.gateway.retry()` 返回决定。清单中的 `gateway.on_attempt@1` 用于声明权限。SDK 将作者入口翻译成 RPC，原有 `handlers` 写法依然可用。宿主在 `interface --json` 的 `plugin_platform.callback_methods` 中公布映射。
+
 插件包版本、清单格式、插件 API、CLI 的 JSON 协议是四个独立版本。清单 1 是实验协议：没有协商，首帧继续是业务调用，原设置、凭据、返回形状都不变。清单 2 必须声明 `plugin_api` 范围并使用 SemVer 包版本。宿主在相同主版本的交集中选最高次版本。只支持 1.0 的包写 `{"major":1,"min_minor":0,"max_minor":0}`；同时实现两个版本的包把 `max_minor` 设为 `1`。握手失败不会自动降级。`interface --json` 的 `plugin_platform.plugin_apis` 列出可协商版本，`stable_api` 是稳定基线。
 
 ## 1.1：插件如何调用宿主
@@ -19,6 +23,8 @@ async function checkAccount({ mixin, input }) {
 
 | 作者写法 | 作用域和结果 |
 |---|---|
+| `await mixin.tui.showToast({title, message, variant})` | 需要 `host.toast@1`，支持 info、success、warning 和 error。只保留每个安装最近一条，60 秒内刷新插件状态可见，停用后清除。 |
+| `mixin.signal` | 本次处理器的 AbortSignal。将其传给 fetch 等耗时操作，可响应宿主取消和超时。 |
 | `mixin.config.get()` | 本包非密钥选项快照，包含默认值。不能读取全局配置。 |
 | `mixin.auth.get()` | 宿主从 `provider.credential_purpose` 解析出当前会话，且它是本次调用里唯一的非空凭据时，返回只读 JSON 会话副本。无绑定返回 `undefined`，绑定的内容不是 JSON 对象则报 `invalid_input`。 |
 | `mixin.account(providerId)` | 与上述会话一起下发的本次安装的槽位引用，不是用户 ID。相同安装、相同槽位的令牌轮换不改变引用；重新安装后不能沿用。插件自行选择凭据的 `provider.prepare_request` 在返回前无法确认选择，宿主省略会话与引用。 |
@@ -57,6 +63,9 @@ async function checkAccount({ mixin, input }) {
 - **插件页面**：清单 `requires` 加入 `ui.page@1`，并声明 `ui.page`，例如 `{"title":"Usage","html":"page/index.html","styles":["page/style.css"],"scripts":["page/app.js"]}`。路径相对包根，UTF-8 资源合计最多 256 KiB。Web 面板在独立的沙箱 iframe 内加载页面；页面脚本通过 `await window.mixin.ready` 等待初始化，再用 `window.mixin.options.get()` 读取本包非密钥设置。用量读取需单独授权。
 - **页面设置**：非供应商插件可申请 `ui.page.options@1`，用 `await window.mixin.options.set({period: "7d"})` 保存已声明的普通选项，传 `null` 恢复默认值。凭据选择器、声明式策略绑定和供应商设置由宿主配置界面管理，以便重新检查授权并刷新模型。页面复制文本还需要用户在宿主面板确认。
 - **页面调试**：安装并启用插件后，运行 `codex-mixin plugin page ID --json` 获取资源和 `revision`。用 `codex-mixin plugin page-read ID --name usage:summary --period 7d --revision REV --json` 读取数据，或 `codex-mixin plugin page-options ID --revision REV --values-json '{"period":"7d"}' --json` 更新已声明的选项。将 `ID`、`REV` 替换为实际值。收到 `stale_revision` 后重新打开页面获取当前授权。
+- **代理工具**：见[插件工具、网页搜索与页面读取](plugin-tools.md)，其中列出 MCP stdio、HTTP、方法权限与业务输入输出。
+- **隐私模型**：见[本地隐私模型插件](plugin-privacy.md)，其中列出按供应商启用、区间检测和可逆替换协议。
+- **包来源**：见[插件来源与固定版本更新](plugin-sources.md)，其中列出 npm、GitHub 的下载、审批和更新诊断。
 
 ## 最小示例与授权
 

@@ -6,7 +6,11 @@
 //! CLI commands mutate plugin state or run probes, and caches fast-path
 //! provider auth headers with TTL in memory.
 
+mod checkin;
 mod extensions;
+mod gateway_hooks;
+mod privacy;
+pub(crate) use gateway_hooks::{AttemptDecision, GatewayHooks};
 mod health;
 mod request_hook;
 mod stream;
@@ -47,6 +51,10 @@ const FLAG_TURN: u64 = 1 << 4;
 const FLAG_HINTS: u64 = 1 << 5;
 const FLAG_SUBSCRIPTIONS: u64 = 1 << 6;
 const FLAG_REQUEST_HOOK: u64 = 1 << 7;
+const FLAG_GATEWAY_HOOKS: u64 = 1 << 8;
+const FLAG_AGENT_ATTRIBUTION: u64 = 1 << 9;
+const FLAG_USAGE_CALLBACK: u64 = 1 << 10;
+const FLAG_CUSTOM_FETCH: u64 = 1 << 11;
 const AUTH_PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const REPORT_ACTIVATION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -67,10 +75,14 @@ struct CachedPrepared {
 }
 
 struct PipelineSnapshot {
+    privacy: Vec<privacy::Detector>,
     compiled: CompiledDeclarative,
     redaction_key: [u8; 32],
     enabled_plugins: HashMap<String, LoadedPlugin>,
     request_hooks: Vec<LoadedPlugin>,
+    gateway_hooks: Vec<LoadedPlugin>,
+    usage_callbacks: Vec<tokio::sync::mpsc::Sender<Arc<Value>>>,
+    finish_budget: Arc<tokio::sync::Semaphore>,
     telemetry: Option<Arc<TelemetryHub>>,
 }
 
@@ -83,6 +95,7 @@ struct SharedState {
     report_activations: std::sync::Mutex<HashMap<String, ActiveReportActivation>>,
     report_activation_enabled: AtomicBool,
     report_reconcile: Mutex<()>,
+    account_maintenance: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub struct PluginPipeline {
@@ -111,6 +124,14 @@ impl ActiveReportActivation {
 
 impl Drop for SharedState {
     fn drop(&mut self) {
+        if let Some(task) = self
+            .account_maintenance
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
         let tasks: Vec<ActiveReportActivation> = self
             .report_activations
             .lock()
@@ -135,6 +156,47 @@ impl SharedState {
 }
 
 impl PluginPipeline {
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.shared.root
+    }
+
+    /// Label traffic from a configured agent. User-Agent claims are used
+    /// only when a single plugin recognizes the product.
+    pub(crate) fn usage_agent(
+        &self,
+        client: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Option<String> {
+        let snapshot = self.shared.current_snapshot();
+        let mut agents = snapshot.enabled_plugins.values().filter_map(|plugin| {
+            (plugin.manifest.schema_version == 1 || plugin.allows("agent.patches@1"))
+                .then_some(plugin.manifest.capabilities.agent.as_ref())
+                .flatten()
+        });
+        if let Some(client) = client {
+            return agents
+                .find(|agent| agent.id == client)
+                .map(|agent| agent.id.clone());
+        }
+        let user_agent = user_agent?;
+        let mut matches = agents.filter(|agent| {
+            user_agent
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_'))
+                .any(|word| {
+                    agent
+                        .user_agents
+                        .iter()
+                        .any(|product| word.eq_ignore_ascii_case(product))
+                })
+        });
+        let agent = matches.next()?;
+        matches.next().is_none().then(|| agent.id.clone())
+    }
+
+    pub(crate) fn has_usage_agents(&self) -> bool {
+        self.shared.flags.load(Ordering::Relaxed) & FLAG_AGENT_ATTRIBUTION != 0
+    }
+
     pub fn load_default() -> anyhow::Result<Self> {
         let root = default_plugin_root()?;
         Self::load_from_root(root)
@@ -154,6 +216,7 @@ impl PluginPipeline {
             report_activations: std::sync::Mutex::new(HashMap::new()),
             report_activation_enabled: AtomicBool::new(false),
             report_reconcile: Mutex::new(()),
+            account_maintenance: std::sync::Mutex::new(None),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             spawn_live_reload_watcher(Arc::clone(&shared), initial_gen, initial_health_gen);
@@ -174,6 +237,12 @@ impl PluginPipeline {
             return Ok(());
         }
         let state = Arc::clone(&self.shared);
+        *self
+            .shared
+            .account_maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(handle.spawn(checkin::keep_accounts(Arc::downgrade(&self.shared))));
         handle.spawn(async move {
             reconcile_report_activations(&state).await;
         });
@@ -188,6 +257,16 @@ impl PluginPipeline {
         self.shared
             .report_activation_enabled
             .store(false, Ordering::Release);
+        let maintenance = self
+            .shared
+            .account_maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = maintenance {
+            task.abort();
+            let _ = task.await;
+        }
         let tasks: Vec<ActiveReportActivation> = {
             let _reconcile = self.shared.report_reconcile.lock().await;
             let mut active = self
@@ -218,6 +297,45 @@ impl PluginPipeline {
 
     pub(crate) fn has_gateway_request_hooks(&self) -> bool {
         (self.shared.flags.load(Ordering::Relaxed) & FLAG_REQUEST_HOOK) != 0
+    }
+
+    pub(crate) fn exposes_client_context(&self) -> bool {
+        self.shared.flags.load(Ordering::Acquire) & (FLAG_GATEWAY_HOOKS | FLAG_CUSTOM_FETCH) != 0
+    }
+
+    pub(crate) fn has_gateway_hooks(&self) -> bool {
+        self.shared.flags.load(Ordering::Acquire) & FLAG_GATEWAY_HOOKS != 0
+    }
+
+    pub(crate) fn gateway_hooks(&self) -> Option<GatewayHooks> {
+        self.has_gateway_hooks()
+            .then(|| GatewayHooks::new(&self.shared))
+    }
+
+    pub(crate) fn observes_usage(&self) -> bool {
+        self.shared.flags.load(Ordering::Relaxed) & FLAG_USAGE_CALLBACK != 0
+    }
+
+    pub(crate) fn observe_usage(&self, turn: &crate::usage::TurnUsage) {
+        if !self.observes_usage() {
+            return;
+        }
+        // Deliberate projection: error diagnostics, client keys, session ids,
+        // local paths and message text are not part of the usage grant.
+        let row = Arc::new(json!({
+            "time":turn.at_ms,"provider_id":turn.provider_id,"model_id":turn.upstream_model_id,
+            "requested":turn.catalog_slug,"reported_model":turn.returned_model,
+            "protocol":turn.protocol,"agent":turn.client,"status":turn.status,
+            "input_tokens":turn.input_tokens,"output_tokens":turn.output_tokens,
+            "cache_read_tokens":turn.cache_read_tokens,"cache_creation_tokens":turn.cache_creation_tokens,
+            "reasoning_tokens":turn.reasoning_tokens,"ttft_ms":turn.ttft_ms,"cost_usd":turn.estimated_cost_usd
+        }));
+        let snapshot = self.current_snapshot();
+        for callback in &snapshot.usage_callbacks {
+            if callback.try_send(row.clone()).is_err() {
+                tracing::debug!("usage callback at capacity");
+            }
+        }
     }
 
     /// Run accepted API 1.1 `gateway.on_request` hooks in plugin-id order.
@@ -254,14 +372,43 @@ impl PluginPipeline {
         }
         let snapshot = self.current_snapshot();
         (
-            flags & FLAG_REQUEST_HOOK != 0 || snapshot.compiled.changes(provider, model),
+            flags & (FLAG_REQUEST_HOOK | FLAG_GATEWAY_HOOKS) != 0
+                || snapshot.compiled.changes(provider, model)
+                || snapshot
+                    .privacy
+                    .iter()
+                    .any(|detector| detector.applies_to(provider)),
             flags & FLAG_OBSERVER != 0,
         )
     }
     pub(crate) fn redacts(&self, provider: &str) -> bool {
-        self.has_before_request_hooks() && self.current_snapshot().compiled.redacts(provider)
+        if !self.has_before_request_hooks() {
+            return false;
+        }
+        let snapshot = self.current_snapshot();
+        snapshot.compiled.redacts(provider)
+            || snapshot
+                .privacy
+                .iter()
+                .any(|detector| detector.applies_to(provider))
     }
-    pub fn before_request(
+    pub(crate) fn permits_privacy_failover(&self, source: &str, target: &str) -> bool {
+        self.current_snapshot()
+            .privacy
+            .iter()
+            .all(|detector| !detector.applies_to(source) || detector.applies_to(target))
+    }
+
+    pub(crate) fn uses_privacy_model(&self, provider: &str) -> bool {
+        self.has_before_request_hooks()
+            && self
+                .current_snapshot()
+                .privacy
+                .iter()
+                .any(|detector| detector.applies_to(provider))
+    }
+
+    pub async fn before_request(
         &self,
         provider_id: &str,
         model_id: &str,
@@ -269,8 +416,9 @@ impl PluginPipeline {
         body: &mut Value,
     ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
         self.before_request_with_replay(provider_id, model_id, session_id, body, &mut [])
+            .await
     }
-    pub(crate) fn before_request_with_replay(
+    pub(crate) async fn before_request_with_replay(
         &self,
         provider_id: &str,
         model_id: &str,
@@ -281,19 +429,8 @@ impl PluginPipeline {
         if !self.has_before_request_hooks() {
             return Ok(None);
         }
-        let snapshot = self.current_snapshot();
-        snapshot
-            .compiled
-            .apply_before_request(
-                provider_id,
-                model_id,
-                session_id,
-                &snapshot.redaction_key,
-                body,
-                replay,
-            )
-            .map(|session| session.map(Arc::new))
-            .map_err(GatewayError::BadRequest)
+        self.apply_redaction(provider_id, model_id, session_id, body, replay, false)
+            .await
     }
 
     pub(crate) fn upstream_attempt_metadata(
@@ -304,23 +441,35 @@ impl PluginPipeline {
     }
 
     pub(crate) fn requires_request_policy(&self, provider: &str) -> bool {
-        self.has_gateway_request_hooks()
-            || (self.has_before_request_hooks()
-                && self
-                    .current_snapshot()
-                    .compiled
-                    .has_required_policy(provider))
+        if self.has_gateway_request_hooks() {
+            return true;
+        }
+        if !self.has_before_request_hooks() {
+            return false;
+        }
+        let snapshot = self.current_snapshot();
+        snapshot.compiled.has_required_policy(provider)
+            || snapshot
+                .privacy
+                .iter()
+                .any(|detector| detector.applies_to(provider))
     }
 
     pub(crate) fn requires_official_plan(&self, provider: &str, model: &str) -> bool {
         if self.has_gateway_request_hooks() {
             return true;
         }
-        self.shared.flags.load(Ordering::Relaxed) & (FLAG_BEFORE_REQUEST | FLAG_STREAM_FILTER) != 0
-            && self
-                .current_snapshot()
-                .compiled
-                .requires_official_plan(provider, model)
+        if self.shared.flags.load(Ordering::Relaxed) & (FLAG_BEFORE_REQUEST | FLAG_STREAM_FILTER)
+            == 0
+        {
+            return false;
+        }
+        let snapshot = self.current_snapshot();
+        snapshot.compiled.requires_official_plan(provider, model)
+            || snapshot
+                .privacy
+                .iter()
+                .any(|detector| detector.applies_to(provider))
     }
 
     pub(crate) fn observes_official(&self) -> bool {
@@ -350,18 +499,55 @@ impl PluginPipeline {
         }
     }
 
-    pub(crate) fn before_official_request(
+    pub(crate) async fn before_official_request(
         &self,
         provider: &str,
         session: &str,
         body: &mut Value,
     ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        self.apply_redaction(provider, &model, session, body, &mut [], true)
+            .await
+    }
+
+    async fn apply_redaction(
+        &self,
+        provider: &str,
+        model: &str,
+        session: &str,
+        body: &mut Value,
+        replay: &mut [&mut Value],
+        required_only: bool,
+    ) -> Result<Option<Arc<RedactionSession>>, GatewayError> {
         let snapshot = self.current_snapshot();
-        snapshot
+        let privacy_required = snapshot
+            .privacy
+            .iter()
+            .any(|detector| detector.applies_to(provider));
+        let policy_error = |error| {
+            if privacy_required {
+                privacy::denied()
+            } else {
+                GatewayError::BadRequest(error)
+            }
+        };
+        let mut rules = snapshot
             .compiled
-            .apply_required_policy(provider, session, &snapshot.redaction_key, body)
-            .map(|session| session.map(Arc::new))
-            .map_err(GatewayError::BadRequest)
+            .prepare_redaction(provider, model, body, required_only)
+            .map_err(policy_error)?;
+        let detected =
+            privacy::detect(&self.shared.root, &snapshot.privacy, provider, body, replay).await?;
+        rules.extend(detected);
+        crate::plugin_host::declarative::redaction_result(
+            crate::plugin::redaction::redact_request_parts(
+                std::iter::once(body).chain(replay.iter_mut().map(|part| &mut **part)),
+                &rules,
+                &snapshot.redaction_key,
+                session,
+            ),
+        )
+        .map(|session| session.map(Arc::new))
+        .map_err(policy_error)
     }
 
     pub fn wrap_response_stream(
@@ -521,6 +707,23 @@ impl PluginPipeline {
         });
     }
 
+    pub(crate) fn has_custom_fetch(&self, id: &str) -> bool {
+        self.current_snapshot()
+            .enabled_plugins
+            .get(id)
+            .and_then(|p| p.activation().ok())
+            .is_some_and(|a| a.accepted.contains("provider.fetch@1"))
+    }
+
+    // Transport ownership is a separate opt-in grant. Legacy plugins report
+    // allows() for every capability, so require a negotiated activation here.
+    pub(crate) fn custom_fetch(&self, id: &str) -> Option<(PathBuf, LoadedPlugin)> {
+        let snapshot = self.current_snapshot();
+        let p = snapshot.enabled_plugins.get(id)?;
+        p.activation().ok()?.permits("provider.fetch@1").ok()?;
+        Some((self.shared.root.clone(), p.clone()))
+    }
+
     /// Resolve URL, headers and optional body patch from a fast-path provider
     /// plugin, caching credentials in memory until `cache_ttl_secs` expires so
     /// Rust handles all HTTP/2 + SSE streaming natively.
@@ -531,6 +734,93 @@ impl PluginPipeline {
         model_id: &str,
         default_url: &str,
         force_refresh: bool,
+    ) -> Result<PreparedUpstreamRequest, GatewayError> {
+        self.prepare_provider_request_for_account(
+            plugin_id,
+            provider_id,
+            model_id,
+            default_url,
+            force_refresh,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn account_seats(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let snapshot = self.current_snapshot();
+        // A manifest's bare provider name can also be an unrelated user's
+        // route id. Use only the resolved provider's recorded owner and slug.
+        let Some(plugin) = snapshot
+            .enabled_plugins
+            .get(plugin_id)
+            .filter(|plugin| plugin.record.mixin_provider_id.as_deref() == Some(provider_id))
+            .filter(|plugin| {
+                plugin
+                    .activation()
+                    .is_ok_and(|activation| activation.accepted.contains("provider.account_pool@1"))
+            })
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        let root = self.shared.root.clone();
+        tokio::task::spawn_blocking(move || {
+            plugin.check_current(&root)?;
+            let method = if plugin.allows("provider.fetch@1") {
+                "provider.fetch"
+            } else {
+                "provider.prepare_request"
+            };
+            crate::plugin_host::store::provider_account_seats(&root, &plugin, method)
+        })
+        .await
+        .map_err(|_| GatewayError::Upstream("account seat lookup failed".into()))?
+        .map_err(|_| GatewayError::Upstream("account seats are unavailable".into()))
+    }
+
+    pub(crate) async fn validate_account_seat(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        account: &str,
+    ) -> Result<(), GatewayError> {
+        let snapshot = self.current_snapshot();
+        let plugin = snapshot
+            .enabled_plugins
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| GatewayError::Upstream("account seat is unavailable".into()))?;
+        let (root, method, account) = (
+            self.shared.root.clone(),
+            method.to_owned(),
+            account.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            plugin.check_current(&root)?;
+            let seat = crate::plugin_host::store::resolve_seat(&root, &plugin, &method, &account)?;
+            anyhow::ensure!(
+                seat.snapshot.expires_at_ms.is_none_or(|at| at > now_ms()),
+                "account seat credential is expired"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| GatewayError::Upstream("account seat lookup failed".into()))?
+        .map_err(|_| GatewayError::Upstream("account seat is unavailable".into()))
+    }
+
+    pub(crate) async fn prepare_provider_request_for_account(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        default_url: &str,
+        force_refresh: bool,
+        account: Option<&str>,
     ) -> Result<PreparedUpstreamRequest, GatewayError> {
         let snapshot = self.current_snapshot();
         let plugin = snapshot
@@ -555,7 +845,7 @@ impl PluginPipeline {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
         };
-        if !force_refresh && plugin.manifest.schema_version == 1 {
+        if account.is_none() && !force_refresh && plugin.manifest.schema_version == 1 {
             let cache = self.shared.auth_cache.lock().await;
             if let Some(entry) = cache.get(&key)
                 && entry.expires_at > Instant::now()
@@ -563,17 +853,21 @@ impl PluginPipeline {
                 return Ok(entry.prepared.clone());
             }
         }
+        let mut payload = json!({
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "default_url": default_url,
+            "force_refresh": force_refresh,
+        });
+        if let Some(account) = account {
+            payload["account_ref"] = json!(account);
+        }
         let raw = SHARED_SIDECAR_POOL
             .call_plugin_with_timeout(
                 &self.shared.root,
                 &plugin,
                 "provider.prepare_request",
-                json!({
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "default_url": default_url,
-                    "force_refresh": force_refresh,
-                }),
+                payload,
                 AUTH_PREPARE_TIMEOUT,
             )
             .await
@@ -585,10 +879,13 @@ impl PluginPipeline {
                 );
                 GatewayError::Upstream(format!("plugin `{plugin_id}` auth preparation failed"))
             })?;
-        let prepared: PreparedUpstreamRequest = serde_json::from_value(raw)
+        let mut prepared: PreparedUpstreamRequest = serde_json::from_value(raw)
             .context("parse provider.prepare_request response")
             .map_err(|error| GatewayError::Upstream(error.to_string()))?;
-        if prepared.cache_ttl_secs > 0 && plugin.manifest.schema_version == 1 {
+        if plugin.manifest.schema_version == 1 {
+            prepared.account_ref = None;
+        }
+        if account.is_none() && prepared.cache_ttl_secs > 0 && plugin.manifest.schema_version == 1 {
             let ttl = Duration::from_secs(prepared.cache_ttl_secs.min(3600));
             self.shared.auth_cache.lock().await.insert(
                 key,
@@ -611,7 +908,8 @@ fn build_snapshot(
         crate::plugin_host::extensions::validate_settings(&p.manifest, &p.record.settings)?;
     }
     let compiled = CompiledDeclarative::compile(&plugins);
-    let redaction_key = if compiled.redaction_plugins.is_empty() {
+    let privacy = privacy::Detector::collect(&plugins)?;
+    let redaction_key = if compiled.redaction_plugins.is_empty() && privacy.is_empty() {
         [0u8; 32]
     } else {
         ensure_redaction_key(root).context("load or initialize native plugin redaction key")?
@@ -636,6 +934,13 @@ fn build_snapshot(
         .cloned()
         .collect();
     request_hooks.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+    let mut gateway_hooks: Vec<_> = plugins
+        .iter()
+        .filter(|plugin| gateway_hooks::is_active(plugin))
+        .cloned()
+        .collect();
+    gateway_hooks.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    let usage_callbacks = gateway_hooks::usage_callbacks(root, &plugins);
     let enabled_plugins: HashMap<String, LoadedPlugin> = plugins
         .into_iter()
         .filter(|plugin| plugin.record.enabled)
@@ -681,6 +986,12 @@ fn build_snapshot(
         None
     };
     let mut flags = if has_observers { FLAG_OBSERVER } else { 0 };
+    if enabled_plugins
+        .values()
+        .any(|plugin| plugin.manifest.capabilities.agent.is_some())
+    {
+        flags |= FLAG_AGENT_ATTRIBUTION;
+    }
     if subscriptions {
         flags |= FLAG_SUBSCRIPTIONS
     }
@@ -690,7 +1001,7 @@ fn build_snapshot(
     if !compiled.context_limits.is_empty() || !compiled.preferred_fallbacks.is_empty() {
         flags |= FLAG_HINTS
     }
-    if compiled.has_before_request() {
+    if compiled.has_before_request() || !privacy.is_empty() {
         flags |= FLAG_BEFORE_REQUEST;
     }
     if compiled.has_stream_filters() {
@@ -699,6 +1010,18 @@ fn build_snapshot(
     if !request_hooks.is_empty() {
         flags |= FLAG_REQUEST_HOOK;
     }
+    if !gateway_hooks.is_empty() {
+        flags |= FLAG_GATEWAY_HOOKS;
+    }
+    if enabled_plugins.values().any(|p| {
+        p.activation()
+            .is_ok_and(|a| a.accepted.contains("provider.fetch@1"))
+    }) {
+        flags |= FLAG_CUSTOM_FETCH;
+    }
+    if !usage_callbacks.is_empty() {
+        flags |= FLAG_USAGE_CALLBACK;
+    }
     if telemetry.is_some() {
         flags |= FLAG_TELEMETRY;
     }
@@ -706,15 +1029,20 @@ fn build_snapshot(
         PipelineSnapshot {
             compiled,
             redaction_key,
+            privacy,
             enabled_plugins,
             request_hooks,
+            gateway_hooks,
+            usage_callbacks,
+            // Completion is best effort. Bound the number of retained prompt/reply pairs.
+            finish_budget: Arc::new(tokio::sync::Semaphore::new(8)),
             telemetry,
         },
         flags,
     ))
 }
 
-fn report_activation_revision(plugin: &LoadedPlugin) -> Option<String> {
+fn report_activation_revision(root: &Path, plugin: &LoadedPlugin) -> Option<String> {
     if !plugin.record.enabled
         || plugin.manifest.schema_version != 2
         || plugin.manifest.runtime.kind != PluginRuntimeKind::NodeStdio
@@ -735,8 +1063,14 @@ fn report_activation_revision(plugin: &LoadedPlugin) -> Option<String> {
     {
         return None;
     }
+    let accounts = if plugin.allows("host.reports.accounts@1") {
+        let scope = crate::plugin_host::store::account_report_scope(root, plugin).ok()?;
+        crate::plugin_host::sha256_hex(&serde_json::to_vec(&scope).ok()?)
+    } else {
+        String::new()
+    };
     Some(format!(
-        "{}:{}",
+        "{}:{}:{accounts}",
         activation.install_revision, activation.grant_revision
     ))
 }
@@ -752,14 +1086,21 @@ async fn reconcile_report_activations(shared: &Arc<SharedState>) {
         return;
     }
     let snapshot = shared.current_snapshot();
-    let desired: HashMap<String, (LoadedPlugin, String)> = snapshot
-        .enabled_plugins
-        .iter()
-        .filter_map(|(id, plugin)| {
-            report_activation_revision(plugin)
-                .map(|revision| (id.clone(), (plugin.clone(), revision)))
-        })
-        .collect();
+    let root = shared.root.clone();
+    let Ok(desired) = tokio::task::spawn_blocking(move || {
+        snapshot
+            .enabled_plugins
+            .iter()
+            .filter_map(|(id, plugin)| {
+                report_activation_revision(&root, plugin)
+                    .map(|revision| (id.clone(), (plugin.clone(), revision)))
+            })
+            .collect::<HashMap<_, _>>()
+    })
+    .await
+    else {
+        return;
+    };
     let stop: Vec<ActiveReportActivation> = {
         let mut active = shared
             .report_activations

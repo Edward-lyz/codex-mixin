@@ -2,8 +2,12 @@
 //! SHA-256 verified installation, per-plugin encrypted secret configuration,
 //! fast-path provider model/quota sync, UI view rendering, and budgeted probes.
 
+mod account_actions;
+mod accounts;
+mod interactive_auth;
 mod negotiated_auth;
 mod page;
+mod page_day;
 mod plan;
 mod probe;
 mod workbuddy_login;
@@ -35,17 +39,69 @@ use crate::provider::{
 };
 
 pub use crate::plugin_host::{DEFAULT_MARKET_URL, set_market_url};
-pub use page::{page, page_options, page_read};
-pub use plan::{PlanDenial, PluginApproval, plan, plan_update};
+pub use account_actions::{AccountActionCommand, account_action, install_account_cli};
+pub use accounts::{AccountCheckinCommand, AccountCommand, manage_account};
+pub use interactive_auth::{AuthInteraction, AuthOption, sign_in_account};
+pub use page::{
+    PageError, page, page_asset, page_list, page_options, page_panel, page_read, page_service,
+};
+pub use plan::{
+    PlanDenial, PluginApproval, check_update, plan, plan_update, plan_update_with_source,
+    source_diagnostics,
+};
+
+pub fn set_tool_http_access(
+    id: &str,
+    access: HttpAccess,
+    daily_calls: Option<u32>,
+) -> anyhow::Result<u32> {
+    validate_plugin_id(id)?;
+    ensure!(
+        daily_calls.is_none_or(|limit| limit > 0),
+        "daily tool call limit must be positive"
+    );
+    let root = root()?;
+    let _lock = lock_state(&root)?;
+    let plugin = load_plugin(&root, id)?;
+    if access != HttpAccess::Off {
+        ensure!(
+            plugin.record.enabled
+                && plugin
+                    .activation()
+                    .is_ok_and(|activation| activation.api.minor >= 1)
+                && (plugin.allows("tool.list@1") && plugin.allows("tool.call@1")
+                    || plugin.allows("search.list@1")
+                        && (plugin.allows("search.query@1") || plugin.allows("search.read@1"))),
+            "plugin has no enabled and granted tools or search APIs"
+        );
+    }
+    let mut state = load_state(&root)?;
+    let record = state
+        .plugins
+        .get_mut(id)
+        .context("plugin is not installed")?;
+    record.tools_http_access = access;
+    if let Some(limit) = daily_calls {
+        record.tools_http_daily_calls = Some(limit);
+    }
+    let limit = record
+        .tools_http_daily_calls
+        .unwrap_or(plugin_host::tools::DEFAULT_HTTP_DAILY_CALLS);
+    save_state(&root, &state)?;
+    Ok(limit)
+}
+pub use crate::plugin_host::tools::{HttpAccess, PluginTools};
 
 pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let plugin_root = root()?;
     let installed = load_installed_plugins(&plugin_root)?;
     let health = load_health_records(&plugin_root)?;
     let plugin_reports = plugin_host::reports::status(&plugin_root, &installed);
+    let toasts = plugin_host::toasts::pending(&plugin_root, &installed);
     let node_ver = plugin_node().await.map(|(_, version)| version);
     let plugins = installed.into_iter().map(summary_of).collect();
     Ok(NativePluginStatus {
+        toasts,
         plugin_platform: crate::plugin::negotiation::diagnostics(),
         dropped_observer_events: plugin_host::store::observer_drops(&plugin_root)?,
         market_url: market_url()?,
@@ -138,8 +194,22 @@ pub async fn update_with_approval(
     id: &str,
     approval: &PluginApproval,
 ) -> anyhow::Result<InstalledPluginSummary> {
+    update_with_source(id, None, approval).await
+}
+
+pub async fn update_with_source(
+    id: &str,
+    source: Option<&str>,
+    approval: &PluginApproval,
+) -> anyhow::Result<InstalledPluginSummary> {
     let p = load_plugin(&root()?, id)?;
-    install_impl(plan::recorded_source(&p), approval, false, Some(&p)).await
+    let external = crate::plugin_host::source::ExternalSource::parse(plan::recorded_source(&p))?;
+    ensure!(
+        source.is_some() || external.is_none(),
+        "this plugin is pinned; select an exact --source using plugin update-check and plugin plan --update"
+    );
+    let source = plan::update_source(&p, source)?;
+    install_impl(&source, approval, false, Some(&p)).await
 }
 
 async fn install_impl(
@@ -199,6 +269,7 @@ async fn install_impl(
 
     let needs_approval = approval.approve_plan.is_some()
         || !approval.grant_scope.is_empty()
+        || candidate.is_external()
         || !manifest.extensions.is_empty()
         || expected.is_some_and(|p| plan::legacy_update_requires_plan(p, manifest))
         || previous
@@ -272,7 +343,8 @@ async fn install_impl(
         );
     }
     prewarm_node_runtime(&plugin_root, manifest).await;
-    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
+    let directory = installed_dir(&plugin_root, &manifest.id)?;
+    SHARED_SIDECAR_POOL.evict_installation(&directory).await;
     commit_staged_plugin_install(
         &plugin_root,
         staging,
@@ -280,6 +352,8 @@ async fn install_impl(
         InstalledPluginRecord {
             activation,
             plan: receipt,
+            tools_http_access: HttpAccess::Off,
+            tools_http_daily_calls: None,
             enabled: previous.as_ref().is_none_or(|p| p.enabled),
             source: candidate.source.clone(),
             installed_at_ms: now_ms(),
@@ -295,7 +369,7 @@ async fn install_impl(
         migrated,
         same_source,
     )?;
-    SHARED_SIDECAR_POOL.evict(&manifest.id).await;
+    SHARED_SIDECAR_POOL.evict_installation(&directory).await;
 
     if manifest.capabilities.provider.is_some()
         && let Err(error) = sync_provider_plugin(&manifest.id).await
@@ -478,7 +552,8 @@ async fn prewarm_node_runtime(plugin_root: &Path, manifest: &PluginManifest) {
 pub async fn remove(id: &str) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     let plugin_root = root()?;
-    SHARED_SIDECAR_POOL.evict(id).await;
+    let directory = installed_dir(&plugin_root, id)?;
+    SHARED_SIDECAR_POOL.evict_installation(&directory).await;
 
     {
         let _lock = lock_state(&plugin_root)?;
@@ -502,14 +577,16 @@ pub async fn remove(id: &str) -> anyhow::Result<()> {
         state.plugins.remove(id);
         save_state(&plugin_root, &state)?;
         remove_plugin_secrets(&plugin_root, id)?;
+        plugin_host::store::clear_checkin_state(&plugin_root, id)?;
         clear_plugin_health(&plugin_root, id)?;
         plugin_host::reports::clear(&plugin_root, id)?;
+        plugin_host::toasts::clear(&plugin_root, id)?;
         let dir = installed_dir(&plugin_root, id)?;
         if dir.exists() {
             fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
         }
     }
-    SHARED_SIDECAR_POOL.evict(id).await;
+    SHARED_SIDECAR_POOL.evict_installation(&directory).await;
     Ok(())
 }
 
@@ -533,6 +610,7 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
         if !enabled {
             clear_plugin_health(&plugin_root, id)?;
             plugin_host::reports::clear(&plugin_root, id)?;
+            plugin_host::toasts::clear(&plugin_root, id)?;
         }
         if plugin_owns_provider(&plugin_root, id, &record)? {
             crate::config::mutate_stored_config(|config| {
@@ -567,7 +645,9 @@ pub async fn set_enabled(id: &str, enabled: bool) -> anyhow::Result<InstalledPlu
         if enabled { "enabled" } else { "disabled" },
     );
     if !enabled {
-        SHARED_SIDECAR_POOL.evict(id).await;
+        SHARED_SIDECAR_POOL
+            .evict_installation(&installed_dir(&plugin_root, id)?)
+            .await;
     }
     let loaded = load_plugin(&plugin_root, id)?;
     Ok(summary_of(loaded))
@@ -637,7 +717,9 @@ pub async fn set_config(
         loaded.manifest.capabilities.provider.is_some()
     };
 
-    SHARED_SIDECAR_POOL.evict(id).await;
+    SHARED_SIDECAR_POOL
+        .evict_installation(&installed_dir(&plugin_root, id)?)
+        .await;
     if has_provider {
         let _ = sync_provider_plugin(id).await;
     }
@@ -656,6 +738,11 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
     let expected_provider_id = initial_cap.provider_id.clone();
     let models = fetch_plugin_models(&plugin_root, &loaded).await?;
     let model_count = models.len();
+    let no_sampling: std::collections::BTreeSet<_> = models
+        .iter()
+        .filter(|m| m.temperature == Some(false))
+        .map(|m| m.id.clone())
+        .collect();
     let wire = loaded.manifest.schema_version == 2 && loaded.allows("provider.wire_policy@1");
     let provider_models: Vec<ProviderModel> = models.into_iter().map(into_provider_model).collect();
 
@@ -706,6 +793,7 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             existing.api_path = cap.api_path.clone();
             existing.website_url = cap.website_url.clone();
             existing.request_policy.plugin_model_endpoints = wire;
+            existing.request_policy.plugin_no_sampling = no_sampling;
             existing.request_policy.session_affinity_header = cap.session_affinity_header.clone();
             existing.request_policy.request_id_headers = cap.request_id_headers.clone();
             existing.native_plugin_id = Some(id.to_owned());
@@ -723,6 +811,7 @@ pub async fn sync_provider_plugin(id: &str) -> anyhow::Result<usize> {
             provider.api_path = cap.api_path.clone();
             provider.website_url = cap.website_url.clone();
             provider.request_policy.plugin_model_endpoints = wire;
+            provider.request_policy.plugin_no_sampling = no_sampling;
             provider.request_policy.session_affinity_header = cap.session_affinity_header.clone();
             provider.request_policy.request_id_headers = cap.request_id_headers.clone();
             provider.model_source = ProviderModelSource::Static;
@@ -770,14 +859,37 @@ pub async fn fetch_provider_quota_rows(
         loaded.manifest.schema_version == 1 || raw.get("windows").is_some(),
         "v2 quota response requires windows"
     );
-    let rows: Vec<QuotaWindowRow> = if let Some(inner) = raw.get("windows") {
-        serde_json::from_value(inner.clone()).context("parse provider.fetch_quota windows")?
-    } else {
-        serde_json::from_value(raw).context("parse provider.fetch_quota rows")?
-    };
+    let include_details = loaded.activation().is_ok_and(|a| a.api.minor >= 1);
+    let mut raw_rows = raw.get("windows").cloned().unwrap_or(raw);
+    if !include_details && let Some(rows) = raw_rows.as_array_mut() {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            for key in [
+                "kind",
+                "balance",
+                "credits",
+                "free",
+                "marker",
+                "outlasts",
+                "runs_out_at",
+                "runs_out",
+                "sessions",
+            ] {
+                row.remove(key);
+            }
+        }
+    }
+    let mut rows: Vec<QuotaWindowRow> =
+        serde_json::from_value(raw_rows).map_err(|_| anyhow!("invalid provider quota response"))?;
+    if loaded.manifest.schema_version == 2 {
+        for row in &mut rows {
+            if row.error.is_some() {
+                row.error = Some("Provider quota unavailable.".into());
+            }
+        }
+    }
     Ok(rows
         .into_iter()
-        .map(|row| quota_row_to_json(provider, row))
+        .map(|row| quota_row_to_json(provider, row, include_details))
         .collect())
 }
 
@@ -912,8 +1024,30 @@ pub async fn render_view_for(
     let loaded = load_plugin(&plugin_root, id)?;
     if loaded.manifest.schema_version == 2 {
         loaded.check_current(&plugin_root)?;
-        loaded.activation()?.permits("ui.view@1")?;
         let slot = slot.unwrap_or("plugin_detail");
+        let checkin =
+            if matches!(slot, "plugin_detail" | "quota_wall") && loaded.allows("auth.checkin@1") {
+                Some(plugin_host::account_checkins::status(
+                    &plugin_root,
+                    &loaded,
+                )?)
+            } else {
+                None
+            };
+        let checkin_block = checkin.as_ref().map(account_checkin_view);
+        let host_only = !loaded.allows("ui.view@1")
+            || !loaded.manifest.ui.slots.iter().any(|declared| {
+                matches!(
+                    (slot, declared),
+                    ("plugin_detail", crate::plugin::UiSlot::PluginDetail)
+                        | ("quota_wall", crate::plugin::UiSlot::QuotaWall)
+                )
+            });
+        if let Some(block) = checkin_block.as_ref().filter(|_| host_only) {
+            return Ok(serde_json::from_value(json!({"plugin_id":id,
+                "title":loaded.manifest.name,"blocks":[block]}))?);
+        }
+        loaded.activation()?.permits("ui.view@1")?;
         let slot_id = match slot {
             "plugin_detail" => crate::plugin::UiSlot::PluginDetail,
             "quota_wall" => crate::plugin::UiSlot::QuotaWall,
@@ -964,7 +1098,9 @@ pub async fn render_view_for(
         wire.as_object_mut()
             .context("invalid view")?
             .insert("plugin_id".into(), json!(id));
-        return serde_json::from_value(wire).context("invalid v2 view");
+        let mut view: UiView = serde_json::from_value(wire).context("invalid v2 view")?;
+        view.blocks.extend(checkin_block);
+        return Ok(view);
     }
     ensure!(
         !matches!(slot, Some("model_row" | "provider_badge")),
@@ -993,6 +1129,61 @@ pub async fn render_view_for(
             view.plugin_id = loaded.manifest.id;
             Ok(view)
         }
+    }
+}
+
+fn account_checkin_view(status: &Value) -> crate::plugin::UiBlock {
+    use crate::plugin::{UiBlock, UiKeyValue};
+    let mut items = vec![UiKeyValue {
+        key: "Automatic check-in".into(),
+        value: if status["auto_checkin"] == true {
+            "Enabled"
+        } else {
+            "Disabled"
+        }
+        .into(),
+    }];
+    if let Some(time) = status["schedule"]["time"].as_str()
+        && let Some(zone) = status["schedule"]["timezone"].as_str()
+    {
+        items.push(UiKeyValue {
+            key: "Scheduled time".into(),
+            value: format!("{time} {zone}"),
+        });
+    }
+    for account in status["accounts"].as_array().into_iter().flatten() {
+        let key = account["slot"].as_str().unwrap_or_default().to_owned();
+        let outcome = account["outcome"].as_str().unwrap_or("No result");
+        let state = if account["enabled"] == true {
+            outcome
+        } else {
+            "Disabled"
+        };
+        let details = [
+            account["day"]
+                .as_str()
+                .filter(|date| !date.is_empty())
+                .map(str::to_owned),
+            Some(state.to_owned()),
+            account["credit"]
+                .as_f64()
+                .map(|amount| format!("+{amount} credits")),
+            account["streak"]
+                .as_u64()
+                .map(|days| format!("{days} days")),
+        ];
+        items.push(UiKeyValue {
+            key,
+            value: details
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" / "),
+        });
+    }
+    UiBlock::KeyValues {
+        title: "Account check-in".into(),
+        items,
     }
 }
 
@@ -1186,27 +1377,70 @@ pub fn enabled_agent_plugins() -> anyhow::Result<Vec<LoadedPlugin>> {
 }
 
 pub fn find_agent_plugin(agent_id: &str) -> anyhow::Result<Option<LoadedPlugin>> {
-    Ok(enabled_agent_plugins()?.into_iter().find(|plugin| {
-        plugin
-            .manifest
-            .capabilities
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.id == agent_id)
-    }))
+    resolve_agent_plugin(agent_id, enabled_agent_plugins()?)
 }
 
 pub fn find_installed_agent_plugin(agent_id: &str) -> anyhow::Result<Option<LoadedPlugin>> {
     let plugin_root = root()?;
     let installed = load_installed_plugins(&plugin_root)?;
-    Ok(installed.into_iter().find(|plugin| {
-        plugin
-            .manifest
-            .capabilities
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.id == agent_id)
-    }))
+    resolve_agent_plugin(agent_id, installed)
+}
+
+fn resolve_agent_plugin(
+    agent_id: &str,
+    plugins: Vec<LoadedPlugin>,
+) -> anyhow::Result<Option<LoadedPlugin>> {
+    let mut alias = None;
+    let mut ambiguous = false;
+    for plugin in plugins {
+        let Some(agent) = plugin.manifest.capabilities.agent.as_ref() else {
+            continue;
+        };
+        if agent.id == agent_id {
+            return Ok(Some(plugin));
+        }
+        if agent.aliases.iter().any(|entry| entry == agent_id) {
+            ambiguous |= alias.replace(plugin).is_some();
+        }
+    }
+    ensure!(!ambiguous, "agent alias `{agent_id}` is ambiguous");
+    Ok(alias)
+}
+
+pub async fn plugin_agent_own_models(
+    plugin: &LoadedPlugin,
+    model: Option<&str>,
+) -> anyhow::Result<Vec<crate::plugin::manifest::AgentOwnModel>> {
+    let agent = plugin
+        .manifest
+        .capabilities
+        .agent
+        .as_ref()
+        .context("plugin does not declare an agent")?;
+    if plugin.manifest.schema_version != 2 || !plugin.allows("agent.own@1") {
+        return Ok(agent.own_models.clone());
+    }
+    let mut input = json!({"agent_id": agent.id, "model": model});
+    if agent.base.is_some() && plugin.allows("agent.base@1") {
+        let manifest = crate::clients::frameworks::plugin_agent::manifest_path(
+            &agent.id,
+            &plugin_agent_state_dir()?,
+        )?;
+        input["base"] =
+            crate::clients::frameworks::plugin_agent::base_projection(agent, &manifest)?;
+    }
+    let response = SHARED_SIDECAR_POOL
+        .call_plugin(&root()?, plugin, "agent.own", input)
+        .await?;
+    let models: Vec<crate::plugin::manifest::AgentOwnModel> = serde_json::from_value(
+        response
+            .get("models")
+            .cloned()
+            .context("agent.own returned no models field")?,
+    )
+    .context("parse agent.own models")?;
+    crate::plugin::manifest::validate_agent_own_models(&models)?;
+    Ok(models)
 }
 
 pub async fn render_plugin_agent_patches(
@@ -1229,11 +1463,17 @@ pub async fn render_plugin_agent_patches(
     let serialized_models: Vec<Value> = models
         .iter()
         .map(|model| {
-            let protocol = match model.protocol {
-                crate::provider::ProviderProtocol::OpenAiChat => "openai_chat",
-                crate::provider::ProviderProtocol::OpenAiResponses => "openai_responses",
-                crate::provider::ProviderProtocol::AnthropicMessages => "anthropic_messages",
-                crate::provider::ProviderProtocol::GoogleGemini => "google_gemini",
+            let (protocol, native_endpoints): (_, &[&str]) = match model.protocol {
+                crate::provider::ProviderProtocol::OpenAiChat => {
+                    ("openai_chat", &["/v1/chat/completions"])
+                }
+                crate::provider::ProviderProtocol::OpenAiResponses => {
+                    ("openai_responses", &["/v1/responses"])
+                }
+                crate::provider::ProviderProtocol::AnthropicMessages => {
+                    ("anthropic_messages", &["/v1/messages"])
+                }
+                crate::provider::ProviderProtocol::GoogleGemini => ("google_gemini", &[]),
             };
             json!({
                 "id": model.id,
@@ -1242,25 +1482,34 @@ pub async fn render_plugin_agent_patches(
                 "context_window": model.context_window,
                 "max_tokens": model.max_tokens,
                 "supports_image": model.supports_image,
+                "context": model.context_window,
+                "output": model.max_tokens,
+                "images": model.supports_image,
+                "native_endpoints": native_endpoints,
                 "efforts": model.efforts,
                 "default_effort": model.default_effort,
             })
         })
         .collect();
+    let mut input = json!({
+        "agent_id": agent.id,
+        "base_url": base,
+        "base_url_v1": format!("{base}/v1"),
+        "provider": crate::CODEX_MIXIN_PROVIDER,
+        "client_auth": cfg!(feature = "client-auth"),
+        "models": serialized_models,
+    });
+    if plugin.manifest.schema_version == 2 && agent.base.is_some() && plugin.allows("agent.base@1")
+    {
+        let manifest = crate::clients::frameworks::plugin_agent::manifest_path(
+            &agent.id,
+            &plugin_agent_state_dir()?,
+        )?;
+        input["base"] =
+            crate::clients::frameworks::plugin_agent::base_projection(agent, &manifest)?;
+    }
     let raw = SHARED_SIDECAR_POOL
-        .call_plugin(
-            &plugin_root,
-            plugin,
-            "agent.render_patches",
-            json!({
-                "agent_id": agent.id,
-                "base_url": base,
-                "base_url_v1": format!("{base}/v1"),
-                "provider": crate::CODEX_MIXIN_PROVIDER,
-                "client_auth": cfg!(feature = "client-auth"),
-                "models": serialized_models,
-            }),
-        )
+        .call_plugin(&plugin_root, plugin, "agent.render_patches", input)
         .await?;
     let rendered: crate::plugin::RenderedAgentPatches =
         serde_json::from_value(raw).context("parse agent.render_patches response")?;
@@ -1269,7 +1518,9 @@ pub async fn render_plugin_agent_patches(
         "agent.render_patches returned too many config files"
     );
     ensure!(
-        !rendered.files.is_empty() || !rendered.launch_env.is_empty(),
+        !rendered.files.is_empty()
+            || !rendered.launch_env.is_empty()
+            || !agent.launch_env.is_empty(),
         "agent.render_patches returned no config files or launch_env"
     );
     for file in &rendered.files {
@@ -1296,6 +1547,12 @@ fn ensure_agent_disconnected(agent_id: &str, action: &str, plugin_id: &str) -> a
         !manifest_path.exists(),
         "plugin agent `{agent_id}` is still connected; disconnect it before {action} plugin `{plugin_id}`"
     );
+    if action != "disabling" {
+        ensure!(
+            !crate::clients::frameworks::plugin_agent::has_library_items(&manifest_path)?,
+            "remove managed library items for agent `{agent_id}` before {action} plugin `{plugin_id}`"
+        );
+    }
     Ok(())
 }
 
@@ -1459,6 +1716,18 @@ fn run_declarative_action(
     }
 }
 
+/// Read the plugin's current account catalog without replacing the saved
+/// selection. Only declared typed fields are returned, never the raw payload.
+pub async fn plugin_models(id: &str) -> anyhow::Result<Vec<PluginModelEntry>> {
+    let path = root()?;
+    let plugin = load_plugin(&path, id)?;
+    ensure!(
+        plugin.record.enabled && plugin.manifest.capabilities.provider.is_some(),
+        "expected an enabled provider plugin"
+    );
+    fetch_plugin_models(&path, &plugin).await
+}
+
 async fn fetch_plugin_models(
     plugin_root: &Path,
     loaded: &LoadedPlugin,
@@ -1489,6 +1758,19 @@ async fn fetch_plugin_models(
     let models: Vec<PluginModelEntry> =
         serde_json::from_value(models).context("parse provider.list_models models")?;
     for m in &models {
+        ensure!(
+            !m.id.trim().is_empty() && !m.id.chars().any(char::is_control),
+            "invalid model id"
+        );
+        ensure!(
+            m.cost
+                .values()
+                .copied()
+                .chain(m.rate)
+                .chain(m.rate_was)
+                .all(|n| n.is_finite() && n >= 0.0),
+            "invalid model pricing"
+        );
         if let Some(w) = &m.wire {
             ensure!(
                 w.api_path.starts_with('/')
@@ -1507,6 +1789,18 @@ fn into_provider_model(entry: PluginModelEntry) -> ProviderModel {
         api_path: entry.wire.map(|w| w.api_path),
         id: entry.id,
         display_name: entry.display_name,
+        description: entry.description,
+        price_type: entry.price_type,
+        ratio: entry
+            .ratio
+            .or_else(|| entry.rate.map(|rate| format!("x{rate}")))
+            .or_else(|| (entry.free == Some(true)).then(|| "x0".into())),
+        supports_image: entry.supports_image.or_else(|| {
+            (!entry.inputs.is_empty()).then(|| entry.inputs.iter().any(|v| v == "image"))
+        }),
+        supports_function_tools: entry.supports_function_tools,
+        supports_tool_search: entry.supports_tool_search,
+        supports_web_search: entry.supports_web_search,
         context_window: entry.context_window,
         max_output_tokens: entry.max_output_tokens,
         supports_thinking: entry.supports_thinking,
@@ -1514,13 +1808,33 @@ fn into_provider_model(entry: PluginModelEntry) -> ProviderModel {
     }
 }
 
-fn quota_row_to_json(provider: &ProviderDefinition, row: QuotaWindowRow) -> Value {
+fn quota_row_to_json(
+    provider: &ProviderDefinition,
+    mut row: QuotaWindowRow,
+    include_details: bool,
+) -> Value {
+    if include_details {
+        let details = &mut row.details;
+        details.balance = details.balance.filter(|value| *value >= 0.0);
+        details.outlasts = details.outlasts.filter(|value| *value >= 0.0);
+        details.runs_out = details.runs_out.filter(|value| *value >= 0.0);
+        details.marker = details.marker.map(|value| value.clamp(0.0, 100.0));
+        if row.remaining.is_none() {
+            row.remaining = details.balance;
+        }
+    }
     let display = if row.label.trim().is_empty() {
         provider.display_name.clone()
     } else {
         format!("{} {}", provider.display_name, row.label)
     };
-    json!({
+    // A native plugin reports reset_at in Unix seconds. The desktop and
+    // panel share the same RFC 3339 dates as built-in provider quotas.
+    let reset_at = row
+        .reset_at
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let mut output = json!({
         "provider_id": provider.id,
         "provider_display_name": provider.display_name,
         "display_name": display,
@@ -1533,11 +1847,18 @@ fn quota_row_to_json(provider: &ProviderDefinition, row: QuotaWindowRow) -> Valu
         "used": row.used,
         "limit": row.limit,
         "remaining": row.remaining,
-        "reset_at": row.reset_at,
+        "reset_at": reset_at,
         "window_seconds": row.window_seconds,
         "error": row.error,
         "stale_at": Value::Null,
-    })
+    });
+    if include_details
+        && let Ok(Value::Object(details)) = serde_json::to_value(row.details)
+        && let Some(output) = output.as_object_mut()
+    {
+        output.extend(details);
+    }
+    output
 }
 
 fn validate_settings_patch(
@@ -1634,10 +1955,22 @@ fn summary_of(loaded: LoadedPlugin) -> InstalledPluginSummary {
         .unwrap_or_default();
     InstalledPluginSummary {
         unavailable_optional,
-        activation_stage: if loaded.record.enabled {
-            "active"
-        } else {
+        activation_stage: if !loaded.record.enabled {
             "disabled"
+        } else if loaded
+            .record
+            .activation
+            .as_ref()
+            .is_some_and(|a| a.accepted.contains("privacy.detect@1"))
+            && plugin_host::extensions::privacy_provider_scope(
+                &loaded.manifest,
+                &loaded.record.settings,
+            )
+            .is_ok_and(|scope| scope.is_empty())
+        {
+            "needs_configuration"
+        } else {
+            "active"
         }
         .into(),
         compatibility: if loaded.manifest.schema_version == 1 {

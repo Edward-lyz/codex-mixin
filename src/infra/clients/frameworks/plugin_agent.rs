@@ -35,6 +35,30 @@ pub fn manifest_path(id: &str, state: &Path) -> anyhow::Result<PathBuf> {
         .join(format!("{id}.json")))
 }
 
+pub fn has_library_items(manifest: &Path) -> anyhow::Result<bool> {
+    let directory = manifest.parent().context("agent journal has no parent")?;
+    let id = manifest
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .context("invalid agent journal path")?;
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let prefix = format!("{id}.library-");
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn status(cap: &AgentTemplateCapability, manifest: &Path) -> anyhow::Result<IntegrationStatus> {
     let free_owned: Vec<Vec<&str>> = cap
         .free_fields
@@ -129,15 +153,18 @@ pub fn install_rendered(
         cap.id
     );
     if manifest.exists() {
+        validate_journal_entries(manifest)?;
+        engine::finish_pending_refresh(manifest)?;
         let current = status(cap, manifest)?;
         ensure!(
             current.state == "managed",
             "integration requires attention; disconnect and reconnect {}",
             cap.id
         );
-        return Ok(());
     }
-    validate_agent_launch_env(&rendered.launch_env)?;
+    let mut launch_env = cap.launch_env.clone();
+    launch_env.extend(rendered.launch_env);
+    validate_agent_launch_env(&launch_env)?;
     let default_model = rendered
         .default_model
         .as_deref()
@@ -147,6 +174,17 @@ pub fn install_rendered(
         .iter()
         .find(|m| m.id == default_model)
         .map_or(models[0].name.as_str(), |m| m.name.as_str());
+    if cap.model.is_some()
+        || cap
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.model_flag.is_some())
+    {
+        ensure!(
+            models.iter().any(|model| model.id == default_model),
+            "plugin agent selected a model outside the gateway catalog"
+        );
+    }
     let ctx = TemplateContext {
         base,
         base_v1: format!("{base}/v1"),
@@ -159,12 +197,41 @@ pub fn install_rendered(
     };
 
     let mut patches = Vec::with_capacity(rendered.files.len() + 1);
+    if let Some(binding) = &cap.model {
+        let declared = cap
+            .files
+            .iter()
+            .find(|file| file.relative_path == binding.file)
+            .context("agent model config file is not declared")?;
+        ensure!(
+            rendered
+                .files
+                .iter()
+                .any(|file| file.relative_path == declared.relative_path
+                    && file.root == declared.root
+                    && file.root_env == declared.root_env
+                    && file.format == declared.format
+                    && file.fields.iter().any(|field| field.path == binding.path)
+                    && binding
+                        .effort_path
+                        .as_ref()
+                        .is_none_or(|path| file.fields.iter().any(|field| &field.path == path))),
+            "agent patches must include the declared model binding"
+        );
+    }
     for file in &rendered.files {
         let path = resolve_and_validate_target(file, manifest)?;
         let format = map_format(file.format);
         let mut fields = Vec::with_capacity(file.fields.len());
         for field in &file.fields {
-            let rendered_val = render_value(&field.value, &ctx);
+            let rendered_val = if let Some(binding) = &cap.model
+                && file.relative_path == binding.file
+                && field.path == binding.path
+            {
+                json!(format!("{}{default_model}", binding.prefix))
+            } else {
+                render_value(&field.value, &ctx)
+            };
             if file.format == AgentConfigFormat::Env {
                 let text = rendered_val
                     .as_str()
@@ -184,9 +251,14 @@ pub fn install_rendered(
             remove_fields: file.remove_fields.clone(),
         });
     }
-    if !rendered.launch_env.is_empty() {
+    if !launch_env.is_empty()
+        || cap
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.model_flag.is_some())
+    {
         let mut env_obj = Map::new();
-        for (name, raw) in &rendered.launch_env {
+        for (name, raw) in &launch_env {
             let rendered_val = render_string(raw, &ctx);
             ensure!(
                 !rendered_val.chars().any(char::is_control),
@@ -209,11 +281,22 @@ pub fn install_rendered(
         "plugin agent `{}` produced no configuration patches",
         cap.id
     );
-    engine::apply(manifest, patches)
+    if manifest.exists() {
+        let free = cap
+            .free_fields
+            .iter()
+            .map(|path| path.iter().map(String::as_str).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let refs = free.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        engine::refresh(manifest, patches, &refs)
+    } else {
+        engine::apply(manifest, patches)
+    }
 }
 
 pub fn remove(cap: &AgentTemplateCapability, manifest: &Path) -> anyhow::Result<()> {
     validate_journal_entries(manifest)?;
+    engine::finish_pending_refresh(manifest)?;
     let free_owned: Vec<Vec<&str>> = cap
         .free_fields
         .iter()
@@ -253,6 +336,313 @@ pub fn launch_environment(
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok((env_map, model))
+}
+
+/// A declared field can describe the primary config or a separate startup file.
+fn model_file<'a>(
+    cap: &'a AgentTemplateCapability,
+    manifest: &Path,
+) -> anyhow::Result<(
+    &'a crate::plugin::manifest::AgentModelBinding,
+    PathBuf,
+    engine::Format,
+)> {
+    let binding = cap
+        .model
+        .as_ref()
+        .context("plugin agent has no selectable config model")?;
+    let file = cap
+        .files
+        .iter()
+        .find(|file| file.relative_path == binding.file)
+        .context("agent model config file is not declared")?;
+    let target = resolve_and_validate_target(file, manifest)?;
+    Ok((binding, target, map_format(file.format)))
+}
+
+pub fn current_model(
+    cap: &AgentTemplateCapability,
+    manifest: &Path,
+) -> anyhow::Result<Option<String>> {
+    if cap.model.is_none() {
+        return Ok(None);
+    }
+    let (binding, target, format) = model_file(cap, manifest)?;
+    let config = engine::read_config(&target, format)?;
+    let value = binding
+        .path
+        .iter()
+        .try_fold(&config, |value, key| value.get(key))
+        .and_then(Value::as_str);
+    Ok(value.map(str::to_owned))
+}
+
+pub fn base_projection(cap: &AgentTemplateCapability, manifest: &Path) -> anyhow::Result<Value> {
+    let Some(base) = &cap.base else {
+        return Ok(json!({}));
+    };
+    let root = resolve_root(base.root, None)?;
+    let target =
+        validate_sanctioned_target_path(&root.join(&base.relative_path), Some(&root), manifest)?;
+    let config = engine::read_config(&target, map_format(base.format))
+        .map_err(|_| anyhow::anyhow!("cannot read the approved agent base configuration"))?;
+    let values: Map<String, Value> = base
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let value = field
+                .path
+                .iter()
+                .try_fold(&config, |value, key| value.get(key))?;
+            field
+                .values
+                .contains(value)
+                .then(|| (field.key.clone(), value.clone()))
+        })
+        .collect();
+    Ok(Value::Object(values))
+}
+
+/// Install or undo a user-selected Library item through the same local journal
+/// that protects agent configuration. Package code does not receive the item.
+pub fn library_item(
+    cap: &AgentTemplateCapability,
+    manifest: &Path,
+    kind: &str,
+    name: &str,
+    source: Option<&Path>,
+) -> anyhow::Result<()> {
+    validate_plugin_id(name)?;
+    let library = cap
+        .library
+        .as_ref()
+        .context("plugin agent does not declare a library")?;
+    let home = crate::platform::home_dir_required()?;
+    let relative = match kind {
+        "instructions" => library.instructions.as_deref(),
+        "mcp" => library.mcp.as_deref(),
+        "skill" => library.skills.as_deref(),
+        _ => None,
+    }
+    .context("plugin agent does not declare this library location")?;
+    let target = match kind {
+        "skill" => home.join(relative).join(name).join("SKILL.md"),
+        _ => home.join(relative),
+    };
+    let target = validate_sanctioned_target_path(&target, Some(&home), manifest)?;
+    let stem = manifest
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("invalid agent journal path")?;
+    let slot = if kind == "instructions" {
+        "instructions".to_owned()
+    } else {
+        format!("{kind}-{name}")
+    };
+    let journal = manifest.with_file_name(format!("{stem}.library-{slot}.json"));
+    ensure!(
+        !engine::entry_paths(manifest)?.contains(&target),
+        "library target is owned by the agent configuration journal"
+    );
+    if let Some(source) = source {
+        anyhow::ensure!(
+            !journal.exists(),
+            "remove the existing library entry before replacing it"
+        );
+        return install_library_file(
+            &journal,
+            &target,
+            kind,
+            name,
+            source,
+            library.mcp_format.as_deref(),
+        );
+    }
+    ensure!(
+        engine::entry_paths(&journal)?
+            .iter()
+            .all(|path| path == &target),
+        "library journal target changed"
+    );
+    engine::remove(&journal)
+}
+
+fn install_library_file(
+    journal: &Path,
+    target: &Path,
+    kind: &str,
+    name: &str,
+    source: &Path,
+    mcp_format: Option<&str>,
+) -> anyhow::Result<()> {
+    const MAX_LIBRARY_SOURCE: u64 = 256 * 1024;
+    use std::io::Read as _;
+    let source = std::path::absolute(source)?;
+    engine::validate_path(&source)?;
+    ensure!(
+        std::fs::metadata(&source)?.is_file(),
+        "library source must be a regular file"
+    );
+    let mut text = String::new();
+    std::fs::File::open(source)?
+        .take(MAX_LIBRARY_SOURCE + 1)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() as u64 <= MAX_LIBRARY_SOURCE,
+        "library source exceeds 256 KiB"
+    );
+    let (format, field, value) = match kind {
+        "instructions" => {
+            let previous = engine::read_config(target, engine::Format::Text)?;
+            let previous = previous.as_str().unwrap_or_default();
+            ensure!(
+                !previous.contains("<!-- codex-mixin library instructions -->"),
+                "agent instructions already contain a managed library section"
+            );
+            (
+                engine::Format::Text,
+                Vec::new(),
+                json!(format!(
+                    "{previous}\n<!-- codex-mixin library instructions -->\n{text}\n<!-- /codex-mixin library instructions -->\n"
+                )),
+            )
+        }
+        "skill" => {
+            ensure!(!target.exists(), "agent skill already exists");
+            (engine::Format::Text, Vec::new(), json!(text))
+        }
+        "mcp" => {
+            let (format, root) = match mcp_format {
+                Some("codex") => (engine::Format::Toml, "mcp_servers"),
+                Some("claude" | "antigravity" | "cline" | "copilot" | "gemini" | "cursor") => {
+                    (engine::Format::Json, "mcpServers")
+                }
+                Some("opencode") => (engine::Format::Json, "mcp"),
+                _ => anyhow::bail!("this agent MCP format requires a dedicated library adapter"),
+            };
+            let value: Value = serde_json::from_str(&text).context("parse library MCP entry")?;
+            ensure!(
+                value.is_object(),
+                "library MCP entry must be an object in the client's format"
+            );
+            let field = vec![root.to_owned(), name.to_owned()];
+            let existing = engine::read_config(target, format)?;
+            ensure!(
+                existing
+                    .get(root)
+                    .and_then(|entries| entries.get(name))
+                    .is_none(),
+                "an MCP server with this name already exists"
+            );
+            (format, field, value)
+        }
+        _ => anyhow::bail!("unknown agent library kind"),
+    };
+    engine::apply(
+        journal,
+        vec![engine::Patch {
+            path: target.to_owned(),
+            format,
+            fields: vec![(field, value)],
+            remove_fields: Vec::new(),
+        }],
+    )
+}
+
+pub fn select_gateway_model(
+    cap: &AgentTemplateCapability,
+    manifest: &Path,
+    model: &str,
+    effort: Option<&str>,
+) -> anyhow::Result<()> {
+    ensure!(
+        status(cap, manifest)?.state == "managed",
+        "connect {} before selecting a gateway model",
+        cap.id
+    );
+    let (binding, target, _) = model_file(cap, manifest)?;
+    let mut fields = vec![(
+        binding.path.as_slice(),
+        json!(format!("{}{model}", binding.prefix)),
+    )];
+    if let Some(effort) = effort {
+        let path = binding
+            .effort_path
+            .as_deref()
+            .context("plugin agent does not declare an effort field")?;
+        fields.push((path, json!(effort)));
+    }
+    engine::set_free_fields(manifest, &target, fields)
+}
+
+pub fn select_own_model(
+    cap: &AgentTemplateCapability,
+    manifest: &Path,
+    model: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        !manifest.exists(),
+        "disconnect {} before selecting a vendor-native model",
+        cap.id
+    );
+    let (binding, target, format) = model_file(cap, manifest)?;
+    engine::set_config_field(&target, format, &binding.path, json!(model))
+}
+
+pub fn launch_arguments(
+    cap: &AgentTemplateCapability,
+    manifest: &Path,
+    default_model: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let Some(launch) = &cap.launch else {
+        return Ok(Vec::new());
+    };
+    let journal_paths = engine::entry_paths(manifest)?;
+    let mut args = Vec::new();
+    for (flag, relative) in &launch.config_args {
+        let file = cap
+            .files
+            .iter()
+            .find(|file| &file.relative_path == relative)
+            .context("agent launch config file is not declared")?;
+        let path = resolve_and_validate_target(file, manifest)?;
+        ensure!(
+            journal_paths.contains(&path),
+            "agent launch config file is not managed"
+        );
+        args.push(flag.clone());
+        args.push(
+            path.to_str()
+                .context("agent config path cannot be represented as UTF-8")?
+                .to_owned(),
+        );
+    }
+    if let Some(flag) = &launch.model_flag {
+        let journal_model = if cap.model.is_some() {
+            let (binding, target, format) = model_file(cap, manifest)?;
+            ensure!(
+                journal_paths.contains(&target),
+                "agent model file is not managed"
+            );
+            let config = engine::read_config(&target, format)?;
+            binding
+                .path
+                .iter()
+                .try_fold(&config, |value, key| value.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            default_model.map(str::to_owned)
+        };
+        let model = journal_model.context("agent launch model is missing")?;
+        ensure!(
+            !model.starts_with('-') && !model.chars().any(char::is_control),
+            "invalid agent launch model"
+        );
+        args.push(flag.clone());
+        args.push(model);
+    }
+    Ok(args)
 }
 
 fn resolve_canonical_path(path: &Path) -> anyhow::Result<PathBuf> {

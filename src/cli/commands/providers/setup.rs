@@ -29,6 +29,13 @@ fn read_secret(prompt: &str) -> anyhow::Result<String> {
 }
 
 fn read_secret_line_no_echo() -> anyhow::Result<String> {
+    read_terminal_line(false, || false)
+}
+
+pub(in crate::cli) fn read_terminal_line(
+    echo: bool,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<String> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     use crossterm::terminal;
 
@@ -36,19 +43,26 @@ fn read_secret_line_no_echo() -> anyhow::Result<String> {
     let result = (|| -> anyhow::Result<String> {
         let mut value = String::new();
         loop {
+            anyhow::ensure!(!cancelled(), "terminal input cancelled");
+            if !event::poll(std::time::Duration::from_millis(100))? {
+                continue;
+            }
             if let Event::Key(key) = event::read().context("read secret key event")? {
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
                 match key.code {
                     KeyCode::Enter => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        anyhow::bail!("secret input cancelled")
+                    KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        anyhow::bail!("terminal input cancelled")
                     }
-                    KeyCode::Char(character) => value.push(character),
-                    KeyCode::Backspace => {
-                        value.pop();
+                    KeyCode::Char(character) => {
+                        value.push(character);
+                        if echo {
+                            eprint!("{character}");
+                        }
                     }
+                    KeyCode::Backspace if value.pop().is_some() && echo => eprint!("\x08 \x08"),
                     _ => {}
                 }
             }

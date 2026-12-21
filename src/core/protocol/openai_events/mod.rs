@@ -30,6 +30,10 @@ const MAX_REPORTED_MODEL_BYTES: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpstreamAttemptSnapshot {
     pub(crate) reported_model: Option<String>,
+    // The mapper can consume several upstream frames before yielding a
+    // downstream delta. Preserve the first identity for the delivery guard,
+    // independently of the final name used for passive telemetry.
+    first_model: Option<String>,
     pub(crate) usage: Option<(bool, bool)>,
 }
 
@@ -37,9 +41,34 @@ pub(crate) struct UpstreamAttemptSnapshot {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpstreamAttemptMetadata(
     std::sync::Arc<std::sync::Mutex<UpstreamAttemptSnapshot>>,
+    Option<std::sync::Arc<tokio::sync::Notify>>,
 );
 
 impl UpstreamAttemptMetadata {
+    pub(crate) fn guarded() -> Self {
+        Self(Default::default(), Some(Default::default()))
+    }
+
+    pub(crate) async fn first_model(&self) -> String {
+        loop {
+            if let Some(name) = self.snapshot().first_model {
+                return name;
+            }
+            if let Some(ready) = &self.1 {
+                ready.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub(crate) fn first_seen(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first_model
+            .clone()
+    }
     pub(crate) fn snapshot(&self) -> UpstreamAttemptSnapshot {
         self.0
             .lock()
@@ -56,6 +85,12 @@ impl UpstreamAttemptMetadata {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let model = bounded_reported_model(model);
+        if let (Some(ready), Some(name)) = (&self.1, model)
+            && metadata.first_model.is_none()
+        {
+            metadata.first_model = Some(name.to_owned());
+            ready.notify_one();
+        }
         if metadata.reported_model.as_deref() != model {
             metadata.reported_model = model.map(str::to_owned);
         }

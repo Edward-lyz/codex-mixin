@@ -48,6 +48,7 @@ base64 = "0.22"
 bzip2 = "0.6"
 bytes = "1.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 fs2 = "0.4"
@@ -72,7 +73,7 @@ tar = "0.4"
 tempfile = "3.23"
 thiserror = "2.0"
 zstd = "0.13"
-tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.48", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 tokio-tungstenite-proxy = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", features = ["proxy", "rustls-tls-webpki-roots"] }
 toml_edit = "0.22"

@@ -19,7 +19,6 @@ use crate::protocol::openai_events::{
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
 
-use super::cache_usage::usage_client;
 use super::responses::map_responses_with_timeout;
 use super::{ResponseStream, UpstreamRouting};
 
@@ -88,7 +87,7 @@ fn record_provider_stream_failure(
             catalog_slug,
             upstream_model_id,
             routing,
-            client: &usage_client(headers, &executor.config.gateway_client_keys),
+            client: &executor.usage_agent(headers),
             protocol,
             error: reason,
         });
@@ -126,6 +125,14 @@ pub(crate) async fn stream_provider_response(
     executor: &GatewayExecutor,
     request: ProviderResponseRequest<'_>,
 ) -> Result<ResponseStream, GatewayError> {
+    stream_provider_attempt(executor, request, None).await
+}
+
+pub(super) async fn stream_provider_attempt(
+    executor: &GatewayExecutor,
+    request: ProviderResponseRequest<'_>,
+    guard_metadata: Option<UpstreamAttemptMetadata>,
+) -> Result<ResponseStream, GatewayError> {
     let ProviderResponseRequest {
         body,
         catalog_slug,
@@ -148,6 +155,7 @@ pub(crate) async fn stream_provider_response(
     // Normalize only the outbound view; context replay must retain the input.
     let mut title_body = is_thread_title.then(|| body.clone());
     let body = title_body.as_mut().unwrap_or(body);
+    apply_sampling_policy(provider, upstream_model_id, body);
     let downstream_model = downstream_model.unwrap_or(catalog_slug);
     let web_search_enabled =
         !is_thread_title && executor.web_search_enabled_for_custom_request(body);
@@ -267,64 +275,7 @@ pub(crate) async fn stream_provider_response(
         restored.push((field, setting, previous, parent));
     }
     if is_thread_title {
-        let format = body
-            .pointer("/text/format")
-            .filter(|format| format.get("type").and_then(Value::as_str) == Some("json_schema"))
-            .cloned()
-            .unwrap_or_else(|| {
-                json!({
-                    "type":"json_schema", "name":"thread_title", "strict":true,
-                    "schema":{
-                        "type":"object",
-                        "properties":{
-                            "title":{"type":"string","minLength":1,"maxLength":60},
-                            "description":{"type":"string","minLength":1}
-                        },
-                        "required":["title","description"],
-                        "additionalProperties":false
-                    }
-                })
-            });
-        if body.get("text").is_none_or(Value::is_null) {
-            body["text"] = json!({});
-        }
-        body.get_mut("text")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| GatewayError::BadRequest("text must be an object".to_owned()))?
-            .insert("format".to_owned(), format.clone());
-        if let Some(Value::String(text)) = body.get("input") {
-            body["input"] = json!([{"type":"message","role":"user","content":text}]);
-        }
-        let input = body
-            .get_mut("input")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| {
-                GatewayError::BadRequest("input must be a string or array".to_owned())
-            })?;
-        for item in input.iter_mut() {
-            match item.get("type").and_then(Value::as_str) {
-                Some("additional_tools" | "tool_search_output") => item["tools"] = json!([]),
-                Some("configuration_update") => {
-                    item["text"]["format"] = format.clone();
-                }
-                _ => {}
-            }
-        }
-        // Keep this in the initial developer block: Anthropic conversion maps
-        // later developer messages to user content to preserve prefix caching.
-        let instruction_index = input
-            .iter()
-            .position(|item| {
-                matches!(
-                    item.get("role").and_then(Value::as_str),
-                    Some("user" | "assistant")
-                )
-            })
-            .unwrap_or(input.len());
-        input.insert(instruction_index, super::system_prompt::internal_message("developer", format!("For this metadata task, return ONLY a valid JSON object with exactly two string fields: title and description. Do not use Markdown, labels, or code fences. Do not call any tools. The request to write plain text applies to the field values, not the response format. Keep the title concise and comfortably within the schema's maxLength. Follow this JSON schema: {}", format["schema"])));
-        body["tools"] = json!([]);
-        body["tool_choice"] = json!("none");
-        body["parallel_tool_calls"] = json!(false);
+        prepare_title_body(body)?;
     }
     // Fold Mixin's own instructions in after every internal instruction above
     // has been marked, and before the protocol conversion.
@@ -341,9 +292,10 @@ pub(crate) async fn stream_provider_response(
         session_id,
         body,
         native_messages,
-    )?;
+    )
+    .await?;
     let native_messages = replay.as_ref().or(native_messages);
-    let attempt_metadata = executor.plugins.upstream_attempt_metadata();
+    let attempt_metadata = guard_metadata.or_else(|| executor.plugins.upstream_attempt_metadata());
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -398,12 +350,85 @@ pub(crate) async fn stream_provider_response(
     })
 }
 
+fn prepare_title_body(body: &mut Value) -> Result<(), GatewayError> {
+    let format = body
+        .pointer("/text/format")
+        .filter(|format| format.get("type").and_then(Value::as_str) == Some("json_schema"))
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({
+                "type":"json_schema", "name":"thread_title", "strict":true,
+                "schema":{
+                    "type":"object",
+                    "properties":{
+                        "title":{"type":"string","minLength":1,"maxLength":60},
+                        "description":{"type":"string","minLength":1}
+                    },
+                    "required":["title","description"],
+                    "additionalProperties":false
+                }
+            })
+        });
+    if body.get("text").is_none_or(Value::is_null) {
+        body["text"] = json!({});
+    }
+    body.get_mut("text")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| GatewayError::BadRequest("text must be an object".to_owned()))?
+        .insert("format".to_owned(), format.clone());
+    if let Some(Value::String(text)) = body.get("input") {
+        body["input"] = json!([{"type":"message","role":"user","content":text}]);
+    }
+    let input = body
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| GatewayError::BadRequest("input must be a string or array".to_owned()))?;
+    for item in input.iter_mut() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("additional_tools" | "tool_search_output") => item["tools"] = json!([]),
+            Some("configuration_update") => {
+                item["text"]["format"] = format.clone();
+            }
+            _ => {}
+        }
+    }
+    // Keep this in the initial developer block: Anthropic conversion maps
+    // later developer messages to user content to preserve prefix caching.
+    let instruction_index = input
+        .iter()
+        .position(|item| {
+            matches!(
+                item.get("role").and_then(Value::as_str),
+                Some("user" | "assistant")
+            )
+        })
+        .unwrap_or(input.len());
+    input.insert(instruction_index, super::system_prompt::internal_message("developer", format!("For this metadata task, return ONLY a valid JSON object with exactly two string fields: title and description. Do not use Markdown, labels, or code fences. Do not call any tools. The request to write plain text applies to the field values, not the response format. Keep the title concise and comfortably within the schema's maxLength. Follow this JSON schema: {}", format["schema"])));
+    body["tools"] = json!([]);
+    body["tool_choice"] = json!("none");
+    body["parallel_tool_calls"] = json!(false);
+    Ok(())
+}
+
+fn apply_sampling_policy(provider: &ProviderRuntime, model: &str, body: &mut Value) {
+    if provider
+        .definition()
+        .request_policy
+        .plugin_no_sampling
+        .contains(model)
+        && let Some(request) = body.as_object_mut()
+    {
+        request.remove("temperature");
+        request.remove("top_p");
+    }
+}
+
 type NativeReplay = (crate::anthropic::MessageRequest, Value);
 type ProtectedReplay = (
     Option<std::sync::Arc<crate::plugin::RedactionSession>>,
     Option<NativeReplay>,
 );
-fn protect_native_replay(
+async fn protect_native_replay(
     executor: &GatewayExecutor,
     provider: &str,
     model: &str,
@@ -417,19 +442,23 @@ fn protect_native_replay(
     {
         let mut typed = serde_json::to_value(native)?;
         let mut original = original.clone();
-        let session = executor.plugins.before_request_with_replay(
-            provider,
-            model,
-            session,
-            body,
-            &mut [&mut typed, &mut original],
-        )?;
+        let session = executor
+            .plugins
+            .before_request_with_replay(
+                provider,
+                model,
+                session,
+                body,
+                &mut [&mut typed, &mut original],
+            )
+            .await?;
         replay = Some((serde_json::from_value(typed)?, original));
         session
     } else {
         executor
             .plugins
-            .before_request(provider, model, session, body)?
+            .before_request(provider, model, session, body)
+            .await?
     };
     Ok((redaction, replay))
 }
@@ -626,7 +655,7 @@ async fn stream_anthropic_messages(
         catalog_slug,
         upstream_model_id,
         routing,
-        &usage_client(headers, &executor.config.gateway_client_keys),
+        &executor.usage_agent(headers),
         shape,
     );
     let upstream = observe_upstream_cache_usage(upstream, observation);
@@ -670,7 +699,7 @@ async fn stream_openai_chat(
         catalog_slug,
         upstream_model_id,
         routing,
-        &usage_client(headers, &executor.config.gateway_client_keys),
+        &executor.usage_agent(headers),
         CacheShape::from_openai_chat(&converted.request),
     );
     let upstream = executor
@@ -775,7 +804,7 @@ async fn stream_openai_responses(
         catalog_slug,
         upstream_model_id,
         routing,
-        &usage_client(headers, &executor.config.gateway_client_keys),
+        &executor.usage_agent(headers),
         CacheShape::from_openai_responses(body),
     );
     let request_body = std::mem::take(body);
@@ -1192,7 +1221,7 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
         catalog_slug,
         upstream_model_id,
         routing,
-        &usage_client(headers, &executor.config.gateway_client_keys),
+        &executor.usage_agent(headers),
         CacheShape::from_gemini(request.get("request").unwrap_or(&request)),
     );
     let upstream = if cli_transport {

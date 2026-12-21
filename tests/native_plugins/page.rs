@@ -20,6 +20,157 @@ for await(const line of readline.createInterface({input:process.stdin})) {
 }
 "#;
 
+#[tokio::test]
+async fn page_window_parts_keep_panels_assets_replacements_and_service_scoped() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut main = page_manifest(PAGE_ID);
+    main["optional"] = json!(["ui.page.replace@1", "ui.page.service@1"]);
+    main["ui"]["page"]["replaces"] = json!("usage");
+    main["ui"]["page"]["page_actions"] =
+        json!([{"id":"open-usage", "menu":"agent", "title":"Open usage"}]);
+    main["ui"]["page"]["service"] = json!({"methods":["echo"]});
+    let source = write_fixture(root, "main", &main);
+    fs::write(source.join("main.mjs"), r#"
+import readline from 'node:readline';
+for await(const line of readline.createInterface({input:process.stdin})) {
+  const {id,method,params:p}=JSON.parse(line);
+  let result;
+  if(method==="plugin.handshake") result={api:p.api,accepted:p.offered,implemented_methods:["page.service"]};
+  else if(method==="page.service" && p.input.method==="echo" && !p.credentials) result=p.input.params;
+  else throw new Error("unexpected page service method");
+  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+}
+"#).unwrap();
+    let installed = install_page(
+        root,
+        &source,
+        &["ui.page@1", "ui.page.replace@1", "ui.page.service@1"],
+    )
+    .await;
+    let revision = revision_of(&installed["activation"]);
+    let mut panel = page_manifest("panel-plugin");
+    panel["ui"] = json!({"panels": [{"id":"agent-card", "slot":"agents", "title":"Agent card", "html":"page/index.html","assets":["page/panel.json"]}]});
+    let panel_source = write_fixture(root, "panel", &panel);
+    fs::write(panel_source.join("page/panel.json"), b"{}").unwrap();
+    let installed = install_page(
+        root,
+        &panel_source,
+        &["ui.page@1", "host.read.usage_summary@1"],
+    )
+    .await;
+    let panel_revision = revision_of(&installed["activation"]);
+    let list = run_cli_json(root, &["plugin", "page-list", "--json"], &[]).await;
+    assert_eq!(list["pages"][0]["replaces"], "usage");
+    assert_eq!(list["pages"][0]["actions"][0]["id"], "open-usage");
+    assert_eq!(list["panels"][0]["slot"], "agents");
+    let doc = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "page-panel",
+            "panel-plugin",
+            "--panel",
+            "agent-card",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(doc["title"], "Agent card");
+    assert!(doc.get("service").is_none());
+    let asset = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "page-asset",
+            "panel-plugin",
+            "--panel",
+            "agent-card",
+            "--revision",
+            &panel_revision,
+            "--path",
+            "page/panel.json",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(asset["base64"], "e30=");
+    let allowed = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "page-service",
+            PAGE_ID,
+            "--revision",
+            &revision,
+            "--method",
+            "echo",
+            "--params-json",
+            r#"{"sample":1}"#,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(allowed, json!({"sample":1}));
+    rejected(
+        root,
+        &[
+            "plugin",
+            "page-service",
+            PAGE_ID,
+            "--revision",
+            &revision,
+            "--method",
+            "other",
+            "--json",
+        ],
+        "method is not declared",
+    )
+    .await;
+    run_cli_json(root, &["plugin", "disable", PAGE_ID, "--json"], &[]).await;
+    rejected(
+        root,
+        &[
+            "plugin",
+            "page-service",
+            PAGE_ID,
+            "--revision",
+            &revision,
+            "--method",
+            "echo",
+            "--json",
+        ],
+        "stale_revision",
+    )
+    .await;
+    let stale = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "plugin",
+            "page-service",
+            PAGE_ID,
+            "--revision",
+            &revision,
+            "--method",
+            "echo",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!stale.status.success());
+    let stderr = String::from_utf8(stale.stderr).unwrap();
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "stale_revision");
+    let list = run_cli_json(root, &["plugin", "page-list", "--json"], &[]).await;
+    assert_eq!(list["pages"], json!([]));
+    assert_eq!(list["panels"].as_array().unwrap().len(), 1);
+}
+
 async fn rejected(root: &Path, args: &[&str], expected: &str) {
     let out = common::tokio_cli(root)
         .arg("--no-tui")
@@ -393,6 +544,185 @@ async fn page_read_usage_summary_and_revision_guards() {
         "stale_activation",
     )
     .await;
+}
+
+#[tokio::test]
+async fn page_bridge_reads_calendar_providers_current_options_and_declared_asset() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut manifest = page_manifest(PAGE_ID);
+    manifest["optional"] = json!(["host.read.providers_list@1", "host.read.usage_day@1"]);
+    manifest["ui"]["page"]["assets"] = json!(["page/extra.json"]);
+    let source = write_fixture(root, "src", &manifest);
+    fs::write(source.join("page/extra.json"), b"{}").unwrap();
+    let installed = install_page(
+        root,
+        &source,
+        &[
+            "ui.page@1",
+            "host.read.providers_list@1",
+            "host.read.usage_day@1",
+        ],
+    )
+    .await;
+    let revision = revision_of(&installed["activation"]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let today = (now.as_secs() / 86_400) as i64;
+    let mut config = codex_mixin::config::StoredGatewayConfig::default();
+    config
+        .providers
+        .push(codex_mixin::provider::ProviderPreset::DeepSeek.create("p1", "fixture-secret"));
+    codex_mixin::config::save_stored_config_to_path(&root.join("config.json"), &config).unwrap();
+    let ledger = rusqlite::Connection::open(root.join("usage.sqlite3")).unwrap();
+    ledger.execute_batch("CREATE TABLE token_usage_daily (day INTEGER, provider_id TEXT, model_id TEXT, request_count INTEGER, input_tokens INTEGER, output_tokens INTEGER)").unwrap();
+    ledger
+        .execute(
+            "INSERT INTO token_usage_daily VALUES (?1, 'p1', 'demo', 2, 60, 15)",
+            [today],
+        )
+        .unwrap();
+    ledger
+        .execute_batch(
+            "CREATE TABLE token_usage_turns (
+        id INTEGER PRIMARY KEY, at_ms INTEGER, session TEXT, provider_id TEXT,
+        upstream_model_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+        cache_read_tokens INTEGER, cache_creation_tokens INTEGER, reasoning_tokens INTEGER,
+        client TEXT, error TEXT
+    )",
+        )
+        .unwrap();
+    let at_ms = today * 86_400_000;
+    ledger.execute("INSERT INTO token_usage_turns VALUES (
+        1, ?1, 'fixture-private-session', 'p1', 'demo', 30, 10, 0, 0, 4, 'codex', 'fixture-private-error'
+    )", [at_ms]).unwrap();
+    drop(ledger);
+
+    let read = |name, params| {
+        [
+            "plugin",
+            "page-read",
+            PAGE_ID,
+            "--revision",
+            revision.as_str(),
+            "--name",
+            name,
+            "--params-json",
+            params,
+            "--json",
+        ]
+    };
+    let day = run_cli_json(
+        root,
+        &read("usage:day", r#"{"from":"all","tz":"UTC"}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(day["calls"], 2);
+    assert_eq!(day["agents"][0]["models"][0]["model"], "demo");
+    assert_eq!(day["days"][0]["tokens"], 75);
+    assert_eq!(day["retainedTurnsOnly"], false);
+    assert!(
+        day["icons"]["deepseek"]["src"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,")
+    );
+    let cny = run_cli_json(
+        root,
+        &read("usage:day", r#"{"currency":"CNY","rate":7.2}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(cny["currency"], "CNY");
+    assert_eq!(cny["rate"], 7.2);
+    let date = chrono::DateTime::from_timestamp_millis(at_ms)
+        .unwrap()
+        .date_naive()
+        .to_string();
+    let local_params = json!({"tz": "Asia/Shanghai", "date": date}).to_string();
+    let local = run_cli_json(root, &read("usage:day", &local_params), &[]).await;
+    assert_eq!(local["zone"], "Asia/Shanghai");
+    assert_eq!(local["retainedTurnsOnly"], true);
+    assert_eq!(local["agents"][0]["id"], "codex");
+    assert_eq!(local["input"], 30);
+    assert!(!local.to_string().contains("fixture-private"));
+    rejected(
+        root,
+        &read("usage:day", r#"{"date":"2099-01-01"}"#),
+        "after today",
+    )
+    .await;
+    rejected(
+        root,
+        &read("usage:day", r#"{"tz":"Mars/Olympus"}"#),
+        "IANA time zone",
+    )
+    .await;
+    let providers = run_cli_json(root, &read("providers:list", "{}"), &[]).await;
+    assert!(!providers.to_string().contains("fixture-secret"));
+    let p1 = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "p1")
+        .unwrap();
+    assert!(
+        p1["icon"]["src"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,")
+    );
+    for provider in providers.as_array().unwrap() {
+        assert!(
+            provider
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| matches!(key.as_str(), "id" | "name" | "icon"))
+        );
+        assert!(provider["id"].is_string());
+        assert!(provider["name"].is_string());
+    }
+
+    let options = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "page-options",
+            PAGE_ID,
+            "--revision",
+            &revision,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(options["label"], "hello");
+    assert!(options.get("token").is_none());
+    let asset = |path| {
+        [
+            "plugin",
+            "page-asset",
+            PAGE_ID,
+            "--revision",
+            revision.as_str(),
+            "--path",
+            path,
+            "--json",
+        ]
+    };
+    assert_eq!(
+        run_cli_json(root, &asset("page/extra.json"), &[]).await,
+        json!({"type":"application/json","base64":"e30="})
+    );
+    rejected(root, &asset("page/style.css"), "asset is not declared").await;
+    rejected(root, &asset("../extra.json"), "must not escape").await;
+
+    run_cli_json(root, &["plugin", "disable", PAGE_ID, "--json"], &[]).await;
+    rejected(root, &read("usage:day", "{}"), "stale_revision").await;
+    rejected(root, &asset("page/extra.json"), "stale_revision").await;
 }
 
 #[tokio::test]

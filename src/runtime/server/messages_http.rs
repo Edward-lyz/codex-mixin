@@ -32,7 +32,7 @@ pub(super) async fn messages_body(
         .to_owned();
     let requested_model = requested_model.as_str();
     let stream_requested = body_stream_requested(&body);
-    let state = state.with_downstream_streaming(stream_requested);
+    let state = state.with_downstream(ClientProtocol::Anthropic, stream_requested);
     let route = state.gateway.resolve_model_route(requested_model).await?;
     if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;

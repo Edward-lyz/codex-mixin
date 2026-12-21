@@ -3,10 +3,11 @@ use super::*;
 
 pub(super) async fn responses(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Body,
+    request: axum::extract::Request,
 ) -> Result<Response, GatewayError> {
-    check_gateway_auth(&state, &headers).await?;
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    check_gateway_auth(&state, headers).await?;
     let mut body = super::request_body::parse_json(body).await?;
     let requested_model = body
         .get("model")
@@ -15,12 +16,15 @@ pub(super) async fn responses(
         .to_owned();
     let route = state
         .gateway
-        .resolve_responses_route(&requested_model, &headers, &body)
+        .resolve_responses_route(&requested_model, headers, &body)
         .await?;
     log_responses_route(&requested_model, &route);
+    if crate::gateway::web_rounds::requested(&body) {
+        return stream_system_web(&state, &parts, body, route, requested_model).await;
+    }
     if super::compact::is_v2_compaction_request(&body) {
         if let Some(response) =
-            super::compact::context_checkpoint_response(&state, &headers, &mut body).await?
+            super::compact::context_checkpoint_response(&state, headers, &mut body).await?
         {
             return Ok(response);
         }
@@ -32,11 +36,58 @@ pub(super) async fn responses(
         && !state.gateway.plan_required(&body, &route)
     {
         let (body, _) = crate::images::normalize_provider_images_blocking(body).await?;
-        return forward_official_responses(&state, endpoint, upstream_model_id, &headers, body)
+        return forward_official_responses(&state, endpoint, upstream_model_id, headers, body)
             .await;
     }
-    let stream = stream_custom_responses(&state, &headers, body, route).await?;
+    // A negotiated response hook needs a canonical event stream even when
+    // the caller requested a single JSON document. Keep the normal fast path.
+    if (body["stream"] == false || body["stream"].is_null())
+        && state.gateway.plugins.has_gateway_hooks()
+    {
+        body["stream"] = Value::Bool(true);
+        let state = state.with_downstream(ClientProtocol::Responses, false);
+        let stream = stream_custom_responses(&state, headers, body, route).await?;
+        return Ok(Json(
+            crate::gateway::collect_response_stream(stream)
+                .await?
+                .response,
+        )
+        .into_response());
+    }
+    let stream = stream_custom_responses(&state, headers, body, route).await?;
     sse_response(stream)
+}
+
+async fn stream_system_web(
+    state: &AppState,
+    parts: &axum::http::request::Parts,
+    mut body: Value,
+    route: ResolvedModelRoute,
+    model: String,
+) -> Result<Response, GatewayError> {
+    let tools = super::plugin_mcp::model_web_tools(state, parts).await?;
+    let Ok(permit) = state.plugin_mcp_permits.clone().try_acquire_owned() else {
+        return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
+    };
+    let streaming = body["stream"] == true;
+    let state = state
+        .clone()
+        .with_downstream(ClientProtocol::Responses, streaming);
+    body["stream"] = Value::Bool(true);
+    let routing = crate::gateway::stable_session_routing(&parts.headers, &body)?;
+    let plan = RequestPlan::from_route(route, body, routing, Some(model))?;
+    let stream =
+        crate::gateway::web_rounds::stream(&state.gateway, plan, &parts.headers, tools, permit)
+            .await?;
+    if streaming {
+        return sse_response(stream);
+    }
+    Ok(Json(
+        crate::gateway::collect_response_stream(stream)
+            .await?
+            .response,
+    )
+    .into_response())
 }
 
 fn log_responses_route(requested_model: &str, route: &ResolvedModelRoute) {

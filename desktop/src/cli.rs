@@ -4,12 +4,13 @@
 
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use smol::io::{AsyncRead, AsyncReadExt as _};
+use smol::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 use smol::{Timer, future, process};
 
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
@@ -69,6 +70,13 @@ pub struct Cli {
     executable: PathBuf,
     /// Changes run one at a time; read-only queries never wait behind them.
     change_gate: Mutex<()>,
+    panel: Mutex<Option<BrowserPanel>>,
+    panel_closing: AtomicBool,
+}
+
+struct BrowserPanel {
+    child: process::Child,
+    url: String,
 }
 
 impl Cli {
@@ -107,6 +115,88 @@ impl Cli {
         Self {
             executable,
             change_gate: Mutex::new(()),
+            panel: Mutex::new(None),
+            panel_closing: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts a loopback panel and keeps its child alive for the desktop session.
+    pub fn plugin_page_url(&self, id: &str) -> CliResult<String> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Err(CliError::new("invalid plugin id"));
+        }
+        let mut panel = self
+            .panel
+            .lock()
+            .map_err(|_| CliError::new("panel lock unavailable"))?;
+        if self.panel_closing.load(Ordering::Acquire) {
+            return Err(CliError::new("panel is shutting down"));
+        }
+        if let Some(existing) = panel.as_mut()
+            && matches!(existing.child.try_status(), Ok(None))
+        {
+            return Ok(format!("{}&plugin-page={id}", existing.url));
+        }
+        let mut command = Command::new(&self.executable);
+        command.args(["--json-errors", "panel", "--bind", "127.0.0.1:0", "--json"]);
+        hide_console_window(&mut command);
+        let mut child = process::Command::from(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| CliError::new(error.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CliError::new("missing panel startup output"))?;
+        let url = smol::block_on(future::race(
+            async move {
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|error| CliError::new(error.to_string()))?;
+                let record: Value = serde_json::from_str(&line)
+                    .map_err(|_| CliError::new("invalid panel startup record"))?;
+                if let Some(urls) = record["urls"].as_array() {
+                    for url in urls.iter().filter_map(Value::as_str) {
+                        if let Some(url) = url.strip_prefix("http://127.0.0.1:")
+                            && let Some((port, token)) = url.split_once("/#home&token=")
+                            && port.parse::<u16>().is_ok_and(|port| port != 0)
+                            && token.len() == 64
+                            && token.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Ok(format!("http://127.0.0.1:{port}/#plugins&token={token}"));
+                        }
+                    }
+                }
+                Err(CliError::new("panel did not provide a loopback access URL"))
+            },
+            async {
+                Timer::after(Duration::from_secs(10)).await;
+                Err(CliError::new("timed out starting the plugin page panel"))
+            },
+        ))?;
+        let target = format!("{url}&plugin-page={id}");
+        *panel = Some(BrowserPanel { child, url });
+        if self.panel_closing.load(Ordering::Acquire) {
+            panel.take();
+            return Err(CliError::new("panel is shutting down"));
+        }
+        Ok(target)
+    }
+
+    pub fn close_browser_panel(&self) {
+        self.panel_closing.store(true, Ordering::Release);
+        if let Ok(mut panel) = self.panel.try_lock() {
+            panel.take();
         }
     }
 

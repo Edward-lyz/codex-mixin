@@ -222,42 +222,59 @@ async fn execute_challenge(
         url.set_path(&next_path);
     }
     let mut body = build_probe_body(endpoint.protocol, model_id, challenge, max_tokens);
-    let (url, custom_headers) =
-        match prepare_probe_auth(plugin_root, provider, model_id, url, &mut body).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return failed_observation(&challenge.id, started, None, error.to_string());
-            }
-        };
-
-    let mut request = client.post(url).json(&body);
-    request = match custom_headers {
-        Some(headers) => request.headers(headers),
-        None => provider.apply_auth_for_protocol(request, endpoint.protocol),
-    };
-    let response = match request.send().await {
-        Ok(resp) => resp,
-        Err(error) => return failed_observation(&challenge.id, started, None, error.to_string()),
+    let response = match send_probe(
+        plugin_root,
+        client,
+        provider,
+        model_id,
+        url,
+        &mut body,
+        endpoint.protocol,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return failed_observation(
+                &challenge.id,
+                started,
+                None,
+                "provider probe request failed".into(),
+            );
+        }
     };
     let status = response.status().as_u16();
     let ttft_ms = started.elapsed().as_millis() as u64;
-    let raw_bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return failed_observation(&challenge.id, started, Some(status), error.to_string());
-        }
-    };
-    let total_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
-        let preview = String::from_utf8_lossy(&raw_bytes);
-        let snippet: String = preview.chars().take(240).collect();
+        // The prober and the provider can be different plugins. A vendor's
+        // raw diagnostic can contain private headers, account ids or URLs.
         return failed_observation(
             &challenge.id,
             started,
             Some(status),
-            format!("HTTP {status}: {snippet}"),
+            format!("HTTP {status}"),
         );
     }
+    // Leave room for five challenge observations in one 4 MiB sidecar frame.
+    const MAX_PROBE_BYTES: usize = 512 * 1024;
+    let raw_bytes = match crate::plugin_host::market::read_bounded_response(
+        response,
+        MAX_PROBE_BYTES,
+        "plugin probe",
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return failed_observation(
+                &challenge.id,
+                started,
+                Some(status),
+                "invalid probe body".into(),
+            );
+        }
+    };
+    let total_ms = started.elapsed().as_millis() as u64;
     let parsed: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(val) => val,
         Err(error) => {
@@ -274,15 +291,20 @@ async fn execute_challenge(
     )
 }
 
-async fn prepare_probe_auth(
+async fn send_probe(
     plugin_root: &std::path::Path,
+    client: &reqwest::Client,
     provider: &ProviderRuntime,
     model_id: &str,
     default_url: reqwest::Url,
     body: &mut Value,
-) -> anyhow::Result<(reqwest::Url, Option<reqwest::header::HeaderMap>)> {
+    protocol: ProviderProtocol,
+) -> anyhow::Result<reqwest::Response> {
     if !is_native_plugin_provider(provider.definition()) {
-        return Ok((default_url, None));
+        return Ok(provider
+            .apply_auth_for_protocol(client.post(default_url).json(body), protocol)
+            .send()
+            .await?);
     }
     let plugin_id = provider
         .definition()
@@ -294,7 +316,17 @@ async fn prepare_probe_auth(
         && plugin.activation().is_ok_and(|a| a.api.minor >= 1)
         && plugin.manifest.capabilities.provider.is_none()
     {
-        return Ok((default_url, None));
+        return Ok(provider
+            .apply_auth_for_protocol(client.post(default_url).json(body), protocol)
+            .send()
+            .await?);
+    }
+    ensure!(plugin.record.enabled, "provider plugin is disabled");
+    if plugin.manifest.schema_version == 2 && plugin.allows("provider.fetch@1") {
+        return SHARED_SIDECAR_POOL.provider_fetch(plugin_root,&plugin,crate::plugin_host::sidecar::FetchRequest{
+            url:&default_url,model:model_id,body,timeout:PROBE_HTTP_TIMEOUT,idle:false,account:None,
+            context:json!({"kind":"probe","agent":"mixin","has_fallback":false,"request_id":uuid::Uuid::new_v4().to_string()})
+        }).await;
     }
     let raw = SHARED_SIDECAR_POOL
         .call_plugin(
@@ -322,7 +354,7 @@ async fn prepare_probe_auth(
                 .has_required_policy(provider.id()))
         },
     )?;
-    Ok((url, Some(headers)))
+    Ok(client.post(url).headers(headers).json(body).send().await?)
 }
 
 fn build_probe_body(

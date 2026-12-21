@@ -27,6 +27,103 @@ use crate::protocol::sse::{SseDecoder, encode_event, event_contains_response_met
 /// How long a non-final model may take to produce its first output.
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(30);
 
+// Retain only the pre-delivery prefix. Bound both storage and the number of
+// allocations (a peer can split a frame into many tiny chunks).
+const MAX_PREFIX_BYTES: usize = 1024 * 1024;
+const MAX_PREFIX_CHUNKS: usize = 1024;
+
+pub(super) fn enforce_privacy_scope(
+    executor: &GatewayExecutor,
+    source: &str,
+    route: &FailoverRoute,
+    slots: &mut Vec<usize>,
+) -> Result<(), GatewayError> {
+    if !executor.plugins.uses_privacy_model(source) {
+        return Ok(());
+    }
+    // A failover starts from the original body. Require every detector
+    // that protects the primary to protect the fallback as well.
+    slots.retain(|&slot| {
+        slot == 0
+            || matches!(
+                executor.resolve_model_reference(&route.fallbacks[slot - 1]),
+                Ok(ResolvedModelRoute::Provider { provider_id, .. })
+                    if executor.plugins.permits_privacy_failover(source, &provider_id)
+            )
+    });
+    if slots.is_empty() {
+        return Err(GatewayError::Forbidden(
+            "no failover target satisfies the privacy policy".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Wait for the upstream identity, never a mapped client alias. The first
+/// visible output, tool item or terminal event closes the decision window.
+/// The hook receives null when no identity was reported before that point.
+pub(super) async fn inspect_prefix(
+    mut stream: ResponseStream,
+    metadata: Option<&crate::protocol::openai_events::UpstreamAttemptMetadata>,
+) -> Result<(ResponseStream, Option<String>), GatewayError> {
+    let mut seen = Vec::new();
+    let mut size = 0_usize;
+    let wait = async {
+        let mut decoder = SseDecoder::default();
+        loop {
+            let next = if let Some(metadata) = metadata {
+                tokio::select! {
+                    biased;
+                    name=metadata.first_model()=>return Ok(Some(name)),
+                    next=stream.next()=>next,
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(Ok(chunk)) = next else {
+                return Ok(None);
+            };
+            if let Some(reported) = metadata
+                .and_then(crate::protocol::openai_events::UpstreamAttemptMetadata::first_seen)
+            {
+                seen.push(chunk);
+                return Ok(Some(reported));
+            }
+            size = size.saturating_add(chunk.len());
+            if size > MAX_PREFIX_BYTES || seen.len() >= MAX_PREFIX_CHUNKS {
+                return Err(GatewayError::Upstream(
+                    "response prefix exceeds guard limit".into(),
+                ));
+            }
+            seen.push(chunk.clone());
+            for event in decoder.push(&chunk) {
+                let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                    continue;
+                };
+                if metadata.is_none()
+                    && let Some(name) = value
+                        .pointer("/response/model")
+                        .and_then(Value::as_str)
+                        .and_then(crate::protocol::openai_events::bounded_reported_model)
+                {
+                    return Ok(Some(name.to_owned()));
+                }
+                if !matches!(
+                    value["type"].as_str(),
+                    Some("response.created" | "response.in_progress" | "response.queued")
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    let reported = tokio::time::timeout(FIRST_OUTPUT_TIMEOUT, wait)
+        .await
+        .map_err(|_| GatewayError::Upstream("response guard prefix timed out".into()))??;
+    let replay = futures_util::stream::iter(seen.into_iter().map(Ok::<Bytes, Infallible>));
+    Ok((replay.chain(stream).boxed(), reported))
+}
+
 const STATUS_ITEM_ID: &str = "failover_status";
 
 const INITIAL_WINDOW: Duration = Duration::from_secs(30);
@@ -280,6 +377,7 @@ pub(super) async fn settle(
 /// then replay the buffered bytes ahead of the rest of the stream.
 async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, GatewayError> {
     let mut seen: Vec<Bytes> = Vec::new();
+    let mut size = 0_usize;
     let wait = async {
         let mut decoder = SseDecoder::default();
         while let Some(item) = stream.next().await {
@@ -287,6 +385,12 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
                 Ok(chunk) => chunk,
                 Err(never) => match never {},
             };
+            size = size.saturating_add(chunk.len());
+            if size > MAX_PREFIX_BYTES || seen.len() >= MAX_PREFIX_CHUNKS {
+                return Err(GatewayError::Upstream(
+                    "response prefix exceeds failover limit".into(),
+                ));
+            }
             let events = decoder.push(&chunk);
             seen.push(chunk);
             for event in events {

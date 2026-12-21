@@ -1,18 +1,34 @@
+#[path = "native_plugins/account_pool.rs"]
+mod account_pool;
 #[path = "native_plugins/account_projection.rs"]
 mod account_projection;
+#[path = "native_plugins/agent.rs"]
+mod agent;
 #[path = "native_plugins/auth_transactions.rs"]
 mod auth_transactions;
+#[path = "native_plugins/checkin.rs"]
+mod checkin;
 mod common;
+#[path = "native_plugins/fetch.rs"]
+mod fetch;
+#[path = "native_plugins/interactive_auth.rs"]
+mod interactive_auth;
 #[path = "native_plugins/page.rs"]
 mod page;
 #[path = "native_plugins/plan.rs"]
 mod plan;
+#[path = "native_plugins/privacy.rs"]
+mod privacy;
 #[path = "native_plugins/reports.rs"]
 mod reports;
 #[path = "native_plugins/request_hook.rs"]
 mod request_hook;
 #[path = "native_plugins/selected_credential.rs"]
 mod selected_credential;
+#[path = "native_plugins/toasts.rs"]
+mod toasts;
+#[path = "native_plugins/tools.rs"]
+mod tools;
 #[path = "native_plugins/v2.rs"]
 mod v2;
 
@@ -1507,6 +1523,15 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
                 "id": "custom-agent",
                 "name": "Custom Agent",
                 "detect_binaries": ["nonexistent-custom-agent-bin"],
+                "detect_home_bin": "bin",
+                "aliases": ["my-custom-agent"],
+                "user_agents": ["custom-agent-cli"],
+                "icon": "codex",
+                "notice": "Restart Custom Agent to apply the model.",
+                "model": {"file": ".custom-agent/config.json", "path": ["selected_model"], "prefix": "openai/"},
+                "own_models": [{"value": "vendor-demo", "model": "Vendor demo", "direct": "OpenAI"}],
+                "library": {"instructions": ".custom-agent/AGENTS.md", "skills": ".custom-agent/skills"},
+                "launch": {"model_flag": "--model", "config_args": {"--settings": ".custom-agent/config.json"}, "plain": ["login"]},
                 "free_fields": [["selected_model"]],
                 "launch_env": {
                     "CUSTOM_AGENT_BASE_URL": "{{base_url_v1}}",
@@ -1605,6 +1630,151 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
         .find(|item| item["id"] == "custom-agent")
         .unwrap();
     assert_eq!(found_managed["integration"]["state"], "managed");
+    assert_eq!(found_managed["aliases"], json!(["my-custom-agent"]));
+    assert_eq!(found_managed["icon"], "codex");
+    assert_eq!(found_managed["library"]["skills"], ".custom-agent/skills");
+    let native = run_cli_json(
+        root,
+        &["agent", "model", "my-custom-agent", "--own", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(native["models"][0]["value"], "vendor-demo");
+    let gateway = run_cli_json(root, &["agent", "model", "my-custom-agent", "--json"], &[]).await;
+    let selected = gateway["models"][0]["id"].as_str().unwrap();
+    run_cli_json(
+        root,
+        &[
+            "agent",
+            "model",
+            "my-custom-agent",
+            "--model",
+            selected,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let configured: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agent_cfg_path).unwrap()).unwrap();
+    assert_eq!(configured["selected_model"], format!("openai/{selected}"));
+    let config_path = root.join("config.json");
+    let mut changed = codex_mixin::config::load_stored_config_from_path(&config_path)
+        .unwrap()
+        .unwrap();
+    let mut new_model = changed.providers[0].cached_models[0].clone();
+    new_model.id = "new-catalog-demo".to_owned();
+    changed.providers[0].cached_models.push(new_model);
+    changed.providers[0]
+        .selected_models
+        .push("new-catalog-demo".to_owned());
+    save_stored_config_to_path(&config_path, &changed).unwrap();
+    let sync = common::tokio_cli(root)
+        .args(["--no-tui", "agent", "sync", "my-custom-agent"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        sync.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let refreshed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agent_cfg_path).unwrap()).unwrap();
+    assert!(
+        refreshed["providers"]["codex-mixin"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "new-catalog-demo-agenttest")
+    );
+    assert_eq!(refreshed["selected_model"], configured["selected_model"]);
+    changed.providers[0].cached_models.pop();
+    changed.providers[0].selected_models.pop();
+    save_stored_config_to_path(&config_path, &changed).unwrap();
+    let library_source = root.join("instructions.md");
+    std::fs::write(&library_source, "Use the fixture docs.").unwrap();
+    let instructions = agent_cfg_dir.join("AGENTS.md");
+    std::fs::write(&instructions, "# Existing instructions\n").unwrap();
+    let library = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "agent",
+            "library",
+            "my-custom-agent",
+            "instructions",
+            "workspace",
+            "--source",
+            library_source.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&instructions)
+            .unwrap()
+            .contains("Use the fixture docs.")
+    );
+    let unlibrary = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "agent",
+            "library",
+            "my-custom-agent",
+            "instructions",
+            "workspace",
+            "--remove",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        unlibrary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unlibrary.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(instructions).unwrap(),
+        "# Existing instructions\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin_dir = home.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let executable = bin_dir.join("nonexistent-custom-agent-bin");
+        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nif [ -n \"$CUSTOM_AGENT_API_KEY\" ]; then printf '%s\\n' managed; fi\n").unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launch = common::tokio_cli(root)
+            .args(["--no-tui", "agent", "run", "my-custom-agent", "--", "ask"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            launch.status.success(),
+            "{}",
+            String::from_utf8_lossy(&launch.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&launch.stdout),
+            format!(
+                "--settings\n{}\n--model\nopenai/{selected}\nask\nmanaged\n",
+                agent_cfg_path.display()
+            )
+        );
+        let plain = common::tokio_cli(root)
+            .args(["--no-tui", "agent", "run", "my-custom-agent", "--", "login"])
+            .output()
+            .await
+            .unwrap();
+        assert!(plain.status.success());
+        assert_eq!(plain.stdout, b"login\n");
+    }
 
     // Disabling or removing the plugin while the agent is still connected must refuse.
     let disable_while_connected = common::tokio_cli(root)
@@ -1642,7 +1812,8 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
     // Same-ID upgrade while connected must also be refused so free_fields cannot shift under an active journal.
     let mut upgraded_manifest = decl_manifest.clone();
     upgraded_manifest["version"] = json!("1.1.0");
-    upgraded_manifest["capabilities"]["agent"]["free_fields"] = json!([["theme"]]);
+    upgraded_manifest["capabilities"]["agent"]["free_fields"] =
+        json!([["selected_model"], ["theme"]]);
     std::fs::write(
         decl_src.join("mixin-plugin.json"),
         serde_json::to_string_pretty(&upgraded_manifest).unwrap(),
@@ -1691,6 +1862,24 @@ async fn native_agent_plugin_declarative_and_node_stdio_lifecycle() {
             .contains_key("custom-agent"),
         "disconnect must remove revoked framework key cleanly without leaving null"
     );
+    run_cli_json(
+        root,
+        &[
+            "agent",
+            "model",
+            "my-custom-agent",
+            "--own",
+            "--model",
+            "vendor-demo",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let configured: Value =
+        serde_json::from_str(&std::fs::read_to_string(&agent_cfg_path).unwrap()).unwrap();
+    assert_eq!(configured["selected_model"], "vendor-demo");
+    assert_eq!(configured["theme"], original_cfg["theme"]);
 
     let upgraded = run_cli_json(
         root,
@@ -2176,6 +2365,8 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
             plan: None,
             enabled: true,
             source: "local:a".to_owned(),
+            tools_http_access: Default::default(),
+            tools_http_daily_calls: None,
             installed_at_ms: 1,
             mixin_provider_id: None,
             mixin_agent_id: None,
@@ -2196,6 +2387,8 @@ async fn native_plugin_install_preserves_concurrent_state_and_provider_ownership
                 plan: None,
                 enabled: true,
                 source: "local:b".to_owned(),
+                tools_http_access: Default::default(),
+                tools_http_daily_calls: None,
                 installed_at_ms: 2,
                 mixin_provider_id: None,
                 mixin_agent_id: None,

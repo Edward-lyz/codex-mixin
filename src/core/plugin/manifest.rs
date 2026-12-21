@@ -145,12 +145,87 @@ pub struct AgentTemplateCapability {
     pub detect_binaries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_home_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_fields: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub launch_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_template: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AgentModelBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_models: Vec<AgentOwnModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<AgentLaunchSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<AgentLibrarySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<AgentBaseSpec>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentBaseSpec {
+    #[serde(default)]
+    pub root: AgentConfigRoot,
+    pub relative_path: String,
+    pub format: AgentConfigFormat,
+    pub fields: Vec<AgentBaseField>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentBaseField {
+    pub key: String,
+    pub path: Vec<String>,
+    /// Projection is limited to public values explicitly listed here.
+    pub values: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentLibrarySpec {
+    pub instructions: Option<String>,
+    pub mcp: Option<String>,
+    pub mcp_format: Option<String>,
+    pub skills: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentModelBinding {
+    /// One declared file in `files` whose field is journaled and may select a model.
+    pub file: String,
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_path: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentOwnModel {
+    pub value: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AgentLaunchSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_flag: Option<String>,
+    /// Config files are resolved from the active journal by their declared relative path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_args: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -265,6 +340,8 @@ pub struct UiSpec {
     /// A plugin-packaged static page shown by a controlled host panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<UiPageSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<UiPanelSpec>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -278,6 +355,35 @@ pub struct UiPageSpec {
     /// Relative paths to package-local scripts, loaded in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<String>,
+    /// Package-local files the page can request through the sandbox bridge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_actions: Vec<UiPageAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<UiPageService>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct UiPanelSpec {
+    pub id: String,
+    pub slot: String,
+    #[serde(flatten)]
+    pub page: UiPageSpec,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct UiPageAction {
+    pub id: String,
+    pub menu: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct UiPageService {
+    pub methods: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -538,7 +644,7 @@ impl PluginManifest {
         for action in &self.ui.actions {
             validate_setting_key(&action.id)?;
         }
-        if let Some(page) = &self.ui.page {
+        if self.ui.page.is_some() || !self.ui.panels.is_empty() {
             ensure!(
                 self.schema_version == 2
                     && self
@@ -547,7 +653,35 @@ impl PluginManifest {
                         .is_some_and(|api| api.max_minor >= 1),
                 "ui.page requires schema_version 2 and plugin API 1.1"
             );
-            validate_ui_page(page)?;
+            if let Some(page) = &self.ui.page {
+                validate_ui_page(page)?;
+                if page.service.is_some() {
+                    ensure!(
+                        self.runtime.kind == PluginRuntimeKind::NodeStdio,
+                        "ui.page.service requires node_stdio"
+                    );
+                }
+            }
+            ensure!(self.ui.panels.len() <= 8, "too many plugin panels");
+            let mut panels = std::collections::BTreeSet::new();
+            for panel in &self.ui.panels {
+                validate_plugin_id(&panel.id)?;
+                ensure!(panels.insert(&panel.id), "duplicate plugin panel id");
+                ensure!(
+                    matches!(
+                        panel.slot.as_str(),
+                        "agents" | "usage" | "settings" | "provider"
+                    ),
+                    "unknown plugin panel slot"
+                );
+                ensure!(
+                    panel.page.replaces.is_none()
+                        && panel.page.service.is_none()
+                        && panel.page.page_actions.is_empty(),
+                    "a plugin panel cannot replace a page, host a service, or declare menu actions"
+                );
+                validate_ui_page(&panel.page)?;
+            }
         }
         Ok(())
     }
@@ -574,6 +708,46 @@ fn validate_ui_page(page: &UiPageSpec) -> anyhow::Result<()> {
     );
     for script in &page.scripts {
         validate_page_asset(script, "js", "ui.page.scripts")?;
+    }
+    ensure!(
+        page.assets.len() <= MAX_UI_PAGE_ASSETS,
+        "too many ui.page.assets entries"
+    );
+    for asset in &page.assets {
+        validate_relative_plugin_path(asset)?;
+        ensure!(asset.len() <= 256, "ui.page asset path exceeds 256 bytes");
+    }
+    if let Some(replaces) = &page.replaces {
+        ensure!(
+            matches!(replaces.as_str(), "context" | "routing" | "usage"),
+            "unsupported page replacement"
+        );
+    }
+    ensure!(page.page_actions.len() <= 8, "too many page actions");
+    let mut actions = std::collections::BTreeSet::new();
+    for action in &page.page_actions {
+        validate_plugin_id(&action.id)?;
+        ensure!(
+            actions.insert(&action.id) && matches!(action.menu.as_str(), "provider" | "agent"),
+            "invalid page action"
+        );
+        ensure!(
+            !action.title.trim().is_empty()
+                && action.title.len() <= MAX_UI_PAGE_TITLE_LEN
+                && !action.title.chars().any(char::is_control),
+            "invalid page action title"
+        );
+    }
+    if let Some(service) = &page.service {
+        ensure!(
+            !service.methods.is_empty() && service.methods.len() <= 16,
+            "page service must list 1 to 16 methods"
+        );
+        let mut methods = std::collections::BTreeSet::new();
+        for method in &service.methods {
+            validate_plugin_id(method)?;
+            ensure!(methods.insert(method), "duplicate page service method");
+        }
     }
     Ok(())
 }
@@ -775,11 +949,273 @@ fn validate_agent_capability(
     if let Some(home_bin) = agent.detect_home_bin.as_deref() {
         validate_relative_plugin_path(home_bin)?;
     }
+    if let Some(directory) = agent.detect_dir.as_deref() {
+        validate_relative_plugin_path(directory)?;
+        ensure!(
+            !directory
+                .split('/')
+                .next()
+                .is_some_and(is_protected_home_entry),
+            "agent detection directory targets a protected path"
+        );
+    }
     ensure!(agent.free_fields.len() <= 32, "too many agent free_fields");
     for path in &agent.free_fields {
         validate_agent_field_path(path, "agent free_fields path")?;
     }
     validate_agent_launch_env(&agent.launch_env)?;
+    validate_agent_metadata(agent)?;
+    Ok(())
+}
+
+fn validate_agent_metadata(agent: &AgentTemplateCapability) -> anyhow::Result<()> {
+    ensure!(
+        agent.aliases.len() <= 8 && agent.user_agents.len() <= 8,
+        "too many agent aliases or user-agent products"
+    );
+    let mut aliases = std::collections::BTreeSet::new();
+    for alias in &agent.aliases {
+        validate_plugin_id(alias)?;
+        ensure!(
+            alias != &agent.id
+                && aliases.insert(alias)
+                && !crate::gateway_access::agent_id_reserved(alias),
+            "duplicate or reserved agent alias: {alias}"
+        );
+    }
+    for product in &agent.user_agents {
+        validate_plugin_id(product)?;
+        ensure!(
+            !crate::gateway_access::agent_id_reserved(product),
+            "agent user-agent product conflicts with a built-in client"
+        );
+    }
+    if let Some(icon) = &agent.icon {
+        validate_plugin_id(icon)?;
+    }
+    if let Some(notice) = &agent.notice {
+        ensure!(
+            notice.len() <= 512 && !notice.chars().any(char::is_control),
+            "invalid agent model notice"
+        );
+    }
+    if let Some(model) = &agent.model {
+        validate_relative_plugin_path(&model.file)?;
+        validate_agent_field_path(&model.path, "agent model path")?;
+        ensure!(
+            model.prefix.len() <= 64
+                && !model
+                    .prefix
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace()),
+            "invalid agent model prefix"
+        );
+        ensure!(
+            agent
+                .files
+                .iter()
+                .filter(|file| file.relative_path == model.file)
+                .count()
+                == 1
+                && agent
+                    .files
+                    .iter()
+                    .any(|file| file.relative_path == model.file
+                        && file.fields.iter().any(|field| field.path == model.path)),
+            "agent model must name a field in a declared config file"
+        );
+        ensure!(
+            agent.free_fields.contains(&model.path),
+            "agent model path must be declared in free_fields"
+        );
+        if let Some(effort) = &model.effort_path {
+            validate_agent_field_path(effort, "agent effort path")?;
+            ensure!(
+                effort != &model.path
+                    && agent.free_fields.contains(effort)
+                    && agent
+                        .files
+                        .iter()
+                        .any(|file| file.relative_path == model.file
+                            && file.fields.iter().any(|field| field.path == *effort)),
+                "agent effort must name another editable field in its model file"
+            );
+        }
+    }
+    validate_agent_own_models(&agent.own_models)?;
+    if let Some(base) = &agent.base {
+        validate_relative_plugin_path(&base.relative_path)?;
+        ensure!(
+            !base
+                .relative_path
+                .split('/')
+                .next()
+                .is_some_and(is_protected_home_entry),
+            "base config targets a protected path"
+        );
+        ensure!(
+            !base.fields.is_empty() && base.fields.len() <= 16,
+            "agent base must declare 1 to 16 fields"
+        );
+        let mut keys = std::collections::BTreeSet::new();
+        for field in &base.fields {
+            validate_plugin_id(&field.key)?;
+            validate_agent_field_path(&field.path, "agent base field")?;
+            ensure!(
+                !agent
+                    .files
+                    .iter()
+                    .any(|file| file.relative_path == base.relative_path
+                        && (file
+                            .fields
+                            .iter()
+                            .any(|managed| managed.path.starts_with(&field.path)
+                                || field.path.starts_with(&managed.path))
+                            || file
+                                .remove_fields
+                                .iter()
+                                .any(|managed| managed.starts_with(&field.path)
+                                    || field.path.starts_with(managed)))),
+                "agent base projection overlaps a managed field"
+            );
+            ensure!(
+                !field.path.iter().any(|segment| {
+                    let key = segment.to_ascii_lowercase();
+                    [
+                        "key",
+                        "token",
+                        "secret",
+                        "credential",
+                        "auth",
+                        "password",
+                        "cookie",
+                        "session",
+                    ]
+                    .iter()
+                    .any(|keyword| key.contains(keyword))
+                }),
+                "agent base projection targets a sensitive field"
+            );
+            ensure!(
+                keys.insert(&field.key)
+                    && !field.values.is_empty()
+                    && field.values.len() <= 16
+                    && field.values.iter().all(|value| value.is_boolean()
+                        || value.is_i64()
+                        || value.as_str().is_some_and(
+                            |text| text.len() <= 64 && !text.chars().any(char::is_control)
+                        )),
+                "agent base projection must list public scalar values"
+            );
+        }
+    }
+    if let Some(launch) = &agent.launch {
+        ensure!(
+            !launch
+                .model_flag
+                .as_ref()
+                .is_some_and(|flag| launch.config_args.contains_key(flag)),
+            "agent model flag cannot also name a config argument"
+        );
+        ensure!(
+            launch.config_args.len() <= 8 && launch.plain.len() <= 16,
+            "too many agent launch arguments"
+        );
+        for flag in launch.model_flag.iter().chain(launch.config_args.keys()) {
+            ensure!(
+                flag.starts_with('-')
+                    && flag.len() <= 48
+                    && flag.bytes().any(|b| b.is_ascii_alphanumeric())
+                    && flag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid agent launch flag: {flag}"
+            );
+        }
+        for path in launch.config_args.values() {
+            validate_relative_plugin_path(path)?;
+            ensure!(
+                agent.files.iter().any(|file| &file.relative_path == path),
+                "agent launch path must name a declared config file"
+            );
+        }
+        for token in &launch.plain {
+            ensure!(
+                !token.is_empty()
+                    && token.len() <= 64
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "invalid agent plain command"
+            );
+        }
+    }
+    if let Some(library) = &agent.library {
+        for path in library
+            .instructions
+            .iter()
+            .chain(library.mcp.iter())
+            .chain(library.skills.iter())
+        {
+            validate_relative_plugin_path(path)?;
+            ensure!(
+                !path.split('/').next().is_some_and(is_protected_home_entry),
+                "agent library targets a protected path"
+            );
+        }
+        ensure!(
+            library.mcp.is_some() == library.mcp_format.is_some(),
+            "agent library MCP requires its path and format"
+        );
+        if let Some(format) = &library.mcp_format {
+            ensure!(
+                matches!(
+                    format.as_str(),
+                    "alma"
+                        | "antigravity"
+                        | "claude"
+                        | "cline"
+                        | "codex"
+                        | "commandcode"
+                        | "copilot"
+                        | "crush"
+                        | "cursor"
+                        | "devin"
+                        | "freehand"
+                        | "gemini"
+                        | "goose"
+                        | "grok"
+                        | "hermes"
+                        | "kimi"
+                        | "omp"
+                        | "opencode"
+                        | "zed"
+                ),
+                "unknown agent library MCP format"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_agent_own_models(models: &[AgentOwnModel]) -> anyhow::Result<()> {
+    ensure!(models.len() <= 128, "too many vendor-native models");
+    let mut values = std::collections::BTreeSet::new();
+    for model in models {
+        ensure!(
+            values.insert(&model.value),
+            "duplicate vendor-native model identifier"
+        );
+        for text in std::iter::once(&model.value)
+            .chain(std::iter::once(&model.model))
+            .chain(model.direct.iter())
+        {
+            ensure!(
+                !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control),
+                "invalid vendor-native model metadata"
+            );
+        }
+    }
     Ok(())
 }
 

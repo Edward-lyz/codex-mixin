@@ -29,7 +29,9 @@ use serde_json::{Value, json};
 use super::now_ms;
 use super::store::LoadedPlugin;
 use crate::platform::{ensure_owner_only_dir, write_owner_only};
-use crate::plugin::contract::{PluginReportModelUsage, PluginReportSummary, PluginReportUsage};
+use crate::plugin::contract::{
+    PluginAccountReport, PluginReportModelUsage, PluginReportSummary, PluginReportUsage,
+};
 use crate::plugin::validate_plugin_id;
 
 pub(crate) const CAP_LOAD: &str = "host.models.load@1";
@@ -164,14 +166,22 @@ struct ReportStore {
     install_revision: String,
     #[serde(default)]
     grant_revision: String,
+    #[serde(flatten)]
+    provider: ReportData,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    accounts: BTreeMap<String, ReportData>,
+    #[serde(default)]
+    rate: RateWindow,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct ReportData {
     #[serde(default)]
     loads: BTreeMap<String, LoadEntry>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
     #[serde(default)]
     usage: UsageState,
-    #[serde(default)]
-    rate: RateWindow,
 }
 
 impl ReportStore {
@@ -182,10 +192,48 @@ impl ReportStore {
             ..Self::default()
         }
     }
+}
 
+impl ReportData {
     fn prune_loads(&mut self, now: u64) {
         self.loads
             .retain(|_, entry| entry.updated_at_ms.saturating_add(LOAD_TTL_MS) > now);
+    }
+
+    fn summary(
+        &self,
+        now: u64,
+        allow_load: bool,
+        allow_tag: bool,
+        allow_usage: bool,
+    ) -> PluginAccountReport {
+        let loads = if allow_load {
+            self.loads
+                .iter()
+                .filter(|(_, entry)| entry.updated_at_ms.saturating_add(LOAD_TTL_MS) > now)
+                .map(|(model, entry)| (model.clone(), entry.percent))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let tags = if allow_tag {
+            self.tags.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let usage = if allow_usage && !self.usage.totals.is_empty() {
+            let mut usage = self.usage.totals.summary();
+            usage.models = self
+                .usage
+                .models
+                .iter()
+                .map(|(model, counts)| (model.clone(), counts.model_summary()))
+                .collect();
+            usage
+        } else {
+            PluginReportUsage::default()
+        };
+        PluginAccountReport { loads, tags, usage }
     }
 }
 
@@ -443,7 +491,10 @@ fn parse_action(
         _ => return Err(invalid("unknown report method")),
     };
     if object.keys().any(|key| {
-        !matches!(key.as_str(), "activation_id" | "call_id" | "provider") && key != method_key
+        !matches!(
+            key.as_str(),
+            "activation_id" | "call_id" | "provider" | "account"
+        ) && key != method_key
     }) {
         return Err(invalid("params contain an unsupported field"));
     }
@@ -564,6 +615,22 @@ pub(crate) fn record(
     let _guard = plugin
         .effect_guard(root)
         .map_err(|_| fail("permission_denied", "plugin activation is stale"))?;
+    let (_, allowed) = super::store::account_report_scope(root, plugin)
+        .map_err(|_| fail("unavailable", "report account scope is unavailable"))?;
+    let account = params
+        .get("account")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|account| allowed.iter().any(|item| item == account))
+                .ok_or_else(|| {
+                    fail(
+                        "permission_denied",
+                        "report account is outside this plugin scope",
+                    )
+                })
+        })
+        .transpose()?;
     let now = now_ms();
     let path =
         report_path(root, &plugin.manifest.id).map_err(|_| invalid("plugin id is invalid"))?;
@@ -578,7 +645,21 @@ pub(crate) fn record(
         // Stale activation data must never leak into a new install or grant.
         store = ReportStore::bound(&activation.install_revision, &activation.grant_revision);
     }
-    store.prune_loads(now);
+    store
+        .accounts
+        .retain(|account, _| allowed.contains(account));
+    let reported_events = store.provider.usage.events.len()
+        + store
+            .accounts
+            .values()
+            .map(|data| data.usage.events.len())
+            .sum::<usize>();
+    let data = if let Some(account) = account {
+        store.accounts.entry(account.to_owned()).or_default()
+    } else {
+        &mut store.provider
+    };
+    data.prune_loads(now);
     if now.saturating_sub(store.rate.start_ms) >= RATE_WINDOW_MS {
         store.rate.start_ms = now;
         store.rate.count = 0;
@@ -593,7 +674,7 @@ pub(crate) fn record(
             for (model, percent) in loads {
                 match percent {
                     Some(percent) => {
-                        store.loads.insert(
+                        data.loads.insert(
                             model,
                             LoadEntry {
                                 percent,
@@ -602,11 +683,11 @@ pub(crate) fn record(
                         );
                     }
                     None => {
-                        store.loads.remove(&model);
+                        data.loads.remove(&model);
                     }
                 }
             }
-            if store.loads.len() > MAX_REPORTED_MODELS {
+            if data.loads.len() > MAX_REPORTED_MODELS {
                 return Err(fail("rate_limited", "reported model limit exceeded"));
             }
             json!({ "accepted": accepted })
@@ -619,14 +700,14 @@ pub(crate) fn record(
             for (model, tag) in tags {
                 match tag {
                     Some(tag) => {
-                        store.tags.insert(model, tag);
+                        data.tags.insert(model, tag);
                     }
                     None => {
-                        store.tags.remove(&model);
+                        data.tags.remove(&model);
                     }
                 }
             }
-            if store.tags.len() > MAX_REPORTED_MODELS {
+            if data.tags.len() > MAX_REPORTED_MODELS {
                 return Err(fail("rate_limited", "reported model limit exceeded"));
             }
             json!({ "accepted": accepted })
@@ -635,7 +716,7 @@ pub(crate) fn record(
             let digest = call
                 .fingerprint()
                 .map_err(|_| fail("unavailable", "plugin report fingerprint is unavailable"))?;
-            if let Some(existing) = store.usage.events.get(&call.event_id) {
+            if let Some(existing) = data.usage.events.get(&call.event_id) {
                 if *existing != digest {
                     return Err(fail(
                         "conflict",
@@ -649,17 +730,16 @@ pub(crate) fn record(
             if store.rate.count >= MAX_REPORT_REQUESTS_PER_MINUTE {
                 return Err(fail("rate_limited", "report request quota exceeded"));
             }
-            if store.usage.events.len() >= MAX_USAGE_EVENTS {
+            if reported_events >= MAX_USAGE_EVENTS {
                 return Err(fail("rate_limited", "usage event ledger is full"));
             }
-            let new_model = !store.usage.models.contains_key(&call.model);
-            if new_model && store.usage.models.len() >= MAX_REPORTED_MODELS {
+            let new_model = !data.usage.models.contains_key(&call.model);
+            if new_model && data.usage.models.len() >= MAX_REPORTED_MODELS {
                 return Err(fail("rate_limited", "reported model limit exceeded"));
             }
-            store.usage.events.insert(call.event_id.clone(), digest);
-            store.usage.totals.record(&call, call.error);
-            store
-                .usage
+            data.usage.events.insert(call.event_id.clone(), digest);
+            data.usage.totals.record(&call, call.error);
+            data.usage
                 .models
                 .entry(call.model.clone())
                 .or_default()
@@ -716,39 +796,34 @@ pub(crate) fn status(
         {
             continue;
         }
-        let loads = if allow_load {
+        let PluginAccountReport { loads, tags, usage } =
             store
-                .loads
-                .iter()
-                .filter(|(_, entry)| entry.updated_at_ms.saturating_add(LOAD_TTL_MS) > now)
-                .map(|(model, entry)| (model.clone(), entry.percent))
-                .collect::<BTreeMap<_, _>>()
-        } else {
-            BTreeMap::new()
-        };
-        let tags = if allow_tag {
-            store.tags.clone()
-        } else {
-            BTreeMap::new()
-        };
-        let usage = if allow_usage && !store.usage.totals.is_empty() {
-            let mut usage = store.usage.totals.summary();
-            usage.models = store
-                .usage
-                .models
-                .iter()
-                .map(|(model, counts)| (model.clone(), counts.model_summary()))
-                .collect();
-            usage
-        } else {
-            PluginReportUsage::default()
-        };
-        if loads.is_empty() && tags.is_empty() && usage.is_empty() {
+                .provider
+                .summary(now, allow_load, allow_tag, allow_usage);
+        let allowed = super::store::account_report_scope(root, plugin)
+            .map(|(_, accounts)| accounts)
+            .unwrap_or_default();
+        let accounts = store
+            .accounts
+            .iter()
+            .filter(|(account, _)| allowed.contains(account))
+            .filter_map(|(account, data)| {
+                let summary = data.summary(now, allow_load, allow_tag, allow_usage);
+                (!summary.loads.is_empty() || !summary.tags.is_empty() || !summary.usage.is_empty())
+                    .then(|| (account.clone(), summary))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if loads.is_empty() && tags.is_empty() && usage.is_empty() && accounts.is_empty() {
             continue;
         }
         reports.insert(
             plugin.manifest.id.clone(),
-            PluginReportSummary { loads, tags, usage },
+            PluginReportSummary {
+                loads,
+                tags,
+                usage,
+                accounts,
+            },
         );
     }
     reports

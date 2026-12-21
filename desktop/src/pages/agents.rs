@@ -49,6 +49,7 @@ enum AgentRead {
 struct Agent {
     id: String,
     name: String,
+    icon: Option<String>,
     detected: bool,
     #[serde(default)]
     cli: AgentVersion,
@@ -587,7 +588,7 @@ impl AgentsPage {
             .px_4()
             .py_2p5()
             .hover(|style| style.bg(colors.list_hover))
-            .child(agent_logo(&agent.id, cx))
+            .child(agent_logo(agent.icon.as_deref().unwrap_or(&agent.id), cx))
             .child(
                 v_flex()
                     .flex_1()

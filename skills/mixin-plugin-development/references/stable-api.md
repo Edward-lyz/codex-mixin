@@ -1,6 +1,49 @@
 # Plugin API 1.0 and 1.1: authoring contracts
 
+## Check the actual host
+
+Run `codex-mixin --no-tui interface --json`. A 1.1 host may implement only some of the newer optional capabilities. Compare `plugin_platform.implemented_capabilities`, `callback_methods` (wire method to grant), and `host_methods` with `pluginApi.callbacks` and `pluginApi.host` exported by the SDK. When the host lacks discovery fields, check its implementation explicitly. Admission, handler registration and working end-to-end behavior are separate checks.
+
+The SDK accepts nested camelCase callbacks. Declare the corresponding grants in the manifest and approve them at install. Existing flat `handlers` are compatible, with duplicate definitions rejected.
+
+```js
+import { serve } from './mixin-sdk.mjs';
+
+serve({ mixin: { gateway: {
+  onAttempt({mixin, input}) {
+    if (input.provider_id === 'demo' && input.model_id === 'test' &&
+        input.reported_model?.endsWith('-blocked')) return mixin.gateway.retry();
+    return mixin.gateway.accept();
+  },
+} } });
+```
+
+The example needs `gateway.on_attempt@1`. The gateway withholds a bounded prefix and inspects the first reported identity, or passes null when the first output arrives without one. A request can replay once per target. A second retry verdict fails that target. Already delivered text cannot be retracted. Use a loopback fixture, and assert both the upstream call count and the absence of discarded output.
+
+| Purpose | Author entry | Scope |
+| --- | --- | --- |
+| Request lifecycle | `mixin.gateway.onBegin`, `onFinish`, `onSignIn`, `onUsage` | The round ID correlates begin, routing and finish. Usage and sign-in are separate projections with no request body. |
+| Per-target routing | `onRoute`, `onAccount`, `onProvider`, `onHeaders` | Return a permutation of configured candidates, choose an approved seat, rewrite conversational fields, or add restricted metadata. Never pick an arbitrary origin. |
+| Output | `onEvent`, `onResponse` | Require explicit read and mutate permissions. Deltas and terminal snapshots are separate events. Terminal drops produce a failure. |
+| Provider | `mixin.provider.fetch`, `listModels`, `fetchQuota` | Custom transport requires `fast_path_http:false`, body permissions and a fetch grant. Return a native Response. Pass the handler signal to network requests. Keep `prepareRequest` for host-owned HTTP. |
+| Accounts | `mixin.auth.checkin`, `calls`, `actions`, `action`, `prompt`, `validate`, `authorize`, `callback`, `cancelAuthorization`, `import` | Grant only the relevant slots. Background check-in needs the gateway, `auto_checkin` and a dedicated credential grant. Use opaque account references. |
+| Tools | `mixin.tool.list`, `call`, `mixin.search.list`, `query`, `read` | MCP stdio and explicitly enabled HTTP. Check the route, permission, deadline and cancellation behavior independently. |
+| UI and agents | `mixin.tui.showToast`, `mixin.page.service`, `mixin.agent.connect`, `mixin.agent.own` | Toast is a reverse method. Page services are allowlisted. Agent patches and vendor model lists are distinct callbacks. |
+
+All new handlers receive a request-scoped facade. API 1.1 handlers get a cancellation signal. Check `plugin status --json` for what was actually accepted. Use the shipped SDK copy only from the same revision as the rest of the package.
+
 These are wire contracts for manifest **schema 2**, independent of host release numbers. Check the target binary with `codex-mixin --no-tui interface --json`; use the source at that exact commit/tag when a field is ambiguous. Prefer the copy bundled with the [SDK example](../assets/hello-mixin-sdk/mixin-sdk.mjs).
+
+### Gateway callback permissions
+
+Use `mixin.gateway.onBegin` before candidate selection and `mixin.gateway.onProvider` for one candidate. Return `{body, state}` to replace the canonical Responses body and update the private JSON state. Subsequent callbacks can update the same state up to 64 KiB per request and installation. Client protocol, original stream flag, client label and opaque main, child and parent session references are preserved across fallback. The lifecycle callbacks receive the original client context, including its source classification and bounded query and working-directory hints.
+
+The original `onRequest` handler can only change conversation fields. These additional grants modify the new callbacks and do not create more RPC methods.
+
+- `gateway.model_map@1` allows `onBegin` to replace `body.model` with an enabled catalogue model on the same provider. The gateway keeps the client alias and validates the mapped target before sending.
+- `gateway.request_options@1` allows `onBegin` or `onProvider` to adjust sampling, reasoning, service tier, output limit, parallel tool use and insert missing empty required arrays into object tool schemas. It cannot change the stream mode, credentials or tool identity.
+
+The market SDK includes `magpie-gateway.mjs` for reviewed JavaScript modules. Use `serve(magpieGateway(module))` for middleware or pass `{kind:"hooks"}` to the adapter for asynchronous hooks. New grants still need explicit approval.
 
 ## Negotiate the version and capabilities
 

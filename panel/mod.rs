@@ -7,6 +7,7 @@ mod api;
 mod cli;
 mod favicon;
 
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub(crate) async fn run(
     start_page: StartPage,
     bind: Option<SocketAddr>,
     installed_cli_path: Option<PathBuf>,
+    json: bool,
 ) -> anyhow::Result<()> {
     let listener = bind_listener(bind).await?;
     let local = listener.local_addr().context("read panel listen address")?;
@@ -53,17 +55,25 @@ pub(crate) async fn run(
     });
     let mut shutdown = codex_mixin::platform::ShutdownSignal::install()
         .context("install panel shutdown signal")?;
-    eprintln!("Codex Mixin control panel listening on {local}");
-    for host in access_hosts(local) {
-        eprintln!(
-            "  open http://{host}/#{}&token={token}",
-            start_page.fragment()
-        );
+    let urls: Vec<_> = access_hosts(local)
+        .into_iter()
+        .map(|host| format!("http://{host}/#{}&token={token}", start_page.fragment()))
+        .collect();
+    if json {
+        let mut output = io::stdout().lock();
+        serde_json::to_writer(&mut output, &serde_json::json!({"urls": urls}))?;
+        writeln!(output)?;
+        output.flush()?;
+    } else {
+        eprintln!("Codex Mixin control panel listening on {local}");
+        for url in urls {
+            eprintln!("  open {url}");
+        }
+        if local.ip().is_unspecified() {
+            eprintln!("The panel accepts connections from other machines; keep the token private.");
+        }
+        eprintln!("Press Ctrl-C to stop.");
     }
-    if local.ip().is_unspecified() {
-        eprintln!("The panel accepts connections from other machines; keep the token private.");
-    }
-    eprintln!("Press Ctrl-C to stop.");
     axum::serve(listener, api::router(state))
         .with_graceful_shutdown(async move { shutdown.recv().await })
         .await

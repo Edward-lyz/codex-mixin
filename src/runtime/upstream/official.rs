@@ -292,7 +292,10 @@ impl UpstreamAccess {
         if let Some(account_id) = account_id {
             request = request.header("chatgpt-account-id", account_id);
         }
-        Ok(forward_official_headers(request, headers))
+        Ok(forward_official_headers(
+            request.headers(self.plugin_headers.clone()),
+            headers,
+        ))
     }
 }
 

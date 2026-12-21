@@ -6,7 +6,9 @@
 //! that restores placeholders split across arbitrary SSE chunks without
 //! buffering the whole response.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use regex::Regex;
 use ring::hmac;
@@ -30,8 +32,14 @@ pub struct CompiledRedactionRule {
     pub id: String,
     pub label: String,
     pub kind_tag: String,
-    pub regex: Regex,
+    matches: RuleMatches,
     pub action: RedactionAction,
+}
+
+#[derive(Clone, Debug)]
+enum RuleMatches {
+    Pattern(Regex),
+    Detected(HashMap<Arc<str>, Vec<Range<usize>>>),
 }
 
 impl CompiledRedactionRule {
@@ -41,9 +49,35 @@ impl CompiledRedactionRule {
             id: spec.id.clone(),
             label: spec.label.clone(),
             kind_tag: spec.kind_tag.to_ascii_uppercase(),
-            regex: Regex::new(&spec.pattern)?,
+            matches: RuleMatches::Pattern(Regex::new(&spec.pattern)?),
             action: spec.action,
         })
+    }
+
+    pub(crate) fn detected(
+        owner: String,
+        label: String,
+        spans: HashMap<Arc<str>, Vec<Range<usize>>>,
+    ) -> Self {
+        Self {
+            owner,
+            id: label.to_ascii_lowercase(),
+            kind_tag: label.clone(),
+            label,
+            matches: RuleMatches::Detected(spans),
+            action: RedactionAction::MaskReversible,
+        }
+    }
+
+    fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        let (pattern, detected) = match &self.matches {
+            RuleMatches::Pattern(pattern) => (Some(pattern), None),
+            RuleMatches::Detected(detected) => (None, detected.get(text)),
+        };
+        pattern
+            .into_iter()
+            .flat_map(move |pattern| pattern.find_iter(text).map(|matched| matched.range()))
+            .chain(detected.into_iter().flatten().cloned())
     }
 }
 
@@ -243,6 +277,53 @@ fn should_skip_field(field_name: &str) -> bool {
     )
 }
 
+/// Deduplicate canonical input and replay copies before exporting bounded text to a detector.
+pub(crate) fn detector_input<'a>(
+    parts: impl IntoIterator<Item = &'a Value>,
+    max_texts: usize,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<&'a str>> {
+    let mut texts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut size = 0;
+    fn collect<'a>(
+        value: &'a Value,
+        visit: &mut impl FnMut(&'a str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match value {
+            Value::String(text) if !text.is_empty() => visit(text)?,
+            Value::Array(values) => {
+                for value in values {
+                    collect(value, visit)?;
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    if !should_skip_field(key) {
+                        collect(value, visit)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    for part in parts {
+        collect(part, &mut |text| {
+            if seen.insert(text) {
+                size += text.len();
+                anyhow::ensure!(
+                    size <= max_bytes && texts.len() < max_texts,
+                    "privacy model input exceeds configured bounds"
+                );
+                texts.push(text);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(texts)
+}
+
 fn walk_request_value(
     value: &mut Value,
     key_name: Option<&str>,
@@ -289,7 +370,7 @@ fn redact_text(input: &str, state: &mut SessionAccumulator<'_>) -> Option<String
     if let Some(rule) = state
         .rules
         .iter()
-        .find(|rule| rule.action == RedactionAction::Reject && rule.regex.is_match(input))
+        .find(|rule| rule.action == RedactionAction::Reject && rule.ranges(input).next().is_some())
     {
         state.rejected = Some((rule.id.clone(), rule.label.clone()));
         return None;
@@ -299,15 +380,15 @@ fn redact_text(input: &str, state: &mut SessionAccumulator<'_>) -> Option<String
         if rule.action == RedactionAction::Reject {
             continue;
         }
-        for matched in rule.regex.find_iter(input) {
+        for matched in rule.ranges(input) {
             if matched.is_empty() {
                 continue;
             }
-            let last = replacements.range(..matched.end()).next_back();
+            let last = replacements.range(..matched.end).next_back();
             if let Some((start, (end, _))) = last
-                && *end > matched.start()
+                && *end > matched.start
             {
-                if *start <= matched.start() && *end >= matched.end() {
+                if *start <= matched.start && *end >= matched.end {
                     continue;
                 }
                 // A partial overlap cannot be masked safely without leaving part of a match
@@ -315,7 +396,10 @@ fn redact_text(input: &str, state: &mut SessionAccumulator<'_>) -> Option<String
                 state.rejected = Some((rule.id.clone(), rule.label.clone()));
                 return None;
             }
-            let original = matched.as_str();
+            let Some(original) = input.get(matched.clone()) else {
+                state.rejected = Some((rule.id.clone(), rule.label.clone()));
+                return None;
+            };
             let token = deterministic_placeholder(&state.key, state.session_id, rule, original);
             if rule.action == RedactionAction::MaskReversible
                 && !remember_mapping(state, rule_index, &token, original)
@@ -327,7 +411,7 @@ fn redact_text(input: &str, state: &mut SessionAccumulator<'_>) -> Option<String
                 .entry((rule_index, token.clone()))
                 .or_default();
             *count = count.saturating_add(1);
-            replacements.insert(matched.start(), (matched.end(), token));
+            replacements.insert(matched.start, (matched.end, token));
         }
     }
     if replacements.is_empty() {

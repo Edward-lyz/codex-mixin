@@ -40,6 +40,11 @@ pub(in crate::cli) async fn run() -> anyhow::Result<()> {
         "client model synchronization",
         crate::cli::sync_installed_client_models,
     )?;
+    after_provider_commit_async(
+        "plugin agent model synchronization",
+        crate::cli::commands::connect::agents::sync_plugin_agents(None),
+    )
+    .await?;
     println!("saved configuration applied");
     Ok(())
 }

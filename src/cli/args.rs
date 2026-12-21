@@ -275,6 +275,9 @@ pub(super) enum Command {
             help = "Listen address; defaults to all interfaces on port 8318, or a free port in 8000-9000 when taken"
         )]
         bind: Option<SocketAddr>,
+        /// Print a JSON startup record for the first-party desktop shell.
+        #[arg(long)]
+        json: bool,
     },
     #[command(hide = true)]
     Catalog {
@@ -1120,8 +1123,14 @@ pub(super) fn requested_interactive_start(
         None
     } else {
         match &cli.command {
-            None if interactive => Some(InteractiveStart::Dashboard { bind: None }),
-            Some(Command::Panel { bind }) => Some(InteractiveStart::Dashboard { bind: *bind }),
+            None if interactive => Some(InteractiveStart::Dashboard {
+                bind: None,
+                json: false,
+            }),
+            Some(Command::Panel { bind, json }) => Some(InteractiveStart::Dashboard {
+                bind: *bind,
+                json: *json,
+            }),
             Some(Command::Setup {
                 preset: None,
                 key: None,
@@ -1195,14 +1204,34 @@ pub(super) enum AgentCommand {
         #[arg(value_parser = connectable_agent_id)]
         id: String,
     },
-    /// Read or select a vendor-native model for AGY CLI, Copilot CLI or Devin.
+    /// Refresh a connected plugin agent's model catalog.
+    Sync {
+        #[arg(value_parser = connectable_agent_id)]
+        id: String,
+    },
+    /// Install or remove an explicitly selected item in a plugin agent's library.
+    Library {
+        #[arg(value_parser = connectable_agent_id)]
+        id: String,
+        #[arg(value_enum)]
+        kind: AgentLibraryKind,
+        name: String,
+        #[arg(long, conflicts_with = "remove", required_unless_present = "remove")]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Read or select a model for a supported built-in or plugin agent.
     Model {
-        #[arg(value_parser = agent_id)]
+        #[arg(value_parser = connectable_agent_id)]
         id: String,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// List or select the plugin agent's vendor-native models.
+        #[arg(long)]
+        own: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1331,6 +1360,13 @@ pub(super) enum ContextSessionsCommand {
 pub(super) enum AgentConnectMode {
     OfficialAccount,
     CustomOnly,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(super) enum AgentLibraryKind {
+    Instructions,
+    Mcp,
+    Skill,
 }
 
 fn agent_id(value: &str) -> Result<String, String> {

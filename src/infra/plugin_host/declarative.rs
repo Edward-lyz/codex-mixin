@@ -161,26 +161,6 @@ impl CompiledDeclarative {
             })
     }
 
-    pub(crate) fn apply_required_policy(
-        &self,
-        provider: &str,
-        session_id: &str,
-        key: &[u8],
-        body: &mut Value,
-    ) -> Result<Option<RedactionSession>, String> {
-        self.check_required_policy(provider)?;
-        let model = body["model"].as_str().unwrap_or_default().to_owned();
-        apply_param_overrides(&self.param_overrides, provider, &model, body, true)?;
-        let rules = self
-            .redaction_plugins
-            .iter()
-            .filter(|plugin| plugin.required_policy && plugin.applies_to(provider))
-            .flat_map(|plugin| plugin.rules.iter().cloned())
-            .collect::<Vec<_>>();
-        redaction_result(crate::plugin::redaction::redact_request_body(
-            body, &rules, key, session_id,
-        ))
-    }
     pub fn changes(&self, provider: &str, model: &str) -> bool {
         self.redacts(provider)
             || self.has_stream_filters()
@@ -191,32 +171,29 @@ impl CompiledDeclarative {
                     && r.model_regex.as_ref().is_none_or(|re| re.is_match(model))
             })
     }
-    pub fn apply_before_request(
+    pub(crate) fn prepare_redaction(
         &self,
         provider_id: &str,
         model_id: &str,
-        session_id: &str,
-        hmac_secret: &[u8],
         body: &mut Value,
-        replay: &mut [&mut Value],
-    ) -> Result<Option<RedactionSession>, String> {
+        required_only: bool,
+    ) -> Result<Vec<CompiledRedactionRule>, String> {
         self.check_required_policy(provider_id)?;
-        apply_param_overrides(&self.param_overrides, provider_id, model_id, body, false)?;
-        let mut active_rules: Vec<CompiledRedactionRule> = Vec::new();
-        for plugin in &self.redaction_plugins {
-            if plugin.applies_to(provider_id) {
-                active_rules.extend(plugin.rules.iter().cloned());
-            }
-        }
-        if active_rules.is_empty() {
-            return Ok(None);
-        }
-        redaction_result(crate::plugin::redaction::redact_request_parts(
-            std::iter::once(body).chain(replay.iter_mut().map(|r| &mut **r)),
-            &active_rules,
-            hmac_secret,
-            session_id,
-        ))
+        apply_param_overrides(
+            &self.param_overrides,
+            provider_id,
+            model_id,
+            body,
+            required_only,
+        )?;
+        Ok(self
+            .redaction_plugins
+            .iter()
+            .filter(|plugin| {
+                plugin.applies_to(provider_id) && (!required_only || plugin.required_policy)
+            })
+            .flat_map(|plugin| plugin.rules.iter().cloned())
+            .collect())
     }
 
     fn check_required_policy(&self, provider: &str) -> Result<(), String> {
@@ -231,7 +208,9 @@ impl CompiledDeclarative {
     }
 }
 
-fn redaction_result(outcome: RedactionOutcome) -> Result<Option<RedactionSession>, String> {
+pub(crate) fn redaction_result(
+    outcome: RedactionOutcome,
+) -> Result<Option<RedactionSession>, String> {
     match outcome {
         RedactionOutcome::Unchanged => Ok(None),
         RedactionOutcome::Masked(session) => Ok(Some(session)),

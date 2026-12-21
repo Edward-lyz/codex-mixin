@@ -1030,11 +1030,31 @@ async fn failover_late_preferred_failure_keeps_a_newer_confirmation() {
     let mut config = failover_config(spawn_router(ups).await);
     config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
     config.providers[0].api_path = "/fixture".to_owned();
+    // This test advances the route clock by 31 s while a request is open.
+    // Keep the independent 30 s transport timeout out of that interval.
+    config.request_timeout = Duration::from_secs(60);
     let gateway = spawn_gateway_with_config(config).await;
     let model = "DeepSeek-V4-Flash-custom";
     failover_request(&gateway, model).await;
-    let g = gateway.clone();
-    let old = tokio::spawn(async move { failover_request(&g, model).await });
+    let mut body = responses_request();
+    body["model"] = json!(model);
+    let mut old = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    // Upstream writing its first byte is not evidence that the gateway
+    // already committed this attempt. Observe delivery before advancing.
+    let mut prefix = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !String::from_utf8_lossy(&prefix).contains("partial") {
+            prefix.extend_from_slice(&old.chunk().await.unwrap().expect("early EOF"));
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(8), entered.notified())
         .await
         .unwrap();
@@ -1045,7 +1065,11 @@ async fn failover_late_preferred_failure_keeps_a_newer_confirmation() {
             .contains("response.completed")
     );
     release.notify_one();
-    assert!(old.await.unwrap().contains("response.failed"));
+    let prior = old.text().await.unwrap();
+    assert!(
+        prior.contains("response.failed"),
+        "unexpected late wire response: {prior}"
+    );
     failover_request(&gateway, model).await;
     assert_eq!(
         *calls.lock().unwrap(),

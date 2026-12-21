@@ -597,7 +597,7 @@ impl ContextRun {
 const MAX_PENDING_TOOL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
-struct ContextEvents {
+pub(super) struct ContextEvents {
     response_id: Option<String>,
     started: bool,
     sequence: u64,
@@ -607,14 +607,22 @@ struct ContextEvents {
     hidden_calls: HashSet<String>,
     action_items: HashSet<String>,
     action_calls: HashSet<String>,
-    pending_actions: Vec<(Option<String>, Value)>,
+    pub(super) pending_actions: Vec<(Option<String>, Value)>,
     pending_bytes: usize,
-    round_output: StreamedResponseOutput,
-    output: Vec<Value>,
+    pub(super) round_output: StreamedResponseOutput,
+    pub(super) output: Vec<Value>,
+    pub(super) web_tools: Vec<&'static str>,
 }
 
 impl ContextEvents {
-    fn begin_round(&mut self) {
+    pub(super) fn for_web(web_tools: Vec<&'static str>) -> Self {
+        Self {
+            web_tools,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn begin_round(&mut self) {
         self.indices.clear();
         self.hidden_items.clear();
         self.hidden_calls.clear();
@@ -623,20 +631,23 @@ impl ContextEvents {
         // Held actions and their byte count both survive until final delivery.
     }
 
-    fn complete(&mut self, response: &mut Value, template: &Value) {
+    pub(super) fn complete(&mut self, response: &mut Value, template: &Value) {
         if let Some(id) = &self.response_id {
             response["id"] = json!(id);
         }
         response["output"] = Value::Array(std::mem::take(&mut self.output));
         if let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) {
-            tools.retain(|tool| !tool_name(tool).is_some_and(is_context_tool));
+            tools.retain(|tool| {
+                !tool_name(tool)
+                    .is_some_and(|name| is_context_tool(name) || self.web_tools.contains(&name))
+            });
         }
         if response.get("instructions").is_some() {
             response["instructions"] = template.get("instructions").cloned().unwrap_or(Value::Null);
         }
     }
 
-    fn render(
+    pub(super) fn render(
         &mut self,
         event: &crate::protocol::sse::SseEvent,
         payload: Value,
@@ -652,6 +663,7 @@ impl ContextEvents {
             template,
             &mut self.hidden_items,
             &mut self.hidden_calls,
+            &self.web_tools,
         ) else {
             return Ok(None);
         };
@@ -726,7 +738,7 @@ impl ContextEvents {
         payload["output_index"] = json!(next);
     }
 
-    fn failure(&mut self, body: &Value, message: String) -> Bytes {
+    pub(super) fn failure(&mut self, body: &Value, message: String) -> Bytes {
         let model = body.get("model").and_then(Value::as_str);
         let mut payload =
             response_failed_payload(self.response_id.clone(), model, message, "server_error");
@@ -735,7 +747,11 @@ impl ContextEvents {
         encode_raw_event("response.failed", &payload.to_string())
     }
 
-    fn encode(&mut self, event: Option<&str>, mut payload: Value) -> Result<Bytes, GatewayError> {
+    pub(super) fn encode(
+        &mut self,
+        event: Option<&str>,
+        mut payload: Value,
+    ) -> Result<Bytes, GatewayError> {
         payload["sequence_number"] = json!(self.sequence);
         let frame = match event {
             Some(name) => encode_event(name, &payload)?,
@@ -756,9 +772,10 @@ fn visible_payload(
     template: &Value,
     hidden_items: &mut HashSet<String>,
     hidden_calls: &mut HashSet<String>,
+    web_tools: &[&str],
 ) -> Option<Value> {
     if let Some(item) = payload.get("item")
-        && internal_tool_name(item).is_some()
+        && (internal_tool_name(item).is_some() || web_tool_call(item, web_tools))
     {
         remember_hidden_item(item, hidden_items, hidden_calls);
         return None;
@@ -776,10 +793,15 @@ fn visible_payload(
     }
     if let Some(response) = payload.get_mut("response").and_then(Value::as_object_mut) {
         if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
-            output.retain(|item| internal_tool_name(item).is_none());
+            output.retain(|item| {
+                internal_tool_name(item).is_none() && !web_tool_call(item, web_tools)
+            });
         }
         if let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) {
-            tools.retain(|tool| !tool_name(tool).is_some_and(is_context_tool));
+            tools.retain(|tool| {
+                !tool_name(tool)
+                    .is_some_and(|name| is_context_tool(name) || web_tools.contains(&name))
+            });
         }
         if response.contains_key("instructions") {
             let instructions = template.get("instructions").cloned().unwrap_or(Value::Null);
@@ -787,6 +809,10 @@ fn visible_payload(
         }
     }
     Some(payload)
+}
+
+pub(super) fn web_tool_call(item: &Value, web_tools: &[&str]) -> bool {
+    item["type"] == "function_call" && tool_name(item).is_some_and(|name| web_tools.contains(&name))
 }
 
 fn remember_hidden_item(
@@ -909,7 +935,7 @@ fn internal_tool_name(item: &Value) -> Option<&str> {
         .filter(|name| is_context_tool(name))
 }
 
-fn is_client_action(item: &Value) -> bool {
+pub(super) fn is_client_action(item: &Value) -> bool {
     if item["type"] == "tool_search_call" {
         return item["execution"] == "client";
     }
@@ -921,7 +947,7 @@ fn is_client_action(item: &Value) -> bool {
         .is_some_and(|kind| CLIENT_ACTION_TYPES.contains(&kind))
 }
 
-fn tool_arguments(item: &Value) -> Value {
+pub(super) fn tool_arguments(item: &Value) -> Value {
     match item.get("arguments").or_else(|| item.get("input")) {
         Some(Value::String(value)) if value.trim().is_empty() => Value::Null,
         Some(Value::String(value)) => serde_json::from_str(value).unwrap_or(Value::Null),
@@ -930,7 +956,7 @@ fn tool_arguments(item: &Value) -> Value {
     }
 }
 
-fn normalized_call(item: &Value, call_id: &str) -> Value {
+pub(super) fn normalized_call(item: &Value, call_id: &str) -> Value {
     let mut call = json!({
         "type": item.get("type").cloned().unwrap_or(Value::Null),
         "call_id": call_id,
@@ -945,7 +971,7 @@ fn normalized_call(item: &Value, call_id: &str) -> Value {
     call
 }
 
-fn tool_output_item(call: &Value, content: String) -> Value {
+pub(super) fn tool_output_item(call: &Value, content: String) -> Value {
     let kind = match call.get("type").and_then(Value::as_str) {
         Some("custom_tool_call") => "custom_tool_call_output",
         _ => "function_call_output",

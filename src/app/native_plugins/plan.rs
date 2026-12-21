@@ -7,6 +7,7 @@ use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
 use crate::plugin::{PluginManifest, PluginPermissions, negotiation, validate_plugin_id};
+use crate::plugin_host::source::ExternalSource;
 use crate::plugin_host::{
     InstalledPluginRecord, LoadedPlugin, copy_local_plugin_dir, download_and_extract_bundle,
     fetch_market_index, load_plugin, load_state, market_url, root, sha256_hex,
@@ -55,8 +56,146 @@ pub async fn plan(source: &str) -> anyhow::Result<Value> {
 }
 
 pub async fn plan_update(id: &str) -> anyhow::Result<Value> {
+    plan_update_with_source(id, None).await
+}
+
+pub async fn plan_update_with_source(id: &str, source: Option<&str>) -> anyhow::Result<Value> {
     let previous = load_plugin(&root()?, id)?;
-    preview(recorded_source(&previous), Some(id)).await
+    let source = update_source(&previous, source)?;
+    preview(&source, Some(id)).await
+}
+
+pub(super) fn update_source(
+    previous: &LoadedPlugin,
+    source: Option<&str>,
+) -> anyhow::Result<String> {
+    let recorded = recorded_source(previous);
+    let external = ExternalSource::parse(recorded)?;
+    if let Some(external) = &external {
+        ensure!(
+            previous
+                .record
+                .plan
+                .as_ref()
+                .is_some_and(|r| r.source_identity == external.identity()),
+            "current source origin differs from the installed pin"
+        );
+    }
+    let Some(source) = source else {
+        return Ok(recorded.to_owned());
+    };
+    let external =
+        external.context("--source on update requires an existing npm or GitHub installation")?;
+    let selected = ExternalSource::parse(source.trim())?
+        .context("update source must use an exact npm or GitHub pin")?;
+    ensure!(
+        external.identity() == selected.identity(),
+        "update source must retain the original package and registry origin"
+    );
+    Ok(selected.spec())
+}
+
+pub fn source_diagnostics(id: &str) -> anyhow::Result<Value> {
+    let previous = load_plugin(&root()?, id)?;
+    let source = recorded_source(&previous);
+    let receipt = &previous.record.plan;
+    let external = ExternalSource::parse(source)?;
+    let details = if let Some(external) = external {
+        let mut details = external.diagnostics();
+        details["origin_matches_receipt"] = json!(
+            receipt
+                .as_ref()
+                .is_some_and(|r| r.source_identity == external.identity())
+        );
+        details
+    } else {
+        let kind = if previous.record.source.starts_with("market:") {
+            "market"
+        } else if previous.record.source.starts_with("local:") {
+            "local"
+        } else {
+            "url"
+        };
+        json!({"kind":kind,"pinned":false})
+    };
+    Ok(
+        json!({"id":id,"source":diagnostic_source(&previous.record.source),"version":previous.manifest.version,
+        "details":details,"approval":receipt.as_ref().map(|r| json!({
+            "source_identity":diagnostic_source(&r.source_identity),"bundle_sha256":r.bundle_digest,"plan_digest":r.plan_digest
+        }))}),
+    )
+}
+
+pub async fn check_update(id: &str, candidate: Option<&str>) -> anyhow::Result<Value> {
+    let previous = load_plugin(&root()?, id)?;
+    let recorded = recorded_source(&previous);
+    let candidate = match (candidate, ExternalSource::parse(recorded)?) {
+        (Some(source), _) => update_source(&previous, Some(source))?,
+        (None, Some(external)) => {
+            ensure!(
+                previous
+                    .record
+                    .plan
+                    .as_ref()
+                    .is_some_and(|r| r.source_identity == external.identity()),
+                "current source origin differs from the installed pin"
+            );
+            let Some(next) = external.latest_npm().await? else {
+                let status = if matches!(external, ExternalSource::Npm { .. }) {
+                    "current"
+                } else {
+                    "pinned"
+                };
+                return Ok(
+                    json!({"id":id,"installed_version":previous.manifest.version,
+                    "source":diagnostic_source(&previous.record.source),"status":status,"candidate":null,"executed":false}),
+                );
+            };
+            next.spec()
+        }
+        (None, None) => recorded.to_owned(),
+    };
+    let mut staged = preview(&candidate, Some(id)).await?;
+    let changed = previous
+        .record
+        .plan
+        .as_ref()
+        .is_none_or(|r| staged["bundle_digest"].as_str() != Some(r.bundle_digest.as_str()))
+        || staged["source"] != previous.record.source;
+    for pointer in [
+        "/source",
+        "/source_identity",
+        "/artifact/url",
+        "/artifact/index",
+        "/artifact/legacy/url",
+        "/artifact/negotiated_artifact/download_url",
+    ] {
+        if let Some(value) = staged.pointer_mut(pointer)
+            && let Some(url) = value.as_str()
+        {
+            *value = json!(diagnostic_source(url));
+        }
+    }
+    Ok(
+        json!({"id":id,"installed_version":previous.manifest.version,"source":diagnostic_source(&previous.record.source),
+        "status":if changed {"candidate"} else {"current"},"candidate":staged,"executed":false}),
+    )
+}
+
+fn diagnostic_source(source: &str) -> String {
+    let address = source.strip_prefix("market:").unwrap_or(source);
+    if !address.starts_with("http://") && !address.starts_with("https://") {
+        return source.to_owned();
+    }
+    let prefix = &source[..source.len() - address.len()];
+    let Ok(mut url) = url::Url::parse(address) else {
+        return format!("{prefix}invalid URL");
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    format!("{prefix}{url}")
 }
 
 async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Value> {
@@ -69,6 +208,12 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
     );
     let state = load_state(&root()?)?;
     let previous = state.plugins.get(&manifest.id);
+    if expected_id.is_some() && candidate.is_external() {
+        ensure!(
+            candidate.reusable_receipt(previous).is_some(),
+            "plugin update source origin does not match the installed pin"
+        );
+    }
     let plan = candidate.inspect(staging.path(), previous).await?;
     let mut required_upstream_origins = Vec::new();
     let mut recommended_grants = json!({});
@@ -134,6 +279,8 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
                 .filter(|cap| match cap.as_str() {
                     "auth.browser@1" => true,
                     "auth.refresh@1" => refresh,
+                    "auth.checkin@1" => permissions.credentials.get("auth.checkin")
+                        .is_some_and(|keys| keys.contains(purpose)),
                     "ui.view@1" => !manifest.ui.slots.is_empty(),
                     "ui.action@1" => manifest.ui.actions.iter().any(|a| a.binding.is_none()),
                     _ => false,
@@ -152,6 +299,8 @@ async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Valu
                 .filter(|(method, _)| match method.as_str() {
                     "auth.complete" | "provider.prepare_request" | "provider.list_models" => true,
                     "auth.refresh" => refresh,
+                    "auth.checkin" => manifest.requires.iter().chain(&grants)
+                        .any(|cap| cap == "auth.checkin@1"),
                     "provider.fetch_quota" => provider.supports_quota,
                     // Only suggest the account buttons named in the approval UI.
                     // Never pass the session to arbitrary action.run/* handlers.
@@ -255,6 +404,15 @@ impl Candidate {
     ) -> anyhow::Result<Self> {
         let source = source.trim();
         ensure!(!source.is_empty(), "plugin source must not be empty");
+        if let Some(external) = ExternalSource::parse(source)? {
+            let (manifest, artifact) = external.stage(stage).await?;
+            return Ok(Self {
+                manifest,
+                source: external.spec(),
+                identity: external.identity(),
+                artifact,
+            });
+        }
         if Path::new(source).is_dir() {
             let src = std::fs::canonicalize(source).context("resolve local plugin source")?;
             let source = format!(
@@ -290,7 +448,10 @@ impl Candidate {
             .with_context(|| {
                 format!("plugin `{source}` was not found in the Mixin plugin market")
             })?;
-        let negotiated = entry.negotiated.as_ref().filter(|_| prefer_negotiated);
+        let negotiated = entry
+            .negotiated
+            .as_ref()
+            .filter(|_| prefer_negotiated || entry.negotiated_only);
         let (url, digest) = negotiated.map_or((&entry.download_url, &entry.sha256), |art| {
             (&art.download_url, &art.sha256)
         });
@@ -312,10 +473,14 @@ impl Candidate {
             artifact: json!({
                 "kind": "market", "index": index_url, "url": url,
                 "sha256": digest.to_ascii_lowercase(), "negotiated": negotiated.is_some(),
-                "legacy": {"version": entry.version, "url": entry.download_url, "sha256": entry.sha256},
+                "legacy": (!entry.negotiated_only).then(||json!({"version": entry.version, "url": entry.download_url, "sha256": entry.sha256})),
                 "negotiated_artifact": entry.negotiated,
             }),
         })
+    }
+
+    pub(super) fn is_external(&self) -> bool {
+        matches!(self.artifact["kind"].as_str(), Some("npm" | "github"))
     }
 
     pub(super) fn reusable_receipt<'a>(
@@ -414,6 +579,10 @@ impl Candidate {
                 PlanDenial::Stale("run plugin plan again")
             );
         } else {
+            ensure!(
+                !self.is_external(),
+                PlanDenial::Permission("npm and GitHub packages require --approve-plan".into())
+            );
             let unchanged = is_update
                 && retained.is_some_and(|old| {
                     authorization_covers(&old.authorization, &plan.authorization)

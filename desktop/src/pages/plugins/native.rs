@@ -27,15 +27,17 @@ use super::{
 use crate::cli::Secret;
 use crate::console::Console;
 use crate::model::{
-    NativeActionResult, NativePluginConfigView, NativePluginSummary, NativeSettingField,
-    NativeSettingOption, NativeUiView,
+    NativeAccountActions, NativeAccountProfiles, NativeActionResult, NativeCheckins,
+    NativePluginConfigView, NativePluginSummary, NativeSettingField, NativeSettingOption,
+    NativeUiView, NativeVendorCli,
 };
 use crate::sdui::{plugin_text, render_ui_view};
-use crate::store::{Change, Snapshot, Store, query};
+use crate::store::{Change, Snapshot, Store, cli_thread, query};
 use crate::tr;
 use crate::widgets::{plugin_icon_tile, row_divider, section, setting_row};
 
 const NATIVE_SECRETS_ENV: &str = "CODEX_MIXIN_DESKTOP_PLUGIN_SECRETS";
+mod accounts;
 
 impl PluginsPage {
     pub fn open_detail(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -98,6 +100,13 @@ struct PluginDetail {
     settings_open: bool,
     view: Snapshot<NativeUiView>,
     quota: Snapshot<NativeUiView>,
+    profiles: Snapshot<NativeAccountProfiles>,
+    checkins: Snapshot<NativeCheckins>,
+    account_actions: Snapshot<NativeAccountActions>,
+    vendor_cli: Snapshot<NativeVendorCli>,
+    account_purpose: Option<String>,
+    checkin_time: Entity<InputState>,
+    checkin_timezone: Entity<InputState>,
     action_result: Option<NativeActionResult>,
     action_inputs: BTreeMap<String, Entity<InputState>>,
     form_error: Option<SharedString>,
@@ -122,6 +131,9 @@ impl PluginDetail {
         let probe_model = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
         });
+        let checkin_time = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
+        let checkin_timezone =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Asia/Shanghai"));
         let page_subscription = cx.observe_in(&page, window, |detail, _, window, cx| {
             detail.sync(window, cx);
             cx.notify();
@@ -161,6 +173,13 @@ impl PluginDetail {
             settings_open: false,
             view: Snapshot::default(),
             quota: Snapshot::default(),
+            profiles: Snapshot::default(),
+            checkins: Snapshot::default(),
+            account_actions: Snapshot::default(),
+            vendor_cli: Snapshot::default(),
+            account_purpose: None,
+            checkin_time,
+            checkin_timezone,
             action_result: None,
             action_inputs: BTreeMap::new(),
             form_error: None,
@@ -224,10 +243,15 @@ impl PluginDetail {
                 self.load_config(&plugin, window, cx);
             }
             self.load_views(&plugin, cx);
+            self.load_accounts(&plugin, cx);
         } else {
             self.settings.clear();
             self.view = Snapshot::default();
             self.quota = Snapshot::default();
+            self.profiles = Snapshot::default();
+            self.checkins = Snapshot::default();
+            self.account_actions = Snapshot::default();
+            self.vendor_cli = Snapshot::default();
         }
     }
 
@@ -469,7 +493,10 @@ impl PluginDetail {
         plugin: &NativePluginSummary,
         cx: &mut Context<Self>,
     ) {
-        if !plugin.enabled || plugin.unavailable_optional.contains_key("ui.view@1") {
+        if !plugin.enabled
+            || (!plugin.allows("auth.checkin@1")
+                && plugin.unavailable_optional.contains_key("ui.view@1"))
+        {
             return;
         }
         let state = if slot == "quota_wall" {
@@ -1182,6 +1209,11 @@ impl PluginDetail {
 impl Render for PluginDetail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let installed = self.installed(cx).cloned();
+        let page_title = installed
+            .as_ref()
+            .filter(|plugin| plugin.enabled)
+            .and_then(|plugin| plugin.manifest.ui.page.as_ref())
+            .map(|page| page.title.clone());
         let page = self.page.read(cx);
         let market = page
             .market_entry(&self.id, cx)
@@ -1278,6 +1310,30 @@ impl Render for PluginDetail {
             })
             .when(show_installed, |header| {
                 header.child(installed_indicator(pending, cx))
+            })
+            .when_some(page_title, |header, title| {
+                header.child(
+                    Button::new("open-plugin-page")
+                        .small()
+                        .label(tr!("plugins.open_page"))
+                        .tooltip(title)
+                        .on_click(cx.listener(|detail, _, _, cx| {
+                            let id = detail.id.clone();
+                            let cli = Store::global(cx).read(cx).cli();
+                            let work = cli_thread(move || cli.plugin_page_url(&id));
+                            cx.spawn(async move |view, cx| {
+                                let result = work.await;
+                                let _ = view.update(cx, |detail, cx| match result {
+                                    Ok(url) => cx.open_url(&url),
+                                    Err(error) => {
+                                        detail.form_error = Some(error.message.into());
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
+                )
             });
         let mut body = v_flex().w_full().gap_4().px_5().py_4();
         if let Some((en, zh, version, kinds, runtime, homepage)) = installed
@@ -1400,6 +1456,7 @@ impl Render for PluginDetail {
                     body.children(self.settings_form(&plugin, cx))
                 })
                 .children(self.plugin_actions(&plugin, cx))
+                .children(self.account_controls(&plugin, cx))
                 .when(
                     plugin.enabled
                         && plugin
@@ -1434,7 +1491,10 @@ impl Render for PluginDetail {
                     ))
                     .children(action.view.as_ref().map(|view| render_ui_view(view, cx)))
                 });
-            if plugin.enabled && !plugin.unavailable_optional.contains_key("ui.view@1") {
+            if plugin.enabled
+                && (plugin.allows("auth.checkin@1")
+                    || !plugin.unavailable_optional.contains_key("ui.view@1"))
+            {
                 let view_error = self.view.error.clone().or_else(|| self.quota.error.clone());
                 body = body
                     .when(self.view.loading && self.view.value.is_none(), |body| {

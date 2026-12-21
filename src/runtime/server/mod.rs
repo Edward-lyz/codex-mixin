@@ -19,7 +19,9 @@ use crate::config::GatewayConfig;
 use crate::config::validate_fusion_profiles;
 use crate::error::GatewayError;
 use crate::fusion::{FusionEngine, should_fuse_turn};
-use crate::gateway::{CacheShapeTracker, ProviderTokenUsage, RequestPlan, ResolvedModelRoute};
+use crate::gateway::{
+    CacheShapeTracker, ClientProtocol, ProviderTokenUsage, RequestPlan, ResolvedModelRoute,
+};
 use crate::images::ImageRouteRegistry;
 use crate::protocol::ResponseStream;
 use crate::protocol::sse::encode_event;
@@ -37,6 +39,7 @@ mod error_response;
 mod gemini;
 mod images;
 mod messages_http;
+mod plugin_mcp;
 mod realtime;
 mod request_body;
 mod responses_http;

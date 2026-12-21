@@ -8,6 +8,49 @@ use std::path::Path;
 /// File-name suffix of native executables (`.exe` on Windows, empty elsewhere).
 pub const EXECUTABLE_SUFFIX: &str = std::env::consts::EXE_SUFFIX;
 
+/// Reject file names with nonportable trailing characters, separators or
+/// device aliases before extracting an externally supplied archive.
+pub fn is_portable_archive_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    !["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
+}
+
 /// Native executable file name for a program stem, e.g. `codex` -> `codex.exe`.
 pub fn executable_file_name(stem: &str) -> String {
     format!("{stem}{EXECUTABLE_SUFFIX}")

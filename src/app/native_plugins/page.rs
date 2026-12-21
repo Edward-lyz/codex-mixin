@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, ensure};
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::plugin::manifest::UiPageSpec;
@@ -27,6 +28,17 @@ const USAGE_SUMMARY_PERIODS: [(&str, u64); 3] = [("today", 1), ("7d", 7), ("30d"
 /// Bounds for non-secret option values edited from a page form.
 const MAX_PAGE_OPTION_TEXT_BYTES: usize = 4096;
 const MAX_PAGE_OPTION_LIST_ITEMS: usize = 64;
+const MAX_PAGE_OPTIONS_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PageError {
+    #[error("stale_revision: plugin page revision is no longer active")]
+    StaleRevision,
+    #[error("options_too_large: page options exceed 64 KiB")]
+    OptionsTooLarge,
+    #[error("capability_denied: {0} is not active")]
+    CapabilityDenied(&'static str),
+}
 
 struct PageAssets {
     html: String,
@@ -36,6 +48,15 @@ struct PageAssets {
 
 /// `plugin page <ID>`: packaged page sources plus effective non-secret options.
 pub fn page(id: &str) -> anyhow::Result<Value> {
+    page_document(id, None)
+}
+
+pub fn page_panel(id: &str, panel: &str) -> anyhow::Result<Value> {
+    validate_plugin_id(panel)?;
+    page_document(id, Some(panel))
+}
+
+fn page_document(id: &str, panel: Option<&str>) -> anyhow::Result<Value> {
     validate_plugin_id(id)?;
     let plugin_root = root()?;
     let loaded = load_plugin(&plugin_root, id)?;
@@ -46,16 +67,11 @@ pub fn page(id: &str) -> anyhow::Result<Value> {
     let _guard = loaded.effect_guard(&plugin_root)?;
     let activation = loaded.activation()?;
     ensure!(loaded.allows("ui.page@1"), "ui.page@1 is not active");
-    let page = loaded
-        .manifest
-        .ui
-        .page
-        .as_ref()
-        .context("plugin does not declare ui.page")?;
+    let page = find_window_part(&loaded.manifest, panel)?;
     let assets = read_page_assets(&loaded.dir, page)?;
     let options = declared_page_options(&loaded.manifest, &loaded.record.settings);
     let permissions: Vec<String> = activation.accepted.iter().cloned().collect();
-    Ok(json!({
+    let mut result = json!({
         "id": loaded.manifest.id,
         "title": &page.title,
         "html": assets.html,
@@ -64,43 +80,283 @@ pub fn page(id: &str) -> anyhow::Result<Value> {
         "options": options,
         "revision": page_revision(activation),
         "permissions": permissions,
-    }))
+    });
+    if panel.is_none() && !page.page_actions.is_empty() {
+        result["actions"] = json!(page.page_actions);
+    }
+    if panel.is_none()
+        && loaded.allows("ui.page.service@1")
+        && let Some(service) = &page.service
+    {
+        result["service"] = json!(service.methods);
+    }
+    Ok(result)
 }
 
-/// `plugin page-read <ID> --name usage:summary --period ... --revision ...`.
-pub fn page_read(id: &str, name: &str, period: &str, revision: &str) -> anyhow::Result<Value> {
+fn find_window_part<'a>(
+    manifest: &'a PluginManifest,
+    panel: Option<&str>,
+) -> anyhow::Result<&'a UiPageSpec> {
+    match panel {
+        Some(id) => manifest
+            .ui
+            .panels
+            .iter()
+            .find(|panel| panel.id == id)
+            .map(|panel| &panel.page)
+            .context("plugin panel is not declared"),
+        None => manifest
+            .ui
+            .page
+            .as_ref()
+            .context("plugin does not declare ui.page"),
+    }
+}
+
+pub fn page_list() -> anyhow::Result<Value> {
+    let plugin_root = root()?;
+    let mut entries = crate::plugin_host::load_installed_plugins(&plugin_root)?;
+    entries.sort_by(|a, b| {
+        a.record
+            .installed_at_ms
+            .cmp(&b.record.installed_at_ms)
+            .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+    });
+    let mut replacements = BTreeSet::new();
+    let mut pages = Vec::new();
+    let mut panels = Vec::new();
+    for plugin in entries.into_iter().filter(|plugin| {
+        plugin.record.enabled && plugin.manifest.schema_version == 2 && plugin.allows("ui.page@1")
+    }) {
+        let Some(activation) = plugin.record.activation.as_ref() else {
+            continue;
+        };
+        let revision = page_revision(activation);
+        if let Some(page) = &plugin.manifest.ui.page {
+            let replaces = page.replaces.as_ref().filter(|target| {
+                plugin.allows("ui.page.replace@1") && replacements.insert((*target).clone())
+            });
+            pages.push(json!({"id": plugin.manifest.id, "title": page.title, "replaces": replaces, "revision": revision, "actions": page.page_actions}));
+        }
+        for panel in &plugin.manifest.ui.panels {
+            let provider = plugin
+                .manifest
+                .capabilities
+                .provider
+                .as_ref()
+                .map(|provider| &provider.provider_id);
+            panels.push(json!({"id": plugin.manifest.id, "panel": panel.id, "title": panel.page.title, "slot": panel.slot, "revision": revision, "provider": provider}));
+        }
+    }
+    Ok(json!({"pages": pages, "panels": panels}))
+}
+
+/// Read a single manifest-listed package asset into the isolated page.
+pub fn page_asset(
+    id: &str,
+    revision: &str,
+    asset: &str,
+    panel: Option<&str>,
+) -> anyhow::Result<Value> {
     validate_plugin_id(id)?;
+    validate_relative_plugin_path(asset)?;
+    let plugin_root = root()?;
+    let _lock = lock_state(&plugin_root)?;
+    let loaded = load_plugin_for_page(&plugin_root, id)?;
+    ensure_page_revision(&loaded, &plugin_root, revision)?;
     ensure!(
-        name == "usage:summary",
-        "unsupported host.read name: {name}"
+        find_window_part(&loaded.manifest, panel)?
+            .assets
+            .iter()
+            .any(|path| path == asset),
+        "asset is not declared by the plugin page"
     );
-    let (period, days) = USAGE_SUMMARY_PERIODS
-        .iter()
-        .copied()
-        .find(|(candidate, _)| *candidate == period)
-        .context("period must be today, 7d or 30d")?;
+    let mut remaining = MAX_PAGE_TOTAL_BYTES;
+    let bytes = read_page_asset_bytes(&loaded.dir, asset, &mut remaining)?;
+    let kind = match Path::new(asset)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    Ok(json!({"type": kind, "base64": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+}
+
+pub async fn page_service(
+    id: &str,
+    revision: &str,
+    method: &str,
+    input: Value,
+) -> anyhow::Result<Value> {
+    validate_plugin_id(id)?;
+    validate_plugin_id(method)?;
+    let plugin_root = root()?;
+    let loaded = load_plugin_for_page(&plugin_root, id)?;
+    ensure_page_revision(&loaded, &plugin_root, revision)?;
+    ensure!(
+        loaded.allows("ui.page.service@1"),
+        PageError::CapabilityDenied("ui.page.service@1")
+    );
+    let spec = find_window_part(&loaded.manifest, None)?
+        .service
+        .as_ref()
+        .context("plugin page declares no service")?;
+    ensure!(
+        spec.methods.iter().any(|name| name == method),
+        "page service method is not declared"
+    );
+    let result = crate::plugin_host::SHARED_SIDECAR_POOL
+        .call_plugin(
+            &plugin_root,
+            &loaded,
+            "page.service",
+            json!({"method": method, "params": input}),
+        )
+        .await?;
+    let current = load_plugin_for_page(&plugin_root, id)?;
+    ensure_page_revision(&current, &plugin_root, revision)?;
+    Ok(result)
+}
+
+/// `plugin page-read <ID> --name ... --params-json ... --revision ...`.
+pub fn page_read(id: &str, name: &str, params: &Value, revision: &str) -> anyhow::Result<Value> {
+    validate_plugin_id(id)?;
+    let params = params
+        .as_object()
+        .context("page read params must be a JSON object")?;
+    let capability = match name {
+        "usage:summary" => "host.read.usage_summary@1",
+        "usage:day" => "host.read.usage_day@1",
+        "providers:list" => "host.read.providers_list@1",
+        _ => anyhow::bail!("unsupported host.read name: {name}"),
+    };
     let plugin_root = root()?;
     {
         let _lock = lock_state(&plugin_root)?;
         let loaded = load_plugin_for_page(&plugin_root, id)?;
         ensure_page_revision(&loaded, &plugin_root, revision)?;
         ensure!(
-            loaded.allows("host.read.usage_summary@1"),
-            "host.read.usage_summary@1 is not active"
+            loaded.allows(capability),
+            PageError::CapabilityDenied(capability)
         );
     }
+    let result = match name {
+        "usage:summary" => usage_summary(page_param(params, "period")?.unwrap_or("today")),
+        "usage:day" => super::page_day::usage_day(
+            page_param(params, "date")?,
+            page_param(params, "from")?,
+            page_param(params, "tz")?,
+            page_param(params, "currency")?,
+            params.get("rate"),
+        ),
+        _ => Ok(json!(
+            page_providers()?
+                .into_iter()
+                .map(|(id, (name, key))| {
+                    let mut provider = json!({"id": id, "name": name});
+                    if let Some(icon) = page_icon(key) {
+                        provider["icon"] = icon;
+                    }
+                    provider
+                })
+                .collect::<Vec<_>>()
+        )),
+    }?;
+    // A read can race with enable, disable, removal or an installation update.
+    let _lock = lock_state(&plugin_root)?;
+    let loaded = load_plugin_for_page(&plugin_root, id)?;
+    ensure_page_revision(&loaded, &plugin_root, revision)?;
+    Ok(result)
+}
+
+fn page_param<'a>(
+    params: &'a serde_json::Map<String, Value>,
+    name: &str,
+) -> anyhow::Result<Option<&'a str>> {
+    params
+        .get(name)
+        .map(|value| {
+            value
+                .as_str()
+                .with_context(|| format!("page read param `{name}` must be a string"))
+        })
+        .transpose()
+}
+
+pub(super) fn page_providers() -> anyhow::Result<BTreeMap<String, (String, &'static str)>> {
+    let mut providers = BTreeMap::new();
+    // The typed config includes secrets. Return only the two display fields
+    // and keep parsing errors out of the page response.
+    if let Some(config) = crate::config::load_stored_config_read_only()
+        .map_err(|_| anyhow!("cannot read provider list"))?
+    {
+        for provider in config.providers {
+            let icon = crate::provider::spec_for(provider.preset_id.as_deref()).icon;
+            providers.insert(provider.id, (provider.display_name, icon));
+        }
+    }
+    Ok(providers)
+}
+
+pub(super) fn page_icon(key: &str) -> Option<Value> {
+    macro_rules! logo {
+        ($group:literal, $key:literal) => {
+            include_bytes!(concat!(
+                "../../../desktop/assets/",
+                $group,
+                "/",
+                $key,
+                ".svg"
+            ))
+        };
+    }
+    let data: &[u8] = match key {
+        "agy" => logo!("agents", "agy"),
+        "aws" => logo!("providers", "aws"),
+        "baidu" => logo!("providers", "baidu"),
+        "claude" => logo!("providers", "claude"),
+        "claude-desktop" => logo!("agents", "claude-desktop"),
+        "codex" => logo!("agents", "codex"),
+        "copilot" => logo!("agents", "copilot"),
+        "deepseek" => logo!("providers", "deepseek"),
+        "dsh" => logo!("agents", "dsh"),
+        "gemini" => logo!("agents", "gemini"),
+        "kiro" => logo!("providers", "kiro"),
+        "openai" => logo!("providers", "openai"),
+        "opencode" => logo!("providers", "opencode"),
+        "openrouter" => logo!("providers", "openrouter"),
+        "pi" => logo!("agents", "pi"),
+        _ => return None,
+    };
+    Some(
+        json!({"src": format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(data))}),
+    )
+}
+
+fn usage_summary(period: &str) -> anyhow::Result<Value> {
+    let (period, days) = USAGE_SUMMARY_PERIODS
+        .iter()
+        .copied()
+        .find(|(candidate, _)| *candidate == period)
+        .context("period must be today, 7d or 30d")?;
     let state_dir = crate::config::stored_config_path()
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let summary = crate::usage::daily_usage_summary(&state_dir, days)?;
-    // The usage query can take long enough for an update, disable or removal to
-    // land meanwhile; re-check the page revision before returning any data.
-    {
-        let _lock = lock_state(&plugin_root)?;
-        let loaded = load_plugin_for_page(&plugin_root, id)?;
-        ensure_page_revision(&loaded, &plugin_root, revision)?;
-    }
+    let summary = crate::usage::daily_usage_summary(&state_dir, days)
+        .map_err(|_| anyhow!("cannot read usage summary"))?;
     let models: Vec<Value> = summary
         .models
         .iter()
@@ -141,16 +397,26 @@ pub fn page_read(id: &str, name: &str, period: &str, revision: &str) -> anyhow::
 /// read-only here because their settings can affect authorization or outbound
 /// requests; those settings change through the host config flow, which
 /// refreshes the provider and the authorization revision.
-pub fn page_options(id: &str, revision: &str, values_json: &str) -> anyhow::Result<Value> {
+pub fn page_options(id: &str, revision: &str, values_json: Option<&str>) -> anyhow::Result<Value> {
     validate_plugin_id(id)?;
-    let raw: Value = serde_json::from_str(values_json).context("parse --values-json object")?;
-    let values = raw
-        .as_object()
-        .context("--values-json must be a JSON object")?;
     let plugin_root = root()?;
     let _lock = lock_state(&plugin_root)?;
     let loaded = load_plugin_for_page(&plugin_root, id)?;
     ensure_page_revision(&loaded, &plugin_root, revision)?;
+    let Some(values_json) = values_json else {
+        return Ok(serde_json::to_value(declared_page_options(
+            &loaded.manifest,
+            &loaded.record.settings,
+        ))?);
+    };
+    ensure!(
+        values_json.len() <= MAX_PAGE_OPTIONS_BYTES,
+        PageError::OptionsTooLarge
+    );
+    let raw: Value = serde_json::from_str(values_json).context("parse --values-json object")?;
+    let values = raw
+        .as_object()
+        .context("--values-json must be a JSON object")?;
     // Enforced independently of the granted capability: older activations may
     // still carry ui.page.options@1.
     ensure!(
@@ -159,7 +425,7 @@ pub fn page_options(id: &str, revision: &str, values_json: &str) -> anyhow::Resu
     );
     ensure!(
         loaded.allows("ui.page.options@1"),
-        "ui.page.options@1 is not active"
+        PageError::CapabilityDenied("ui.page.options@1")
     );
     for (key, value) in values {
         ensure!(
@@ -272,9 +538,7 @@ fn load_plugin_for_page(plugin_root: &Path, id: &str) -> anyhow::Result<LoadedPl
             if installed {
                 Err(error)
             } else {
-                Err(anyhow!(
-                    "stale_revision: plugin `{id}` is no longer installed"
-                ))
+                Err(PageError::StaleRevision.into())
             }
         }
     }
@@ -285,18 +549,18 @@ fn ensure_page_revision(
     plugin_root: &Path,
     revision: &str,
 ) -> anyhow::Result<()> {
-    let activation = loaded
-        .activation()
-        .map_err(|_| anyhow!("stale_revision: plugin page revision is not available"))?;
+    let activation = loaded.activation().map_err(|_| PageError::StaleRevision)?;
     ensure!(
         revision == page_revision(activation),
-        "stale_revision: plugin page revision no longer matches"
+        PageError::StaleRevision
     );
     ensure!(
         loaded.manifest.schema_version == 2
             && loaded.record.enabled
+            && (loaded.manifest.ui.page.is_some() || !loaded.manifest.ui.panels.is_empty())
+            && loaded.allows("ui.page@1")
             && loaded.check_current(plugin_root).is_ok(),
-        "stale_revision: plugin page revision is no longer active"
+        PageError::StaleRevision
     );
     Ok(())
 }
@@ -320,6 +584,16 @@ fn read_page_assets(dir: &Path, page: &UiPageSpec) -> anyhow::Result<PageAssets>
 }
 
 fn read_page_asset(dir: &Path, relative: &str, remaining: &mut u64) -> anyhow::Result<String> {
+    let bytes = read_page_asset_bytes(dir, relative, remaining)?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("ui.page asset is not valid UTF-8: {relative}"))
+}
+
+fn read_page_asset_bytes(
+    dir: &Path,
+    relative: &str,
+    remaining: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
     validate_relative_plugin_path(relative)?;
     let mut current = dir.to_path_buf();
     let parts: Vec<&str> = relative.split('/').collect();
@@ -355,8 +629,7 @@ fn read_page_asset(dir: &Path, relative: &str, remaining: &mut u64) -> anyhow::R
         "ui.page assets exceed {MAX_PAGE_TOTAL_BYTES} bytes in total"
     );
     *remaining -= size;
-    String::from_utf8(bytes)
-        .with_context(|| format!("ui.page asset is not valid UTF-8: {relative}"))
+    Ok(bytes)
 }
 
 fn validate_page_option(manifest: &PluginManifest, key: &str, value: &Value) -> anyhow::Result<()> {

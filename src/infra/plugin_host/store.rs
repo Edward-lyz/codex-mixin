@@ -25,6 +25,8 @@ const HEALTH_GENERATION_FILE: &str = "health.generation";
 const TELEMETRY_FILE: &str = "telemetry.json";
 const PROBE_BUDGET_FILE: &str = "probe_budget.json";
 const PROBE_BUDGET_LOCK_FILE: &str = "probe_budget.lock";
+const HTTP_TOOLS_BUDGET_FILE: &str = "http_tools_budget.json";
+const HTTP_TOOLS_BUDGET_LOCK_FILE: &str = "http_tools_budget.lock";
 const SECRETS_KEY_FILE: &str = "secrets.key";
 const REDACTION_KEY_FILE: &str = "redaction.key";
 const SECRETS_ENCRYPTION: &str = "aes-256-gcm";
@@ -39,6 +41,8 @@ pub const MAX_AUTH_SESSION_BYTES: usize = 128 * 1024;
 pub struct PluginRegistryState {
     #[serde(default)]
     pub plugins: BTreeMap<String, InstalledPluginRecord>,
+    #[serde(default, skip_serializing_if = "super::tools::WebRoutes::is_empty")]
+    pub web_routes: super::tools::WebRoutes,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -48,6 +52,10 @@ pub struct InstalledPluginRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<InstalledPlanReceipt>,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "super::tools::HttpAccess::is_off")]
+    pub tools_http_access: super::tools::HttpAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_http_daily_calls: Option<u32>,
     pub source: String,
     pub installed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +259,8 @@ struct EncryptedSecretBox {
     ciphertext: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     expires_at_ms: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    account_epochs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +322,8 @@ impl LoadedPlugin {
         anyhow::ensure!(
             current.is_some_and(|r| r.enabled
                 && r.activation.as_ref() == Some(expected)
+                && r.tools_http_access == self.record.tools_http_access
+                && r.tools_http_daily_calls == self.record.tools_http_daily_calls
                 && r.plan == self.record.plan),
             "stale_activation: plugin was removed, changed, or disabled"
         );
@@ -576,10 +588,10 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
         let required = record.enabled
             && (record.plan.is_some()
                 || legacy_policy
-                || record
-                    .activation
-                    .as_ref()
-                    .is_some_and(|a| a.accepted.contains("extensions.plan@1")));
+                || record.activation.as_ref().is_some_and(|a| {
+                    a.accepted.contains("extensions.plan@1")
+                        || a.accepted.contains("privacy.detect@1")
+                }));
         if !dir.join(MANIFEST_FILE_NAME).is_file() {
             ensure!(!required, "mandatory plugin policy {id} is missing");
             continue;
@@ -693,6 +705,12 @@ pub fn effective_settings(
 }
 
 pub fn load_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut values = load_secret_values(root, id)?;
+    values.retain(|key, _| !key.starts_with('@'));
+    Ok(values)
+}
+
+fn load_secret_values(root: &Path, id: &str) -> anyhow::Result<BTreeMap<String, String>> {
     validate_plugin_id(id)?;
     let path = root.join("secrets").join(format!("{id}.json"));
     let raw = match fs::read_to_string(&path) {
@@ -748,6 +766,7 @@ fn read_secret_box(root: &Path, id: &str) -> anyhow::Result<Option<EncryptedSecr
 pub struct CredentialSnapshot {
     pub revision: Option<String>,
     pub expires_at_ms: Option<u64>,
+    pub(crate) account_epoch: Option<String>,
 }
 pub fn credential_snapshot(root: &Path, id: &str, key: &str) -> anyhow::Result<CredentialSnapshot> {
     let boxed = read_secret_box(root, id)?;
@@ -756,7 +775,236 @@ pub fn credential_snapshot(root: &Path, id: &str, key: &str) -> anyhow::Result<C
         expires_at_ms: boxed
             .as_ref()
             .and_then(|b| b.expires_at_ms.get(key).copied()),
+        account_epoch: boxed.and_then(|b| b.account_epochs.get(key).cloned()),
     })
+}
+// The slot epoch survives rotation and extension updates. An explicit sign-in or
+// manual credential replacement starts a new epoch without disclosing identity.
+pub(crate) fn checkin_account_ref(id: &str, key: &str, snapshot: &CredentialSnapshot) -> String {
+    slot_account_ref(id, key, snapshot.account_epoch.as_deref())
+}
+
+fn slot_account_ref(id: &str, key: &str, epoch: Option<&str>) -> String {
+    let epoch = epoch.unwrap_or("legacy");
+    let digest = super::sha256_hex(format!("mixin.checkin\0{id}\0{key}\0{epoch}").as_bytes());
+    format!("acct_{}", &digest[..32])
+}
+
+pub(crate) fn account_report_scope(
+    root: &Path,
+    plugin: &LoadedPlugin,
+) -> anyhow::Result<(Option<String>, Vec<String>)> {
+    if !plugin.allows("host.reports.accounts@1") {
+        return Ok((None, Vec::new()));
+    }
+    let id = &plugin.manifest.id;
+    let primary = plugin
+        .manifest
+        .capabilities
+        .provider
+        .as_ref()
+        .and_then(|provider| provider.credential_purpose.as_deref())
+        .map(|purpose| plugin.credential_key(purpose))
+        .transpose()?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let values = load_secret_values(root, id)?;
+    let epochs = read_secret_box(root, id)?
+        .map(|boxed| boxed.account_epochs)
+        .unwrap_or_default();
+    let mut refs = Vec::new();
+    let mut active = None;
+    for slot in plugin.credential_keys("host.reports.accounts")? {
+        let archive_prefix = format!("@profile/{slot}/");
+        for (key, value) in values
+            .iter()
+            .filter(|(key, _)| *key == &slot || key.starts_with(&archive_prefix))
+        {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let account = slot_account_ref(id, &slot, epochs.get(key).map(String::as_str));
+            if key == &slot && (active.is_none() || primary.as_ref() == Some(&slot)) {
+                active = Some(account.clone());
+            }
+            refs.push(account);
+        }
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    ensure!(
+        refs.len() <= MAX_REPORT_ACCOUNTS,
+        "report account scope exceeds 64 profiles"
+    );
+    Ok((active, refs))
+}
+
+pub(crate) struct SeatCredential {
+    pub key: String,
+    pub value: String,
+    pub snapshot: CredentialSnapshot,
+}
+
+fn pool_slots(
+    plugin: &LoadedPlugin,
+    method: &str,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    plugin.activation()?.permits("provider.account_pool@1")?;
+    let allowed = plugin.credential_keys("provider.account_pool")?;
+    Ok(plugin
+        .credential_keys(method)?
+        .intersection(&allowed)
+        .cloned()
+        .collect())
+}
+
+fn seat_slot<'a>(keys: &'a std::collections::BTreeSet<String>, stored: &str) -> Option<&'a str> {
+    let slot = stored
+        .strip_prefix("@profile/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(slot, _)| slot)
+        .unwrap_or(stored);
+    keys.get(slot).map(String::as_str)
+}
+
+pub(crate) fn provider_account_seats(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    method: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let id = &plugin.manifest.id;
+    let keys = pool_slots(plugin, method)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let values = load_secret_values(root, id)?;
+    let boxed = read_secret_box(root, id)?;
+    let renewable = if plugin.allows("auth.refresh@1") {
+        plugin.credential_keys("auth.refresh")?
+    } else {
+        Default::default()
+    };
+    let now = now_ms();
+    let mut seats = Vec::new();
+    for (stored, value) in &values {
+        let Some(slot) = seat_slot(&keys, stored).filter(|_| !value.trim().is_empty()) else {
+            continue;
+        };
+        let epoch = boxed
+            .as_ref()
+            .and_then(|data| data.account_epochs.get(stored))
+            .map(String::as_str);
+        let expires = boxed
+            .as_ref()
+            .and_then(|data| data.expires_at_ms.get(stored))
+            .copied();
+        let enabled = expires.is_none_or(|expires_at| expires_at > now) || renewable.contains(slot);
+        seats.push(
+            serde_json::json!({"account_ref":slot_account_ref(id, slot, epoch),
+            "selected": stored == slot, "expires_at_ms": expires, "enabled": enabled}),
+        );
+    }
+    Ok(seats)
+}
+
+pub(crate) fn resolve_seat(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    method: &str,
+    account: &str,
+) -> anyhow::Result<SeatCredential> {
+    ensure!(
+        account.len() == 37
+            && account
+                .strip_prefix("acct_")
+                .is_some_and(|id| id.bytes().all(|byte| byte.is_ascii_hexdigit())),
+        "invalid account seat"
+    );
+    let id = &plugin.manifest.id;
+    let keys = pool_slots(plugin, method)?;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let values = load_secret_values(root, id)?;
+    let boxed = read_secret_box(root, id)?;
+    let (stored, key, value) = find_seat(id, &keys, &values, boxed.as_ref(), account)?;
+    let snapshot = CredentialSnapshot {
+        revision: boxed.as_ref().map(|box_| box_.nonce.clone()),
+        expires_at_ms: boxed
+            .as_ref()
+            .and_then(|data| data.expires_at_ms.get(stored))
+            .copied(),
+        account_epoch: boxed
+            .as_ref()
+            .and_then(|data| data.account_epochs.get(stored))
+            .cloned(),
+    };
+    Ok(SeatCredential {
+        key: key.to_owned(),
+        value: value.to_owned(),
+        snapshot,
+    })
+}
+
+fn find_seat<'a>(
+    id: &str,
+    keys: &'a std::collections::BTreeSet<String>,
+    values: &'a BTreeMap<String, String>,
+    boxed: Option<&EncryptedSecretBox>,
+    account: &str,
+) -> anyhow::Result<(&'a str, &'a str, &'a str)> {
+    values
+        .iter()
+        .filter_map(|(stored, value)| {
+            let key = seat_slot(keys, stored)?;
+            let epoch = boxed
+                .and_then(|data| data.account_epochs.get(stored))
+                .map(String::as_str);
+            (!value.trim().is_empty() && slot_account_ref(id, key, epoch) == account).then_some((
+                stored.as_str(),
+                key,
+                value.as_str(),
+            ))
+        })
+        .next()
+        .context("permission_denied: account seat is unavailable")
+}
+
+pub(crate) fn commit_seat_refresh(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    account: &str,
+    expected: &SeatCredential,
+    response: &Value,
+    deadline: u64,
+) -> anyhow::Result<()> {
+    let (next, expiry) = parse_credential_update(&expected.key, &expected.snapshot, response)?;
+    let _state = plugin.effect_guard(root)?;
+    let id = &plugin.manifest.id;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let mut values = load_secret_values(root, id)?;
+    let boxed = read_secret_box(root, id)?;
+    let keys = pool_slots(plugin, "auth.refresh")?;
+    let (stored, _, current) = find_seat(id, &keys, &values, boxed.as_ref(), account)?;
+    let now = now_ms();
+    ensure!(
+        now < deadline && expiry.is_none_or(|expiry| now < expiry),
+        "expired seat refresh"
+    );
+    ensure!(
+        current == expected.value,
+        "conflict: account seat changed during refresh"
+    );
+    let stored = stored.to_owned();
+    let (mut expires, epochs) = boxed
+        .map(|data| (data.expires_at_ms, data.account_epochs))
+        .unwrap_or_default();
+    values.insert(stored.clone(), next.to_owned());
+    if let Some(expiry) = expiry {
+        expires.insert(stored, expiry);
+    } else {
+        expires.remove(&stored);
+    }
+    save_plugin_secrets(root, id, &values, expires, epochs)
 }
 pub fn commit_credential(
     root: &Path,
@@ -771,20 +1019,7 @@ pub fn commit_credential(
         plugin.credential_keys(method)?.contains(key),
         "permission_denied: undeclared credential write"
     );
-    let update = &result["credential_update"];
-    ensure!(
-        update["key"].as_str() == Some(key)
-            && update.get("expected_revision") == Some(&serde_json::json!(snapshot.revision)),
-        "conflict: credential transaction does not match"
-    );
-    let value = update["value"]
-        .as_str()
-        .filter(|v| !v.is_empty() && v.len() <= 128 * 1024)
-        .context("invalid credential update")?;
-    let expiry = match update.get("expires_at_ms") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().context("invalid credential expiry")?),
-    };
+    let (value, expiry) = parse_credential_update(key, snapshot, &result)?;
     let _state = lock_state(root)?;
     plugin.check_current(root)?;
     let id = &plugin.manifest.id;
@@ -800,15 +1035,42 @@ pub fn commit_credential(
         now < deadline && expiry.is_none_or(|v| v > now),
         "expired credential transaction"
     );
-    let mut values = load_plugin_secrets(root, id)?;
+    let mut values = load_secret_values(root, id)?;
     values.insert(key.into(), value.into());
-    let mut expires = boxed.map(|b| b.expires_at_ms).unwrap_or_default();
+    let (mut expires, mut epochs) = boxed
+        .map(|b| (b.expires_at_ms, b.account_epochs))
+        .unwrap_or_default();
+    if matches!(method, "auth.complete" | "auth.callback") {
+        epochs.insert(key.into(), uuid::Uuid::new_v4().to_string());
+    }
     if let Some(ts) = expiry {
         expires.insert(key.into(), ts);
     } else {
         expires.remove(key);
     }
-    save_plugin_secrets(root, id, &values, expires)
+    save_plugin_secrets(root, id, &values, expires, epochs)
+}
+
+pub(crate) fn parse_credential_update<'a>(
+    key: &str,
+    snapshot: &CredentialSnapshot,
+    result: &'a Value,
+) -> anyhow::Result<(&'a str, Option<u64>)> {
+    let update = &result["credential_update"];
+    ensure!(
+        update["key"].as_str() == Some(key)
+            && update.get("expected_revision") == Some(&serde_json::json!(snapshot.revision)),
+        "conflict: credential transaction does not match"
+    );
+    let value = update["value"]
+        .as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 128 * 1024)
+        .context("invalid credential update")?;
+    let expiry = match update.get("expires_at_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().context("invalid credential expiry")?),
+    };
+    Ok((value, expiry))
 }
 
 /// Non-blocking exclusive lock shared with `auth.refresh` for the same
@@ -819,7 +1081,6 @@ pub fn try_lock_auth_transaction(
     id: &str,
     key: &str,
 ) -> anyhow::Result<Option<fs::File>> {
-    use fs2::FileExt;
     validate_plugin_id(id)?;
     ensure!(
         !key.is_empty() && key.len() <= 128,
@@ -829,9 +1090,22 @@ pub fn try_lock_auth_transaction(
         .join("auth-transactions")
         .join(format!("{id}.{key}"))
         .with_extension("lock");
+    try_lock_plugin_file(&path)
+}
+
+/// Check-in owns its own lease, so a billing request cannot delay auth refresh
+/// on the inference path. Credential epochs still guard result persistence.
+pub(crate) fn try_lock_checkin(root: &Path, id: &str) -> anyhow::Result<Option<fs::File>> {
+    validate_plugin_id(id)?;
+    let path = root.join("account-checkins").join(format!("{id}.lock"));
+    try_lock_plugin_file(&path)
+}
+
+fn try_lock_plugin_file(path: &Path) -> anyhow::Result<Option<fs::File>> {
+    use fs2::FileExt;
     let parent = path
         .parent()
-        .context("auth transaction lock has no parent directory")?;
+        .context("plugin lock has no parent directory")?;
     fs::create_dir_all(parent)?;
     crate::platform::restrict_owner_only_dir(parent)?;
     let file = fs::OpenOptions::new()
@@ -839,12 +1113,12 @@ pub fn try_lock_auth_transaction(
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&path)?;
+        .open(path)?;
     crate::platform::set_owner_only_mode_on(&file)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(file)),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error).context("lock auth transaction"),
+        Err(error) => Err(error).context("lock plugin transaction"),
     }
 }
 
@@ -893,11 +1167,16 @@ pub fn replace_credential(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure!(active(), "expired credential transaction");
-    let mut values = load_plugin_secrets(root, id)?;
-    values.insert(key.into(), value);
-    let mut expires = boxed.map(|b| b.expires_at_ms).unwrap_or_default();
+    let mut values = load_secret_values(root, id)?;
+    let previously_configured = values.insert(key.into(), value).is_some();
+    let (mut expires, mut epochs) = boxed
+        .map(|b| (b.expires_at_ms, b.account_epochs))
+        .unwrap_or_default();
+    if !previously_configured {
+        epochs.insert(key.into(), uuid::Uuid::new_v4().to_string());
+    }
     expires.remove(key);
-    save_plugin_secrets(root, id, &values, expires)?;
+    save_plugin_secrets(root, id, &values, expires, epochs)?;
     credential_snapshot(root, id, key)
 }
 
@@ -931,11 +1210,13 @@ pub fn remove_credential(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure!(active(), "expired credential transaction");
     if let Some(boxed) = boxed {
-        let mut values = load_plugin_secrets(root, id)?;
+        let mut values = load_secret_values(root, id)?;
         values.remove(key);
         let mut expires = boxed.expires_at_ms;
+        let mut epochs = boxed.account_epochs;
         expires.remove(key);
-        save_plugin_secrets(root, id, &values, expires)?;
+        epochs.remove(key);
+        save_plugin_secrets(root, id, &values, expires, epochs)?;
     }
     credential_snapshot(root, id, key)
 }
@@ -948,19 +1229,32 @@ pub fn update_plugin_secrets(
     validate_plugin_id(id)?;
     let path = root.join("secrets").join(format!("{id}.json"));
     let _lock = crate::platform::oauth::lock_oauth(&path)?;
-    let mut secrets = load_plugin_secrets(root, id)?;
+    let mut secrets = load_secret_values(root, id)?;
+    let archived: BTreeMap<_, _> = secrets
+        .iter()
+        .filter(|(key, _)| key.starts_with('@'))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    secrets.retain(|key, _| !key.starts_with('@'));
+    let original = secrets.clone();
     if update(&mut secrets) {
         // A manual change invalidates any expiry information about the old value.
-        let mut expiry = read_secret_box(root, id)?
-            .map(|boxed| boxed.expires_at_ms)
+        let (mut expiry, mut epochs) = read_secret_box(root, id)?
+            .map(|boxed| (boxed.expires_at_ms, boxed.account_epochs))
             .unwrap_or_default();
-        if !expiry.is_empty() {
-            let original = load_plugin_secrets(root, id)?;
-            expiry.retain(|key, _| {
-                secrets.contains_key(key) && secrets.get(key) == original.get(key)
-            });
+        expiry.retain(|key, _| key.starts_with('@') || secrets.get(key) == original.get(key));
+        epochs.retain(|key, _| key.starts_with('@') || secrets.contains_key(key));
+        for (key, value) in &secrets {
+            if original.get(key) != Some(value) {
+                epochs.insert(key.clone(), uuid::Uuid::new_v4().to_string());
+            }
         }
-        save_plugin_secrets(root, id, &secrets, expiry)?;
+        let values = secrets
+            .iter()
+            .chain(archived.iter())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        save_plugin_secrets(root, id, &values, expiry, epochs)?;
     }
     Ok(secrets)
 }
@@ -970,6 +1264,7 @@ fn save_plugin_secrets(
     id: &str,
     secrets: &BTreeMap<String, String>,
     expires_at_ms: BTreeMap<String, u64>,
+    account_epochs: BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     let secrets_dir = root.join("secrets");
@@ -997,9 +1292,159 @@ fn save_plugin_secrets(
         nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
         ciphertext: base64::engine::general_purpose::STANDARD.encode(&buf),
         expires_at_ms,
+        account_epochs,
     };
     write_owner_only(&path, &serde_json::to_vec_pretty(&boxed)?)?;
     touch_pipeline_generation(root)
+}
+
+const DEFAULT_ACCOUNT_PROFILE: &str = "default";
+const MAX_ACCOUNT_PROFILES: usize = 32;
+const MAX_REPORT_ACCOUNTS: usize = 64;
+
+pub(crate) enum AccountChange {
+    Import {
+        value: String,
+        expires_at_ms: Option<u64>,
+        expected: Option<CredentialSnapshot>,
+    },
+    Use,
+    Remove,
+}
+
+pub(crate) fn query_account_profiles(root: &Path, id: &str, slot: &str) -> anyhow::Result<Value> {
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let values = load_secret_values(root, id)?;
+    let active_key = format!("@active/{slot}");
+    let archive_prefix = format!("@profile/{slot}/");
+    let active = values
+        .get(&active_key)
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_ACCOUNT_PROFILE);
+    let (expiry, epochs) = read_secret_box(root, id)?
+        .map(|b| (b.expires_at_ms, b.account_epochs))
+        .unwrap_or_default();
+    let profiles = values
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix(&archive_prefix)
+                .map(|name| (name, key.as_str(), false))
+        })
+        .chain(values.contains_key(slot).then_some((active, slot, true)))
+        .map(|(name, key, selected)| {
+            serde_json::json!({"name": name,
+            "selected": selected, "expires_at_ms": expiry.get(key),
+            "account_ref": slot_account_ref(id, slot, epochs.get(key).map(String::as_str))})
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({"plugin_id": id, "slot": slot, "profiles": profiles}))
+}
+
+pub(crate) fn change_account_profile(
+    root: &Path,
+    plugin: &LoadedPlugin,
+    slot: &str,
+    name: &str,
+    change: AccountChange,
+) -> anyhow::Result<()> {
+    validate_plugin_id(name)?;
+    let _state = plugin.effect_guard(root)?;
+    let id = &plugin.manifest.id;
+    let path = root.join("secrets").join(format!("{id}.json"));
+    let _lock = crate::platform::oauth::lock_oauth(&path)?;
+    let mut values = load_secret_values(root, id)?;
+    let active_key = format!("@active/{slot}");
+    let archive_prefix = format!("@profile/{slot}/");
+    let archive_key = format!("{archive_prefix}{name}");
+    let active = values
+        .get(&active_key)
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_ACCOUNT_PROFILE)
+        .to_owned();
+    let boxed = read_secret_box(root, id)?;
+    let (mut expiry, mut epochs) = boxed
+        .as_ref()
+        .map(|b| (b.expires_at_ms.clone(), b.account_epochs.clone()))
+        .unwrap_or_default();
+    match change {
+        AccountChange::Import {
+            value,
+            expires_at_ms,
+            expected,
+        } => {
+            ensure!(
+                expected.is_none_or(
+                    |snapshot| boxed.as_ref().map(|b| &b.nonce) == snapshot.revision.as_ref()
+                ),
+                "conflict: credential changed during import"
+            );
+            ensure!(
+                expires_at_ms.is_none_or(|expiry| expiry > now_ms()),
+                "expired imported credential"
+            );
+            ensure!(
+                !value.trim().is_empty() && value.len() <= MAX_AUTH_SESSION_BYTES,
+                "invalid credential file contents"
+            );
+            ensure!(
+                !values.contains_key(&archive_key)
+                    && !(active == name && values.contains_key(slot)),
+                "account profile already exists"
+            );
+            ensure!(
+                values
+                    .keys()
+                    .filter(|key| key.starts_with(&archive_prefix))
+                    .count()
+                    < MAX_ACCOUNT_PROFILES - usize::from(values.contains_key(slot)),
+                "too many account profiles"
+            );
+            epochs.insert(archive_key.clone(), uuid::Uuid::new_v4().to_string());
+            expiry.extend(expires_at_ms.map(|value| (archive_key.clone(), value)));
+            values.insert(archive_key, value);
+        }
+        AccountChange::Use => {
+            if active == name && values.contains_key(slot) {
+                return Ok(());
+            }
+            let next = values
+                .remove(&archive_key)
+                .context("account profile not found")?;
+            let prev = values.insert(slot.into(), next);
+            let prev_expiry = expiry.remove(slot);
+            let prev_epoch = epochs.remove(slot);
+            if let Some(prev) = prev {
+                let target = format!("{archive_prefix}{active}");
+                ensure!(
+                    !values.contains_key(&target),
+                    "active account conflicts with a saved profile"
+                );
+                values.insert(target.clone(), prev);
+                expiry.extend(prev_expiry.map(|value| (target.clone(), value)));
+                epochs.extend(prev_epoch.map(|value| (target, value)));
+            }
+            let next_expiry = expiry.remove(&archive_key);
+            let next_epoch = epochs.remove(&archive_key);
+            expiry.extend(next_expiry.map(|value| (slot.into(), value)));
+            epochs.extend(next_epoch.map(|value| (slot.into(), value)));
+            values.insert(active_key, name.into());
+        }
+        AccountChange::Remove => {
+            let key = if active == name && values.contains_key(slot) {
+                slot
+            } else {
+                &archive_key
+            };
+            ensure!(values.remove(key).is_some(), "account profile not found");
+            expiry.remove(key);
+            epochs.remove(key);
+            if key == slot && !values.keys().any(|key| key.starts_with(&archive_prefix)) {
+                values.remove(&active_key);
+            }
+        }
+    }
+    save_plugin_secrets(root, id, &values, expiry, epochs)
 }
 
 pub fn remove_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<()> {
@@ -1009,6 +1454,21 @@ pub fn remove_plugin_secrets(root: &Path, id: &str) -> anyhow::Result<()> {
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         let _ = touch_pipeline_generation(root);
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_checkin_state(root: &Path, id: &str) -> anyhow::Result<()> {
+    validate_plugin_id(id)?;
+    for path in [
+        super::account_checkins::ledger_path(root, id),
+        super::account_checkins::controls_path(root, id),
+    ] {
+        match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -1182,19 +1642,53 @@ pub fn consume_probe_budget(
     plugin_id: &str,
     max_daily: u32,
 ) -> anyhow::Result<(u32, u32)> {
+    consume_daily_call(
+        root,
+        plugin_id,
+        max_daily,
+        PROBE_BUDGET_FILE,
+        PROBE_BUDGET_LOCK_FILE,
+    )?
+    .with_context(|| {
+        format!("daily probe budget exhausted for plugin `{plugin_id}` ({max_daily}/{max_daily})")
+    })
+}
+
+pub(super) fn consume_http_tools_budget(
+    root: &Path,
+    plugin_id: &str,
+    max_daily: u32,
+) -> anyhow::Result<bool> {
+    Ok(consume_daily_call(
+        root,
+        plugin_id,
+        max_daily,
+        HTTP_TOOLS_BUDGET_FILE,
+        HTTP_TOOLS_BUDGET_LOCK_FILE,
+    )?
+    .is_some())
+}
+
+fn consume_daily_call(
+    root: &Path,
+    plugin_id: &str,
+    max_daily: u32,
+    budget_file: &str,
+    budget_lock: &str,
+) -> anyhow::Result<Option<(u32, u32)>> {
     ensure_owner_only_dir(root)?;
-    let lock_path = root.join(PROBE_BUDGET_LOCK_FILE);
+    let lock_path = root.join(budget_lock);
     let lock_file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
-        .with_context(|| format!("open probe budget lock {}", lock_path.display()))?;
+        .with_context(|| format!("open call budget lock {}", lock_path.display()))?;
     let _ = crate::platform::set_owner_only_mode(&lock_path);
-    crate::platform::lock_exclusive(&lock_file).context("acquire probe budget lock")?;
+    crate::platform::lock_exclusive(&lock_file).context("acquire call budget lock")?;
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let path = root.join(PROBE_BUDGET_FILE);
+    let path = root.join(budget_file);
     let mut budget = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<ProbeBudgetState>(&raw)
             .with_context(|| format!("parse probe budget file {}", path.display()))?,
@@ -1209,14 +1703,13 @@ pub fn consume_probe_budget(
         budget.counts.clear();
     }
     let used = budget.counts.get(plugin_id).copied().unwrap_or(0);
-    ensure!(
-        used < max_daily,
-        "daily probe budget exhausted for plugin `{plugin_id}` ({used}/{max_daily})"
-    );
+    if used >= max_daily {
+        return Ok(None);
+    }
     let next = used + 1;
     budget.counts.insert(plugin_id.to_owned(), next);
     write_owner_only(&path, &serde_json::to_vec_pretty(&budget)?)?;
-    Ok((next, max_daily))
+    Ok(Some((next, max_daily)))
 }
 
 pub fn probe_budget_usage(root: &Path, plugin_id: &str) -> u32 {

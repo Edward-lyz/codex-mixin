@@ -46,7 +46,42 @@ const SAFE_ERROR_CODES = new Set([
   'unavailable',
 ]);
 
+// The wire suffix versions a grant. Plugin authors can use the nested
+// mixin.gateway.onAttempt form without repeating a grant in JS.
+const DIRECT_METHODS = [
+  'gateway.on_request',
+  'gateway.on_attempt',
+  'gateway.on_begin',
+  'gateway.on_finish',
+  'gateway.on_event',
+  'gateway.on_response',
+  'gateway.on_route',
+  'gateway.on_account',
+  'gateway.on_provider',
+  'gateway.on_headers',
+  'gateway.on_usage',
+  'gateway.on_sign_in',
+  'auth.checkin',
+  'auth.calls',
+  'auth.import',
+  'agent.own',
+  'privacy.detect',
+  'tool.list',
+  'tool.call',
+  'search.list',
+  'search.query',
+  'search.read',
+];
 const METHOD_CAPABILITIES = {
+  'page.service': 'ui.page.service@1',
+  'auth.action': 'auth.actions@1',
+  'auth.actions': 'auth.actions@1',
+  'auth.cli_install': 'auth.vendor_cli@1',
+  'auth.cli_installed': 'auth.vendor_cli@1',
+  ...Object.fromEntries(['auth.prompt','auth.validate','auth.authorize','auth.callback','auth.cancel_authorization']
+    .map(name => [name, 'auth.interactive@1'])),
+  'provider.fetch': 'provider.fetch@1',
+  'provider.fetch_read': 'provider.fetch@1',
   'provider.prepare_request': 'provider.http@1',
   'provider.list_models': 'provider.http@1',
   'provider.fetch_quota': 'provider.http@1',
@@ -61,13 +96,14 @@ const METHOD_CAPABILITIES = {
   'extension.migrate': 'state.own@1',
   'observer.on_turn_finished': 'observer.health@1',
   'agent.render_patches': 'agent.patches@1',
-  'gateway.on_request': 'gateway.on_request@1',
+  ...Object.fromEntries(DIRECT_METHODS.map(name => [name, name + '@1'])),
   'ui.render': 'ui.view@1',
   'action.run': 'ui.action@1',
 };
 
 const HOST_METHOD_CAPABILITIES = {
   'host.log': 'host.log@1',
+  'host.toast': 'host.toast@1',
   'host.credentials.status': 'host.credentials.status@1',
   'host.read': 'host.read.usage_summary@1',
   'host.models.load': 'host.models.load@1',
@@ -79,6 +115,13 @@ const HOST_METHOD_CAPABILITIES = {
   'host.auth.remove': 'host.auth.remove@1',
 };
 
+// Public discovery uses exactly the tables used by dispatch and host calls.
+// These are protocol names for diagnostics, not a second set of handlers.
+export const pluginApi = Object.freeze({
+  callbacks: Object.freeze(METHOD_CAPABILITIES),
+  host: Object.freeze(HOST_METHOD_CAPABILITIES),
+});
+
 // Activation-period reporting capabilities are only accepted when serve() has
 // an activate implementation; otherwise the plugin cannot honor them.
 const ACTIVATION_CAPABILITIES = new Set([
@@ -89,7 +132,30 @@ const ACTIVATION_CAPABILITIES = new Set([
 
 // The gateway only dispatches this hook after negotiating plugin API 1.1, so a
 // 1.0 handshake never accepts it even if the host lists it in `offered`.
-const API_1_1_CAPABILITIES = new Set(['gateway.on_request@1']);
+const API_1_1_CAPABILITIES = new Set(DIRECT_METHODS.map(name => METHOD_CAPABILITIES[name]));
+API_1_1_CAPABILITIES.add('gateway.model_map@1');
+API_1_1_CAPABILITIES.add('gateway.request_options@1');
+API_1_1_CAPABILITIES.add('provider.fetch@1');
+API_1_1_CAPABILITIES.add('provider.account_pool@1');
+API_1_1_CAPABILITIES.add('auth.interactive@1');
+API_1_1_CAPABILITIES.add('auth.actions@1');
+API_1_1_CAPABILITIES.add('auth.vendor_cli@1');
+API_1_1_CAPABILITIES.add('ui.page.service@1');
+const gateway = Object.freeze({
+  accept: () => ({ decision: 'accept' }),
+  retry: () => ({ decision: 'retry' }),
+  reject: () => ({ decision: 'reject' }),
+  failover: () => ({ decision: 'failover' }),
+  skip: () => ({ skip: true }),
+  selectAccount: account_ref => ({account_ref}),
+  drop: () => ({ drop: true }),
+  fail: reason => {
+    if (reason !== 'empty_reply') throw new MixinError('invalid_input', 'unknown terminal failure');
+    return { fail: reason };
+  },
+  replace: body => ({ body }),
+  order: order => ({ order }),
+});
 
 const LOG_LEVELS = new Set(['info', 'warn', 'error']);
 const READ_NAMES = new Set(['usage:summary']);
@@ -232,7 +298,7 @@ function createReverseRequester(options, transport) {
   };
 }
 
-function createRequestMixin({ connection, params, defaults, callHost }) {
+function createRequestMixin({ connection, params, defaults, callHost, signal }) {
   const settings = buildSettings(params, defaults);
   const credentials = buildCredentials(params);
   const boundProvider = typeof params?.provider_id === 'string' && params.provider_id
@@ -461,6 +527,7 @@ function createRequestMixin({ connection, params, defaults, callHost }) {
   }
 
   async function invokeHost(method, reverseParams) {
+    if (signal?.aborted) throw new MixinError('call_expired', 'plugin call was cancelled');
     const callId = params && params.call_id;
     if (typeof callId !== 'string' || !callId.trim()) {
       throw new MixinError('permission_denied', 'host call requires an active plugin call');
@@ -509,10 +576,12 @@ function createRequestMixin({ connection, params, defaults, callHost }) {
   }
 
   return Object.freeze({
+    ...(signal ? { signal } : {}),
     option,
     options: optionsFor,
     account,
     read,
+    gateway,
     auth: Object.freeze({
       get: authGet,
       lock: authLock,
@@ -540,6 +609,18 @@ function createRequestMixin({ connection, params, defaults, callHost }) {
     }),
     app: Object.freeze({
       log,
+    }),
+    tui: Object.freeze({
+      async showToast(options) {
+        const {title = '', message, variant = 'info'} = options?.body ?? options ?? {};
+        if (typeof title !== 'string' || typeof message !== 'string' || !message.trim() ||
+            !['info','warning','success','error'].includes(variant)) {
+          throw new MixinError('invalid_input','invalid notification');
+        }
+        return invokeHost('host.toast', {
+          title: redactSecrets(title, credentials), message: redactSecrets(message, credentials), variant,
+        });
+      },
     }),
   });
 }
@@ -597,6 +678,11 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
   const settings = buildSettings({ settings: params.settings }, defaults);
   const boundProvider = record.providerId;
   const view = createConfigView({ settings, boundProvider });
+  const accountGrant = record.connection.accepted.has('host.reports.accounts@1');
+  const allowedAccounts = accountGrant && Array.isArray(params.accounts)
+    ? new Set(params.accounts.filter(ref => typeof ref === 'string' && /^acct_[a-f0-9]{32}$/.test(ref)))
+    : new Set();
+  const currentAccount = allowedAccounts.has(params.account_ref) ? params.account_ref : undefined;
 
   function assertActive() {
     if (record.controller.signal.aborted) {
@@ -612,6 +698,28 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
       throw new MixinError('permission_denied', 'Reporting is bound to the active provider');
     }
     return provider;
+  }
+
+  function account(provider = boundProvider) {
+    assertActive();
+    assertProvider(provider);
+    return currentAccount;
+  }
+
+  function accounts(provider = boundProvider) {
+    assertActive();
+    assertProvider(provider);
+    return Object.freeze([...allowedAccounts]);
+  }
+
+  function reportAccount(options) {
+    if (options === undefined) return {};
+    if (!isPlainObject(options)) throw new MixinError('invalid_input', 'report options must be an object');
+    if (options.account === undefined) return {};
+    if (!allowedAccounts.has(options.account)) {
+      throw new MixinError('permission_denied', 'Reporting account is outside the active scope');
+    }
+    return { account: options.account };
   }
 
   async function callHost(method, wireParams) {
@@ -663,22 +771,24 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
     throw new MixinError('invalid_input', 'tag value must be a string or null');
   }
 
-  async function load(provider, loads) {
+  async function load(provider, loads, options) {
     const name = assertProvider(provider);
     const entries = validateModelMap(loads, 'loads', validateLoadEntry);
     return callHost('host.models.load', {
       activation_id: record.activationId,
       provider: name,
+      ...reportAccount(options),
       loads: entries,
     });
   }
 
-  async function tag(provider, tags) {
+  async function tag(provider, tags, options) {
     const name = assertProvider(provider);
     const entries = validateModelMap(tags, 'tags', validateTagEntry);
     return callHost('host.models.tag', {
       activation_id: record.activationId,
       provider: name,
+      ...reportAccount(options),
       tags: entries,
     });
   }
@@ -689,7 +799,7 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
       throw new MixinError('invalid_input', 'usage call must be an object');
     }
     for (const key of Object.keys(call)) {
-      if (!USAGE_CALL_KEYS.has(key)) {
+      if (!USAGE_CALL_KEYS.has(key) && !(accountGrant && key === 'account')) {
         throw new MixinError('invalid_input', `unsupported usage call field: ${key}`);
       }
     }
@@ -720,6 +830,7 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
     return callHost('host.usage.report', {
       activation_id: record.activationId,
       provider: name,
+      ...reportAccount(call),
       call: wireCall,
     });
   }
@@ -727,6 +838,7 @@ function createActivationMixin({ record, params, defaults, transport, timeoutMs 
   return Object.freeze({
     option: view.option,
     options: view.options,
+    ...(accountGrant ? { account, accounts } : {}),
     config: Object.freeze({
       get() {
         return Object.freeze(view.options());
@@ -751,14 +863,99 @@ function resolveCapabilities(options) {
 }
 
 function createRuntime(options, transport, state) {
-  const handlers = options.handlers || {};
+  const handlers = { ...options.handlers };
   const capabilities = resolveCapabilities(options);
+  for (const [group, callbacks] of Object.entries(options.mixin ?? {})) {
+    if (!isPlainObject(callbacks)) throw new TypeError('invalid mixin.' + group);
+    for (const [key, handler] of Object.entries(callbacks)) {
+      const name = group === 'agent' && key === 'connect' ? 'agent.render_patches'
+        : group + '.' + key.replace(/[A-Z]/g, c => '_' + c.toLowerCase());
+      if (!own(METHOD_CAPABILITIES, name) || typeof handler !== 'function')
+        throw new TypeError('unknown mixin callback: ' + name);
+      if (own(handlers, name)) throw new TypeError('duplicate mixin callback: ' + name);
+      handlers[name] = handler;
+      if (!options.capabilities && !options.manifest) capabilities.add(METHOD_CAPABILITIES[name]);
+    }
+  }
+  // Optional modifiers have no separate callback. The approved manifest
+  // and host grant still determine which changes can leave the process.
+  if (!options.capabilities && !options.manifest) {
+    if (handlers['gateway.on_begin']) capabilities.add('gateway.model_map@1');
+    if (handlers['gateway.on_begin'] || handlers['gateway.on_provider']) capabilities.add('gateway.request_options@1');
+  }
+  // A strategy can only reorder the host's current candidates. Use a normal
+  // select setting so strategy changes use the usual revision and audit path.
+  if (options.strategies !== undefined) {
+    const strategies = options.strategies;
+    if (!isPlainObject(strategies) || Object.values(strategies).some(f => typeof f !== 'function') ||
+        own(handlers, 'gateway.on_route')) throw new TypeError('invalid or duplicate route strategies');
+    handlers['gateway.on_route'] = ctx => {
+      const choice = ctx.mixin.option('route_strategy');
+      if (!choice) return {};
+      if (!own(strategies, choice)) throw new MixinError('invalid_input', 'unknown strategy');
+      return strategies[choice](ctx);
+    };
+    if (!options.capabilities && !options.manifest) capabilities.add('gateway.on_route@1');
+  }
   const required = new Set(options.required || []);
   const actions = Array.isArray(options.actions) ? options.actions : [];
   const defaults = snapshotDefaults(options.defaults);
   const requireCallId = Boolean(options.requireCallId);
   let connection = null;
   const callHost = createReverseRequester(options, transport);
+  const active = new Map();
+  let maxActive = 16;
+  const streams = new Map();
+  // A fetch returns headers before its body is drained. Keep its call
+  // addressable by both the original invocation and the SDK stream id.
+  const fetchCalls = new Map();
+  // Even a lost close notification must not retain a provider session forever.
+  const streamIdleMs = 60_000;
+  function closeStream(id) {
+    const entry = streams.get(id);
+    if (!entry) return;
+    streams.delete(id);
+    fetchCalls.delete(entry.callId);
+    clearTimeout(entry.timer);
+    entry.controller.abort();
+    entry.reader?.cancel().catch(() => {});
+  }
+  if (handlers['provider.fetch']) {
+    if (handlers['provider.fetch_read']) throw new TypeError('provider.fetch_read is SDK-managed');
+    handlers['provider.fetch_read'] = async ({input, signal}) => {
+      const entry = streams.get(input.id);
+      if (!entry || entry.busy || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 65536)
+        throw new MixinError('invalid_input', 'invalid stream read');
+      entry.busy = true;
+      const close = () => closeStream(input.id);
+      signal.addEventListener('abort', close, {once:true});
+      entry.timer.refresh();
+      try {
+        while (!entry.pending?.length) {
+          const next = await entry.reader?.read();
+          if (!next || next.done) {
+            close();
+            return {done:true};
+          }
+          if (!(next.value instanceof Uint8Array)) throw new MixinError('invalid_input','expected bytes');
+          entry.pending = next.value;
+        }
+        const bytes = entry.pending.subarray(0,input.limit);
+        entry.pending = entry.pending.subarray(bytes.length);
+        return {chunk:Buffer.from(bytes).toString('base64')};
+      } catch (error) {
+        close();
+        throw error;
+      } finally {
+        signal.removeEventListener('abort',close);
+        entry.busy = false;
+      }
+    };
+  }
+  state.cancelPending = () => {
+    for (const controller of active.values()) controller.abort();
+    for (const id of streams.keys()) closeStream(id);
+  };
 
   return async function dispatch(method, rawParams) {
     const params = isPlainObject(rawParams) ? rawParams : {};
@@ -794,6 +991,11 @@ function createRuntime(options, transport, state) {
       if (state) state.connection = connection;
       const reply = { api, accepted: offered };
       if (api.minor >= 1) {
+        const offeredLimit = params.limits?.max_in_flight;
+        if (Number.isSafeInteger(offeredLimit) && offeredLimit > 0) {
+          maxActive = Math.min(maxActive, offeredLimit);
+        }
+        reply.supports_cancel = true;
         reply.implemented_methods = Object.keys(METHOD_CAPABILITIES).filter(
           (name) => connection.accepted.has(METHOD_CAPABILITIES[name]) && typeof handlers[name] === 'function',
         );
@@ -805,6 +1007,16 @@ function createRuntime(options, transport, state) {
     if (method === 'plugin.handshake') {
       throw new MixinError('permission_denied', 'plugin is already negotiated');
     }
+    if (method === 'plugin.cancelled' && connection.api.minor >= 1) {
+      active.get(params.call_id)?.abort();
+      const streamId = fetchCalls.get(params.call_id);
+      if (streamId !== undefined) closeStream(streamId);
+      return;
+    }
+    if (method === 'provider.fetch_close' && connection.accepted.has('provider.fetch@1')) {
+      closeStream(params.id);
+      return;
+    }
     const handler = own(handlers, method) ? handlers[method] : null;
     if (typeof handler !== 'function') {
       throw new MixinError('unavailable', `Method not found: ${method}`, { rpcCode: -32601 });
@@ -814,13 +1026,103 @@ function createRuntime(options, transport, state) {
     if (!requiredCap || !connection.accepted.has(requiredCap) || ((connection.api.minor >= 1 || requireCallId) && !callIdOk)) {
       throw new MixinError('permission_denied', 'permission_denied');
     }
-    const mixin = createRequestMixin({ connection, params, defaults, callHost });
-    return handler({ mixin, input: params.input || {} });
+    if (connection.api.minor < 1) {
+      const mixin = createRequestMixin({ connection, params, defaults, callHost });
+      return handler({ mixin, input: params.input || {} });
+    }
+    const id = params.call_id;
+    if (id.length > 128 || active.has(id) || fetchCalls.has(id) || active.size >= maxActive) {
+      throw new MixinError('rate_limited', 'too many or invalid in-flight calls');
+    }
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const mixin = createRequestMixin({ connection, params, defaults, callHost, signal });
+    active.set(id, controller);
+    let onAbort;
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(new MixinError('call_expired', 'plugin call was cancelled'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const result = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        const progress = method === 'auth.cli_install' ? (done, total) => {
+          if (active.get(id) !== controller || signal.aborted)
+            throw new MixinError('call_expired', 'installation ended');
+          if (!Number.isSafeInteger(done) || done < 0 ||
+              (total !== undefined && (!Number.isSafeInteger(total) || total < done)))
+            throw new MixinError('invalid_input','invalid byte count');
+          if (!transport?.notify) throw new MixinError('unavailable','no progress transport');
+          transport.notify('plugin.cli_progress', {call_id:id,done,...(total === undefined ? {} : {total})});
+        } : undefined;
+        return handler({ mixin, input: params.input || {}, signal, progress });
+      });
+      const output = await Promise.race([cancelled, result]);
+      if (method !== 'provider.fetch') return output;
+      const streamId = params.input?.id;
+      if (!(output instanceof Response) || typeof streamId !== 'string' || !streamId ||
+          streams.has(streamId) || streams.size >= maxActive) {
+        controller.abort();
+        throw new MixinError('invalid_input','expected an available provider Response');
+      }
+      const reader = output.body?.getReader();
+      const timer = setTimeout(() => closeStream(streamId), streamIdleMs);
+      timer.unref();
+      streams.set(streamId,{reader,controller,timer,callId:id});
+      fetchCalls.set(id,streamId);
+      const headers = {};
+      for (const name of ['content-type','retry-after','x-request-id']) {
+        if (output.headers.has(name)) headers[name]=output.headers.get(name);
+      }
+      return {status:output.status,headers};
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      active.delete(id);
+    }
   };
 }
 
 export function createPlugin(options = {}) {
   return createRuntime(options, options.transport || null, { apiMinor: 1 });
+}
+
+// Explicitly reuse closed, read-only forms for MCP. Never turn an arbitrary
+// UI action, a bound login flow or a confirmation into an agent tool.
+export function actionTools(manifest, names, run) {
+  const allowed = new Map();
+  for (const name of names) {
+    const action = manifest.ui?.actions?.find(a => a.id === name);
+    if (!action || action.dangerous || action.binding || action.requires_target_model ||
+        action.input_schema?.type !== 'object' || action.input_schema.additionalProperties !== false ||
+        manifest.permissions?.credentials?.['action.run/' + name] || allowed.has(name)) {
+      throw new TypeError('not an eligible tool: ' + name);
+    }
+    allowed.set(name, { name, description: action.description || action.label, inputSchema: action.input_schema });
+  }
+  return {
+    list: () => ({tools: [...allowed.values()]}),
+    async call({mixin, input, signal}) {
+      const def = allowed.get(input.name);
+      const args = input.arguments;
+      if (!def || !isPlainObject(args) || def.inputSchema.required?.some(k => !own(args,k)) ||
+          Object.entries(args).some(([key, value]) => {
+            if (!own(def.inputSchema.properties, key)) return true;
+            switch (def.inputSchema.properties[key].type) {
+              case 'integer': return !Number.isSafeInteger(value);
+              case 'number': return !Number.isFinite(value);
+              // Match the host's action form byte limit, including non-ASCII input.
+              case 'string': return typeof value !== 'string' || Buffer.byteLength(value) > 4096;
+              case 'boolean': return typeof value !== 'boolean';
+              default: return true;
+            }
+          })) {
+        return {isError:true,content:[{type:'text',text:'Invalid tool name or arguments'}]};
+      }
+      const result = await run({mixin,signal,input:{action_id:input.name,input:args}});
+      if (result.ok !== true) return {isError:true,content:[{type:'text',text:'Tool invocation failed'}]};
+      return {content:[{type:'text',text:JSON.stringify(result.data)}],structuredContent:result.data};
+    },
+  };
 }
 
 export function serve(options = {}) {
@@ -843,6 +1145,9 @@ export function serve(options = {}) {
   }
 
   const transport = {
+    notify(method,params) {
+      if (!stdinClosed) writeLine({jsonrpc:'2.0',method,params});
+    },
     call(method, params, { timeoutMs } = {}) {
       return new Promise((resolve, reject) => {
         if (stdinClosed) {
@@ -922,6 +1227,10 @@ export function serve(options = {}) {
         handleActivation(req.params || {});
         return;
       }
+      if ((req.method === 'plugin.cancelled' || req.method === 'provider.fetch_close') && req.id === undefined) {
+        void dispatch(req.method, req.params).catch(() => {});
+        return;
+      }
       void (async () => {
         try {
           const result = await dispatch(req.method, req.params || {});
@@ -945,6 +1254,7 @@ export function serve(options = {}) {
   rl.on('close', () => {
     stdinClosed = true;
     endActivation();
+    state.cancelPending();
     rejectAllPending('unavailable', 'plugin stdin closed');
   });
   return dispatch;

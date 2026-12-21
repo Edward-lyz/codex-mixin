@@ -27,6 +27,10 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "login_stdio": true,
             "agent_management": true,
             "native_plugins": true,
+            "native_plugin_tools_stdio": true,
+            "native_plugin_tools_http": true,
+            "system_web_tools": true,
+            "native_plugin_source_pins": true,
             "provider_oauth_login": true,
             // The default ChatGPT account is an ordinary provider instance; the
             // published `official` row projects it, and every row advertises the
@@ -138,7 +142,19 @@ fn provider_catalog() -> Value {
 }
 
 pub(super) fn command_error(error: &anyhow::Error) -> Value {
-    use codex_mixin::application::native_plugins::PlanDenial;
+    use codex_mixin::application::native_plugins::{PageError, PlanDenial};
+
+    if let Some(page) = error.downcast_ref::<PageError>() {
+        let code = match page {
+            PageError::StaleRevision => "stale_revision",
+            PageError::OptionsTooLarge => "options_too_large",
+            PageError::CapabilityDenied(_) => "capability_denied",
+        };
+        return json!({"protocol_version": PROTOCOL_VERSION, "error": {
+            "code": code, "message": page.to_string(), "committed": false,
+            "stage": "page", "retryable": matches!(page, PageError::StaleRevision),
+        }});
+    }
 
     if let Some(denial) = error.downcast_ref::<PlanDenial>() {
         let (code, retryable, stage) = match denial {

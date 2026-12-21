@@ -48,6 +48,8 @@ pub(crate) async fn preflight_with_state(
             activation: Some(activation.clone()),
             plan: None,
             enabled: true,
+            tools_http_access: crate::plugin_host::tools::HttpAccess::Off,
+            tools_http_daily_calls: None,
             source: String::new(),
             installed_at_ms: 0,
             mixin_provider_id: None,
@@ -100,47 +102,79 @@ pub(super) async fn handshake(
     let reply = handle
         .call("plugin.handshake", params, DEFAULT_RPC_TIMEOUT, None)
         .await?;
-    a.accept(
+    let supports_cancel = a.api.minor >= 1 && reply["supports_cancel"] == true;
+    let accepted = a.accept(
         &plugin.manifest,
         serde_json::from_value::<HandshakeReply>(reply).context("invalid plugin handshake")?,
         migrating,
-    )
+    )?;
+    handle
+        .supports_cancel
+        .store(supports_cancel, std::sync::atomic::Ordering::Release);
+    Ok(accepted)
 }
 pub(super) fn authorize(p: &LoadedPlugin, method: &str) -> anyhow::Result<()> {
-    p.activation()?.permits(match method {
-        "provider.prepare_request" | "provider.list_models" | "provider.fetch_quota" => {
-            "provider.http@1"
-        }
-        "auth.begin" | "auth.complete" => "auth.browser@1",
-        "auth.refresh" => "auth.refresh@1",
-        "agent.render_patches" => "agent.patches@1",
-        "probe.plan" | "probe.analyze" => "probe.active@1",
-        "ui.render" => "ui.view@1",
-        "action.run" => "ui.action@1",
-        "observer.on_turn_finished" => "observer.health@1",
-        "gateway.on_request" => "gateway.on_request@1",
-        "extension.attempt" => "observe.attempt@1",
-        "extension.turn" => "observe.turn@1",
-        "extension.tick" => "task.interval@1",
-        _ => anyhow::bail!("unsupported v2 method: {method}"),
-    })
+    let grant = crate::plugin::negotiation::callbacks()
+        .find_map(|(name, grant)| (name == method).then_some(grant))
+        .with_context(|| format!("unsupported v2 method: {method}"))?;
+    p.activation()?.permits(grant)
 }
 pub(super) fn scope(method: &str, input: &Value) -> anyhow::Result<String> {
-    if method == "action.run" {
+    if method == "auth.refresh" && input["checkin_account_ref"].is_string() {
+        Ok("auth.refresh/checkin".into())
+    } else if pooled_account(method, input).is_some() {
+        Ok(format!("{method}/seat"))
+    } else if method == "action.run" {
         Ok(format!(
             "action.run/{}",
             input["action_id"].as_str().context("missing action id")?
+        ))
+    } else if matches!(method, "auth.checkin" | "auth.calls" | "auth.action") {
+        Ok(format!(
+            "{method}/{}",
+            input["purpose"]
+                .as_str()
+                .context("missing account credential purpose")?
         ))
     } else {
         Ok(method.to_string())
     }
 }
+
+fn pooled_account<'a>(method: &str, input: &'a Value) -> Option<&'a str> {
+    matches!(
+        method,
+        "provider.prepare_request" | "provider.fetch" | "auth.refresh"
+    )
+    .then(|| input["account_ref"].as_str())
+    .flatten()
+}
+
 pub(super) fn envelope(
     root: &Path,
     p: &LoadedPlugin,
     method: &str,
     mut input: Value,
 ) -> anyhow::Result<Value> {
+    let is_checkin = method == "auth.checkin";
+    let is_account_call = matches!(method, "auth.checkin" | "auth.calls" | "auth.action");
+    let _checkin_guard = if is_checkin {
+        let guard = p.effect_guard(root)?;
+        anyhow::ensure!(
+            crate::plugin_host::load_state(root)?
+                .plugins
+                .get(&p.manifest.id)
+                .is_some_and(|record| record.settings == p.record.settings)
+                && effective_settings(&p.manifest, &p.record.settings)
+                    .get("auto_checkin")
+                    .and_then(Value::as_bool)
+                    == Some(true),
+            "check-in is disabled or its settings changed"
+        );
+        Some(guard)
+    } else {
+        None
+    };
     if method == "provider.prepare_request"
         && let Some(map) = input.as_object_mut()
     {
@@ -153,15 +187,87 @@ pub(super) fn envelope(
             json!(if force { "auth_rejected" } else { "request" }),
         );
     }
+    let seat = pooled_account(method, &input)
+        .map(|account| crate::plugin_host::store::resolve_seat(root, p, method, account))
+        .transpose()?;
     let scope = scope(method, &input)?;
-    let mut keys = p.credential_keys(&scope)?;
-    if matches!(method, "auth.complete" | "gateway.on_request") {
+    let scoped_checkin_refresh =
+        method == "auth.refresh" && input["checkin_account_ref"].is_string();
+    let mut keys = p.credential_keys(
+        if is_account_call || seat.is_some() || scoped_checkin_refresh {
+            method
+        } else {
+            &scope
+        },
+    )?;
+    if matches!(
+        method,
+        "auth.complete"
+            | "auth.callback"
+            | "auth.import"
+            | "auth.actions"
+            | "auth.cli_installed"
+            | "auth.cli_install"
+            | "privacy.detect"
+    ) || method.starts_with("gateway.")
+        || method.starts_with("agent.")
+    {
         keys.clear();
     }
-    if method == "auth.refresh" {
+    if method == "auth.refresh" || is_account_call {
         keys.retain(|key| input["purpose"].as_str() == Some(key.as_str()));
     }
-    let credentials = if keys.is_empty() {
+    if is_account_call {
+        anyhow::ensure!(
+            keys.len() == 1,
+            "permission_denied: account operation credential"
+        );
+    }
+    let account_snapshot = if is_account_call || scoped_checkin_refresh {
+        let key = keys.first().context("account credential is unavailable")?;
+        Some(crate::plugin_host::store::credential_snapshot(
+            root,
+            &p.manifest.id,
+            key,
+        )?)
+    } else {
+        None
+    };
+    let scoped_session = if p.allows("host.reports.accounts@1") {
+        p.manifest
+            .capabilities
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.credential_purpose.as_deref())
+            .map(|purpose| p.credential_key(purpose))
+            .transpose()?
+            .filter(|key| {
+                keys.contains(key)
+                    && p.credential_keys("host.reports.accounts")
+                        .is_ok_and(|keys| keys.contains(key))
+            })
+            .map(|key| {
+                let snapshot =
+                    crate::plugin_host::store::credential_snapshot(root, &p.manifest.id, &key)?;
+                anyhow::Ok((key, snapshot))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let credentials = if let Some(seat) = &seat {
+        anyhow::ensure!(
+            keys.contains(&seat.key),
+            "permission_denied: credential not granted to seat"
+        );
+        if method == "auth.refresh" {
+            anyhow::ensure!(
+                input["credential_revision"] == json!(seat.snapshot.revision),
+                "conflict: account seat changed before refresh"
+            );
+        }
+        BTreeMap::from([(seat.key.clone(), seat.value.clone())])
+    } else if keys.is_empty() {
         Default::default()
     } else {
         let mut values = load_plugin_secrets(root, &p.manifest.id)?;
@@ -181,7 +287,7 @@ pub(super) fn envelope(
         result["credentials"] = serde_json::to_value(&credentials)?;
     }
     // API 1.1 additions; 1.0 keeps the original envelope shape.
-    if method != "gateway.on_request"
+    if !method.starts_with("gateway.")
         && let Ok(a) = p.activation()
         && a.api.minor >= 1
     {
@@ -189,7 +295,47 @@ pub(super) fn envelope(
         if let Some(provider) = &p.manifest.capabilities.provider {
             result["provider_id"] = json!(provider.provider_id);
         }
-        if let Some((key, account)) = session_projection(p, method, &credentials) {
+        if let Some(seat) = seat {
+            result["auth_key"] = json!(seat.key);
+            result["account_ref"] = result["input"]["account_ref"].clone();
+        } else if let Some(expected) = account_snapshot {
+            let (key, _) = credentials
+                .first_key_value()
+                .filter(|(_, value)| !value.trim().is_empty())
+                .context("account credential is unavailable")?;
+            let snapshot =
+                crate::plugin_host::store::credential_snapshot(root, &p.manifest.id, key)?;
+            anyhow::ensure!(
+                snapshot.revision == expected.revision,
+                "account credential changed"
+            );
+            let account_ref =
+                crate::plugin_host::store::checkin_account_ref(&p.manifest.id, key, &snapshot);
+            let requested = if scoped_checkin_refresh {
+                "checkin_account_ref"
+            } else {
+                "account_ref"
+            };
+            anyhow::ensure!(
+                method == "auth.calls" || result["input"][requested] == account_ref,
+                "active account changed"
+            );
+            if is_checkin {
+                use crate::plugin_host::account_checkins::{
+                    Controls, controls_path, day_and_gate, read,
+                };
+                let controls: Controls = read(&controls_path(root, &p.manifest.id))?;
+                anyhow::ensure!(
+                    day_and_gate(crate::plugin_host::now_ms(), &controls)?.1
+                        && !controls.disabled_accounts.contains(&account_ref),
+                    "check-in is paused"
+                );
+            }
+            result["auth_key"] = json!(key);
+            result["account_ref"] = json!(account_ref);
+        } else if let Some((key, account)) =
+            session_projection(root, p, method, &credentials, scoped_session)
+        {
             result["auth_key"] = json!(key);
             result["account_ref"] = json!(account);
         }
@@ -203,9 +349,11 @@ pub(super) fn envelope(
 /// a static key for the request (e.g. an API key for a work account), so neither
 /// field is projected.
 fn session_projection(
+    root: &Path,
     p: &LoadedPlugin,
     method: &str,
     credentials: &BTreeMap<String, String>,
+    scoped_session: Option<(String, crate::plugin_host::store::CredentialSnapshot)>,
 ) -> Option<(String, String)> {
     let purpose = p
         .manifest
@@ -230,7 +378,20 @@ fn session_projection(
         return None;
     }
     let activation = p.activation().ok()?;
-    Some((key.clone(), account_ref(&p.manifest.id, activation, &key)))
+    let account = if let Some((scoped_key, observed)) = scoped_session {
+        if scoped_key != key {
+            return None;
+        }
+        let snapshot =
+            crate::plugin_host::store::credential_snapshot(root, &p.manifest.id, &key).ok()?;
+        if observed.revision != snapshot.revision {
+            return None;
+        }
+        crate::plugin_host::store::checkin_account_ref(&p.manifest.id, &key, &snapshot)
+    } else {
+        account_ref(&p.manifest.id, activation, &key)
+    };
+    Some((key, account))
 }
 /// Opaque identifier for the current slot of this local install. It identifies a
 /// credential slot under one installation revision, never a user account or the

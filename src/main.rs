@@ -87,11 +87,13 @@ fn runs_long_running_server() -> bool {
 
 async fn run() {
     cli::entrypoint(|start, installed_cli_path| {
-        let (start_page, bind) = match start {
-            cli::InteractiveStart::Dashboard { bind } => (panel::StartPage::Dashboard, bind),
-            cli::InteractiveStart::Setup => (panel::StartPage::Setup, None),
+        let (start_page, bind, json) = match start {
+            cli::InteractiveStart::Dashboard { bind, json } => {
+                (panel::StartPage::Dashboard, bind, json)
+            }
+            cli::InteractiveStart::Setup => (panel::StartPage::Setup, None, false),
         };
-        Box::pin(panel::run(start_page, bind, installed_cli_path))
+        Box::pin(panel::run(start_page, bind, installed_cli_path, json))
     })
     .await;
 }

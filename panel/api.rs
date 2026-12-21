@@ -22,8 +22,9 @@
 //! - `GET /api/native-plugins/{id}/page` -> `plugin page <id> --json` (page
 //!   document: html/styles/scripts source, options, revision, permissions);
 //!   `GET /api/native-plugins/{id}/page-read?name=usage:summary&period=...&revision=...`
-//!   -> `plugin page-read`; `POST /api/native-plugins/{id}/page/options` with
-//!   `{revision, values}` -> `plugin page-options`. The panel serves the
+//!   -> `plugin page-read`; `GET` and `POST /api/native-plugins/{id}/page/options`
+//!   -> `plugin page-options`; `GET /api/native-plugins/{id}/page/asset`
+//!   -> `plugin page-asset`. The panel serves the
 //!   sandboxed page shell at `/plugin-page.html`, which embeds its static SDK
 //!   and style under content-hash CSP; the shell is loaded in an opaque-origin
 //!   iframe (`sandbox="allow-scripts"`) and receives page data only over a
@@ -60,7 +61,7 @@ use subtle::ConstantTimeEq;
 
 use super::actions::{PanelAction, native_plugin_source};
 use super::agent_icons::{AGENT_ICONS, PROVIDER_ICONS, TEMPLATE_AGENT_ICONS};
-use super::cli::{CliFailure, run_cli, run_cli_stream, run_json};
+use super::cli::{ChildSecret, CliFailure, run_cli, run_cli_stream, run_json};
 use super::favicon::load_provider_favicon;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -91,6 +92,8 @@ const PLUGIN_PAGE_FALLBACK_CSP: &str = "default-src 'none'; frame-ancestors 'sel
 const I18N_JS: &str = concat!(
     "\"use strict\";\nconst PLUGIN_TEXT_ZH = ",
     include_str!("assets/plugin_text_zh.json"),
+    ";\nconst PLUGIN_GRANTS = ",
+    include_str!("assets/plugin_grants.json"),
     ";\n",
     include_str!("assets/i18n.js"),
 );
@@ -128,6 +131,9 @@ impl From<CliFailure> for ApiError {
     fn from(failure: CliFailure) -> Self {
         let status = match failure.code.as_str() {
             "invalid_arguments" => StatusCode::BAD_REQUEST,
+            "stale_revision" => StatusCode::CONFLICT,
+            "options_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+            "capability_denied" => StatusCode::FORBIDDEN,
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::BAD_GATEWAY,
         };
@@ -157,14 +163,43 @@ pub(super) fn router(state: Shared) -> Router {
         .route("/api/native-plugins/plan", post(native_plugin_plan))
         .route("/api/native-plugins/{id}/view", get(native_plugin_view))
         .route("/api/native-plugins/{id}/config", get(native_plugin_config))
+        .route(
+            "/api/native-plugins/{id}/accounts",
+            get(native_plugin_accounts),
+        )
+        .route(
+            "/api/native-plugins/{id}/account-actions",
+            get(native_plugin_account_actions),
+        )
+        .route(
+            "/api/native-plugins/{id}/vendor-cli",
+            get(native_plugin_vendor_cli),
+        )
+        .route(
+            "/api/native-plugins/{id}/checkins",
+            get(native_plugin_checkins),
+        )
         .route("/api/native-plugins/{id}/page", get(native_plugin_page))
+        .route("/api/plugin-pages", get(native_plugin_page_list))
+        .route(
+            "/api/native-plugins/{id}/page/panel",
+            get(native_plugin_page_panel),
+        )
+        .route(
+            "/api/native-plugins/{id}/page/service",
+            post(native_plugin_page_service),
+        )
+        .route(
+            "/api/native-plugins/{id}/page/asset",
+            get(native_plugin_page_asset),
+        )
         .route(
             "/api/native-plugins/{id}/page-read",
             get(native_plugin_page_read),
         )
         .route(
             "/api/native-plugins/{id}/page/options",
-            post(native_plugin_page_options),
+            get(native_plugin_page_options_read).post(native_plugin_page_options),
         )
         .route("/api/context", get(context_stats))
         .route("/api/ech", get(ech_status))
@@ -807,6 +842,76 @@ async fn native_plugin_config(Path(id): Path<String>) -> Result<Json<Value>, Api
     ))
 }
 
+#[derive(Deserialize)]
+struct PluginAccountsQuery {
+    purpose: Option<String>,
+}
+
+async fn native_plugin_accounts(
+    Path(id): Path<String>,
+    Query(query): Query<PluginAccountsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    native_plugin_account_read(id, query, "list").await
+}
+
+async fn native_plugin_account_actions(
+    Path(id): Path<String>,
+    Query(query): Query<PluginAccountsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    native_plugin_account_read(id, query, "actions").await
+}
+
+async fn native_plugin_account_read(
+    id: String,
+    query: PluginAccountsQuery,
+    operation: &str,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    let mut args = vec![
+        "plugin".into(),
+        "account".into(),
+        operation.into(),
+        format!("--id={id}"),
+        "--json".into(),
+    ];
+    if let Some(purpose) = query.purpose {
+        validate_native_plugin_id(&purpose)?;
+        args.push(format!("--purpose={purpose}"));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(Json(run_json(&args).await?))
+}
+
+async fn native_plugin_vendor_cli(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    Ok(Json(
+        run_json(&[
+            "plugin",
+            "account",
+            "vendor-cli",
+            "status",
+            &format!("--id={id}"),
+            "--json",
+        ])
+        .await?,
+    ))
+}
+
+async fn native_plugin_checkins(Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    Ok(Json(
+        run_json(&[
+            "plugin",
+            "account",
+            "checkin",
+            "status",
+            &format!("--id={id}"),
+            "--json",
+        ])
+        .await?,
+    ))
+}
+
 fn validate_plugin_page_revision(revision: &str) -> Result<(), ApiError> {
     if revision.is_empty()
         || revision.len() > 128
@@ -824,10 +929,90 @@ async fn native_plugin_page(Path(id): Path<String>) -> Result<Json<Value>, ApiEr
     Ok(Json(run_json(&["plugin", "page", &id, "--json"]).await?))
 }
 
+async fn native_plugin_page_list() -> Result<Json<Value>, ApiError> {
+    Ok(Json(run_json(&["plugin", "page-list", "--json"]).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPanelQuery {
+    panel: String,
+}
+
+async fn native_plugin_page_panel(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginPanelQuery>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    validate_native_plugin_id(&query.panel)?;
+    Ok(Json(
+        run_json(&[
+            "plugin",
+            "page-panel",
+            &id,
+            &format!("--panel={}", query.panel),
+            "--json",
+        ])
+        .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginServiceBody {
+    revision: String,
+    method: String,
+    params: serde_json::Map<String, Value>,
+}
+
+async fn native_plugin_page_service(
+    Path(id): Path<String>,
+    Json(body): Json<NativePluginServiceBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    validate_native_plugin_id(&body.method)?;
+    validate_plugin_page_revision(&body.revision)?;
+    let params = Value::Object(body.params).to_string();
+    if params.len() > 16 * 1024 {
+        return Err(ApiError::invalid(
+            "page service params exceed 16 KiB".to_owned(),
+        ));
+    }
+    let args = [
+        "plugin",
+        "page-service",
+        &id,
+        &format!("--revision={}", body.revision),
+        &format!("--method={}", body.method),
+        "--params-json=@env:CODEX_MIXIN_PAGE_SERVICE_PARAMS",
+        "--json",
+    ]
+    .map(str::to_owned);
+    let output = run_cli(
+        &args,
+        &[ChildSecret {
+            env_name: "CODEX_MIXIN_PAGE_SERVICE_PARAMS".to_owned(),
+            value: params,
+        }],
+    )
+    .await?;
+    let result = serde_json::from_str(&output).map_err(|_| {
+        CliFailure::panel(
+            "invalid_response",
+            "invalid page service response".to_owned(),
+            Value::Bool(false),
+        )
+    })?;
+    Ok(Json(result))
+}
+
 #[derive(Debug, Deserialize)]
 struct NativePluginPageReadQuery {
     name: Option<String>,
     period: Option<String>,
+    date: Option<String>,
+    from: Option<String>,
+    tz: Option<String>,
+    currency: Option<String>,
+    rate: Option<f64>,
     revision: Option<String>,
 }
 
@@ -836,32 +1021,117 @@ async fn native_plugin_page_read(
     Query(query): Query<NativePluginPageReadQuery>,
 ) -> Result<Json<Value>, ApiError> {
     validate_native_plugin_id(&id)?;
-    if query.name.as_deref() != Some("usage:summary") {
-        return Err(ApiError::invalid(
-            "unsupported plugin page read; expected usage:summary".to_owned(),
-        ));
-    }
-    let period = query.period.as_deref().unwrap_or("today");
-    if !matches!(period, "today" | "7d" | "30d") {
-        return Err(ApiError::invalid(
-            "invalid plugin page read period".to_owned(),
-        ));
+    let name = query.name.as_deref().unwrap_or("");
+    let mut params = serde_json::Map::new();
+    match name {
+        "usage:summary" => {
+            let period = query.period.as_deref().unwrap_or("today");
+            if !matches!(period, "today" | "7d" | "30d") {
+                return Err(ApiError::invalid(
+                    "invalid plugin page read period".to_owned(),
+                ));
+            }
+            params.insert("period".to_owned(), json!(period));
+        }
+        "usage:day" => {
+            for (name, value) in [
+                ("date", query.date),
+                ("from", query.from),
+                ("tz", query.tz),
+                ("currency", query.currency),
+            ] {
+                if let Some(value) = value {
+                    if value.len() > 128 || value.chars().any(char::is_control) {
+                        return Err(ApiError::invalid(format!(
+                            "invalid plugin page read {name}"
+                        )));
+                    }
+                    params.insert(name.to_owned(), json!(value));
+                }
+            }
+            if let Some(rate) = query.rate {
+                let rate = serde_json::Number::from_f64(rate).ok_or_else(|| {
+                    ApiError::invalid("invalid plugin page exchange rate".to_owned())
+                })?;
+                params.insert("rate".to_owned(), Value::Number(rate));
+            }
+        }
+        "providers:list" => {}
+        _ => return Err(ApiError::invalid("unsupported plugin page read".to_owned())),
     }
     let revision = query.revision.as_deref().unwrap_or("");
     validate_plugin_page_revision(revision)?;
+    let encoded = format!("--params-json={}", Value::Object(params));
     let args = [
         "plugin",
         "page-read",
         &id,
         "--name",
-        "usage:summary",
-        "--period",
-        period,
+        name,
+        &encoded,
         "--revision",
         revision,
         "--json",
     ];
     Ok(Json(run_json(&args).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPageRevision {
+    revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativePluginPageAsset {
+    revision: String,
+    path: String,
+    panel: Option<String>,
+}
+
+async fn native_plugin_page_asset(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginPageAsset>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    validate_plugin_page_revision(&query.revision)?;
+    if query.path.len() > 256 || query.path.chars().any(char::is_control) {
+        return Err(ApiError::invalid(
+            "invalid plugin page asset path".to_owned(),
+        ));
+    }
+    let panel_flag = query
+        .panel
+        .as_deref()
+        .map(|panel| {
+            validate_native_plugin_id(panel)?;
+            Ok::<_, ApiError>(format!("--panel={panel}"))
+        })
+        .transpose()?;
+    let revision = format!("--revision={}", query.revision);
+    let path = format!("--path={}", query.path);
+    let mut args = vec!["plugin", "page-asset", &id, &revision, &path, "--json"];
+    if let Some(panel) = &panel_flag {
+        args.push(panel);
+    }
+    Ok(Json(run_json(&args).await?))
+}
+
+async fn native_plugin_page_options_read(
+    Path(id): Path<String>,
+    Query(query): Query<NativePluginPageRevision>,
+) -> Result<Json<Value>, ApiError> {
+    validate_native_plugin_id(&id)?;
+    validate_plugin_page_revision(&query.revision)?;
+    Ok(Json(
+        run_json(&[
+            "plugin",
+            "page-options",
+            &id,
+            &format!("--revision={}", query.revision),
+            "--json",
+        ])
+        .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -889,9 +1159,12 @@ async fn native_plugin_page_options(
     let encoded = serde_json::to_string(&values)
         .map_err(|error| ApiError::invalid(format!("invalid plugin page options: {error}")))?;
     if encoded.len() > MAX_BODY_BYTES {
-        return Err(ApiError::invalid(
+        return Err(CliFailure::panel(
+            "options_too_large",
             "plugin page options are too large".to_owned(),
-        ));
+            Value::Bool(false),
+        )
+        .into());
     }
     let args = vec![
         "plugin".to_owned(),

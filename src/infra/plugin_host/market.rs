@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use ring::digest::{Context as DigestContext, SHA256};
 
 use crate::platform::{ensure_owner_only_dir, write_owner_only};
@@ -15,9 +15,12 @@ pub const DEFAULT_MARKET_URL: &str =
     "https://raw.githubusercontent.com/Edward-lyz/codex-mixin-plugins/main/market.json";
 const MARKET_URL_ENV: &str = "CODEX_MIXIN_PLUGIN_MARKET_URL";
 const MAX_MARKET_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EXTRACTED_FILES: usize = 512;
+// A strict external archive also bounds decompressed tar headers and metadata.
+const MAX_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 2 * 1024 * 1024;
+const MAX_ARCHIVE_PATH_BYTES: usize = 4096;
 
 fn market_client() -> anyhow::Result<&'static reqwest::Client> {
     static HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
@@ -75,13 +78,51 @@ pub async fn fetch_market_index(url: &str) -> anyhow::Result<MarketIndex> {
         .error_for_status()
         .with_context(|| format!("plugin market index returned an error: {validated}"))?;
     let bytes = read_bounded_response(response, MAX_MARKET_BYTES, "plugin market index").await?;
-    let index: MarketIndex =
+    let mut index: MarketIndex =
         serde_json::from_slice(&bytes).context("parse plugin market index JSON")?;
     ensure!(
         index.schema_version == 1,
         "unsupported plugin market schema_version: {}",
         index.schema_version
     );
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in index.plugins.iter().chain(&index.negotiated_plugins) {
+        ensure!(ids.insert(&entry.id), "duplicate plugin id in market index");
+    }
+    for mut entry in index.negotiated_plugins.drain(..) {
+        ensure!(
+            entry.negotiated.is_none() && entry.capability_upgrade.is_none(),
+            "ambiguous negotiated-only market entry"
+        );
+        entry.negotiated_only = true;
+        entry.negotiated = Some(crate::plugin::contract::MarketArtifact {
+            version: entry.version.clone(),
+            download_url: entry.download_url.clone(),
+            sha256: entry.sha256.clone(),
+        });
+        index.plugins.push(entry);
+    }
+    for entry in &mut index.plugins {
+        if let Some(upgrade) = entry.capability_upgrade.take() {
+            let prior = entry
+                .negotiated
+                .as_ref()
+                .context("missing negotiated compatibility artifact")?;
+            ensure!(
+                !upgrade.requires.is_empty()
+                    && semver::Version::parse(&upgrade.artifact.version)?
+                        > semver::Version::parse(&prior.version)?,
+                "invalid market upgrade condition"
+            );
+            if upgrade
+                .requires
+                .iter()
+                .all(|name| crate::plugin::negotiation::SUPPORTED.contains(&name.as_str()))
+            {
+                entry.negotiated = Some(upgrade.artifact);
+            }
+        }
+    }
     Ok(index)
 }
 
@@ -107,7 +148,7 @@ pub async fn download_and_extract_bundle(
         );
     }
     let target = staging_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || extract_tar_gz_safely(&owned, &target)).await?
+    tokio::task::spawn_blocking(move || extract_tar_gz_safely(&owned, &target, false)).await?
 }
 
 pub(crate) async fn read_bounded_response(
@@ -185,18 +226,26 @@ pub fn copy_local_plugin_dir(src_dir: &Path, staging_dir: &Path) -> anyhow::Resu
     super::store::load_manifest(staging_dir)
 }
 
-fn extract_tar_gz_safely(
+pub(super) fn extract_tar_gz_safely(
     archive_bytes: &[u8],
     staging_dir: &Path,
+    strict: bool,
 ) -> anyhow::Result<PluginManifest> {
     ensure_owner_only_dir(staging_dir)?;
-    let decoder = GzDecoder::new(archive_bytes);
+    let decoder = GzDecoder::new(archive_bytes).take(if strict { MAX_TAR_BYTES } else { u64::MAX });
     let mut archive = tar::Archive::new(decoder);
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut paths = std::collections::BTreeSet::new();
     for entry_result in archive.entries().context("read plugin tar.gz entries")? {
         let mut entry = entry_result.context("read tar entry")?;
         let entry_type = entry.header().entry_type();
+        if strict {
+            ensure!(
+                entry.path_bytes().len() <= MAX_ARCHIVE_PATH_BYTES,
+                "plugin archive path is too long"
+            );
+        }
         ensure!(
             !entry_type.is_symlink() && !entry_type.is_hard_link(),
             "plugin archive must not contain symlinks or hard links"
@@ -207,6 +256,28 @@ fn extract_tar_gz_safely(
             continue;
         }
         validate_safe_rel_path(&clean_rel)?;
+        if strict {
+            let mut portable = Vec::new();
+            for component in clean_rel.components() {
+                let name = component
+                    .as_os_str()
+                    .to_str()
+                    .context("plugin archive path must be UTF-8")?;
+                ensure!(
+                    crate::platform::is_portable_archive_component(name),
+                    "plugin archive contains a nonportable path"
+                );
+                portable.push(name.to_lowercase());
+            }
+            ensure!(
+                paths.len() < MAX_EXTRACTED_FILES * 2 && paths.insert(portable.join("/")),
+                "duplicate or excessive plugin archive entries"
+            );
+            ensure!(
+                entry_type.is_dir() || entry_type.is_file(),
+                "unsupported plugin archive entry type"
+            );
+        }
         let dst = staging_dir.join(&clean_rel);
         if entry_type.is_dir() {
             ensure_owner_only_dir(&dst)?;
@@ -233,6 +304,31 @@ fn extract_tar_gz_safely(
             ensure_owner_only_dir(parent)?;
         }
         write_owner_only(&dst, &buf)?;
+    }
+    if strict {
+        let mut decoder = archive.into_inner();
+        // The tar reader stops at its end marker. Read the rest to verify the gzip footer.
+        let mut padding = [0; 8192];
+        loop {
+            let bytes = decoder
+                .read(&mut padding)
+                .context("read plugin gzip footer")?;
+            ensure!(
+                decoder.limit() > 0,
+                "plugin archive exceeds decompressed tar limit"
+            );
+            if bytes == 0 {
+                break;
+            }
+            ensure!(
+                padding[..bytes].iter().all(|byte| *byte == 0),
+                "unexpected data after plugin archive"
+            );
+        }
+        ensure!(
+            decoder.into_inner().into_inner().is_empty(),
+            "unexpected data after plugin gzip stream"
+        );
     }
     // Support bundles with a single top-level wrapper directory.
     if !staging_dir.join(MANIFEST_FILE_NAME).is_file()

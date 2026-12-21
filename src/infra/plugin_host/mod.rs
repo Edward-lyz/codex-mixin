@@ -2,13 +2,17 @@
 //! per-plugin secrets, official market downloads, declarative rule compiler,
 //! and multiplexed Node.js stdio sidecar pool.
 
+pub(crate) mod account_checkins;
 pub mod declarative;
 pub(crate) mod extensions;
 pub mod market;
 mod node_runtime;
 pub(crate) mod reports;
 pub mod sidecar;
+pub(crate) mod source;
 pub mod store;
+pub(crate) mod toasts;
+pub mod tools;
 
 use std::sync::LazyLock;
 

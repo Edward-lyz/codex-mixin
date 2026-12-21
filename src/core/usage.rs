@@ -269,6 +269,165 @@ pub(crate) const MAX_SUMMARY_MODELS: usize = 100;
 /// Longest model label kept in a summary row; pathological ids are truncated on a char boundary.
 const MAX_SUMMARY_MODEL_BYTES: usize = 200;
 
+/// UTC aggregates survive pruning of the recent turn ledger. The page bridge
+/// reads numeric metrics and display identifiers without querying any session data.
+pub(crate) fn scan_daily_usage(
+    state_dir: &Path,
+    first_day: i64,
+    last_day: i64,
+    mut visit: impl FnMut(i64, String, String, DailyUsageMetrics),
+) -> anyhow::Result<()> {
+    let path = state_dir.join(USAGE_LEDGER_FILENAME);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+    configure_usage_connection(&connection)?;
+    let columns = table_columns(&connection, "token_usage_daily")?;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let column = |name: &str, fallback: &str| {
+        if columns.iter().any(|column| column == name) {
+            name.to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let provider = column("provider_id", "''");
+    let model = column("model_id", "'unknown'");
+    let errors = column("error_count", "0");
+    let write = column("cache_creation_tokens", "0");
+    let read = column("cache_read_tokens", "0");
+    let cost = column("estimated_cost_usd", "0");
+    let unpriced = column("unpriced_request_count", "0");
+    let mut statement = connection.prepare(&format!(
+        "SELECT day, {provider}, {model}, request_count, {errors}, input_tokens,
+                output_tokens, {read}, {write}, COALESCE({cost}, 0), {unpriced}
+         FROM token_usage_daily WHERE day BETWEEN ?1 AND ?2 ORDER BY day"
+    ))?;
+    let mut rows = statement.query(params![first_day, last_day])?;
+    while let Some(row) = rows.next()? {
+        let cost: f64 = row.get(9)?;
+        anyhow::ensure!(cost.is_finite() && cost >= 0.0, "invalid daily usage cost");
+        visit(
+            row.get(0)?,
+            truncate_model(row.get(1)?),
+            truncate_model(row.get(2)?),
+            DailyUsageMetrics {
+                calls: row.get(3)?,
+                errors: row.get(4)?,
+                input: row.get(5)?,
+                output: row.get(6)?,
+                cache_read: row.get(7)?,
+                cache_write: row.get(8)?,
+                cost,
+                unpriced: row.get(10)?,
+                ..DailyUsageMetrics::default()
+            },
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DailyUsageMetrics {
+    pub(crate) calls: u64,
+    pub(crate) errors: u64,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) cache_write: u64,
+    pub(crate) reasoning: u64,
+    pub(crate) cost: f64,
+    pub(crate) unpriced: u64,
+    pub(crate) cache_unknown: u64,
+}
+
+pub(crate) struct DailyUsageTurn {
+    pub(crate) at_ms: i64,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) client: Option<String>,
+    pub(crate) metrics: DailyUsageMetrics,
+}
+
+/// Stream the retained counters needed for attribution and re-bucketing.
+/// Session identifiers and error messages stay in SQLite.
+pub(crate) fn scan_daily_usage_turns(
+    state_dir: &Path,
+    since_ms: i64,
+    until_ms: i64,
+    mut visit: impl FnMut(DailyUsageTurn),
+) -> anyhow::Result<()> {
+    let path = state_dir.join(USAGE_LEDGER_FILENAME);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+    configure_usage_connection(&connection)?;
+    let columns = turn_columns(&connection)?;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let column = |name: &str, fallback| {
+        if columns.iter().any(|column| column == name) {
+            name.to_owned()
+        } else {
+            String::from(fallback)
+        }
+    };
+    let status = column("status", "'completed'");
+    let cost = column("estimated_cost_usd", "NULL");
+    let client = column("client", "NULL");
+    let mut statement = connection.prepare(&format!(
+        "SELECT at_ms, provider_id, upstream_model_id, substr({client}, 1, 32), {status},
+                COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), cache_read_tokens,
+                COALESCE(cache_creation_tokens, 0), COALESCE(reasoning_tokens, 0), {cost}
+         FROM token_usage_turns WHERE at_ms >= ?1 AND at_ms < ?2
+         ORDER BY at_ms DESC, id DESC LIMIT ?3"
+    ))?;
+    let mut rows = statement.query(params![since_ms, until_ms, MAX_TRACKED_TURNS])?;
+    while let Some(row) = rows.next()? {
+        let input = row.get::<_, u64>(5)?;
+        let output = row.get::<_, u64>(6)?;
+        let cache_read = row.get::<_, Option<u64>>(7)?;
+        let cache_write = row.get::<_, u64>(8)?;
+        let metered = input > 0 || output > 0 || cache_read.unwrap_or(0) > 0 || cache_write > 0;
+        let failed = TurnStatus::from_column(row.get_ref(4)?.as_str()?) == TurnStatus::Failed;
+        if !metered && !failed {
+            continue;
+        }
+        let cost = row.get::<_, Option<f64>>(10)?;
+        anyhow::ensure!(
+            cost.is_none_or(|cost| cost.is_finite() && cost >= 0.0),
+            "invalid retained usage cost"
+        );
+        visit(DailyUsageTurn {
+            at_ms: row.get(0)?,
+            provider: truncate_model(row.get(1)?),
+            model: truncate_model(row.get(2)?),
+            client: row.get(3)?,
+            metrics: DailyUsageMetrics {
+                calls: u64::from(metered),
+                errors: u64::from(failed),
+                input,
+                output,
+                cache_read: cache_read.unwrap_or(0),
+                cache_write,
+                reasoning: row.get(9)?,
+                unpriced: u64::from(metered && cost.is_none()),
+                cost: cost.unwrap_or(0.0),
+                cache_unknown: if cache_read.is_none() { input } else { 0 },
+            },
+        });
+    }
+    Ok(())
+}
+
 /// One model's metered counters over the requested UTC days.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UsageSummaryRow {

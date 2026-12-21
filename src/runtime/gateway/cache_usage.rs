@@ -466,6 +466,7 @@ fn price_legacy_rows(
 /// In-memory aggregate of the counters seen on streamed provider responses.
 #[derive(Debug, Default)]
 pub(crate) struct TokenUsageAggregator {
+    plugin_observer: std::sync::OnceLock<std::sync::Weak<crate::plugin_pipeline::PluginPipeline>>,
     state: Arc<Mutex<TokenUsageState>>,
     persist_path: Option<PathBuf>,
     turns: Arc<TurnLedger>,
@@ -488,6 +489,7 @@ impl TokenUsageAggregator {
             _ => TokenUsageState::default(),
         };
         Ok(Self {
+            plugin_observer: Default::default(),
             state: Arc::new(Mutex::new(state)),
             turns: Arc::new(TurnLedger::load(path.clone())?),
             persist_path: path,
@@ -575,7 +577,25 @@ impl TokenUsageAggregator {
     }
 
     pub(crate) fn record_turn(&self, turn: TurnUsage) {
+        if let Some(pipeline) = self
+            .plugin_observer
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            pipeline.observe_usage(&turn);
+        }
         self.turns.record(turn);
+    }
+
+    pub(super) fn unmetered_observer(&self) -> Option<Arc<crate::plugin_pipeline::PluginPipeline>> {
+        self.plugin_observer
+            .get()?
+            .upgrade()
+            .filter(|p| p.observes_usage())
+    }
+
+    pub(crate) fn bind_usage_plugins(&self, plugins: &Arc<crate::plugin_pipeline::PluginPipeline>) {
+        let _ = self.plugin_observer.set(Arc::downgrade(plugins));
     }
 
     pub(crate) fn turns(&self, query: &TurnQuery) -> Vec<TurnUsage> {

@@ -143,7 +143,7 @@ pub(super) async fn generate(
         )
             .into_response());
     }
-    let state = state.with_downstream_streaming(streaming);
+    let state = state.with_downstream(ClientProtocol::Gemini, streaming);
     let route = state.gateway.resolve_model_route(model).await?;
     let stream =
         super::responses_http::stream_custom_responses(&state, &headers, converted, route).await?;

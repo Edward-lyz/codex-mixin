@@ -4,14 +4,14 @@ use anyhow::Context;
 use codex_mixin::application::agent_versions::{self, AGENT_VERSION_IDS};
 use codex_mixin::application::agents::{agent_name, discover_plugin_agent, integration_status};
 use codex_mixin::application::native_plugins::{
-    enabled_agent_plugins, find_agent_plugin, find_installed_agent_plugin,
+    enabled_agent_plugins, find_agent_plugin, find_installed_agent_plugin, plugin_agent_own_models,
     render_plugin_agent_patches,
 };
 use codex_mixin::clients::frameworks::plugin_agent;
 use codex_mixin::plugin::PluginRuntimeKind;
 use serde_json::{Value, json};
 
-use crate::cli::args::{AgentCommand, AgentConnectMode, ConnectCommand};
+use crate::cli::args::{AgentCommand, AgentConnectMode, AgentLibraryKind, ConnectCommand};
 
 pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
     match command {
@@ -43,12 +43,48 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
         }
         AgentCommand::Connect { id, mode } => connect(&id, mode).await,
         AgentCommand::Disconnect { id } => disconnect(&id).await,
+        AgentCommand::Sync { id } => sync_plugin_agents(Some(&id)).await,
+        AgentCommand::Library {
+            id,
+            kind,
+            name,
+            source,
+            remove,
+        } => {
+            let plugin = find_installed_agent_plugin(&id)?
+                .with_context(|| format!("unknown agent: {id}"))?;
+            let cap = plugin
+                .manifest
+                .capabilities
+                .agent
+                .as_ref()
+                .context("plugin does not declare an agent")?;
+            let _lock = integration_lock()?;
+            let _active = if remove {
+                None
+            } else {
+                plugin.effect_guard(&codex_mixin::plugin_host::root()?)?
+            };
+            let manifest = plugin_agent::manifest_path(&cap.id, &crate::cli::runtime::state_dir())?;
+            let kind = match kind {
+                AgentLibraryKind::Instructions => "instructions",
+                AgentLibraryKind::Mcp => "mcp",
+                AgentLibraryKind::Skill => "skill",
+            };
+            plugin_agent::library_item(cap, &manifest, kind, &name, source.as_deref())
+        }
         AgentCommand::Model {
             id,
             model,
             effort,
+            own,
             json,
         } => {
+            if let Some(plugin) = find_agent_plugin(&id)? {
+                return plugin_agent_model(plugin, model.as_deref(), effort.as_deref(), own, json)
+                    .await;
+            }
+            anyhow::ensure!(!own, "--own is available for plugin agents");
             let _lock = integration_lock()?;
             let (manifest, _) = integration_paths(&id)?;
             output(
@@ -86,7 +122,7 @@ pub(in crate::cli) async fn run(command: AgentCommand) -> anyhow::Result<()> {
 }
 
 async fn run_agent(id: &str, arguments: &[String]) -> anyhow::Result<()> {
-    let (environment, model, program) = if agent_name(id).is_ok() {
+    let (environment, model, program, launch_args) = if agent_name(id).is_ok() {
         let (environment, model) = if is_legacy(id) {
             (std::collections::BTreeMap::new(), None)
         } else {
@@ -107,7 +143,7 @@ async fn run_agent(id: &str, arguments: &[String]) -> anyhow::Result<()> {
                     .context("agent executable is not installed")?,
             )
         };
-        (environment, model, program)
+        (environment, model, program, Vec::new())
     } else {
         let plugin = find_agent_plugin(id)?.with_context(|| format!("unknown agent: {id}"))?;
         let cap = plugin
@@ -116,16 +152,25 @@ async fn run_agent(id: &str, arguments: &[String]) -> anyhow::Result<()> {
             .agent
             .context("plugin missing agent capability")?;
         let state_dir = crate::cli::runtime::state_dir();
-        let (environment, model, cli_path) = tokio::task::spawn_blocking(move || {
+        let plain = arguments.first().is_some_and(|token| {
+            cap.launch
+                .as_ref()
+                .is_some_and(|launch| launch.plain.contains(token))
+        });
+        let (environment, cli_path, launch_args) = tokio::task::spawn_blocking(move || {
+            let cli = discover_plugin_agent(&cap);
+            if plain {
+                return Ok((std::collections::BTreeMap::new(), cli.path, Vec::new()));
+            }
             let manifest = plugin_agent::manifest_path(&cap.id, &state_dir)?;
             let (environment, model) = plugin_agent::launch_environment(&cap, &manifest)?;
-            let cli = discover_plugin_agent(&cap);
-            anyhow::Ok((environment, model, cli.path))
+            let launch_args = plugin_agent::launch_arguments(&cap, &manifest, model.as_deref())?;
+            anyhow::Ok((environment, cli.path, launch_args))
         })
         .await
         .context("plugin agent launch inspection worker failed")??;
         let program = PathBuf::from(cli_path.context("agent executable is not installed")?);
-        (environment, model, program)
+        (environment, None, program, launch_args)
     };
     let mut command = codex_mixin::platform::launcher_command(&program);
     command.envs(environment);
@@ -135,7 +180,7 @@ async fn run_agent(id: &str, arguments: &[String]) -> anyhow::Result<()> {
             model.as_deref().context("managed AGY model is missing")?,
         ]);
     }
-    command.args(arguments);
+    command.args(launch_args).args(arguments);
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
     let status = command
@@ -285,7 +330,13 @@ fn plugin_agent_snapshots() -> anyhow::Result<Vec<Value>> {
                 error: Some(format!("{error:#}")),
             },
         };
-        let detected = cli.path.is_some() || cli.app_path.is_some() || cli.app_version.is_some();
+        let detected = cli.path.is_some()
+            || cli.app_path.is_some()
+            || cli.app_version.is_some()
+            || cap.detect_dir.as_ref().is_some_and(|directory| {
+                codex_mixin::platform::home_dir_required()
+                    .is_ok_and(|home| home.join(directory).is_dir())
+            });
         out.push(json!({
             "id": cap.id,
             "name": cap.name,
@@ -293,9 +344,107 @@ fn plugin_agent_snapshots() -> anyhow::Result<Vec<Value>> {
             "detected": detected,
             "integration": integration,
             "cli": cli,
+            "aliases": cap.aliases,
+            "user_agents": cap.user_agents,
+            "icon": cap.icon,
+            "notice": cap.notice,
+            "library": cap.library,
+            "selectable_model": cap.model.is_some(),
+            "own_models": !cap.own_models.is_empty() || plugin.record.activation.as_ref().is_some_and(|activation| activation.accepted.contains("agent.own@1")),
         }));
     }
     Ok(out)
+}
+
+async fn plugin_agent_model(
+    plugin: codex_mixin::plugin_host::LoadedPlugin,
+    model: Option<&str>,
+    effort: Option<&str>,
+    own: bool,
+    json_output: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        effort.is_none() || (!own && model.is_some()),
+        "--effort requires a gateway model"
+    );
+    let cap = plugin
+        .manifest
+        .capabilities
+        .agent
+        .as_ref()
+        .context("plugin does not declare an agent")?;
+    let manifest = plugin_agent::manifest_path(&cap.id, &crate::cli::runtime::state_dir())?;
+    if own {
+        let declared_current = plugin_agent::current_model(cap, &manifest)?
+            .filter(|selected| cap.own_models.iter().any(|entry| &entry.value == selected));
+        let models = plugin_agent_own_models(&plugin, declared_current.as_deref()).await?;
+        if let Some(model) = model {
+            anyhow::ensure!(
+                models.iter().any(|entry| entry.value == model),
+                "unknown vendor-native model"
+            );
+            let disconnected = manifest.exists();
+            if disconnected {
+                disconnect_plugin_agent(plugin.clone()).await?;
+            }
+            let selection = (|| {
+                let _lock = integration_lock()?;
+                let _active = plugin.effect_guard(&codex_mixin::plugin_host::root()?)?;
+                plugin_agent::select_own_model(cap, &manifest, model)
+            })();
+            selection.map_err(|source| {
+                if disconnected {
+                    codex_mixin::application::error::OperationError::AfterCommit {
+                        stage: "select native agent model after disconnect",
+                        source,
+                    }
+                    .into()
+                } else {
+                    source
+                }
+            })?;
+        }
+        let current = plugin_agent::current_model(cap, &manifest)?
+            .filter(|selected| models.iter().any(|entry| &entry.value == selected));
+        return output(
+            &json!({"id": cap.id, "capability": "native_models", "model": current, "models": models, "notice": cap.notice}),
+            json_output,
+        );
+    }
+    let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
+    let models = collect_framework_models(&config)?;
+    if let Some(model) = model {
+        let selected = models
+            .iter()
+            .find(|entry| entry.id == model)
+            .context("model is not in the gateway model catalog")?;
+        anyhow::ensure!(
+            effort.is_none_or(|effort| selected.efforts.iter().any(|entry| entry == effort)),
+            "reasoning effort is not available for the selected model"
+        );
+        let _lock = integration_lock()?;
+        let _active = plugin.effect_guard(&codex_mixin::plugin_host::root()?)?;
+        plugin_agent::select_gateway_model(cap, &manifest, model, effort)?;
+    }
+    let current = plugin_agent::current_model(cap, &manifest)?.and_then(|selected| {
+        let prefix = cap
+            .model
+            .as_ref()
+            .map_or("", |binding| binding.prefix.as_str());
+        let id = selected.strip_prefix(prefix)?;
+        models
+            .iter()
+            .any(|entry| entry.id == id)
+            .then(|| id.to_owned())
+    });
+    let models: Vec<_> = models
+        .iter()
+        .map(|entry| json!({"id": entry.id, "name": entry.name, "efforts": entry.efforts}))
+        .collect();
+    output(
+        &json!({"id": cap.id, "capability": "gateway", "model": current, "effort": effort, "models": models, "notice": cap.notice}),
+        json_output,
+    )
 }
 
 async fn upgrade_all(json_output: bool) -> anyhow::Result<()> {
@@ -649,6 +798,63 @@ async fn connect_plugin_agent(
     )
     .await?;
     crate::cli::progress_step("Agent configuration verified");
+    Ok(())
+}
+
+pub(in crate::cli) async fn sync_plugin_agents(filter: Option<&str>) -> anyhow::Result<()> {
+    let _lock = integration_lock()?;
+    let plugins = if let Some(id) = filter {
+        vec![find_agent_plugin(id)?.with_context(|| format!("unknown agent: {id}"))?]
+    } else {
+        enabled_agent_plugins()?
+    };
+    let state_dir = crate::cli::runtime::state_dir();
+    for plugin in plugins {
+        let cap = plugin
+            .manifest
+            .capabilities
+            .agent
+            .clone()
+            .context("plugin does not declare an agent")?;
+        let manifest = plugin_agent::manifest_path(&cap.id, &state_dir)?;
+        if !manifest.exists() {
+            continue;
+        }
+        let client = codex_mixin::gateway_access::GatewayClient::framework(cap.id.clone());
+        let (base, key, models) = tokio::task::spawn_blocking(move || {
+            let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
+            let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
+            let key = config.require_client_key(client)?;
+            anyhow::Ok((
+                format!("http://{bind}"),
+                key,
+                collect_framework_models(&config)?,
+            ))
+        })
+        .await
+        .context("agent catalog worker failed")??;
+        let rendered = if plugin.manifest.runtime.kind == PluginRuntimeKind::NodeStdio {
+            Some(render_plugin_agent_patches(&plugin, &base, &models).await?)
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || {
+            let _active = plugin.effect_guard(&codex_mixin::plugin_host::root()?)?;
+            let settings = codex_mixin::plugin_host::effective_settings(
+                &plugin.manifest,
+                &plugin.record.settings,
+            );
+            if let Some(rendered) = rendered {
+                plugin_agent::install_rendered(
+                    &cap, rendered, &settings, &manifest, &base, &key, &models,
+                )
+            } else {
+                plugin_agent::install_declarative(&cap, &settings, &manifest, &base, &key, &models)
+            }
+        })
+        .await
+        .context("apply agent catalog worker failed")??;
+    }
     Ok(())
 }
 

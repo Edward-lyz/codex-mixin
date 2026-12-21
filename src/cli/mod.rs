@@ -331,6 +331,7 @@ pub(crate) enum InteractiveStart {
     /// Control panel home; `bind` overrides the panel listen address.
     Dashboard {
         bind: Option<std::net::SocketAddr>,
+        json: bool,
     },
     Setup,
 }
@@ -977,6 +978,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             for client in sync_installed_client_models()? {
                 println!("{client} models refreshed; restart {client} to reload");
             }
+            agents::sync_plugin_agents(None).await?;
             Ok(())
         }
         Command::ProbeWebSearch { force, json } => probe_web_search(force, json).await,

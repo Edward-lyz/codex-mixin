@@ -1,0 +1,33 @@
+# 插件来源与固定版本更新
+
+Mixin 可以从配置的市场、目录、tar.gz 直链、npm 精确版本或 GitHub 固定提交安装原生插件。npm 和 GitHub 模式要求包根目录含 schema 2 的 `mixin-plugin.json`。包可以有一层外包装目录。原生 Node 插件需要事先打包其依赖。宿主只下载、校验和解包，授权后才运行 Mixin 的 sidecar 握手。npm 生命周期脚本、Git 钩子和第三方包的兼容入口不会作为安装过程执行。
+
+市场有三种选包方式。普通 `plugins` 记录保留兼容包，`negotiated` 提供协商版。需要新宿主才能解析的清单可声明 `capability_upgrade`，只有所列能力全部存在且包版本更高才会作为协商候选。没有旧版实现的新插件放在 `negotiated_plugins`，旧宿主会忽略该字段。所有包仍要核对摘要和身份，安装时独立授权。
+
+## 预览和安装
+
+以下命令在任意工作目录运行。示例的包名、仓库、版本和提交是占位值，替换为实际存在并由你信任的原生 Mixin 插件。
+
+```sh
+codex-mixin --no-tui plugin plan 'npm:@example/mixin-plugin@1.2.3' --json
+codex-mixin --no-tui plugin plan 'github:owner/repo@0123456789012345678901234567890123456789' --json
+codex-mixin --no-tui plugin install 'npm:@example/mixin-plugin@1.2.3' --approve-plan PLAN_DIGEST --json
+```
+
+从预览中复制 `plan_digest`，并按预览的权限补充所需 `--grant`、`--grant-origin`、`--grant-credential` 和 `--grant-scope`。审批同时绑定来源、包内容和已有安装修订。下载内容或审批范围改变时，需要重新预览。
+
+npm 工件必须由同一注册表域返回，包名、精确版本、SHA-512 完整性和 Mixin 清单版本都需匹配。GitHub 使用完整的 40 位十六进制提交，下载地址采用 codeload 的固定提交归档。两种来源均拒绝 HTTP 重定向。宿主记录实际工件 SHA-256 和解包内容摘要。
+
+## 检查与更新
+
+```sh
+codex-mixin --no-tui plugin source my-plugin --json
+codex-mixin --no-tui plugin update-check my-plugin --json
+codex-mixin --no-tui plugin update-check my-plugin --source 'npm:@example/mixin-plugin@1.3.0' --json
+codex-mixin --no-tui plugin plan --update my-plugin --source 'npm:@example/mixin-plugin@1.3.0' --json
+codex-mixin --no-tui plugin update my-plugin --source 'npm:@example/mixin-plugin@1.3.0' --approve-plan PLAN_DIGEST --json
+```
+
+`source` 只读安装记录和签发时绑定的来源。npm 的 `update-check` 查询 `latest` 标签，只有更新的版本才会下载并生成候选计划。GitHub 的 `update-check` 默认显示 `pinned`；传入新的固定提交才检查候选。检查不会执行插件或改动安装。实际更新必须显式指定固定版本或提交，并提交该候选的审批摘要。包名或仓库和注册表来源须与原安装同一身份。旧市场、目录和直链沿用原更新方式。
+
+默认来源分别为 `https://registry.npmjs.org` 和 `https://codeload.github.com`。可信镜像可使用环境变量 `CODEX_MIXIN_PLUGIN_NPM_REGISTRY` 或 `CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN` 显式指定。镜像值只接受 HTTPS origin 或数值环回 HTTP origin。镜像是审批身份的一部分，切换镜像后已有审批和固定来源的更新授权不会沿用。

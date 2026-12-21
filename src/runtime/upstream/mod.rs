@@ -64,6 +64,10 @@ pub(crate) enum CustomResponsesTimeout {
 /// Transport + auth runtime shared by every upstream send path.
 #[derive(Clone)]
 pub(crate) struct UpstreamAccess {
+    // Populated only on a per-attempt clone, never on the reusable client.
+    plugin_context: Value,
+    plugin_account: Option<String>,
+    plugin_headers: reqwest::header::HeaderMap,
     config: Arc<GatewayConfig>,
     client: Client,
     responses_stream_client: Option<Client>,
@@ -84,6 +88,16 @@ pub(crate) struct UpstreamAccess {
 }
 
 impl UpstreamAccess {
+    pub(crate) fn bind_plugin_request(
+        &mut self,
+        context: Value,
+        headers: reqwest::header::HeaderMap,
+        account: Option<String>,
+    ) {
+        self.plugin_account = account;
+        self.plugin_context = context;
+        self.plugin_headers = headers;
+    }
     pub(crate) fn new(
         config: Arc<GatewayConfig>,
         proxy_selection: crate::platform::proxy::ProxySelection,
@@ -135,6 +149,9 @@ impl UpstreamAccess {
             config,
             client,
             responses_stream_client: Some(responses_stream_client),
+            plugin_context: Value::Null,
+            plugin_account: None,
+            plugin_headers: reqwest::header::HeaderMap::new(),
             official_client,
             official_ech: Arc::new(crate::ech::OfficialEch::new(None, legacy_ech)),
             provider_ech: Arc::new(provider_ech),
@@ -321,6 +338,11 @@ impl UpstreamAccess {
             self.request(reqwest::Method::POST, url, provider.id())
                 .await?
         };
+        let base = if self.plugin_headers.is_empty() {
+            base
+        } else {
+            base.headers(self.plugin_headers.clone())
+        };
         let authenticated = match headers {
             Some(headers) => base.headers(headers.clone()),
             None => provider.apply_auth_for_protocol(base, protocol),
@@ -420,14 +442,43 @@ impl UpstreamAccess {
         {
             default_url.query_pairs_mut().append_pair("alt", "sse");
         }
+        if let Some((root, plugin)) = self.plugins.custom_fetch(plugin_id) {
+            let idle = self.responses_stream_client.is_some() && body["stream"] == true;
+            let timeout = self.config.request_timeout;
+            let mut response = crate::plugin_host::SHARED_SIDECAR_POOL
+                .provider_fetch(
+                    &root,
+                    &plugin,
+                    crate::plugin_host::sidecar::FetchRequest {
+                        url: &default_url,
+                        model: upstream_model_id,
+                        body: &body,
+                        timeout,
+                        idle,
+                        context: self.plugin_context.clone(),
+                        account: self.plugin_account.as_deref(),
+                    },
+                )
+                .await
+                .map_err(|_| GatewayError::Upstream("provider fetch failed".into()))?;
+            if protocol == ProviderProtocol::OpenAiResponses {
+                response.extensions_mut().insert(if idle {
+                    CustomResponsesTimeout::ReadIdle(timeout)
+                } else {
+                    CustomResponsesTimeout::Total(timeout)
+                });
+            }
+            return Ok((response, body));
+        }
         let prepared = self
             .plugins
-            .prepare_provider_request(
+            .prepare_provider_request_for_account(
                 plugin_id,
                 provider.id(),
                 upstream_model_id,
                 default_url.as_str(),
                 false,
+                self.plugin_account.as_deref(),
             )
             .await?;
         let policy = &provider.definition().request_policy;
@@ -448,6 +499,11 @@ impl UpstreamAccess {
         {
             target_url.query_pairs_mut().append_pair("alt", "sse");
         }
+        if let Some(account) = prepared.account_ref.as_deref() {
+            self.plugins
+                .validate_account_seat(plugin_id, "provider.prepare_request", account)
+                .await?;
+        }
         let (response, sent_body) = self
             .send_provider_json_once(
                 provider,
@@ -466,12 +522,16 @@ impl UpstreamAccess {
             .record_retry(provider.id(), upstream_model_id, response.status().as_u16());
         let refreshed = self
             .plugins
-            .prepare_provider_request(
+            .prepare_provider_request_for_account(
                 plugin_id,
                 provider.id(),
                 upstream_model_id,
                 default_url.as_str(),
                 true,
+                prepared
+                    .account_ref
+                    .as_deref()
+                    .or(self.plugin_account.as_deref()),
             )
             .await?;
         drop(response);
@@ -483,6 +543,11 @@ impl UpstreamAccess {
             && !target_url.query_pairs().any(|(key, _)| key == "alt")
         {
             target_url.query_pairs_mut().append_pair("alt", "sse");
+        }
+        if let Some(account) = refreshed.account_ref.as_deref() {
+            self.plugins
+                .validate_account_seat(plugin_id, "provider.prepare_request", account)
+                .await?;
         }
         self.send_provider_json_once(
             provider,
@@ -755,6 +820,9 @@ impl UpstreamAccess {
                     .apply_protocol_headers(base_request, ProviderProtocol::AnthropicMessages),
                 None => provider.apply_auth(base_request),
             };
+            if !self.plugin_headers.is_empty() {
+                upstream_request = upstream_request.headers(self.plugin_headers.clone());
+            }
             upstream_request = provider.apply_anthropic_beta(upstream_request, beta.as_deref());
             let upstream_request = provider
                 .apply_session_affinity(upstream_request, hash_key)
@@ -820,19 +888,46 @@ impl UpstreamAccess {
             Some(body) => body,
             None => serde_json::to_value(&request)?,
         };
+        if let Some((root, plugin)) = self.plugins.custom_fetch(plugin_id) {
+            let response = crate::plugin_host::SHARED_SIDECAR_POOL
+                .provider_fetch(
+                    &root,
+                    &plugin,
+                    crate::plugin_host::sidecar::FetchRequest {
+                        url: &default_url,
+                        model: &request.model,
+                        body: &base_body,
+                        timeout: self.config.request_timeout,
+                        idle: self.responses_stream_client.is_some() && base_body["stream"] == true,
+                        context: self.plugin_context.clone(),
+                        account: self.plugin_account.as_deref(),
+                    },
+                )
+                .await
+                .map_err(|_| GatewayError::Upstream("provider fetch failed".into()))?;
+            *native_body = Some(base_body);
+            if !response.status().is_success() {
+                return Err(body::response_error(response, "plugin messages endpoint").await?);
+            }
+            return Ok((response.bytes_stream().boxed(), request));
+        }
         let mut refreshed = false;
-
+        let mut account = self.plugin_account.clone();
         loop {
             let prepared = self
                 .plugins
-                .prepare_provider_request(
+                .prepare_provider_request_for_account(
                     plugin_id,
                     provider.id(),
                     &request.model,
                     default_url.as_str(),
                     refreshed,
+                    account.as_deref(),
                 )
                 .await?;
+            if account.is_none() {
+                account = prepared.account_ref.clone();
+            }
             let mut outbound = base_body.clone();
             let (target_url, headers) = resolve_native_plugin_request(
                 &default_url,
@@ -844,10 +939,16 @@ impl UpstreamAccess {
             let base_req = self
                 .plugin_post(target_url, provider.id())
                 .await?
+                .headers(self.plugin_headers.clone())
                 .headers(headers);
             let upstream_req = provider
                 .apply_session_affinity(provider.apply_anthropic_beta(base_req, beta), hash_key)
                 .header(header::ACCEPT, "text/event-stream");
+            if let Some(account) = prepared.account_ref.as_deref() {
+                self.plugins
+                    .validate_account_seat(plugin_id, "provider.prepare_request", account)
+                    .await?;
+            }
             let response = self.send_json(upstream_req, outbound, None).await?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {

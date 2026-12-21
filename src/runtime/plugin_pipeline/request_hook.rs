@@ -20,9 +20,8 @@ const REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// The sidecar frame limit is 4 MiB including the JSON-RPC envelope, so the
 /// request body sent to a hook stays below it.
 const MAX_REQUEST_HOOK_BODY_BYTES: usize = 3 * 1024 * 1024;
-/// Explicit allowlist of rewritable conversation fields. Every other top-level
-/// field (model, tools, tool_choice, stream, auth or routing controls, ...)
-/// must stay unchanged.
+/// Legacy handlers always keep this exact allowlist. Only onBegin and
+/// onProvider can hold the separate model or parameter grants below.
 const MUTABLE_FIELDS: [&str; 4] = ["input", "instructions", "messages", "system"];
 
 pub(super) fn is_active(plugin: &LoadedPlugin) -> bool {
@@ -71,12 +70,12 @@ pub(super) async fn apply(
                 );
                 GatewayError::Upstream(format!("plugin `{plugin_id}` request hook failed"))
             })?;
-        apply_reply(plugin_id, body, &reply)?;
+        apply_reply(plugin, "gateway.on_request", body, &reply)?;
     }
     Ok(())
 }
 
-fn ensure_body_size(body: &Value) -> Result<(), GatewayError> {
+pub(super) fn ensure_body_size(body: &Value) -> Result<(), GatewayError> {
     let bytes = serde_json::to_vec(body).map_err(|_| {
         GatewayError::BadRequest("gateway.on_request body is not serializable".into())
     })?;
@@ -88,7 +87,13 @@ fn ensure_body_size(body: &Value) -> Result<(), GatewayError> {
     Ok(())
 }
 
-fn apply_reply(plugin_id: &str, body: &mut Value, reply: &Value) -> Result<(), GatewayError> {
+pub(super) fn apply_reply(
+    plugin: &LoadedPlugin,
+    method: &str,
+    body: &mut Value,
+    reply: &Value,
+) -> Result<(), GatewayError> {
+    let plugin_id = &plugin.manifest.id;
     let Some(fields) = reply.as_object() else {
         return Err(invalid_response(plugin_id));
     };
@@ -110,13 +115,25 @@ fn apply_reply(plugin_id: &str, body: &mut Value, reply: &Value) -> Result<(), G
     let Some(current_fields) = body.as_object() else {
         return Err(invalid_response(plugin_id));
     };
-    for (key, value) in current_fields {
-        if !MUTABLE_FIELDS.contains(&key.as_str()) && candidate_fields.get(key) != Some(value) {
-            return Err(forbidden_field(plugin_id));
+    let model = method == "gateway.on_begin" && plugin.allows("gateway.model_map@1");
+    let options = matches!(method, "gateway.on_begin" | "gateway.on_provider")
+        && plugin.allows("gateway.request_options@1");
+    for key in current_fields.keys().chain(
+        candidate_fields
+            .keys()
+            .filter(|key| !current_fields.contains_key(*key)),
+    ) {
+        let old = current_fields.get(key);
+        let new = candidate_fields.get(key);
+        if MUTABLE_FIELDS.contains(&key.as_str()) || old == new {
+            continue;
         }
-    }
-    for key in candidate_fields.keys() {
-        if !MUTABLE_FIELDS.contains(&key.as_str()) && !current_fields.contains_key(key) {
+        let mapped = model
+            && key == "model"
+            && new
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty() && !id.chars().any(char::is_control));
+        if !(mapped || options && valid_option(key, old, new)) {
             return Err(forbidden_field(plugin_id));
         }
     }
@@ -150,6 +167,69 @@ fn apply_reply(plugin_id: &str, body: &mut Value, reply: &Value) -> Result<(), G
     }
     *body = candidate.clone();
     Ok(())
+}
+
+// Sampling and token controls are still subject to the selected model's
+// protocol limits. No credential, network, session or tool identity changes.
+fn valid_option(key: &str, old: Option<&Value>, new: Option<&Value>) -> bool {
+    match key {
+        "temperature" => new.is_none_or(|v| v.as_f64().is_some_and(|n| (0.0..=2.0).contains(&n))),
+        "top_p" => new.is_none_or(|v| v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))),
+        "max_output_tokens" | "top_k" => new.is_none_or(|v| {
+            v.as_u64()
+                .is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
+        }),
+        "parallel_tool_calls" => new.is_none_or(Value::is_boolean),
+        "service_tier" => new.is_none_or(|v| {
+            matches!(
+                v.as_str(),
+                Some("auto" | "default" | "priority" | "flex" | "ultrafast" | "scale")
+            )
+        }),
+        "reasoning" => new.is_none_or(|v| {
+            v.as_object().is_some_and(|fields| {
+                fields.iter().all(|(field, value)| match field.as_str() {
+                    "effort" => matches!(
+                        value.as_str(),
+                        Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                    ),
+                    "summary" => matches!(value.as_str(), Some("auto" | "concise" | "detailed")),
+                    _ => false,
+                })
+            })
+        }),
+        "tools" => old.zip(new).is_some_and(|(before, after)| {
+            before.is_array() && normalized_required_arrays(before, after)
+        }),
+        _ => false,
+    }
+}
+
+// Some relays require an explicit empty required array even on zero-argument
+// tools. This change must not add tools, rename them or relax requirements.
+fn normalized_required_arrays(before: &Value, after: &Value) -> bool {
+    match (before, after) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(x, y)| normalized_required_arrays(x, y))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            let extra = !left.contains_key("required")
+                && before["type"] == "object"
+                && before["properties"].is_object()
+                && after["required"].as_array().is_some_and(Vec::is_empty);
+            right.len() == left.len() + usize::from(extra)
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|v| normalized_required_arrays(value, v))
+                })
+        }
+        _ => before == after,
+    }
 }
 
 fn invalid_response(plugin_id: &str) -> GatewayError {

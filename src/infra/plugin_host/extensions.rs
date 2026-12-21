@@ -50,6 +50,13 @@ pub(crate) fn validate_settings(
     m: &PluginManifest,
     stored: &BTreeMap<String, Value>,
 ) -> anyhow::Result<()> {
+    if m.requires
+        .iter()
+        .chain(&m.optional)
+        .any(|cap| cap == "privacy.detect@1")
+    {
+        privacy_provider_scope(m, stored)?;
+    }
     if m.extensions.is_empty() {
         return Ok(());
     }
@@ -86,6 +93,33 @@ pub(crate) fn validate_settings(
         }
     }
     Ok(())
+}
+
+pub(crate) fn privacy_provider_scope(
+    manifest: &PluginManifest,
+    stored: &BTreeMap<String, Value>,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let settings = effective_settings(manifest, stored);
+    let Some(raw) = settings.get("providers_include") else {
+        return Ok(Default::default());
+    };
+    let providers = raw
+        .as_array()
+        .context("privacy model providers_include must be a list")?;
+    ensure!(
+        providers.len() <= MAX_PATTERNS,
+        "too many privacy model providers"
+    );
+    providers
+        .iter()
+        .map(|provider| {
+            let provider = provider
+                .as_str()
+                .context("invalid privacy model provider id")?;
+            crate::plugin::validate_plugin_id(provider)?;
+            Ok(provider.to_owned())
+        })
+        .collect()
 }
 
 #[derive(Default, Serialize, Deserialize)]

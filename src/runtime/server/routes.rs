@@ -23,6 +23,17 @@ pub fn router(state: AppState) -> Router {
         // Empryo probes its configured base URL before fetching /models.
         .route("/v1", get(models))
         .route("/v1/models", get(models_with_format))
+        .route("/mcp/mixin/tools", post(super::plugin_mcp::tools))
+        .route(
+            "/mcp/mixin/tools/{plugin}",
+            post(super::plugin_mcp::plugin_tools),
+        )
+        .route("/mcp/mixin/search", post(super::plugin_mcp::search))
+        .route("/mcp/mixin/web-search", post(super::plugin_mcp::system_web))
+        .route(
+            "/mcp/mixin/search/{plugin}",
+            post(super::plugin_mcp::plugin_search),
+        )
         .route("/muse-code/models", get(muse_models))
         .route("/v1beta/models", get(super::gemini::models))
         .route(

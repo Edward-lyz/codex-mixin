@@ -22,29 +22,103 @@ pub const SUPPORTED: &[&str] = &[
     "service.read@1",
     "ui.target@1",
     "agent.patches@1",
+    "agent.own@1",
+    "agent.base@1",
+    "privacy.detect@1",
     "probe.active@1",
     "auth.browser@1",
     "auth.refresh@1",
     "declarative.rules@1",
     "observer.health@1",
     "provider.http@1",
+    "provider.fetch@1",
     "provider.selected_credential@1",
+    "provider.account_pool@1",
     "provider.wire_policy@1",
     "gateway.on_request@1",
+    "gateway.on_attempt@1",
+    "gateway.on_begin@1",
+    "gateway.model_map@1",
+    "gateway.request_options@1",
+    "gateway.on_finish@1",
+    "gateway.on_event@1",
+    "gateway.on_response@1",
+    "gateway.on_route@1",
+    "gateway.on_account@1",
+    "gateway.on_provider@1",
+    "gateway.on_headers@1",
+    "gateway.on_usage@1",
+    "gateway.on_sign_in@1",
+    "auth.checkin@1",
+    "auth.calls@1",
+    "auth.actions@1",
+    "auth.vendor_cli@1",
+    "auth.interactive@1",
+    "auth.import@1",
+    "tool.list@1",
+    "tool.call@1",
+    "search.list@1",
+    "search.query@1",
+    "search.read@1",
+    "host.read.providers_list@1",
+    "host.read.usage_day@1",
     "ui.action@1",
     "ui.view@1",
     "ui.page@1",
     "ui.page.options@1",
+    "ui.page.replace@1",
+    "ui.page.service@1",
     "host.log@1",
+    "host.toast@1",
     "host.credentials.status@1",
     "host.read.usage_summary@1",
     "host.models.load@1",
     "host.models.tag@1",
     "host.usage.report@1",
+    "host.reports.accounts@1",
     "host.auth.lock@1",
     "host.auth.set@1",
     "host.auth.remove@1",
 ];
+// API 1.1 callbacks required whenever their associated grant is accepted.
+// Shared grants may cover several mandatory methods. Conditional hooks (quota,
+// migration, UI slots and subscriptions) are selected by Activation::accept.
+pub(crate) fn direct_callbacks() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SUPPORTED
+        .iter()
+        .copied()
+        .filter_map(|cap| {
+            let name = cap.strip_suffix("@1")?;
+            // Only on_* grants install handlers. Model and parameter
+            // modifiers are checked on existing callback results.
+            (name.starts_with("gateway.on_")
+                || name.starts_with("tool.")
+                || name.starts_with("search.")
+                || matches!(
+                    name,
+                    "auth.checkin" | "auth.calls" | "auth.import" | "agent.own" | "privacy.detect"
+                ))
+            .then_some((name, cap))
+        })
+        .chain(
+            [
+                "auth.prompt",
+                "auth.validate",
+                "auth.authorize",
+                "auth.callback",
+                "auth.cancel_authorization",
+            ]
+            .into_iter()
+            .map(|method| (method, "auth.interactive@1")),
+        )
+        .chain([
+            ("page.service", "ui.page.service@1"),
+            ("auth.actions", "auth.actions@1"),
+            ("auth.action", "auth.actions@1"),
+            ("auth.cli_installed", "auth.vendor_cli@1"),
+            ("auth.cli_install", "auth.vendor_cli@1"),
+        ])
+}
 /// Activation-scoped reporting capabilities available only to API 1.1 Node provider plugins.
 pub const REPORT_CAPABILITIES: [&str; 3] = [
     "host.models.load@1",
@@ -118,6 +192,9 @@ pub fn host_methods(offered: &BTreeSet<String>) -> Vec<&'static str> {
     if offered.contains("host.read.usage_summary@1") {
         methods.push("host.read");
     }
+    if offered.contains("host.toast@1") {
+        methods.push("host.toast");
+    }
     if offered.contains("host.usage.report@1") {
         methods.push("host.usage.report");
     }
@@ -134,9 +211,37 @@ pub fn report_capability(method: &str) -> Option<&'static str> {
     }
 }
 
+/// Host-side callback authorization table. No SDK or plugin manifest can
+/// advertise a method that the dispatcher cannot authorize.
+pub(crate) fn callbacks() -> impl Iterator<Item = (&'static str, &'static str)> {
+    direct_callbacks().chain([
+        ("provider.fetch", "provider.fetch@1"),
+        ("provider.fetch_read", "provider.fetch@1"),
+        ("provider.prepare_request", "provider.http@1"),
+        ("provider.list_models", "provider.http@1"),
+        ("provider.fetch_quota", "provider.http@1"),
+        ("auth.begin", "auth.browser@1"),
+        ("auth.complete", "auth.browser@1"),
+        ("auth.refresh", "auth.refresh@1"),
+        ("agent.render_patches", "agent.patches@1"),
+        ("probe.plan", "probe.active@1"),
+        ("probe.analyze", "probe.active@1"),
+        ("ui.render", "ui.view@1"),
+        ("action.run", "ui.action@1"),
+        ("observer.on_turn_finished", "observer.health@1"),
+        ("extension.attempt", "observe.attempt@1"),
+        ("extension.turn", "observe.turn@1"),
+        ("extension.tick", "task.interval@1"),
+    ])
+}
+
 pub fn diagnostics() -> serde_json::Value {
+    // Migration runs only during preflight, never as an ordinary RPC.
+    let callbacks = callbacks()
+        .chain([("extension.migrate", "state.own@1")])
+        .collect::<BTreeMap<_, _>>();
     serde_json::json!({"manifest_schemas":[1,2],"experimental_schema":1,"stable_api":CURRENT,"plugin_apis":SUPPORTED_APIS,
-        "implemented_capabilities":SUPPORTED,"active_ui_slots":["plugin_detail","quota_wall","dashboard_card","provider_badge","model_row"],"runtimes":["declarative","node_stdio"],"reverse_rpc":true})
+        "implemented_capabilities":SUPPORTED,"callback_methods":callbacks,"host_methods":host_methods(&SUPPORTED.iter().map(ToString::to_string).collect()),"active_ui_slots":["plugin_detail","quota_wall","dashboard_card","provider_badge","model_row"],"runtimes":["declarative","node_stdio"],"reverse_rpc":true})
 }
 fn valid_cap(c: &str) -> bool {
     c.rsplit_once('@').is_some_and(|(name, version)| {
@@ -254,6 +359,12 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
             m.runtime.kind == PluginRuntimeKind::NodeStdio && required("provider.http@1"),
             "provider registration requires provider.http@1"
         );
+        if required("provider.fetch@1") {
+            ensure!(
+                !provider.fast_path_http && m.permissions.read_body && m.permissions.mutate_body,
+                "provider.fetch requires fast_path_http=false and explicit body permissions"
+            );
+        }
         if let Some(key) = &provider.credential_purpose {
             credential_candidates(m, key)?;
             ensure!(
@@ -362,13 +473,36 @@ pub fn validate(m: &PluginManifest) -> anyhow::Result<()> {
         .iter()
         .chain(&m.optional)
         .any(|cap| matches!(cap.as_str(), "ui.page@1" | "ui.page.options@1"));
+    let has_window_part = m.ui.page.is_some() || !m.ui.panels.is_empty();
     ensure!(
-        m.ui.page.is_some() || !declares_page,
+        has_window_part || !declares_page,
         "ui.page@1 and ui.page.options@1 require a declared ui.page"
     );
-    if m.ui.page.is_some() {
+    if has_window_part {
         ensure!(required("ui.page@1"), "ui.page requires ui.page@1");
     }
+    ensure!(
+        !m.requires
+            .iter()
+            .chain(&m.optional)
+            .any(|cap| cap == "ui.page.replace@1")
+            || m.ui
+                .page
+                .as_ref()
+                .is_some_and(|page| page.replaces.is_some()),
+        "ui.page.replace@1 requires a declared replacement"
+    );
+    ensure!(
+        !m.requires
+            .iter()
+            .chain(&m.optional)
+            .any(|cap| cap == "ui.page.service@1")
+            || m.ui
+                .page
+                .as_ref()
+                .is_some_and(|page| page.service.is_some()),
+        "ui.page.service@1 requires a declared page service"
+    );
     if m.capabilities.provider.is_some() {
         ensure!(
             !required("ui.page.options@1"),
@@ -432,8 +566,18 @@ fn validate_permissions(m: &PluginManifest) -> anyhow::Result<()> {
                 "provider.prepare_request"
                     | "provider.fetch_quota"
                     | "provider.list_models"
+                    | "search.query"
+                    | "search.read"
+                    | "provider.fetch"
                     | "auth.complete"
                     | "auth.refresh"
+                    | "auth.checkin"
+                    | "auth.calls"
+                    | "auth.callback"
+                    | "auth.import"
+                    | "auth.action"
+                    | "host.reports.accounts"
+                    | "provider.account_pool"
             ) || method.strip_prefix("action.run/").is_some_and(|id| m
                 .ui
                 .actions
@@ -443,6 +587,33 @@ fn validate_permissions(m: &PluginManifest) -> anyhow::Result<()> {
                 && keys.iter().all(|key| credential_candidates(m, key).is_ok()),
             "v2 credentials must be declared secret settings scoped to a provider method"
         );
+        if matches!(method.as_str(), "auth.checkin" | "auth.calls") {
+            let capability = format!("{method}@1");
+            ensure!(
+                m.capabilities.provider.is_some()
+                    && !keys.is_empty()
+                    && m.requires
+                        .iter()
+                        .chain(&m.optional)
+                        .any(|cap| cap == &capability),
+                "{method} credentials require a provider and declared {capability}"
+            );
+        }
+        if let Some(grant) = match method.as_str() {
+            "auth.callback" => Some("auth.interactive@1"),
+            "auth.import" => Some("auth.import@1"),
+            "auth.action" => Some("auth.actions@1"),
+            "host.reports.accounts" => Some("host.reports.accounts@1"),
+            "provider.account_pool" => Some("provider.account_pool@1"),
+            _ => None,
+        } {
+            ensure!(
+                m.capabilities.provider.is_some()
+                    && !keys.is_empty()
+                    && m.requires.iter().chain(&m.optional).any(|cap| cap == grant),
+                "{method} credentials require a provider and declared {grant}"
+            );
+        }
     }
     Ok(())
 }
@@ -467,6 +638,23 @@ pub enum AuthBinding {
     },
     SyncModels,
 }
+// Modifiers only expand specific newly negotiated callbacks. They cannot
+// silently broaden a legacy before_request handler or run on their own.
+fn validate_gateway_modifiers(grants: &BTreeSet<String>) -> anyhow::Result<()> {
+    let begin = grants.contains("gateway.on_begin@1");
+    ensure!(
+        !grants.contains("gateway.model_map@1") || begin,
+        "model remapping requires gateway.on_begin@1"
+    );
+    ensure!(
+        !grants.contains("gateway.request_options@1")
+            || begin
+            || grants.contains("gateway.on_provider@1"),
+        "request options require a request or provider callback"
+    );
+    Ok(())
+}
+
 pub fn offer(
     m: &PluginManifest,
     grants: &[String],
@@ -494,6 +682,35 @@ pub fn offer(
                         && m.permissions.secrets == SecretAccess::OwnNamespace
                 }
                 "agent.patches@1" => m.capabilities.agent.is_some(),
+                "privacy.detect@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.permissions.read_body
+                        && !m.permissions.mutate_body
+                        && m.permissions.secrets == SecretAccess::None
+                        && m.permissions.credentials.is_empty()
+                        && m.settings_schema.iter().any(|field| {
+                            field.key == "providers_include"
+                                && field.kind == SettingFieldKind::StringList
+                        })
+                }
+                "agent.own@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.agent.is_some()
+                }
+                "agent.base@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.agent.is_some()
+                        && m.requires.iter().any(|c| c == "agent.patches@1")
+                }
+                "auth.interactive@1" | "auth.import@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
+                        && m.permissions.secrets == SecretAccess::OwnNamespace
+                }
                 "probe.active@1" => {
                     m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.probe.as_ref().is_some_and(|p| p.enabled)
@@ -502,10 +719,16 @@ pub fn offer(
                     (m.runtime.kind == PluginRuntimeKind::Declarative || !m.extensions.is_empty())
                         && m.declarative.is_some()
                 }
-                "host.log@1" | "host.credentials.status@1" | "host.read.usage_summary@1" => {
+                "host.log@1"
+                | "host.toast@1"
+                | "host.credentials.status@1"
+                | "host.read.usage_summary@1" => {
                     negotiated.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
                 }
-                "host.models.load@1" | "host.models.tag@1" | "host.usage.report@1" => {
+                "host.models.load@1"
+                | "host.models.tag@1"
+                | "host.usage.report@1"
+                | "host.reports.accounts@1" => {
                     negotiated.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
@@ -544,6 +767,48 @@ pub fn offer(
                             .hooks
                             .contains(&super::HookStage::OnTurnFinished)
                 }
+                "host.read.providers_list@1" | "host.read.usage_day@1" => {
+                    negotiated.minor >= 1
+                        && (m.ui.page.is_some() || !m.ui.panels.is_empty())
+                        && m.requires.iter().any(|c| c == "ui.page@1")
+                }
+                "gateway.on_finish@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.permissions.read_body
+                }
+                "gateway.model_map@1"
+                | "gateway.request_options@1"
+                | "gateway.on_event@1"
+                | "gateway.on_response@1"
+                | "gateway.on_begin@1"
+                | "gateway.on_provider@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.permissions.read_body
+                        && m.permissions.mutate_body
+                }
+                "auth.checkin@1" | "auth.calls@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
+                        && m.permissions.secrets == SecretAccess::OwnNamespace
+                        && m.permissions
+                            .credentials
+                            .contains_key(cap.trim_end_matches("@1"))
+                }
+                "auth.vendor_cli@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
+                }
+                "auth.actions@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities.provider.is_some()
+                        && m.permissions.secrets == SecretAccess::OwnNamespace
+                        && m.permissions.credentials.contains_key("auth.action")
+                }
                 "gateway.on_request@1" => {
                     negotiated.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
@@ -553,17 +818,59 @@ pub fn offer(
                         && m.permissions.read_body
                         && m.permissions.mutate_body
                 }
+                c if !c.starts_with("ui.") && direct_callbacks().any(|(_, grant)| grant == c) => {
+                    negotiated.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                }
                 "provider.selected_credential@1" => m
                     .capabilities
                     .provider
                     .as_ref()
                     .is_some_and(|p| p.credential_purpose.is_some()),
+                "provider.account_pool@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities
+                            .provider
+                            .as_ref()
+                            .is_some_and(|p| p.credential_purpose.is_some())
+                        && m.permissions.secrets == SecretAccess::OwnNamespace
+                        && m.permissions
+                            .credentials
+                            .contains_key("provider.account_pool")
+                }
+                "provider.fetch@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.capabilities
+                            .provider
+                            .as_ref()
+                            .is_some_and(|p| !p.fast_path_http)
+                        && m.permissions.read_body
+                        && m.permissions.mutate_body
+                }
                 "provider.http@1" | "provider.wire_policy@1" => m.capabilities.provider.is_some(),
                 "ui.action@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
-                "ui.page@1" => negotiated.minor >= 1 && m.ui.page.is_some(),
+                "ui.page@1" => {
+                    negotiated.minor >= 1 && (m.ui.page.is_some() || !m.ui.panels.is_empty())
+                }
+                "ui.page.replace@1" => {
+                    negotiated.minor >= 1
+                        && m.ui
+                            .page
+                            .as_ref()
+                            .is_some_and(|page| page.replaces.is_some())
+                }
+                "ui.page.service@1" => {
+                    negotiated.minor >= 1
+                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                        && m.ui
+                            .page
+                            .as_ref()
+                            .is_some_and(|page| page.service.is_some())
+                }
                 "ui.page.options@1" => {
                     negotiated.minor >= 1
-                        && m.ui.page.is_some()
+                        && (m.ui.page.is_some() || !m.ui.panels.is_empty())
                         && m.capabilities.provider.is_none()
                 }
                 _ => true,
@@ -586,6 +893,12 @@ pub fn offer(
         );
         offered.insert(cap.clone());
     }
+    ensure!(
+        !offered.contains("host.reports.accounts@1")
+            || REPORT_CAPABILITIES.iter().any(|c| offered.contains(*c)),
+        "account-scoped reporting requires a reporting grant"
+    );
+    validate_gateway_modifiers(&offered)?;
     for cap in &m.requires {
         ensure!(supported(cap), "missing_capability: {cap}");
         ensure!(
@@ -639,7 +952,7 @@ pub fn offer(
         auth_origins.is_subset(&declared),
         "permission_denied: auth origin not declared"
     );
-    if offered.contains("auth.browser@1") {
+    if offered.contains("auth.browser@1") || offered.contains("auth.interactive@1") {
         ensure!(
             !auth_origins.is_empty(),
             "permission_denied: browser auth requires --grant-auth-origin"
@@ -665,6 +978,13 @@ pub fn offer(
     for (cap, method) in [
         ("auth.browser@1", "auth.complete"),
         ("auth.refresh@1", "auth.refresh"),
+        ("auth.checkin@1", "auth.checkin"),
+        ("auth.calls@1", "auth.calls"),
+        ("auth.actions@1", "auth.action"),
+        ("host.reports.accounts@1", "host.reports.accounts"),
+        ("provider.account_pool@1", "provider.account_pool"),
+        ("auth.interactive@1", "auth.callback"),
+        ("auth.import@1", "auth.import"),
     ] {
         if offered.contains(cap) {
             ensure!(
@@ -708,6 +1028,12 @@ impl Activation {
         if reply.api.minor >= 1 {
             use super::extensions::{Event, Registration};
             let accepted = &reply.accepted;
+            validate_gateway_modifiers(accepted)?;
+            ensure!(
+                !accepted.contains("host.reports.accounts@1")
+                    || REPORT_CAPABILITIES.iter().any(|c| accepted.contains(*c)),
+                "account-scoped reporting requires an accepted report capability"
+            );
             let mut required: Vec<&'static str> = Vec::new();
             if accepted.contains("auth.browser@1") {
                 required.extend(["auth.begin", "auth.complete"]);
@@ -716,7 +1042,12 @@ impl Activation {
                 required.push("auth.refresh");
             }
             if accepted.contains("provider.http@1") {
-                required.extend(["provider.prepare_request", "provider.list_models"]);
+                if accepted.contains("provider.fetch@1") {
+                    required.extend(["provider.fetch", "provider.fetch_read"]);
+                } else {
+                    required.push("provider.prepare_request");
+                }
+                required.push("provider.list_models");
                 if manifest
                     .capabilities
                     .provider
@@ -738,9 +1069,10 @@ impl Activation {
             if accepted.contains("observer.health@1") {
                 required.push("observer.on_turn_finished");
             }
-            if accepted.contains("gateway.on_request@1") {
-                required.push("gateway.on_request");
-            }
+            required.extend(
+                direct_callbacks()
+                    .filter_map(|(method, grant)| accepted.contains(grant).then_some(method)),
+            );
             if accepted.contains("ui.view@1")
                 && manifest.runtime.kind == PluginRuntimeKind::NodeStdio
                 && manifest.ui.slots.iter().any(|slot| {

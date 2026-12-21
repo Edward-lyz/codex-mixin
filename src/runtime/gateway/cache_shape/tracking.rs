@@ -739,6 +739,10 @@ impl Drop for UpstreamCacheObserver {
             let mut turn = self.turn_usage();
             turn.estimated_cost_usd = cost.filter(|_| completed);
             self.observation.usage.record_turn(turn);
+        } else if let Some(pipeline) = self.observation.usage.unmetered_observer() {
+            // A valid reply with no counters still contributes a routing
+            // outcome. Do not fabricate zero-priced rows on the billing ledger.
+            pipeline.observe_usage(&self.turn_usage());
         }
     }
 }

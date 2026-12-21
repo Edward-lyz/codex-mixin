@@ -10,7 +10,7 @@ pub(super) async fn chat(
     check_gateway_auth(&state, &headers).await?;
     let body = super::request_body::parse_json(body).await?;
     let stream_requested = body.get("stream").and_then(Value::as_bool) == Some(true);
-    let state = state.with_downstream_streaming(stream_requested);
+    let state = state.with_downstream(ClientProtocol::Chat, stream_requested);
     let include_usage = body
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)

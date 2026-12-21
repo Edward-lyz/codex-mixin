@@ -36,8 +36,6 @@ pub(super) async fn check_gateway_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), GatewayError> {
-    use subtle::ConstantTimeEq;
-
     // Public peers always need a key; client-auth builds also check local ones.
     let public_peer = headers.contains_key(PUBLIC_PEER_HEADER);
     if !cfg!(feature = "client-auth") && !public_peer {
@@ -54,13 +52,7 @@ pub(super) async fn check_gateway_auth(
     let Some(actual) = bearer_token(headers) else {
         return Err(GatewayError::Unauthorized);
     };
-    let matches_key = |expected: &str| bool::from(actual.as_bytes().ct_eq(expected.as_bytes()));
-    let key_matches = config.gateway_api_key.as_deref().is_some_and(matches_key)
-        || config
-            .gateway_api_keys
-            .iter()
-            .any(|entry| matches_key(&entry.key));
-    if key_matches
+    if config.gateway_key_identity(actual).is_some()
         || matches!(
             state.config.gateway_client_keys.authenticate(headers),
             Some(

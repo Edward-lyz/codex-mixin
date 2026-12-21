@@ -480,6 +480,17 @@ pub struct NativePluginStatus {
     pub plugins: Vec<NativePluginSummary>,
     #[serde(default)]
     pub health: Vec<NativeHealthRecord>,
+    #[serde(default)]
+    pub toasts: Vec<NativePluginToast>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativePluginToast {
+    pub id: String,
+    pub plugin_id: String,
+    pub title: String,
+    pub message: String,
+    pub variant: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -499,6 +510,80 @@ pub struct NativePluginSummary {
     pub runtime: String,
     pub mixin_provider_id: Option<String>,
     pub manifest: NativePluginManifest,
+    pub activation: Option<NativePluginActivation>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativePluginActivation {
+    #[serde(default)]
+    pub accepted: Vec<String>,
+    #[serde(default)]
+    pub offered: Vec<String>,
+    #[serde(default)]
+    pub upstream_origins: Vec<String>,
+    #[serde(default)]
+    pub auth_origins: Vec<String>,
+    #[serde(default)]
+    pub credentials: BTreeMap<String, Vec<String>>,
+}
+
+impl NativePluginSummary {
+    pub fn allows(&self, grant: &str) -> bool {
+        self.activation
+            .as_ref()
+            .is_some_and(|a| a.accepted.iter().any(|item| item == grant))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeAccountProfiles {
+    #[serde(default)]
+    pub profiles: Vec<NativeAccountProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeAccountProfile {
+    pub name: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeAccountActions {
+    #[serde(default)]
+    pub actions: Vec<NativeAccountAction>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeAccountAction {
+    pub id: String,
+    pub label: String,
+    pub confirm: Option<String>,
+    pub confirmation: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeVendorCli {
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NativeCheckins {
+    pub schedule: Option<NativeCheckinSchedule>,
+    #[serde(default)]
+    pub accounts: Vec<NativeCheckinAccount>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeCheckinSchedule {
+    pub time: String,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeCheckinAccount {
+    pub slot: String,
+    pub enabled: bool,
+    pub outcome: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -551,6 +636,12 @@ pub struct NativeUiSpec {
     pub slots: Vec<String>,
     #[serde(default)]
     pub actions: Vec<NativeUiAction>,
+    pub page: Option<NativeUiPage>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NativeUiPage {
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -8,12 +8,14 @@ mod executor;
 mod failover;
 mod output_limit;
 mod plan;
+mod plugin_context;
 mod provider;
 mod quota_warmup;
 mod responses;
 mod router;
 mod system_prompt;
 mod warmup;
+pub(crate) mod web_rounds;
 
 pub(crate) use cache_shape::{
     CacheShape, CacheShapeTracker, FailedTurn, PrefixObservation, UpstreamCacheObserver,
@@ -28,6 +30,7 @@ pub(crate) use context_loop::{
 };
 pub(crate) use executor::GatewayExecutor;
 pub(crate) use plan::{RequestPlan, UpstreamTarget};
+pub(crate) use plugin_context::ClientProtocol;
 pub(crate) use provider::{
     ProviderResponseRequest, stream_provider_response, upstream_failure_reason,
 };

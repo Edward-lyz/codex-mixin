@@ -15,6 +15,7 @@ pub(super) enum Format {
     Yaml,
     Toml,
     Env,
+    Text,
 }
 
 pub(super) struct Patch {
@@ -49,6 +50,14 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Journal {
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refresh: Vec<RefreshEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RefreshEntry {
+    before: String,
+    entry: Entry,
 }
 
 pub(super) fn validate_path(path: &Path) -> anyhow::Result<()> {
@@ -189,6 +198,7 @@ fn parse(text: Option<&str>, format: Format) -> anyhow::Result<Value> {
     };
     match format {
         Format::Env => super::dotenv::parse(text),
+        Format::Text => Ok(json!(text)),
         Format::Json => parse_jsonc(text),
         Format::Yaml => serde_yaml::from_str(text).context("parse YAML configuration"),
         Format::Toml => {
@@ -203,6 +213,10 @@ fn parse(text: Option<&str>, format: Format) -> anyhow::Result<Value> {
 fn encode(value: &Value, format: Format) -> anyhow::Result<String> {
     Ok(match format {
         Format::Env => super::dotenv::encode(value)?,
+        Format::Text => value
+            .as_str()
+            .context("managed text file must be UTF-8 text")?
+            .to_owned(),
         Format::Json => serde_json::to_string_pretty(value)? + "\n",
         Format::Yaml => serde_yaml::to_string(value)?,
         Format::Toml => {
@@ -334,6 +348,13 @@ pub(super) fn entry_paths(manifest: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     };
     let journal: Journal = serde_json::from_str(&text).context("parse framework undo journal")?;
+    anyhow::ensure!(
+        journal.refresh.iter().all(|pending| journal
+            .entries
+            .iter()
+            .any(|entry| entry.path == pending.entry.path)),
+        "unknown target in pending journal refresh"
+    );
     Ok(journal
         .entries
         .into_iter()
@@ -399,13 +420,136 @@ pub(super) fn apply(manifest: &Path, patches: Vec<Patch>) -> anyhow::Result<()> 
         });
     }
     ensure_owner_only_dir(manifest.parent().context("undo journal has no parent")?)?;
-    write_owner_only(manifest, &serde_json::to_vec(&Journal { entries })?)?;
+    write_owner_only(
+        manifest,
+        &serde_json::to_vec(&Journal {
+            entries,
+            refresh: Vec::new(),
+        })?,
+    )?;
     let journal: Journal = serde_json::from_str(&read(manifest)?.context("undo journal missing")?)?;
     for entry in &journal.entries {
         // Leave the journal on error so Disconnect can recover completed writes.
         write_owner_only(&entry.path, entry.applied.as_bytes())?;
     }
     Ok(())
+}
+
+fn complete_refresh(manifest: &Path, journal: &mut Journal) -> anyhow::Result<()> {
+    for pending in &journal.refresh {
+        let current = read(&pending.entry.path)?
+            .context("agent config disappeared during catalog refresh")?;
+        anyhow::ensure!(
+            current == pending.before || current == pending.entry.applied,
+            "agent config changed during catalog refresh"
+        );
+    }
+    for pending in journal.refresh.drain(..) {
+        if read(&pending.entry.path)?.as_deref() != Some(pending.entry.applied.as_str()) {
+            write_owner_only(&pending.entry.path, pending.entry.applied.as_bytes())?;
+        }
+        let entry = journal
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path == pending.entry.path)
+            .context("agent refresh target is not managed")?;
+        *entry = pending.entry;
+    }
+    write_owner_only(manifest, &serde_json::to_vec(journal)?)
+}
+
+pub(super) fn finish_pending_refresh(manifest: &Path) -> anyhow::Result<()> {
+    if let Some(text) = read(manifest)? {
+        let mut journal: Journal =
+            serde_json::from_str(&text).context("parse framework undo journal")?;
+        if !journal.refresh.is_empty() {
+            complete_refresh(manifest, &mut journal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Re-render only existing, journal-owned fields. A pending generation is
+/// persisted before writing any of its files so a retry can finish the batch.
+pub(super) fn refresh(
+    manifest: &Path,
+    patches: Vec<Patch>,
+    free: &[&[&str]],
+) -> anyhow::Result<()> {
+    finish_pending_refresh(manifest)?;
+    let mut journal: Journal =
+        serde_json::from_str(&read(manifest)?.context("agent journal is missing")?)?;
+    anyhow::ensure!(
+        patches.len() == journal.entries.len(),
+        "agent refresh changed which files are managed"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for patch in patches {
+        anyhow::ensure!(
+            seen.insert(patch.path.clone()),
+            "duplicate agent refresh target"
+        );
+        let entry = journal
+            .entries
+            .iter()
+            .find(|entry| entry.path == patch.path)
+            .context("unknown agent refresh target")?;
+        anyhow::ensure!(
+            std::mem::discriminant(&entry.format) == std::mem::discriminant(&patch.format),
+            "agent refresh changed a config format"
+        );
+        let before = read(&entry.path)?.context("managed agent config is missing")?;
+        let mut current = parse(Some(&before), entry.format)?;
+        let mut replacements = patch
+            .fields
+            .into_iter()
+            .map(|(path, value)| (path, Some(value)))
+            .chain(patch.remove_fields.into_iter().map(|path| (path, None)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut fields = Vec::with_capacity(entry.fields.len());
+        for field in &entry.fields {
+            let value = replacements
+                .remove(&field.path)
+                .context("agent refresh changed which fields are managed")?;
+            let actual = get(&current, &field.path).cloned();
+            let editable = is_free(field, actual.as_ref(), free);
+            anyhow::ensure!(
+                actual.as_ref() == field.applied_value() || editable,
+                "agent managed field changed before refresh"
+            );
+            let replacement = if editable { actual } else { value };
+            set(&mut current, &field.path, replacement.clone())?;
+            fields.push(Field {
+                path: field.path.clone(),
+                before: field.before.clone(),
+                removed: replacement.is_none(),
+                after: replacement.unwrap_or(Value::Null),
+            });
+        }
+        anyhow::ensure!(
+            replacements.is_empty(),
+            "agent refresh added unmanaged fields"
+        );
+        let applied = encode(&current, entry.format)?;
+        // Leave the old journal alone when serialization and fields are unchanged.
+        if applied != before {
+            journal.refresh.push(RefreshEntry {
+                before,
+                entry: Entry {
+                    path: entry.path.clone(),
+                    format: entry.format,
+                    original: entry.original.clone(),
+                    applied,
+                    fields,
+                },
+            });
+        }
+    }
+    if journal.refresh.is_empty() {
+        return Ok(());
+    }
+    write_owner_only(manifest, &serde_json::to_vec(&journal)?)?;
+    complete_refresh(manifest, &mut journal)
 }
 
 /// Fields changed during normal use do not invalidate the undo journal.
@@ -461,6 +605,45 @@ enum RestoreAction {
 
 pub(super) fn is_managed(manifest: &Path) -> anyhow::Result<bool> {
     is_managed_except(manifest, &[])
+}
+
+/// Update an editable field already owned by the active journal. The original
+/// journal remains able to restore the native configuration after selection.
+pub(super) fn set_free_fields(
+    manifest: &Path,
+    target: &Path,
+    fields: Vec<(&[String], Value)>,
+) -> anyhow::Result<()> {
+    let journal: Journal =
+        serde_json::from_str(&read(manifest)?.context("agent journal is missing")?)?;
+    let entry = journal
+        .entries
+        .iter()
+        .find(|entry| entry.path == target)
+        .context("model file is not owned by the agent journal")?;
+    let mut config = read_config(target, entry.format)?;
+    for (path, value) in fields {
+        anyhow::ensure!(
+            entry
+                .fields
+                .iter()
+                .any(|field| field.path == path && !field.removed),
+            "selected field is not owned by the agent journal"
+        );
+        set(&mut config, path, Some(value))?;
+    }
+    write_owner_only(target, encode(&config, entry.format)?.as_bytes())
+}
+
+pub(super) fn set_config_field(
+    target: &Path,
+    format: Format,
+    path: &[String],
+    value: Value,
+) -> anyhow::Result<()> {
+    let mut config = read_config(target, format)?;
+    set(&mut config, path, Some(value))?;
+    write_owner_only(target, encode(&config, format)?.as_bytes())
 }
 
 pub(super) fn is_managed_except(manifest: &Path, free: &[&[&str]]) -> anyhow::Result<bool> {
@@ -569,7 +752,7 @@ fn plan_entry_removal(entry: &Entry, free: &[&[&str]]) -> anyhow::Result<Restore
     let encoded = encode(&value, entry.format)?;
     let empty_created = entry.original.is_none()
         && match entry.format {
-            Format::Env => encoded.is_empty(),
+            Format::Env | Format::Text => encoded.is_empty(),
             Format::Json | Format::Yaml | Format::Toml => {
                 value.as_object().is_some_and(serde_json::Map::is_empty)
             }

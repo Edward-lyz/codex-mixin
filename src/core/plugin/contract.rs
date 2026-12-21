@@ -19,12 +19,53 @@ pub struct QuotaWindowRow {
     pub limit: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining: Option<f64>,
+    /// Unix seconds on the plugin wire, RFC 3339 on the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, flatten)]
+    pub details: QuotaWindowDetails,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct QuotaWindowDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<QuotaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlasts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_out_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_out: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<QuotaWindowSessions>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaKind {
+    Subscription,
+    Plan,
+    Balance,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct QuotaWindowSessions {
+    pub used: u64,
+    pub limit: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -107,6 +148,8 @@ pub struct PreparedUpstreamRequest {
     pub body_patch: Option<Value>,
     #[serde(default = "default_auth_ttl_secs")]
     pub cache_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -141,6 +184,42 @@ pub struct PluginModelEntry {
     pub supports_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_image: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_function_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_web_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_was: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -257,10 +336,27 @@ pub struct MarketArtifact {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MarketUpgrade {
+    pub requires: Vec<String>,
+    #[serde(flatten)]
+    pub artifact: MarketArtifact,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MarketEntry {
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub negotiated_only: bool,
     /// Additive, opt-in artifact. Older hosts continue to select the original v1 fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negotiated: Option<MarketArtifact>,
+    /// Selected before planning when the host understands all new fields.
+    /// This affects discovery only, never the user's grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_upgrade: Option<MarketUpgrade>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -291,6 +387,8 @@ pub struct MarketIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
     pub plugins: Vec<MarketEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub negotiated_plugins: Vec<MarketEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -322,7 +420,18 @@ pub struct InstalledPluginSummary {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PluginToast {
+    pub id: String,
+    pub plugin_id: String,
+    pub title: String,
+    pub message: String,
+    pub variant: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NativePluginStatus {
+    #[serde(default)]
+    pub toasts: Vec<PluginToast>,
     #[serde(default)]
     pub plugin_platform: Value,
     #[serde(default)]
@@ -343,6 +452,17 @@ pub struct NativePluginStatus {
 /// come from the plug-in and are separate from gateway observed telemetry.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct PluginReportSummary {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loads: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    pub usage: PluginReportUsage,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub accounts: BTreeMap<String, PluginAccountReport>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PluginAccountReport {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub loads: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -6,8 +6,17 @@ use codex_mixin::application::native_plugins;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[path = "native_plugin_accounts.rs"]
+mod plugin_accounts;
+#[path = "native_plugin_tools.rs"]
+mod plugin_tools;
+
 #[derive(Debug, Subcommand)]
 pub(in crate::cli) enum NativePluginCommand {
+    /// Discover and run plugin tools, web search, and page readers.
+    Tools(plugin_tools::ToolsArgs),
+    /// Manage named subscription accounts in an approved credential slot.
+    Account(plugin_accounts::AccountArgs),
     /// Show installed native plugins, runtime availability, and health records.
     Status {
         #[arg(long)]
@@ -42,10 +51,13 @@ pub(in crate::cli) enum NativePluginCommand {
         /// Preview the candidate from an installed plugin's recorded source.
         #[arg(long, value_name = "ID")]
         update: Option<String>,
+        /// Use a new exact npm/GitHub pin for the installed plugin.
+        #[arg(long = "source", value_name = "SOURCE", requires = "update")]
+        new_source: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Install a native plugin by market ID, local directory path, or bundle URL.
+    /// Install a native plugin by market ID, directory, bundle URL, npm pin, or GitHub commit.
     Install {
         #[arg(
             value_name = "SOURCE",
@@ -75,7 +87,20 @@ pub(in crate::cli) enum NativePluginCommand {
         plugin: PluginIdArg,
         #[command(flatten)]
         approval: ApprovalArg,
+        /// Update a pinned npm/GitHub plugin to this exact source.
+        #[arg(long)]
+        source: Option<String>,
     },
+    /// Check for an update without running plugin code.
+    UpdateCheck {
+        #[command(flatten)]
+        plugin: PluginIdArg,
+        /// Preview this exact npm or GitHub candidate.
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Show the installed source and approval pin without contacting it.
+    Source(PluginIdArg),
     /// Read bounded host lifecycle events; plugin output and credentials are never included.
     Logs(PluginIdArg),
     /// Remove an installed native plugin and clean up its managed provider and secrets.
@@ -86,6 +111,8 @@ pub(in crate::cli) enum NativePluginCommand {
     Disable(PluginIdArg),
     /// Synchronize models for a native provider plugin.
     Sync(PluginIdArg),
+    /// Fetch the current account's model capabilities and prices without saving them.
+    Models(PluginIdArg),
     /// Inspect or update a native plugin's settings and encrypted secrets.
     Config {
         #[command(subcommand)]
@@ -162,6 +189,43 @@ pub(in crate::cli) enum NativePluginCommand {
     },
     /// Read a plugin's packaged static page sources and effective non-secret options.
     Page(PluginIdArg),
+    /// List currently active plugin pages and embedded panels.
+    PageList {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a plugin's embedded panel sources and options.
+    PagePanel {
+        id: String,
+        #[arg(long)]
+        panel: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one asset explicitly listed by a plugin page.
+    PageAsset {
+        id: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        panel: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Call a declared plugin page service method using the current page revision.
+    PageService {
+        id: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        method: String,
+        #[arg(long, default_value = "{}")]
+        params_json: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read host data approved for a plugin page (for example usage:summary).
     PageRead {
         #[arg(
@@ -174,14 +238,16 @@ pub(in crate::cli) enum NativePluginCommand {
         id: Option<String>,
         #[arg(long)]
         name: String,
+        #[arg(long, conflicts_with = "params_json")]
+        period: Option<String>,
         #[arg(long)]
-        period: String,
+        params_json: Option<String>,
         #[arg(long)]
         revision: String,
         #[arg(long)]
         json: bool,
     },
-    /// Update declared non-secret option values from an approved plugin page.
+    /// Read or update declared non-secret option values for an approved plugin page.
     PageOptions {
         #[arg(
             value_name = "ID",
@@ -194,7 +260,7 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         revision: String,
         #[arg(long)]
-        values_json: String,
+        values_json: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -268,8 +334,56 @@ pub(in crate::cli) enum NativePluginConfigCommand {
     },
 }
 
+fn run_health(json: bool) -> anyhow::Result<()> {
+    let health = native_plugins::health_snapshot()?;
+    if json {
+        print_json(&health)
+    } else if health.is_empty() {
+        println!("No plugin health signals recorded.");
+        Ok(())
+    } else {
+        for item in health {
+            println!(
+                "{}/{}\t{}\t{}\t{}",
+                item.provider_id,
+                item.model_id,
+                item.status.as_str(),
+                item.plugin_id,
+                item.summary
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn run_models(arg: PluginIdArg) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    let models = native_plugins::plugin_models(&id).await?;
+    if arg.json {
+        print_json(&json!({"id":id,"models":models}))
+    } else {
+        for model in models {
+            println!("{}\t{}", model.id, model.display_name.unwrap_or_default());
+        }
+        Ok(())
+    }
+}
+
+async fn sync_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    let count = native_plugins::sync_provider_plugin(&id).await?;
+    if arg.json {
+        print_json(&json!({ "id": id, "synced_models": count }))
+    } else {
+        println!("Synced {count} model(s) from native plugin {id}");
+        Ok(())
+    }
+}
+
 pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<()> {
     match command {
+        NativePluginCommand::Tools(args) => plugin_tools::run(args).await,
+        NativePluginCommand::Account(args) => plugin_accounts::run(args).await,
         NativePluginCommand::Status { json } => run_status(json).await,
         NativePluginCommand::Market {
             query_positional,
@@ -284,19 +398,18 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
         NativePluginCommand::Plan {
             source,
             update,
+            new_source,
             json,
-        } => run_plan(source.as_deref(), update.as_deref(), json).await,
-        NativePluginCommand::Validate { path, json } => {
-            let m = codex_mixin::plugin_host::load_manifest(&path)?;
-            if json {
-                print_json(
-                    &serde_json::json!({"id":m.id,"manifest_schema":m.schema_version,"plugin_api":m.plugin_api,"requires":m.requires,"optional":m.optional,"permissions":m.permissions,"executed":false}),
-                )
-            } else {
-                println!("Valid manifest: {} ({})", m.id, m.version);
-                Ok(())
-            }
+        } => {
+            run_plan(
+                source.as_deref(),
+                update.as_deref(),
+                new_source.as_deref(),
+                json,
+            )
+            .await
         }
+        NativePluginCommand::Validate { path, json } => validate_plugin(&path, json),
         NativePluginCommand::Install {
             approval,
             allow_legacy_downgrade,
@@ -321,30 +434,25 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
                 Ok(())
             }
         }
-        NativePluginCommand::Update { plugin, approval } => update_plugin(plugin, approval).await,
-        NativePluginCommand::Logs(arg) => plugin_logs(arg),
-        NativePluginCommand::Remove(arg) => {
-            let id = arg.id.or(arg.id_positional).unwrap_or_default();
-            native_plugins::remove(&id).await?;
-            if arg.json {
-                print_json(&json!({ "id": id, "removed": true }))
-            } else {
-                println!("Removed native plugin {id}");
-                Ok(())
-            }
+        NativePluginCommand::Update {
+            plugin,
+            approval,
+            source,
+        } => update_plugin(plugin, approval, source.as_deref()).await,
+        NativePluginCommand::UpdateCheck { plugin, source } => {
+            let id = plugin.id.or(plugin.id_positional).unwrap_or_default();
+            print_json(&native_plugins::check_update(&id, source.as_deref()).await?)
         }
+        NativePluginCommand::Source(plugin) => {
+            let id = plugin.id.or(plugin.id_positional).unwrap_or_default();
+            print_json(&native_plugins::source_diagnostics(&id)?)
+        }
+        NativePluginCommand::Logs(arg) => plugin_logs(arg),
+        NativePluginCommand::Remove(arg) => remove_plugin(arg).await,
         NativePluginCommand::Enable(arg) => toggle_plugin(arg, true).await,
         NativePluginCommand::Disable(arg) => toggle_plugin(arg, false).await,
-        NativePluginCommand::Sync(arg) => {
-            let id = arg.id.or(arg.id_positional).unwrap_or_default();
-            let count = native_plugins::sync_provider_plugin(&id).await?;
-            if arg.json {
-                print_json(&json!({ "id": id, "synced_models": count }))
-            } else {
-                println!("Synced {count} model(s) from native plugin {id}");
-                Ok(())
-            }
-        }
+        NativePluginCommand::Models(arg) => run_models(arg).await,
+        NativePluginCommand::Sync(arg) => sync_plugin(arg).await,
         NativePluginCommand::Config { command } => run_config(command).await,
         NativePluginCommand::Query {
             plugin,
@@ -412,41 +520,69 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
                 Ok(())
             }
         }
-        NativePluginCommand::Health { json } => {
-            let health = native_plugins::health_snapshot()?;
-            if json {
-                print_json(&health)
-            } else if health.is_empty() {
-                println!("No plugin health signals recorded.");
-                Ok(())
-            } else {
-                for item in health {
-                    println!(
-                        "{}/{}\t{}\t{}\t{}",
-                        item.provider_id,
-                        item.model_id,
-                        item.status.as_str(),
-                        item.plugin_id,
-                        item.summary
-                    );
-                }
-                Ok(())
-            }
-        }
+        NativePluginCommand::Health { json } => run_health(json),
         NativePluginCommand::Page(arg) => {
             let id = arg.id.or(arg.id_positional).unwrap_or_default();
             print_json(&native_plugins::page(&id)?)
+        }
+        NativePluginCommand::PageList { json: _ } => print_json(&native_plugins::page_list()?),
+        NativePluginCommand::PagePanel { id, panel, json: _ } => {
+            print_json(&native_plugins::page_panel(&id, &panel)?)
+        }
+        NativePluginCommand::PageAsset {
+            id,
+            revision,
+            path,
+            panel,
+            json: _,
+        } => print_json(&native_plugins::page_asset(
+            &id,
+            &revision,
+            &path,
+            panel.as_deref(),
+        )?),
+        NativePluginCommand::PageService {
+            id,
+            revision,
+            method,
+            params_json,
+            json: _,
+        } => {
+            let params_json = if params_json == "@env:CODEX_MIXIN_PAGE_SERVICE_PARAMS" {
+                std::env::var("CODEX_MIXIN_PAGE_SERVICE_PARAMS")
+                    .context("missing page service params")?
+            } else {
+                params_json
+            };
+            anyhow::ensure!(
+                params_json.len() <= 16 * 1024,
+                "page service params exceed 16 KiB"
+            );
+            let params: Value =
+                serde_json::from_str(&params_json).context("invalid page service JSON")?;
+            anyhow::ensure!(params.is_object(), "page service params must be an object");
+            print_json(&native_plugins::page_service(&id, &revision, &method, params).await?)
         }
         NativePluginCommand::PageRead {
             id_positional,
             id,
             name,
             period,
+            params_json,
             revision,
             json: _,
         } => {
             let id = id.or(id_positional).unwrap_or_default();
-            print_json(&native_plugins::page_read(&id, &name, &period, &revision)?)
+            let params = if let Some(raw) = params_json {
+                anyhow::ensure!(raw.len() <= 4096, "page read params exceed 4096 bytes");
+                serde_json::from_str(&raw).context("parse --params-json object")?
+            } else {
+                period.map_or_else(
+                    || serde_json::json!({}),
+                    |period| serde_json::json!({"period": period}),
+                )
+            };
+            print_json(&native_plugins::page_read(&id, &name, &params, &revision)?)
         }
         NativePluginCommand::PageOptions {
             id_positional,
@@ -456,14 +592,46 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             json: _,
         } => {
             let id = id.or(id_positional).unwrap_or_default();
-            print_json(&native_plugins::page_options(&id, &revision, &values_json)?)
+            print_json(&native_plugins::page_options(
+                &id,
+                &revision,
+                values_json.as_deref(),
+            )?)
         }
     }
 }
 
-async fn run_plan(source: Option<&str>, update: Option<&str>, json: bool) -> anyhow::Result<()> {
+async fn remove_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
+    let id = arg.id.or(arg.id_positional).unwrap_or_default();
+    native_plugins::remove(&id).await?;
+    if arg.json {
+        print_json(&json!({ "id": id, "removed": true }))
+    } else {
+        println!("Removed native plugin {id}");
+        Ok(())
+    }
+}
+
+fn validate_plugin(path: &std::path::Path, json: bool) -> anyhow::Result<()> {
+    let m = codex_mixin::plugin_host::load_manifest(path)?;
+    if json {
+        print_json(
+            &serde_json::json!({"id":m.id,"manifest_schema":m.schema_version,"plugin_api":m.plugin_api,"requires":m.requires,"optional":m.optional,"permissions":m.permissions,"executed":false}),
+        )
+    } else {
+        println!("Valid manifest: {} ({})", m.id, m.version);
+        Ok(())
+    }
+}
+
+async fn run_plan(
+    source: Option<&str>,
+    update: Option<&str>,
+    new_source: Option<&str>,
+    json: bool,
+) -> anyhow::Result<()> {
     let plan = if let Some(id) = update {
-        native_plugins::plan_update(id).await?
+        native_plugins::plan_update_with_source(id, new_source).await?
     } else {
         native_plugins::plan(source.context("missing plugin source")?).await?
     };
@@ -679,9 +847,13 @@ fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn update_plugin(arg: PluginIdArg, approval: ApprovalArg) -> anyhow::Result<()> {
+async fn update_plugin(
+    arg: PluginIdArg,
+    approval: ApprovalArg,
+    source: Option<&str>,
+) -> anyhow::Result<()> {
     let id = arg.id.or(arg.id_positional).unwrap_or_default();
-    let p = native_plugins::update_with_approval(&id, &approval.into()).await?;
+    let p = native_plugins::update_with_source(&id, source, &approval.into()).await?;
     if arg.json {
         print_json(&p)
     } else {

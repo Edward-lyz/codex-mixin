@@ -95,6 +95,32 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         eventId: 'evt-1', kind: 'external', model: 'm1',
         input: 10, output: 5, cacheRead: 2, cacheWrite: 1, ms: 30, status: 'ok',
       };
+      if (activation.accounts?.length) {
+        out.accounts = {};
+        for (const [index, account] of activation.accounts.entries()) {
+          try {
+            const scope = { activation_id: activation.activation_id, provider, account };
+            out.accounts[account] = {
+              load: await callHost('host.models.load', { ...scope, loads: { m1: index + 1 } }),
+              tag: await callHost('host.models.tag', { ...scope, tags: { m1: 'slot-' + index } }),
+              usage: await callHost('host.usage.report', { ...scope, call }),
+            };
+          } catch (error) { out.accounts[account] = { error }; }
+        }
+        try {
+          await callHost('host.models.load', { activation_id: activation.activation_id, provider,
+            account: 'acct_11111111111111111111111111111111', loads: { m1: 9 } });
+        } catch (e) { out.foreign_account = e; }
+        try {
+          await callHost('host.models.load', { activation_id: activation.activation_id, provider: 'other-provider',
+            account: activation.account_ref, loads: { m1: 9 } });
+        } catch (e) { out.foreign_provider = e; }
+      } else {
+        try {
+          await callHost('host.models.load', { activation_id: activation.activation_id, provider,
+            account: 'acct_11111111111111111111111111111111', loads: { m1: 9 } });
+        } catch (e) { out.no_account_grant = e; }
+      }
       try {
         out.usage = await callHost('host.usage.report', {
           activation_id: activation.activation_id, provider, call,
@@ -214,6 +240,188 @@ fn report_plugin_dir(root: &Path) -> PathBuf {
     .expect("write manifest");
     fs::write(dir.join("main.mjs"), REPORT_FIXTURE).expect("write fixture");
     dir
+}
+
+#[tokio::test]
+async fn reports_keep_authorized_named_accounts_separate() {
+    if codex_mixin::platform::agent_cli::find_command("node").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("isolated home");
+    let root = temp.path();
+    let source = report_plugin_dir(root);
+    let path = source.join("mixin-plugin.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(&path).expect("fixture manifest")).unwrap();
+    manifest["optional"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("host.reports.accounts@1"));
+    manifest["permissions"]["credentials"] = json!({"host.reports.accounts":["token"]});
+    fs::write(&path, manifest.to_string()).unwrap();
+    let markers = root.join("markers");
+    fs::create_dir(&markers).unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            source.to_str().unwrap(),
+            "--json",
+            "--grant",
+            "provider.http@1",
+            "--grant",
+            "host.models.load@1",
+            "--grant",
+            "host.models.tag@1",
+            "--grant",
+            "host.usage.report@1",
+            "--grant",
+            "host.reports.accounts@1",
+            "--grant-credential",
+            "host.reports.accounts:token",
+            "--grant-origin",
+            "https://api.example.test",
+        ],
+        &[],
+    )
+    .await;
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            PLUGIN_ID,
+            "--values-json",
+            &json!({"marker_dir":markers}).to_string(),
+            "--secrets-json=@env:REPORT_FIXTURE",
+            "--json",
+        ],
+        &[("REPORT_FIXTURE", &json!({"token":SECRET_TOKEN}).to_string())],
+    )
+    .await;
+    let import = root.join("second");
+    fs::write(&import, "SYNTHETIC-ARCHIVED-SECRET").unwrap();
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "account",
+            "import",
+            "secondary",
+            "--id",
+            PLUGIN_ID,
+            "--purpose",
+            "token",
+            "--file",
+            import.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let addr = free_loopback_addr();
+    let _gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["serve", "--bind", &addr.to_string(), "--no-client-sync"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("account reports", Duration::from_secs(15), || {
+        markers.join("results.jsonl").is_file()
+    })
+    .await;
+    let activation = json_lines(&markers.join("activated.jsonl"));
+    let refs = activation[0]["accounts"]
+        .as_array()
+        .expect("opaque accounts");
+    assert_eq!(refs.len(), 2);
+    assert!(refs.contains(&activation[0]["account_ref"]));
+    assert!(
+        refs.iter()
+            .all(|account| account.as_str().is_some_and(|id| id.starts_with("acct_")))
+    );
+    let outcomes = json_lines(&markers.join("results.jsonl"));
+    assert_eq!(
+        outcomes[0]["foreign_account"]["data"]["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        outcomes[0]["foreign_provider"]["data"]["code"],
+        "permission_denied"
+    );
+    let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+    let reports = &status["plugin_reports"][PLUGIN_ID];
+    assert_eq!(reports["usage"]["calls"], 1);
+    for (index, account) in refs.iter().enumerate() {
+        let report = &reports["accounts"][account.as_str().unwrap()];
+        assert_eq!(report["loads"]["m1"], (index + 1) as f64);
+        assert_eq!(report["tags"]["m1"], format!("slot-{index}"));
+        assert_eq!(report["usage"]["calls"], 1);
+    }
+    let serialized = status.to_string();
+    assert!(
+        !serialized.contains(SECRET_TOKEN) && !serialized.contains("SYNTHETIC-ARCHIVED-SECRET")
+    );
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "account",
+            "use",
+            "secondary",
+            "--id",
+            PLUGIN_ID,
+            "--purpose",
+            "token",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let activations = markers.join("activated.jsonl");
+    wait_until(
+        "switched account activation",
+        Duration::from_secs(15),
+        || {
+            json_lines(&activations)
+                .last()
+                .is_some_and(|next| next["account_ref"] != activation[0]["account_ref"])
+        },
+    )
+    .await;
+    let current = json_lines(&activations);
+    let active = &current.last().expect("current activation")["account_ref"];
+    assert!(refs.contains(active));
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "account",
+            "remove",
+            "secondary",
+            "--id",
+            PLUGIN_ID,
+            "--purpose",
+            "token",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+    assert_eq!(
+        status["plugin_reports"][PLUGIN_ID]["accounts"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -352,6 +560,10 @@ async fn formal_gateway_activation_reports_models_usage_and_cli_stays_inert() {
     assert_eq!(result["tag"], json!({"accepted": 1}), "{result}");
     assert_eq!(result["usage"], json!({"duplicate": false}), "{result}");
     assert_eq!(result["duplicate"], json!({"duplicate": true}), "{result}");
+    assert_eq!(
+        result["no_account_grant"]["data"]["code"],
+        "permission_denied"
+    );
     assert_eq!(
         result["forged_error"]["data"]["code"],
         json!("permission_denied"),

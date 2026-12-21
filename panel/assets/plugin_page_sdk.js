@@ -7,7 +7,11 @@
 
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const PERIODS = ["today", "7d", "30d"];
+  const READ_CAPABILITIES = new Map([
+    ["usage:summary", "host.read.usage_summary@1"],
+    ["usage:day", "host.read.usage_day@1"],
+    ["providers:list", "host.read.providers_list@1"],
+  ]);
   const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
   const MAX_MARKUP_NODES = 20000;
   const MAX_MARKUP_DEPTH = 96;
@@ -150,9 +154,11 @@
   let busyState = false;
   let optionsState = {};
   let permissionsState = [];
+  let serviceMethods = [];
   const themeListeners = new Set();
   const visibilityListeners = new Set();
   const actionListeners = new Set();
+  let queuedAction = null;
   let resolveReady;
   let rejectReady;
   const ready = new Promise((resolve, reject) => {
@@ -164,7 +170,7 @@
 
   const mixin = {
     ready,
-    get theme() { return { ...currentTheme }; },
+    get theme() { return { ...currentTheme, tokens: { ...currentTheme.tokens } }; },
     get context() { return currentContext; },
     get visible() { return visible; },
     get busy() { return busyState; },
@@ -185,6 +191,11 @@
     onAction(callback) {
       if (typeof callback !== "function") return () => {};
       actionListeners.add(callback);
+      if (queuedAction) {
+        const action = queuedAction;
+        queuedAction = null;
+        queueMicrotask(() => callback(action));
+      }
       return () => actionListeners.delete(callback);
     },
     options: {
@@ -207,18 +218,13 @@
         });
       },
     },
-    read(name, params) {
-      if (name !== "usage:summary") {
-        return Promise.reject(capabilityError(String(name)));
+    read(name, params = {}) {
+      const capability = READ_CAPABILITIES.get(name);
+      if (!capability || !hasPermission(capability)) {
+        return Promise.reject(capabilityError(capability || String(name)));
       }
-      if (!hasPermission("host.read.usage_summary@1")) {
-        return Promise.reject(capabilityError("host.read.usage_summary@1"));
-      }
-      const period = params && params.period != null ? params.period : "today";
-      if (!PERIODS.includes(period)) {
-        return Promise.reject(new RangeError("period must be today, 7d or 30d"));
-      }
-      return request("read", { name: "usage:summary", period });
+      if (!isPlainObject(params)) return Promise.reject(new TypeError("read params must be an object"));
+      return request("read", { name, params });
     },
     copy(text) {
       if (typeof text !== "string" || text.length > 200000) {
@@ -236,6 +242,26 @@
         return Promise.reject(new TypeError("invalid plugin id"));
       }
       return request("openPlugin", { pluginId });
+    },
+    plugin: {
+      open(name) { return request("plugin.open", { name }); },
+    },
+    service: {
+      get methods() { return [...serviceMethods]; },
+      call(method, params = {}) {
+        if (!serviceMethods.includes(method)) return Promise.reject(capabilityError("ui.page.service@1"));
+        if (!isPlainObject(params)) return Promise.reject(new TypeError("service params must be an object"));
+        return request("service", { method, params });
+      },
+    },
+    text: {
+      copy(text) { return request("text.copy", { text }); },
+    },
+    open(url) { return request("url.open", { url }); },
+    asset(path) { return request("asset", { path }); },
+    image: {
+      copy(png) { return request("image.copy", { png }); },
+      save(png, name) { return request("image.save", { png, name }); },
     },
   };
 
@@ -301,7 +327,7 @@
       case "mixin:theme":
         applyTheme(message.theme);
         for (const listener of [...themeListeners]) {
-          try { listener({ ...currentTheme }); } catch { /* page listener errors stay in the sandbox */ }
+          try { listener(mixin.theme); } catch { /* page listener errors stay in the sandbox */ }
         }
         break;
       case "mixin:visibility":
@@ -311,6 +337,7 @@
         }
         break;
       case "mixin:action":
+        if (actionListeners.size === 0) queuedAction = message.action;
         for (const listener of [...actionListeners]) {
           try { listener(message.action); } catch { /* page listener errors stay in the sandbox */ }
         }
@@ -329,9 +356,10 @@
       dark: Boolean(theme.dark),
       lang: theme.lang === "zh" ? "zh" : "en",
       locale: typeof theme.locale === "string" ? theme.locale : "",
+      wall: Boolean(theme.wall),
+      tokens: { ...(theme.dark ? DARK_PALETTE : LIGHT_PALETTE), ...theme.tokens },
     };
-    const palette = currentTheme.dark ? DARK_PALETTE : LIGHT_PALETTE;
-    for (const [name, value] of Object.entries(palette)) {
+    for (const [name, value] of Object.entries(currentTheme.tokens)) {
       root.style.setProperty(`--magpie-${name}`, value);
     }
     root.style.colorScheme = currentTheme.dark ? "dark" : "light";
@@ -507,6 +535,7 @@
     permissionsState = Array.isArray(page.permissions)
       ? page.permissions.filter((item) => typeof item === "string")
       : [];
+    serviceMethods = Array.isArray(page.service) ? page.service.filter((method) => typeof method === "string") : [];
     optionsState = isPlainObject(page.options) ? { ...page.options } : {};
     currentContext = isPlainObject(message.context) ? { ...message.context } : {};
     visible = currentContext.visible !== false;
@@ -518,9 +547,16 @@
       reportPageError(capabilityError("ui.page@1"), "init");
       return;
     }
-    resolveReady({ ...currentTheme });
+    resolveReady(mixin.theme);
     Promise.resolve()
       .then(() => renderPage(page))
+      .then(() => {
+        if (page.panel) {
+          new ResizeObserver(() => port.postMessage({
+            type: "mixin:size", height: Math.ceil(document.body.getBoundingClientRect().height),
+          })).observe(document.body);
+        }
+      })
       .catch((error) => reportPageError(error, "page"));
   }
 

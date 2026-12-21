@@ -13,7 +13,10 @@ pub(super) async fn parse_json(body: Body) -> Result<Value, GatewayError> {
     parse_json_with_limit(body, MAX_REQUEST_BYTES).await
 }
 
-async fn parse_json_with_limit(body: Body, max_bytes: usize) -> Result<Value, GatewayError> {
+pub(super) async fn parse_json_with_limit(
+    body: Body,
+    max_bytes: usize,
+) -> Result<Value, GatewayError> {
     // Keep typical JSON requests in memory to avoid filesystem and blocking-pool
     // overhead; spill oversized requests rather than buffering up to max_bytes.
     let lower = body.size_hint().lower();

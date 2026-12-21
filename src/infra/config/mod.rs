@@ -139,6 +139,20 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Share one constant-time comparison for the inbound gate and the
+    /// public key label. Never project the bearer itself into plugin input.
+    pub(crate) fn gateway_key_identity(&self, actual: &str) -> Option<(&str, &str)> {
+        use subtle::ConstantTimeEq;
+        let matches_key = |expected: &str| bool::from(actual.as_bytes().ct_eq(expected.as_bytes()));
+        if self.gateway_api_key.as_deref().is_some_and(matches_key) {
+            return Some(("gateway", "gateway"));
+        }
+        self.gateway_api_keys
+            .iter()
+            .find(|entry| matches_key(&entry.key))
+            .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+    }
+
     /// The provider instance that holds the legacy default ChatGPT account.
     ///
     /// Outbound callers use this instead of guessing from the preset or from
