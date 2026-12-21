@@ -18,15 +18,6 @@ pub(super) struct CascadeJudgeResult {
     pub(super) repair_guidance: String,
 }
 
-impl CascadeJudgeResult {
-    pub(super) fn should_accept(&self, threshold: u8) -> bool {
-        if self.verdict == Some(CascadeVerdict::Repair) {
-            return false;
-        }
-        self.score >= threshold
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CritiqueVerdict {
@@ -51,6 +42,7 @@ impl CritiqueReview {
     pub(super) fn is_clean_approval(&self) -> bool {
         self.verdict == CritiqueVerdict::Approve
             && self.issues.iter().all(|issue| issue.trim().is_empty())
+            && self.suggestions.iter().all(|item| item.trim().is_empty())
     }
 }
 

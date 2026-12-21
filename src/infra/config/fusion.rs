@@ -29,8 +29,7 @@ pub enum FusionMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionEffort {
-    /// Everyday edits, questions, and quick fixes; strongly favors fast single
-    /// turns and lightweight cascades.
+    /// Everyday work: choose one model per turn, even for recovery.
     Standard,
     /// Balanced default for feature work and debugging: single for routine
     /// turns, cascade for verifiable edits, critique for hard multi-step tasks.
@@ -62,7 +61,7 @@ pub enum FusionWorkflowPattern {
     /// or escalate to the strong model to repair.
     Cascade,
     /// Root model drafts, up to 3 cross-family critics review in parallel, and
-    /// the original root model revises (or short-circuits when approved).
+    /// the original root model produces the final revision.
     Critique,
 }
 
@@ -150,26 +149,26 @@ impl FusionPolicy {
             FusionEffort::Standard => Self {
                 version: FUSION_POLICY_VERSION,
                 cost_weight_pct: 180,
-                cascade_accept_score: 3,
+                cascade_accept_score: default_cascade_accept_score(),
                 max_critics: 1,
                 sticky_cache_min_tokens: 2_000,
                 sticky_switch_margin: 30,
                 rules: vec![
                     rule(
-                        "std.recovery_cascade",
-                        FusionWorkflowPattern::Cascade,
+                        "std.recovery_single_strong",
+                        FusionWorkflowPattern::Single,
                         FusionModelRole::Strong,
                     )
                     .min_failure_pressure(40)
-                    .efforts(Some("medium"), Some("low"), None, Some("low")),
+                    .efforts(Some("medium"), None, None, None),
                     rule(
-                        "std.hard_verifiable_cascade",
-                        FusionWorkflowPattern::Cascade,
+                        "std.hard_verifiable_single_strong",
+                        FusionWorkflowPattern::Single,
                         FusionModelRole::Strong,
                     )
                     .min_complexity(60)
                     .min_verifiability(40)
-                    .efforts(Some("high"), Some("medium"), None, Some("low")),
+                    .efforts(Some("high"), None, None, None),
                     rule(
                         "std.deep_single_strong",
                         FusionWorkflowPattern::Single,
@@ -195,7 +194,7 @@ impl FusionPolicy {
             FusionEffort::High => Self {
                 version: FUSION_POLICY_VERSION,
                 cost_weight_pct: 100,
-                cascade_accept_score: 3,
+                cascade_accept_score: default_cascade_accept_score(),
                 max_critics: 2,
                 sticky_cache_min_tokens: 3_000,
                 sticky_switch_margin: 22,
@@ -256,7 +255,7 @@ impl FusionPolicy {
             FusionEffort::Max => Self {
                 version: FUSION_POLICY_VERSION,
                 cost_weight_pct: 50,
-                cascade_accept_score: 4,
+                cascade_accept_score: default_cascade_accept_score(),
                 max_critics: MAX_FUSION_CRITICS,
                 sticky_cache_min_tokens: 6_000,
                 sticky_switch_margin: 15,
@@ -825,6 +824,7 @@ const fn default_cost_weight_pct() -> u16 {
 }
 
 const fn default_cascade_accept_score() -> u8 {
+    // The published Cascade gate accepts an adequate draft (3 on a 1..=5 scale).
     3
 }
 

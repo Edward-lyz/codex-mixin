@@ -1290,11 +1290,11 @@ routing.effort_recommended:
   en: "Default"
   zh-CN: "推荐"
 routing.effort_standard_tag_1:
-  en: "Flash first"
-  zh-CN: "仅 Flash 优先"
+  en: "Single model"
+  zh-CN: "单模型"
 routing.effort_standard_tag_2:
-  en: "Chained ≥3/5"
-  zh-CN: "串联 ≥3/5"
+  en: "No review"
+  zh-CN: "免复审"
 routing.effort_high_tag_1:
   en: "Chained ≥3/5"
   zh-CN: "串联 ≥3/5"
@@ -1302,14 +1302,14 @@ routing.effort_high_tag_2:
   en: "Review ≤2"
   zh-CN: "专家复审 ≤2 位"
 routing.effort_max_tag_1:
-  en: "Chained ≥4/5"
-  zh-CN: "串联 ≥4/5"
+  en: "Chained ≥3/5"
+  zh-CN: "串联 ≥3/5"
 routing.effort_max_tag_2:
   en: "Review ≤3 · xhigh"
   zh-CN: "专家复审 ≤3 · 深度推理"
 routing.effort_standard_detail:
-  en: "Everyday Q&A and small edits stay on Flash Only; uses Chained Answer only for harder or failing turns."
-  zh-CN: "日常问答与小改动优先仅用 Flash 模型直出，仅高难或报错时触发串联回答。"
+  en: "One model per turn. Routine tasks favor Flash, while harder tasks can use the primary model directly."
+  zh-CN: "每轮只用一个模型。日常任务优先用 Flash，难题可直接选主力模型。"
 routing.effort_high_detail:
   en: "Feature work and debugging: Flash Only for routine turns, Chained Answer for verifiable edits, Expert Review for hard tasks."
   zh-CN: "常规开发与调试：日常仅 Flash 模型，可验证任务走串联回答，复杂攻坚开启专家复审。"
@@ -1323,8 +1323,8 @@ routing.fusion_map_zero_llm:
   en: "Zero-LLM Router"
   zh-CN: "零模型开销路由"
 routing.fusion_preview_single:
-  en: "Flash Only"
-  zh-CN: "仅 Flash 模型"
+  en: "Single model"
+  zh-CN: "单模型"
 routing.fusion_preview_cascade:
   en: "Chained Answer"
   zh-CN: "串联回答"
@@ -1410,11 +1410,11 @@ routing.fusion_caption_cascade:
   en: "Verifiable tasks draft on the Flash model and the Judge scores 1–5: scores ≥%{score} return immediately; lower or truncated drafts escalate to the Primary model."
   zh-CN: "中等可验证任务由 Flash 模型先起草，裁判模型旁路打 1–5 分：≥%{score} 分直接采纳返回，不达标或截断自动交由主力模型修复。"
 routing.fusion_caption_critique:
-  en: "Complex or error-prone work drafts on the Primary model, gets up to %{max} parallel cross-family expert reviews, and revises on the Primary model if needed."
-  zh-CN: "高难度或连续报错任务由主力模型起草，最多 %{max} 位跨厂商复审专家并行只读审查；一致通过直出，有意见则交回主力模型修订。"
+  en: "The primary model drafts. Up to %{max} reviewers from other model families review in parallel, then the original model finalizes the answer."
+  zh-CN: "主力模型起草，最多 %{max} 位不同家族的模型并行只读复审，再由原模型综合意见定稿。"
 routing.fusion_caption_critique_off:
-  en: "Flash tier prioritizes speed and does not auto-trigger Expert Review; switch to Plus or Max to enable cross-family review."
-  zh-CN: "当前为 Flash 档位，默认不触发专家复审；切换至 Plus 或 Max 档位即可启用跨厂商并行复审。"
+  en: "Flash uses a single model. Select Plus or Max for chained answers or expert review."
+  zh-CN: "Flash 档每轮只用一个模型。切换到 Plus 或 Max 可启用串联回答和专家复审。"
 routing.fusion_roles:
   en: "Model Roles"
   zh-CN: "模型角色分配"
@@ -1500,8 +1500,8 @@ routing.min_successful:
   en: "Minimum expert reviews"
   zh-CN: "最少有效复审"
 routing.min_successful_detail:
-  en: "Minimum completed expert reviewers required to accept an approved draft without revision."
-  zh-CN: "专家复审模式下直接采纳一致通过草稿所需的最少成功复审数量。"
+  en: "Minimum successful reviews for final synthesis. Actionable corrections still reach the author when fewer reviews succeed."
+  zh-CN: "原模型综合复审结果所需的最低有效评审数。即使未达标，仍会交还有效的修正意见。"
 routing.missing:
   en: "Missing model"
   zh-CN: "模型缺失"
@@ -1536,8 +1536,8 @@ routing.critics_detail:
   en: "Expert Review only: picks up to %{max} cross-family models in parallel to review the Primary draft."
   zh-CN: "仅用于专家复审：并行挑选至多 %{max} 位跨厂商模型只读审查主力草稿。"
 routing.critics_help:
-  en: "Runs only in Plus (up to 2) or Max (up to 3) on complex or failing turns; skips the Primary model and prefers other families in parallel. Recommended: 1–3 strong models from different families (Sonnet / Pro or flagship tier). Avoid adding weak Flash models once Flash Model is set."
-  zh-CN: "仅在 Plus（≤2 位）/ Max（≤3 位）处理难题或连续报错时触发，自动跳过主力自身并优先挑选不同厂商并行审查。建议选 1–3 个与主力不同厂商的强模型（至少 Sonnet / Pro 起步，最好旗舰同级）；指定 Flash 模型后别把弱模型勾进来，避免误报。"
+  en: "Plus uses up to 2 reviewers and Max up to 3. Choose a different model family from the primary. Reviews are read-only and run in parallel."
+  zh-CN: "Plus 最多选 2 位评审，Max 最多选 3 位。选择与主力模型不同家族的模型，评审只读并行执行。"
 routing.save:
   en: "Save and Restart Gateway"
   zh-CN: "保存并重启网关"

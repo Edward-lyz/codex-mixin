@@ -222,13 +222,446 @@ async fn fusion_adaptive_single_cascade_accept_and_repair() {
 }
 
 #[tokio::test]
-async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedback() {
+async fn fusion_cascade_shares_the_draft_timeout_across_tool_steps() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post({
+            let calls = calls.clone();
+            move |Json(body): Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap();
+                    calls.lock().unwrap().push(model.to_owned());
+                    let payload = match model {
+                        "panel-a" => {
+                            // Both requests individually fit the 1.5 s budget, but
+                            // together they must yield to the strong model.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            custom_tool_call_sse(
+                                "next-check",
+                                "exec_command",
+                                &json!({"cmd":"make test"}),
+                            )
+                        }
+                        "final" if body["messages"].to_string().contains("checks complete") => {
+                            custom_text_sse("completed by primary")
+                        }
+                        _ => custom_text_sse("unexpected call"),
+                    };
+                    ([(header::CONTENT_TYPE, "text/event-stream")], payload)
+                }
+            }
+        }),
+    );
+    let mut config = test_config(spawn_router(upstream).await);
+    let mut profile = fusion_profile();
+    profile.timeout_ms = 1_500;
+    config.fusion_profiles = vec![profile];
+    let base = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let send = |body: &Value| {
+        client
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("thread-id", "bounded-cascade")
+            .json(body)
+            .send()
+    };
+    let mut request = responses_request();
+    request["model"] = json!("auto/default");
+    request["tools"] = coding_tools();
+    request["input"] = json!([{"type":"message","role":"user","content":"Fix the bug in src/lib.rs and run cargo test"}]);
+    let first = send(&request).await.unwrap().text().await.unwrap();
+    assert!(first.contains("next-check"), "{first}");
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"type":"function_call","name":"exec_command","call_id":"next-check","arguments":"{\"cmd\":\"make test\"}"}),
+        json!({"type":"function_call_output","call_id":"next-check","output":"checks complete"}),
+    ]);
+    let second = send(&request).await.unwrap().text().await.unwrap();
+    assert!(second.contains("completed by primary"), "{second}");
+    assert_eq!(*calls.lock().unwrap(), ["panel-a", "panel-a", "final"]);
+}
+
+#[tokio::test]
+async fn fusion_reloads_recover_review_from_a_replayed_turn_but_not_an_unknown_delta() {
+    use codex_mixin::server::{ServeExit, serve_with_reloads};
+    use tokio::sync::oneshot;
+
+    let (upstream, calls) = spawn_scripted_fusion_upstream(|model, body, idx| {
+        let result = if model != "final" {
+            custom_text_sse(r#"{"verdict":"approve","summary":"reviewed after reload"}"#)
+        } else if idx == 0 {
+            custom_tool_call_sse("check-edit", "exec_command", &json!({"cmd":"make test"}))
+        } else if body["messages"].to_string().contains("CRITIQUE_FEEDBACK") {
+            custom_text_sse("checked answer")
+        } else {
+            custom_text_sse("draft after tool")
+        };
+        (StatusCode::OK, result)
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config(upstream);
+    config.bind = listener.local_addr().unwrap();
+    config.fusion_profiles = vec![critique_fusion_profile()];
+    let url = format!("http://{}/v1/responses", config.bind);
+    let (reload, changed) = oneshot::channel();
+    let (publish, ready) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve_with_reloads(
+        config.clone(),
+        listener,
+        async move |live| {
+            live.apply(changed.await.unwrap()).await.unwrap();
+            publish.send(()).unwrap();
+            stopped.await.unwrap();
+            ServeExit::Shutdown
+        },
+    ));
+    let client = reqwest::Client::new();
+    let send = |request: &Value, session: &str| {
+        client
+            .post(&url)
+            .bearer_auth("gateway-key")
+            .header("thread-id", session)
+            .json(request)
+            .send()
+    };
+    let mut request = fusion_request();
+    request["tools"] = coding_tools();
+    request["input"] = json!([{"role":"user","content":"Fix the editor and run make test"}]);
+    let first = send(&request, "reload")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(first.contains("check-edit"), "{first}");
+
+    // A catalogue refresh invalidates cached ownership. Do not carry a previous
+    // account's model, workspace or prompt into the replacement runtime.
+    config.providers[0].cached_models.push(ProviderModel {
+        id: "new-discovery".to_owned(),
+        ..Default::default()
+    });
+    reload.send(config).unwrap();
+    ready.await.unwrap();
+    let mut delta = request.clone();
+    delta["input"] = json!([{"type":"function_call_output","call_id":"other","output":"ok"}]);
+    let plain = send(&delta, "other").await.unwrap().text().await.unwrap();
+    assert!(
+        plain.contains("draft after tool") && !plain.contains("Critique Review"),
+        "{plain}"
+    );
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"make test\"}","call_id":"check-edit"}),
+        json!({"type":"function_call_output","call_id":"check-edit","output":"verification passed"}),
+    ]);
+    let other = send(&request, "other").await.unwrap().text().await.unwrap();
+    assert!(
+        other.contains("draft after tool") && !other.contains("Critique Review"),
+        "{other}"
+    );
+    // Same session, unrelated tool result: must not consume the pending review.
+    let mut unrelated = request.clone();
+    unrelated["input"][0]["content"] = json!("Another task with a reused call ID");
+    let foreign = send(&unrelated, "reload")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        foreign.contains("draft after tool") && !foreign.contains("Critique Review"),
+        "{foreign}"
+    );
+    unrelated["input"][0] = request["input"][0].clone();
+    unrelated["input"][1]["call_id"] = json!("unrelated");
+    unrelated["input"][2]["call_id"] = json!("unrelated");
+    let plain = send(&unrelated, "reload")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        plain.contains("draft after tool") && !plain.contains("Critique Review"),
+        "{plain}"
+    );
+    let answer = send(&request, "reload")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(answer.contains("checked answer"), "{answer}");
+    let captured = calls.lock().unwrap();
+    let critics = captured
+        .iter()
+        .filter(|call| call["model"] != "final")
+        .collect::<Vec<_>>();
+    assert_eq!(critics.len(), 2);
+    assert!(
+        critics
+            .iter()
+            .all(|call| call["messages"].to_string().contains("verification passed"))
+    );
+}
+
+#[tokio::test]
+async fn fusion_builtin_effort_selects_single_or_accepts_a_passing_cascade() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _, _| {
+        let result = match model {
+            // A stale, contradictory legacy verdict must not turn a passing
+            // built-in score into a second paid solve.
+            "judge" => r#"{"score":3,"verdict":"repair"}"#,
+            "panel-a" => "fast candidate",
+            _ => "strong answer",
+        };
+        (StatusCode::OK, custom_text_sse(result))
+    })
+    .await;
+    let mut config = test_config(upstream_url);
+    let mut standard = fusion_profile();
+    standard.effort = FusionEffort::Standard;
+    let mut max = fusion_profile();
+    max.id = "max".to_owned();
+    max.effort = FusionEffort::Max;
+    let mut custom = max.clone();
+    custom.id = "custom".to_owned();
+    custom.policy = Some(max.effective_policy());
+    config.fusion_profiles = vec![standard, max, custom];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    for (route, task, expected) in [
+        (
+            "default",
+            "Refactor the distributed scheduler to fix a concurrent deadlock in src/work.rs and run cargo test",
+            vec!["final"],
+        ),
+        (
+            "max",
+            "Fix the bug in src/lib.rs and run cargo test",
+            vec!["panel-a", "judge"],
+        ),
+        (
+            "custom",
+            "Fix the bug in src/lib.rs and run cargo test",
+            vec!["panel-a", "judge", "final"],
+        ),
+    ] {
+        let mut request = responses_request();
+        request["model"] = json!(format!("auto/{route}"));
+        request["tools"] = coding_tools();
+        request["input"] = json!([{"role":"user","content":task}]);
+        let events = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", route)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(events.contains("response.completed"), "{events}");
+        let calls = std::mem::take(&mut *requests.lock().unwrap());
+        assert_eq!(
+            calls
+                .iter()
+                .map(|v| v["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn fusion_keeps_review_on_matching_repair_steps_only() {
+    let (upstream, calls) = spawn_scripted_fusion_upstream(|model, body, idx| {
+        let messages = body["messages"].to_string();
+        let response = if model != "final" {
+            custom_text_sse(r#"{"verdict":"revise","issues":["preserve both totals"]}"#)
+        } else if idx == 0 {
+            custom_text_sse("private first draft")
+        } else if !messages.contains("preserve both totals") {
+            custom_text_sse("plain response")
+        } else if messages.contains("checked twice") {
+            custom_text_sse("verified correction")
+        } else {
+            let id = if messages.contains("checked once") {
+                "verify"
+            } else {
+                "inspect"
+            };
+            custom_tool_call_sse(id, "exec_command", &json!({"cmd":"make test"}))
+        };
+        (StatusCode::OK, response)
+    })
+    .await;
+    let mut profile = critique_fusion_profile();
+    profile.show_intermediate_results = false;
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![profile];
+    config.context.enabled = true;
+    let sandbox = tempfile::tempdir().unwrap();
+    let gateway = spawn_gateway_with_context(config, &sandbox.path().join("context.db")).await;
+    let client = reqwest::Client::new();
+    let send = |request: &Value, session: &str| {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("thread-id", session)
+            .json(request)
+            .send()
+    };
+    let mut request = fusion_request();
+    request["tools"] = coding_tools();
+    request["input"] = json!([{"role":"user","content":"Fix totals and verify"}]);
+    let first = send(&request, "repair")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        first.contains("inspect") && !first.contains("preserve both totals"),
+        "{first}"
+    );
+    for (id, output, expected) in [
+        ("inspect", "checked once", "verify"),
+        ("verify", "checked twice", "verified correction"),
+    ] {
+        request["input"].as_array_mut().unwrap().extend([
+            json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"make test\"}","call_id":id}),
+            json!({"type":"function_call_output","call_id":id,"output":output}),
+        ]);
+        let other = send(&request, "other").await.unwrap().text().await.unwrap();
+        assert!(other.contains("plain response"), "{other}");
+        let mut fork = request.clone();
+        fork["prompt_cache_key"] = json!("other-workspace");
+        let isolated = send(&fork, "repair").await.unwrap().text().await.unwrap();
+        assert!(isolated.contains("plain response"), "{isolated}");
+        let mut changed = request.clone();
+        changed["input"][0]["content"] = json!("Different request");
+        let foreign = send(&changed, "repair")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(foreign.contains("plain response"), "{foreign}");
+        let result = send(&request, "repair")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            result.contains(expected) && !result.contains("preserve both totals"),
+            "{result}"
+        );
+    }
+    let replay = send(&request, "repair")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(replay.contains("plain response"), "{replay}");
+    let captured = calls.lock().unwrap();
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|call| call["model"] != "final")
+            .count(),
+        2
+    );
+    let repaired = captured
+        .iter()
+        .filter(|call| {
+            call["model"] == "final" && call["messages"].to_string().contains("CRITIQUE_FEEDBACK")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(repaired.len(), 3);
+    assert!(
+        repaired
+            .iter()
+            .skip(1)
+            .all(|call| !call.to_string().contains("private first draft"))
+    );
+}
+
+#[tokio::test]
+async fn fusion_critique_excludes_root_family_and_returns_suggestions_to_original_root() {
+    let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, _, idx| {
+        let answer = match (model, idx) {
+            ("gpt-5.5", 0) => "first version",
+            ("gpt-5.5", _) => "final version",
+            _ => r#"{"verdict":"approve","issues":[],"suggestions":["consider partial initialization"],"evidence":["state.rs"]}"#,
+        };
+        (StatusCode::OK, custom_text_sse(answer))
+    }).await;
+    let mut profile = critique_fusion_profile();
+    profile.final_model = "gpt-5.5-custom".to_owned();
+    profile.critic_models = vec![
+        "gpt-5.6-sol-custom".to_owned(),
+        "DeepSeek-V4-Flash-custom".to_owned(),
+    ];
+    profile.min_successful = 1;
+    profile.show_intermediate_results = false;
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![profile];
+    let gateway = spawn_gateway_with_config(config).await;
+    let events = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&fusion_request())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let calls = requests.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|v| v["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["gpt-5.5", "DeepSeek-V4-Flash", "gpt-5.5"]
+    );
+    assert!(
+        calls[2]["messages"]
+            .to_string()
+            .contains("consider partial initialization")
+    );
+    assert!(events.contains("final version"), "{events}");
+    assert!(
+        !events.contains("response.reasoning_summary_text.delta"),
+        "workflow status must not masquerade as model reasoning"
+    );
+    assert!(
+        !events.contains("first version") && !events.contains("consider partial initialization")
+    );
+}
+
+#[tokio::test]
+async fn fusion_adaptive_critique_returns_approvals_and_findings_to_the_root_once() {
     let (upstream_url, requests) = spawn_scripted_fusion_upstream(|model, body, call_idx| {
         let prompt = body.to_string();
         match model {
             "final" if prompt.contains("PROBE_ONLY") => (
                 StatusCode::OK,
                 custom_tool_call_sse("probe", "exec_command", &json!({"cmd":"rtk git status --short --branch; rtk proxy git remote -v; rtk proxy git log -5 --oneline; rtk proxy sed -n '1,195p' desktop/macos/build_app.sh; rtk proxy ls -ld '/Applications/Codex Mixin.app'; rtk proxy pgrep -fl 'codex-mixin' | cut -c1-200; rtk proxy rg --files desktop/macos -g 'AGENTS.md'"})),
+            ),
+            "panel-a" | "panel-b" if prompt.contains("PROGRESS_ONLY") => (
+                StatusCode::OK,
+                custom_text_sse("I'll inspect the applied diff and report back."),
             ),
             "panel-a" | "panel-b" if prompt.contains("CUT_SHORT") => (
                 StatusCode::OK,
@@ -258,7 +691,7 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 
-    // Case A: All critics approve -> short-circuit without calling final a second time.
+    // The drafting model owns the final response even on unanimous approval.
     let mut hard_request = responses_request();
     hard_request["model"] = json!("auto/default");
     hard_request["tools"] = coding_tools();
@@ -275,20 +708,22 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("initial root draft"), "{body}");
+    assert!(body.contains("revised root answer"), "{body}");
     assert!(body.contains("Fusion · Critique Review"), "{body}");
-    assert!(
-        body.contains("Draft accepted without extra revision"),
-        "{body}"
-    );
+    assert!(body.contains("Root finalizing approved draft"), "{body}");
     {
         let captured = requests.lock().unwrap();
         let final_calls = captured.iter().filter(|r| r["model"] == "final").count();
         assert_eq!(
-            final_calls, 1,
-            "unanimous approval must short-circuit revision"
+            final_calls, 2,
+            "unanimous approval must reach the author exactly once"
         );
-        assert_eq!(captured.len(), 3, "expected root draft + 2 critics");
+        assert_eq!(
+            captured.len(),
+            4,
+            "expected draft, two reviews and synthesis"
+        );
+        assert!(captured[3]["messages"].to_string().contains("solid draft"));
     }
 
     // Case B: Critics request revision -> root revises with CRITIQUE_FEEDBACK at tail.
@@ -312,7 +747,7 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     );
     {
         let captured = requests.lock().unwrap();
-        let turn_b = &captured[3..];
+        let turn_b = &captured[4..];
         assert_eq!(
             turn_b.len(),
             4,
@@ -358,7 +793,7 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
         !body.contains("Critique Review"),
         "probe should not wait for critics"
     );
-    assert_eq!(requests.lock().unwrap().len(), 8);
+    assert_eq!(requests.lock().unwrap().len(), 9);
 
     // Follow-up continuation on the deferred turn: once root emits a final answer
     // (no tool calls), the final-answer gate fires Critique with applied edits
@@ -369,7 +804,15 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
         {"type":"custom_tool_call","name":"apply_patch","call_id":"edit","input":"*** Begin Patch\n*** Update File: parser.rs\n@@\n-old\n+patched_parser\n*** End Patch"},
         {"type":"custom_tool_call_output","call_id":"edit","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM parser.rs"},
         {"type":"function_call","name":"exec_command","call_id":"test","arguments":"{\"cmd\":\"rtk cargo test\"}"},
-        {"type":"function_call_output","call_id":"test","output":"Process exited with code 101\nOutput:\nassertion failed: empty_parser"}
+        {"type":"function_call_output","call_id":"test","output":"Process running with session ID 71"},
+        {"type":"function_call","name":"write_stdin","call_id":"result","arguments":"{\"session_id\":71,\"chars\":\"\"}"},
+        {"type":"function_call_output","call_id":"result","output":"Process exited with code 101\nOutput:\nassertion failed: empty_parser"},
+        {"type":"custom_tool_call","name":"apply_patch","call_id":"rejected","input":"*** Begin Patch\n*** Update File: parser.rs\n@@\n-old\n+never_applied\n*** End Patch"},
+        {"type":"custom_tool_call_output","call_id":"rejected","output":"apply_patch verification failed: context mismatch"},
+        {"type":"function_call","name":"edit","call_id":"bad-code","arguments":"{\"content\":\"rejected_by_status\"}"},
+        {"type":"function_call_output","call_id":"bad-code","output":"  Process exited with code 101\nOutput:\nwrite failed"},
+        {"type":"function_call","name":"write_file","call_id":"bad-json","arguments":"{\"content\":\"rejected_by_json\"}"},
+        {"type":"function_call_output","call_id":"bad-json","output":"{\"exit_code\":1,\"error\":\"read-only\"}"}
     ]);
     let body = client
         .post(format!("{gateway_url}/v1/responses"))
@@ -385,12 +828,16 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     assert!(body.contains("Critique Review"), "{body}");
     {
         let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 11);
-        for req in &captured[9..11] {
+        assert_eq!(captured.len(), 13);
+        for req in &captured[10..12] {
             let messages = req["messages"].to_string();
             assert!(
                 messages.contains("+patched_parser")
-                    && messages.contains("assertion failed: empty_parser"),
+                    && messages.contains("assertion failed: empty_parser")
+                    && messages.contains("exec_command: rtk cargo test")
+                    && !messages.contains("never_applied")
+                    && !messages.contains("rejected_by_status")
+                    && !messages.contains("rejected_by_json"),
                 "{messages}"
             );
         }
@@ -411,6 +858,25 @@ async fn fusion_adaptive_critique_short_circuits_on_approve_and_revises_on_feedb
     assert!(body.contains("No valid reviews (0/2)"), "{body}");
     assert!(body.contains("max_output_tokens"), "{body}");
     assert!(!body.contains("Draft accepted"), "{body}");
+
+    let task = hard_request.pointer_mut("/input/0/content/0/text").unwrap();
+    *task = json!(task.as_str().unwrap().replace("CUT_SHORT", "PROGRESS_ONLY"));
+    let body = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "sess-critique-no-verdict")
+        .json(&hard_request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("No valid reviews (0/2)"), "{body}");
+    assert!(
+        !body.contains("Revision requested from root model"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -1917,7 +2383,8 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         }
         let text = match (model, idx) {
             ("final", 0) => "final repaired answer",
-            ("final", 1) => "approved critique answer",
+            ("final", 1) => "unpublished critique draft",
+            ("final", 2) => "approved critique answer",
             _ => "draft answer",
         };
         (
@@ -1965,7 +2432,7 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
             .contains("final repaired answer")
     );
 
-    // Turn 2: Critique replays the approved draft after restoring the Cascade turn.
+    // Turn 2: Critique restores the Cascade turn and synthesizes the reviews.
     let mut critique_req = responses_request();
     critique_req["model"] = json!("auto/default");
     critique_req["previous_response_id"] = cascade_completed["response"]["id"].clone();
@@ -2044,8 +2511,11 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         !critique_draft.contains("CASCADE_REVIEW"),
         "{critique_draft}"
     );
-    let chained = captured[6].to_string();
+    assert!(captured[6].to_string().contains("CRITIQUE_FEEDBACK"));
+    let chained = captured[7].to_string();
     assert!(chained.contains("approved critique answer"), "{chained}");
+    assert!(!chained.contains("unpublished critique draft"), "{chained}");
+    assert!(!chained.contains("CRITIQUE_FEEDBACK"), "{chained}");
     assert!(!chained.contains("Fusion · Critique Review"), "{chained}");
     for idx in [1, 4, 5] {
         assert!(
@@ -2058,7 +2528,7 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
             .to_string()
             .contains("mixin_context_compress")
     );
-    for idx in [0, 2, 6] {
+    for idx in [0, 2, 6, 7] {
         assert_eq!(captured[idx]["tools"], captured[3]["tools"]);
         assert_eq!(captured[idx]["system"], captured[3]["system"]);
     }

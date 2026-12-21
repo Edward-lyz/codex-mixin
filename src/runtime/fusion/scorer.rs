@@ -275,13 +275,11 @@ pub(super) fn score_turn(body: &Value, archived_input: Option<&[Value]>) -> Turn
                         tool_outputs.push(output.to_owned());
                     }
                 }
-                _ if is_message_item(item) => {
-                    if item.get("role").and_then(Value::as_str) == Some("user") {
-                        let text = extract_message_text(item);
-                        let trimmed = text.trim_start();
-                        if !trimmed.is_empty() && !is_workspace_context(trimmed) {
-                            user_messages.push(text);
-                        }
+                _ if is_message_item(item) && item["role"] == "user" => {
+                    let text = extract_message_text(item);
+                    let trimmed = text.trim_start();
+                    if !trimmed.is_empty() && !is_workspace_context(trimmed) {
+                        user_messages.push(text);
                     }
                 }
                 _ => {}

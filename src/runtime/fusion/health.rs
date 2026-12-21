@@ -162,8 +162,7 @@ pub(super) fn resolve_fast_model(
     )
 }
 
-/// Selects up to `max_critics` healthy critics from `critic_models`, prioritizing
-/// models from different model families than `root_model`.
+/// Select healthy critics outside the root family, in the configured order.
 pub(super) fn select_critics(
     executor: &GatewayExecutor,
     runtime: &FusionRuntime,
@@ -173,13 +172,30 @@ pub(super) fn select_critics(
     skipped: &mut Vec<(String, String)>,
     probes: &mut TurnProbes,
 ) -> Vec<String> {
-    let root_family = model_family(root_model);
+    // A provider suffix can name a different family from the model it serves.
+    // Compare resolved model ids, keeping unrecognized custom ids distinct.
+    let family = |model: &str| {
+        let id = match executor.resolve_model_reference(model) {
+            Ok(ResolvedModelRoute::Provider {
+                upstream_model_id, ..
+            }) => upstream_model_id,
+            _ => model.to_owned(),
+        };
+        match model_family(&id) {
+            "other" => id.to_ascii_lowercase(),
+            known => known.to_owned(),
+        }
+    };
+    let root_family = family(root_model);
     let mut cross_family = Vec::new();
-    let mut same_family = Vec::new();
     let mut seen = HashSet::new();
 
     for model in &profile.critic_models {
         if model == root_model || !seen.insert(model.as_str()) {
+            continue;
+        }
+        if family(model) == root_family {
+            skipped.push((model.clone(), "same family as critique root".to_owned()));
             continue;
         }
         let check = evaluate_model_health(executor, runtime, model, probes);
@@ -189,15 +205,12 @@ pub(super) fn select_critics(
             }
             continue;
         }
-        if model_family(model) != root_family {
-            cross_family.push(model.clone());
-        } else {
-            same_family.push(model.clone());
+        cross_family.push(model.clone());
+        if cross_family.len() == max_critics {
+            break;
         }
     }
 
-    cross_family.extend(same_family);
-    cross_family.truncate(max_critics);
     cross_family
 }
 

@@ -160,7 +160,7 @@
               <strong>auto/fusion</strong><span>调度档位</span>
             </div>
             <div class="tiers" role="group" aria-label="调度档位">
-              <input class="sr-only" type="radio" name="tier" id="flash" value="single"><label for="flash">Flash<small>仅 Flash 优先</small></label>
+              <input class="sr-only" type="radio" name="tier" id="flash" value="single"><label for="flash">Flash<small>单模型</small></label>
               <input class="sr-only" type="radio" name="tier" id="plus" value="chain" checked><label for="plus">Plus<small>复审 ≤ 2 位</small></label>
               <input class="sr-only" type="radio" name="tier" id="max" value="expert"><label for="max">Max<small>复审 ≤ 3 位</small></label>
             </div>
@@ -188,8 +188,8 @@
               </div>
               <div class="explain" aria-live="polite">
                 <p class="quick">简单改动由 Flash 直接回答，无需等待评分。</p>
-                <p class="score">Flash 起草，裁判打分。达到 <b>3/5</b><b>4/5</b> 直接返回，低于门槛交给主力模型修订。</p>
-                <p class="consult">主力模型起草，最多 <b>2</b><b>3</b> 位专家并行复审，有意见再交回主力模型修订。</p>
+                <p class="score">Plus 和 Max 可由 Flash 起草，裁判给分低于 <strong>3/5</strong> 时交给主力模型修订。</p>
+                <p class="consult">主力模型起草，最多 <b>2</b><b>3</b> 位跨模型家族的专家并行复审，再由原模型定稿。</p>
               </div>
             </div>
           </div>

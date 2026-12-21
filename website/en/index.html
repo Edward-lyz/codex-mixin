@@ -160,7 +160,7 @@
               <strong>auto/fusion</strong><span>Routing tier</span>
             </div>
             <div class="tiers" role="group" aria-label="Routing tier">
-              <input class="sr-only" type="radio" name="tier" id="flash" value="single"><label for="flash">Flash<small>Flash first</small></label>
+              <input class="sr-only" type="radio" name="tier" id="flash" value="single"><label for="flash">Flash<small>Single model</small></label>
               <input class="sr-only" type="radio" name="tier" id="plus" value="chain" checked><label for="plus">Plus<small>≤ 2 reviewers</small></label>
               <input class="sr-only" type="radio" name="tier" id="max" value="expert"><label for="max">Max<small>≤ 3 reviewers</small></label>
             </div>
@@ -188,8 +188,8 @@
               </div>
               <div class="explain" aria-live="polite">
                 <p class="quick">Flash answers simple requests directly, without waiting for a score.</p>
-                <p class="score">Flash drafts. If the judge scores it below <b>3/5</b><b>4/5</b>, the primary model revises it.</p>
-                <p class="consult">The primary model drafts, then revises if needed after up to <b>2</b><b>3</b> experts review in parallel.</p>
+                <p class="score">In Plus and Max, the primary model revises Flash drafts that score below <strong>3/5</strong>.</p>
+                <p class="consult">The primary model drafts and finalizes the answer after up to <b>2</b><b>3</b> cross-family reviews.</p>
               </div>
             </div>
           </div>

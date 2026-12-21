@@ -1400,10 +1400,12 @@ impl RoutingPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let effort = draft.text("effort").unwrap_or_else(|| "high".to_owned());
-        let (cascade_score, max_critics, critique_enabled) = match effort.as_str() {
-            "standard" => (3u8, 0usize, false),
-            "max" => (4u8, 3usize, true),
-            _ => (3u8, 2usize, true),
+        // Both built-in Cascade tiers accept an adequate (3/5) draft.
+        let cascade_score = 3u8;
+        let (max_critics, critique_enabled) = match effort.as_str() {
+            "standard" => (0usize, false),
+            "max" => (3usize, true),
+            _ => (2usize, true),
         };
         let fast_model = draft.text("fast_model");
         let judge_model = draft.text("judge_model");
@@ -1802,7 +1804,7 @@ impl RoutingPage {
             )
             .into()
         } else {
-            format!("{effort_label} \u{00b7} \u{2265}{cascade_score}/5").into()
+            tr!("routing.fusion_preview_single")
         };
 
         let router_key_focus = router_focus.clone();
@@ -2333,7 +2335,7 @@ impl RoutingPage {
 
         let (caption_color, caption_text) = match preview {
             FusionPreview::Single => (colors.primary, tr!("routing.fusion_caption_single")),
-            FusionPreview::Cascade => (
+            FusionPreview::Cascade if critique_enabled => (
                 colors.primary,
                 tr!("routing.fusion_caption_cascade", score = cascade_score),
             ),
@@ -2341,7 +2343,9 @@ impl RoutingPage {
                 colors.primary,
                 tr!("routing.fusion_caption_critique", max = max_critics),
             ),
-            FusionPreview::Critique => (colors.warning, tr!("routing.fusion_caption_critique_off")),
+            FusionPreview::Cascade | FusionPreview::Critique => {
+                (colors.warning, tr!("routing.fusion_caption_critique_off"))
+            }
         };
 
         let preview_view = view;

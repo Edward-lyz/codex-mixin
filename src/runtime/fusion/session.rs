@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -82,6 +82,9 @@ pub(super) struct DeferredTurnGate {
     /// Original Turn-1 user task preserved for sessionless/delta continuations
     /// whose trailing `input` only contains tool outputs.
     pub(super) task_snapshot: String,
+    /// Time spent awaiting the fast drafting model only. Tool execution and
+    /// time between client requests must not consume the model's allowance.
+    pub(super) draft_elapsed_ms: AtomicU64,
     /// Lifecycle state: `GATE_PENDING` -> `GATE_EVALUATING` -> `GATE_DONE`.
     state: AtomicU8,
 }
@@ -108,6 +111,7 @@ impl DeferredTurnGate {
             fallback_reason: plan.fallback_reason.clone(),
             image_capabilities: plan.image_capabilities.clone(),
             task_snapshot,
+            draft_elapsed_ms: AtomicU64::new(0),
             state: AtomicU8::new(GATE_PENDING),
         }
     }
@@ -164,8 +168,23 @@ impl DeferredTurnGate {
     }
 }
 
+/// A tool result continues either drafting or the already reviewed repair.
+/// Only the former can trigger a review. Repair text is never carried over a
+/// credential reset or stored in the shared call-owner table.
+#[derive(Clone)]
+pub(super) enum PendingStep {
+    Review(Arc<DeferredTurnGate>),
+    Repair {
+        client: String,
+        context_hash_key: String,
+        task_id: uuid::Uuid,
+        plan: Arc<TurnPlan>,
+        feedback: Arc<str>,
+    },
+}
+
 /// Remembered session state used to preserve prompt-cache prefixes across turns.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct FusionSessionState {
     seq: u64,
     pub(super) root_model: String,
@@ -174,7 +193,8 @@ pub(super) struct FusionSessionState {
     pub(super) last_complexity: u8,
     pub(super) last_context_tokens: usize,
     pub(super) last_updated: Instant,
-    pub(super) deferred_gate: Option<Arc<DeferredTurnGate>>,
+    pub(super) pending: Option<PendingStep>,
+    pub(super) pending_calls: Arc<[String]>,
 }
 
 impl FusionSessionState {
@@ -195,6 +215,16 @@ impl FusionSessionState {
 struct SessionTable {
     next_seq: u64,
     entries: HashMap<(String, String), FusionSessionState>,
+    pending_replays: HashMap<(String, String), PendingReplay>,
+}
+
+// A reload can invalidate every model binding. Preserve the pending calls
+// and consumed budget, never the old prompt, model owner or tool access.
+#[derive(Clone)]
+struct PendingReplay {
+    calls: Arc<[String]>,
+    task_id: uuid::Uuid,
+    draft_elapsed_ms: u64,
 }
 
 struct OwnerEntry {
@@ -385,6 +415,69 @@ impl Default for FusionRuntime {
 }
 
 impl FusionRuntime {
+    pub(crate) fn after_binding_reset(&self, unchanged_profiles: &HashSet<&str>) -> Self {
+        let old = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending_replays = old
+            .entries
+            .iter()
+            .filter_map(|(key, state)| {
+                let PendingStep::Review(gate) = state.pending.as_ref()? else {
+                    return None;
+                };
+                if !gate.is_pending() {
+                    return None;
+                }
+                Some((
+                    key.clone(),
+                    PendingReplay {
+                        calls: Arc::clone(&state.pending_calls),
+                        task_id: uuid::Uuid::new_v5(
+                            &uuid::Uuid::NAMESPACE_OID,
+                            gate.task_snapshot.as_bytes(),
+                        ),
+                        draft_elapsed_ms: gate.draft_elapsed_ms.load(Ordering::Relaxed),
+                    },
+                ))
+            })
+            .chain(
+                old.pending_replays
+                    .iter()
+                    .map(|(key, pending)| (key.clone(), pending.clone())),
+            )
+            .filter(|((profile, _), _)| unchanged_profiles.contains(profile.as_str()))
+            .take(MAX_TRACKED_SESSIONS)
+            .collect();
+        Self {
+            sessions: Mutex::new(SessionTable {
+                pending_replays,
+                ..SessionTable::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn take_pending_replay(
+        &self,
+        profile: &str,
+        session: &str,
+        call_id: &str,
+        task: &str,
+    ) -> Option<u64> {
+        // A client can reuse a tool id after changing the prompt. Compute the
+        // replay identity outside the lock without keeping the original text.
+        let task_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, task.as_bytes());
+        let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (profile.to_owned(), session.to_owned());
+        let pending = table.pending_replays.get(&key)?;
+        if pending.task_id != task_id || !pending.calls.iter().any(|id| id == call_id) {
+            return None;
+        }
+        table
+            .pending_replays
+            .remove(&key)
+            .map(|pending| pending.draft_elapsed_ms)
+    }
+
     pub fn with_cooldown_window(initial: Duration, max: Duration) -> Self {
         Self {
             sessions: Mutex::new(SessionTable::default()),
@@ -422,7 +515,7 @@ impl FusionRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_session_turn_with_gate(
+    pub(super) fn record_session_turn(
         &self,
         profile_id: &str,
         session_id: &str,
@@ -430,13 +523,15 @@ impl FusionRuntime {
         pattern: FusionWorkflowPattern,
         complexity: u8,
         context_tokens: usize,
-        deferred_gate: Option<Arc<DeferredTurnGate>>,
+        pending: Option<PendingStep>,
+        call_ids: &[String],
     ) {
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         table.next_seq = table.next_seq.saturating_add(1);
         let seq = table.next_seq;
         let now = Instant::now();
         let key = (profile_id.to_owned(), session_id.to_owned());
+        table.pending_replays.remove(&key);
         let turns_on_root = table
             .entries
             .get(&key)
@@ -452,7 +547,8 @@ impl FusionRuntime {
                 last_complexity: complexity,
                 last_context_tokens: context_tokens,
                 last_updated: now,
-                deferred_gate,
+                pending,
+                pending_calls: Arc::from(call_ids),
             },
         );
         if table.entries.len() > MAX_TRACKED_SESSIONS
@@ -468,11 +564,11 @@ impl FusionRuntime {
 
     pub(super) fn clear_session_gate(&self, profile_id: &str, session_id: &str) {
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(state) = table
-            .entries
-            .get_mut(&(profile_id.to_owned(), session_id.to_owned()))
-        {
-            state.deferred_gate = None;
+        let key = (profile_id.to_owned(), session_id.to_owned());
+        table.pending_replays.remove(&key);
+        if let Some(state) = table.entries.get_mut(&key) {
+            state.pending = None;
+            state.pending_calls = Arc::default();
         }
     }
 
@@ -570,8 +666,10 @@ impl FusionRuntime {
         }
         session_id
             .and_then(|sid| self.session_state(profile_id, sid))
-            .and_then(|state| state.deferred_gate)
-            .filter(|gate| gate.is_pending())
+            .and_then(|state| match state.pending {
+                Some(PendingStep::Review(gate)) if gate.is_pending() => Some(gate),
+                _ => None,
+            })
     }
 
     /// Resolves the originating model for a tool continuation by checking tool

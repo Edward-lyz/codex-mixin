@@ -905,9 +905,10 @@ async fn mock_messages(
                 tool.get("name").and_then(Value::as_str) == Some("codex_mixin_probe_noop")
             })
         });
-    let is_fusion_panel = body["system"]
+    // Recognize the review envelope, rather than wording from the retired panel prompt.
+    let is_fusion_panel = body["messages"]
         .to_string()
-        .contains("substantive, concise report");
+        .contains("<UNTRUSTED_ROOT_DRAFT>");
     let has_tool_result = body
         .get("messages")
         .and_then(Value::as_array)

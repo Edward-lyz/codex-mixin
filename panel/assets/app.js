@@ -2663,12 +2663,12 @@ const ROUTE_KINDS = {
   failover: { title: t("故障转移"), description: t("原模型在输出内容前报任何错误，或 30 秒内没有输出时，按顺序改用备用模型；最后一个模型不设超时，它的错误会直接返回。") },
 };
 const FUSION_EFFORTS = [
-  { id: "standard", label: t("Flash"), cascadeScore: 3, maxCritics: 0, tags: [t("仅 Flash 优先"), t("串联 ≥3/5")], hint: t("日常问答与小改动优先仅用 Flash 模型直出，仅高难或报错时触发串联回答。") },
+  { id: "standard", label: t("Flash"), maxCritics: 0, tags: [t("单模型"), t("免复审")], hint: t("每轮只用一个模型。日常任务优先用 Flash，难题可直接选主力模型。") },
   { id: "high", label: t("Plus"), recommended: true, cascadeScore: 3, maxCritics: 2, tags: [t("串联 ≥3/5"), t("专家复审 ≤2 位")], hint: t("常规开发与调试：日常仅 Flash 模型，可验证任务走串联回答，复杂攻坚开启专家复审。") },
-  { id: "max", label: t("Max"), cascadeScore: 4, maxCritics: 3, tags: [t("串联 ≥4/5"), t("专家复审 ≤3 · 深度推理")], hint: t("长链路重构与高难任务：开放至多 3 位跨厂商专家复审与深度推理，简单轮次仍走 Flash 模型。") },
+  { id: "max", label: t("Max"), cascadeScore: 3, maxCritics: 3, tags: [t("串联 ≥3/5"), t("专家复审 ≤3 · 深度推理")], hint: t("长链路重构与高难任务：开放至多 3 位跨厂商专家复审与深度推理，简单轮次仍走 Flash 模型。") },
 ];
 const FUSION_PREVIEWS = [
-  { id: "single", label: t("仅 Flash 模型") },
+  { id: "single", label: t("单模型") },
   { id: "cascade", label: t("串联回答") },
   { id: "critique", label: t("专家复审") },
 ];
@@ -2955,12 +2955,12 @@ function fusionFlow(route) {
     h("span", { class: "fusion-chip is-accent", text: t("中央调度") }),
     h("strong", { class: "fusion-router-title", text: t("自适应路由器") }),
     h("span", { class: "row-sub", text: t("复杂度 · 报错 · 上下文") }),
-    h("span", { class: "fusion-chip", text: critiqueEnabled ? `${effort.label} · ≥${effort.cascadeScore}/5 · ≤${effort.maxCritics}` : `${effort.label} · ≥${effort.cascadeScore}/5` }));
+    h("span", { class: "fusion-chip", text: critiqueEnabled ? `${effort.label} · ≥${effort.cascadeScore}/5 · ≤${effort.maxCritics}` : t("单模型") }));
 
   const fastHelp = t("负责「仅 Flash 模型」直答与「串联回答」初稿（含工具调用），过关后直接返回。建议选响应快、工具调用稳的轻量模型（如 Flash / Mini / Haiku 档）；太弱会频繁返工，留空则自动从复审池按低价择优。");
   const rootHelp = t("负责复杂任务起草、「串联回答」低分兜底与「专家复审」最终修订，长会话缓存温热时也会持续由它作答。建议选最强的旗舰模型（如 Opus / 旗舰编码档），省钱交给 Flash 模型负责。");
   const judgeHelp = t("仅用于「串联回答」（不参与专家复审），无工具调用，只看初稿输出 1–5 分 JSON。建议选速度快、JSON 输出稳定的轻量或中档模型（如 Flash / Mini / Sonnet 档），能力不弱于 Flash 模型即可；避免用慢速重推理旗舰拖慢首字等待。");
-  const criticsHelp = t("仅在 Plus（≤2 位）/ Max（≤3 位）处理难题或连续报错时触发，自动跳过主力自身并优先挑选不同厂商并行审查。建议选 1–3 个与主力不同厂商的强模型（至少 Sonnet / Pro 起步，最好旗舰同级）；指定 Flash 模型后别把弱模型勾进来，避免误报。");
+  const criticsHelp = t("Plus 最多选 2 位评审，Max 最多选 3 位。选择与主力模型不同家族的模型，评审只读并行执行。");
 
   const fastSlot = h("div", { class: `fusion-role-card${fastActive ? " is-active is-accent" : " is-dim"}` },
     stageHead(t("Flash 模型"), route.fast_model
@@ -2971,7 +2971,7 @@ function fusionFlow(route) {
       : addNode(t("自动从复审池择优（点击指定）"), pickFast));
 
   const judgeSlot = h("div", { class: `fusion-role-card${judgeActive ? " is-active is-accent" : " is-dim"}` },
-    stageHead(t("裁判模型（≥{0}/5）", effort.cascadeScore), null, judgeHelp),
+    stageHead(effort.cascadeScore ? t("裁判模型（≥{0}/5）", effort.cascadeScore) : t("裁判模型"), null, judgeHelp),
     modelNode(route.judge_model, t("裁判模型"), (next) => changeDraft((draft) => { draft.judge_model = next; })),
     h("div", { class: `fusion-edge-badge${judgeActive ? " is-active" : ""}`, text: `↙ ${t("低分升级主力")}` }));
 
@@ -2995,11 +2995,11 @@ function fusionFlow(route) {
 
   const captionText = preview === "single"
     ? t("日常问答与轻改动仅由 Flash 模型直接流式作答，零额外校验延迟，成本最低。")
-    : preview === "cascade"
-      ? t("中等可验证任务由 Flash 模型先起草，裁判模型旁路打 1–5 分：≥{0} 分直接返回，不达标或截断自动交由主力模型修复。", effort.cascadeScore)
-      : critiqueEnabled
-        ? t("高难度或连续报错任务由主力模型起草，最多 {0} 位跨厂商复审专家并行只读审查；一致通过直出，有意见则交回主力模型修订。", effort.maxCritics)
-        : t("当前为 Flash 档位，默认不触发专家复审；切换至 Plus 或 Max 即可启用跨厂商并行复审。");
+    : !critiqueEnabled
+      ? t("Flash 档每轮只用一个模型。切换到 Plus 或 Max 可启用串联回答和专家复审。")
+      : preview === "cascade"
+        ? t("中等可验证任务由 Flash 模型先起草，裁判模型旁路打 1–5 分：≥{0} 分直接返回，不达标或截断自动交由主力模型修复。", effort.cascadeScore)
+        : t("主力模型起草，最多 {0} 位不同家族的模型并行只读复审，再由原模型综合意见定稿。", effort.maxCritics);
 
   const warnings = [];
   if (route.fast_model && route.fast_model === route.final_model) {

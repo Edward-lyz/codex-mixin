@@ -265,8 +265,8 @@ impl AppState {
         // Fusion also remembers the model that owns a response/tool call.
         // A matching profile name alone cannot carry that ownership forward.
         let fusion = previous
-            .filter(|old| {
-                old.config.fusion_profiles == config.fusion_profiles
+            .map(|old| {
+                if old.config.fusion_profiles == config.fusion_profiles
                     && config
                         .fusion_profiles
                         .iter()
@@ -275,8 +275,17 @@ impl AppState {
                             old.gateway
                                 .keeps_model_binding(&providers, model, &unchanged)
                         })
+                {
+                    return old.fusion.clone();
+                }
+                let stable = config
+                    .fusion_profiles
+                    .iter()
+                    .filter(|p| old.config.fusion_profiles.contains(p))
+                    .map(|p| p.id.as_str())
+                    .collect();
+                Arc::new(old.fusion.after_binding_reset(&stable))
             })
-            .map(|old| old.fusion.clone())
             .unwrap_or_default();
         let catalog = Arc::clone(&gateway.catalog);
         Ok(Self {

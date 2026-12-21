@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures_util::future::join_all;
 
@@ -11,7 +12,7 @@ use super::policy::{TurnPlan, plan_turn};
 use super::prompts::*;
 use super::render::*;
 use super::scorer::score_turn;
-use super::session::{DeferredTurnGate, FusionRuntime, TurnProbes};
+use super::session::{DeferredTurnGate, FusionRuntime, PendingStep, TurnProbes};
 use super::types::*;
 use super::*;
 
@@ -69,15 +70,91 @@ impl FusionEngine {
         if self.profile.mode == FusionMode::Orchestration {
             let previous_response_id = body.get("previous_response_id").and_then(Value::as_str);
             let call_ids = extract_continuation_call_ids(&body);
-            if let Some(gate) = self.runtime.deferred_gate_for_continuation(
+            // A repair can itself call tools. Reattach only the review for
+            // this exact step, after preparing the unmodified client history.
+            if let Some(route) = routing.filter(|r| !r.derived)
+                && let Some(state) = self
+                    .runtime
+                    .session_state(&self.profile.id, &route.session_id)
+                && let Some(PendingStep::Repair {
+                    client,
+                    context_hash_key,
+                    task_id,
+                    plan,
+                    feedback,
+                }) = state.pending
+                && plan.root_model == active_model
+                && context_hash_key == route.context_hash_key
+                && client == self.executor.client_identity(&self.headers)
+                && let Some((_, call_id, task)) = replayed_task_prefix(&body)
+                && state.pending_calls.iter().any(|id| id == call_id)
+                && task_id == uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, task.as_bytes())
+            {
+                let context =
+                    FusionContextTurn::prepare(&self.executor, &body, &self.headers).await?;
+                let mut repair_body = body.clone();
+                continue_repair(&mut repair_body, &feedback);
+                let stream = self.clone().stream_repaired_final(
+                    (*plan).clone(),
+                    repair_body,
+                    routing.cloned(),
+                    Vec::new(),
+                    context,
+                    Some(feedback),
+                );
+                return Ok((stream, body));
+            }
+            let pending = self.runtime.deferred_gate_for_continuation(
                 &self.profile.id,
                 previous_response_id,
                 &call_ids,
                 routing.map(|r| r.session_id.as_str()),
-            ) {
+            );
+            let review = if let Some(gate) = pending {
+                Some((gate.to_final_plan(), gate))
+            } else if let Some(routing) = routing
+                && !routing.derived
+                && previous_response_id.is_none()
+                && self
+                    .runtime
+                    .owner_for_continuation(&self.profile.id, None, &call_ids)
+                    .is_none()
+                && let Some((prefix, call_id, task)) = replayed_task_prefix(&body)
+                && let Some(spent) = self.runtime.take_pending_replay(
+                    &self.profile.id,
+                    &routing.session_id,
+                    call_id,
+                    &task,
+                )
+            {
+                // Live reload may have invalidated all old credential bindings.
+                // Plan from the replayed prompt and current access only. A
+                // continuation with a known owner must never be re-reviewed.
+                let signals = score_turn(&body, Some(prefix));
+                let mut plan = plan_turn(
+                    &self.executor,
+                    &self.runtime,
+                    &self.profile,
+                    signals,
+                    Some(routing),
+                )
+                .await?;
+                if plan.pattern == FusionWorkflowPattern::Single {
+                    None
+                } else {
+                    plan.rule_id.push_str("+replay");
+                    let gate = Arc::new(DeferredTurnGate::from_plan(&plan, task));
+                    gate.draft_elapsed_ms.store(spent, Ordering::Relaxed);
+                    tracing::info!(profile_id = %self.profile.id, rule_id = %plan.rule_id,
+                        "fusion recovered pending review from replayed tool turn");
+                    Some((plan, gate))
+                }
+            } else {
+                None
+            };
+            if let Some((plan, gate)) = review {
                 let context =
                     FusionContextTurn::prepare(&self.executor, &body, &self.headers).await?;
-                let plan = gate.to_final_plan();
                 let returned_body = body.clone();
                 let stream = match plan.pattern {
                     FusionWorkflowPattern::Cascade => self.clone().stream_cascade_workflow(
@@ -202,24 +279,26 @@ impl FusionEngine {
         stream.boxed()
     }
 
-    fn record_root_success_with_gate(
+    fn record_root_success_with_step(
         &self,
         model: &str,
         pattern: FusionWorkflowPattern,
         plan: &TurnPlan,
         routing: Option<&UpstreamRouting>,
-        deferred_gate: Option<Arc<DeferredTurnGate>>,
+        pending: Option<PendingStep>,
+        call_ids: &[String],
     ) {
         self.runtime.record_model_success(model);
         if let Some(routing) = routing {
-            self.runtime.record_session_turn_with_gate(
+            self.runtime.record_session_turn(
                 &self.profile.id,
                 &routing.session_id,
                 model,
                 pattern,
                 plan.signals.complexity,
                 plan.signals.context_tokens_est,
-                deferred_gate,
+                pending,
+                call_ids,
             );
         }
     }
@@ -231,7 +310,7 @@ impl FusionEngine {
         plan: &TurnPlan,
         routing: Option<&UpstreamRouting>,
     ) {
-        self.record_root_success_with_gate(model, pattern, plan, routing, None);
+        self.record_root_success_with_step(model, pattern, plan, routing, None, &[]);
     }
 
     fn stream_time_rotation(self, body: Value, routing: Option<UpstreamRouting>) -> ResponseStream {
@@ -277,7 +356,7 @@ impl FusionEngine {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
             if let Some(note) = single_progress_note(&plan, self.profile.show_intermediate_results) {
-                yield Ok::<Bytes, Infallible>(progress_event(&fusion_model, &note));
+                yield Ok::<Bytes, Infallible>(progress_event(&self.profile, &note));
             }
             let mut single_body = body.clone();
             single_body["model"] = Value::String(plan.root_model.clone());
@@ -358,7 +437,7 @@ impl FusionEngine {
                             "fusion single model failed; falling back to healthy single"
                         );
                         yield Ok(progress_event(
-                            &fusion_model,
+                            &self.profile,
                             &format!(
                                 "Fusion fallback: {} failed; switching to {}...",
                                 plan.root_model, fallback
@@ -476,7 +555,7 @@ impl FusionEngine {
 
             if !is_continuation {
                 yield Ok::<Bytes, Infallible>(progress_event(
-                    &fusion_model,
+                    &self.profile,
                     &format!(
                         "Fusion [{} \u{00b7} {}]: Cascade drafting with {}...",
                         plan.effort.as_str(),
@@ -497,21 +576,38 @@ impl FusionEngine {
                 false,
             );
 
-            let draft_result = tokio::time::timeout(
-                Duration::from_millis(self.profile.timeout_ms),
-                collect_fusion_response(
-                    &self.executor,
-                    &draft_model,
-                    draft_body,
-                    &self.headers,
-                    routing.as_ref(),
-                    context.as_mut(),
-                ),
-            )
-            .await;
+            // A fast model must not get a fresh full timeout on every tool
+            // continuation. Keep the judge and the repair call independent.
+            let spent = deferred_gate.as_ref()
+                .map_or(0, |gate| gate.draft_elapsed_ms.load(Ordering::Relaxed));
+            let remaining = self.profile.timeout_ms.saturating_sub(spent);
+            let started = tokio::time::Instant::now();
+            let draft_result = if remaining == 0 {
+                None
+            } else {
+                tokio::time::timeout(
+                    Duration::from_millis(remaining),
+                    collect_fusion_response(
+                        &self.executor,
+                        &draft_model,
+                        draft_body,
+                        &self.headers,
+                        routing.as_ref(),
+                        context.as_mut(),
+                    ),
+                ).await.ok()
+            };
+            let attempt_ms = if draft_result.is_some() {
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).min(remaining)
+            } else {
+                remaining
+            };
+            if let Some(gate) = &deferred_gate {
+                gate.draft_elapsed_ms.fetch_add(attempt_ms, Ordering::Relaxed);
+            }
 
             let collected_draft = match draft_result {
-                Ok(Ok(collected)) if is_incomplete_response(&collected) => {
+                Some(Ok(collected)) if is_incomplete_response(&collected) => {
                     self.runtime.record_model_success(&draft_model);
                     self.runtime.metrics().record_cascade_repaired();
                     let draft_summary = summarize_collected_response(&collected);
@@ -521,7 +617,7 @@ impl FusionEngine {
                         "fusion cascade draft was truncated (incomplete); escalating to strong model"
                     );
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         &format!(
                             "Cascade draft from {} was truncated; escalating to {}...",
                             draft_model, plan.root_model
@@ -529,7 +625,7 @@ impl FusionEngine {
                     ));
                     self.finish_gate(deferred_gate.as_ref(), routing.as_ref());
                     let mut repair_body = body;
-                    if !draft_summary.trim().is_empty() {
+                    let feedback = (!draft_summary.trim().is_empty()).then(|| {
                         inject_cascade_repair_context(
                             &mut repair_body,
                             &draft_model,
@@ -537,20 +633,20 @@ impl FusionEngine {
                             None,
                             &["initial draft was truncated (max_output_tokens)".to_owned()],
                             "Complete the answer cleanly without truncation.",
-                        );
-                    }
+                        ).into()
+                    });
                     let mut repair_stream =
-                        self.stream_repaired_final(plan, repair_body, routing, Vec::new(), context);
+                        self.stream_repaired_final(plan, repair_body, routing, Vec::new(), context, feedback);
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
                     }
                     return;
                 }
-                Ok(Ok(collected)) if !summarize_collected_response(&collected).trim().is_empty() => {
+                Some(Ok(collected)) if !summarize_collected_response(&collected).trim().is_empty() => {
                     self.runtime.record_model_success(&draft_model);
                     collected
                 }
-                Ok(Ok(_)) => {
+                Some(Ok(_)) => {
                     self.runtime.metrics().record_runtime_fallback();
                     tracing::warn!(
                         profile_id = %self.profile.id,
@@ -558,7 +654,7 @@ impl FusionEngine {
                         "fusion cascade draft was empty; escalating to strong model"
                     );
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         &format!(
                             "Cascade draft from {} was empty; escalating to {}...",
                             draft_model, plan.root_model
@@ -571,13 +667,14 @@ impl FusionEngine {
                         routing,
                         Vec::new(),
                         context,
+                        None,
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
                     }
                     return;
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     if is_transient_gateway_error(&error) {
                         self.runtime
                             .record_transient_failure(&draft_model, error.to_string());
@@ -590,7 +687,7 @@ impl FusionEngine {
                         "fusion cascade draft failed; escalating to strong model"
                     );
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         &format!(
                             "Cascade draft {} failed; escalating to {}...",
                             draft_model, plan.root_model
@@ -603,35 +700,54 @@ impl FusionEngine {
                         routing,
                         Vec::new(),
                         context,
+                        None,
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
                     }
                     return;
                 }
-                Err(_) => {
-                    self.runtime
-                        .record_transient_failure(&draft_model, "cascade draft timeout".to_owned());
-                    self.runtime.metrics().record_runtime_fallback();
+                None => {
+                    // A single stalled call is a provider health signal. Using
+                    // up the allowance over many successful calls is not.
+                    if !is_continuation {
+                        self.runtime.record_transient_failure(&draft_model, "cascade draft timeout".to_owned());
+                        self.runtime.metrics().record_runtime_fallback();
+                    }
+                    self.runtime.metrics().record_cascade_repaired();
                     tracing::warn!(
                         profile_id = %self.profile.id,
                         draft_model = %draft_model,
-                        "fusion cascade draft timed out; escalating to strong model"
+                        spent_ms = spent.saturating_add(attempt_ms),
+                        remaining_ms = remaining.saturating_sub(attempt_ms),
+                        attempt_ms,
+                        cause = if is_continuation { "cumulative_budget" } else { "upstream_timeout" },
+                        "fusion cascade draft budget exhausted; escalating to strong model"
                     );
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         &format!(
-                            "Cascade draft {} timed out; escalating to {}...",
+                            "Cascade draft {} reached its time budget; escalating to {}...",
                             draft_model, plan.root_model
                         ),
                     ));
                     self.finish_gate(deferred_gate.as_ref(), routing.as_ref());
+                    let mut repair_body = body;
+                    let feedback = inject_cascade_repair_context(
+                        &mut repair_body,
+                        &draft_model,
+                        turn_evidence.as_deref().unwrap_or("No final draft was produced."),
+                        None,
+                        &["Draft time budget exhausted before a final answer.".to_owned()],
+                        "Take over the existing work. Inspect the current state and verify the requested behavior. Preserve correct edits and complete any unfinished work.",
+                    );
                     let mut repair_stream = self.stream_repaired_final(
                         plan,
-                        body,
+                        repair_body,
                         routing,
                         Vec::new(),
                         context,
+                        Some(feedback.into()),
                     );
                     while let Some(chunk) = repair_stream.next().await {
                         yield chunk;
@@ -641,22 +757,26 @@ impl FusionEngine {
             };
 
             if is_tool_execution_step(&collected_draft) {
-                let gate = deferred_gate
-                    .unwrap_or_else(|| Arc::new(DeferredTurnGate::from_plan(&plan, task.clone())));
+                let gate = deferred_gate.unwrap_or_else(|| {
+                    let gate = DeferredTurnGate::from_plan(&plan, task.clone());
+                    gate.draft_elapsed_ms.store(attempt_ms, Ordering::Relaxed);
+                    Arc::new(gate)
+                });
                 if !is_continuation && self.profile.show_intermediate_results {
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         "Tool execution step; deferring cascade judge until final answer.",
                     ));
                 }
                 let replay = replay_collected_response(&collected_draft, &fusion_model, &[]);
                 if let Some(turn) = context { turn.record_completed(&replay.response); }
-                self.record_root_success_with_gate(
+                self.record_root_success_with_step(
                     &draft_model,
                     FusionWorkflowPattern::Cascade,
                     &plan,
                     routing.as_ref(),
-                    Some(Arc::clone(&gate)),
+                    Some(PendingStep::Review(Arc::clone(&gate))),
+                    &replay.call_ids,
                 );
                 self.runtime.record_turn_owners_with_gate(
                     &self.profile.id,
@@ -689,7 +809,7 @@ impl FusionEngine {
             };
             let draft_summary = summarize_collected_response(&collected_draft);
             yield Ok(progress_event(
-                &fusion_model,
+                &self.profile,
                 &format!("Cascade judging draft with {}...", judge_model),
             ));
 
@@ -718,10 +838,16 @@ impl FusionEngine {
                     self.runtime.record_model_success(&judge_model);
                     let raw = judge_collected.output_text();
                     if let Some(parsed) = parse_cascade_judge(&raw) {
-                        let accepted = parsed.should_accept(plan.cascade_accept_score);
+                        let custom_veto = self.profile.policy.is_some()
+                            && parsed.verdict == Some(CascadeVerdict::Repair);
+                        let accepted = parsed.score >= plan.cascade_accept_score && !custom_veto;
                         let summary = if parsed.issues.is_empty() {
                             if parsed.repair_guidance.is_empty() {
-                                "Draft met quality threshold.".to_owned()
+                                if accepted {
+                                    "Draft met quality threshold.".to_owned()
+                                } else {
+                                    "Draft requires revision.".to_owned()
+                                }
                             } else {
                                 parsed.repair_guidance.clone()
                             }
@@ -831,7 +957,7 @@ impl FusionEngine {
                     .map(|s| format!("{s}/5"))
                     .unwrap_or_else(|| "fallback".to_owned());
                 yield Ok(progress_event(
-                    &fusion_model,
+                    &self.profile,
                     &format!("Cascade accepted {draft_model} draft (score {score_note})."),
                 ));
                 for event in replay.events {
@@ -845,9 +971,9 @@ impl FusionEngine {
                 .map(|s| format!("{s}/5"))
                 .unwrap_or_else(|| "unavailable".to_owned());
             yield Ok(progress_event(
-                &fusion_model,
+                &self.profile,
                 &format!(
-                    "Cascade score {score_note} < {}; repairing with {}...",
+                    "Cascade score {score_note} (threshold {}), repairing with {}...",
                     plan.cascade_accept_score, plan.root_model
                 ),
             ));
@@ -858,7 +984,7 @@ impl FusionEngine {
                 self.runtime.clear_session_gate(&self.profile.id, &r.session_id);
             }
             let mut repair_body = body;
-            inject_cascade_repair_context(
+            let feedback = inject_cascade_repair_context(
                 &mut repair_body,
                 &draft_model,
                 &draft_summary,
@@ -867,7 +993,7 @@ impl FusionEngine {
                 &guidance,
             );
             let mut repair_stream =
-                self.stream_repaired_final(plan, repair_body, routing, details, context);
+                self.stream_repaired_final(plan, repair_body, routing, details, context, Some(feedback.into()));
             while let Some(chunk) = repair_stream.next().await {
                 yield chunk;
             }
@@ -898,7 +1024,7 @@ impl FusionEngine {
 
             if !is_continuation {
                 yield Ok::<Bytes, Infallible>(progress_event(
-                    &fusion_model,
+                    &self.profile,
                     &format!(
                         "Fusion [{} \u{00b7} {}]: Critique drafting with root {}...",
                         plan.effort.as_str(),
@@ -1039,18 +1165,19 @@ impl FusionEngine {
                     .unwrap_or_else(|| Arc::new(DeferredTurnGate::from_plan(&plan, task.clone())));
                 if !is_continuation && self.profile.show_intermediate_results {
                     yield Ok(progress_event(
-                        &fusion_model,
+                        &self.profile,
                         "Tool execution step; deferring critics until final answer.",
                     ));
                 }
                 let replay = replay_collected_response(&collected_draft, &fusion_model, &[]);
                 if let Some(turn) = context { turn.record_completed(&replay.response); }
-                self.record_root_success_with_gate(
+                self.record_root_success_with_step(
                     &plan.root_model,
                     FusionWorkflowPattern::Critique,
                     &plan,
                     routing.as_ref(),
-                    Some(Arc::clone(&gate)),
+                    Some(PendingStep::Review(Arc::clone(&gate))),
+                    &replay.call_ids,
                 );
                 self.runtime.record_turn_owners_with_gate(
                     &self.profile.id,
@@ -1082,7 +1209,7 @@ impl FusionEngine {
             let draft_summary = summarize_collected_response(&collected_draft);
             let total_critics = plan.critic_models.len();
             yield Ok(progress_event(
-                &fusion_model,
+                &self.profile,
                 &format!(
                     "Critique reviewing draft with {total_critics} cross-family critic(s)..."
                 ),
@@ -1152,7 +1279,7 @@ impl FusionEngine {
                         });
                         reviews.push((index, model.to_owned(), review));
                         yield Ok(progress_event(
-                            &fusion_model,
+                            &self.profile,
                             &format!(
                                 "Critic {model} {verdict_label} ({finished}/{total_critics})..."
                             ),
@@ -1172,7 +1299,7 @@ impl FusionEngine {
                             text: error,
                         });
                         yield Ok(progress_event(
-                            &fusion_model,
+                            &self.profile,
                             &format!("Critic {model} failed ({finished}/{total_critics})..."),
                         ));
                     }
@@ -1187,21 +1314,21 @@ impl FusionEngine {
             let any_revise = reviews
                 .iter()
                 .any(|(_, _, review)| !review.is_clean_approval());
-            let met_approval_quorum =
-                !draft_incomplete && reviews.len() >= required_critics && !any_revise;
-            // Always honor actionable revision feedback from any completed critic
-            // even when another critic failed, and revise truncated drafts when
-            // critics ran. If a truncated draft must be replayed directly,
-            // `replay_collected_response` preserves `response.incomplete`.
-            let should_revise = any_revise || (draft_incomplete && !reviews.is_empty());
+            // Even an approval can contain a counterexample. The original author
+            // owns the single final synthesis. Retain actionable partial feedback
+            // and keep the existing failure path when the panel falls short.
+            let should_revise = reviews.len() >= required_critics
+                || any_revise
+                || (draft_incomplete && !reviews.is_empty());
+            let approved = should_revise && !any_revise && !draft_incomplete;
 
             let mut details = Vec::new();
             if self.profile.show_intermediate_results {
-                let outcome = match (should_revise, met_approval_quorum, reviews.len()) {
-                    (true, _, _) => "Revision requested from root model".to_owned(),
-                    (_, true, _) => "Draft accepted without extra revision".to_owned(),
-                    (_, _, 0) => "No valid reviews".to_owned(),
-                    _ => "Approval quorum not met; returning root draft".to_owned(),
+                let outcome = match (should_revise, reviews.len()) {
+                    (true, _) if approved => "Root finalizing approved draft",
+                    (true, _) => "Revision requested from root model",
+                    (_, 0) => "No valid reviews",
+                    _ => "Approval quorum not met; returning root draft",
                 };
                 details.push(critique_results_detail(
                     &plan.rule_id,
@@ -1234,13 +1361,7 @@ impl FusionEngine {
                     replay.response.get("id").and_then(Value::as_str),
                     &replay.call_ids,
                 );
-                let note = if met_approval_quorum {
-                    format!(
-                        "Critique approved by {}/{} critic(s); returning root draft directly.",
-                        reviews.len(),
-                        total_critics
-                    )
-                } else if draft_incomplete {
+                let note = if draft_incomplete {
                     "Critique root draft was truncated and no critic completed; preserving incomplete status."
                         .to_owned()
                 } else {
@@ -1249,7 +1370,7 @@ impl FusionEngine {
                         reviews.len()
                     )
                 };
-                yield Ok(progress_event(&fusion_model, &note));
+                yield Ok(progress_event(&self.profile, &note));
                 for event in replay.events {
                     yield Ok(event);
                 }
@@ -1257,10 +1378,11 @@ impl FusionEngine {
             }
 
             self.runtime.metrics().record_critique_revised();
+            let action = if approved { "Finalizing approved draft" } else { "Revising" };
             yield Ok(progress_event(
-                &fusion_model,
+                &self.profile,
                 &format!(
-                    "Revising with root {} using {} critic review(s)...",
+                    "{action} with root {} using {} critic review(s)...",
                     plan.root_model,
                     reviews.len()
                 ),
@@ -1276,9 +1398,9 @@ impl FusionEngine {
                 .map(|(_, model, review)| (model, review))
                 .collect::<Vec<_>>();
             let mut revised_body = body;
-            inject_critique_feedback(&mut revised_body, &draft_summary, &review_pairs);
+            let feedback = inject_critique_feedback(&mut revised_body, &draft_summary, &review_pairs);
             let mut revised_stream =
-                self.stream_repaired_final(plan, revised_body, routing, details, context);
+                self.stream_repaired_final(plan, revised_body, routing, details, context, Some(feedback.into()));
             while let Some(chunk) = revised_stream.next().await {
                 yield chunk;
             }
@@ -1293,9 +1415,24 @@ impl FusionEngine {
         routing: Option<UpstreamRouting>,
         details: Vec<FusionDetail>,
         mut context: Option<FusionContextTurn>,
+        feedback: Option<Arc<str>>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
             let fusion_model = self.profile.model_slug();
+            let mut revision = feedback.and_then(|feedback| {
+                let route = routing.as_ref().filter(|r| !r.derived)?;
+                let prefix = user_task_prefix(&final_body)?;
+                let task = extract_user_task(&final_body, Some(prefix));
+                let mut next_plan = plan.clone();
+                next_plan._probe_guards.clear();
+                Some(PendingStep::Repair {
+                    client: self.executor.client_identity(&self.headers),
+                    context_hash_key: route.context_hash_key.clone(),
+                    task_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, task.as_bytes()),
+                    plan: Arc::new(next_plan),
+                    feedback,
+                })
+            });
             final_body["model"] = Value::String(plan.root_model.clone());
             final_body["stream"] = Value::Bool(true);
             apply_planned_effort(
@@ -1327,6 +1464,7 @@ impl FusionEngine {
                     let mut decoder = SseDecoder::default();
                     let mut details_emitted = false;
                     let mut settled = false;
+                    let mut calls = Vec::new();
                     while let Some(chunk) = final_stream.next().await {
                         let bytes = match chunk {
                             Ok(bytes) => bytes,
@@ -1340,6 +1478,16 @@ impl FusionEngine {
                             };
                             let kind = payload.get("type").and_then(Value::as_str).unwrap_or(event_name);
                             let is_created = kind == "response.created";
+                            let ids = record_event_owners(
+                                &self.runtime,
+                                &self.profile.id,
+                                &plan.root_model,
+                                event_name,
+                                &payload,
+                            );
+                            if revision.is_some() {
+                                calls.extend(ids);
+                            }
                             if !settled && matches!(
                                 kind,
                                 "response.completed" | "response.incomplete"
@@ -1350,16 +1498,18 @@ impl FusionEngine {
                                 {
                                     turn.record_completed(response);
                                 }
-                                self.record_root_success(&plan.root_model, plan.pattern, &plan, routing.as_ref());
+                                if kind == "response.completed" && !calls.is_empty() {
+                                    calls.sort_unstable();
+                                    calls.dedup();
+                                    self.record_root_success_with_step(
+                                        &plan.root_model, plan.pattern, &plan, routing.as_ref(),
+                                        revision.take(), &calls,
+                                    );
+                                } else {
+                                    self.record_root_success(&plan.root_model, plan.pattern, &plan, routing.as_ref());
+                                }
                                 settled = true;
                             }
-                            record_event_owners(
-                                &self.runtime,
-                                &self.profile.id,
-                                &plan.root_model,
-                                event_name,
-                                &payload,
-                            );
                             patch_final_event(
                                 &mut payload,
                                 detail_count,
@@ -1545,7 +1695,7 @@ fn record_event_owners(
     model: &str,
     event_name: &str,
     payload: &Value,
-) {
+) -> Vec<String> {
     let kind = payload
         .get("type")
         .and_then(Value::as_str)
@@ -1584,9 +1734,10 @@ fn record_event_owners(
                 }
             }
         }
-        _ => return,
+        _ => return call_ids,
     }
     runtime.record_turn_owners(profile_id, model, response_id, &call_ids);
+    call_ids
 }
 
 fn single_progress_note(plan: &TurnPlan, show_intermediate: bool) -> Option<String> {
