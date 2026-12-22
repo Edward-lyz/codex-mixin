@@ -79,7 +79,7 @@ tokio-util = "0.7"
 tokio-tungstenite-proxy = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", features = ["proxy", "rustls-tls-webpki-roots"] }
 toml_edit = "0.22"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["decompression-full", "compression-full"] }
+tower-http = { version = "0.7", features = ["decompression-full", "compression-full"] }
 url = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
