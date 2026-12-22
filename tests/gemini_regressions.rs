@@ -390,6 +390,40 @@ fn gemini_supports_client_tool_search_items() {
         converted.tool_names.tool_search_execution("tool_search"),
         Some("client")
     );
+
+    // The tool_search result stays out of the declaration list (it is part of
+    // the cached prefix); a stable dispatcher forwards the named call instead.
+    let declarations = converted.request["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        declarations
+            .iter()
+            .any(|declaration| declaration["name"] == "mixin_call_loaded_tool")
+    );
+    assert!(
+        declarations
+            .iter()
+            .all(|declaration| declaration["name"] != "list_events")
+    );
+}
+
+#[test]
+fn gemini_reserves_the_loaded_tool_dispatcher_name() {
+    let converted = responses_to_gemini(
+        &json!({
+            "model": "Gemini 4 Neon",
+            "input": "hello",
+            "tools": [{
+                "type": "function",
+                "name": "mixin_call_loaded_tool",
+                "parameters": {"type": "object"}
+            }]
+        }),
+        None,
+    );
+    let error = converted.unwrap_err().to_string();
+    assert!(error.contains("reserved"), "{error}");
 }
 
 #[test]

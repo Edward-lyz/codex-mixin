@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream};
@@ -26,6 +26,7 @@ use super::profile::Profile;
 use crate::error::GatewayError;
 use crate::platform::agy_interactive::{TuiEvent, TuiInput};
 use crate::platform::claude_interactive::InteractiveChild;
+use crate::protocol::gemini::LOADED_TOOL_DISPATCHER;
 use crate::protocol::sse::encode_raw_event;
 use crate::provider::ProviderRuntime;
 use crate::runtime::upstream::claude_code::{Bridge, LiveTools};
@@ -549,6 +550,9 @@ struct ResolvedCall {
     wire: String,
     client: String,
     args: Value,
+    /// Arguments the CLI sent on the MCP call, when a dispatcher call was
+    /// rewritten into the client tool it named. Kept for tool-desk matching.
+    announced_args: Option<Value>,
     signature: String,
 }
 
@@ -557,18 +561,19 @@ struct ResolvedCall {
 fn client_calls(tools: &ToolSet, calls: &[Call]) -> anyhow::Result<Vec<ResolvedCall>> {
     let mut out = Vec::new();
     for call in calls {
-        if let (Some(alias), Some(client)) = (
+        let resolved = if let (Some(alias), Some(client)) = (
             tools.alias_for_wire(&call.name),
             tools.client_name(&call.name),
         ) {
-            out.push(ResolvedCall {
+            ResolvedCall {
                 id: call.id.clone(),
                 alias: alias.to_owned(),
                 wire: call.name.clone(),
                 client: client.to_owned(),
                 args: tools.client_args(&call.args),
+                announced_args: None,
                 signature: call.signature.clone(),
-            });
+            }
         } else if call.name == "call_mcp_tool" {
             if call.args["ServerName"].as_str() != Some(fingerprint::MCP_SERVER) {
                 continue;
@@ -582,19 +587,73 @@ fn client_calls(tools: &ToolSet, calls: &[Call]) -> anyhow::Result<Vec<ResolvedC
             let wire = tools
                 .wire_for_alias(alias)
                 .with_context(|| format!("AGY requested undeclared tool {alias}"))?;
-            out.push(ResolvedCall {
+            ResolvedCall {
                 id: call.id.clone(),
                 alias: alias.to_owned(),
                 wire: wire.to_owned(),
                 client: client.to_owned(),
                 args: tools.client_args(&call.args["Arguments"]),
+                announced_args: None,
                 signature: call.signature.clone(),
-            });
+            }
         } else if call.name.starts_with("mcp_") {
             anyhow::bail!("AGY requested an undeclared MCP tool");
-        }
+        } else {
+            continue;
+        };
+        out.push(dispatch_loaded_tool(tools, resolved)?);
     }
     Ok(out)
+}
+
+/// Rewrite a call to the stable loaded-tool dispatcher into the client tool it
+/// named. The dispatcher keeps Gemini's declared tool list (and its cached
+/// prompt prefix) unchanged after a tool_search result.
+fn dispatch_loaded_tool(tools: &ToolSet, call: ResolvedCall) -> anyhow::Result<ResolvedCall> {
+    if !tools.has_loaded_tool_dispatcher() || call.client != LOADED_TOOL_DISPATCHER {
+        return Ok(call);
+    }
+    let target = call
+        .args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .context("AGY loaded tool dispatcher call has no tool name")?
+        .to_owned();
+    if target == LOADED_TOOL_DISPATCHER {
+        bail!("AGY loaded tool dispatcher cannot call itself");
+    }
+    let arguments = call
+        .args
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        bail!("AGY loaded tool dispatcher arguments must be an object");
+    }
+    let namespace = call
+        .args
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|namespace| !namespace.is_empty());
+    let flattened = match namespace {
+        Some(namespace) => format!("{namespace}__{target}"),
+        None => target,
+    };
+    let flattened = crate::protocol::convert::sanitize_tool_name(&flattened);
+    let wire = tools
+        .wire_name(&flattened)
+        .map(str::to_owned)
+        .unwrap_or_else(|| fingerprint::standalone_wire(&flattened));
+    Ok(ResolvedCall {
+        client: flattened,
+        wire,
+        args: arguments,
+        announced_args: Some(call.args),
+        ..call
+    })
 }
 
 #[derive(Default)]
@@ -783,7 +842,11 @@ async fn run_loop(
                     let calls = client_calls(tools, &planner.calls)?;
                     if !calls.is_empty() {
                         for call in &calls {
-                            session.desk.announce(call.id.clone(), call.alias.clone(), call.args.clone());
+                            session.desk.announce(
+                                call.id.clone(),
+                                call.alias.clone(),
+                                call.announced_args.clone().unwrap_or_else(|| call.args.clone()),
+                            );
                         }
                         let parts: Vec<Value> = calls
                             .iter()

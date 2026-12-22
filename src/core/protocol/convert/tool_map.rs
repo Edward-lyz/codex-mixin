@@ -5,6 +5,9 @@ pub struct ToolNameMap {
     upstream_to_codex: HashMap<String, CodexToolName>,
     custom_tools: HashSet<String>,
     tool_search_execution: HashMap<String, String>,
+    /// The request declared the stable dispatcher for tools a client
+    /// tool_search returned.
+    loaded_tool_dispatcher: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,5 +113,22 @@ impl ToolNameMap {
         self.tool_search_execution
             .get(upstream_name)
             .map(String::as_str)
+    }
+
+    pub fn mark_loaded_tool_dispatcher(&mut self) {
+        self.loaded_tool_dispatcher = true;
+    }
+
+    pub fn has_loaded_tool_dispatcher(&self) -> bool {
+        self.loaded_tool_dispatcher
+    }
+
+    /// Upstream name for a codex tool name (and optional namespace) returned
+    /// by tool_search, the identity a dispatcher call carries.
+    pub fn upstream_name_for_codex(&self, namespace: Option<&str>, name: &str) -> Option<&str> {
+        self.upstream_to_codex.iter().find_map(|(upstream, codex)| {
+            (codex.name == name && codex.namespace.as_deref() == namespace)
+                .then_some(upstream.as_str())
+        })
     }
 }

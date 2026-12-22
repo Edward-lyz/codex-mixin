@@ -234,7 +234,7 @@ where
                             return;
                         }
 
-                        let mut chunk_func_calls: Vec<(&Value, &str, String)> = Vec::new();
+                        let mut chunk_func_calls: Vec<(&Value, String, String)> = Vec::new();
                         for part in parts {
                             let Some(func_call) = part.get("functionCall") else {
                                 continue;
@@ -255,8 +255,19 @@ where
                                 return;
                             };
                             let args = func_call.get("args").cloned().unwrap_or(json!({}));
-                            let args_str = args.to_string();
-                            chunk_func_calls.push((part, name, args_str));
+                            let (name, args) = match dispatched_loaded_tool(&state.tool_names, name, args) {
+                                Ok(converted) => converted,
+                                Err(error) => {
+                                    if let Some(combined) = coalesce_events(&mut pending) {
+                                        yield Ok(combined);
+                                    }
+                                    if let Some(failed) = state.emit_failed(error) {
+                                        yield Ok(failed);
+                                    }
+                                    return;
+                                }
+                            };
+                            chunk_func_calls.push((part, name, args.to_string()));
                         }
 
                         if !chunk_func_calls.is_empty() {
@@ -455,4 +466,40 @@ fn add_grounding(
         }
     }
     Ok(())
+}
+
+/// Turn a call to the stable loaded-tool dispatcher into the real client tool
+/// call it names. Ordinary tool calls pass through.
+fn dispatched_loaded_tool(
+    tool_names: &ToolNameMap,
+    name: &str,
+    args: Value,
+) -> Result<(String, Value), String> {
+    if !tool_names.has_loaded_tool_dispatcher()
+        || name != crate::protocol::gemini::LOADED_TOOL_DISPATCHER
+    {
+        return Ok((name.to_owned(), args));
+    }
+    let target = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| "loaded tool dispatcher call has no tool name".to_owned())?;
+    let namespace = args
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|namespace| !namespace.is_empty());
+    let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return Err("loaded tool dispatcher arguments must be an object".to_owned());
+    }
+    if target == crate::protocol::gemini::LOADED_TOOL_DISPATCHER {
+        return Err("loaded tool dispatcher cannot call itself".to_owned());
+    }
+    let upstream = tool_names
+        .upstream_name_for_codex(namespace, target)
+        .ok_or_else(|| format!("loaded tool dispatcher named an unknown tool: {target}"))?;
+    Ok((upstream.to_owned(), arguments))
 }

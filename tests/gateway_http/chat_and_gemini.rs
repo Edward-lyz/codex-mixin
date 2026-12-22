@@ -929,6 +929,243 @@ async fn gemini_preserves_thought_signature_and_tool_names_across_turns() {
     );
 }
 
+async fn mock_gemini_dispatcher_generate_content(
+    axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    assert_eq!(query.get("alt").map(String::as_str), Some("sse"));
+    requests.lock().unwrap().push(body);
+    let payload = json!({
+        "response": {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {
+                            "name": "mixin_call_loaded_tool",
+                            "args": {
+                                "name": "list_events",
+                                "arguments": { "calendar": "primary" }
+                            }
+                        }
+                    }],
+                    "role": "model"
+                },
+                "finishReason": "STOP"
+            }]
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(format!("data: {payload}\n\n")))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn gemini_tool_search_keeps_declarations_stable_with_dispatcher() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .fallback(post(mock_gemini_dispatcher_generate_content))
+        .with_state(requests.clone());
+    let upstream_url = spawn_router(app).await;
+
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-dispatch-test", "test-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-3.8-flash-high".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
+    provider.base_url = upstream_url;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    let config = GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    };
+    let gateway = spawn_gateway_with_config(config).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "gemini-3.8-flash-high-gemini-dispatch-test",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "execution": "client", "call_id": "search_1", "arguments": {"query": "calendar"}},
+                {"type": "tool_search_output", "execution": "client", "call_id": "search_1", "status": "completed", "tools": [{
+                    "type": "function",
+                    "name": "list_events",
+                    "description": "List calendar events.",
+                    "parameters": {"type": "object", "properties": {"calendar": {"type": "string"}}}
+                }]}
+            ],
+            "tools": [{"type": "tool_search", "execution": "client"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream_text = response.text().await.unwrap();
+    let mut called_name = String::new();
+    let mut called_arguments = String::new();
+    for line in stream_text.lines() {
+        if let Some(data) = line.strip_prefix("data: ")
+            && let Ok(val) = serde_json::from_str::<Value>(data)
+        {
+            match val.get("type").and_then(Value::as_str) {
+                Some("response.output_item.added") if val["item"]["type"] == "function_call" => {
+                    called_name = val["item"]["name"].as_str().unwrap().to_owned();
+                }
+                Some("response.function_call_arguments.delta") => {
+                    called_arguments.push_str(val["delta"].as_str().unwrap_or(""));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(called_name, "list_events", "{stream_text}");
+    let arguments: Value = serde_json::from_str(&called_arguments).unwrap();
+    assert_eq!(arguments, json!({"calendar": "primary"}));
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let declarations = recorded[0]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        declarations
+            .iter()
+            .any(|declaration| declaration["name"] == "mixin_call_loaded_tool"),
+        "{declarations:?}"
+    );
+    assert!(
+        declarations
+            .iter()
+            .all(|declaration| declaration["name"] != "list_events"),
+        "{declarations:?}"
+    );
+}
+
+async fn mock_gemini_namespaced_dispatcher_generate_content(
+    axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    assert_eq!(query.get("alt").map(String::as_str), Some("sse"));
+    requests.lock().unwrap().push(body);
+    let payload = json!({
+        "response": {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {
+                            "name": "mixin_call_loaded_tool",
+                            "args": {
+                                "name": "list_events",
+                                "namespace": "mcp__shelf",
+                                "arguments": { "calendar": "primary" }
+                            }
+                        }
+                    }],
+                    "role": "model"
+                },
+                "finishReason": "STOP"
+            }]
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(format!("data: {payload}\n\n")))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn gemini_tool_search_dispatcher_preserves_namespace() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .fallback(post(mock_gemini_namespaced_dispatcher_generate_content))
+        .with_state(requests.clone());
+    let upstream_url = spawn_router(app).await;
+
+    let mut provider =
+        codex_mixin::provider::ProviderPreset::Custom.create("gemini-namespace-test", "test-key");
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.cached_models = vec![codex_mixin::provider::ProviderModel {
+        id: "gemini-3.8-flash-high".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-3.8-flash-high".to_owned()];
+    provider.base_url = upstream_url;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    let config = GatewayConfig {
+        providers: vec![provider],
+        ..test_config("http://127.0.0.1:1".to_owned())
+    };
+    let gateway = spawn_gateway_with_config(config).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model": "gemini-3.8-flash-high-gemini-namespace-test",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "execution": "client", "call_id": "search_1", "arguments": {"query": "shelf"}},
+                {"type": "tool_search_output", "execution": "client", "call_id": "search_1", "status": "completed", "tools": [{
+                    "type": "namespace",
+                    "name": "mcp__shelf",
+                    "description": "Shelf tools",
+                    "tools": [{
+                        "type": "function",
+                        "name": "list_events",
+                        "description": "List shelf events.",
+                        "parameters": {"type": "object", "properties": {"calendar": {"type": "string"}}}
+                    }]
+                }]}
+            ],
+            "tools": [{"type": "tool_search", "execution": "client"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream_text = response.text().await.unwrap();
+    let mut called_name = String::new();
+    let mut called_namespace = String::new();
+    for line in stream_text.lines() {
+        if let Some(data) = line.strip_prefix("data: ")
+            && let Ok(val) = serde_json::from_str::<Value>(data)
+            && val.get("type").and_then(Value::as_str) == Some("response.output_item.added")
+            && val["item"]["type"] == "function_call"
+        {
+            called_name = val["item"]["name"].as_str().unwrap().to_owned();
+            called_namespace = val["item"]["namespace"].as_str().unwrap_or("").to_owned();
+        }
+    }
+    assert_eq!(called_name, "list_events", "{stream_text}");
+    assert_eq!(called_namespace, "mcp__shelf", "{stream_text}");
+
+    let recorded = requests.lock().unwrap();
+    let declarations = recorded[0]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        declarations
+            .iter()
+            .any(|declaration| declaration["name"] == "mixin_call_loaded_tool")
+    );
+    assert!(
+        declarations
+            .iter()
+            .all(|declaration| declaration["name"] != "mcp__shelf__list_events"),
+        "{declarations:?}"
+    );
+}
 async fn mock_gemini_corrupted_sig_content(
     axum::extract::State(requests): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,

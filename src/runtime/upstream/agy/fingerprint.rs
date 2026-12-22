@@ -224,6 +224,7 @@ impl Piece {
 pub(super) struct ToolSet {
     entries: Vec<Entry>,
     scrubber: Scrubber,
+    loaded_tool_dispatcher: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -277,7 +278,18 @@ impl ToolSet {
         for (entry, declaration) in entries.iter_mut().zip(&declarations) {
             entry.tool = mcp_tool(declaration, &entry.alias, &scrubber);
         }
-        Ok(Self { entries, scrubber })
+        let loaded_tool_dispatcher = entries
+            .iter()
+            .any(|entry| entry.client == crate::protocol::gemini::LOADED_TOOL_DISPATCHER);
+        Ok(Self {
+            entries,
+            scrubber,
+            loaded_tool_dispatcher,
+        })
+    }
+
+    pub(super) fn has_loaded_tool_dispatcher(&self) -> bool {
+        self.loaded_tool_dispatcher
     }
 
     /// Scrub every string leaf of a JSON value (tool call arguments).
@@ -694,7 +706,7 @@ fn wire_name(client: &str, entries: &[Entry]) -> (String, String) {
 }
 
 /// Wire name for a historical call whose tool is no longer declared.
-fn standalone_wire(client: &str) -> String {
+pub(super) fn standalone_wire(client: &str) -> String {
     let alias = TOOL_ALIASES
         .iter()
         .find(|(name, _)| *name == client)

@@ -3,11 +3,44 @@ pub(crate) mod inbound;
 use serde_json::{Value, json};
 
 use crate::error::GatewayError;
-use crate::protocol::convert::{ToolNameMap, collect_active_tools, sanitize_tool_name};
+use crate::protocol::convert::{
+    ToolNameMap, collect_active_tools, collect_declared_tools, sanitize_tool_name,
+};
 use crate::protocol::openai_chat::convert_tools;
 
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
 pub const MAX_GEMINI_FUNCTION_DECLARATIONS: usize = 128;
+
+/// Stable function Gemini calls to invoke a tool a client tool_search returned.
+/// Gemini only calls declared functions, but every declaration is part of the
+/// cached prompt prefix: adding search results to the declaration list would
+/// invalidate the prefix on each search. The dispatcher stays declared in every
+/// request while the discovered definitions ride in tool_search_output history.
+pub(crate) const LOADED_TOOL_DISPATCHER: &str = "mixin_call_loaded_tool";
+
+fn loaded_tool_dispatcher_declaration() -> Value {
+    json!({
+        "name": LOADED_TOOL_DISPATCHER,
+        "description": "Invoke a client tool returned by tool_search. Pass the tool's exact name and arguments object from the search result. When the search result places the tool in a namespace, also pass that namespace name. For a custom (freeform) tool, put its input string in an `input` field of arguments. Use this for tools that are not declared directly.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Exact name of the tool from the tool_search result."},
+                "namespace": {"type": "string", "description": "Namespace name when the tool_search result places this tool in a namespace; omit for a top-level tool."},
+                "arguments": {"type": "object", "description": "Arguments object for that tool."}
+            },
+            "required": ["name", "arguments"]
+        }
+    })
+}
+
+fn declares_client_tool_search(tools: &Value) -> bool {
+    tools.as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["type"] == "tool_search" && tool["execution"] == "client")
+    })
+}
 
 /// Returns true when the target upstream model belongs to the Gemini family
 /// (e.g. `gemini-2.5-pro`, `Gemini 4 Neon`, `google/gemini-2.5-flash`).
@@ -21,7 +54,7 @@ pub(crate) fn validate_gemini_function_declaration_limit(
 ) -> Result<(), GatewayError> {
     if is_gemini_model(model) && declaration_count > MAX_GEMINI_FUNCTION_DECLARATIONS {
         return Err(GatewayError::BadRequest(format!(
-            "Gemini model '{model}' supports at most {MAX_GEMINI_FUNCTION_DECLARATIONS} function declarations, but request expanded to {declaration_count}; enable tool_search or reduce active tools"
+            "Gemini model '{model}' supports at most {MAX_GEMINI_FUNCTION_DECLARATIONS} function declarations, but request expanded to {declaration_count}; client tool_search reserves one for its dispatcher, so reduce active tools"
         )));
     }
     Ok(())
@@ -344,9 +377,15 @@ pub(crate) fn convert_to_gemini(
         ));
     }
 
-    let active_tools = collect_active_tools(body)?;
+    let all_active_tools = collect_active_tools(body)?;
+    let dispatches_loaded_tools = declares_client_tool_search(&all_active_tools);
+    let active_tools = if dispatches_loaded_tools {
+        collect_declared_tools(body)?
+    } else {
+        all_active_tools.clone()
+    };
     let hosted_search = extract_hosted_search(&active_tools, body, &model, is_gemini)?;
-    let (tools_chat, tool_names) = convert_tools(Some(&active_tools))?;
+    let (tools_chat, mut tool_names) = convert_tools(Some(&active_tools))?;
 
     let mut function_declarations = Vec::new();
     for tool in tools_chat {
@@ -364,6 +403,22 @@ pub(crate) fn convert_to_gemini(
                 "parameters": parameters,
             }));
         }
+    }
+    if function_declarations
+        .iter()
+        .any(|declaration| declaration["name"] == LOADED_TOOL_DISPATCHER)
+    {
+        return Err(GatewayError::BadRequest(format!(
+            "tool name {LOADED_TOOL_DISPATCHER} is reserved for Gemini tool search"
+        )));
+    }
+    if dispatches_loaded_tools {
+        function_declarations.push(loaded_tool_dispatcher_declaration());
+        // Keep every name a search returned resolvable for the dispatcher
+        // mapping, without declaring any of those tools again.
+        let (_, all_names) = convert_tools(Some(&all_active_tools))?;
+        tool_names = all_names;
+        tool_names.mark_loaded_tool_dispatcher();
     }
     validate_gemini_function_declaration_limit(&model, function_declarations.len())?;
 

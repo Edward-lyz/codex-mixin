@@ -44,6 +44,18 @@ pub(crate) fn current_tool_declarations(body: &Value) -> Result<&[Value], Gatewa
 }
 
 pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> {
+    collect_tools(body, true)
+}
+
+/// The client's declared tools without the results of its client-side
+/// tool_search. Gemini needs a declaration for every callable function, but
+/// adding a search result to the declaration list would change the cached
+/// prompt prefix; the stable dispatcher carries those calls instead.
+pub(crate) fn collect_declared_tools(body: &Value) -> Result<Value, GatewayError> {
+    collect_tools(body, false)
+}
+
+fn collect_tools(body: &Value, include_discovered: bool) -> Result<Value, GatewayError> {
     let input = body["input"]
         .as_array()
         .map(Vec::as_slice)
@@ -78,7 +90,7 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
             .rposition(|i| i["role"] == "user")
             .map_or(0, |i| i + 1)
     };
-    if search {
+    if search && include_discovered {
         for item in &input[start..] {
             if item["execution"] != "client" {
                 continue;

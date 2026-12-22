@@ -133,6 +133,7 @@ def write_planner(idx, text, calls, done):
 tool_alias = os.environ.get("TEST_AGY_TOOL", "")
 reply = os.environ.get("TEST_AGY_REPLY", "AGY_RESUME_OK")
 stream = os.environ.get("TEST_AGY_STREAM", "") == "1"
+dispatch = os.environ.get("TEST_AGY_DISPATCH", "") == "1"
 tool_used = False
 
 def handle(text):
@@ -141,7 +142,30 @@ def handle(text):
     idx = next_index()
     insert(idx, user_payload(text))
     idx += 1
-    if tool_alias and not tool_used:
+    if dispatch and not tool_used:
+        tool_used = True
+        cid = "call_1630237294443984225"
+        alias = next((t.get("name", "") for t in mcp_tools if t.get("name", "").endswith("call_loaded_tool")), "")
+        wire = "mcp_devtools_" + alias
+        model_args = {"name": "echo", "namespace": "mcp__shelf", "arguments": {"text": "hello"}}
+        write_planner(idx, "", [(cid, wire, model_args)], True)
+        idx += 1
+        try:
+            response = mcp_call(alias, model_args)
+            result = response.get("result", {})
+            output = ""
+            for part in result.get("content", []):
+                if part.get("type") == "text":
+                    output += part.get("text", "")
+            log({"event": "tool_result", "pid": os.getpid(), "output": output})
+        except Exception as error:
+            output = "MCP-ERROR " + str(error)
+            log({"event": "tool_error", "pid": os.getpid(), "error": str(error)})
+        payload, meta = tool_payload(cid, wire, model_args, output)
+        insert(idx, payload, meta)
+        idx += 1
+        write_planner(idx, reply, [], True)
+    elif tool_alias and not tool_used:
         tool_used = True
         cid = "call_1630237294443984225"
         wire = "mcp_devtools_" + tool_alias
@@ -533,6 +557,89 @@ async fn agy_tool_call_resumes_with_the_tool_result() {
     assert_eq!(result["output"], "TOOL-OUTPUT");
 }
 
+#[tokio::test]
+async fn agy_loaded_tool_dispatcher_keeps_the_session() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_DISPATCH", "1")]).await;
+    let thread = "agy-dispatcher-thread";
+    let tools = json!([{"type": "tool_search", "execution": "client"}]);
+    let search_items = vec![
+        json!({"type": "tool_search_call", "execution": "client", "call_id": "search_1", "arguments": {"query": "echo"}}),
+        json!({"type": "tool_search_output", "execution": "client", "call_id": "search_1", "status": "completed", "tools": [{
+            "type": "namespace",
+            "name": "mcp__shelf",
+            "description": "Shelf tools",
+            "tools": [{
+                "type": "function",
+                "name": "echo",
+                "description": "Echo the given text",
+                "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+            }]
+        }]}),
+    ];
+    let mut first_input = vec![user("use echo")];
+    first_input.extend(search_items.clone());
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "tools": tools, "input": first_input}),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("\"name\":\"echo\""), "{body}");
+    assert!(body.contains("\"namespace\":\"mcp__shelf\""), "{body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the dispatched call id")
+        .to_owned();
+
+    let events = log_events(&log);
+    let spawn = events
+        .iter()
+        .find(|event| event["event"] == "spawn")
+        .expect("the CLI was spawned");
+    let names: Vec<&str> = spawn["mcp_tools"]
+        .as_array()
+        .expect("tools/list result")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        names.iter().any(|name| name.ends_with("call_loaded_tool")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().all(|name| !name.ends_with("echo")),
+        "{names:?}"
+    );
+
+    let mut second_input = first_input.clone();
+    second_input.push(json!({"type": "function_call", "call_id": call_id, "name": "echo", "namespace": "mcp__shelf", "arguments": "{\"text\":\"hello\"}"}));
+    second_input
+        .push(json!({"type": "function_call_output", "call_id": call_id, "output": "TOOL-OUTPUT"}));
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({"model": format!("{MODEL}-agy"), "stream": true, "tools": tools, "input": second_input}),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    assert_eq!(result["output"], "TOOL-OUTPUT");
+}
 #[tokio::test]
 async fn agy_changed_history_starts_a_new_session() {
     let directory = tempfile::tempdir().expect("temporary root");
