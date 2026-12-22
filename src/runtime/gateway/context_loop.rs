@@ -41,6 +41,7 @@ const CLIENT_ACTION_TYPES: [&str; 7] = [
 #[derive(Clone)]
 pub(crate) struct ContextRun {
     engine: Arc<ContextEngine>,
+    lease: Arc<crate::context::engine::Lease>,
     session: String,
     codex_thread_id: Option<String>,
     window_tokens: u64,
@@ -56,7 +57,6 @@ pub(crate) struct ContextRun {
 /// internal feedback prompts stay isolated from `context.db`.
 pub(crate) struct FusionContextTurn {
     run: ContextRun,
-    lease: Arc<crate::context::engine::Lease>,
     pub(crate) view: TurnView,
     client_input_len: usize,
 }
@@ -70,11 +70,6 @@ impl FusionContextTurn {
         let Some(run) = ContextRun::prepare(executor, body, headers).await? else {
             return Ok(None);
         };
-        let lease = run
-            .engine
-            .acquire_lease(&run.session)
-            .await
-            .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
         // Fusion reuses the client input across drafts, unlike a single request.
         let view = context_input(
             &run.engine,
@@ -91,7 +86,6 @@ impl FusionContextTurn {
         };
         Ok(Some(Self {
             run,
-            lease: Arc::new(lease),
             view,
             client_input_len,
         }))
@@ -124,7 +118,7 @@ impl FusionContextTurn {
         };
         self.run
             .clone()
-            .stream_with_view(executor, plan, headers, view, self.lease.clone(), advisory)
+            .stream_with_view(executor, plan, headers, view, advisory)
             .await
     }
 
@@ -147,31 +141,35 @@ impl ContextRun {
         let Some(engine) = executor.context_engine() else {
             return Ok(None);
         };
-        let has_items = matches!(body.get("input"), Some(Value::Array(_)));
+        let items = body.get("input").and_then(Value::as_array);
         // A chained request may carry only the delta, so it still belongs to
         // the session even without an item array.
         let chained = body
             .get("previous_response_id")
             .is_some_and(Value::is_string);
-        if !has_items && !chained {
+        if items.is_none() && !chained {
             tracing::debug!("context engine skips a request whose input is not an item array");
             return Ok(None);
         }
         let enabled = engine.is_enabled();
-        let checkpoint = body
-            .get("input")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(checkpoint::is_checkpoint_item));
+        let checkpoint =
+            items.is_some_and(|items| items.iter().any(checkpoint::is_checkpoint_item));
         if !enabled && !checkpoint {
             // With the feature off the client keeps the existing request path,
             // but a session that already holds checkpoints stays readable.
             tracing::debug!("context engine skips a request while the feature is off");
             return Ok(None);
         }
+        let selecting = engine.selecting_session.read().await;
         let Some(session) = context_session(executor, headers, body)? else {
             tracing::debug!("context engine skips a request without a session identity");
             return Ok(None);
         };
+        let lease = engine
+            .acquire_lease(&session)
+            .await
+            .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
+        drop(selecting);
         let settings = engine.settings();
         let window_tokens = match settings.context_window_tokens {
             Some(window) => window,
@@ -197,6 +195,7 @@ impl ContextRun {
         };
         Ok(Some(Self {
             engine,
+            lease: Arc::new(lease),
             session,
             codex_thread_id,
             window_tokens,
@@ -212,11 +211,6 @@ impl ContextRun {
         mut plan: RequestPlan,
         headers: HeaderMap,
     ) -> Result<ResponseStream, GatewayError> {
-        let lease = self
-            .engine
-            .acquire_lease(&self.session)
-            .await
-            .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
         // Preserve the client's Lite declarations before consuming the input.
         // Fusion derives them later from each draft's original client input.
         if self.enabled
@@ -236,7 +230,7 @@ impl ContextRun {
             self.window_tokens,
         )
         .await?;
-        self.stream_with_view(executor, plan, headers, view, Arc::new(lease), None)
+        self.stream_with_view(executor, plan, headers, view, None)
             .await
     }
 
@@ -246,7 +240,6 @@ impl ContextRun {
         mut plan: RequestPlan,
         headers: HeaderMap,
         view: TurnView,
-        lease: Arc<crate::context::engine::Lease>,
         stage_advisory: Option<Vec<Value>>,
     ) -> Result<ResponseStream, GatewayError> {
         let provisional = stage_advisory.is_some();
@@ -254,9 +247,7 @@ impl ContextRun {
         if !self.enabled {
             let mut view = view;
             view.items.extend(appended);
-            return self
-                .stream_read_only(executor, plan, headers, view, lease)
-                .await;
+            return self.stream_read_only(executor, plan, headers, view).await;
         }
         tracing::info!(
             session = %crate::context::types::session_display_name(&self.session),
@@ -309,7 +300,7 @@ impl ContextRun {
         let window_tokens = self.window_tokens;
         let stream = async_stream::stream! {
             // The lease lives exactly as long as the client consumes this turn.
-            let _lease = lease;
+            let _lease = self.lease.clone();
             let mut base = Vec::new();
             let mut appended = appended;
             let mut revision = view.revision;
@@ -508,7 +499,6 @@ impl ContextRun {
         plan: RequestPlan,
         headers: HeaderMap,
         view: crate::context::TurnView,
-        lease: Arc<crate::context::engine::Lease>,
     ) -> Result<ResponseStream, GatewayError> {
         tracing::info!(
             session = %crate::context::types::session_display_name(&self.session),
@@ -519,7 +509,7 @@ impl ContextRun {
         read_plan.body = compose_read_only_body(read_plan.body, view.items);
         let (mut upstream, _) = executor.send_round(&mut read_plan, &headers).await?;
         Ok(async_stream::stream! {
-            let _lease = lease;
+            let _lease = self.lease;
             while let Some(chunk) = upstream.next().await {
                 yield chunk;
             }

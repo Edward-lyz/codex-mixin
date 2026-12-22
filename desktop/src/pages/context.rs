@@ -3,15 +3,14 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _,
 };
 use rust_i18n::t;
 use serde::Deserialize;
@@ -34,9 +33,6 @@ struct ContextConfig {
 struct ContextSettings {
     enabled: bool,
     guidance_only: bool,
-    max_tier: u64,
-    pressure_ratio: f64,
-    protected_messages: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -243,39 +239,6 @@ impl ContextPage {
         run_change(Change::new(t!("context.save_label"), args), cx);
     }
 
-    fn choice(
-        id: &'static str,
-        current: String,
-        options: Vec<(String, SharedString)>,
-        flag: &'static str,
-        disabled: bool,
-    ) -> AnyElement {
-        let label = options
-            .iter()
-            .find(|(value, _)| *value == current)
-            .map_or_else(
-                || SharedString::from(current.clone()),
-                |(_, label)| label.clone(),
-            );
-        Button::new(id)
-            .secondary()
-            .small()
-            .label(label)
-            .dropdown_caret(true)
-            .disabled(disabled)
-            .dropdown_menu(move |menu, _, _| {
-                options.iter().fold(menu, |menu, (value, label)| {
-                    let value = value.clone();
-                    menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(value == current)
-                            .on_click(move |_, _, cx| Self::set(flag, value.clone(), cx)),
-                    )
-                })
-            })
-            .into_any_element()
-    }
-
     fn render_settings(
         &self,
         settings: &ContextSettings,
@@ -301,61 +264,6 @@ impl ContextPage {
                     .checked(settings.guidance_only)
                     .disabled(off)
                     .on_change(|value, _, cx| Self::set("--guidance-only", value.to_string(), cx)),
-                cx,
-            ))
-            .child(row_divider(cx))
-            .child(setting_row(
-                t!("context.max_tier"),
-                Some(tr!("context.max_tier_detail")),
-                Self::choice(
-                    "context-tier",
-                    settings.max_tier.to_string(),
-                    (1..=3)
-                        .map(|tier| (tier.to_string(), tr!("context.tier", tier = tier)))
-                        .collect(),
-                    "--max-tier",
-                    off,
-                ),
-                cx,
-            ))
-            .child(row_divider(cx))
-            .child(setting_row(
-                t!("context.pressure"),
-                Some(tr!("context.pressure_detail")),
-                Self::choice(
-                    "context-pressure",
-                    format!("{:.2}", settings.pressure_ratio),
-                    ["0.60", "0.70", "0.75", "0.80", "0.90"]
-                        .into_iter()
-                        .map(|ratio| {
-                            (
-                                ratio.to_owned(),
-                                SharedString::from(format!(
-                                    "{:.0}%",
-                                    ratio.parse::<f64>().unwrap_or_default() * 100.0
-                                )),
-                            )
-                        })
-                        .collect(),
-                    "--pressure-ratio",
-                    off,
-                ),
-                cx,
-            ))
-            .child(row_divider(cx))
-            .child(setting_row(
-                t!("context.protected"),
-                Some(tr!("context.protected_detail")),
-                Self::choice(
-                    "context-protected",
-                    settings.protected_messages.to_string(),
-                    [1, 2, 3, 5, 8]
-                        .into_iter()
-                        .map(|count| (count.to_string(), tr!("context.messages", count = count)))
-                        .collect(),
-                    "--protected-messages",
-                    off,
-                ),
                 cx,
             ));
         section(t!("context.engine"), None, body, cx)

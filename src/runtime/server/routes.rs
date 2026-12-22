@@ -138,16 +138,31 @@ fn spawn_context_maintenance(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let engine = state.gateway.context_engine()?;
     Some(tokio::spawn(async move {
-        let mut delay = std::time::Duration::ZERO;
+        use std::time::Duration;
+        // Poll only SQLite page counters between full archive scans. Yield
+        // between bounded batches when catching up on an oversized archive.
+        const SIZE_CHECK: Duration = Duration::from_secs(5);
+        const FULL_SCAN: Duration = Duration::from_secs(300);
+        const CATCH_UP: Duration = Duration::from_millis(250);
+        let mut next_scan = tokio::time::Instant::now();
+        let mut delay = Duration::ZERO;
         loop {
             tokio::select! {
                 _ = stopped.changed() => break,
                 _ = tokio::time::sleep(delay) => {}
             }
             let engine = Arc::clone(&engine);
-            delay = std::time::Duration::from_secs(300);
-            match tokio::task::spawn_blocking(move || engine.maintain_archive()).await {
-                Ok(Ok(true)) => delay = std::time::Duration::from_secs(5),
+            let size_only = tokio::time::Instant::now() < next_scan;
+            if !size_only {
+                next_scan = tokio::time::Instant::now() + FULL_SCAN;
+            }
+            delay = SIZE_CHECK;
+            match tokio::task::spawn_blocking(move || engine.maintain_archive(size_only)).await {
+                Ok(Ok(true)) if size_only => delay = CATCH_UP,
+                Ok(Ok(true)) => {
+                    next_scan = tokio::time::Instant::now() + SIZE_CHECK;
+                    delay = CATCH_UP;
+                }
                 Ok(Ok(false)) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(

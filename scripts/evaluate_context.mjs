@@ -27,7 +27,6 @@ const chunkChars = Number(process.env.EVAL_CHUNK_CHARS ?? 1200);
 
 const COMMON_SETTINGS = [
   "--growth-threshold-tokens=8000",
-  "--protected-messages=2",
   "--protected-tokens=500",
   "--max-internal-rounds=4",
   "--context-window-tokens=" + (process.env.EVAL_WINDOW ?? "128000"),
@@ -36,8 +35,7 @@ const COMMON_SETTINGS = [
 const ARMS = [
   { id: "baseline", settings: ["--enabled=false"] },
   { id: "guidance", settings: ["--enabled=true", "--guidance-only=true"] },
-  { id: "t1", settings: ["--enabled=true", "--guidance-only=false", "--max-tier=1"] },
-  { id: "full", settings: ["--enabled=true", "--guidance-only=false", "--max-tier=3"] },
+  { id: "full", settings: ["--enabled=true", "--guidance-only=false"] },
 ];
 
 function environment(directory) {

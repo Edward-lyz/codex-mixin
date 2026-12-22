@@ -37,6 +37,8 @@ const MAX_SESSION_ANCHORS: usize = 256;
 
 pub struct ContextEngine {
     store: Mutex<Store>,
+    /// Bridge identity lookup to the OS lease without serializing unrelated turns.
+    pub(crate) selecting_session: tokio::sync::RwLock<()>,
     lease_directory: PathBuf,
     settings: crate::config::ContextSettings,
     /// Instructions text that owns a raw session key, keyed by that key along
@@ -78,6 +80,7 @@ impl ContextEngine {
         crate::platform::ensure_owner_only_dir(&lease_directory)?;
         Ok(Self {
             store: Mutex::new(store),
+            selecting_session: tokio::sync::RwLock::new(()),
             lease_directory,
             settings,
             anchors: Mutex::new(AnchorTable::default()),
@@ -513,7 +516,12 @@ impl ContextEngine {
 
     /// Cleanup shares the turn's OS lock, so an active or cancelling request
     /// keeps all content until its last database operation has finished.
-    pub(crate) fn maintain_archive(self: &std::sync::Arc<Self>) -> Result<bool> {
+    pub(crate) fn maintain_archive(self: &std::sync::Arc<Self>, size_only: bool) -> Result<bool> {
+        // Avoid scanning the entire body archive for migration on each eviction batch.
+        let pending = self.lock()?.reclaim_archive(self, size_only)?;
+        if pending || size_only {
+            return Ok(pending);
+        }
         let sessions = self
             .lock()?
             .maintenance_candidates(super::store::MAINTENANCE_BATCH_SIZE)?;
@@ -524,8 +532,7 @@ impl ContextEngine {
             };
             self.lock()?.maintain_session(&session)?;
         }
-        let more_pages = self.lock()?.reclaim_archive()?;
-        Ok(more_sessions || more_pages)
+        Ok(more_sessions)
     }
 
     /// CLI maintenance uses the same leased, bounded migration as the worker.
@@ -536,7 +543,7 @@ impl ContextEngine {
         );
         let mut pending = false;
         for _ in 0..batches {
-            pending = self.maintain_archive()?;
+            pending = self.maintain_archive(false)?;
             if !pending {
                 break;
             }

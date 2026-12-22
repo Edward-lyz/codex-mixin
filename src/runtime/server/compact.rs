@@ -172,6 +172,7 @@ async fn expand_archived_checkpoints(
     if !has_checkpoint {
         return Ok(body);
     }
+    let selecting = engine.selecting_session.read().await;
     let Some(session) =
         crate::gateway::explicit_context_session(state.gateway.as_ref(), headers, &body)?
     else {
@@ -181,6 +182,7 @@ async fn expand_archived_checkpoints(
         .acquire_lease(&session)
         .await
         .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
+    drop(selecting);
     let window_tokens = engine.settings().context_window_tokens.unwrap_or(0);
     let view = crate::gateway::context_input(
         &engine,
@@ -212,6 +214,7 @@ pub(super) async fn context_checkpoint(
         ContextBody::Consume(body) => body,
         ContextBody::Preserve(body) => body,
     };
+    let selecting = engine.selecting_session.read().await;
     let Some(session) =
         crate::gateway::explicit_context_session(state.gateway.as_ref(), headers, body)?
     else {
@@ -226,6 +229,7 @@ pub(super) async fn context_checkpoint(
         .acquire_lease(&session)
         .await
         .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
+    drop(selecting);
     let window_tokens = engine.settings().context_window_tokens.unwrap_or(0);
     let view =
         crate::gateway::context_input(&engine, &session, headers, request, window_tokens).await?;

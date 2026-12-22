@@ -145,12 +145,9 @@ function saveConfig() {
     context: {
       enabled: true,
       growth_threshold_tokens: 100,
-      pressure_ratio: 0.75,
       urgent_ratio: 0.95,
-      protected_messages: 1,
       protected_tokens: 1,
       max_internal_rounds: 10,
-      max_tier: 1,
       guidance_only: false,
       context_window_tokens: 128000,
     },

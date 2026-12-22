@@ -12,12 +12,9 @@ use crate::cli::args::{ContextCommand, ContextConfigCommand, ContextSessionsComm
 struct ContextUpdate {
     enabled: Option<bool>,
     growth_threshold_tokens: Option<u64>,
-    pressure_ratio: Option<f64>,
     urgent_ratio: Option<f64>,
-    protected_messages: Option<usize>,
     protected_tokens: Option<u64>,
     max_internal_rounds: Option<usize>,
-    max_tier: Option<u8>,
     guidance_only: Option<bool>,
     context_window_tokens: Option<String>,
 }
@@ -44,12 +41,9 @@ pub(in crate::cli) async fn run(command: ContextCommand) -> Result<()> {
             ContextConfigCommand::Set {
                 enabled,
                 growth_threshold_tokens,
-                pressure_ratio,
                 urgent_ratio,
-                protected_messages,
                 protected_tokens,
                 max_internal_rounds,
-                max_tier,
                 guidance_only,
                 context_window_tokens,
                 json: json_output,
@@ -58,12 +52,9 @@ pub(in crate::cli) async fn run(command: ContextCommand) -> Result<()> {
                     ContextUpdate {
                         enabled,
                         growth_threshold_tokens,
-                        pressure_ratio,
                         urgent_ratio,
-                        protected_messages,
                         protected_tokens,
                         max_internal_rounds,
-                        max_tier,
                         guidance_only,
                         context_window_tokens,
                     },
@@ -180,23 +171,14 @@ fn apply_update(settings: &mut ContextSettings, update: ContextUpdate) -> Result
     if let Some(value) = update.growth_threshold_tokens {
         settings.growth_threshold_tokens = value;
     }
-    if let Some(value) = update.pressure_ratio {
-        settings.pressure_ratio = value;
-    }
     if let Some(value) = update.urgent_ratio {
         settings.urgent_ratio = value;
-    }
-    if let Some(value) = update.protected_messages {
-        settings.protected_messages = value;
     }
     if let Some(value) = update.protected_tokens {
         settings.protected_tokens = value;
     }
     if let Some(value) = update.max_internal_rounds {
         settings.max_internal_rounds = value;
-    }
-    if let Some(value) = update.max_tier {
-        settings.max_tier = value;
     }
     if let Some(value) = update.guidance_only {
         settings.guidance_only = value;

@@ -29,28 +29,31 @@ macOS、Windows 和 Web 设置页只提供启用开关和统计，不展示压�
 引擎统一使用下表默认值（100000 tokens 增长门槛，最近 10000 tokens 保持原文）。
 需要调整时使用下方 CLI 参数；上下文窗口默认跟随模型（`context_window_tokens: null`）。
 
-可调项（默认值见 `src/config/context.rs`）：
+最高压缩层级固定为第 3 层，压力提示阈值为 75%，最近 3 条消息受保护。旧配置中的这三项不再生效。
+
+可调项（默认值见 `src/infra/config/context.rs`）：
 
 | 配置 | 含义 | 默认 |
 | --- | --- | --- |
 | `enabled` | 总开关 | `false` |
 | `context_window_tokens` | 显式视图窗口；未设置时解析具体模型元数据，缺项时用网关默认值 | 自动 |
 | `growth_threshold_tokens` | T1 待压缩量门槛；同时用于推导增长间隔 | 100000 |
-| `pressure_ratio` / `urgent_ratio` | 提示与强提示的窗口占比 | 0.75 / 0.95 |
-| `protected_messages` | 最近保留的消息条数 | 3 |
+| `urgent_ratio` | 强提示的窗口占比，须高于 0.75 | 0.95 |
 | `protected_tokens` | 最近保留的 token 数 | 10000 |
 | `max_internal_rounds` | 单次用户请求内的内部工具轮次上限 | 10 |
-| `max_tier` | 允许产生的最高压缩层级（1-3），用于消融实验 | 3 |
 | `guidance_only` | 只注入压缩指引、不注入压缩工具（仅消融实验） | `false` |
 
 CLI 保存实际改动后自动重启正在运行的网关一次，例如
 `codex-mixin context config set --growth-threshold-tokens 40000`。
 未改动的设置不重启；已停止的网关保持停止。保存成功但重启失败时，CLI 返回非零退出码，
 `--json-errors` 的错误标记 `committed: true` 与 `stage: "context gateway restart"`，设置不会回滚。
-窗口参数接受 `none`（清除）与正整数（0 报错）。消融实验用
-`--enabled false`、`--guidance-only true`、`--max-tier 1` 和默认配置四组区分
-原有流程、仅指引、仅 T1 与完整三级压缩；`max_tier` 超限时压缩失败并返回
-`compression tier N exceeds the configured max_tier M`。
+窗口参数接受 `none`（清除）与正整数（0 报错）。
+
+## 归档容量
+
+网关启动及运行期间会维护当前配置目录中的 `context.db`，也遵循 `CODEX_MIXIN_CONTEXT_DB` 覆盖。迁移目录后只维护当前数据库。关闭压缩引擎仍会维护已有归档。
+
+主库超过 500 MB（500,000,000 字节）时，先利用空闲页，再按最后更新时间从旧到新整组删除空闲会话及其消息、摘要、响应和统计。正在使用的会话跳过，后续重试。后台分批回收，写入期间可短暂超限，SQLite 的 WAL、SHM 临时文件另计。已清理会话的 checkpoint 无法再展开；需要长期保存的原文请提前导出。`context maintain` 使用相同策略。
 
 ## 模型侧接口
 
@@ -236,17 +239,16 @@ codex-mixin context stats --json
 
 ## 消融评估
 
-`scripts/evaluate_context.mjs` 用真实 Provider 跑四组对照，每组独立配置、独立归档库、
+`scripts/evaluate_context.mjs` 用真实 Provider 跑三组对照，每组独立配置、独立归档库、
 独立网关进程，任务集相同：
 
 | 组 | 配置 | 作用 |
 | --- | --- | --- |
 | baseline | `context enabled=false` | 原有流程，不注入任何指导 |
 | guidance | `enabled=true, guidance_only=true` | 只有压缩指导，不注入内部工具（也不建议压缩） |
-| t1 | `enabled=true, guidance_only=false, max_tier=1` | 只允许一级压缩 |
-| full | `enabled=true, guidance_only=false, max_tier=3` | 完整 T1→T2→T3 |
+| full | `enabled=true, guidance_only=false` | 完整 T1→T2→T3 |
 
-公共配置固定为 `--growth-threshold-tokens=8000 --protected-messages=2
+公共配置固定为 `--growth-threshold-tokens=8000
 --protected-tokens=500 --max-internal-rounds=4 --context-window-tokens=<EVAL_WINDOW>`。
 
 ```bash
@@ -262,7 +264,7 @@ EVAL_TASKS=3 EVAL_ROUNDS=2 EVAL_CHUNKS=48 EVAL_WINDOW=16000 \
 每类都要模型只回埋进去的那个事实，用于判断关键事实是否被压掉。
 
 以下是本次算法对齐前的历史运行，未用新实现重跑，不作为本次修复的质量证明。
-本机一次真实运行（模型 `DeepSeek-V4.1-Flash-baidu-oneapi`，窗口 16000，三类任务各 48 段
+以下历史结果来自仍支持独立 T1 对照组的旧版（模型 `DeepSeek-V4.1-Flash-baidu-oneapi`，窗口 16000，三类任务各 48 段
 2000 字符日志 + 2 轮填充）：
 
 | 组 | 关键事实命中 | 输入 token | 缓存 token | 输出 token | 首 token (ms) | 压缩次数 | 节省 token |
@@ -284,7 +286,7 @@ EVAL_TASKS=3 EVAL_ROUNDS=2 EVAL_CHUNKS=48 EVAL_WINDOW=16000 \
 ## 范围
 
 本版本提供内核、存储、网关回路、链式请求、压缩接管、CLI 统计、Web 控制面板的
-「上下文」页，以及 macOS 控制台与 Windows 独立窗口的「上下文」设置区；四组消融
+「上下文」页，以及 macOS 控制台与 Windows 独立窗口的「上下文」设置区；三组消融
 实验脚本见 `scripts/evaluate_context.mjs`，跑法与结果见上文「消融评估」。
 
 ## 工具调用边界校验

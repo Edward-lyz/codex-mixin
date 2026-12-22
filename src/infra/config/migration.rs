@@ -57,6 +57,17 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         let dropped_pi_providers = drop_pi_plugin_providers(&mut document);
         let legacy_fusion_ids = legacy_fusion_profile_ids(&document);
         let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
+        // Retired controls remain readable in old backups and status JSON.
+        // A formerly valid urgent threshold may fall below the fixed pressure ratio.
+        let context = &mut parsed.context;
+        if context.pressure_ratio < context.urgent_ratio
+            && context.urgent_ratio <= super::DEFAULT_PRESSURE_RATIO
+        {
+            context.urgent_ratio = super::DEFAULT_URGENT_RATIO;
+        }
+        context.pressure_ratio = super::DEFAULT_PRESSURE_RATIO;
+        context.protected_messages = super::DEFAULT_PROTECTED_MESSAGES;
+        context.max_tier = super::DEFAULT_MAX_TIER;
         // The file keeps its version until the next explicit write, which
         // upgrades it to the current one under the configuration lock.
         parsed.config_version = CONFIG_VERSION;

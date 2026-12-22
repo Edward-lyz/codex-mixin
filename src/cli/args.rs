@@ -1251,11 +1251,11 @@ pub(super) enum AgentCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ContextCommand {
-    /// Losslessly compress stored bodies and checkpoint WAL; preserve all history.
+    /// Reclaim archive space, evicting oldest idle sessions above 500 MB.
     Maintain {
         #[arg(long, default_value_t = 1)]
         batches: usize,
-        /// Explicitly compact the database after taking a consistent backup.
+        /// Run a full VACUUM after the maintenance batches.
         #[arg(long)]
         compact: bool,
         #[arg(long)]
@@ -1318,18 +1318,11 @@ pub(super) enum ContextConfigCommand {
         #[arg(long)]
         growth_threshold_tokens: Option<u64>,
         #[arg(long)]
-        pressure_ratio: Option<f64>,
-        #[arg(long)]
         urgent_ratio: Option<f64>,
-        #[arg(long)]
-        protected_messages: Option<usize>,
         #[arg(long)]
         protected_tokens: Option<u64>,
         #[arg(long)]
         max_internal_rounds: Option<usize>,
-        /// Highest compression tier the engine may produce (1-3).
-        #[arg(long)]
-        max_tier: Option<u8>,
         /// Inject the compression guidance without the compression tools.
         #[arg(long)]
         guidance_only: Option<bool>,

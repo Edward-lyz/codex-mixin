@@ -107,8 +107,6 @@ pub(super) enum PanelAction {
         #[serde(default)]
         growth_threshold_tokens: Option<u64>,
         #[serde(default)]
-        protected_messages: Option<usize>,
-        #[serde(default)]
         max_internal_rounds: Option<usize>,
         #[serde(default)]
         context_window_tokens: Option<String>,
@@ -604,7 +602,6 @@ impl PanelAction {
             Self::ContextConfigure {
                 enabled,
                 growth_threshold_tokens,
-                protected_messages,
                 max_internal_rounds,
                 context_window_tokens,
             } => {
@@ -615,12 +612,6 @@ impl PanelAction {
                         return Err("growth threshold tokens must be positive".to_owned());
                     }
                     invocation.push(format!("--growth-threshold-tokens={tokens}"));
-                }
-                if let Some(messages) = protected_messages {
-                    if *messages == 0 {
-                        return Err("protected messages must be positive".to_owned());
-                    }
-                    invocation.push(format!("--protected-messages={messages}"));
                 }
                 if let Some(rounds) = max_internal_rounds {
                     if !(1..=10).contains(rounds) {

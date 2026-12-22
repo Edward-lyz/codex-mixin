@@ -22,6 +22,8 @@ const HASHED_FINGERPRINT_VERSION: i64 = 2;
 const SEMANTIC_FINGERPRINT_VERSION: i64 = 3;
 /// The archive worker limits each pass to this many sessions.
 pub(crate) const MAINTENANCE_BATCH_SIZE: usize = 8;
+// Decimal MB, measured in SQLite pages (including committed WAL changes).
+const ARCHIVE_LIMIT_BYTES: i64 = 500_000_000;
 const BODY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 type StoredBody = (SqlValue, i64, i64, Option<Vec<u8>>);
 type StoredResponseAnchor = (StoredBody, Option<i64>, Option<i64>, Option<String>);
@@ -255,6 +257,17 @@ impl Store {
         self.connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .context("set context busy timeout")?;
+        // WAL initializes the file header. Set the pointer-map mode first so a
+        // new archive can shrink incrementally without an initial full VACUUM.
+        if self
+            .connection
+            .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))?
+            == 0
+        {
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .context("set context auto vacuum mode")?;
+        }
         self.connection
             .pragma_update(None, "journal_mode", "WAL")
             .context("set context journal mode")?;
@@ -281,11 +294,6 @@ impl Store {
                 |row| row.get(0),
             )
             .context("inspect context schema")?;
-        if fresh {
-            self.connection
-                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
-                .context("set context auto vacuum mode")?;
-        }
         self.connection
             .execute_batch(SCHEMA)
             .context("create context schema")?;
@@ -751,7 +759,91 @@ impl Store {
         truncated.context("truncate checkpointed context WAL")
     }
 
-    pub(crate) fn reclaim_archive(&self) -> Result<bool> {
+    pub(crate) fn reclaim_archive(
+        &mut self,
+        engine: &std::sync::Arc<super::ContextEngine>,
+        size_only: bool,
+    ) -> Result<bool> {
+        let page_size: i64 = self
+            .connection
+            .pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let limit = ARCHIVE_LIMIT_BYTES / page_size;
+        let pages: i64 = self
+            .connection
+            .pragma_query_value(None, "page_count", |r| r.get(0))?;
+        if size_only && pages <= limit {
+            return Ok(false);
+        }
+        let mut evicted = 0;
+        if pages > limit {
+            // Request preparation can read this store before it knows which
+            // session to lease. Never wait on a reader under the store mutex.
+            let Ok(_guard) = engine.selecting_session.try_write() else {
+                return Ok(!size_only);
+            };
+            // Serialize selection with other maintenance processes. Never wait for
+            // a turn while holding the writer lock, or evict it mid-request.
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut leases = Vec::new();
+            {
+                let mut candidates = tx.prepare(
+                    "SELECT session_key FROM sessions AS s
+                     WHERE NOT EXISTS (SELECT 1 FROM leases AS l
+                         WHERE l.session_key = s.session_key AND l.expires_at > ?1)
+                     ORDER BY updated_at, session_key",
+                )?;
+                let mut rows = candidates.query([unix_now()])?;
+                let mut victims = Vec::new();
+                while victims.len() < MAINTENANCE_BATCH_SIZE
+                    && let Some(row) = rows.next()?
+                {
+                    let key: String = row.get(0)?;
+                    if let Some(lease) = engine.try_acquire_lease(&key)? {
+                        leases.push(lease);
+                        victims.push(key);
+                    }
+                }
+                drop(rows);
+                for key in victims {
+                    // Free pages are reusable. Stop before deleting another session
+                    // if incremental vacuum alone can meet the budget.
+                    let live: i64 = tx.query_row(
+                        "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+                        [], |row| row.get(0),
+                    )?;
+                    if live <= limit {
+                        break;
+                    }
+                    // Legacy schemas have no cascading foreign keys.
+                    for table in [
+                        "sessions",
+                        "messages",
+                        "responses",
+                        "history",
+                        "history_anchor_rebases",
+                        "blocks",
+                        "segments",
+                        "inherited_checkpoints",
+                        "nudge_state",
+                        "turns",
+                        "leases",
+                    ] {
+                        tx.execute(
+                            &format!("DELETE FROM {table} WHERE session_key = ?1"),
+                            [&key],
+                        )?;
+                    }
+                    evicted += 1;
+                }
+            }
+            tx.commit()?;
+            drop(leases);
+            if evicted > 0 {
+                tracing::info!(evicted, "removed oldest idle context sessions");
+            }
+        }
         // This pragma yields one row per page; stopping after the first row
         // would return only one page even when a larger batch was requested.
         {
@@ -771,7 +863,19 @@ impl Store {
         let auto_vacuum: i64 = self
             .connection
             .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-        Ok(auto_vacuum == 2 && free_pages > 0)
+        let remaining: i64 = self
+            .connection
+            .pragma_query_value(None, "page_count", |r| r.get(0))?;
+        if remaining > limit && remaining - free_pages <= limit && auto_vacuum == 0 {
+            // Older archives need one rebuild to enable incremental reclamation.
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            self.compact()?;
+            return Ok(true);
+        }
+        // If only leased sessions remain, skip fast retries until the next poll.
+        Ok((remaining > limit && (!size_only || evicted > 0))
+            || (auto_vacuum == 2 && free_pages > 0))
     }
 
     /// Context databases written before response mapping existed lack the

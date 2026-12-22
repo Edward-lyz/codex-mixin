@@ -1187,30 +1187,9 @@ context.load_more:
 context.loading_sessions:
   en: "Loading sessions…"
   zh-CN: "正在加载会话…"
-context.max_tier:
-  en: "Highest tier"
-  zh-CN: "最高压缩层级"
-context.max_tier_detail:
-  en: "Higher tiers merge more history into shorter summaries."
-  zh-CN: "层级越高，合并的历史越多、摘要越短。"
-context.messages:
-  en: "%{count} messages"
-  zh-CN: "%{count} 条消息"
 context.no_sessions:
   en: "No sessions yet"
   zh-CN: "暂无会话"
-context.pressure:
-  en: "Compression threshold"
-  zh-CN: "压缩阈值"
-context.pressure_detail:
-  en: "Share of the context window that triggers compression."
-  zh-CN: "上下文窗口占用达到该比例时开始压缩。"
-context.protected:
-  en: "Protected messages"
-  zh-CN: "保护最近消息"
-context.protected_detail:
-  en: "The newest messages always stay uncompressed."
-  zh-CN: "最新的消息始终保持原文。"
 context.retry_sessions:
   en: "Retry loading sessions"
   zh-CN: "重试加载会话"
@@ -1235,9 +1214,6 @@ context.subtitle:
 context.summary_failed:
   en: "Cannot read context summary"
   zh-CN: "读取上下文汇总失败"
-context.tier:
-  en: "Tier %{tier}"
-  zh-CN: "第 %{tier} 层"
 routing.add_fallback:
   en: "Add Fallback"
   zh-CN: "添加备用模型"

@@ -95,19 +95,16 @@ Mixin 使用自己的 Rust 连续 segment 模型、SQLite 归档、保护校验�
 
 ## 配置参数
 
-JSON 使用下划线字段名，CLI 使用连字符参数名。下表给出当前默认值和校验边界。
+压缩最高到第 3 层，窗口压力提示阈值固定为 75%，最近 3 条消息受保护。下表列出仍可调整的设置。
 
 | JSON 字段 | CLI 参数 | 默认值 | 含义与边界 |
 | --- | --- | --- | --- |
 | `enabled` | `--enabled` | `false` | 是否开启新的上下文管理 |
 | `context_window_tokens` | `--context-window-tokens` | 自动 | 正整数；未设置时取具体模型元数据，缺项使用网关默认值；传 `none` 清除覆盖 |
 | `growth_threshold_tokens` | `--growth-threshold-tokens` | `100000` | 正整数；增长提示与各层积压门槛的基础值，不是硬性压缩间隔 |
-| `pressure_ratio` | `--pressure-ratio` | `0.75` | `(0,1]`，且必须小于 urgent；窗口压力提示阈值 |
-| `urgent_ratio` | `--urgent-ratio` | `0.95` | `(0,1]`；紧急提示阈值，不是强制截断或保证不溢出的开关 |
-| `protected_messages` | `--protected-messages` | `3` | 正整数；最近消息保护数量 |
+| `urgent_ratio` | `--urgent-ratio` | `0.95` | `(0.75,1]`；紧急提示阈值 |
 | `protected_tokens` | `--protected-tokens` | `10000` | 正整数；最近 token 保护预算，与其他保护规则共同生效 |
 | `max_internal_rounds` | `--max-internal-rounds` | `10` | `1–10`；一次用户请求内的内部轮次上限 |
-| `max_tier` | `--max-tier` | `3` | `1–3`；允许新产生的最高压缩层级，主要用于消融实验 |
 | `guidance_only` | `--guidance-only` | `false` | 仅注入指引、不注入内部工具；用于消融实验，不是正常压缩模式 |
 
 一般先保持默认值，观察自己的长任务，再调整增长门槛。下面是调整示例，不是经过性能验证的推荐配置：
@@ -188,7 +185,7 @@ codex-mixin context export --session '<session-id>' --out context-export.json
 codex-mixin context config set --enabled false
 ```
 
-已有 checkpoint 仍可在归档存在时展开；该只读路径不注入工具与指引，只跑一轮。关闭不会删除归档，也不会把旧 checkpoint 自动变成独立可携带的完整历史。
+已有 checkpoint 仍可在归档存在时展开；该只读路径不注入工具与指引，只跑一轮。关闭引擎后，网关仍维护已有的 `context.db`。主库超过 500 MB 时，按最后更新时间从旧到新分批清理空闲会话，跳过正在使用的会话。清理后，对应的 checkpoint 无法恢复原文。
 
 | 现象 | 检查方向 |
 | --- | --- |
@@ -196,7 +193,6 @@ codex-mixin context config set --enabled false
 | 有会话，压缩次数仍为 0 | 检查积压与保护范围、模型是否调用工具，以及是否误开 `guidance_only` |
 | `compression would split tool call ... from its output` | 模型选中的范围只包含调用或结果的一端，需要完整覆盖整对 |
 | `context revision changed from N to M` | 视图已改变，需要重新读取状态再操作 |
-| `compression tier N exceeds the configured max_tier M` | 当前请求的目标层级超出配置限制 |
 | 保存命令失败但提示 `committed: true` | 设置已保存，网关重启失败；检查服务状态，不要认为配置已回滚 |
 | checkpoint 无法恢复 | 检查会话、归档与密钥是否匹配，数据库是否被回滚；不要用删除归档解决 |
 | 内部回路结束但没有回答 | 可能达到轮次上限或重复失败退出；查看状态后继续任务，不把空输出视为完成 |
