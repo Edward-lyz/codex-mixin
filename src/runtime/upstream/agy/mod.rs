@@ -84,7 +84,9 @@ impl UpstreamAccess {
                 "Install Antigravity CLI (agy) to use the personal provider".to_owned(),
             )
         })?;
-        let login = auth::agy::personal_token(definition).await?.cli_login()?;
+        let token = auth::agy::personal_token(definition).await?;
+        let login_expiry = token.expiry();
+        let login = token.cli_login()?;
         let normalized = fingerprint::normalize(&request).map_err(|error| {
             GatewayError::BadRequest(format!(
                 "the personal Antigravity CLI cannot represent this request: {error}"
@@ -98,6 +100,10 @@ impl UpstreamAccess {
             Some(key) => self.agy.take(key).await,
             None => None,
         };
+        // The CLI reads its login document once at startup. A refreshed
+        // token cannot reach a process started with the previous one, so
+        // rebuild the session rather than let its token lapse mid-turn.
+        let reused = reused.filter(|session| session.started_with_login_expiry(login_expiry));
         let (mut session, plan) = match reused.and_then(|session| {
             let plan = sessions::plan(&session, &normalized.pieces, fingerprint);
             plan.map(|plan| (session, plan))
@@ -109,6 +115,7 @@ impl UpstreamAccess {
                     provider,
                     &program,
                     &login,
+                    login_expiry,
                     &normalized,
                     &model_arg,
                     effort_arg,

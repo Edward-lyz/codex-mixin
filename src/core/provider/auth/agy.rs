@@ -23,7 +23,11 @@ const AGY_OAUTH_CLIENT_SECRET_XOR: &[u8] = &[
     16, 30, 100, 47, 4, 31, 104, 38, 106, 45, 24, 29, 58,
 ];
 const AGY_OAUTH_XOR_KEY: u8 = 0x5c;
-const TOKEN_REFRESH_MARGIN_SECONDS: u64 = 180;
+// The AGY CLI treats an access token it cannot refresh as expired about five
+// minutes before its actual expiry (seen in 1.6.2 logs at ~4m46s left). Give
+// the refresh this side performs enough headroom that the CLI never starts a
+// turn inside that window with an access-only login.
+const TOKEN_REFRESH_MARGIN_SECONDS: u64 = 600;
 const AGY_VERSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 type AgyVersionCache = Option<(Option<String>, Instant)>;
 static AGY_VERSION_CACHE: LazyLock<Mutex<AgyVersionCache>> = LazyLock::new(|| Mutex::new(None));
@@ -87,9 +91,17 @@ pub(crate) struct PersonalToken {
 }
 
 impl PersonalToken {
+    pub(crate) fn expiry(&self) -> chrono::DateTime<chrono::Utc> {
+        self.expiry
+    }
+
     pub(crate) fn cli_login(&self) -> anyhow::Result<Vec<u8>> {
+        // The CLI rejects a token this close to expiry before it can refresh
+        // it, so the handoff must use the same window as the refresh margin.
         ensure!(
-            self.expiry > chrono::Utc::now() + chrono::TimeDelta::seconds(60),
+            self.expiry
+                > chrono::Utc::now()
+                    + chrono::TimeDelta::seconds(TOKEN_REFRESH_MARGIN_SECONDS as i64),
             "AGY access token expires too soon to start a conversation"
         );
         // The CLI gets the selected account's access token. Refresh tokens

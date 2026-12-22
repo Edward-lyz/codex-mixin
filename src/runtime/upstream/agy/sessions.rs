@@ -150,6 +150,9 @@ pub(super) struct Session {
     database: PathBuf,
     model_family: String,
     fingerprint: u64,
+    /// Expiry of the access-token document the CLI was started with. The CLI
+    /// reads that document once at startup and never sees a later refresh.
+    login_expiry: chrono::DateTime<chrono::Utc>,
     accepted: Vec<Piece>,
     next_step: usize,
     last_used: Instant,
@@ -167,6 +170,10 @@ impl Drop for Session {
 }
 
 impl Session {
+    pub(super) fn started_with_login_expiry(&self, expiry: chrono::DateTime<chrono::Utc>) -> bool {
+        self.login_expiry == expiry
+    }
+
     pub(super) fn accept(&mut self, pieces: &[Piece]) {
         self.accepted = pieces.to_vec();
     }
@@ -212,19 +219,35 @@ pub(super) async fn continue_session(
 /// Decide how a live session continues, or None when its history no longer
 /// matches the client's request and a fresh session is needed.
 pub(super) fn plan(session: &Session, pieces: &[Piece], fingerprint: u64) -> Option<Plan> {
-    if session.fingerprint != fingerprint || pieces.len() < session.accepted.len() {
-        return None;
+    let plan = plan_inner(session, pieces, fingerprint);
+    if let Err(reason) = &plan {
+        tracing::debug!(
+            reason = *reason,
+            accepted_pieces = session.accepted.len(),
+            pieces = pieces.len(),
+            "AGY session cannot continue"
+        );
     }
-    if !pieces[..session.accepted.len()]
+    plan.ok()
+}
+
+fn plan_inner(session: &Session, pieces: &[Piece], fingerprint: u64) -> Result<Plan, &'static str> {
+    if session.fingerprint != fingerprint {
+        return Err("fingerprint_changed");
+    }
+    if pieces.len() < session.accepted.len() {
+        return Err("history_shorter");
+    }
+    if pieces[..session.accepted.len()]
         .iter()
         .zip(&session.accepted)
-        .all(|(left, right)| left.same(right))
+        .any(|(left, right)| !left.same(right))
     {
-        return None;
+        return Err("prefix_mismatch");
     }
     let tail = &pieces[session.accepted.len()..];
     if tail.is_empty() {
-        return None;
+        return Err("empty_tail");
     }
     let pending = session.desk.pending();
     let results: Vec<&Piece> = tail
@@ -235,39 +258,45 @@ pub(super) fn plan(session: &Session, pieces: &[Piece], fingerprint: u64) -> Opt
         if results.len() != pending.len()
             || tail.iter().any(|piece| matches!(piece, Piece::User { .. }))
         {
-            return None;
+            return Err("pending_results_mismatch");
         }
         let mut out = Vec::with_capacity(pending.len());
         for id in &pending {
-            let output = tail.iter().find_map(|piece| match piece {
-                Piece::ToolResult {
-                    id: result_id,
-                    output,
-                    media,
-                } if result_id == id => Some(output),
-                _ => None,
-            })?;
-            let media = tail.iter().find_map(|piece| match piece {
-                Piece::ToolResult {
-                    id: result_id,
-                    media,
-                    ..
-                } if result_id == id => Some(media),
-                _ => None,
-            })?;
+            let output = tail
+                .iter()
+                .find_map(|piece| match piece {
+                    Piece::ToolResult {
+                        id: result_id,
+                        output,
+                        media,
+                    } if result_id == id => Some(output),
+                    _ => None,
+                })
+                .ok_or("pending_result_missing")?;
+            let media = tail
+                .iter()
+                .find_map(|piece| match piece {
+                    Piece::ToolResult {
+                        id: result_id,
+                        media,
+                        ..
+                    } if result_id == id => Some(media),
+                    _ => None,
+                })
+                .ok_or("pending_media_missing")?;
             out.push((id.clone(), mcp_result(output, media)));
         }
-        return Some(Plan::Resume(out));
+        return Ok(Plan::Resume(out));
     }
     if !results.is_empty()
         || tail
             .iter()
             .any(|piece| matches!(piece, Piece::Planner { .. }))
     {
-        return None;
+        return Err("tail_has_tool_results_or_planner");
     }
     if !matches!(tail.last(), Some(Piece::User { .. })) {
-        return None;
+        return Err("tail_not_user");
     }
     let mut texts = Vec::new();
     for piece in tail {
@@ -276,7 +305,10 @@ pub(super) fn plan(session: &Session, pieces: &[Piece], fingerprint: u64) -> Opt
         }
     }
     let text = texts.join("\n\n");
-    (!text.trim().is_empty()).then_some(Plan::Submit(text))
+    if text.trim().is_empty() {
+        return Err("empty_user_text");
+    }
+    Ok(Plan::Submit(text))
 }
 
 /// The history and latest user input of a fresh session.
@@ -302,6 +334,7 @@ pub(super) async fn spawn(
     provider: &ProviderRuntime,
     program: &Path,
     login: &[u8],
+    login_expiry: chrono::DateTime<chrono::Utc>,
     normalized: &Normalized,
     model: &str,
     effort: Option<&str>,
@@ -392,6 +425,7 @@ pub(super) async fn spawn(
         database: prepared.database,
         model_family,
         fingerprint,
+        login_expiry,
         accepted: normalized.pieces.clone(),
         next_step: prepared.steps,
         last_used: Instant::now(),
