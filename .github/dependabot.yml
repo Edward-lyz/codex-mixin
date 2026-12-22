@@ -1,0 +1,30 @@
+version: 2
+updates:
+  # Keep routine upgrades monthly. Security updates are grouped by repository settings.
+  - package-ecosystem: cargo
+    directories: ["/", "/desktop"]
+    schedule:
+      interval: monthly
+    # Leave room for individual major releases alongside the routine batch.
+    open-pull-requests-limit: 3
+    groups:
+      rust-routine:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      actions-routine:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: monthly
+    # Only one base image is tracked.
+    open-pull-requests-limit: 1
