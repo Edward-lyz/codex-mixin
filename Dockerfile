@@ -1,7 +1,7 @@
 # Runtime image built from the static musl release binaries.
 # Build context must contain the extracted binaries as
 # dist/docker/{amd64,arm64}/codex-mixin (see the release workflow).
-FROM alpine:3.22
+FROM alpine:3.25
 ARG TARGETARCH
 RUN apk add --no-cache ca-certificates tzdata tini \
     && adduser -D -h /data codex
