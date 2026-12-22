@@ -20,6 +20,8 @@ mod schemas;
 mod startup;
 mod zed;
 
+pub use registry::spec;
+
 const PROVIDER: &str = "codex-mixin";
 const FREEHAND_HOME_ENV: &str = "FREEHAND_HOME";
 const AGY_CUSTOM_MODELS: &str = "/customModelsConfig/customModels";
@@ -467,10 +469,22 @@ fn config_home() -> anyhow::Result<PathBuf> {
     home_path("XDG_CONFIG_HOME", ".config")
 }
 
-fn pi_models(models: &[FrameworkModel], base: &str) -> Value {
+fn pi_models(models: &[FrameworkModel], route_base: Option<&str>) -> Value {
     let entries: Vec<_> = models
         .iter()
         .map(|m| {
+            let mut model = json!({
+                "id": m.id,
+                "name": m.name,
+                "input": if m.supports_image { vec!["text", "image"] } else { vec!["text"] },
+                "contextWindow": m.context_window,
+                "maxTokens": m.max_tokens,
+                "reasoning": !m.efforts.is_empty(),
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+            });
+            let Some(base) = route_base else {
+                return model;
+            };
             let api = match m.protocol {
                 crate::provider::ProviderProtocol::OpenAiChat => "openai-completions",
                 crate::provider::ProviderProtocol::OpenAiResponses => "openai-responses",
@@ -482,22 +496,9 @@ fn pi_models(models: &[FrameworkModel], base: &str) -> Value {
             } else {
                 base
             };
-            let input = if m.supports_image {
-                vec!["text", "image"]
-            } else {
-                vec!["text"]
-            };
-            json!({
-                "id": m.id,
-                "name": m.name,
-                "api": api,
-                "baseUrl": base_url,
-                "input": input,
-                "contextWindow": m.context_window,
-                "maxTokens": m.max_tokens,
-                "reasoning": !m.efforts.is_empty(),
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
-            })
+            model["api"] = json!(api);
+            model["baseUrl"] = json!(base_url);
+            model
         })
         .collect();
     json!(entries)

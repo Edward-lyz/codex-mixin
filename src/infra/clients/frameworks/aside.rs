@@ -97,7 +97,7 @@ fn install_at(
                 fields: vec![(
                     vec!["providers".into(), PROVIDER.into()],
                     json!({"baseUrl":format!("{}/v1",binding.0),"api":"openai-completions",
-                "apiKey":binding.1,"models":super::pi_models(models,&format!("{}/v1",binding.0))}),
+                "apiKey":binding.1,"models":super::pi_models(models,Some(&format!("{}/v1",binding.0)))}),
                 )],
                 remove_fields: Vec::new(),
             },

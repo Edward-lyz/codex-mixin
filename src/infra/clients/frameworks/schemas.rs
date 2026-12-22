@@ -122,7 +122,7 @@ pub(super) fn patches(
                 ],
             )]
         }
-        "omo" | "pencil" => pi_like(id, &v1, key, models)?,
+        "omo" | "pencil" | "piroam" => pi_like(id, &v1, key, models)?,
         "crush" => crush(&v1, key, models)?,
         "mimocode" => mimocode(&v1, key, models)?,
         "goose" => goose(&v1, key, models)?,
@@ -607,7 +607,10 @@ fn droid(v1: &str, key: &str, models: &[FrameworkModel]) -> anyhow::Result<Vec<P
 }
 
 fn pi_like(id: &str, v1: &str, key: &str, models: &[FrameworkModel]) -> anyhow::Result<Vec<Patch>> {
-    let dir = if id == "pencil" {
+    let dir = if id == "piroam" {
+        // Roam watches the named server's models.json, not Pi CLI's agent directory.
+        home_path(crate::platform::PI_ROAM_CONFIG_ENV, ".config")?.join("pi/server/default")
+    } else if id == "pencil" {
         home_path("", ".pencil")?
     } else {
         let overrides = [
@@ -669,12 +672,14 @@ fn pi_like_at(id: &str, dir: &Path, v1: &str, key: &str, models: &[FrameworkMode
     } else {
         PROVIDER
     };
+    // Roam inherits the gateway's Responses route, including for Gemini upstreams.
+    let entries = pi_models(models, (id != "piroam").then_some(v1));
     let mut patches = vec![patch(
         dir.join("models.json"),
         Format::Json,
         vec![field(
             &["providers", provider],
-            json!({"name":provider,"baseUrl":v1,"api":"openai-responses","apiKey":key,"models":pi_models(models,v1)}),
+            json!({"name":provider,"baseUrl":v1,"api":"openai-responses","apiKey":key,"models":entries}),
         )],
     )];
     if id == "omo" {
@@ -805,7 +810,7 @@ fn omp(v1: &str, key: &str, models: &[FrameworkModel]) -> anyhow::Result<Vec<Pat
             Format::Yaml,
             vec![field(
                 &["providers", PROVIDER],
-                json!({"baseUrl":v1,"api":"openai-responses","apiKey":key,"headers":{"User-Agent":"omp"},"models":pi_models(models,v1)}),
+                json!({"baseUrl":v1,"api":"openai-responses","apiKey":key,"headers":{"User-Agent":"omp"},"models":pi_models(models,Some(v1))}),
             )],
         ),
         patch(

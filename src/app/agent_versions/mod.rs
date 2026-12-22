@@ -304,6 +304,10 @@ const SPECS: [AgentSpec; AGENT_VERSION_IDS.len()] = [
         ..agent_spec("pencil", None, &[], &[])
     },
     AgentSpec {
+        desktop_app: Some(DesktopApp::PiRoam),
+        ..agent_spec("piroam", Some("pi-roam"), &[], &[])
+    },
+    AgentSpec {
         desktop_app: Some(DesktopApp::T3Code),
         ..agent_spec("t3code", None, &[], &[])
     },

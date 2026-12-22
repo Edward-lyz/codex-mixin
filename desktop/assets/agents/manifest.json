@@ -24,6 +24,11 @@
     "template": true,
     "source": "magpie/internal/gui/assets/icons/opencode.svg"
   },
+  "piroam": {
+    "file": "piroam.png",
+    "template": false,
+    "source": "Pi Roam application icon (com.earendil.pi-roam)"
+  },
   "pi": {
     "file": "pi.svg",
     "template": true,

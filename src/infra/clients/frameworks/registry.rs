@@ -37,6 +37,7 @@ pub struct FrameworkSpec {
     pub launch_required: bool,
     pub client_auth_launch_required: bool,
     pub revoke_key_before_remove: bool,
+    pub qualify_official_models: bool,
 }
 
 impl FrameworkSpec {
@@ -50,6 +51,7 @@ impl FrameworkSpec {
             launch_required: false,
             client_auth_launch_required: false,
             revoke_key_before_remove: false,
+            qualify_official_models: false,
         }
     }
 
@@ -210,6 +212,10 @@ pub const FRAMEWORKS: &[FrameworkSpec] = &[
     FrameworkSpec::schema("workbuddy", "WorkBuddy"),
     FrameworkSpec::schema("codebuddy", "CodeBuddy"),
     FrameworkSpec::schema("pencil", "Pencil"),
+    FrameworkSpec {
+        qualify_official_models: true,
+        ..FrameworkSpec::schema("piroam", "Pi Roam")
+    },
     FrameworkSpec::schema("t3code", "T3 Code"),
     FrameworkSpec::native_app("hanako", "Hanako", HANAKO_DRIVER, true),
     FrameworkSpec::schema("atomcode", "AtomCode"),

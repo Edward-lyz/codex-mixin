@@ -199,6 +199,11 @@ pub(super) const AGENT_ICONS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../desktop/assets/agents/pi.svg"),
     ),
     (
+        "piroam",
+        "image/png",
+        include_bytes!("../desktop/assets/agents/piroam.png"),
+    ),
+    (
         "qoder",
         "image/svg+xml",
         include_bytes!("../desktop/assets/agents/qoder.svg"),

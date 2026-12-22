@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#快速安装"><strong>下载</strong></a> ·
   <a href="https://mixin.edwardlyz.top/">官网</a> ·
-  <a href="#支持的-agent">51 款 Agent</a> ·
+  <a href="#支持的-agent">52 款 Agent</a> ·
   <a href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a> ·
   <a href="README_en.md">English</a>
 </p>
@@ -21,7 +21,7 @@
 
 **极致的性能打磨**。Rust 核心反复优化，UI 层面精雕细琢，不浪费每一次内存使用。仅 [3.6MB](docs/benchmarks/2026-12-15-gateway-memory.md) 内存即可完成所有任务，为你而生。
 
-**广泛的框架支持**：Claude code 和桌面版，Zcode，DSH，Pi，等等共计 [51 款 Harness 框架](#支持的-agent)无缝接入管理。
+**广泛的框架支持**：统一管理 Claude Code、Claude 桌面版、ZCode、DSH、Pi、Pi Roam 等 [52 款编程助手](#支持的-agent)。
 
 **合理的上下文管理**。内置 [Billion Context](docs/context-engine.md#模型侧接口) 原版算法后逐步打磨，为模型长上下文工作保驾护航。
 
@@ -104,71 +104,78 @@ codex-mixin config relocate /path/to/mixin
 
 ## 支持的 Agent
 
-**49 款编程助手可以使用网关模型。** Claude Desktop 支持 Code 标签页，Cline 支持 CLI 和 SDK。
+**50 款编程助手可以使用网关模型。** Claude Desktop 支持 Code 标签页，Cline 支持 CLI 和 SDK。
 
 <table>
   <tr>
-    <td align="center" width="14%"><img src="desktop/assets/agents/codex.svg" width="30" height="30" alt=""><br><sub>Codex</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/claude.svg" width="30" height="30" alt=""><br><sub>Claude Code</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/opencode-dark.svg"><img src="docs/assets/agents/opencode-light.svg" width="30" height="30" alt=""></picture><br><sub>OpenCode</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/gemini.svg" width="30" height="30" alt=""><br><sub>Gemini CLI</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-dark.svg"><img src="docs/assets/agents/vscode-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/zed-dark.svg"><img src="docs/assets/agents/zed-light.svg" width="30" height="30" alt=""></picture><br><sub>Zed</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/codex.svg" width="30" height="30" alt=""><br><sub>Codex</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/claude.svg" width="30" height="30" alt=""><br><sub>Claude Code</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/opencode-dark.svg"><img src="docs/assets/agents/opencode-light.svg" width="30" height="30" alt=""></picture><br><sub>OpenCode</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build Private Inference</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/gemini.svg" width="30" height="30" alt=""><br><sub>Gemini CLI</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><img src="desktop/assets/agents/agy.svg" width="30" height="30" alt=""><br><sub>agy</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/air.svg" width="30" height="30" alt=""><br><sub>Air</sub></td>
-    <td align="center" width="14%"><img src="docs/assets/agents/alma.svg" width="30" height="30" alt=""><br><sub>Alma</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/ante.svg" width="30" height="30" alt=""><br><sub>Ante</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/agy.svg" width="30" height="30" alt=""><br><sub>Antigravity</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/aside.svg" width="30" height="30" alt=""><br><sub>Aside</sub></td>
-    <td align="center" width="14%"><img src="docs/assets/agents/atomcode.svg" width="30" height="30" alt=""><br><sub>AtomCode</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-dark.svg"><img src="docs/assets/agents/vscode-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/zed-dark.svg"><img src="docs/assets/agents/zed-light.svg" width="30" height="30" alt=""></picture><br><sub>Zed</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/agy.svg" width="30" height="30" alt=""><br><sub>agy</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/air.svg" width="30" height="30" alt=""><br><sub>Air</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/alma.svg" width="30" height="30" alt=""><br><sub>Alma</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><img src="docs/assets/agents/cindy.svg" width="30" height="30" alt=""><br><sub>Cindy</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/claude-desktop.svg" width="30" height="30" alt=""><br><sub>Claude Desktop</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cline-dark.svg"><img src="docs/assets/agents/cline-light.svg" width="30" height="30" alt=""></picture><br><sub>Cline</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/codebuddy.svg" width="30" height="30" alt=""><br><sub>CodeBuddy</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/commandcode-dark.svg"><img src="docs/assets/agents/commandcode-light.svg" width="30" height="30" alt=""></picture><br><sub>Command Code</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/copilot-jetbrains-dark.svg"><img src="docs/assets/agents/copilot-jetbrains-light.svg" width="30" height="30" alt=""></picture><br><sub>Copilot (JetBrains)</sub></td>
-    <td align="center" width="14%"><img src="docs/assets/agents/crush.svg" width="30" height="30" alt=""><br><sub>Crush</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/ante.svg" width="30" height="30" alt=""><br><sub>Ante</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/agy.svg" width="30" height="30" alt=""><br><sub>Antigravity</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/aside.svg" width="30" height="30" alt=""><br><sub>Aside</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/atomcode.svg" width="30" height="30" alt=""><br><sub>AtomCode</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/cindy.svg" width="30" height="30" alt=""><br><sub>Cindy</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/droid-dark.svg"><img src="docs/assets/agents/droid-light.svg" width="30" height="30" alt=""></picture><br><sub>Droid</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/dsh.svg" width="30" height="30" alt=""><br><sub>DSH</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/empryo.svg" width="30" height="30" alt=""><br><sub>Empryo</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/freehand.svg" width="30" height="30" alt=""><br><sub>FreeHand</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/fx-dark.svg"><img src="docs/assets/agents/fx-light.svg" width="30" height="30" alt=""></picture><br><sub>fx</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/goose-dark.svg"><img src="docs/assets/agents/goose-light.svg" width="30" height="30" alt=""></picture><br><sub>Goose</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/claude-desktop.svg" width="30" height="30" alt=""><br><sub>Claude Desktop</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/cline-dark.svg"><img src="docs/assets/agents/cline-light.svg" width="30" height="30" alt=""></picture><br><sub>Cline</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/codebuddy.svg" width="30" height="30" alt=""><br><sub>CodeBuddy</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/commandcode-dark.svg"><img src="docs/assets/agents/commandcode-light.svg" width="30" height="30" alt=""></picture><br><sub>Command Code</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/copilot-jetbrains-dark.svg"><img src="docs/assets/agents/copilot-jetbrains-light.svg" width="30" height="30" alt=""></picture><br><sub>Copilot (JetBrains)</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><img src="docs/assets/agents/hanako.svg" width="30" height="30" alt=""><br><sub>Hanako</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/hermes-dark.svg"><img src="docs/assets/agents/hermes-light.svg" width="30" height="30" alt=""></picture><br><sub>Hermes Agent</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/kimi-dark.svg"><img src="docs/assets/agents/kimi-light.svg" width="30" height="30" alt=""></picture><br><sub>Kimi Code</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/mimocode-dark.svg"><img src="docs/assets/agents/mimocode-light.svg" width="30" height="30" alt=""></picture><br><sub>MiMo Code</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/minimax-code.svg" width="30" height="30" alt=""><br><sub>MiniMax Code</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/morph.svg" width="30" height="30" alt=""><br><sub>Mister Morph</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/muse.svg" width="30" height="30" alt=""><br><sub>Muse</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/crush.svg" width="30" height="30" alt=""><br><sub>Crush</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/droid-dark.svg"><img src="docs/assets/agents/droid-light.svg" width="30" height="30" alt=""></picture><br><sub>Droid</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/dsh.svg" width="30" height="30" alt=""><br><sub>DSH</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/empryo.svg" width="30" height="30" alt=""><br><sub>Empryo</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/freehand.svg" width="30" height="30" alt=""><br><sub>FreeHand</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/omp-dark.svg"><img src="docs/assets/agents/omp-light.svg" width="30" height="30" alt=""></picture><br><sub>Oh My Pi</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/omo-dark.svg"><img src="docs/assets/agents/omo-light.svg" width="30" height="30" alt=""></picture><br><sub>OmO</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/openchamber.svg" width="30" height="30" alt=""><br><sub>OpenChamber</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/pencil.svg" width="30" height="30" alt=""><br><sub>Pencil</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/pi-dark.svg"><img src="docs/assets/agents/pi-light.svg" width="30" height="30" alt=""></picture><br><sub>Pi</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/qoder-dark.svg"><img src="docs/assets/agents/qoder-light.svg" width="30" height="30" alt=""></picture><br><sub>Qoder</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/qoder-cn-dark.svg"><img src="docs/assets/agents/qoder-cn-light.svg" width="30" height="30" alt=""></picture><br><sub>Qoder CN</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/fx-dark.svg"><img src="docs/assets/agents/fx-light.svg" width="30" height="30" alt=""></picture><br><sub>fx</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/goose-dark.svg"><img src="docs/assets/agents/goose-light.svg" width="30" height="30" alt=""></picture><br><sub>Goose</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/grok-build-dark.svg"><img src="docs/assets/agents/grok-build-light.svg" width="30" height="30" alt=""></picture><br><sub>Grok Build CLI</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/hanako.svg" width="30" height="30" alt=""><br><sub>Hanako</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/hermes-dark.svg"><img src="docs/assets/agents/hermes-light.svg" width="30" height="30" alt=""></picture><br><sub>Hermes Agent</sub></td>
   </tr>
   <tr>
-    <td align="center" width="14%"><img src="desktop/assets/agents/qwen.svg" width="30" height="30" alt=""><br><sub>Qwen Code</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/reasonix.svg" width="30" height="30" alt=""><br><sub>Reasonix</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/t3code.svg" width="30" height="30" alt=""><br><sub>T3 Code</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-insiders-dark.svg"><img src="docs/assets/agents/vscode-insiders-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code Insiders</sub></td>
-    <td align="center" width="14%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscodium-dark.svg"><img src="docs/assets/agents/vscodium-light.svg" width="30" height="30" alt=""></picture><br><sub>VSCodium</sub></td>
-    <td align="center" width="14%"><img src="desktop/assets/agents/workbuddy.svg" width="30" height="30" alt=""><br><sub>WorkBuddy</sub></td>
-    <td align="center" width="14%"><img src="docs/assets/agents/zcode.svg" width="30" height="30" alt=""><br><sub>ZCode</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/kimi-dark.svg"><img src="docs/assets/agents/kimi-light.svg" width="30" height="30" alt=""></picture><br><sub>Kimi Code</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/mimocode-dark.svg"><img src="docs/assets/agents/mimocode-light.svg" width="30" height="30" alt=""></picture><br><sub>MiMo Code</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/minimax-code.svg" width="30" height="30" alt=""><br><sub>MiniMax Code</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/morph.svg" width="30" height="30" alt=""><br><sub>Mister Morph</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/muse.svg" width="30" height="30" alt=""><br><sub>Muse</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/omp-dark.svg"><img src="docs/assets/agents/omp-light.svg" width="30" height="30" alt=""></picture><br><sub>Oh My Pi</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/omo-dark.svg"><img src="docs/assets/agents/omo-light.svg" width="30" height="30" alt=""></picture><br><sub>OmO</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/openchamber.svg" width="30" height="30" alt=""><br><sub>OpenChamber</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/pencil.svg" width="30" height="30" alt=""><br><sub>Pencil</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/pi-dark.svg"><img src="docs/assets/agents/pi-light.svg" width="30" height="30" alt=""></picture><br><sub>Pi</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><img src="desktop/assets/agents/piroam.png" width="30" height="30" alt=""><br><sub>Pi Roam</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/qoder-dark.svg"><img src="docs/assets/agents/qoder-light.svg" width="30" height="30" alt=""></picture><br><sub>Qoder</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/qoder-cn-dark.svg"><img src="docs/assets/agents/qoder-cn-light.svg" width="30" height="30" alt=""></picture><br><sub>Qoder CN</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/qwen.svg" width="30" height="30" alt=""><br><sub>Qwen Code</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/reasonix.svg" width="30" height="30" alt=""><br><sub>Reasonix</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><img src="desktop/assets/agents/t3code.svg" width="30" height="30" alt=""><br><sub>T3 Code</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscode-insiders-dark.svg"><img src="docs/assets/agents/vscode-insiders-light.svg" width="30" height="30" alt=""></picture><br><sub>VS Code Insiders</sub></td>
+    <td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/agents/vscodium-dark.svg"><img src="docs/assets/agents/vscodium-light.svg" width="30" height="30" alt=""></picture><br><sub>VSCodium</sub></td>
+    <td align="center" width="20%"><img src="desktop/assets/agents/workbuddy.svg" width="30" height="30" alt=""><br><sub>WorkBuddy</sub></td>
+    <td align="center" width="20%"><img src="docs/assets/agents/zcode.svg" width="30" height="30" alt=""><br><sub>ZCode</sub></td>
   </tr>
 </table>
 
@@ -180,6 +187,8 @@ codex-mixin config relocate /path/to/mixin
     <td align="center" width="25%"><img src="desktop/assets/agents/crommacode.png" width="30" height="30" alt=""><br><sub>CrommaCode</sub></td>
   </tr>
 </table>
+
+运行 `codex-mixin agent connect piroam`，即可在 Pi Roam 的 `default` 实例中选择 `codex-mixin` 下的模型。Pi CLI 的配置保持不变。
 
 在 CrommaCode 中选择本地 Agent，再将 Codex Mixin 设为模型提供商。[查看各客户端的接入条件](docs/agent-integration-contracts.md)
 

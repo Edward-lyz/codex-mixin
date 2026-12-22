@@ -37,6 +37,7 @@ pub enum DesktopApp {
     WorkBuddy,
     CodeBuddy,
     Pencil,
+    PiRoam,
     T3Code,
     Hanako,
     Alma,
@@ -67,6 +68,7 @@ impl DesktopApp {
         Self::WorkBuddy,
         Self::CodeBuddy,
         Self::Pencil,
+        Self::PiRoam,
         Self::T3Code,
         Self::Hanako,
         Self::Alma,
@@ -108,6 +110,7 @@ impl DesktopApp {
             Self::WorkBuddy => &["WorkBuddy"],
             Self::CodeBuddy => &["CodeBuddy"],
             Self::Pencil => &["Pencil"],
+            Self::PiRoam => &["Pi Roam"],
             Self::T3Code => &["T3 Code", "T3Code"],
             Self::Hanako => &["Hanako"],
             Self::Alma => &["Alma"],
@@ -137,6 +140,7 @@ impl DesktopApp {
                 "cindyglobal",
             ],
             Self::CrommaCode => &["ai.cromma.bees"],
+            Self::PiRoam => &["com.earendil.pi-roam"],
             // LaunchServices also resolves registered application names;
             // GIO and Windows expose the native display names directly.
             _ => &[],

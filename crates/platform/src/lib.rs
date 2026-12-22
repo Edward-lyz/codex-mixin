@@ -12,6 +12,13 @@ mod files;
 pub mod oauth;
 mod package;
 mod paths;
+
+// Pi Roam's Mac app and Windows CLI always use the home-relative config root.
+pub const PI_ROAM_CONFIG_ENV: &str = if cfg!(any(target_os = "macos", windows)) {
+    ""
+} else {
+    "XDG_CONFIG_HOME"
+};
 mod permissions;
 mod process;
 pub mod proxy;

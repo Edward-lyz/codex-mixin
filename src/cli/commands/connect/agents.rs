@@ -412,7 +412,7 @@ async fn plugin_agent_model(
         );
     }
     let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
-    let models = collect_framework_models(&config)?;
+    let models = collect_framework_models(&config, false)?;
     if let Some(model) = model {
         let selected = models
             .iter()
@@ -668,7 +668,10 @@ async fn connect_framework(id: &str, mode: Option<AgentConnectMode>) -> anyhow::
         codex_mixin::application::client::install_with_client_key(client.clone(), || {
             let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
             let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
-            let models = collect_framework_models(&config)?;
+            let models = collect_framework_models(
+                &config,
+                frameworks::spec(&id_owned)?.qualify_official_models,
+            )?;
             frameworks::install(
                 &id_owned,
                 &manifest,
@@ -729,7 +732,7 @@ async fn connect_plugin_agent(
             let (base, key, models) = tokio::task::spawn_blocking(move || {
                 let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
                 let bind = crate::cli::runtime::effective_gateway_bind(&config)?;
-                let models = collect_framework_models(&config)?;
+                let models = collect_framework_models(&config, false)?;
                 let key = config.require_client_key(client_for_install)?;
                 anyhow::Ok((format!("http://{bind}"), key, models))
             })
@@ -828,7 +831,7 @@ pub(in crate::cli) async fn sync_plugin_agents(filter: Option<&str>) -> anyhow::
             anyhow::Ok((
                 format!("http://{bind}"),
                 key,
-                collect_framework_models(&config)?,
+                collect_framework_models(&config, false)?,
             ))
         })
         .await
@@ -892,6 +895,7 @@ async fn disconnect_plugin_agent(
 
 fn collect_framework_models(
     config: &codex_mixin::config::GatewayConfig,
+    qualify_official_models: bool,
 ) -> anyhow::Result<Vec<codex_mixin::clients::frameworks::FrameworkModel>> {
     let mut models = Vec::new();
     for provider in config.providers.iter().filter(|p| p.enabled) {
@@ -911,8 +915,21 @@ fn collect_framework_models(
     }
     for model in crate::cli::commands::providers::official_models::selected_official_models(config)?
     {
+        // Match /v1/models for opt-in clients without changing saved aliases elsewhere.
+        let slug = if qualify_official_models {
+            let provider = config
+                .default_openai_provider()
+                .context("missing default OpenAI provider")?;
+            let slug = codex_mixin::provider::catalog_model_slug(&model.id, &provider.id);
+            if models.iter().any(|entry| entry.id == slug) {
+                continue;
+            }
+            slug
+        } else {
+            model.id.clone()
+        };
         models.push(framework_model(
-            model.id.clone(),
+            slug,
             model
                 .display_name
                 .clone()
