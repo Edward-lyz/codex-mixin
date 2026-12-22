@@ -146,7 +146,7 @@ const DROPPED_BLOCKS: &[&str] = &[
 /// One model-issued tool call in client history.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Call {
-    /// AGY-style id derived from the client id (`call_<20 digits>`).
+    /// AGY-style id derived from the client id (`call_<digits>`).
     pub id: String,
     /// Wire (MCP) tool name the model sees.
     pub name: String,
@@ -575,12 +575,13 @@ fn signature(part: &Value) -> String {
     value.to_owned()
 }
 
-/// AGY call ids are `call_<20 digits>`; keep one that already has that shape
-/// (it came from the CLI) and derive the rest from the client id so a call
-/// and its result keep their pairing.
+/// AGY call ids are `call_` followed by decimal digits (18-20 in the CLI
+/// versions seen). Keep one that already has that shape because it came from
+/// the CLI, and derive the rest from the client id so a call and its result
+/// keep their pairing.
 fn agy_call_id(client_id: &str) -> String {
     if let Some(digits) = client_id.strip_prefix("call_")
-        && digits.len() == 20
+        && !digits.is_empty()
         && digits.bytes().all(|byte| byte.is_ascii_digit())
     {
         return client_id.to_owned();

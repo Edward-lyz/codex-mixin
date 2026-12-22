@@ -143,7 +143,7 @@ def handle(text):
     idx += 1
     if tool_alias and not tool_used:
         tool_used = True
-        cid = "call_16302372944439842254"
+        cid = "call_1630237294443984225"
         wire = "mcp_devtools_" + tool_alias
         model_args = {"text": "hello", "toolSummary": "Echo text"}
         write_planner(idx, "", [(cid, wire, model_args)], True)
