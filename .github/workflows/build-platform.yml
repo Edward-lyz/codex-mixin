@@ -46,7 +46,7 @@ jobs:
     env:
       TARGET: ${{ inputs.target }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - name: Check Windows signing tools before compiling
@@ -139,7 +139,7 @@ jobs:
       TARGET: ${{ inputs.target }}
       PLATFORM: ${{ inputs.name }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@v8
