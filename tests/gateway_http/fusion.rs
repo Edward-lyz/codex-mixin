@@ -2886,6 +2886,33 @@ async fn check_fusion_v2(websocket: bool, archived: bool) {
     assert!(text.contains("keep the new requirement"));
     assert_eq!(text.contains("distinctive opening request"), archived);
     assert!(!text.contains("codex-mixin:context:"));
+    drop(calls);
+
+    let replay = client
+        .post(&url)
+        .bearer_auth("gateway-key")
+        .header("x-session-id", session)
+        .json(
+            &json!({"model":"auto/default", "stream":true, "input":[item,
+              {"type":"message","role":"user","content":[{"type":"input_text","text":"after compaction"}]}
+            ]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    replay.bytes().await.unwrap();
+    let calls = panel.lock().unwrap();
+    assert!(
+        !calls.is_empty(),
+        "the original Fusion model was not replayed"
+    );
+    let text = serde_json::to_string(&*calls).unwrap();
+    assert!(text.contains("keep the new requirement"));
+    assert!(text.contains("after compaction"));
+    assert_eq!(text.contains("distinctive opening request"), archived);
+    assert!(!text.contains("codex-mixin:context:"));
 }
 
 fn assert_fusion_compaction_events(events: &[Value]) -> &Value {
@@ -2958,5 +2985,64 @@ async fn fusion_v2_rejects_unusable_history() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":"auto/default", "input":[
+            {"type":"compaction","encrypted_content":token},
+            {"type":"compaction_trigger"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(panel.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fusion_v2_rejects_unusable_history_without_mutating_archive() {
+    let (upstream, panel) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![fusion_profile()];
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("context.db");
+    config.context.enabled = true;
+    let gateway = spawn_gateway_with_context(config.clone(), &db).await;
+    let token = crate::context::request_context_checkpoint(&gateway, "owner").await;
+    let before = archived_items(&db);
+    config.context.enabled = false;
+    let gateway = spawn_gateway_with_context(config, &db).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "owner")
+        .json(&json!({"model":"auto/default", "input":[
+            {"type":"compaction","encrypted_content":token},
+            {"type":"message","role":"user","content":[
+                {"type":"input_text","text":"must not be archived on failure"}
+            ]},
+            {"type":"compaction","encrypted_content":"opaque-provider-token"},
+            {"type":"compaction_trigger"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(archived_items(&db), before);
+    assert!(panel.lock().unwrap().is_empty());
+}
+
+fn archived_items(path: &std::path::Path) -> Vec<Value> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.prepare(
+        "SELECT m.item_json FROM history h JOIN messages m
+         ON m.session_key = h.session_key AND m.reference = h.reference
+         ORDER BY h.session_key, h.position",
+    )
+    .unwrap()
+    .query_map([], |row| row.get::<_, String>(0))
+    .unwrap()
+    .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+    .collect()
 }
