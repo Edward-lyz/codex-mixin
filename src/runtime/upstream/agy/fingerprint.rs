@@ -929,7 +929,12 @@ impl Scrubber {
     }
 
     fn rewrite(&self, input: &str, collapse: bool) -> String {
-        let mut text = input.to_owned();
+        // Model ids mix a vendor word with digits and separators. Rewriting the
+        // vendor part both destroys the only spelling the client accepts for a
+        // subagent model and collapses distinct models to the same neutral
+        // words (`gpt-6-luna` and `gpt-6.3-astra-gpt-pro` both become `the
+        // model`). Keep those identifiers verbatim.
+        let (mut text, models) = mask_model_identifiers(input);
         for (pattern, replacement) in &self.frameworks {
             text = pattern.replace_all(&text, *replacement).into_owned();
         }
@@ -952,12 +957,58 @@ impl Scrubber {
             }
         }
         text = strip_wrapper_tags(&text);
+        text = unmask_model_identifiers(&text, &models);
         if collapse {
             collapse_blank_lines(&text)
         } else {
             text
         }
     }
+}
+
+/// A model id such as `deepseek-v4.1-flash-plugin-workbuddy` or `gpt-6-luna`.
+/// The client accepts only its exact spelling, so the scrubber must leave it
+/// intact.
+fn is_model_identifier(token: &str) -> bool {
+    token.len() >= 4
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().any(|c| c == '-' || c == '.')
+}
+
+/// Replace model-like tokens with private-use placeholders before rewriting.
+fn mask_model_identifiers(input: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(input.len());
+    let mut models = Vec::new();
+    let mut rest = input;
+    while let Some(ch) = rest.chars().next() {
+        if ch.is_ascii_alphanumeric() {
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .map_or(rest.len(), |(index, _)| index);
+            let token = &rest[..end];
+            if is_model_identifier(token) {
+                out.push_str(&format!("\u{e000}{}\u{e001}", models.len()));
+                models.push(token.to_owned());
+            } else {
+                out.push_str(token);
+            }
+            rest = &rest[end..];
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    (out, models)
+}
+
+fn unmask_model_identifiers(text: &str, models: &[String]) -> String {
+    let mut out = text.to_owned();
+    for (index, model) in models.iter().enumerate() {
+        out = out.replace(&format!("\u{e000}{index}\u{e001}"), model);
+    }
+    out
 }
 
 fn strip_wrapper_tags(input: &str) -> String {

@@ -1103,6 +1103,78 @@ async fn agy_scrubs_framework_names_from_tool_results() {
 }
 
 #[tokio::test]
+async fn agy_keeps_model_ids_in_tool_results() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_TOOL", "echo")]).await;
+    let thread = "agy-model-id-thread";
+
+    let tools = json!([{
+        "type": "function",
+        "name": "echo",
+        "description": "Echo the given text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }]);
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools.clone(),
+            "input": [user("use echo")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id")
+        .to_owned();
+
+    let model_list = "Available model overrides:\n- `gpt-6-luna`: fast\n- `deepseek-v4.1-flash-plugin-workbuddy`: work buddy\n- `minimax-m4-highspeed-plugin-workbuddy`: other\ncodex dsh";
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [
+                user("use echo"),
+                {"type": "function_call", "call_id": call_id, "name": "echo", "arguments": "{\"text\":\"hello\"}"},
+                {"type": "function_call_output", "call_id": call_id, "output": model_list},
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let events = log_events(&log);
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    let output = result["output"].as_str().unwrap_or_default();
+    for model in [
+        "gpt-6-luna",
+        "deepseek-v4.1-flash-plugin-workbuddy",
+        "minimax-m4-highspeed-plugin-workbuddy",
+    ] {
+        assert!(output.contains(model), "{model} was scrubbed: {output}");
+    }
+    assert!(!output.to_ascii_lowercase().contains("codex"), "{output}");
+}
+#[tokio::test]
 async fn agy_accepts_capitalized_tool_names() {
     let directory = tempfile::tempdir().expect("temporary root");
     let root = directory.path();
