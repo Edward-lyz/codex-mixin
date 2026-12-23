@@ -25,6 +25,9 @@ pub(super) const MAX_RULES_BYTES: usize = 24_000;
 /// Combined size of the two workspace rules files; instructions beyond it
 /// ride as a prefix of the first user message instead of being rejected.
 pub(super) const RULES_HEAD_BYTES: usize = 2 * MAX_RULES_BYTES;
+/// AGY's documented inline image limit; reject larger decoded images before
+/// they are copied into the conversation store.
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 /// Tools AGY declares itself; client aliases never reuse these names.
 const BUILTIN_TOOLS: &[&str] = &[
@@ -167,6 +170,7 @@ pub(super) struct Media {
 pub(super) enum Piece {
     User {
         text: String,
+        media: Vec<Media>,
     },
     Planner {
         text: String,
@@ -184,7 +188,16 @@ impl Piece {
     /// client drops, and surrounding whitespace is not significant.
     pub(super) fn same(&self, other: &Piece) -> bool {
         match (self, other) {
-            (Piece::User { text: a }, Piece::User { text: b }) => a.trim() == b.trim(),
+            (
+                Piece::User {
+                    text: a,
+                    media: media_a,
+                },
+                Piece::User {
+                    text: b,
+                    media: media_b,
+                },
+            ) => a.trim() == b.trim() && media_a == media_b,
             (
                 Piece::Planner {
                     text: a,
@@ -453,6 +466,7 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
             .context("missing Gemini history parts")?;
         let mut text: Vec<String> = Vec::new();
         let mut calls: Vec<Call> = Vec::new();
+        let mut media: Vec<Media> = Vec::new();
         let model = content["role"] == "model";
         for part in parts {
             if let Some(call) = part.get("functionCall") {
@@ -478,24 +492,12 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                     pending.remove(&id).is_some(),
                     "tool result has no matching call"
                 );
-                let mut media = Vec::new();
+                let mut result_media = Vec::new();
                 let mut part_text = Vec::new();
                 if let Some(parts) = result["parts"].as_array() {
                     for part in parts {
                         if let Some(inline) = part.get("inlineData") {
-                            let mime_type = inline["mimeType"]
-                                .as_str()
-                                .unwrap_or("application/octet-stream");
-                            let data = inline["data"]
-                                .as_str()
-                                .context("AGY tool result image has no data")?;
-                            let data = base64::engine::general_purpose::STANDARD
-                                .decode(data)
-                                .context("AGY tool result image is not valid base64")?;
-                            media.push(Media {
-                                mime_type: mime_type.to_owned(),
-                                data,
-                            });
+                            result_media.push(inline_media(inline)?);
                         } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                             part_text.push(text.to_owned());
                         } else if part.get("fileData").is_some() {
@@ -514,8 +516,8 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| response.to_string());
-                if output.is_empty() && !media.is_empty() {
-                    output = media
+                if output.is_empty() && !result_media.is_empty() {
+                    output = result_media
                         .iter()
                         .map(|image| format!("Showing binary file of type {}", image.mime_type))
                         .collect::<Vec<_>>()
@@ -528,15 +530,25 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                     output.push_str(&part_text.join("\n"));
                 }
                 let output = scrubber.output(&output);
-                push_user_text(&text, &mut pieces);
+                push_user_text(&text, std::mem::take(&mut media), &mut pieces);
                 text.clear();
-                pieces.push(Piece::ToolResult { id, output, media });
+                pieces.push(Piece::ToolResult {
+                    id,
+                    output,
+                    media: result_media,
+                });
             } else if part["thought"] == true {
                 continue;
             } else if let Some(value) = part.get("text").and_then(Value::as_str) {
                 text.push(scrubber.text(value));
-            } else if part.get("inlineData").is_some() || part.get("fileData").is_some() {
-                bail!("the personal Antigravity transport does not accept images");
+            } else if let Some(inline) = part.get("inlineData") {
+                ensure!(
+                    !model,
+                    "the personal Antigravity transport does not accept images from the model"
+                );
+                media.push(inline_media(inline)?);
+            } else if part.get("fileData").is_some() {
+                bail!("the personal Antigravity transport does not accept file URIs");
             }
         }
         if model {
@@ -545,7 +557,7 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
                 pieces.push(Piece::Planner { text, calls });
             }
         } else {
-            push_user_text(&text, &mut pieces);
+            push_user_text(&text, media, &mut pieces);
         }
     }
     ensure!(pending.is_empty(), "tool call has no result");
@@ -563,11 +575,29 @@ pub(super) fn normalize(request: &Value) -> anyhow::Result<Normalized> {
     })
 }
 
-fn push_user_text(text: &[String], pieces: &mut Vec<Piece>) {
+fn push_user_text(text: &[String], media: Vec<Media>, pieces: &mut Vec<Piece>) {
     let text = text.join("\n");
-    if !text.trim().is_empty() {
-        pieces.push(Piece::User { text });
+    if !text.trim().is_empty() || !media.is_empty() {
+        pieces.push(Piece::User { text, media });
     }
+}
+
+fn inline_media(inline: &Value) -> anyhow::Result<Media> {
+    let mime_type = inline["mimeType"]
+        .as_str()
+        .unwrap_or("application/octet-stream");
+    let data = inline["data"].as_str().context("AGY image has no data")?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .context("AGY image is not valid base64")?;
+    ensure!(
+        data.len() <= MAX_IMAGE_BYTES,
+        "the personal Antigravity transport does not accept images over 20 MB"
+    );
+    Ok(Media {
+        mime_type: mime_type.to_owned(),
+        data,
+    })
 }
 
 fn content_text(value: &Value) -> String {

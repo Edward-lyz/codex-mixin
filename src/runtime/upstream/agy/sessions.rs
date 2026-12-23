@@ -117,11 +117,12 @@ impl AgySessions {
 /// stops; the guard is disarmed only after the session takes ownership.
 struct ConversationFile {
     path: PathBuf,
+    upload_dir: PathBuf,
 }
 
 impl ConversationFile {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
+    fn new(path: PathBuf, upload_dir: PathBuf) -> Self {
+        Self { path, upload_dir }
     }
 }
 
@@ -132,6 +133,7 @@ impl Drop for ConversationFile {
             name.push(suffix);
             let _ = std::fs::remove_file(PathBuf::from(name));
         }
+        let _ = std::fs::remove_dir_all(&self.upload_dir);
     }
 }
 
@@ -301,7 +303,10 @@ fn plan_inner(session: &Session, pieces: &[Piece], fingerprint: u64) -> Result<P
     }
     let mut texts = Vec::new();
     for piece in tail {
-        if let Piece::User { text } = piece {
+        if let Piece::User { text, media } = piece {
+            if !media.is_empty() {
+                return Err("user_media_requires_new_session");
+            }
             texts.push(text.as_str());
         }
     }
@@ -315,7 +320,9 @@ fn plan_inner(session: &Session, pieces: &[Piece], fingerprint: u64) -> Result<P
 /// The history and latest user input of a fresh session.
 fn opening(pieces: &[Piece]) -> (Vec<Piece>, String) {
     match pieces.last() {
-        Some(Piece::User { text }) => (pieces[..pieces.len() - 1].to_vec(), text.clone()),
+        Some(Piece::User { text, media }) if media.is_empty() => {
+            (pieces[..pieces.len() - 1].to_vec(), text.clone())
+        }
         _ => (pieces.to_vec(), CONTINUE_PROMPT.to_owned()),
     }
 }
@@ -323,6 +330,7 @@ fn opening(pieces: &[Piece]) -> (Vec<Piece>, String) {
 struct Prepared {
     command: std::process::Command,
     database: PathBuf,
+    upload_dir: PathBuf,
     cascade: String,
     steps: usize,
     input: String,
@@ -371,17 +379,25 @@ pub(super) async fn spawn(
         let (mut history_pieces, mut input) = opening(&pieces);
         if !overflow.is_empty() {
             let header = format!("{OVERFLOW_HEADER}{overflow}\n\n");
-            if let Some(Piece::User { text }) = history_pieces.first_mut() {
+            if let Some(Piece::User { text, .. }) = history_pieces.first_mut() {
                 *text = format!("{header}{text}");
             } else {
                 input = format!("{header}{input}");
             }
         }
+        // The CLI's own clipboard upload copies images to
+        // `<app_data>/brain/<cascade>/.user_uploaded`; mirror that layout.
+        let upload_dir = profile
+            .app_data
+            .join("brain")
+            .join(&ids.cascade)
+            .join(".user_uploaded");
         let steps = history::create(
             &database,
             &ids,
             &workspace.to_string_lossy(),
             &history_pieces,
+            &upload_dir,
         )?;
         if let Err(error) = history::ensure_model_family(&database, &family_for_prepare) {
             tracing::warn!(error = %error, "AGY generation metadata patch failed");
@@ -396,6 +412,7 @@ pub(super) async fn spawn(
         Ok(Prepared {
             command,
             database,
+            upload_dir,
             cascade: ids.cascade,
             steps,
             input,
@@ -405,7 +422,7 @@ pub(super) async fn spawn(
     .context("join the AGY session preparation")
     .and_then(|prepared| prepared)
     .map_err(internal)?;
-    let cleanup = ConversationFile::new(prepared.database.clone());
+    let cleanup = ConversationFile::new(prepared.database.clone(), prepared.upload_dir);
     let (child, input, mut events) =
         crate::platform::agy_interactive::spawn_tui(&prepared.command, Some(&prepared.cascade))
             .inspect_err(|error| {

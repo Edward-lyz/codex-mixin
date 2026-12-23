@@ -10,6 +10,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 mod common;
@@ -1577,5 +1578,212 @@ async fn agy_injected_history_metadata_matches_native() {
             .find(|(field, _, _)| *field == 9)
             .and_then(|(_, _, value)| std::str::from_utf8(value).ok()),
         Some(execution)
+    );
+}
+
+#[tokio::test]
+async fn agy_accepts_user_images() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+    let thread = "agy-image-thread";
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let content = json!([
+        {"type": "input_text", "text": "describe this image"},
+        {"type": "input_image", "image_url": format!("data:image/png;base64,{png}")},
+    ]);
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [{"type": "message", "role": "user", "content": content}],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    let input = events
+        .iter()
+        .find(|event| event["event"] == "input")
+        .expect("the user input was submitted");
+    assert!(
+        input["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Continue"),
+        "{}",
+        input["text"]
+    );
+
+    let conversations = root.join("home/.agy-profiles/agy/.gemini/antigravity-cli/conversations");
+    let path = std::fs::read_dir(&conversations)
+        .expect("conversations directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .expect("conversation database");
+    let db = rusqlite::Connection::open(&path).expect("open conversation database");
+    let mut statement = db
+        .prepare("SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx")
+        .expect("select user inputs");
+    let payloads: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .expect("user inputs")
+        .flatten()
+        .collect();
+    let image_payload = payloads
+        .iter()
+        .find(|payload| {
+            pb_fields(payload).iter().any(|(field, _, _)| *field == 19)
+                && pb_fields(
+                    &pb_fields(payload)
+                        .iter()
+                        .find(|(field, _, _)| *field == 19)
+                        .map(|(_, _, value)| value.clone())
+                        .unwrap_or_default(),
+                )
+                .iter()
+                .any(|(field, _, _)| *field == 9)
+        })
+        .expect("a user input with image media");
+    let user_input = pb_fields(image_payload)
+        .into_iter()
+        .find(|(field, _, _)| *field == 19)
+        .map(|(_, _, value)| value)
+        .expect("user input payload");
+    let media = pb_fields(&user_input)
+        .into_iter()
+        .find(|(field, _, _)| *field == 9)
+        .map(|(_, _, value)| value)
+        .expect("user image media");
+    let media_fields = pb_fields(&media);
+    assert_eq!(
+        media_fields
+            .iter()
+            .find(|(field, _, _)| *field == 1)
+            .and_then(|(_, _, value)| std::str::from_utf8(value).ok()),
+        Some("image/png")
+    );
+    let data = media_fields
+        .iter()
+        .find(|(field, _, _)| *field == 2)
+        .map(|(_, _, value)| value.clone())
+        .expect("image data");
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .expect("decode the fixture image");
+    assert_eq!(data, expected);
+    let upload = media_fields
+        .iter()
+        .find(|(field, _, _)| *field == 5)
+        .and_then(|(_, _, value)| std::str::from_utf8(value).ok())
+        .expect("uploaded image path");
+    assert!(upload.contains(".user_uploaded"), "{upload}");
+    assert_eq!(
+        std::fs::read(upload).expect("read the uploaded image"),
+        expected
+    );
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": content},
+                assistant("AGY_RESUME_OK"),
+                user("next turn"),
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(count_events(&log_events(&log), "spawn"), 1);
+}
+
+#[tokio::test]
+async fn agy_tool_result_images_keep_the_session() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_TOOL", "echo")]).await;
+    let thread = "agy-tool-image-thread";
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let tools = json!([{
+        "type": "function",
+        "name": "echo",
+        "description": "Echo the given text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }]);
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools.clone(),
+            "input": [user("use echo")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id")
+        .to_owned();
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [
+                user("use echo"),
+                {"type": "function_call", "call_id": call_id, "name": "echo", "arguments": "{\"text\":\"hello\"}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": [{"type": "input_image", "image_url": format!("data:image/png;base64,{png}")}],
+                },
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("image/png"),
+        "{}",
+        result["output"]
     );
 }

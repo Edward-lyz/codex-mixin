@@ -110,6 +110,7 @@ pub(super) fn create(
     ids: &Ids,
     workspace: &str,
     pieces: &[Piece],
+    upload_dir: &Path,
 ) -> anyhow::Result<usize> {
     let mut db = Connection::open(path).context("create private AGY conversation")?;
     db.execute_batch(SCHEMA)?;
@@ -138,14 +139,16 @@ pub(super) fn create(
     let mut generations: Vec<(Vec<u8>, String)> = Vec::new();
     let mut current_execution: Option<String> = None;
     let mut index = 0usize;
+    let mut upload_index = 0usize;
     for piece in pieces {
         let step = match piece {
-            Piece::User { text } => StepProto {
+            Piece::User { text, media } => StepProto {
                 kind: USER_INPUT,
                 status: DONE,
                 user_input: Some(UserInput {
                     text: text.clone(),
                     query: Some(Query { text: text.clone() }),
+                    media: user_media(media, upload_dir, &mut upload_index)?,
                 }),
                 ..Default::default()
             },
@@ -641,6 +644,10 @@ struct UserInput {
     text: String,
     #[prost(message, optional, tag = "3")]
     query: Option<Query>,
+    /// Images the CLI itself would attach from a clipboard paste (field 9 in
+    /// a user input step).
+    #[prost(message, repeated, tag = "9")]
+    media: Vec<Media>,
 }
 
 #[derive(Message)]
@@ -731,6 +738,12 @@ struct Media {
     mime_type: String,
     #[prost(bytes, tag = "2")]
     data: Vec<u8>,
+    /// `file` for a user upload; empty for a tool-result image.
+    #[prost(string, tag = "4")]
+    source: String,
+    /// Uploaded copy's path for a user image; empty for a tool-result image.
+    #[prost(string, tag = "5")]
+    path: String,
     #[prost(message, optional, tag = "23")]
     metadata: Option<MediaMetadata>,
 }
@@ -750,6 +763,8 @@ fn media_message(image: &PieceMedia) -> Media {
     Media {
         mime_type: image.mime_type.clone(),
         data: image.data.clone(),
+        source: String::new(),
+        path: String::new(),
         metadata: Some(MediaMetadata {
             size: image.data.len() as i64,
             width,
@@ -758,6 +773,62 @@ fn media_message(image: &PieceMedia) -> Media {
     }
 }
 
+/// User-attached images. The CLI stores them on the user input step (field
+/// 9) and keeps a copy under `<brain>/<cascade>/.user_uploaded`, so mirror
+/// its own clipboard upload layout (`source=file`, a path, size metadata).
+fn user_media(
+    images: &[PieceMedia],
+    upload_dir: &Path,
+    upload_index: &mut usize,
+) -> anyhow::Result<Vec<Media>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::platform::ensure_owner_only_dir(upload_dir)
+        .with_context(|| format!("create {}", upload_dir.display()))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(images.len());
+    for image in images {
+        let path = upload_dir.join(format!(
+            "uploaded_media_{}_{stamp}.{}",
+            *upload_index,
+            media_extension(&image.mime_type)
+        ));
+        *upload_index += 1;
+        crate::platform::write_owner_only(&path, &image.data)
+            .with_context(|| format!("write {}", path.display()))?;
+        let (width, height) = image_dimensions(&image.data).unwrap_or((0, 0));
+        out.push(Media {
+            mime_type: image.mime_type.clone(),
+            data: image.data.clone(),
+            source: "file".to_owned(),
+            path: path.to_string_lossy().into_owned(),
+            metadata: Some(MediaMetadata {
+                size: image.data.len() as i64,
+                width,
+                height,
+            }),
+        });
+    }
+    Ok(out)
+}
+
+/// Extensions for the media types AGY accepts for a pasted upload.
+fn media_extension(mime_type: &str) -> &'static str {
+    match mime_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/svg+xml" => "svg",
+        _ => "bin",
+    }
+}
 /// Read the pixel size from the formats native screenshot tools return.
 fn image_dimensions(data: &[u8]) -> Option<(i32, i32)> {
     if data.len() >= 24 && data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
