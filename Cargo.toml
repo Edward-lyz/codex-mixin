@@ -2,7 +2,7 @@
 members = ["crates/platform"]
 
 [workspace.package]
-version = "1.0.9"
+version = "1.0.10"
 edition = "2024"
 license = "CC-BY-NC-4.0"
 

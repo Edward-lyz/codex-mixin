@@ -578,7 +578,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codex-mixin"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "codex-mixin-platform"
-version = "1.0.9"
+version = "1.0.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -3165,8 +3165,8 @@ dependencies = [
  "bitflags 2.13.2",
  "bytes",
  "futures-core",
- "http 1.4.2",
- "http-body 1.0.1",
+ "http",
+ "http-body",
  "http-body-util",
  "percent-encoding",
  "pin-project-lite",

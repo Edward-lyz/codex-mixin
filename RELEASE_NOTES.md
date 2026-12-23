@@ -1,4 +1,22 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.10
+
+### 主要更新
+
+- **AGY 推理档位折叠与缓存增强**：将 AGY 目录中按推理档位拆分的模型折叠为基础模型，请求高档位时自动向下匹配可用档位；缓存预热优先复用常驻 CLI 会话以命中服务端 Prompt Cache；上游发生瞬时错误时等待 CLI 自身重试并保留会话与缓存；对话历史与工具调用结果均支持携带图片。
+- **上下文归档自动控容**：活跃上下文归档默认限定在 500 MB 以内并自动回收，精简手动调优配置项。
+- **Pi Roam 接入**：新增 Pi Roam 客户端发现与默认服务接入支持。
+- **Fusion 审查提效**：Critique 审查前自动预取 `git status` 与 `git diff`，阻塞性结论需锚定实际源码或变更行；全票通过时直接采用初稿跳过多余合成轮次；模型发现刷新期间保留既有修复状态。
+
+### 问题修复
+
+- **Fusion V2 上下文压缩**：修复 Fusion 使用自定义最终模型时 V2 上下文压缩失败的问题，在展开归档前先校验压缩项，避免无效请求改写原会话归档（#254）。
+- **AGY 稳定性与兼容性**：修复折叠模型传参、子代理消息与工具结果同轮到达导致重建会话、长位数工具调用 ID 截断、访问令牌提前刷新、模型 ID 被误脱敏及回放文本不一致等问题。
+- **Gemini 工具缓存**：避免将 `tool_search` 结果混入缓存的工具列表。
+- **用量统计**：修复 `strip_context_suffix` 处理非 ASCII 字符边界时可能触发 panic 的问题。
+
+感谢 @jjacell 修复 Fusion V2 上下文压缩问题。
+
 ## v1.0.9
 
 ### 主要更新
@@ -651,6 +669,24 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.10
+
+### 主要更新
+
+- **AGY 推理檔位摺疊與快取增強**：將 AGY 目錄中依推理檔位拆分的模型摺疊為基礎模型，請求高檔位時自動向下匹配可用檔位；快取預熱優先複用常駐 CLI 工作階段以命中服務端 Prompt Cache；上游發生瞬時錯誤時等待 CLI 自身重試並保留工作階段與快取；對話歷史與工具呼叫結果皆支援攜帶圖片。
+- **上下文歸檔自動控容**：活躍上下文歸檔預設限定在 500 MB 以內並自動回收，精簡手動調校設定項。
+- **Pi Roam 接入**：新增 Pi Roam 用戶端偵測與預設服務接入支援。
+- **Fusion 審查提效**：Critique 審查前自動預取 `git status` 與 `git diff`，阻塞性結論須錨定實際原始碼或變更行；全票通過時直接採用初稿並略過多餘合成輪次；模型探索重新整理期間保留既有修復狀態。
+
+### 錯誤修正
+
+- **Fusion V2 上下文壓縮**：修正 Fusion 使用自訂最終模型時 V2 上下文壓縮失敗的問題，在展開歸檔前先校驗壓縮項，避免無效請求改寫原工作階段歸檔（#254）。
+- **AGY 穩定性與相容性**：修正摺疊模型傳參、子代理訊息與工具結果同輪到達導致重建工作階段、長位數工具呼叫 ID 截斷、存取權杖提前重新整理、模型 ID 被誤脫敏及回放文字不一致等問題。
+- **Gemini 工具快取**：避免將 `tool_search` 結果混入快取的工具清單。
+- **用量統計**：修正 `strip_context_suffix` 處理非 ASCII 字元邊界時可能觸發 panic 的問題。
+
+感謝 @jjacell 修正 Fusion V2 上下文壓縮問題。
+
 ## v1.0.9
 
 本次更新擴充外掛 API 1.1、改善 AGY 模型接入與 Fusion 多步驟任務，並強化 Mixin 與 Codex App 的帳號連動。
@@ -1305,6 +1341,24 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.10
+
+### Highlights
+
+- **AGY effort folding and prompt cache improvements**: Folds effort-suffixed AGY directory entries into base models and clamps requested effort to the nearest supported level; warms prompt caches through the resident CLI session when available; waits for the CLI's own retry on transient upstream errors to preserve sessions and caches; supports inline images in both user messages and tool results.
+- **Bounded context archive**: Caps the active context archive at 500 MB with automatic reclamation and retires manual tuning controls.
+- **Pi Roam support**: Adds Pi Roam client discovery and default server integration.
+- **Faster Fusion reviews**: Prefetches `git status` and `git diff` before Critique reviews, requires blocking findings to anchor in observed source or diff lines, short-circuits unanimous approvals directly to the root draft, and preserves repair state across unrelated model discovery reloads.
+
+### Fixes
+
+- **Fusion V2 compaction**: Keeps Fusion V2 compaction local when using a native-capable final model and validates compaction items before expanding archived checkpoints so invalid requests do not mutate the session archive (#254).
+- **AGY stability and compatibility**: Fixes folded model variant flags, session resets when subagent messages arrive alongside tool results, variable-width call ID preservation, proactive access token refresh, model ID preservation during framework scrubbing, and replay text matching.
+- **Gemini tool cache**: Keeps `tool_search` results out of the cached tool declaration list.
+- **Usage reporting**: Prevents a non-ASCII char-boundary panic in `strip_context_suffix`.
+
+Thanks to @jjacell for fixing Fusion V2 compaction.
+
 ## v1.0.9
 
 This release expands Plugin API 1.1, improves AGY integration and multi-step Fusion tasks, and keeps Mixin in sync with the active Codex App account.
