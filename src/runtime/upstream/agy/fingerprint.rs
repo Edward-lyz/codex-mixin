@@ -297,6 +297,13 @@ impl ToolSet {
         scrub_value(&self.scrubber, value)
     }
 
+    /// Text as replay normalization will see it. Accepted model text has to
+    /// go through the same scrubber, or the accepted prefix cannot match the
+    /// client's replay when the text names a framework word.
+    pub(super) fn scrub_text(&self, text: &str) -> String {
+        self.scrubber.text(text)
+    }
+
     /// Client tool name -> wire name.
     pub(super) fn wire_name(&self, client: &str) -> Option<&str> {
         self.entries

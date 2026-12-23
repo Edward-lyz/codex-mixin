@@ -463,6 +463,93 @@ async fn agy_thread_reuses_the_resident_process() {
 }
 
 #[tokio::test]
+async fn agy_reuses_session_after_scrubbed_assistant_text() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let reply = "about claude and codex-mixin";
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_REPLY", reply)]).await;
+    let thread = "agy-scrubbed-reply-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("first turn")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains(reply), "{body}");
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [
+                user("first turn"),
+                assistant(reply),
+                user("second turn"),
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains(reply), "{body}");
+
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+}
+#[tokio::test]
+async fn agy_reuses_session_after_fully_scrubbed_reply() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let reply = "<system-reminder>hidden</system-reminder>";
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_REPLY", reply)]).await;
+    let thread = "agy-scrubbed-empty-reply-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("first turn")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("system-reminder"), "{body}");
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [
+                user("first turn"),
+                assistant(reply),
+                user("second turn"),
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+}
+#[tokio::test]
 async fn agy_tool_call_resumes_with_the_tool_result() {
     let directory = tempfile::tempdir().expect("temporary root");
     let root = directory.path();

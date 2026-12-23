@@ -865,7 +865,7 @@ async fn run_loop(
                         emit_parts(sender, Value::Array(parts)).await?;
                         emit_finish(sender, &usage).await?;
                         session.accepted.push(Piece::Planner {
-                            text: response_text,
+                            text: tools.scrub_text(&response_text),
                             calls: calls
                                 .into_iter()
                                 .map(|call| Call {
@@ -881,9 +881,10 @@ async fn run_loop(
                     }
                     if planner.calls.is_empty() {
                         emit_finish(sender, &usage).await?;
-                        if !response_text.trim().is_empty() {
+                        let text = tools.scrub_text(&response_text);
+                        if !text.trim().is_empty() {
                             session.accepted.push(Piece::Planner {
-                                text: response_text,
+                                text,
                                 calls: Vec::new(),
                             });
                         }
