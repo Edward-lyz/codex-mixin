@@ -30,7 +30,15 @@ const DEFAULT_GITHUB_API_ORIGIN: &str = "https://api.github.com";
 const GITHUB_API_ORIGIN_ENV: &str = "CODEX_MIXIN_PLUGIN_GITHUB_API_ORIGIN";
 const GITHUB_API_USER_AGENT: &str = concat!("codex-mixin/", env!("CARGO_PKG_VERSION"));
 const GITHUB_RAW_HOST: &str = "raw.githubusercontent.com";
-const MAX_GITHUB_METADATA_BYTES: usize = 1024 * 1024;
+const MAX_GITHUB_RETRY_AFTER_SECONDS: u64 = 30;
+
+/// Base64 expands a file by 4/3; the JSON wrapper adds a small fixed overhead.
+fn github_contents_response_limit(max_bytes: usize) -> usize {
+    max_bytes
+        .saturating_mul(4)
+        .saturating_div(3)
+        .saturating_add(64 * 1024)
+}
 
 #[derive(Clone, Copy)]
 struct FetchTarget<'a> {
@@ -246,8 +254,12 @@ async fn fetch_github_contents(
 ) -> anyhow::Result<Vec<u8>> {
     let contents_url = github_api_url(origin, raw, GithubApiResource::Contents)?;
     let response = github_api_request(&contents_url, "application/vnd.github+json").await?;
-    let metadata =
-        read_bounded_response(response, MAX_GITHUB_METADATA_BYTES, "GitHub API metadata").await?;
+    let metadata = read_bounded_response(
+        response,
+        github_contents_response_limit(max_bytes),
+        "GitHub API metadata",
+    )
+    .await?;
     let contents: GithubContents =
         serde_json::from_slice(&metadata).context("parse GitHub API contents response")?;
     ensure!(
@@ -273,7 +285,7 @@ async fn fetch_github_contents(
             .decode(compact.as_bytes())
             .context("decode GitHub API file content")?;
         ensure!(
-            decoded.len() as u64 == contents.size,
+            decoded.len() as u64 == contents.size && decoded.len() as u64 <= max_bytes as u64,
             "GitHub API file size mismatch"
         );
         return Ok(decoded);
@@ -301,15 +313,23 @@ fn should_fallback(error: &anyhow::Error) -> bool {
     else {
         return false;
     };
-    if error.is_status() {
-        return error.status().is_some_and(|status| {
-            status == reqwest::StatusCode::FORBIDDEN
-                || status == reqwest::StatusCode::REQUEST_TIMEOUT
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error()
-        });
+    if let Some(status) = error.status() {
+        return status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error();
     }
     error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+}
+
+/// GitHub sends `Retry-After` in seconds; other formats keep the original error.
+fn retry_after_seconds(response: &reqwest::Response) -> Option<Duration> {
+    let value = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    let seconds = value.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(
+        seconds.min(MAX_GITHUB_RETRY_AFTER_SECONDS),
+    ))
 }
 
 async fn fetch_bytes_direct(
@@ -317,14 +337,27 @@ async fn fetch_bytes_direct(
     max_bytes: usize,
     target: FetchTarget<'_>,
 ) -> anyhow::Result<Vec<u8>> {
-    let response = market_client()?
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("{} from {url}", target.request))?
-        .error_for_status()
-        .with_context(|| format!("{}: {url}", target.status))?;
-    read_bounded_response(response, max_bytes, target.label).await
+    let client = market_client()?;
+    let mut retried_rate_limit = false;
+    loop {
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("{} from {url}", target.request))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && !retried_rate_limit
+            && let Some(delay) = retry_after_seconds(&response)
+        {
+            retried_rate_limit = true;
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        let response = response
+            .error_for_status()
+            .with_context(|| format!("{}: {url}", target.status))?;
+        return read_bounded_response(response, max_bytes, target.label).await;
+    }
 }
 
 async fn fetch_bytes_with_fallback(
@@ -721,4 +754,134 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        format!("http://{addr}")
+    }
+
+    fn target() -> FetchTarget<'static> {
+        FetchTarget {
+            label: "test file",
+            request: "fetch test file",
+            status: "test file fetch failed",
+        }
+    }
+
+    async fn status_error(status: StatusCode) -> reqwest::Error {
+        let app = Router::new().route("/", get(move || async move { (status, "denied") }));
+        let base = spawn(app).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("send status test");
+        response
+            .error_for_status()
+            .expect_err("expected an HTTP error")
+    }
+
+    #[tokio::test]
+    async fn denial_statuses_do_not_fallback() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let error = anyhow::Error::from(status_error(status).await);
+            assert!(!should_fallback(&error), "{status} must not fallback");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_retries_the_same_source_once() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "0")],
+                            "rate limited",
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::OK, "ok").into_response()
+                    }
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let bytes = fetch_bytes_direct(&format!("{base}/"), 1024, target())
+            .await
+            .expect("rate limit retry");
+        assert_eq!(bytes, b"ok");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_without_retry_after_does_not_retry() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::TOO_MANY_REQUESTS, "rate limited")
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let error = fetch_bytes_direct(&format!("{base}/"), 1024, target())
+            .await
+            .expect_err("429 must fail");
+        assert!(!should_fallback(&error), "429 must not fallback");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn forbidden_does_not_retry_or_fallback() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::FORBIDDEN, "denied")
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let error = fetch_bytes_direct(&format!("{base}/"), 1024, target())
+            .await
+            .expect_err("403 must fail");
+        assert!(!should_fallback(&error), "403 must not fallback");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
 }

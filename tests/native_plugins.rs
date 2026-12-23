@@ -64,13 +64,21 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-async fn run_cli_json(root: &Path, args: &[&str], extra_envs: &[(&str, &str)]) -> Value {
+async fn run_cli_output(
+    root: &Path,
+    args: &[&str],
+    extra_envs: &[(&str, &str)],
+) -> std::process::Output {
     let mut cmd = common::tokio_cli(root);
     cmd.arg("--no-tui").args(args);
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
-    let output = cmd.output().await.expect("spawn isolated codex-mixin CLI");
+    cmd.output().await.expect("spawn isolated codex-mixin CLI")
+}
+
+async fn run_cli_json(root: &Path, args: &[&str], extra_envs: &[(&str, &str)]) -> Value {
+    let output = run_cli_output(root, args, extra_envs).await;
     assert!(
         output.status.success(),
         "CLI {:?} failed:\nstdout:\n{}\nstderr:\n{}",
@@ -108,8 +116,15 @@ struct GithubApiFixture {
 
 async fn github_contents(
     State(fixture): State<GithubApiFixture>,
+    headers: HeaderMap,
     AxumPath(params): AxumPath<HashMap<String, String>>,
 ) -> Response {
+    assert_eq!(
+        headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.github+json")
+    );
     fixture.contents_requests.fetch_add(1, Ordering::SeqCst);
     let path = params.get("path").map(String::as_str).unwrap_or("");
     let body = match path {
@@ -135,8 +150,15 @@ async fn github_contents(
 
 async fn github_blob(
     State(fixture): State<GithubApiFixture>,
+    headers: HeaderMap,
     AxumPath(params): AxumPath<HashMap<String, String>>,
 ) -> Response {
+    assert_eq!(
+        headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.github.raw+json")
+    );
     fixture.blob_requests.fetch_add(1, Ordering::SeqCst);
     let sha = params.get("sha").map(String::as_str).unwrap_or("");
     if sha != fixture.blob_sha.as_str() {
@@ -402,6 +424,62 @@ async fn native_plugin_market_falls_back_to_github_api() {
     assert_eq!(installed["enabled"], true);
     assert!(fixture.contents_requests.load(Ordering::SeqCst) >= 3);
     assert!(fixture.blob_requests.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn native_plugin_market_contents_near_inline_limit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let filler = "x".repeat(900 * 1024);
+    let market_json = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "plugins": [{
+            "id": "demo-redact",
+            "name": "Demo Redact",
+            "version": "1.0.0",
+            "description": filler,
+            "kinds": ["middleware"],
+            "runtime": "declarative",
+            "download_url": "https://raw.githubusercontent.com/Edward-lyz/codex-mixin-plugins/main/dist/demo-redact.tar.gz",
+            "sha256": "0123456789abcdef0123456789abcdef01234567",
+        }]
+    }))
+    .expect("market bytes");
+    let encoded_len = base64::engine::general_purpose::STANDARD
+        .encode(&market_json)
+        .len();
+    assert!(
+        encoded_len > 1024 * 1024,
+        "fixture base64 must exceed the old 1 MiB cap"
+    );
+    let fixture = GithubApiFixture {
+        market: Arc::new(market_json),
+        bundle: Arc::new(Vec::new()),
+        blob_sha: Arc::new("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        contents_requests: Arc::new(AtomicUsize::new(0)),
+        blob_requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(github_contents),
+        )
+        .with_state(fixture.clone());
+    let api_addr = spawn_router(app).await;
+    let api_origin = format!("http://{api_addr}");
+    let market_url =
+        "https://raw.githubusercontent.com/Edward-lyz/codex-mixin-plugins/main/market.json";
+    let market = run_cli_json(
+        temp.path(),
+        &["plugin", "native", "market", "--json"],
+        &[
+            ("CODEX_MIXIN_PLUGIN_MARKET_URL", market_url),
+            ("CODEX_MIXIN_PLUGIN_GITHUB_API_ORIGIN", api_origin.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(market.as_array().unwrap().len(), 1);
+    assert_eq!(market[0]["id"], "demo-redact");
+    assert!(fixture.contents_requests.load(Ordering::SeqCst) >= 1);
 }
 
 #[tokio::test]
