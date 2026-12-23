@@ -4,6 +4,8 @@ Mixin 可以从配置的市场、目录、tar.gz 直链、npm 精确版本或 Gi
 
 市场有三种选包方式。普通 `plugins` 记录保留兼容包，`negotiated` 提供协商版。需要新宿主才能解析的清单可声明 `capability_upgrade`，只有所列能力全部存在且包版本更高才会作为协商候选。没有旧版实现的新插件放在 `negotiated_plugins`，旧宿主会忽略该字段。所有包仍要核对摘要和身份，安装时独立授权。
 
+市场索引和直链默认访问 `raw.githubusercontent.com`。该主机不可达时，宿主会对同一仓库和固定引用改用 GitHub API 拉取索引与包内容；大文件经 Git blob API 获取，仍按市场清单中的 SHA-256 校验。默认 API origin 为 `https://api.github.com`，可用环境变量 `CODEX_MIXIN_PLUGIN_GITHUB_API_ORIGIN` 指定可信镜像；值只接受 HTTPS origin 或数值环回 HTTP origin。
+
 ## 预览和安装
 
 以下命令在任意工作目录运行。示例的包名、仓库、版本和提交是占位值，替换为实际存在并由你信任的原生 Mixin 插件。

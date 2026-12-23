@@ -32,18 +32,20 @@ mod tools;
 #[path = "native_plugins/v2.rs"]
 mod v2;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use codex_mixin::config::{
     FailoverRoute, GatewayConfig, StoredGatewayConfig, ThinkingMode, load_stored_config_from_path,
     save_stored_config_to_path,
@@ -93,6 +95,59 @@ fn build_tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
     }
     let encoder = builder.into_inner().expect("finish tar");
     encoder.finish().expect("finish gzip")
+}
+
+#[derive(Clone)]
+struct GithubApiFixture {
+    market: Arc<Vec<u8>>,
+    bundle: Arc<Vec<u8>>,
+    blob_sha: Arc<String>,
+    contents_requests: Arc<AtomicUsize>,
+    blob_requests: Arc<AtomicUsize>,
+}
+
+async fn github_contents(
+    State(fixture): State<GithubApiFixture>,
+    AxumPath(params): AxumPath<HashMap<String, String>>,
+) -> Response {
+    fixture.contents_requests.fetch_add(1, Ordering::SeqCst);
+    let path = params.get("path").map(String::as_str).unwrap_or("");
+    let body = match path {
+        "market.json" => json!({
+            "type": "file",
+            "size": fixture.market.len(),
+            "sha": "1111111111111111111111111111111111111111",
+            "content": base64::engine::general_purpose::STANDARD
+                .encode(fixture.market.as_slice()),
+            "encoding": "base64",
+        }),
+        "dist/demo-redact.tar.gz" => json!({
+            "type": "file",
+            "size": fixture.bundle.len(),
+            "sha": fixture.blob_sha.as_str(),
+            "content": "",
+            "encoding": "none",
+        }),
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn github_blob(
+    State(fixture): State<GithubApiFixture>,
+    AxumPath(params): AxumPath<HashMap<String, String>>,
+) -> Response {
+    fixture.blob_requests.fetch_add(1, Ordering::SeqCst);
+    let sha = params.get("sha").map(String::as_str).unwrap_or("");
+    if sha != fixture.blob_sha.as_str() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "application/octet-stream")],
+        fixture.bundle.as_ref().clone(),
+    )
+        .into_response()
 }
 
 async fn spawn_router(app: Router) -> SocketAddr {
@@ -246,6 +301,107 @@ async fn native_plugin_market_install_sha256_and_lifecycle() {
         .env("CODEX_MIXIN_PLUGIN_MARKET_URL", &market_url);
     let bad_out = bad_cmd.output().await.expect("spawn tampered install");
     assert!(!bad_out.status.success(), "tampered SHA-256 must fail");
+}
+
+#[tokio::test]
+async fn native_plugin_market_falls_back_to_github_api() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let manifest = json!({
+        "schema_version": 1,
+        "id": "demo-redact",
+        "name": "Demo Redact",
+        "version": "1.0.0",
+        "description": "Deterministic test redaction plugin",
+        "kinds": ["middleware"],
+        "runtime": { "kind": "declarative" },
+        "capabilities": { "hooks": ["before_request", "on_stream_event"] },
+        "permissions": { "read_body": true, "mutate_body": true },
+        "declarative": {
+            "redaction_rules": [{
+                "id": "api_keys",
+                "label": "API Keys",
+                "kind_tag": "KEY",
+                "pattern": "\\bsk-[A-Za-z0-9]{16,}\\b",
+                "action": "mask_reversible",
+                "enabled": true
+            }]
+        }
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest bytes");
+    let mut random = 0x9e3779b9u32;
+    let payload: Vec<u8> = (0..1024 * 1024 + 1024)
+        .map(|_| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as u8
+        })
+        .collect();
+    let bundle = build_tar_gz(&[
+        ("mixin-plugin.json", manifest_bytes.as_slice()),
+        ("payload.bin", payload.as_slice()),
+    ]);
+    assert!(
+        bundle.len() > 1024 * 1024,
+        "fixture bundle must exceed the inline content limit"
+    );
+    let digest = sha256_hex(&bundle);
+    let market_json = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "plugins": [{
+            "id": "demo-redact",
+            "name": "Demo Redact",
+            "version": "1.0.0",
+            "description": "Deterministic test redaction plugin",
+            "kinds": ["middleware"],
+            "runtime": "declarative",
+            "download_url": "https://raw.githubusercontent.com/Edward-lyz/codex-mixin-plugins/main/dist/demo-redact.tar.gz",
+            "sha256": digest,
+        }]
+    }))
+    .expect("market bytes");
+    let fixture = GithubApiFixture {
+        market: Arc::new(market_json),
+        bundle: Arc::new(bundle),
+        blob_sha: Arc::new("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        contents_requests: Arc::new(AtomicUsize::new(0)),
+        blob_requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(github_contents),
+        )
+        .route("/repos/{owner}/{repo}/git/blobs/{sha}", get(github_blob))
+        .with_state(fixture.clone());
+    let api_addr = spawn_router(app).await;
+    let api_origin = format!("http://{api_addr}");
+    let market_url =
+        "https://raw.githubusercontent.com/Edward-lyz/codex-mixin-plugins/main/market.json";
+    let envs = [
+        ("CODEX_MIXIN_PLUGIN_MARKET_URL", market_url),
+        ("CODEX_MIXIN_PLUGIN_GITHUB_API_ORIGIN", api_origin.as_str()),
+    ];
+
+    let market = run_cli_json(
+        temp.path(),
+        &["plugin", "native", "market", "--json"],
+        &envs,
+    )
+    .await;
+    assert_eq!(market.as_array().unwrap().len(), 1);
+    assert_eq!(market[0]["id"], "demo-redact");
+
+    let installed = run_cli_json(
+        temp.path(),
+        &["plugin", "native", "install", "demo-redact", "--json"],
+        &envs,
+    )
+    .await;
+    assert_eq!(installed["id"], "demo-redact");
+    assert_eq!(installed["enabled"], true);
+    assert!(fixture.contents_requests.load(Ordering::SeqCst) >= 3);
+    assert!(fixture.blob_requests.load(Ordering::SeqCst) >= 1);
 }
 
 #[tokio::test]
