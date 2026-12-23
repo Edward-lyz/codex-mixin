@@ -80,9 +80,9 @@ where
     let request = request
         .into_client_request()
         .context("failed to build websocket request")?;
-    // Keep the existing ring transport explicit: ECH adds a second provider.
+    // Select aws-lc-rs explicitly because transitive deps also enable ring.
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(rustls::RootCertStore {

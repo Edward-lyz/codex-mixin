@@ -30,13 +30,14 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 fn tls_server(cert: &'static [u8]) -> TlsAcceptor {
     let key = PrivatePkcs8KeyDer::from(include_bytes!("fixtures/server-key.der").as_slice());
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert)], key.into())
-            .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![CertificateDer::from(cert)], key.into())
+    .unwrap();
     TlsAcceptor::from(Arc::new(config))
 }
 
@@ -49,12 +50,13 @@ async fn open(proxy_url: &str, trust_test_ca: bool) -> anyhow::Result<UpstreamWe
             ))
             .unwrap();
     }
-    let tls =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let tls = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let proxy =
         ProxySelection::from_lookup(&|name| (name == "HTTPS_PROXY").then(|| proxy_url.to_owned()));
     let mut request = ORIGIN_URL.into_client_request().unwrap();
