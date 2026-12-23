@@ -988,6 +988,9 @@ impl WarmupManager {
                         "stored warmup request could not be decoded".to_owned(),
                     );
                 };
+                // The live-session path submits WARMUP_PROMPT through the TUI,
+                // so it needs the request as the client sent it.
+                let original = replay.clone();
                 let has_wrapped_request = replay.get("request").is_some_and(Value::is_object);
                 let contents = if has_wrapped_request {
                     replay["request"].get_mut("contents")
@@ -1020,16 +1023,38 @@ impl WarmupManager {
                         let Some(permit) = self.upstream.reserve_agy_warmup() else {
                             return WarmupRunResult::Deferred;
                         };
-                        self.upstream
-                            .send_resumed_gemini_reserved(
+                        match self
+                            .upstream
+                            .warm_resumed_gemini_reserved(
                                 provider,
                                 job.key.model.as_str(),
-                                replay.clone(),
+                                &original,
                                 job.effort.as_deref(),
-                                None,
+                                &job.key.session,
+                                WARMUP_PROMPT,
                                 permit,
                             )
                             .await
+                        {
+                            Some(result) => result,
+                            None => {
+                                // No matching resident session: fall back to
+                                // the historical new-session replay.
+                                let Some(permit) = self.upstream.reserve_agy_warmup() else {
+                                    return WarmupRunResult::Deferred;
+                                };
+                                self.upstream
+                                    .send_resumed_gemini_reserved(
+                                        provider,
+                                        job.key.model.as_str(),
+                                        replay.clone(),
+                                        job.effort.as_deref(),
+                                        None,
+                                        permit,
+                                    )
+                                    .await
+                            }
+                        }
                     }
                     Some(AgyWarmupTransport::Http) => self
                         .upstream

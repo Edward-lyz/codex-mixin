@@ -131,6 +131,59 @@ impl UpstreamAccess {
         Ok(sessions::byte_stream(receiver))
     }
 
+    /// Warm the prompt cache of the resident AGY CLI session for `thread` by
+    /// submitting a short prompt through its terminal. Returns None when no
+    /// matching session is resident (the caller falls back to a new session,
+    /// whose prompt carries a fresh conversation id and cannot hit the cache).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn warm_resumed_gemini_reserved(
+        &self,
+        provider: &ProviderRuntime,
+        model: &str,
+        request: &Value,
+        effort: Option<&str>,
+        thread: &str,
+        prompt: &str,
+        permit: OwnedSemaphorePermit,
+    ) -> Option<Result<BoxStream<'static, Result<Bytes, reqwest::Error>>, GatewayError>> {
+        let definition = provider.definition();
+        let normalized = fingerprint::normalize(request).ok()?;
+        let (model_arg, effort_arg) = cli_model_flags(provider, model, effort).ok()?;
+        let fingerprint = session_fingerprint(&model_arg, effort_arg, &normalized);
+        let key = (provider.id().to_owned(), thread.to_owned());
+        let session = self.agy.take(&key).await?;
+        let same_history = session.fingerprint == fingerprint
+            && normalized.pieces.len() <= session.accepted.len()
+            && normalized
+                .pieces
+                .iter()
+                .zip(&session.accepted)
+                .all(|(left, right)| left.same(right));
+        let login_ok = auth::agy::personal_token(definition)
+            .await
+            .ok()
+            .is_some_and(|token| session.started_with_login_expiry(token.expiry()));
+        if !same_history || !login_ok || session.has_pending_calls() {
+            self.agy.put(key, session).await;
+            return None;
+        }
+        if let Err(error) = session.ensure_model_family().await {
+            tracing::warn!(error = %error, "AGY generation metadata patch failed");
+        }
+        if session.submit(prompt).await.is_err() {
+            return None;
+        }
+        let accepted = session.accepted.clone();
+        let tools = normalized.tools;
+        let (sender, receiver) = tokio::sync::mpsc::channel(sessions::EVENT_QUEUE);
+        let sessions = self.agy.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            sessions::drive_warm(session, sessions, key, tools, sender, accepted).await;
+        });
+        Some(Ok(sessions::byte_stream(receiver)))
+    }
+
     /// HTTP Gemini endpoint for providers that are not the personal AGY CLI
     /// (the Gemini CLI preset and custom Gemini-compatible providers).
     pub(crate) async fn send_gemini_http(

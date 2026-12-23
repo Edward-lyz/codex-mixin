@@ -57,7 +57,7 @@ def planner_payload(text, calls, done):
 def usage_meta(inp, out, cached, thoughts, candidates):
     usage = (fvarint(2, inp) + fvarint(3, out) + fvarint(5, cached)
              + fvarint(9, thoughts) + fvarint(10, candidates))
-    return fbytes(5, fbytes(9, usage))
+    return fbytes(9, usage)
 
 def tool_payload(cid, name, args, output):
     tc = fstr(1, cid) + fstr(2, name) + fstr(3, json.dumps(args))
@@ -125,7 +125,7 @@ def next_index():
 
 def write_planner(idx, text, calls, done):
     payload = planner_payload(text, calls, done)
-    meta = usage_meta(10, 5, 0, 2, 3) if done else None
+    meta = usage_meta(10, 5, int(os.environ.get("TEST_AGY_CACHE", "0")), 2, 3) if done else None
     conn = sqlite3.connect(db, timeout=5)
     conn.execute("INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?,?,?,?,?)", (idx, 15, 3 if done else 8, payload, meta))
     conn.commit()
@@ -1956,4 +1956,114 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
     let output = result["output"].as_str().unwrap_or_default();
     assert!(output.contains("TOOL-OUTPUT"), "{output}");
     assert!(output.contains("SUBAGENT-APPROVED"), "{output}");
+}
+
+fn enable_cache_warmup(config_path: &Path) {
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(config_path).expect("read config"))
+            .expect("config json");
+    config["providers"][0]["cache_warmup"] = json!({
+        "enabled": true,
+        "interval_seconds": 30,
+        "max_duration_seconds": 180,
+    });
+    std::fs::write(
+        config_path,
+        serde_json::to_vec(&config).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+async fn warmup_snapshot(address: SocketAddr) -> Value {
+    reqwest::Client::new()
+        .get(format!("http://{address}/v1/warmup"))
+        .bearer_auth(AGY_CLIENT_KEY)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn agy_cache_warmup_reuses_the_resident_session() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let config = write_config(root);
+    enable_cache_warmup(&config);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_CACHE", "100")]).await;
+    let thread = "agy-warmup-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("warm this prefix")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = warmup_snapshot(address).await;
+        let seen = status["cache"].as_array().is_some_and(|cache| {
+            cache.iter().any(|entry| {
+                entry["provider_id"] == "agy"
+                    && entry["kind"] == "agy"
+                    && entry["last_cache_read_tokens"]
+                        .as_u64()
+                        .is_some_and(|tokens| tokens > 0)
+            })
+        });
+        if seen {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let events = log_events(&log);
+            let spawns = count_events(&events, "spawn");
+            let inputs: Vec<Value> = events
+                .iter()
+                .filter(|event| event["event"] == "input")
+                .map(|event| event["text"].clone())
+                .collect();
+            panic!(
+                "warmup did not record a cache read: {status}; spawns={spawns} inputs={inputs:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let events = log_events(&log);
+    assert_eq!(
+        count_events(&events, "spawn"),
+        1,
+        "warmup must reuse the resident session: {events:?}"
+    );
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [
+                user("warm this prefix"),
+                assistant("AGY_RESUME_OK"),
+                user("second"),
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    assert_eq!(count_events(&log_events(&log), "spawn"), 1);
 }

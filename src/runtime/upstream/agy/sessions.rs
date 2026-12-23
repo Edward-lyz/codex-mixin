@@ -80,7 +80,7 @@ impl AgySessions {
         self.idle.lock().await.remove(key)
     }
 
-    async fn put(self: &Arc<Self>, key: (String, String), mut session: Session) {
+    pub(super) async fn put(self: &Arc<Self>, key: (String, String), mut session: Session) {
         session.last_used = Instant::now();
         let mut idle = self.idle.lock().await;
         idle.retain(|_, session| session.last_used.elapsed() < IDLE_TTL);
@@ -152,11 +152,11 @@ pub(super) struct Session {
     desk: Arc<LiveTools>,
     database: PathBuf,
     model_family: String,
-    fingerprint: u64,
+    pub(super) fingerprint: u64,
     /// Expiry of the access-token document the CLI was started with. The CLI
     /// reads that document once at startup and never sees a later refresh.
     login_expiry: chrono::DateTime<chrono::Utc>,
-    accepted: Vec<Piece>,
+    pub(super) accepted: Vec<Piece>,
     next_step: usize,
     last_used: Instant,
     _cleanup: Option<ConversationFile>,
@@ -183,6 +183,10 @@ impl Session {
 
     pub(super) fn deliver(&self, results: Vec<(String, Value)>) {
         self.desk.deliver(results);
+    }
+
+    pub(super) fn has_pending_calls(&self) -> bool {
+        !self.desk.pending().is_empty()
     }
 
     pub(super) async fn submit(&self, text: &str) -> Result<(), GatewayError> {
@@ -763,6 +767,39 @@ fn tap_thread(db: PathBuf, start: usize, stop: Arc<AtomicBool>, tx: mpsc::Sender
             }
         }
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Drive one warmup turn on a resident session, then restore `accepted`:
+/// the client never saw this exchange.
+pub(super) async fn drive_warm(
+    mut session: Session,
+    sessions: Arc<AgySessions>,
+    key: (String, String),
+    tools: ToolSet,
+    sender: mpsc::Sender<Bytes>,
+    accepted: Vec<Piece>,
+) {
+    match run(&mut session, &tools, &sender).await {
+        Ok(()) => {
+            if session.has_pending_calls() {
+                // The warmup reply called a tool instead of answering: the
+                // session is parked on a call the client never saw. Drop it
+                // rather than leave an unusable session in the idle map.
+                return;
+            }
+            session.accepted = accepted;
+            sessions.put(key, session).await;
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "personal Antigravity warmup turn failed");
+            let failure = json!(
+                {"error": {"message": "Personal Antigravity CLI could not finish the warmup turn"}}
+            );
+            let _ = sender
+                .send(encode_raw_event("message", &failure.to_string()))
+                .await;
+        }
     }
 }
 
