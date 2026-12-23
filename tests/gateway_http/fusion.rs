@@ -2865,54 +2865,79 @@ async fn check_fusion_v2(websocket: bool, archived: bool) {
     );
     assert!(panel.lock().unwrap().is_empty(), "Fusion panel was reached");
     let item = assert_fusion_compaction_events(&events);
-    let replay = client
-        .post(&url)
-        .bearer_auth("gateway-key")
-        .header("x-session-id", session)
-        .json(
-            &json!({"model":"DeepSeek-V4-Flash-custom", "stream":true, "input":[item,
-              {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
-            ]}),
-        )
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    replay.bytes().await.unwrap();
-    let calls = panel.lock().unwrap();
+    let calls = replay_compaction_continuation(
+        &client,
+        &url,
+        session,
+        "DeepSeek-V4-Flash-custom",
+        item,
+        "continue",
+        &panel,
+    )
+    .await;
     assert_eq!(calls.len(), 1);
-    let text = calls[0]["messages"].to_string();
-    assert!(text.contains("keep the new requirement"));
-    assert_eq!(text.contains("distinctive opening request"), archived);
-    assert!(!text.contains("codex-mixin:context:"));
-    drop(calls);
+    assert_replayed_history(&calls, "continue", archived);
 
-    let replay = client
-        .post(&url)
-        .bearer_auth("gateway-key")
-        .header("x-session-id", session)
-        .json(
-            &json!({"model":"auto/default", "stream":true, "input":[item,
-              {"type":"message","role":"user","content":[{"type":"input_text","text":"after compaction"}]}
-            ]}),
-        )
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    replay.bytes().await.unwrap();
-    let calls = panel.lock().unwrap();
+    let calls = replay_compaction_continuation(
+        &client,
+        &url,
+        session,
+        "auto/default",
+        item,
+        "after compaction",
+        &panel,
+    )
+    .await;
     assert!(
         !calls.is_empty(),
         "the original Fusion model was not replayed"
     );
-    let text = serde_json::to_string(&*calls).unwrap();
-    assert!(text.contains("keep the new requirement"));
-    assert!(text.contains("after compaction"));
-    assert_eq!(text.contains("distinctive opening request"), archived);
-    assert!(!text.contains("codex-mixin:context:"));
+    assert_replayed_history(&calls, "after compaction", archived);
+}
+
+async fn replay_compaction_continuation(
+    client: &reqwest::Client,
+    url: &str,
+    session: &str,
+    model: &str,
+    item: &Value,
+    text: &str,
+    panel: &Arc<Mutex<Vec<Value>>>,
+) -> Vec<Value> {
+    let before = panel.lock().unwrap().len();
+    let replay = client
+        .post(url)
+        .bearer_auth("gateway-key")
+        .header("x-session-id", session)
+        .json(&json!({"model":model, "stream":true, "input":[item,
+          {"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+        ]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut bytes = replay.bytes().await.unwrap().to_vec();
+    assert!(drain_events(&mut bytes).iter().any(|event| {
+        serde_json::from_str::<Value>(&event.data)
+            .is_ok_and(|data| data["type"] == "response.completed")
+    }));
+    let calls = panel.lock().unwrap();
+    calls[before..].to_vec()
+}
+
+fn assert_replayed_history(calls: &[Value], latest: &str, archived: bool) {
+    assert!(calls.iter().any(|call| {
+        let text = call.to_string();
+        text.contains("keep the new requirement")
+            && text.contains(latest)
+            && (text.contains("distinctive opening request") == archived)
+    }));
+    assert!(
+        !serde_json::to_string(calls)
+            .unwrap()
+            .contains("codex-mixin:context:")
+    );
 }
 
 fn assert_fusion_compaction_events(events: &[Value]) -> &Value {

@@ -28,8 +28,7 @@ pub(super) async fn responses(
         {
             return Ok(response);
         }
-        if super::compact::prepare_v2_custom_compaction(&state, &headers, &mut body, &route).await?
-        {
+        if super::compact::prepare_v2_custom_compaction(&state, headers, &mut body, &route).await? {
             return super::compact::compact_custom_provider_for_model(body, &requested_model);
         }
     }
