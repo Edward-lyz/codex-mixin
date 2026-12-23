@@ -168,12 +168,14 @@ fn model_candidates(raw: &str) -> Vec<String> {
 }
 
 fn strip_context_suffix(model: &str) -> Option<String> {
-    let suffix = CONTEXT_SUFFIX.len();
-    if model.len() > suffix && model[model.len() - suffix..].eq_ignore_ascii_case(CONTEXT_SUFFIX) {
-        Some(model[..model.len() - suffix].trim_end().to_owned())
-    } else {
-        None
+    let prefix_len = model.len().checked_sub(CONTEXT_SUFFIX.len())?;
+    if prefix_len == 0 {
+        return None;
     }
+    let (prefix, suffix) = model.split_at_checked(prefix_len)?;
+    suffix
+        .eq_ignore_ascii_case(CONTEXT_SUFFIX)
+        .then(|| prefix.trim_end().to_owned())
 }
 
 /// Match a client-side model name against the models of reporting providers.
