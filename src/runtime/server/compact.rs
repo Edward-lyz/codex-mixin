@@ -365,26 +365,53 @@ pub(super) async fn prepare_v2_custom_compaction(
         }
     };
 
+    let can_expand_checkpoints = state.gateway.context_engine().is_some()
+        && crate::gateway::explicit_context_session(state.gateway.as_ref(), headers, body)?
+            .is_some();
+    validate_v2_compaction_items(body, can_expand_checkpoints)?;
     // Resolve the original session before changing its model. Archive replay
     // removes the trigger, so never re-dispatch the resulting body as a turn.
     *body = expand_archived_checkpoints(state, headers, body.take()).await?;
-    if let Some(items) = body.get("input").and_then(Value::as_array) {
-        for item in items {
-            if item["type"] == "compaction"
-                && !item["encrypted_content"]
-                    .as_str()
-                    .is_some_and(compaction::is_local_token)
-            {
-                return Err(GatewayError::BadRequest(
-                    "local V2 compaction cannot read this checkpoint; restore the original session and provider".to_owned(),
-                ));
-            }
-        }
-    }
     if let Some(model) = token_model {
         body["model"] = Value::String(model);
     }
     Ok(true)
+}
+
+fn validate_v2_compaction_items(
+    body: &Value,
+    can_expand_checkpoints: bool,
+) -> Result<(), GatewayError> {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut local_tokens = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("compaction") {
+            continue;
+        }
+        if can_expand_checkpoints && checkpoint::is_checkpoint_item(item) {
+            continue;
+        }
+        let Some(token) = item.get("encrypted_content").and_then(Value::as_str) else {
+            return Err(GatewayError::BadRequest(
+                "local V2 compaction cannot read this checkpoint; restore the original session and provider".to_owned(),
+            ));
+        };
+        if !compaction::is_local_token(token) {
+            return Err(GatewayError::BadRequest(
+                "local V2 compaction cannot read this checkpoint; restore the original session and provider".to_owned(),
+            ));
+        }
+        local_tokens.push(token);
+    }
+    if !local_tokens.is_empty() {
+        let secret = ensure_compaction_secret()?;
+        for token in local_tokens {
+            compaction::decode(token, &secret)?;
+        }
+    }
+    Ok(())
 }
 
 fn local_compaction_summary(body: &Value, secret: &str) -> Result<CompactionSummary, GatewayError> {
