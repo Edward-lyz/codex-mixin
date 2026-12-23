@@ -14,6 +14,81 @@ use super::{ProviderDefinition, ProviderModel, ProviderProtocol, ProviderRuntime
 
 pub(super) const PRESET_ID: &str = "agy";
 
+/// Model id suffixes that select a reasoning effort in the AGY catalogue.
+pub(crate) const EFFORT_SUFFIXES: [(&str, &str); 8] = [
+    ("-low", "low"),
+    ("-medium", "medium"),
+    ("-high", "high"),
+    ("-xhigh", "xhigh"),
+    ("-max", "max"),
+    ("-none", "none"),
+    ("-minimal", "low"),
+    ("-ultra", "max"),
+];
+
+pub(crate) fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
+    let lower = id.to_ascii_lowercase();
+    for (suffix, level) in EFFORT_SUFFIXES {
+        if lower.ends_with(suffix) && id.len() > suffix.len() {
+            return (&id[..id.len() - suffix.len()], Some(level));
+        }
+    }
+    (id, None)
+}
+
+pub(crate) fn effort_rank(level: &str) -> u8 {
+    match level {
+        "none" => 0,
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "xhigh" => 4,
+        "max" => 5,
+        _ => 6,
+    }
+}
+
+fn display_name_priority(level: Option<&str>) -> u8 {
+    match level {
+        None => 0,
+        Some("medium") => 1,
+        Some("high") => 2,
+        Some("low") => 3,
+        Some("xhigh") => 4,
+        Some("max") => 5,
+        Some("none") => 6,
+        Some(_) => 7,
+    }
+}
+
+fn strip_display_effort_suffix(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind('(')
+        && trimmed.ends_with(')')
+    {
+        let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+        let is_effort = matches!(
+            inner.to_ascii_lowercase().as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        );
+        if is_effort {
+            let head = trimmed[..open].trim_end();
+            if !head.is_empty() {
+                return head.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn merge_capability(current: Option<bool>, incoming: Option<bool>) -> Option<bool> {
+    match (current, incoming) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct AgyAdapter;
 
@@ -319,10 +394,11 @@ pub(crate) fn parse_models(value: &Value) -> anyhow::Result<Vec<ProviderModel>> 
         _ => anyhow::bail!("AGY models must be an array or object"),
     };
     let mut ids = HashSet::new();
-    let mut discovered = Vec::new();
+    let mut groups: Vec<(String, Vec<ModelVariant>)> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
     for (key, entry) in entries {
         let id = key
-            .or(entry.id)
+            .or_else(|| entry.id.clone())
             .context("AGY model is missing its upstream ID")?;
         ensure!(
             !id.trim().is_empty() && !id.chars().any(char::is_control),
@@ -344,20 +420,83 @@ pub(crate) fn parse_models(value: &Value) -> anyhow::Result<Vec<ProviderModel>> 
                 .as_ref()
                 .map(|ids| ids.contains(&id))
         });
+        let (base, level) = split_effort_suffix(&id);
+        let base = base.to_owned();
+        let index = *group_index.entry(base.clone()).or_insert_with(|| {
+            groups.push((base, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(ModelVariant {
+            id,
+            level,
+            entry,
+            supports_function_tools,
+            supports_web_search,
+        });
+    }
+    let mut discovered = Vec::with_capacity(groups.len());
+    for (id, mut variants) in groups {
+        variants.sort_by_key(|variant| variant.level.map(effort_rank).unwrap_or(0));
+        let display_name = variants
+            .iter()
+            .filter_map(|variant| {
+                variant
+                    .entry
+                    .label
+                    .as_deref()
+                    .map(|label| (display_name_priority(variant.level), label))
+            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, label)| strip_display_effort_suffix(label));
+        let context_window = variants
+            .iter()
+            .filter_map(|variant| variant.entry.context_window)
+            .max();
+        let max_output_tokens = variants
+            .iter()
+            .filter_map(|variant| variant.entry.max_output_tokens)
+            .max();
+        let mut supports_image = None;
+        let mut supports_thinking = None;
+        let mut supports_web_search = None;
+        let mut supports_function_tools = None;
+        for variant in &variants {
+            supports_image = merge_capability(supports_image, variant.entry.supports_image);
+            supports_thinking =
+                merge_capability(supports_thinking, variant.entry.supports_thinking);
+            supports_web_search =
+                merge_capability(supports_web_search, variant.supports_web_search);
+            supports_function_tools =
+                merge_capability(supports_function_tools, variant.supports_function_tools);
+        }
+        let aliases = variants
+            .iter()
+            .map(|variant| variant.id.clone())
+            .collect::<Vec<_>>();
         discovered.push(ProviderModel {
             id,
-            display_name: entry.label,
+            aliases,
+            display_name,
             protocol: Some(ProviderProtocol::GoogleGemini),
-            context_window: entry.context_window,
-            max_output_tokens: entry.max_output_tokens,
-            supports_image: entry.supports_image,
-            supports_thinking: entry.supports_thinking,
+            context_window,
+            max_output_tokens,
+            supports_image,
+            supports_thinking,
             supports_web_search,
             supports_function_tools,
             ..Default::default()
         });
     }
     Ok(discovered)
+}
+
+/// One directory entry before effort suffixes are folded into a base model.
+struct ModelVariant {
+    id: String,
+    level: Option<&'static str>,
+    entry: ModelEntry,
+    supports_function_tools: Option<bool>,
+    supports_web_search: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

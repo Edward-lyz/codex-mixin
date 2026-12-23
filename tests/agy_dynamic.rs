@@ -210,7 +210,7 @@ async fn agent_model_groups_restore_tool_capabilities() {
     apply_discovered_models(&mut provider, models).unwrap();
     let serialized = serde_json::to_value(&provider).unwrap();
     for (id, expected) in [
-        ("gemini-3.8-flash-high", Some(true)),
+        ("gemini-3.8-flash", Some(true)),
         ("claude-sonnet-4-6", Some(true)),
         ("default-agent", Some(true)),
         ("explicit-false", Some(false)),
@@ -227,6 +227,13 @@ async fn agent_model_groups_restore_tool_capabilities() {
             .unwrap();
         assert_eq!(model["supports_function_tools"].as_bool(), expected, "{id}");
     }
+    let folded = serialized["cached_models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "gemini-3.8-flash")
+        .unwrap();
+    assert_eq!(folded["aliases"], json!(["gemini-3.8-flash-high"]));
     server.abort();
 }
 
@@ -337,4 +344,143 @@ async fn live_agy_account_reports() {
         models.len(),
         windows.len()
     );
+}
+
+#[tokio::test]
+async fn agy_directory_folds_effort_variants() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::json;
+    let report = json!({
+        "models": {
+            "gemini-4-neon-low": {"displayName": "Gemini 4 Neon (Low)", "context_window": 1000, "supports_image": true},
+            "gemini-4-neon-medium": {"displayName": "Gemini 4 Neon (Medium)", "context_window": 2000, "supports_thinking": true},
+            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)", "context_window": 1500, "max_output_tokens": 500},
+            "gemini-4-neon-xhigh": {"displayName": "Gemini 4 Neon (XHigh)", "context_window": 1800, "max_output_tokens": 900, "supports_web_search": true},
+            "gemini-4-carbon-low": {"displayName": "Gemini 4 Carbon (Low)"},
+            "gemini-4-carbon-high": {"displayName": "Gemini 4 Carbon (High)"},
+            "gemini-pro-orchestrator": {"displayName": "Gemini Pro Orchestrator"}
+        },
+        "agentModelSorts": [{"displayName": "Recommended", "groups": [{"modelIds": ["gemini-4-neon-high"]}]}]
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1internal:fetchAvailableModels",
+        post(move || {
+            let report = report.clone();
+            async move { Json(report) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = ProviderPreset::Agy.create("agy", "fixture-key");
+    provider.base_url = format!("http://{address}");
+    provider.selected_models = vec![
+        "gemini-4-neon-high".to_owned(),
+        "gemini-4-carbon-high".to_owned(),
+        "gemini-4-neon-low".to_owned(),
+    ];
+    provider.quota_warmup = Some(codex_mixin::provider::QuotaWarmupPolicy {
+        enabled: true,
+        local_times: vec!["09:00".to_owned()],
+        model: Some("gemini-4-neon-high".to_owned()),
+    });
+    provider.codex_thread_title_model = Some("gemini-4-neon-high".to_owned());
+    provider.auto_review_model = Some("gemini-4-carbon-high".to_owned());
+    provider
+        .model_context_overrides
+        .insert("gemini-4-neon-high".to_owned(), 4096);
+    let models =
+        codex_mixin::provider::discover_provider_models(&reqwest::Client::new(), &provider)
+            .await
+            .unwrap();
+    apply_discovered_models(&mut provider, models).unwrap();
+
+    let neon = provider
+        .cached_models
+        .iter()
+        .find(|model| model.id == "gemini-4-neon")
+        .expect("folded neon model");
+    assert_eq!(
+        neon.aliases,
+        [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ]
+    );
+    assert_eq!(neon.display_name.as_deref(), Some("Gemini 4 Neon"));
+    assert_eq!(neon.context_window, Some(4096));
+    assert_eq!(neon.max_output_tokens, Some(900));
+    assert_eq!(neon.supports_image, Some(true));
+    assert_eq!(neon.supports_thinking, Some(true));
+    assert_eq!(neon.supports_web_search, Some(true));
+    assert_eq!(neon.supports_function_tools, Some(true));
+    let carbon = provider
+        .cached_models
+        .iter()
+        .find(|model| model.id == "gemini-4-carbon")
+        .expect("folded carbon model");
+    assert_eq!(
+        carbon.aliases,
+        ["gemini-4-carbon-low", "gemini-4-carbon-high"]
+    );
+    assert_eq!(carbon.display_name.as_deref(), Some("Gemini 4 Carbon"));
+    let orchestrator = provider
+        .cached_models
+        .iter()
+        .find(|model| model.id == "gemini-pro-orchestrator")
+        .expect("orchestrator model");
+    assert_eq!(orchestrator.aliases, ["gemini-pro-orchestrator"]);
+    assert_eq!(
+        orchestrator.display_name.as_deref(),
+        Some("Gemini Pro Orchestrator")
+    );
+    assert!(
+        provider
+            .cached_models
+            .iter()
+            .all(|model| model.id != "gemini-4-neon-high")
+    );
+    assert_eq!(provider.selected_models.len(), 2);
+    assert!(
+        provider
+            .selected_models
+            .iter()
+            .any(|id| id == "gemini-4-neon")
+    );
+    assert!(
+        provider
+            .selected_models
+            .iter()
+            .any(|id| id == "gemini-4-carbon")
+    );
+    assert_eq!(
+        provider
+            .quota_warmup
+            .as_ref()
+            .and_then(|policy| policy.model.as_deref()),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        provider.codex_thread_title_model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        provider.auto_review_model.as_deref(),
+        Some("gemini-4-carbon")
+    );
+    assert_eq!(
+        provider
+            .model_context_overrides
+            .get("gemini-4-neon")
+            .copied(),
+        Some(4096)
+    );
+    assert!(
+        !provider
+            .model_context_overrides
+            .contains_key("gemini-4-neon-high")
+    );
+    server.abort();
 }

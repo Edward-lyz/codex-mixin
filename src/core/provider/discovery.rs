@@ -742,6 +742,68 @@ pub fn apply_discovered_models(
             .cloned(),
     );
     normalize_models(&mut models);
+    let available_models = models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect::<HashSet<_>>();
+    let preserve_selection = provider.is_default_account_binding()
+        || provider.model_selection == super::ModelSelectionMode::All;
+    if provider.preset_id.as_deref() == Some("agy") && !preserve_selection {
+        let alias_to_base = models
+            .iter()
+            .flat_map(|model| {
+                model
+                    .aliases
+                    .iter()
+                    .map(|alias| (alias.as_str(), model.id.as_str()))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut migrated = Vec::with_capacity(provider.selected_models.len());
+        let mut seen = HashSet::with_capacity(provider.selected_models.len());
+        for selected in &provider.selected_models {
+            let target = if available_models.contains(selected.as_str()) {
+                selected.clone()
+            } else if let Some(&base) = alias_to_base.get(selected.as_str()) {
+                base.to_owned()
+            } else {
+                selected.clone()
+            };
+            if seen.insert(target.clone()) {
+                migrated.push(target);
+            }
+        }
+        provider.selected_models = migrated;
+        // Other persisted model references must follow the folded ids before
+        // the context override loop and validation read them.
+        if let Some(policy) = provider.quota_warmup.as_mut()
+            && let Some(model) = policy.model.as_deref()
+            && let Some(base) = alias_to_base.get(model)
+        {
+            policy.model = Some((*base).to_owned());
+        }
+        if let Some(model) = provider.codex_thread_title_model.as_deref()
+            && let Some(base) = alias_to_base.get(model)
+        {
+            provider.codex_thread_title_model = Some((*base).to_owned());
+        }
+        if let Some(model) = provider.auto_review_model.as_deref()
+            && let Some(base) = alias_to_base.get(model)
+        {
+            provider.auto_review_model = Some((*base).to_owned());
+        }
+        if !provider.model_context_overrides.is_empty() {
+            let overrides = std::mem::take(&mut provider.model_context_overrides);
+            provider.model_context_overrides = overrides
+                .into_iter()
+                .map(|(model, window)| {
+                    let model = alias_to_base
+                        .get(model.as_str())
+                        .map_or(model, |base| (*base).to_owned());
+                    (model, window)
+                })
+                .collect();
+        }
+    }
     for model in &mut models {
         let context_override = provider.model_context_overrides.get(&model.id);
         if model.source_context_window.is_none()
@@ -753,12 +815,6 @@ pub fn apply_discovered_models(
             model.context_window = Some(context_window);
         }
     }
-    let available_models = models
-        .iter()
-        .map(|model| model.id.as_str())
-        .collect::<HashSet<_>>();
-    let preserve_selection = provider.is_default_account_binding()
-        || provider.model_selection == super::ModelSelectionMode::All;
     if provider.preset_id.as_deref() != Some("agy") && !preserve_selection {
         provider
             .model_context_overrides

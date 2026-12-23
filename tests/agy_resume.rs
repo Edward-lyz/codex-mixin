@@ -253,15 +253,24 @@ fn write_config(root: &Path) -> PathBuf {
 }
 
 fn write_config_with_models(root: &Path, models: &[&str]) -> PathBuf {
+    let variants = models
+        .iter()
+        .map(|id| (*id, &[][..]))
+        .collect::<Vec<(&str, &[&str])>>();
+    write_config_with_variants(root, &variants)
+}
+
+fn write_config_with_variants(root: &Path, models: &[(&str, &[&str])]) -> PathBuf {
     let mut provider = codex_mixin::provider::ProviderPreset::Agy.create("agy", "");
     provider.cached_models = models
         .iter()
-        .map(|id| codex_mixin::provider::ProviderModel {
+        .map(|(id, aliases)| codex_mixin::provider::ProviderModel {
             id: (*id).to_owned(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
             ..Default::default()
         })
         .collect();
-    provider.selected_models = models.iter().map(|id| (*id).to_owned()).collect();
+    provider.selected_models = models.iter().map(|(id, _)| (*id).to_owned()).collect();
     provider.models_refreshed_at_ms = Some(1);
     let mut config = codex_mixin::config::StoredGatewayConfig {
         providers: vec![provider],
@@ -1786,4 +1795,101 @@ async fn agy_tool_result_images_keep_the_session() {
         "{}",
         result["output"]
     );
+}
+
+#[tokio::test]
+async fn agy_folded_models_clamp_effort_to_available_levels() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config_with_variants(
+        root,
+        &[
+            (
+                "gemini-4-neon",
+                &[
+                    "gemini-4-neon-low",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                ],
+            ),
+            (
+                "gemini-4-carbon",
+                &[
+                    "gemini-4-carbon-low",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-carbon-high",
+                ],
+            ),
+            ("gemini-pro-orchestrator", &["gemini-pro-orchestrator"]),
+        ],
+    );
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
+
+    for (model, effort, expected_model, expected_effort) in [
+        ("gemini-4-neon", Some("max"), "gemini-4-neon", Some("xhigh")),
+        (
+            "gemini-4-neon",
+            Some("ultra"),
+            "gemini-4-neon",
+            Some("xhigh"),
+        ),
+        (
+            "gemini-4-carbon",
+            Some("xhigh"),
+            "gemini-4-carbon",
+            Some("high"),
+        ),
+        (
+            "gemini-4-carbon",
+            Some("none"),
+            "gemini-4-carbon",
+            Some("low"),
+        ),
+        ("gemini-4-neon", None, "gemini-4-neon", Some("medium")),
+        (
+            "gemini-pro-orchestrator",
+            Some("high"),
+            "gemini-pro-orchestrator",
+            None,
+        ),
+    ] {
+        let mut body = json!({
+            "model": format!("{model}-agy"),
+            "stream": true,
+            "input": [user("hi")],
+        });
+        if let Some(effort) = effort {
+            body["reasoning"] = json!({"effort": effort});
+        }
+        let (status, text) = post_turn(address, None, body).await;
+        assert!(status.is_success(), "{status}: {text}");
+        let events = log_events(&log);
+        let spawn = events
+            .iter()
+            .rev()
+            .find(|event| event["event"] == "spawn")
+            .expect("the CLI was spawned");
+        assert_eq!(spawn["model"], expected_model, "{model} {effort:?}");
+        assert_eq!(
+            spawn["effort"].as_str(),
+            expected_effort,
+            "{model} {effort:?}"
+        );
+    }
+
+    let (status, text) = post_turn(
+        address,
+        None,
+        json!({
+            "model": "gemini-4-neon-agy",
+            "stream": true,
+            "reasoning": {"effort": "bogus"},
+            "input": [user("hi")],
+        }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
 }

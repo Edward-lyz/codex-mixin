@@ -25,20 +25,13 @@ pub(crate) use sessions::AgySessions;
 /// Concurrent model turns across all personal AGY sessions. The warmup
 /// reservation keeps one slot free for real requests.
 pub(super) const MAX_WORKERS: usize = 4;
-/// Model id suffixes that select a reasoning effort in the AGY catalogue.
-pub(super) const EFFORT_SUFFIXES: [(&str, &str); 8] = [
-    ("-low", "low"),
-    ("-medium", "medium"),
-    ("-high", "high"),
-    ("-xhigh", "xhigh"),
-    ("-max", "max"),
-    ("-none", "none"),
-    ("-minimal", "low"),
-    ("-ultra", "max"),
-];
 /// Effort variants tried when a client asks for `off`/`none` and the model
 /// has no none variant; the first catalogue match wins.
 const EFFORT_FALLBACK_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Preferred effort levels when the client sends no effort and the
+/// directory lists no bare (suffix-free) variant: medium first, like the
+/// gateway's default for other providers.
+const DEFAULT_EFFORT_PREFERENCE: [&str; 6] = ["medium", "high", "low", "xhigh", "max", "none"];
 
 impl UpstreamAccess {
     pub(crate) fn reserve_agy_warmup(&self) -> Option<OwnedSemaphorePermit> {
@@ -93,7 +86,7 @@ impl UpstreamAccess {
             ))
         })?;
         let (model_arg, effort_arg) = cli_model_flags(provider, model, effort)?;
-        let fingerprint = session_fingerprint(model, effort, &normalized);
+        let fingerprint = session_fingerprint(&model_arg, effort_arg, &normalized);
         let bridge = self.claude_code.bridge().await?;
         let key = thread.map(|thread| (provider.id().to_owned(), thread.to_owned()));
         let reused = match &key {
@@ -327,18 +320,20 @@ fn cli_model_flags(
         .find(|id| id.eq_ignore_ascii_case(model))
         .copied()
         .unwrap_or(model);
+    if let Some(folded) = provider
+        .definition()
+        .cached_models
+        .iter()
+        .find(|candidate| candidate.id == canonical && !candidate.aliases.is_empty())
+    {
+        return folded_model_flags(folded, effort);
+    }
     let Some(effort) = effort else {
         return Ok((canonical.to_owned(), None));
     };
     let mapped = cli_effort(effort)?;
-    let lower = canonical.to_ascii_lowercase();
-    let suffix = EFFORT_SUFFIXES
-        .iter()
-        .find(|(suffix, _)| lower.ends_with(suffix));
-    let base = suffix.map_or_else(
-        || canonical.to_owned(),
-        |(suffix, _)| canonical[..canonical.len() - suffix.len()].to_owned(),
-    );
+    let (base, suffix_level) = agy::split_effort_suffix(canonical);
+    let base = base.to_owned();
     let has_variant = |level: &str| {
         let names: &[&str] = match level {
             "low" => &["low", "minimal"],
@@ -354,8 +349,8 @@ fn cli_model_flags(
         if mapped == "none" {
             return Ok((canonical.to_owned(), None));
         }
-        let effort_arg = match suffix {
-            Some((_, level)) if *level == mapped => None,
+        let effort_arg = match suffix_level {
+            Some(level) if level == mapped => None,
             _ => Some(mapped),
         };
         let model_arg = if effort_arg.is_some() {
@@ -376,15 +371,15 @@ fn cli_model_flags(
             Some(level) => level,
             None => return Ok((canonical.to_owned(), None)),
         }
-    } else if suffix.is_none_or(|(_, level)| *level != mapped) && !has_variant(mapped) {
+    } else if suffix_level.is_none_or(|level| level != mapped) && !has_variant(mapped) {
         return Err(GatewayError::BadRequest(format!(
             "model {model} does not offer reasoning effort {mapped}"
         )));
     } else {
         mapped
     };
-    let effort_arg = match suffix {
-        Some((_, level)) if *level == mapped => None,
+    let effort_arg = match suffix_level {
+        Some(level) if level == mapped => None,
         _ => Some(mapped),
     };
     let model_arg = if effort_arg.is_some() {
@@ -393,4 +388,46 @@ fn cli_model_flags(
         canonical.to_owned()
     };
     Ok((model_arg, effort_arg))
+}
+
+/// Flags for a folded model: the directory listed its effort variants as
+/// aliases, so clamp the client's effort onto a level the model offers.
+fn folded_model_flags(
+    model: &crate::provider::ProviderModel,
+    effort: Option<&str>,
+) -> Result<(String, Option<&'static str>), GatewayError> {
+    let mut levels: Vec<&'static str> = Vec::new();
+    for alias in &model.aliases {
+        if let (_, Some(level)) = agy::split_effort_suffix(alias)
+            && !levels.contains(&level)
+        {
+            levels.push(level);
+        }
+    }
+    levels.sort_by_key(|level| agy::effort_rank(level));
+    let requested = match effort {
+        Some(effort) => Some(cli_effort(effort)?),
+        None => None,
+    };
+    if levels.is_empty() {
+        return Ok((model.id.clone(), None));
+    }
+    let chosen = match requested {
+        Some(requested) => levels
+            .iter()
+            .rev()
+            .find(|level| agy::effort_rank(level) <= agy::effort_rank(requested))
+            .copied()
+            .unwrap_or(levels[0]),
+        None if model.aliases.iter().any(|alias| alias == &model.id) => {
+            // A bare variant is listed, so let the CLI use its own default.
+            return Ok((model.id.clone(), None));
+        }
+        None => DEFAULT_EFFORT_PREFERENCE
+            .iter()
+            .find(|level| levels.contains(level))
+            .copied()
+            .unwrap_or(levels[0]),
+    };
+    Ok((model.id.clone(), Some(chosen)))
 }

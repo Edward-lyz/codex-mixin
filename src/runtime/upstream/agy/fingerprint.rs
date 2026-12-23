@@ -415,13 +415,8 @@ impl Normalized {
 /// Chat model family name the CLI stores in generation metadata: the model id
 /// without its effort suffix.
 pub(super) fn model_family(model: &str) -> String {
-    let lower = model.to_ascii_lowercase();
-    for (suffix, _) in super::EFFORT_SUFFIXES {
-        if let Some(family) = lower.strip_suffix(suffix) {
-            return family.to_owned();
-        }
-    }
-    lower
+    let (base, _) = crate::provider::agy::split_effort_suffix(model);
+    base.to_ascii_lowercase()
 }
 
 /// Split client instructions at the CLI's per-file limit. The head goes to

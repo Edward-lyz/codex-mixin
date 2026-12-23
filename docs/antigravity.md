@@ -43,15 +43,17 @@ stopped.
 
 The CLI chooses `generationConfig`. `max_output_tokens` is accepted as an
 advisory cap (the CLI still owns the real budget); explicit `temperature`,
-`top_p`, `top_k`, structured output (`responseMimeType`) or images/file inputs
-fail with a clear 400 instead of being silently dropped. `reasoning.effort`
-maps to the CLI's effort selection: a suffixed model id and a matching effort
-are passed as the model alone, a different effort uses the base model plus
-`--effort` only when the catalogue has that variant. `none`/`off` cannot
-disable thinking in the CLI, so Mixin picks the lowest effort variant the
-catalogue offers (or the model's default when it has no variants). Standalone
-Google Search requests use the CLI's native search tool. Explicit provider API
-keys are not supported for this personal provider; they fail with an explicit
+`top_p`, `top_k`, structured output (`responseMimeType`) or file URIs fail
+with a clear 400 instead of being silently dropped. User images are written
+into the AGY conversation store as user-input media. The directory's
+`(model, effort)` variants are folded into one base model (the variant ids
+stay as aliases); `reasoning.effort` is clamped to the nearest level the model
+offers (never above the request; below uses the lowest level), and models
+without effort variants ignore the effort. `none`/`off` cannot disable
+thinking in the CLI, so Mixin picks the lowest effort variant the catalogue
+offers (or the model's default when it has no variants). Standalone Google
+Search requests use the CLI's native search tool. Explicit provider API keys
+are not supported for this personal provider; they fail with an explicit
 error.
 
 `thinkingConfig` and `candidateCount` are accepted but the CLI decides the
