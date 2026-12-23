@@ -117,6 +117,14 @@ def insert(idx, payload, meta=None):
     conn.commit()
     conn.close()
 
+def insert_error(idx, message):
+    detail = fstr(1, "API error") + fstr(2, message)
+    payload = fvarint(1, 17) + fvarint(4, 3) + fbytes(24, fbytes(3, detail))
+    conn = sqlite3.connect(db, timeout=5)
+    conn.execute("INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?,?,?,?,?)", (idx, 17, 3, payload, None))
+    conn.commit()
+    conn.close()
+
 def next_index():
     conn = sqlite3.connect(db, timeout=5)
     row = conn.execute("SELECT COALESCE(MAX(idx), -1) + 1 FROM steps").fetchone()
@@ -136,13 +144,19 @@ reply = os.environ.get("TEST_AGY_REPLY", "AGY_RESUME_OK")
 stream = os.environ.get("TEST_AGY_STREAM", "") == "1"
 dispatch = os.environ.get("TEST_AGY_DISPATCH", "") == "1"
 tool_used = False
+error_used = False
 
 def handle(text):
-    global tool_used
+    global tool_used, error_used
     log({"event":"input","pid":os.getpid(),"text":text})
     idx = next_index()
     insert(idx, user_payload(text))
     idx += 1
+    if os.environ.get("TEST_AGY_ERROR_ONCE") == "1" and not error_used:
+        error_used = True
+        insert_error(idx, "API error (attempt 1): request failed: EOF")
+        idx += 1
+        time.sleep(1)
     if dispatch and not tool_used:
         tool_used = True
         cid = "call_1630237294443984225"
@@ -2060,6 +2074,32 @@ async fn agy_cache_warmup_reuses_the_resident_session() {
                 assistant("AGY_RESUME_OK"),
                 user("second"),
             ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    assert_eq!(count_events(&log_events(&log), "spawn"), 1);
+}
+
+#[tokio::test]
+async fn agy_waits_for_the_cli_retry_after_an_error_step() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) =
+        start_gateway(root, &bin, &log, &[("TEST_AGY_ERROR_ONCE", "1")]).await;
+    let thread = "agy-retry-thread";
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "input": [user("hello")],
         }),
     )
     .await;

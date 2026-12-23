@@ -41,6 +41,10 @@ const IDLE_TTL: Duration = Duration::from_secs(20 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for one model turn, matching the previous print-mode bound.
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long to wait after an AGY CLI error step for its in-process retry.
+/// The CLI logs `attempt 1 failed (...), retrying in 4s` and would retry if
+/// the gateway did not drop the session on the first ERROR_STEP.
+const ERROR_RETRY_GRACE: Duration = Duration::from_secs(60);
 pub(super) const EVENT_QUEUE: usize = 16;
 /// How often idle sessions are checked against IDLE_TTL without a new turn.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -862,6 +866,11 @@ async fn run_loop(
     let mut emitted_text = String::new();
     let mut response_text = String::new();
     let mut usage = Usage::default();
+    // The CLI retries a transient API error in-process and writes an
+    // ERROR_STEP for the failed attempt first. Give the retry a grace window
+    // instead of failing the turn (and dropping the session) immediately.
+    let mut pending_error: Option<String> = None;
+    let mut error_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             () = sender.closed() => {
@@ -870,7 +879,23 @@ async fn run_loop(
             event = events.recv() => match event {
                 Some(TuiEvent::Failed(reason)) => anyhow::bail!("AGY terminal UI failed: {reason}"),
                 Some(_) => {}
-                None => anyhow::bail!("AGY terminal UI stopped"),
+                None => {
+                    if let Some(message) = pending_error {
+                        anyhow::bail!("AGY turn failed: {message}");
+                    }
+                    anyhow::bail!("AGY terminal UI stopped");
+                }
+            },
+            () = async move {
+                match error_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                anyhow::bail!(
+                    "AGY turn failed: {}",
+                    pending_error.unwrap_or_else(|| "AGY turn failed".to_owned())
+                );
             },
             message = tap_rx.recv() => {
                 let Some(message) = message else {
@@ -884,7 +909,10 @@ async fn run_loop(
                 for step in steps {
                     if step.kind == history::ERROR_STEP {
                         let message = step.error.unwrap_or_else(|| "AGY turn failed".to_owned());
-                        anyhow::bail!("AGY turn failed: {message}");
+                        pending_error = Some(message);
+                        error_deadline = Some(tokio::time::Instant::now() + ERROR_RETRY_GRACE);
+                        session.next_step = step.idx + 1;
+                        continue;
                     }
                     if step.kind != history::PLANNER_RESPONSE {
                         session.next_step = step.idx + 1;
@@ -893,6 +921,12 @@ async fn run_loop(
                     let Some(planner) = step.planner else {
                         continue;
                     };
+                    if pending_error.take().is_some() {
+                        // The CLI retried and answered: start the response over.
+                        error_deadline = None;
+                        emitted_text.clear();
+                        response_text.clear();
+                    }
                     if current_idx != Some(step.idx) {
                         current_idx = Some(step.idx);
                         emitted_text.clear();
