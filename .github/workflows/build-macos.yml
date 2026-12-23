@@ -1,0 +1,223 @@
+name: Build macOS
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      name:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      app_only:
+        description: Build and verify the macOS app without publishing installer artifacts
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Compile CLI, desktop, and package on a single Apple Silicon runner per
+  # architecture so release builds avoid secondary queue waits.
+  build:
+    name: Build & Package ${{ inputs.name }}
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET: ${{ inputs.target }}
+      MACOSX_DEPLOYMENT_TARGET: "13.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ inputs.target }}
+      - name: Select Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode_major() {
+            xcodebuild -version 2>/dev/null | awk 'NR==1 { split($2, v, "."); print v[1] }'
+          }
+          major="$(xcode_major || true)"
+          if [[ ! "$major" =~ ^[0-9]+$ ]] || (( major < 26 )); then
+            candidate="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -z "$candidate" || ! -d "$candidate/Contents/Developer" ]]; then
+              echo "required Xcode 26+ is missing under /Applications" >&2
+              exit 1
+            fi
+            sudo xcode-select --switch "$candidate/Contents/Developer"
+            major="$(xcode_major || true)"
+          fi
+          xcodebuild -version
+          if [[ ! "$major" =~ ^[0-9]+$ ]] || (( major < 26 )); then
+            echo "failed to select Xcode 26+; got major=${major:-unknown}" >&2
+            exit 1
+          fi
+      # Cached C objects (bundled SQLite, ring, zstd) are linked by this
+      # runner's linker, so the release cache is keyed by the native toolchain.
+      - name: Fingerprint native toolchain
+        id: native-toolchain
+        shell: bash
+        run: |
+          fingerprint="$({ cc --version 2>&1 | sed -n 1p || true; ld -v 2>&1 | sed -n 1p || true; } | cksum | cut -d ' ' -f 1)"
+          echo "key=${ImageOS:-$RUNNER_OS}-$fingerprint" >>"$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: release-${{ inputs.target }}-cli-${{ steps.native-toolchain.outputs.key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: release-${{ inputs.target }}-desktop-${{ steps.native-toolchain.outputs.key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Refresh bundled models.dev snapshot
+        if: ${{ !inputs.app_only }}
+        shell: bash
+        run: ./scripts/update_models_dev_snapshot.sh || echo "::warning::models.dev unreachable; bundling the committed snapshot"
+      - name: Build CLI
+        shell: bash
+        run: cargo build --locked --release --target "$TARGET" --bin "codex-mixin"
+      - name: Build desktop
+        shell: bash
+        run: CARGO_BUILD_TARGET="$TARGET" cargo build --locked --release --manifest-path desktop/Cargo.toml
+      - name: Verify built executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${TARGET%%-*}"
+          lipo_arch="$arch"
+          if [[ "$arch" == "aarch64" ]]; then
+            lipo_arch="arm64"
+          fi
+          cli_bin="target/$TARGET/release/codex-mixin"
+          desktop_bin="desktop/target/$TARGET/release/codex-mixin-desktop"
+          lipo "$cli_bin" -verify_arch "$lipo_arch"
+          lipo "$desktop_bin" -verify_arch "$lipo_arch"
+          if [[ -n "$VERSION" ]]; then
+            if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
+              if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+                softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+              fi
+              if arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+                arch -x86_64 "$cli_bin" --version | grep -F "$VERSION"
+              else
+                echo "::warning::Rosetta 2 unavailable; skipped x86_64 runtime version check"
+              fi
+            else
+              "$cli_bin" --version | grep -F "$VERSION"
+            fi
+          fi
+      - name: Import Developer ID certificate
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$MACOS_CERTIFICATE_P12_BASE64" ]]; then
+            echo "no Developer ID certificate configured; the app is signed ad hoc"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/certificate.p12"
+      - name: Package macOS app
+        env:
+          CARGO_BUILD_TARGET: ${{ inputs.target }}
+          CODEX_MIXIN_REQUIRE_ADAPTIVE_ICON: "1"
+          CODEX_MIXIN_PREBUILT_CLI: target/${{ inputs.target }}/release/codex-mixin
+          CODEX_MIXIN_PREBUILT_DESKTOP: desktop/target/${{ inputs.target }}/release/codex-mixin-desktop
+          # Ad-hoc signing unless a Developer ID certificate is configured.
+          CODE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+        shell: bash
+        run: |
+          if [[ -n "$NOTARY_KEY_BASE64" ]]; then
+            export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
+            printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+          fi
+          ./desktop/macos/build_app.sh
+          rm -f "$RUNNER_TEMP/notary.p8"
+      - name: Verify macOS application icons
+        run: ./scripts/verify_macos_app_icon.sh --require-adaptive
+      - name: Package signed update archive
+        if: ${{ !inputs.app_only }}
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          mkdir -p dist/release
+          archive="dist/release/codex-mixin-app-$VERSION-$TARGET.zip"
+          ditto -c -k --keepParent "dist/Codex Mixin.app" "$archive"
+          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
+            echo "::warning::UPDATE_SIGNING_KEY is not set; the update archive is unsigned and the app will reject it"
+            exit 0
+          fi
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" ./scripts/sign_update.sh "$archive"
+      - name: Package CLI archive
+        if: ${{ !inputs.app_only }}
+        run: ./scripts/package-cli.sh "$TARGET" "$VERSION" dist/release
+      - name: Package macOS installer
+        if: ${{ !inputs.app_only }}
+        run: ./scripts/package-macos-dmg.sh "$TARGET" "$VERSION" dist/release
+      - name: Sign macOS Sparkle update feed
+        if: ${{ !inputs.app_only }}
+        shell: bash
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          RELEASE_TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "::warning::SPARKLE_PRIVATE_KEY is not set; skipping Sparkle appcast generation"
+            exit 0
+          fi
+          arch="${TARGET%%-*}"
+          if ! ./scripts/extract_release_notes.sh "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"; then
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+              echo "::warning::release notes for $RELEASE_TAG not found; skipping Sparkle appcast on manual build"
+              exit 0
+            fi
+            exit 1
+          fi
+          sparkle_dir="$(./scripts/fetch_sparkle.sh)"
+          appcast_dir="$(mktemp -d)"
+          trap 'rm -rf "$appcast_dir"' EXIT
+          releases="https://github.com/Edward-lyz/codex-mixin/releases"
+          dmg="codex-mixin-$VERSION-$TARGET.dmg"
+          cp "dist/release/$dmg" "$appcast_dir/"
+          cp "$RUNNER_TEMP/release-notes.md" "$appcast_dir/${dmg%.dmg}.md"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$sparkle_dir/bin/generate_appcast" \
+            --ed-key-file - --download-url-prefix "$releases/download/$RELEASE_TAG/" \
+            --embed-release-notes --maximum-deltas 0 --link "$releases/tag/$RELEASE_TAG" \
+            -o "dist/release/appcast-$arch.xml" "$appcast_dir"
+          xmllint --noout "dist/release/appcast-$arch.xml"
+          test "$(grep -c '<item>' "dist/release/appcast-$arch.xml")" = 1
+          grep -Fq "$dmg" "dist/release/appcast-$arch.xml"
+          grep -Fq 'sparkle:edSignature=' "dist/release/appcast-$arch.xml"
+      - name: Upload artifacts
+        if: ${{ !inputs.app_only }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: codex-mixin-${{ inputs.name }}
+          path: dist/release/*
+          if-no-files-found: error

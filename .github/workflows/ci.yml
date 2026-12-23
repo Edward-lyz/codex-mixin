@@ -20,19 +20,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect macOS desktop changes
+    runs-on: ubuntu-latest
+    outputs:
+      macos_desktop: ${{ steps.filter.outputs.macos_desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "macos_desktop=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "macos_desktop=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          if git diff --name-only "$base" "$head" | grep -Eq '^(desktop/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/|scripts/)'; then
+            echo "macos_desktop=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "macos_desktop=false" >>"$GITHUB_OUTPUT"
+          fi
+
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     env:
       # Skip debug symbols for the many integration binaries, not assertions.
       CARGO_PROFILE_TEST_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -47,10 +70,8 @@ jobs:
         with:
           tool: nextest@0.9.154
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Check script syntax
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           while IFS= read -r script; do
@@ -68,35 +89,21 @@ jobs:
           PY
       # Tests shell out to `rg`; release toolchains belong to the build jobs.
       - name: Install test dependencies
-        shell: bash
         run: |
-          if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install --yes jq ripgrep
-          elif [[ "${RUNNER_OS}" == "macOS" ]]; then
-            command -v rg >/dev/null || brew install ripgrep
-          else
-            echo "unsupported runner OS: ${RUNNER_OS}" >&2
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install --yes jq ripgrep
       - name: Check architecture boundaries
-        if: runner.os == 'Linux'
         run: ./scripts/check_arch.sh
       - name: Run E2E tests
         run: cargo nextest run --locked --no-fail-fast
       - name: Run multi-provider E2E
-        if: runner.os == 'Linux'
         run: ./scripts/e2e_multi_provider.sh
 
   # Clippy produces check metadata, not the linked test binaries. Neither
-  # suite needs to wait for the other, and their Cargo caches stay separate.
+  # suite needs to wait for the other on Linux, and their Cargo caches stay separate.
   clippy:
-    name: Clippy (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Clippy (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -113,6 +120,38 @@ jobs:
             -D clippy::redundant_closure_for_method_calls \
             -D clippy::redundant_pattern_matching \
             -D warnings
+
+  # Combine Clippy and E2E tests on one macOS runner so routine CI uses only
+  # one hosted macOS slot and shares Cargo artifacts between both checks.
+  macos-check:
+    name: Check & Test (macos-latest)
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-check-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@6ee898e1c11a020f0f76fd2e5d76568a20635c03 # nextest
+        with:
+          tool: nextest@0.9.154
+      - name: Install test dependencies
+        run: command -v rg >/dev/null || brew install ripgrep
+      - name: Run strict Clippy
+        run: |
+          cargo clippy --locked --all-targets -- \
+            -D clippy::cognitive_complexity \
+            -D clippy::redundant_closure_for_method_calls \
+            -D clippy::redundant_pattern_matching \
+            -D warnings
+      - name: Run E2E tests
+        run: cargo nextest run --locked --no-fail-fast
 
   supply-chain:
     name: Supply chain (cargo-deny)
@@ -153,14 +192,13 @@ jobs:
 
   macos:
     name: Build (macos-latest)
-    # Same parallel release builds, no signing secrets or installer step.
-    uses: ./.github/workflows/build-platform.yml
+    needs: changes
+    if: needs.changes.outputs.macos_desktop == 'true'
+    uses: ./.github/workflows/build-macos.yml
     with:
       ref: ${{ github.sha }}
       version: ''
       name: macos-aarch64
-      runner: macos-26
-      os: macos
       target: aarch64-apple-darwin
       app_only: true
 

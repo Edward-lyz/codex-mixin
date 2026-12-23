@@ -33,7 +33,6 @@ client-auth = []
 workspace = true
 
 [profile.release]
-codegen-units = 1
 lto = "thin"
 strip = true
 
