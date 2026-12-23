@@ -1829,26 +1829,16 @@ async fn agy_folded_models_clamp_effort_to_available_levels() {
     let (_gateway, address) = start_gateway(root, &bin, &log, &[]).await;
 
     for (model, effort, expected_model, expected_effort) in [
-        ("gemini-4-neon", Some("max"), "gemini-4-neon", Some("xhigh")),
-        (
-            "gemini-4-neon",
-            Some("ultra"),
-            "gemini-4-neon",
-            Some("xhigh"),
-        ),
+        ("gemini-4-neon", Some("max"), "gemini-4-neon-xhigh", None),
+        ("gemini-4-neon", Some("ultra"), "gemini-4-neon-xhigh", None),
         (
             "gemini-4-carbon",
             Some("xhigh"),
-            "gemini-4-carbon",
-            Some("high"),
+            "gemini-4-carbon-high",
+            None,
         ),
-        (
-            "gemini-4-carbon",
-            Some("none"),
-            "gemini-4-carbon",
-            Some("low"),
-        ),
-        ("gemini-4-neon", None, "gemini-4-neon", Some("medium")),
+        ("gemini-4-carbon", Some("none"), "gemini-4-carbon-low", None),
+        ("gemini-4-neon", None, "gemini-4-neon-medium", None),
         (
             "gemini-pro-orchestrator",
             Some("high"),
@@ -1892,4 +1882,78 @@ async fn agy_folded_models_clamp_effort_to_available_levels() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
+}
+
+#[tokio::test]
+async fn agy_wait_result_with_agent_message_keeps_the_session() {
+    let directory = tempfile::tempdir().expect("temporary root");
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(root, &bin, &log, &[("TEST_AGY_TOOL", "echo")]).await;
+    let thread = "agy-wait-agent-thread";
+    let tools = json!([{
+        "type": "function",
+        "name": "echo",
+        "description": "Echo the given text",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    }]);
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools.clone(),
+            "input": [user("use echo")],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id")
+        .to_owned();
+
+    let (status, body) = post_turn(
+        address,
+        Some(thread),
+        json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": tools,
+            "input": [
+                user("use echo"),
+                {"type": "function_call", "call_id": call_id, "name": "echo", "arguments": "{\"text\":\"hello\"}"},
+                {"type": "function_call_output", "call_id": call_id, "output": "TOOL-OUTPUT"},
+                {
+                    "type": "agent_message",
+                    "author": "/root/reviewer",
+                    "recipient": "/root",
+                    "content": [{"type": "input_text", "text": "SUBAGENT-APPROVED"}],
+                },
+            ],
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 1, "{events:?}");
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .expect("the tool result was delivered");
+    let output = result["output"].as_str().unwrap_or_default();
+    assert!(output.contains("TOOL-OUTPUT"), "{output}");
+    assert!(output.contains("SUBAGENT-APPROVED"), "{output}");
 }

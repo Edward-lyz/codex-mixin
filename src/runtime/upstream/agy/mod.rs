@@ -429,5 +429,20 @@ fn folded_model_flags(
             .copied()
             .unwrap_or(levels[0]),
     };
-    Ok((model.id.clone(), Some(chosen)))
+    // The CLI rejects `--effort` for the base id ("--effort is not supported
+    // for model gemini-4-neon") and then silently falls back to its alias
+    // default. Name the exact variant the directory lists instead, with no
+    // --effort flag.
+    let variant = model
+        .aliases
+        .iter()
+        .find(|alias| {
+            matches!(
+                agy::split_effort_suffix(alias).1,
+                Some(level) if level == chosen
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| model.id.clone());
+    Ok((variant, None))
 }

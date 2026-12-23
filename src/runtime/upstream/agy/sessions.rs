@@ -258,10 +258,17 @@ fn plan_inner(session: &Session, pieces: &[Piece], fingerprint: u64) -> Result<P
         .filter(|piece| matches!(piece, Piece::ToolResult { .. }))
         .collect();
     if !pending.is_empty() {
-        if results.len() != pending.len()
-            || tail.iter().any(|piece| matches!(piece, Piece::User { .. }))
-        {
+        if results.len() != pending.len() {
             return Err("pending_results_mismatch");
+        }
+        let mut extra_text = Vec::new();
+        for piece in tail {
+            if let Piece::User { text, media } = piece {
+                if !media.is_empty() {
+                    return Err("user_media_requires_new_session");
+                }
+                extra_text.push(text.as_str());
+            }
         }
         let mut out = Vec::with_capacity(pending.len());
         for id in &pending {
@@ -288,6 +295,18 @@ fn plan_inner(session: &Session, pieces: &[Piece], fingerprint: u64) -> Result<P
                 })
                 .ok_or("pending_media_missing")?;
             out.push((id.clone(), mcp_result(output, media)));
+        }
+        if !extra_text.is_empty() {
+            // An agent message can arrive in the same request as the tool
+            // result it was waiting for. The CLI is parked inside the MCP call
+            // and accepts only the result; append the text to that result so
+            // the same conversation continues (a respawn drops the provider's
+            // prompt cache).
+            if let Some((_, result)) = out.first_mut()
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": extra_text.join("\n\n")}));
+            }
         }
         return Ok(Plan::Resume(out));
     }
