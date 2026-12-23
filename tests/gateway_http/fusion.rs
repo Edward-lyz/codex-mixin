@@ -2787,3 +2787,176 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         assert_eq!(captured[idx]["system"], captured[3]["system"]);
     }
 }
+
+// A Fusion profile with a native final model must not send a V2 control
+// request to the draft, critic, or final generation route.
+async fn check_fusion_v2(websocket: bool, archived: bool) {
+    let (mut config, official, _, _auth) = mock_official_gateway_config(
+        OfficialWebSocketBehavior::Persistent,
+        Duration::from_secs(10),
+    )
+    .await;
+    let (upstream, panel) = spawn_mock_upstream(MockMode::Text).await;
+    config.providers[0].base_url = upstream;
+    let mut profile = critique_fusion_profile();
+    profile.final_model = "official:gpt-5.6-sol".to_owned();
+    config.fusion_profiles = vec![profile];
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("context.db");
+    let session = "fusion-v2-test";
+    let mut input = vec![];
+    if archived {
+        config.context.enabled = true;
+        let gateway = spawn_gateway_with_context(config.clone(), &db).await;
+        let token = crate::context::request_context_checkpoint(&gateway, session).await;
+        input.push(json!({"type":"compaction", "encrypted_content":token}));
+    }
+    input.push(json!({"type":"message", "role":"user", "content":[
+        {"type":"input_text", "text":"keep the new requirement"}
+    ]}));
+    input.push(json!({"type":"compaction_trigger"}));
+    config.context.enabled = false;
+    let gateway = spawn_gateway_with_context(config, &db).await;
+    let client = reqwest::Client::new();
+    let url = format!("{gateway}/v1/responses");
+    let mut request = json!({"model":"auto/default", "input":input, "stream":true});
+    let events: Vec<Value> = if websocket {
+        let mut req = url
+            .replacen("http://", "ws://", 1)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+        req.headers_mut()
+            .insert("x-session-id", session.parse().unwrap());
+        let (mut socket, _) = connect_async(req).await.unwrap();
+        request["type"] = json!("response.create");
+        socket
+            .send(WsMessage::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(WS_RESPONSE_TIMEOUT, websocket_response_frames(&mut socket))
+            .await
+            .unwrap()
+            .iter()
+            .map(|frame| serde_json::from_str(frame).unwrap())
+            .collect()
+    } else {
+        let response = client
+            .post(&url)
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut bytes = response.bytes().await.unwrap().to_vec();
+        drain_events(&mut bytes)
+            .into_iter()
+            .filter(|e| e.data != "[DONE]")
+            .map(|e| serde_json::from_str(&e.data).unwrap())
+            .collect()
+    };
+    assert!(
+        official.lock().unwrap().is_empty(),
+        "ordinary native generation was reached"
+    );
+    assert!(panel.lock().unwrap().is_empty(), "Fusion panel was reached");
+    let item = assert_fusion_compaction_events(&events);
+    let replay = client
+        .post(&url)
+        .bearer_auth("gateway-key")
+        .header("x-session-id", session)
+        .json(
+            &json!({"model":"DeepSeek-V4-Flash-custom", "stream":true, "input":[item,
+              {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+            ]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    replay.bytes().await.unwrap();
+    let calls = panel.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let text = calls[0]["messages"].to_string();
+    assert!(text.contains("keep the new requirement"));
+    assert_eq!(text.contains("distinctive opening request"), archived);
+    assert!(!text.contains("codex-mixin:context:"));
+}
+
+fn assert_fusion_compaction_events(events: &[Value]) -> &Value {
+    let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "response.created",
+            "response.output_item.done",
+            "response.completed"
+        ]
+    );
+    let response = &events[2]["response"];
+    assert_eq!(response["model"], "auto/default");
+    assert_eq!(response["status"], "completed");
+    assert_eq!(response["output"].as_array().unwrap().len(), 1);
+    let item = &response["output"][0];
+    assert_eq!(item, &events[1]["item"]);
+    assert_eq!(item["type"], "compaction");
+    item
+}
+
+#[tokio::test]
+async fn fusion_v2_http() {
+    check_fusion_v2(false, false).await;
+}
+
+#[tokio::test]
+async fn fusion_v2_ws() {
+    check_fusion_v2(true, false).await;
+}
+
+#[tokio::test]
+async fn fusion_v2_http_archive() {
+    check_fusion_v2(false, true).await;
+}
+
+#[tokio::test]
+async fn fusion_v2_ws_archive() {
+    check_fusion_v2(true, true).await;
+}
+
+#[tokio::test]
+async fn fusion_v2_rejects_unusable_history() {
+    let (upstream, panel) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![fusion_profile()];
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("context.db");
+    config.context.enabled = true;
+    let gateway = spawn_gateway_with_context(config.clone(), &db).await;
+    let token = crate::context::request_context_checkpoint(&gateway, "owner").await;
+    config.context.enabled = false;
+    let gateway = spawn_gateway_with_context(config, &db).await;
+    for (session, token) in [
+        ("stranger", token.as_str()),
+        ("owner", "codex-mixin:context:v2:corrupt"),
+        ("owner", "opaque-provider-token"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&json!({"model":"auto/default", "input":[
+                {"type":"compaction","encrypted_content":token},
+                {"type":"compaction_trigger"}
+            ]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(panel.lock().unwrap().is_empty());
+}

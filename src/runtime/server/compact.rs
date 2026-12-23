@@ -331,14 +331,19 @@ pub(super) fn is_v2_compaction_request(body: &Value) -> bool {
 
 pub(super) async fn prepare_v2_custom_compaction(
     state: &AppState,
+    headers: &HeaderMap,
     body: &mut Value,
     route: &ResolvedModelRoute,
 ) -> Result<bool, GatewayError> {
-    match route {
+    let token_model = match route {
         ResolvedModelRoute::Provider {
-            native_responses, ..
-        } => Ok(native_responses.is_none()),
+            native_responses: Some(_),
+            ..
+        } => return Ok(false),
+        ResolvedModelRoute::Provider { .. } => None,
         ResolvedModelRoute::Fusion { profile_id } => {
+            // A Fusion turn may run several different models. Even if its final
+            // model is native, ordinary Fusion generation cannot compact history.
             let final_model = state
                 .config
                 .fusion_profiles
@@ -348,24 +353,38 @@ pub(super) async fn prepare_v2_custom_compaction(
                 .ok_or_else(|| {
                     GatewayError::BadRequest(format!("unknown fusion profile: {profile_id}"))
                 })?;
-            match state.gateway.resolve_model_route(&final_model).await? {
-                ResolvedModelRoute::Provider {
-                    native_responses: Some(_),
-                    ..
-                } => Ok(false),
-                ResolvedModelRoute::Provider {
-                    native_responses: None,
-                    ..
-                } => {
-                    body["model"] = Value::String(final_model);
-                    Ok(true)
-                }
-                ResolvedModelRoute::Fusion { .. } => Err(GatewayError::BadRequest(
+            if matches!(
+                state.gateway.resolve_model_route(&final_model).await?,
+                ResolvedModelRoute::Fusion { .. }
+            ) {
+                return Err(GatewayError::BadRequest(
                     "fusion final model cannot reference another fusion profile".to_owned(),
-                )),
+                ));
+            }
+            Some(final_model)
+        }
+    };
+
+    // Resolve the original session before changing its model. Archive replay
+    // removes the trigger, so never re-dispatch the resulting body as a turn.
+    *body = expand_archived_checkpoints(state, headers, body.take()).await?;
+    if let Some(items) = body.get("input").and_then(Value::as_array) {
+        for item in items {
+            if item["type"] == "compaction"
+                && !item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(compaction::is_local_token)
+            {
+                return Err(GatewayError::BadRequest(
+                    "local V2 compaction cannot read this checkpoint; restore the original session and provider".to_owned(),
+                ));
             }
         }
     }
+    if let Some(model) = token_model {
+        body["model"] = Value::String(model);
+    }
+    Ok(true)
 }
 
 fn local_compaction_summary(body: &Value, secret: &str) -> Result<CompactionSummary, GatewayError> {
