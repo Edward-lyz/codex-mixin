@@ -142,6 +142,7 @@ impl GatewayExecutor {
             .is_some_and(|(new, old)| {
                 new.provider.id() == old.provider.id()
                     && new.upstream_model_id == old.upstream_model_id
+                    && new.model == old.model
                     && unchanged.contains(new.provider.id())
             })
     }

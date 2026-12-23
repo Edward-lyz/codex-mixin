@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use serde::Serialize;
 
-use crate::config::{FusionEffort, FusionWorkflowPattern};
+use crate::config::{FusionEffort, FusionProfile, FusionWorkflowPattern};
 
 use super::policy::TurnPlan;
 use super::scorer::TurnSignals;
@@ -401,6 +401,10 @@ impl FusionMetrics {
 /// server state so no global mutable state is needed; locks never cross `.await`.
 pub struct FusionRuntime {
     sessions: Mutex<SessionTable>,
+    // Keep only the final author's exact repair chain separate. Sharing this
+    // bounded table also covers reloads while a tool call is still streaming.
+    // Draft gates and tool owners must not follow the old provider binding.
+    final_repairs: Arc<Mutex<SessionTable>>,
     call_owners: Mutex<CallOwnerTable>,
     cooldowns: Mutex<HashMap<String, ModelCooldown>>,
     initial_cooldown: Duration,
@@ -415,7 +419,11 @@ impl Default for FusionRuntime {
 }
 
 impl FusionRuntime {
-    pub(crate) fn after_binding_reset(&self, unchanged_profiles: &HashSet<&str>) -> Self {
+    pub(crate) fn after_binding_reset(
+        &self,
+        unchanged_profiles: &HashSet<&str>,
+        keep_repairs: bool,
+    ) -> Self {
         let old = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let pending_replays = old
             .entries
@@ -448,6 +456,11 @@ impl FusionRuntime {
             .take(MAX_TRACKED_SESSIONS)
             .collect();
         Self {
+            final_repairs: if keep_repairs {
+                Arc::clone(&self.final_repairs)
+            } else {
+                Arc::default()
+            },
             sessions: Mutex::new(SessionTable {
                 pending_replays,
                 ..SessionTable::default()
@@ -481,6 +494,7 @@ impl FusionRuntime {
     pub fn with_cooldown_window(initial: Duration, max: Duration) -> Self {
         Self {
             sessions: Mutex::new(SessionTable::default()),
+            final_repairs: Arc::default(),
             call_owners: Mutex::new(CallOwnerTable::default()),
             cooldowns: Mutex::new(HashMap::new()),
             initial_cooldown: initial,
@@ -502,11 +516,16 @@ impl FusionRuntime {
         profile_id: &str,
         session_id: &str,
     ) -> Option<FusionSessionState> {
+        let key = (profile_id.to_owned(), session_id.to_owned());
         let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        table
-            .entries
-            .get(&(profile_id.to_owned(), session_id.to_owned()))
-            .cloned()
+        table.entries.get(&key).cloned().or_else(|| {
+            self.final_repairs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .get(&key)
+                .cloned()
+        })
     }
 
     pub(super) fn active_root_model(&self, profile_id: &str, session_id: &str) -> Option<String> {
@@ -517,7 +536,7 @@ impl FusionRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_session_turn(
         &self,
-        profile_id: &str,
+        profile: &FusionProfile,
         session_id: &str,
         root_model: &str,
         pattern: FusionWorkflowPattern,
@@ -526,15 +545,30 @@ impl FusionRuntime {
         pending: Option<PendingStep>,
         call_ids: &[String],
     ) {
-        let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut repairs = self
+            .final_repairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (profile.id.clone(), session_id.to_owned());
+        sessions.pending_replays.remove(&key);
+        // Always clear both locations. A request finishing on the old
+        // listener may have updated the shared entry after the reload.
+        let prior = sessions
+            .entries
+            .remove(&key)
+            .or(repairs.entries.remove(&key));
+        let table = if matches!(pending, Some(PendingStep::Repair { .. }))
+            && root_model == profile.final_model
+        {
+            &mut *repairs
+        } else {
+            &mut *sessions
+        };
         table.next_seq = table.next_seq.saturating_add(1);
         let seq = table.next_seq;
         let now = Instant::now();
-        let key = (profile_id.to_owned(), session_id.to_owned());
-        table.pending_replays.remove(&key);
-        let turns_on_root = table
-            .entries
-            .get(&key)
+        let turns_on_root = prior
             .filter(|existing| existing.root_model == root_model)
             .map_or(1, |existing| existing.turns_on_root.saturating_add(1));
         table.entries.insert(
@@ -565,6 +599,11 @@ impl FusionRuntime {
     pub(super) fn clear_session_gate(&self, profile_id: &str, session_id: &str) {
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (profile_id.to_owned(), session_id.to_owned());
+        self.final_repairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .remove(&key);
         table.pending_replays.remove(&key);
         if let Some(state) = table.entries.get_mut(&key) {
             state.pending = None;

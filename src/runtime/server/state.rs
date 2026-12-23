@@ -215,6 +215,7 @@ impl AppState {
             upstream.inherit_sessions(&old.upstream);
         }
         let upstream = Arc::new(upstream);
+        let mut repair_owners = std::collections::HashSet::new();
         let unchanged: std::collections::HashSet<_> = providers
             .providers()
             .iter()
@@ -229,11 +230,29 @@ impl AppState {
                     && def.native_plugin_id.is_none()
                     && !p.uses_managed_auth_bridge()
                     && def.request_policy.custom_headers_from_env.is_empty()
-                    && previous
-                        .and_then(|old| old.providers.provider(p.id()))
-                        .is_some_and(|old| old.definition().same_serving_definition(def))
             })
-            .map(|p| p.id().to_owned())
+            .filter_map(|p| {
+                let prior = previous?.providers.provider(p.id())?.definition();
+                let current = p.definition();
+                if prior.same_serving_definition(current) {
+                    repair_owners.insert(p.id().to_owned());
+                    return Some(p.id().to_owned());
+                }
+                // A directory refresh can add unrelated models between tool
+                // calls. Only the original author may continue an existing
+                // repair after its exact route and model are checked below.
+                let mut before = prior.clone();
+                let mut after = current.clone();
+                for def in [&mut before, &mut after] {
+                    def.clear_non_serving_metadata();
+                    def.cached_models.clear();
+                    def.new_models.clear();
+                }
+                if before == after {
+                    repair_owners.insert(p.id().to_owned());
+                }
+                None
+            })
             .collect();
         let image_routes = previous
             .map(|old| old.image_routes.for_unchanged_providers(&unchanged))
@@ -274,7 +293,15 @@ impl AppState {
         // A matching profile name alone cannot carry that ownership forward.
         let fusion = previous
             .map(|old| {
-                if old.config.fusion_profiles == config.fusion_profiles
+                let same_clients = old.config.gateway_api_key == config.gateway_api_key
+                    && old.config.gateway_api_keys == config.gateway_api_keys
+                    && old.config.gateway_client_keys == config.gateway_client_keys
+                    && old.config.accept_codex_oauth == config.accept_codex_oauth
+                    && old.config.codex_auth_path == config.codex_auth_path;
+                let same_profiles = same_clients
+                    && old.config.fusion_profiles == config.fusion_profiles
+                    && old.config.failover_routes == config.failover_routes;
+                if same_profiles
                     && config
                         .fusion_profiles
                         .iter()
@@ -292,7 +319,22 @@ impl AppState {
                     .filter(|p| old.config.fusion_profiles.contains(p))
                     .map(|p| p.id.as_str())
                     .collect();
-                Arc::new(old.fusion.after_binding_reset(&stable))
+                // Only the final author's own repair can survive. Never infer
+                // continuity from the name of a route that can fail over to
+                // another account. The critic panel has already finished.
+                let keep_repairs = same_profiles
+                    && config.fusion_profiles.iter().all(|profile| {
+                        !config
+                            .failover_routes
+                            .iter()
+                            .any(|route| route.entry_model() == profile.final_model)
+                            && old.gateway.keeps_model_binding(
+                                &providers,
+                                &profile.final_model,
+                                &repair_owners,
+                            )
+                    });
+                Arc::new(old.fusion.after_binding_reset(&stable, keep_repairs))
             })
             .unwrap_or_default();
         let catalog = Arc::clone(&gateway.catalog);

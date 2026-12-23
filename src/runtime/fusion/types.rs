@@ -26,12 +26,18 @@ pub(super) enum CritiqueVerdict {
 }
 
 /// The result's origin is known to the gateway, never taken from model text.
+#[derive(Clone, Debug)]
 pub(super) enum ObservationOrigin {
+    /// `read_file` from byte offset 0: line numbers are absolute.
     FileFromStart(String),
+    /// `read_file` from a later offset: the quote can be confirmed, but the
+    /// absolute line number is unknown to the gateway.
+    FileSlice(String),
     Diff,
     Other,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct CriticObservation {
     pub(super) label: String,
     pub(super) origin: ObservationOrigin,
@@ -40,8 +46,31 @@ pub(super) struct CriticObservation {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum QuoteMatch {
+    /// Unique hit in a full-prefix read: 1-based absolute line.
     SourceLine(usize),
+    /// Unique hit in a mid-file slice: the line exists, the number is unknown.
+    PartialRead,
+    /// The quote appears more than once in the same file.
+    MatchedAmbiguous,
     AddedLine,
+    ContextLine,
+    RemovedLine,
+}
+
+impl QuoteMatch {
+    /// Whether this match pins the quoted line to a place the gateway can
+    /// point at. An ambiguous quote is not an anchor.
+    pub(super) fn is_anchored(self) -> bool {
+        !matches!(self, QuoteMatch::MatchedAmbiguous)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FindingSeverity {
+    #[default]
+    Blocking,
+    NonBlocking,
 }
 
 /// Keep a counterexample and its proposed correction together.
@@ -63,6 +92,11 @@ pub(super) struct CritiqueFinding {
     pub(super) fix: String,
     #[serde(default, alias = "verification")]
     pub(super) check: String,
+    /// Only a blocking finding that is anchored in observed source may force a
+    /// repair pass. Missing severity means blocking, so older critics keep
+    /// their veto power.
+    #[serde(default)]
+    pub(super) severity: FindingSeverity,
     #[serde(skip)]
     pub(super) quote_match: Option<QuoteMatch>,
 }
@@ -83,11 +117,11 @@ pub(super) struct CritiqueReview {
 }
 
 impl CritiqueReview {
-    pub(super) fn is_clean_approval(&self) -> bool {
-        self.verdict == CritiqueVerdict::Approve
-            && self.findings.is_empty()
-            && self.issues.iter().all(|issue| issue.trim().is_empty())
-            && self.suggestions.iter().all(|item| item.trim().is_empty())
+    /// Whether this review earns another author pass. `parse_critique_review`
+    /// only keeps `Revise` when at least one blocking finding is anchored in
+    /// observed source, so the verdict alone is the decision.
+    pub(super) fn requires_repair(&self) -> bool {
+        self.verdict == CritiqueVerdict::Revise
     }
 }
 

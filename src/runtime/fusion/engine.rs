@@ -100,7 +100,9 @@ impl FusionEngine {
                     routing.cloned(),
                     Vec::new(),
                     context,
-                    Some(feedback),
+                    // Consume the one continuation reminder. Re-arming it here
+                    // would repeat the same critique on every later tool call.
+                    None,
                 );
                 return Ok((stream, body));
             }
@@ -291,7 +293,7 @@ impl FusionEngine {
         self.runtime.record_model_success(model);
         if let Some(routing) = routing {
             self.runtime.record_session_turn(
-                &self.profile.id,
+                &self.profile,
                 &routing.session_id,
                 model,
                 pattern,
@@ -1208,6 +1210,20 @@ impl FusionEngine {
             };
             let draft_summary = summarize_collected_response(&collected_draft);
             let total_critics = plan.critic_models.len();
+            // A reviewer that has to ask for the diff spends a tool round (and
+            // sometimes the whole budget) before it can anchor a single
+            // finding. Collect the workspace state once and hand it to every
+            // critic up front.
+            let prefetched_evidence = match tool_executor.as_ref() {
+                Some(executor) => {
+                    let executor = executor.clone();
+                    tokio::task::spawn_blocking(move || prefetch_workspace_evidence(&executor))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let prefetched_ref = &prefetched_evidence;
             yield Ok(progress_event(
                 &self.profile,
                 &format!(
@@ -1243,6 +1259,7 @@ impl FusionEngine {
                             task_ref,
                             draft_ref,
                             tool_exec,
+                            prefetched_ref,
                             critic_effort,
                             index,
                             headers,
@@ -1314,13 +1331,12 @@ impl FusionEngine {
             let required_critics = self.profile.min_successful.min(total_critics).max(1);
             let any_revise = reviews
                 .iter()
-                .any(|(_, _, review)| !review.is_clean_approval());
-            // Even an approval can contain a counterexample. The original author
-            // owns the single final synthesis. Retain actionable partial feedback
-            // and keep the existing failure path when the panel falls short.
-            let should_revise = reviews.len() >= required_critics
-                || any_revise
-                || (draft_incomplete && !reviews.is_empty());
+                .any(|(_, _, review)| review.requires_repair());
+            // Reaching the quorum is not a reason to spend another author
+            // pass: a panel that unanimously approves has nothing to add. Only
+            // a real revision request, or a truncated draft the panel could
+            // still look at, earns a repair pass.
+            let should_revise = any_revise || (draft_incomplete && !reviews.is_empty());
             let approved = should_revise && !any_revise && !draft_incomplete;
 
             let mut details = Vec::new();
@@ -1329,7 +1345,7 @@ impl FusionEngine {
                     (true, _) if approved => "Root finalizing approved draft",
                     (true, _) => "Revision requested from root model",
                     (_, 0) => "No valid reviews",
-                    _ => "Approval quorum not met; returning root draft",
+                    _ => "Panel approved; returning root draft",
                 };
                 details.push(critique_results_detail(
                     &plan.rule_id,
@@ -1365,6 +1381,11 @@ impl FusionEngine {
                 let note = if draft_incomplete {
                     "Critique root draft was truncated and no critic completed; preserving incomplete status."
                         .to_owned()
+                } else if !reviews.is_empty() {
+                    format!(
+                        "Critique approved by {}/{total_critics} critic(s); returning root draft directly.",
+                        reviews.len()
+                    )
                 } else {
                     format!(
                         "Critique below minimum ({}/{required_critics}); returning root draft directly.",
@@ -1836,6 +1857,7 @@ async fn run_critic_model(
     task: &str,
     draft_summary: &str,
     critic_tool_executor: Option<&CriticToolExecutor>,
+    prefetched_evidence: &[CriticObservation],
     critic_effort: Option<&str>,
     index: usize,
     headers: &HeaderMap,
@@ -1849,9 +1871,12 @@ async fn run_critic_model(
         critic_effort,
         index,
     );
+    attach_prefetched_evidence(&mut body, prefetched_evidence);
     let mut rounds = 0usize;
     let mut calls = 0usize;
-    let mut tool_evidence = Vec::new();
+    // Prefetched observations count as evidence for locating findings, but
+    // they never consume the critic's own tool budget.
+    let mut tool_evidence = prefetched_evidence.to_vec();
     let mut conclusion_attempted = false;
     loop {
         let (mut collected, returned_body) =
@@ -1939,6 +1964,48 @@ fn extract_function_calls(
         .collect()
 }
 
+/// Upper bound on the prefetched `git diff` handed to every critic. The
+/// executor already caps tool output at 32 KiB; a second, tighter cap keeps
+/// the shared prefix small enough that it does not crowd out the draft.
+const PREFETCHED_DIFF_BYTES: usize = 16 * 1024;
+
+/// Collect the workspace state once, before any critic starts, so no reviewer
+/// has to burn a tool round (or its whole budget) just to learn what changed.
+/// Failures are silent: a workspace without git, or a diff that cannot be
+/// read, must not break the critique.
+fn prefetch_workspace_evidence(executor: &CriticToolExecutor) -> Vec<CriticObservation> {
+    let mut evidence = Vec::new();
+    for (name, arguments) in [
+        (
+            "git_inspect",
+            r#"{"subcommand":"status","args":["--short"]}"#,
+        ),
+        ("git_inspect", r#"{"subcommand":"diff"}"#),
+    ] {
+        let Ok(output) = executor.execute(name, arguments) else {
+            continue;
+        };
+        if output.trim().is_empty() {
+            continue;
+        }
+        let output = if output.len() > PREFETCHED_DIFF_BYTES {
+            let mut boundary = PREFETCHED_DIFF_BYTES;
+            while !output.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            format!("{}\n[truncated]", &output[..boundary])
+        } else {
+            output
+        };
+        evidence.push(CriticObservation {
+            label: format!("Tool: {name}\nArguments: {arguments}\nOutput:\n"),
+            origin: ObservationOrigin::Diff,
+            output,
+        });
+    }
+    evidence
+}
+
 async fn execute_critic_tool_round(
     body: &mut Value,
     collected: &mut crate::protocol::CollectedResponse,
@@ -1969,11 +2036,25 @@ async fn execute_critic_tool_round(
         tasks.push(async move {
             let label = format!("Tool: {name}\nArguments: {arguments}\nOutput:\n");
             let origin = match name.as_str() {
-                "read_file" => serde_json::from_str::<Value>(&arguments)
-                    .ok()
-                    .filter(|args| args["offset"].as_u64().unwrap_or(0) == 0)
-                    .and_then(|args| args["path"].as_str().map(str::to_owned))
-                    .map_or(ObservationOrigin::Other, ObservationOrigin::FileFromStart),
+                "read_file" => {
+                    let args = serde_json::from_str::<Value>(&arguments).ok();
+                    let path = args
+                        .as_ref()
+                        .and_then(|args| args["path"].as_str().map(str::to_owned));
+                    match path {
+                        // A mid-file slice still confirms the quoted line, it
+                        // just cannot carry an absolute line number.
+                        Some(path)
+                            if args
+                                .as_ref()
+                                .is_none_or(|args| args["offset"].as_u64().unwrap_or(0) == 0) =>
+                        {
+                            ObservationOrigin::FileFromStart(path)
+                        }
+                        Some(path) => ObservationOrigin::FileSlice(path),
+                        None => ObservationOrigin::Other,
+                    }
+                }
                 "git_inspect"
                     if serde_json::from_str::<Value>(&arguments)
                         .is_ok_and(|args| args["subcommand"] == "diff") =>

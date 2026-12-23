@@ -397,7 +397,14 @@ async fn fusion_reloads_recover_review_from_a_replayed_turn_but_not_an_unknown_d
         .unwrap();
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
-    assert!(answer.contains("checked answer"), "{answer}");
+    // The recovered review approves without findings, so the panel short-circuits
+    // and the root draft is returned directly instead of a fresh final call.
+    assert!(
+        answer.contains("draft after tool")
+            && answer.contains("Critique Review")
+            && answer.contains("Panel approved"),
+        "{answer}"
+    );
     let captured = calls.lock().unwrap();
     let critics = captured
         .iter()
@@ -409,6 +416,125 @@ async fn fusion_reloads_recover_review_from_a_replayed_turn_but_not_an_unknown_d
             .iter()
             .all(|call| call["messages"].to_string().contains("verification passed"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fusion_repair_survives_unrelated_discovery_but_not_key_rotation() {
+    use codex_mixin::server::{ServeExit, serve_with_reloads};
+    use tokio::sync::{Notify, oneshot};
+
+    for (during_request, rotate_key) in [(false, false), (true, false), (true, true)] {
+        let started = Arc::new(Notify::new());
+        let published = Arc::new(Notify::new());
+        let arrival = Arc::clone(&started);
+        let resume = Arc::clone(&published);
+        // Bound both rendezvous by the fixture's own upstream timeout.
+        let mut config = test_config(String::new());
+        let timeout = config.request_timeout;
+        let (upstream, calls) = spawn_scripted_fusion_upstream(move |model, body, idx| {
+            let messages = body["messages"].to_string();
+            let response = if model != "final" {
+                custom_text_sse(r#"{"verdict":"revise","issues":["check both totals"]}"#)
+            } else if idx == 0 {
+                custom_text_sse("original draft")
+            } else if !messages.contains("check both totals") {
+                custom_text_sse("no prior review")
+            } else if messages.contains("verified both paths") {
+                custom_text_sse("finished with review")
+            } else {
+                // Hold the response across the reload without timing sleeps.
+                if during_request {
+                    arrival.notify_one();
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(tokio::time::timeout(timeout, resume.notified()))
+                            .unwrap();
+                    });
+                }
+                custom_tool_call_sse("verify", "exec_command", &json!({"cmd":"make test"}))
+            };
+            (StatusCode::OK, response)
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.providers[0].base_url = upstream;
+        config.bind = listener.local_addr().unwrap();
+        config.fusion_profiles = vec![critique_fusion_profile()];
+        let url = format!("http://{}/v1/responses", config.bind);
+        let (reload, changed) = oneshot::channel();
+        let (publish, ready) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(serve_with_reloads(
+            config.clone(),
+            listener,
+            async move |live| {
+                live.apply(changed.await.unwrap()).await.unwrap();
+                publish.send(()).unwrap();
+                stopped.await.unwrap();
+                ServeExit::Shutdown
+            },
+        ));
+        let client = reqwest::Client::new();
+        let send = |request: &Value| {
+            client
+                .post(&url)
+                .bearer_auth("gateway-key")
+                .header("thread-id", "reload-repair")
+                .json(request)
+                .send()
+        };
+        let mut request = fusion_request();
+        request["tools"] = coding_tools();
+        request["input"] = json!([{"role":"user","content":"Fix the totals and verify"}]);
+        // Only an unrelated directory entry was discovered. Changing an
+        // actual credential in the same update must still forget the review.
+        config.providers[0].cached_models.push(ProviderModel {
+            id: "new-discovery".to_owned(),
+            ..Default::default()
+        });
+        if rotate_key {
+            config.providers[0].auth.api_key = "rotated-fixture-key".to_owned();
+        }
+        let first = async {
+            let answer = send(&request).await.unwrap().text().await.unwrap();
+            if !during_request {
+                started.notify_one();
+            }
+            answer
+        };
+        let refresh = async {
+            tokio::time::timeout(timeout, started.notified())
+                .await
+                .unwrap();
+            reload.send(config).unwrap();
+            ready.await.unwrap();
+            published.notify_one();
+        };
+        let (first, ()) = tokio::join!(first, refresh);
+        assert!(first.contains("verify"), "{first}");
+        request["input"].as_array_mut().unwrap().extend([
+            json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"make test\"}","call_id":"verify"}),
+            json!({"type":"function_call_output","call_id":"verify","output":"verified both paths"}),
+        ]);
+        let answer = send(&request).await.unwrap().text().await.unwrap();
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        let expected = if rotate_key {
+            "no prior review"
+        } else {
+            "finished with review"
+        };
+        assert!(answer.contains(expected), "{expected}: {answer}");
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["model"] != "final")
+                .count(),
+            2
+        );
+    }
 }
 
 #[tokio::test]
@@ -583,7 +709,10 @@ async fn fusion_preserves_located_findings_and_checks_their_source_before_repair
     assert_eq!(feedback.matches("added line matched in diff").count(), 1);
     assert!(feedback.contains("observe the publication count"));
     assert!(feedback.contains("Discriminating check: Replay retry on stale data"));
-    assert_eq!(feedback.matches("source unconfirmed").count(), 2);
+    // The removed `old_write(item);` line is now anchored by the diff itself,
+    // so only the ghost quote stays unconfirmed.
+    assert_eq!(feedback.matches("source unconfirmed").count(), 1);
+    assert_eq!(feedback.matches("removed line matched in diff").count(), 1);
     assert!(!feedback.contains("ghost.rs:99"));
     assert!(!feedback.contains("Verdict: approve"));
     assert!(!root["system"].to_string().contains("publish(item)"));
@@ -595,7 +724,7 @@ async fn fusion_keeps_review_on_matching_repair_steps_only() {
         let messages = body["messages"].to_string();
         let response = if model == "panel-a" {
             // A long summary must not displace a finding from the other
-            // reviewer, including on the second tool result.
+            // reviewer on the single permitted continuation.
             custom_text_sse(&json!({
                 "verdict":"revise",
                 "summary":"repeated context ".repeat(500),
@@ -651,7 +780,7 @@ async fn fusion_keeps_review_on_matching_repair_steps_only() {
     );
     for (id, output, expected) in [
         ("inspect", "checked once", "verify"),
-        ("verify", "checked twice", "verified correction"),
+        ("verify", "checked twice", "plain response"),
     ] {
         request["input"].as_array_mut().unwrap().extend([
             json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"make test\"}","call_id":id}),
@@ -704,7 +833,8 @@ async fn fusion_keeps_review_on_matching_repair_steps_only() {
             call["model"] == "final" && call["messages"].to_string().contains("CRITIQUE_FEEDBACK")
         })
         .collect::<Vec<_>>();
-    assert_eq!(repaired.len(), 3);
+    assert_eq!(repaired.len(), 2);
+    assert!(repaired[1]["messages"].to_string().contains("checked once"));
     assert!(repaired.iter().skip(1).all(|call| {
         let messages = call["messages"].to_string();
         messages.contains("double retry")
@@ -751,21 +881,21 @@ async fn fusion_critique_excludes_root_family_and_returns_suggestions_to_origina
             .iter()
             .map(|v| v["model"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["gpt-5.5", "DeepSeek-V4-Flash", "gpt-5.5"]
+        ["gpt-5.5", "DeepSeek-V4-Flash"]
     );
-    assert!(
-        calls[2]["messages"]
-            .to_string()
-            .contains("consider partial initialization")
-    );
-    assert!(events.contains("final version"), "{events}");
+    // Approval without findings short-circuits: no synthesis call, so the
+    // suggestion never reaches a root rewrite and the original draft is returned.
+    assert!(events.contains("first version"), "{events}");
+    assert!(!events.contains("final version"), "{events}");
     assert!(
         !events.contains("response.reasoning_summary_text.delta"),
         "workflow status must not masquerade as model reasoning"
     );
-    assert!(
-        !events.contains("first version") && !events.contains("consider partial initialization")
-    );
+    assert!(!calls.iter().any(|call| {
+        call["messages"]
+            .to_string()
+            .contains("consider partial initialization")
+    }));
 }
 
 #[tokio::test]
@@ -826,22 +956,20 @@ async fn fusion_adaptive_critique_returns_approvals_and_findings_to_the_root_onc
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("revised root answer"), "{body}");
+    assert!(body.contains("initial root draft"), "{body}");
     assert!(body.contains("Fusion · Critique Review"), "{body}");
-    assert!(body.contains("Root finalizing approved draft"), "{body}");
+    assert!(
+        body.contains("Panel approved; returning root draft"),
+        "{body}"
+    );
     {
         let captured = requests.lock().unwrap();
         let final_calls = captured.iter().filter(|r| r["model"] == "final").count();
         assert_eq!(
-            final_calls, 2,
-            "unanimous approval must reach the author exactly once"
+            final_calls, 1,
+            "unanimous approval must not spend a second author call"
         );
-        assert_eq!(
-            captured.len(),
-            4,
-            "expected draft, two reviews and synthesis"
-        );
-        assert!(captured[3]["messages"].to_string().contains("solid draft"));
+        assert_eq!(captured.len(), 3, "expected draft and two reviews only");
     }
 
     // Case B: Critics request revision -> root revises with CRITIQUE_FEEDBACK at tail.
@@ -865,7 +993,7 @@ async fn fusion_adaptive_critique_returns_approvals_and_findings_to_the_root_onc
     );
     {
         let captured = requests.lock().unwrap();
-        let turn_b = &captured[4..];
+        let turn_b = &captured[3..];
         assert_eq!(
             turn_b.len(),
             4,
@@ -911,7 +1039,7 @@ async fn fusion_adaptive_critique_returns_approvals_and_findings_to_the_root_onc
         !body.contains("Critique Review"),
         "probe should not wait for critics"
     );
-    assert_eq!(requests.lock().unwrap().len(), 9);
+    assert_eq!(requests.lock().unwrap().len(), 8);
 
     // Follow-up continuation on the deferred turn: once root emits a final answer
     // (no tool calls), the final-answer gate fires Critique with applied edits
@@ -946,8 +1074,8 @@ async fn fusion_adaptive_critique_returns_approvals_and_findings_to_the_root_onc
     assert!(body.contains("Critique Review"), "{body}");
     {
         let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 13);
-        for req in &captured[10..12] {
+        assert_eq!(captured.len(), 11);
+        for req in &captured[9..11] {
             let messages = req["messages"].to_string();
             assert!(
                 messages.contains("+patched_parser")
@@ -2575,10 +2703,14 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
             .data,
     )
     .unwrap();
+    // Both critics approve without findings, so the panel short-circuits and the
+    // root draft is returned without a synthesis call.
     assert!(
         critique_completed
             .to_string()
-            .contains("approved critique answer")
+            .contains("unpublished critique draft")
+            && critique_completed.to_string().contains("Panel approved"),
+        "{critique_completed}"
     );
 
     let mut follow_up = responses_request();
@@ -2629,11 +2761,15 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
         !critique_draft.contains("CASCADE_REVIEW"),
         "{critique_draft}"
     );
-    assert!(captured[6].to_string().contains("CRITIQUE_FEEDBACK"));
-    let chained = captured[7].to_string();
-    assert!(chained.contains("approved critique answer"), "{chained}");
-    assert!(!chained.contains("unpublished critique draft"), "{chained}");
-    assert!(!chained.contains("CRITIQUE_FEEDBACK"), "{chained}");
+    assert!(
+        !captured
+            .iter()
+            .any(|req| req.to_string().contains("CRITIQUE_FEEDBACK")),
+        "an approved panel must not spend a revision call"
+    );
+    let chained = captured[6].to_string();
+    assert!(chained.contains("unpublished critique draft"), "{chained}");
+    assert!(!chained.contains("approved critique answer"), "{chained}");
     assert!(!chained.contains("Fusion · Critique Review"), "{chained}");
     for idx in [1, 4, 5] {
         assert!(
@@ -2646,7 +2782,7 @@ async fn fusion_sidecar_judge_and_critics_bypass_context_engine_when_enabled() {
             .to_string()
             .contains("mixin_context_compress")
     );
-    for idx in [0, 2, 6, 7] {
+    for idx in [0, 2, 6] {
         assert_eq!(captured[idx]["tools"], captured[3]["tools"]);
         assert_eq!(captured[idx]["system"], captured[3]["system"]);
     }
