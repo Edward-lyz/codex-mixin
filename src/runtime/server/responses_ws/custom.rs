@@ -90,7 +90,14 @@ pub(super) async fn run_custom_ws_request(
         .await?
         {
             Some(response) => Some(response),
-            None if compact::prepare_v2_custom_compaction(context.state, body, &route).await? => {
+            None if compact::prepare_v2_custom_compaction(
+                context.state,
+                context.headers,
+                body,
+                &route,
+            )
+            .await? =>
+            {
                 Some(compact::local_compaction_response(body, &requested_model)?)
             }
             None => None,
