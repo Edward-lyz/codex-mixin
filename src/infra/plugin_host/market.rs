@@ -5,8 +5,12 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
+use base64::Engine as _;
 use flate2::bufread::GzDecoder;
+use percent_encoding::percent_decode_str;
 use ring::digest::{Context as DigestContext, SHA256};
+use serde::Deserialize;
+use tracing::{debug, warn};
 
 use crate::platform::{ensure_owner_only_dir, write_owner_only};
 use crate::plugin::{MANIFEST_FILE_NAME, MarketIndex, PluginManifest};
@@ -22,6 +26,56 @@ const MAX_EXTRACTED_FILES: usize = 512;
 const MAX_TAR_BYTES: u64 = MAX_EXTRACTED_BYTES + 2 * 1024 * 1024;
 const MAX_ARCHIVE_PATH_BYTES: usize = 4096;
 
+const DEFAULT_GITHUB_API_ORIGIN: &str = "https://api.github.com";
+const GITHUB_API_ORIGIN_ENV: &str = "CODEX_MIXIN_PLUGIN_GITHUB_API_ORIGIN";
+const GITHUB_API_USER_AGENT: &str = concat!("codex-mixin/", env!("CARGO_PKG_VERSION"));
+const GITHUB_RAW_HOST: &str = "raw.githubusercontent.com";
+const MAX_GITHUB_METADATA_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct FetchTarget<'a> {
+    label: &'a str,
+    request: &'a str,
+    status: &'a str,
+}
+
+const MARKET_INDEX: FetchTarget<'static> = FetchTarget {
+    label: "plugin market index",
+    request: "fetch plugin market index",
+    status: "plugin market index returned an error",
+};
+
+const PLUGIN_ARCHIVE: FetchTarget<'static> = FetchTarget {
+    label: "plugin archive",
+    request: "download plugin bundle",
+    status: "plugin bundle download failed",
+};
+
+struct RawGithubPath {
+    owner: String,
+    repository: String,
+    reference: String,
+    path: String,
+}
+
+#[derive(Clone, Copy)]
+enum GithubApiResource<'a> {
+    Contents,
+    Blob(&'a str),
+}
+
+#[derive(Deserialize)]
+struct GithubContents {
+    #[serde(rename = "type")]
+    kind: String,
+    size: u64,
+    sha: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    encoding: String,
+}
+
 fn market_client() -> anyhow::Result<&'static reqwest::Client> {
     static HTTP: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
         crate::platform::proxy::auto_proxy(reqwest::Client::builder())
@@ -30,6 +84,287 @@ fn market_client() -> anyhow::Result<&'static reqwest::Client> {
     });
     HTTP.as_ref()
         .map_err(|error| anyhow!("create plugin market client: {error}"))
+}
+
+fn parse_raw_github_url(url: &str) -> Option<RawGithubPath> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(GITHUB_RAW_HOST)
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    let owner = decode_segment(segments.next()?)?;
+    let repository = decode_segment(segments.next()?)?;
+    let reference = decode_segment(segments.next()?)?;
+    let mut path = String::new();
+    for segment in segments {
+        let segment = decode_segment(segment)?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(&segment);
+    }
+    if !valid_github_segment(&owner)
+        || !valid_github_segment(&repository)
+        || !valid_reference(&reference)
+        || path.is_empty()
+        || path.split('/').any(|part| !valid_path_part(part))
+    {
+        return None;
+    }
+    Some(RawGithubPath {
+        owner,
+        repository,
+        reference,
+        path,
+    })
+}
+
+fn decode_segment(segment: &str) -> Option<String> {
+    percent_decode_str(segment)
+        .decode_utf8()
+        .ok()
+        .map(std::borrow::Cow::into_owned)
+}
+
+fn valid_github_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.len() <= 255
+        && !value.contains(['/', '\\'])
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_path_part(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains(['/', '\\'])
+        && !value.chars().any(char::is_control)
+}
+
+fn github_api_origin() -> anyhow::Result<reqwest::Url> {
+    let raw = match std::env::var(GITHUB_API_ORIGIN_ENV) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => DEFAULT_GITHUB_API_ORIGIN.to_owned(),
+        Err(error) => return Err(error).context("plugin GitHub API origin must be UTF-8"),
+    };
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "plugin GitHub API origin must not be empty"
+    );
+    let url = reqwest::Url::parse(trimmed).context("invalid plugin GitHub API origin")?;
+    ensure!(
+        url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+        "plugin GitHub API origin must be an origin without a path, query, or fragment"
+    );
+    ensure!(
+        (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)))
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "plugin GitHub API origin requires HTTPS or numeric loopback HTTP without credentials"
+    );
+    ensure!(trimmed.len() <= 512, "plugin GitHub API origin is too long");
+    Ok(url)
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+fn github_api_url(
+    origin: &reqwest::Url,
+    raw: &RawGithubPath,
+    resource: GithubApiResource<'_>,
+) -> anyhow::Result<reqwest::Url> {
+    let mut url = origin.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow!("invalid plugin GitHub API origin"))?;
+        segments.pop_if_empty();
+        segments
+            .push("repos")
+            .push(&raw.owner)
+            .push(&raw.repository);
+        match resource {
+            GithubApiResource::Contents => {
+                segments.push("contents");
+                for part in raw.path.split('/') {
+                    segments.push(part);
+                }
+            }
+            GithubApiResource::Blob(sha) => {
+                segments.push("git").push("blobs").push(sha);
+            }
+        }
+    }
+    if matches!(resource, GithubApiResource::Contents) {
+        url.query_pairs_mut()
+            .append_pair("ref", raw.reference.as_str());
+    }
+    Ok(url)
+}
+
+async fn github_api_request(url: &reqwest::Url, accept: &str) -> anyhow::Result<reqwest::Response> {
+    market_client()?
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, accept)
+        .header(reqwest::header::USER_AGENT, GITHUB_API_USER_AGENT)
+        .send()
+        .await
+        .with_context(|| format!("request GitHub API {url}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub API request failed: {url}"))
+}
+
+async fn fetch_github_contents(
+    origin: &reqwest::Url,
+    raw: &RawGithubPath,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let contents_url = github_api_url(origin, raw, GithubApiResource::Contents)?;
+    let response = github_api_request(&contents_url, "application/vnd.github+json").await?;
+    let metadata =
+        read_bounded_response(response, MAX_GITHUB_METADATA_BYTES, "GitHub API metadata").await?;
+    let contents: GithubContents =
+        serde_json::from_slice(&metadata).context("parse GitHub API contents response")?;
+    ensure!(
+        contents.kind == "file",
+        "GitHub API path is not a file: {}",
+        raw.path
+    );
+    ensure!(
+        contents.size <= max_bytes as u64,
+        "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+    );
+    ensure!(
+        contents.sha.len() == 40 && contents.sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "GitHub API returned an invalid blob SHA"
+    );
+    if contents.encoding == "base64" && !contents.content.is_empty() {
+        let compact: String = contents
+            .content
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .context("decode GitHub API file content")?;
+        ensure!(
+            decoded.len() as u64 == contents.size,
+            "GitHub API file size mismatch"
+        );
+        return Ok(decoded);
+    }
+    if contents.encoding == "none" || contents.content.is_empty() {
+        let blob_url = github_api_url(origin, raw, GithubApiResource::Blob(&contents.sha))?;
+        let response = github_api_request(&blob_url, "application/vnd.github.raw+json").await?;
+        let blob = read_bounded_response(response, max_bytes, label).await?;
+        ensure!(
+            blob.len() as u64 == contents.size,
+            "GitHub API blob size mismatch"
+        );
+        return Ok(blob);
+    }
+    Err(anyhow!(
+        "GitHub API returned unsupported content encoding: {}",
+        contents.encoding
+    ))
+}
+
+fn should_fallback(error: &anyhow::Error) -> bool {
+    let Some(error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    else {
+        return false;
+    };
+    if error.is_status() {
+        return error.status().is_some_and(|status| {
+            status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+        });
+    }
+    error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+}
+
+async fn fetch_bytes_direct(
+    url: &str,
+    max_bytes: usize,
+    target: FetchTarget<'_>,
+) -> anyhow::Result<Vec<u8>> {
+    let response = market_client()?
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("{} from {url}", target.request))?
+        .error_for_status()
+        .with_context(|| format!("{}: {url}", target.status))?;
+    read_bounded_response(response, max_bytes, target.label).await
+}
+
+async fn fetch_bytes_with_fallback(
+    url: &str,
+    max_bytes: usize,
+    target: FetchTarget<'_>,
+) -> anyhow::Result<Vec<u8>> {
+    let primary = match fetch_bytes_direct(url, max_bytes, target).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) => error,
+    };
+    let Some(raw) = parse_raw_github_url(url) else {
+        return Err(primary);
+    };
+    if !should_fallback(&primary) {
+        return Err(primary);
+    }
+    let origin = match github_api_origin() {
+        Ok(origin) => origin,
+        Err(error) => {
+            return Err(primary.context(format!("GitHub API fallback unavailable: {error:#}")));
+        }
+    };
+    warn!(
+        target: "codex_mixin::plugin_market",
+        url = %url,
+        error = ?primary,
+        "raw.githubusercontent.com request failed; retrying through the GitHub API"
+    );
+    match fetch_github_contents(&origin, &raw, max_bytes, target.label).await {
+        Ok(bytes) => {
+            debug!(
+                target: "codex_mixin::plugin_market",
+                url = %url,
+                "plugin market fallback succeeded"
+            );
+            Ok(bytes)
+        }
+        Err(error) => Err(primary.context(format!("GitHub API fallback failed: {error:#}"))),
+    }
 }
 
 pub fn market_url() -> anyhow::Result<String> {
@@ -70,14 +405,7 @@ pub fn validate_market_url(value: &str) -> anyhow::Result<String> {
 
 pub async fn fetch_market_index(url: &str) -> anyhow::Result<MarketIndex> {
     let validated = validate_market_url(url)?;
-    let response = market_client()?
-        .get(&validated)
-        .send()
-        .await
-        .with_context(|| format!("fetch plugin market index from {validated}"))?
-        .error_for_status()
-        .with_context(|| format!("plugin market index returned an error: {validated}"))?;
-    let bytes = read_bounded_response(response, MAX_MARKET_BYTES, "plugin market index").await?;
+    let bytes = fetch_bytes_with_fallback(&validated, MAX_MARKET_BYTES, MARKET_INDEX).await?;
     let mut index: MarketIndex =
         serde_json::from_slice(&bytes).context("parse plugin market index JSON")?;
     ensure!(
@@ -132,14 +460,7 @@ pub async fn download_and_extract_bundle(
     staging_dir: &Path,
 ) -> anyhow::Result<PluginManifest> {
     let validated = validate_market_url(url)?;
-    let response = market_client()?
-        .get(&validated)
-        .send()
-        .await
-        .with_context(|| format!("download plugin bundle from {validated}"))?
-        .error_for_status()
-        .with_context(|| format!("plugin bundle download failed: {validated}"))?;
-    let owned = read_bounded_response(response, MAX_ARCHIVE_BYTES, "plugin archive").await?;
+    let owned = fetch_bytes_with_fallback(&validated, MAX_ARCHIVE_BYTES, PLUGIN_ARCHIVE).await?;
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&owned);
         ensure!(
