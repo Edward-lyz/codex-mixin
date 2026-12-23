@@ -123,7 +123,7 @@ async fn github_contents(
         headers
             .get(axum::http::header::ACCEPT)
             .and_then(|value| value.to_str().ok()),
-        Some("application/vnd.github+json")
+        Some("application/vnd.github.object+json")
     );
     fixture.contents_requests.fetch_add(1, Ordering::SeqCst);
     let path = params.get("path").map(String::as_str).unwrap_or("");

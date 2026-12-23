@@ -253,7 +253,7 @@ async fn fetch_github_contents(
     label: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let contents_url = github_api_url(origin, raw, GithubApiResource::Contents)?;
-    let response = github_api_request(&contents_url, "application/vnd.github+json").await?;
+    let response = github_api_request(&contents_url, "application/vnd.github.object+json").await?;
     let metadata = read_bounded_response(
         response,
         github_contents_response_limit(max_bytes),
@@ -319,7 +319,8 @@ fn should_fallback(error: &anyhow::Error) -> bool {
     error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
 }
 
-/// GitHub sends `Retry-After` in seconds; other formats keep the original error.
+/// GitHub sends `Retry-After` in seconds. Only numeric values within the
+/// client's maximum are honored; longer or other formats keep the original 429.
 fn retry_after_seconds(response: &reqwest::Response) -> Option<Duration> {
     let value = response
         .headers()
@@ -327,9 +328,7 @@ fn retry_after_seconds(response: &reqwest::Response) -> Option<Duration> {
         .to_str()
         .ok()?;
     let seconds = value.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(
-        seconds.min(MAX_GITHUB_RETRY_AFTER_SECONDS),
-    ))
+    (seconds <= MAX_GITHUB_RETRY_AFTER_SECONDS).then(|| Duration::from_secs(seconds))
 }
 
 async fn fetch_bytes_direct(
@@ -852,6 +851,32 @@ mod tests {
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
                     (StatusCode::TOO_MANY_REQUESTS, "rate limited")
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let error = fetch_bytes_direct(&format!("{base}/"), 1024, target())
+            .await
+            .expect_err("429 must fail");
+        assert!(!should_fallback(&error), "429 must not fallback");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_over_retry_after_cap_does_not_retry() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "120")],
+                        "rate limited",
+                    )
                 }
             }),
         );
