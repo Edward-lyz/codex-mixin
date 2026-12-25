@@ -107,6 +107,102 @@ async fn responses_parallel_tool_results_keep_resize_notice_after_results() {
         json!({"type":"message","role":"user","content":"compare the screenshot with the notes"}),
     ]);
 
+    let client = reqwest::Client::new();
+    let send = |request: &Value| {
+        client
+            .post(format!("{gateway_url}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(request)
+            .send()
+    };
+    for explicit_type in [true, false] {
+        if !explicit_type {
+            for item in request["input"].as_array_mut().unwrap() {
+                if item["type"] == "message" {
+                    item.as_object_mut().unwrap().remove("type");
+                }
+            }
+        }
+
+        let response = send(&request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+
+        let recorded = requests.lock().unwrap();
+        let upstream = recorded.last().unwrap();
+        let messages = upstream["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[1]["content"][0]["id"], "toolu_image");
+        assert_eq!(messages[1]["content"][1]["id"], "toolu_notes");
+        assert_eq!(messages[2]["role"], "user");
+        let turn = messages[2]["content"].as_array().unwrap();
+        let types: Vec<_> = turn.iter().map(|block| block["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                Some("tool_result"),
+                Some("tool_result"),
+                Some("image"),
+                Some("text"),
+                Some("text"),
+            ],
+            "{turn:?}"
+        );
+        assert_eq!(turn[0]["tool_use_id"], "toolu_image");
+        assert_eq!(turn[1]["tool_use_id"], "toolu_notes");
+        assert_eq!(turn[1]["content"], "notes");
+        assert_eq!(turn[3]["text"], notice);
+        assert_eq!(turn[4]["text"], "compare the screenshot with the notes");
+        assert_eq!(upstream["system"][0]["text"], "You are Codex.");
+        assert_eq!(upstream["system"][1]["text"], "dev rules");
+    }
+
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":"comparison complete"}),
+        json!({"role":"user","content":"check again"}),
+    ]);
+    let response = send(&request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    let upstream = requests.lock().unwrap();
+    let replay = &upstream.last().unwrap()["messages"][2]["content"];
+    assert_eq!(replay.as_array().map(Vec::len), Some(4), "{replay}");
+    assert_eq!(replay[0]["tool_use_id"], "toolu_image");
+    assert_eq!(replay[1]["tool_use_id"], "toolu_notes");
+    assert_eq!(replay[2]["text"], notice);
+    assert_eq!(replay[3]["text"], "compare the screenshot with the notes");
+}
+
+#[tokio::test]
+async fn responses_parallel_tool_results_keep_media_with_client_search_output() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway_url = spawn_gateway(upstream_url).await;
+    let mut request = responses_request();
+    request["tools"] = json!([
+        {"type":"function","name":"view_image","parameters":{"type":"object"}},
+        {"type":"tool_search","execution":"client","parameters":{"type":"object"}},
+    ]);
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"type":"function_call","call_id":"toolu_image","name":"view_image","arguments":"{}"}),
+        json!({"type":"tool_search_call","call_id":"toolu_search","execution":"client","arguments":{"query":"notes"}}),
+        json!({"type":"function_call_output","call_id":"toolu_image","output":[
+            {"type":"input_image","image_url":png_data_url(16, 16)}
+        ]}),
+        json!({"type":"tool_search_output","call_id":"toolu_search","execution":"client","status":"completed","tools":[]}),
+    ]);
+
     let response = reqwest::Client::new()
         .post(format!("{gateway_url}/v1/responses"))
         .bearer_auth("gateway-key")
@@ -124,31 +220,12 @@ async fn responses_parallel_tool_results_keep_resize_notice_after_results() {
     );
 
     let upstream = &requests.lock().unwrap()[0];
-    let messages = upstream["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3, "{messages:?}");
-    assert_eq!(messages[1]["content"][0]["id"], "toolu_image");
-    assert_eq!(messages[1]["content"][1]["id"], "toolu_notes");
-    assert_eq!(messages[2]["role"], "user");
-    let turn = messages[2]["content"].as_array().unwrap();
-    let types: Vec<_> = turn.iter().map(|block| block["type"].as_str()).collect();
-    assert_eq!(
-        types,
-        [
-            Some("tool_result"),
-            Some("tool_result"),
-            Some("image"),
-            Some("text"),
-            Some("text"),
-        ],
-        "{turn:?}"
-    );
+    let turn = &upstream["messages"][2]["content"];
+    assert_eq!(turn.as_array().map(Vec::len), Some(3), "{turn}");
     assert_eq!(turn[0]["tool_use_id"], "toolu_image");
-    assert_eq!(turn[1]["tool_use_id"], "toolu_notes");
-    assert_eq!(turn[1]["content"], "notes");
-    assert_eq!(turn[3]["text"], notice);
-    assert_eq!(turn[4]["text"], "compare the screenshot with the notes");
-    assert_eq!(upstream["system"][0]["text"], "You are Codex.");
-    assert_eq!(upstream["system"][1]["text"], "dev rules");
+    assert_eq!(turn[1]["tool_use_id"], "toolu_search");
+    assert_eq!(turn[1]["content"], "[]");
+    assert_eq!(turn[2]["type"], "image", "{turn}");
 }
 
 #[tokio::test]

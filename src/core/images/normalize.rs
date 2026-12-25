@@ -497,12 +497,9 @@ fn trailing_tool_output_run(input: &[Value]) -> Range<usize> {
     let mut start = end;
     while start > 0 {
         let item = &input[start - 1];
-        let guidance = item.get("type").and_then(Value::as_str) == Some("message")
-            && matches!(
-                item.get("role").and_then(Value::as_str),
-                Some("developer" | "system")
-            );
-        if !is_tool_output(item) && !guidance {
+        if !is_tool_output(item)
+            && !matches!(input_message_role(item), Some("developer" | "system"))
+        {
             break;
         }
         start -= 1;
@@ -511,25 +508,33 @@ fn trailing_tool_output_run(input: &[Value]) -> Range<usize> {
 }
 
 fn is_tool_output(item: &Value) -> bool {
-    matches!(
-        item.get("type").and_then(Value::as_str),
-        Some("function_call_output" | "custom_tool_call_output")
-    )
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output" | "custom_tool_call_output") => true,
+        Some("tool_search_output") => {
+            item.get("execution").and_then(Value::as_str) == Some("client")
+        }
+        _ => false,
+    }
 }
 
 /// Items the model produced. Everything a client contributes is either a
 /// user-side message or a tool result, so treating the rest as model output errs
 /// toward cache stability.
 fn is_model_output(item: &Value) -> bool {
-    if is_tool_output(item) {
-        return false;
-    }
-    match item.get("type").and_then(Value::as_str) {
-        Some("message") => !matches!(
-            item.get("role").and_then(Value::as_str),
+    !is_tool_output(item)
+        && !matches!(
+            input_message_role(item),
             Some("user" | "developer" | "system")
-        ),
-        _ => true,
+        )
+}
+
+fn input_message_role(item: &Value) -> Option<&str> {
+    // The Responses converter also accepts role/content messages without a type.
+    let item_type = item.get("type").and_then(Value::as_str);
+    if item_type == Some("message") || (item_type.is_none() && item.get("content").is_some()) {
+        item.get("role").and_then(Value::as_str)
+    } else {
+        None
     }
 }
 
