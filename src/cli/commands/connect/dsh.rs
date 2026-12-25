@@ -104,10 +104,19 @@ fn collect_dsh_models(
     models
 }
 
+/// Build the `reasoningEfforts` mapping for DSH `llm-pi-ai` models.
+///
+/// `"off"` is intentionally omitted: in DSH `dsh-llm-pi-ai`, declaring
+/// `off: null` marks `"off"` as supported and leaves `thinkingLevelMap.off`
+/// unset, which causes pi-ai's `openai-responses` adapter to send
+/// `reasoning: { effort: "none" }` on requests without an explicit effort
+/// (such as compaction). Models that do not accept `"none"` (e.g.
+/// `gpt-6.2-sol`) then fail with HTTP 400 `unsupported_value`. Omitting
+/// `"off"` pins `thinkingLevelMap.off = null` so pi-ai omits `reasoning`
+/// instead.
 fn dsh_reasoning_efforts() -> Value {
     Value::Mapping(
         [
-            ("off", Value::Null),
             ("minimal", Value::String("low".to_owned())),
             ("low", Value::String("low".to_owned())),
             ("medium", Value::String("medium".to_owned())),
@@ -155,4 +164,46 @@ fn sync_dsh_models(
 
 fn dsh_provider_is_managed(dsh_home: &Path) -> anyhow::Result<bool> {
     codex_mixin::clients::dsh::is_managed(dsh_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsh_reasoning_efforts_omits_off_level() {
+        let efforts = dsh_reasoning_efforts();
+        let map = efforts
+            .as_mapping()
+            .expect("dsh_reasoning_efforts must return a YAML mapping");
+
+        assert!(
+            !map.contains_key(Value::String("off".to_owned())),
+            "off must be omitted so DSH pi-ai does not send reasoning.effort=\"none\""
+        );
+        assert_eq!(
+            map.get(Value::String("minimal".to_owned())),
+            Some(&Value::String("low".to_owned()))
+        );
+        assert_eq!(
+            map.get(Value::String("low".to_owned())),
+            Some(&Value::String("low".to_owned()))
+        );
+        assert_eq!(
+            map.get(Value::String("medium".to_owned())),
+            Some(&Value::String("medium".to_owned()))
+        );
+        assert_eq!(
+            map.get(Value::String("high".to_owned())),
+            Some(&Value::String("high".to_owned()))
+        );
+        assert_eq!(
+            map.get(Value::String("xhigh".to_owned())),
+            Some(&Value::String("max".to_owned()))
+        );
+        assert_eq!(
+            map.get(Value::String("max".to_owned())),
+            Some(&Value::String("max".to_owned()))
+        );
+    }
 }
