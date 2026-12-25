@@ -186,9 +186,9 @@ impl CacheStats {
         self.observed_cached_tokens = self
             .observed_cached_tokens
             .saturating_add(other.observed_cached_tokens);
-        self.hit_percent = (self.observed_input_tokens > 0).then(|| {
-            self.observed_cached_tokens as f64 / self.observed_input_tokens as f64 * 100.0
-        });
+        self.hit_percent = (self.observed_input_tokens > 0).then_some(
+            self.observed_cached_tokens as f64 / self.observed_input_tokens as f64 * 100.0,
+        );
     }
 }
 

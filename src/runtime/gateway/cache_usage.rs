@@ -815,12 +815,12 @@ impl TokenUsageAggregator {
             .saturating_add(entry.observed_uncached_input_tokens);
         entry.cache_hit_percent = (observed > 0
             && self.cache_metrics_available(&entry.provider_id, &entry.model_id))
-        .then(|| entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
+        .then_some(entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
         entry.average_ttft_ms = (entry.timing_sample_count > 0)
-            .then(|| entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
-        entry.output_tps = (entry.total_generation_micros > 0).then(|| {
-            entry.timed_output_tokens as f64 * 1_000_000.0 / entry.total_generation_micros as f64
-        });
+            .then_some(entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
+        entry.output_tps = (entry.total_generation_micros > 0).then_some(
+            entry.timed_output_tokens as f64 * 1_000_000.0 / entry.total_generation_micros as f64,
+        );
     }
 }
 

@@ -213,7 +213,7 @@ impl Ledger {
                 } => {
                     let n = self.counters.get(numerator).copied().unwrap_or(0);
                     let d = self.counters.get(denominator).copied().unwrap_or(0);
-                    values[&ext.id] = json!((d != 0).then(|| n as f64 / d as f64));
+                    values[&ext.id] = json!((d != 0).then_some(n as f64 / d as f64));
                 }
                 _ => {}
             }
