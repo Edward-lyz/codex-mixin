@@ -41,6 +41,7 @@ enum OfficialWebSocketResponse {
         items_added: Vec<Value>,
     },
     Failed,
+    ClientWriteFailed(axum::Error),
 }
 
 pub(super) async fn proxy_official_ws_request(
@@ -132,6 +133,9 @@ pub(super) async fn proxy_official_ws_request(
                 *context.official_socket = None;
                 *context.official_state = None;
                 return Ok(None);
+            }
+            Ok(OfficialWebSocketResponse::ClientWriteFailed(error)) => {
+                return Err(error.into());
             }
             Err(error) if !error.response_started && retry_available => {
                 retry_available = false;
@@ -399,16 +403,15 @@ async fn proxy_official_responses_ws(
                     items_added.push(item.take());
                 }
                 response_started = true;
-                client_sender.send(client_message).await.map_err(|err| {
-                    OfficialWebSocketRequestError {
-                        source: err.into(),
-                        response_started,
-                        response_id: response_id.clone(),
-                    }
-                })?;
+                if let Err(error) = client_sender.send(client_message).await {
+                    return Ok(OfficialWebSocketResponse::ClientWriteFailed(error));
+                }
             }
         }
         if let Some(terminal_type) = terminal_type {
+            if let Some(observer) = usage_observer.as_deref_mut() {
+                observer.terminal_delivered();
+            }
             if terminal_type != "response.completed" {
                 return Ok(OfficialWebSocketResponse::Failed);
             }

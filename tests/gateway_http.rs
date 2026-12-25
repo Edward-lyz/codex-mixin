@@ -24,6 +24,8 @@ mod fusion;
 mod native_messages;
 #[path = "gateway_http/official.rs"]
 mod official;
+#[path = "gateway_http/official_ws_lifecycle.rs"]
+mod official_ws_lifecycle;
 #[path = "gateway_http/payload_and_failover.rs"]
 mod payload_and_failover;
 #[path = "gateway_http/providers.rs"]

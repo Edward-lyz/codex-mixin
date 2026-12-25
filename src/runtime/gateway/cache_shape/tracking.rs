@@ -496,6 +496,9 @@ pub(crate) struct UpstreamCacheObserver {
     /// Dropping a mapper after a terminal event is normal; dropping it before
     /// that event is cancellation (including an outer failover timeout).
     terminal: bool,
+    /// The native WebSocket relay observes counters before writing the frame.
+    /// Its terminal event must also be successfully sent to the downstream.
+    awaiting_terminal_delivery: bool,
 }
 
 impl UpstreamCacheObserver {
@@ -509,7 +512,18 @@ impl UpstreamCacheObserver {
             reasoning_chars: 0,
             failure: None,
             terminal: false,
+            awaiting_terminal_delivery: false,
         }
+    }
+
+    pub(crate) fn new_requiring_terminal_delivery(observation: PrefixObservation) -> Self {
+        let mut observer = Self::new(observation);
+        observer.awaiting_terminal_delivery = true;
+        observer
+    }
+
+    pub(crate) fn terminal_delivered(&mut self) {
+        self.awaiting_terminal_delivery = false;
     }
 
     pub(crate) fn observe_value(&mut self, value: &Value) {
@@ -707,10 +721,14 @@ fn reasoning_delta_chars(value: &Value) -> u64 {
 
 impl Drop for UpstreamCacheObserver {
     fn drop(&mut self) {
-        if !self.terminal && self.failure.is_none() {
-            self.failure = Some(
-                "upstream stream cancelled or timed out before a terminal response".to_owned(),
-            );
+        if self.failure.is_none() {
+            if !self.terminal {
+                self.failure = Some(
+                    "upstream stream cancelled or timed out before a terminal response".to_owned(),
+                );
+            } else if self.awaiting_terminal_delivery {
+                self.failure = Some("terminal response not delivered to client".to_owned());
+            }
         }
         if self.failure.is_some() {
             self.observation.usage.record_failure(

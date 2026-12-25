@@ -56,8 +56,6 @@ async fn route_responses_ws(
     let mut official_state = None;
     let mut custom_state = None;
     let mut pending_messages = VecDeque::new();
-    let mut pending_pong = None;
-    let mut client_closed = false;
 
     loop {
         let Some(mut body) = next_responses_ws_body(
@@ -87,69 +85,87 @@ async fn route_responses_ws(
             official_state: &mut official_state,
             custom_state: &mut custom_state,
         };
-        if let Ok(route) = state
-            .gateway
-            .resolve_responses_route(&model, &headers, &body)
-            .await
-            && let Some((endpoint, upstream_model_id)) = route.native_responses()
-            && !state.gateway.plan_required(&body, &route)
-        {
-            body["model"] = Value::String(upstream_model_id.to_owned());
-            handle_official_ws_request(&mut context, endpoint, body, (upstream_model_id, &model))
-                .await?;
-            continue;
-        }
-
-        let custom_result = {
-            let request = handle_custom_ws_request(&mut context, body, &model);
+        let mut pending_pong = None;
+        let result = {
+            // Keep listening for a disconnected client during route resolution,
+            // the upstream handshake, and every response frame, regardless of
+            // which transport the selected model uses.
+            let request = handle_responses_ws_request(&mut context, body, &model);
             tokio::pin!(request);
             loop {
                 tokio::select! {
-                    result = &mut request => break result,
+                    biased;
                     incoming = client_receiver.next() => {
                         match incoming {
                             Some(Ok(message @ (AxumWsMessage::Text(_) | AxumWsMessage::Binary(_)))) => {
-                                let message_bytes = match &message {
-                                    AxumWsMessage::Text(text) => text.len(),
-                                    AxumWsMessage::Binary(bytes) => bytes.len(),
-                                    _ => 0,
-                                };
-                                let pending_bytes = pending_messages.iter().map(|message| match message {
-                                    AxumWsMessage::Text(text) => text.len(),
-                                    AxumWsMessage::Binary(bytes) => bytes.len(),
-                                    _ => 0,
-                                }).sum::<usize>();
-                                if pending_messages.len() >= MAX_QUEUED_RESPONSES_WS_REQUESTS
-                                    || pending_bytes.saturating_add(message_bytes)
-                                        > super::request_body::MAX_REQUEST_BYTES
-                                {
-                                    client_closed = true;
-                                    break Ok(());
+                                if !queue_responses_ws_message(&mut pending_messages, message) {
+                                    break None;
                                 }
-                                pending_messages.push_back(message);
                             }
                             Some(Ok(AxumWsMessage::Ping(bytes))) => {
                                 pending_pong = Some(bytes);
                             }
                             Some(Ok(AxumWsMessage::Pong(_))) => {}
-                            Some(Ok(AxumWsMessage::Close(_))) | None => {
-                                client_closed = true;
-                                break Ok(());
-                            }
-                            Some(Err(error)) => break Err(error.into()),
+                            Some(Ok(AxumWsMessage::Close(_))) | None => break None,
+                            Some(Err(error)) => return Err(error.into()),
                         }
                     }
+                    result = &mut request => break Some(result),
                 }
             }
         };
-        if !client_closed && let Some(bytes) = pending_pong.take() {
+        // Returning drops any official connection and its replay history,
+        // including a reused socket whose current request was just cancelled.
+        let Some(result) = result else {
+            return Ok(());
+        };
+        result?;
+        if let Some(bytes) = pending_pong {
             client_sender.send(AxumWsMessage::Pong(bytes)).await?;
         }
-        custom_result?;
-        if client_closed {
-            return Ok(());
+    }
+}
+
+fn queue_responses_ws_message(
+    pending: &mut VecDeque<AxumWsMessage>,
+    message: AxumWsMessage,
+) -> bool {
+    fn message_bytes(message: &AxumWsMessage) -> usize {
+        match message {
+            AxumWsMessage::Text(text) => text.len(),
+            AxumWsMessage::Binary(bytes) => bytes.len(),
+            _ => 0,
         }
     }
+    let pending_bytes = pending.iter().map(message_bytes).sum::<usize>();
+    if pending.len() >= MAX_QUEUED_RESPONSES_WS_REQUESTS
+        || pending_bytes.saturating_add(message_bytes(&message))
+            > super::request_body::MAX_REQUEST_BYTES
+    {
+        return false;
+    }
+    pending.push_back(message);
+    true
+}
+
+async fn handle_responses_ws_request(
+    context: &mut ResponsesWsContext<'_>,
+    mut body: Value,
+    model: &str,
+) -> anyhow::Result<()> {
+    if let Ok(route) = context
+        .state
+        .gateway
+        .resolve_responses_route(model, context.headers, &body)
+        .await
+        && let Some((endpoint, upstream_model_id)) = route.native_responses()
+        && !context.state.gateway.plan_required(&body, &route)
+    {
+        body["model"] = Value::String(upstream_model_id.to_owned());
+        return handle_official_ws_request(context, endpoint, body, (upstream_model_id, model))
+            .await;
+    }
+    handle_custom_ws_request(context, body, model).await
 }
 
 async fn handle_official_ws_request(
@@ -237,7 +253,8 @@ async fn handle_official_ws_request(
                 .official_prefix_observation(context.headers, &body)?
         }
     };
-    let mut usage_observer = observation.map(crate::gateway::UpstreamCacheObserver::new);
+    let mut usage_observer =
+        observation.map(crate::gateway::UpstreamCacheObserver::new_requiring_terminal_delivery);
     let request_error = proxy_official_ws_request(
         context,
         endpoint,
