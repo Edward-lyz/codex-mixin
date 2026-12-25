@@ -240,7 +240,7 @@ impl TurnUsage {
                 let prompt = read
                     .saturating_add(uncached)
                     .saturating_add(self.cache_creation_tokens.unwrap_or(0));
-                (prompt > 0).then(|| read as f64 / prompt as f64 * 100.0)
+                (prompt > 0).then_some(read as f64 / prompt as f64 * 100.0)
             }
             _ => None,
         };

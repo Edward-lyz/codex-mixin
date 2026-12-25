@@ -122,7 +122,7 @@ impl ItemKey {
     fn from_item(item: &Value, index: usize) -> Self {
         item["id"]
             .as_str()
-            .map_or_else(|| Self::Index(index as u64), |id| Self::Id(id.to_owned()))
+            .map_or(Self::Index(index as u64), |id| Self::Id(id.to_owned()))
     }
 }
 

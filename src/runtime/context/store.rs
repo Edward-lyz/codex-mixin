@@ -160,7 +160,7 @@ pub(super) fn fingerprint_digest(normalized: &str) -> String {
 
 /// Cached prompt tokens are a subset of the billed input tokens.
 pub(crate) fn cache_hit_percent(cached_tokens: u64, input_tokens: u64) -> Option<f64> {
-    (input_tokens > 0).then(|| cached_tokens as f64 / input_tokens as f64 * 100.0)
+    (input_tokens > 0).then_some(cached_tokens as f64 / input_tokens as f64 * 100.0)
 }
 
 pub(crate) fn unix_now() -> i64 {
