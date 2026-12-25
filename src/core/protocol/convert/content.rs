@@ -510,6 +510,7 @@ pub(super) fn merge_consecutive_messages(messages: &mut Vec<Message>) {
         }
         merged.push(message);
     }
+    let mut previous_assistant = None;
     for message in &mut merged {
         if message.role == "assistant" {
             // Hidden context-tool rounds leave thinking/text/thinking behind.
@@ -521,9 +522,48 @@ pub(super) fn merge_consecutive_messages(messages: &mut Vec<Message>) {
                     ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
                 )
             });
+            previous_assistant = Some(message.content.as_slice());
+        } else if let Some(assistant) = previous_assistant.take()
+            && message.role == "user"
+        {
+            order_tool_result_prefix(assistant, &mut message.content);
         }
     }
     *messages = merged;
+}
+
+fn order_tool_result_prefix(assistant: &[ContentBlock], user: &mut [ContentBlock]) {
+    let is_result = |block: &ContentBlock| matches!(block, ContentBlock::ToolResult { .. });
+    if !user
+        .iter()
+        .skip_while(|block| is_result(block))
+        .any(is_result)
+    {
+        return;
+    }
+
+    // Messages requires a contiguous result prefix even when Codex inserts a
+    // developer notice between the Responses outputs. Only reorder a complete
+    // batch from the immediately preceding assistant, never borrow or invent
+    // a missing result. Keep the relative order within each group.
+    let mut pending = HashSet::new();
+    for block in assistant {
+        if let ContentBlock::ToolUse { id, .. } = block
+            && !pending.insert(id.as_str())
+        {
+            return;
+        }
+    }
+    for block in user.iter() {
+        if let ContentBlock::ToolResult { tool_use_id, .. } = block
+            && !pending.remove(tool_use_id.as_str())
+        {
+            return;
+        }
+    }
+    if pending.is_empty() {
+        user.sort_by_key(|block| !is_result(block));
+    }
 }
 
 pub(crate) fn tool_output_for_anthropic(output: Option<&Value>) -> Result<Value, GatewayError> {

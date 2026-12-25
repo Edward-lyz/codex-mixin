@@ -478,8 +478,9 @@ fn normalize_provider_images_with_profile(
     Ok(stats)
 }
 
-/// Indices of the tool outputs the model has not seen yet: the last contiguous
-/// run of tool outputs in the request, provided the model has not answered them.
+/// Indices covering the last run of tool outputs, provided the model has not
+/// answered them. Developer/system guidance embedded in the run (such as a
+/// Codex image resize notice) does not mean the earlier tool results were seen.
 ///
 /// Those results are new in this request, so inlining their images costs nothing
 /// the provider had already cached. Every earlier tool output is settled history
@@ -494,7 +495,16 @@ fn trailing_tool_output_run(input: &[Value]) -> Range<usize> {
         return 0..0;
     }
     let mut start = end;
-    while start > 0 && is_tool_output(&input[start - 1]) {
+    while start > 0 {
+        let item = &input[start - 1];
+        let guidance = item.get("type").and_then(Value::as_str) == Some("message")
+            && matches!(
+                item.get("role").and_then(Value::as_str),
+                Some("developer" | "system")
+            );
+        if !is_tool_output(item) && !guidance {
+            break;
+        }
         start -= 1;
     }
     start..end + 1

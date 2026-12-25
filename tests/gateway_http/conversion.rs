@@ -87,6 +87,109 @@ async fn responses_parallel_tool_results_keep_media_after_all_results() {
     assert_eq!(parts.len(), 3, "{turn}");
 }
 
+#[tokio::test]
+async fn responses_parallel_tool_results_keep_resize_notice_after_results() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway_url = spawn_gateway(upstream_url).await;
+    let mut request = responses_request();
+    let notice = "<image_resize_notice>Image 1 of 1 in the preceding tool output was resized from 32x32 to 16x16 pixels.</image_resize_notice>";
+    request["tools"].as_array_mut().unwrap().push(json!({
+        "type":"function","name":"view_image","parameters":{"type":"object"}
+    }));
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"type":"function_call","call_id":"toolu_image","name":"view_image","arguments":"{}"}),
+        json!({"type":"function_call","call_id":"toolu_notes","name":"exec_command","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"toolu_image","output":[
+            {"type":"input_image","image_url":png_data_url(16, 16)}
+        ]}),
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":notice}]}),
+        json!({"type":"function_call_output","call_id":"toolu_notes","output":"notes"}),
+        json!({"type":"message","role":"user","content":"compare the screenshot with the notes"}),
+    ]);
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+
+    let upstream = &requests.lock().unwrap()[0];
+    let messages = upstream["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[1]["content"][0]["id"], "toolu_image");
+    assert_eq!(messages[1]["content"][1]["id"], "toolu_notes");
+    assert_eq!(messages[2]["role"], "user");
+    let turn = messages[2]["content"].as_array().unwrap();
+    let types: Vec<_> = turn.iter().map(|block| block["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            Some("tool_result"),
+            Some("tool_result"),
+            Some("image"),
+            Some("text"),
+            Some("text"),
+        ],
+        "{turn:?}"
+    );
+    assert_eq!(turn[0]["tool_use_id"], "toolu_image");
+    assert_eq!(turn[1]["tool_use_id"], "toolu_notes");
+    assert_eq!(turn[1]["content"], "notes");
+    assert_eq!(turn[3]["text"], notice);
+    assert_eq!(turn[4]["text"], "compare the screenshot with the notes");
+    assert_eq!(upstream["system"][0]["text"], "You are Codex.");
+    assert_eq!(upstream["system"][1]["text"], "dev rules");
+}
+
+#[tokio::test]
+async fn responses_does_not_pull_a_late_tool_result_into_an_incomplete_turn() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway_url = spawn_gateway(upstream_url).await;
+    let mut request = responses_request();
+    request["input"].as_array_mut().unwrap().extend([
+        json!({"type":"function_call","call_id":"toolu_a","name":"exec_command","arguments":"{}"}),
+        json!({"type":"function_call","call_id":"toolu_b","name":"exec_command","arguments":"{}"}),
+        json!({"type":"function_call","call_id":"toolu_late","name":"exec_command","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"toolu_a","output":"first"}),
+        json!({"type":"message","role":"developer","content":"partial results"}),
+        json!({"type":"function_call_output","call_id":"toolu_b","output":"second"}),
+        json!({"type":"message","role":"assistant","content":"starting a separate turn"}),
+        json!({"type":"function_call_output","call_id":"toolu_late","output":"too late"}),
+    ]);
+
+    // The mock records the wire request even when the client input is incomplete.
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+
+    let upstream = &requests.lock().unwrap()[0];
+    let messages = upstream["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    let turn = messages[2]["content"].as_array().unwrap();
+    assert_eq!(turn.len(), 3, "{turn:?}");
+    assert_eq!(turn[0]["tool_use_id"], "toolu_a");
+    assert_eq!(turn[1]["text"], "partial results");
+    assert_eq!(turn[2]["tool_use_id"], "toolu_b");
+    assert_eq!(messages[3]["role"], "assistant");
+    assert_eq!(messages[4]["content"][0]["tool_use_id"], "toolu_late");
+}
+
 /// A host that caps output at 262144 tokens rejects larger budgets with a
 /// message naming its ceiling, as Baidu OneAPI does for GLM-5.3.
 async fn spawn_output_limited_upstream() -> (String, Arc<Mutex<Vec<u64>>>) {
