@@ -161,7 +161,10 @@ fn append_chat_message(message: &Value, input: &mut Vec<Value>) -> Result<(), Ga
         let mut item = json!({"type":"function_call_output","call_id":call_id});
         item["output"] = match message.get("content") {
             Some(Value::String(text)) => Value::String(text.clone()),
-            Some(Value::Array(_)) => Value::Array(chat_content(message, role)?),
+            Some(Value::Array(_)) => {
+                validate_tool_fields(message, &["role", "tool_call_id", "content"])?;
+                Value::Array(chat_content(message, role)?)
+            }
             _ => return Err(bad("tool content must be text or an array")),
         };
         input.push(item);
@@ -202,7 +205,16 @@ fn chat_content(message: &Value, role: &str) -> Result<Vec<Value>, GatewayError>
         ),
         Some(Value::Array(content)) => {
             for part in content {
-                match string(part, "type")? {
+                let kind = string(part, "type")?;
+                if role == "tool" {
+                    if !matches!(kind, "text" | "image_url") {
+                        return Err(bad("unsupported tool content type"));
+                    }
+                    // The payload key is the block type. Do not silently discard
+                    // provider-specific metadata such as a cache breakpoint.
+                    validate_tool_fields(part, &["type", kind])?;
+                }
+                match kind {
                     "text" => parts.push(json!({
                         "type":if role == "assistant" {"output_text"} else {"input_text"},
                         "text":string(part,"text")?
@@ -232,7 +244,18 @@ fn chat_content(message: &Value, role: &str) -> Result<Vec<Value>, GatewayError>
     Ok(parts)
 }
 
+fn validate_tool_fields(value: &Value, allowed: &[&str]) -> Result<(), GatewayError> {
+    if value
+        .as_object()
+        .is_none_or(|fields| fields.keys().any(|key| !allowed.contains(&key.as_str())))
+    {
+        return Err(bad("unsupported field in tool content"));
+    }
+    Ok(())
+}
+
 fn validate_tool_image(image: &Value, url: &str) -> Result<(), GatewayError> {
+    validate_tool_fields(image, &["url", "detail"])?;
     if let Some(detail) = image.get("detail")
         && !matches!(detail.as_str(), Some("auto" | "low" | "high" | "original"))
     {
