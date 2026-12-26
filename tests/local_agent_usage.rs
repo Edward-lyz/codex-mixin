@@ -7,6 +7,39 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 #[test]
+fn usage_rejects_ignored_day_ranges_before_reading_data() {
+    let temp = tempfile::tempdir().unwrap();
+    for flags in [
+        &["--series", "--days", "30"][..],
+        &[
+            "--turns",
+            "--include-local",
+            "--days",
+            "0",
+            "--since-ms",
+            "1",
+        ],
+    ] {
+        let output = common::cli(temp.path())
+            .args(["--no-tui", "--json-errors", "usage", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flags:?}");
+        assert!(output.stdout.is_empty());
+        let failure: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(failure["error"]["code"], "invalid_arguments");
+        assert_eq!(failure["error"]["committed"], false);
+        assert!(
+            failure["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--days")
+        );
+    }
+}
+
+#[test]
 fn lists_native_calls_offline_and_pairs_gateway_copies_before_limiting() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
