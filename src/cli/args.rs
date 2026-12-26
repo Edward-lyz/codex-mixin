@@ -119,7 +119,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ConnectCommand,
     },
-    /// Show the current setup and gateway state.
+    /// Show the current setup and gateway state. Use `models` to list model IDs.
     Info {
         #[arg(long)]
         json: bool,
@@ -164,8 +164,13 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    #[command(hide = true)]
+    /// List model IDs exposed by the current gateway configuration.
+    ///
+    /// The gateway can be stopped. Run `codex-mixin service status` to check its
+    /// endpoint. Use `codex-mixin provider list` to check model selections
+    /// and `codex-mixin doctor --quick` to diagnose missing models.
     Models {
+        /// Include model sources and known capabilities in a JSON array.
         #[arg(long)]
         json: bool,
     },
