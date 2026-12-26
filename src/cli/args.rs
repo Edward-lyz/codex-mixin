@@ -180,7 +180,8 @@ pub(super) enum Command {
     Usage {
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        /// Last N UTC days (1 to 3650). For --series use --window instead.
+        #[arg(long, conflicts_with = "series", value_parser = clap::value_parser!(u64).range(1..=3_650))]
         days: Option<u64>,
         /// List individual upstream replies instead of per-model totals.
         #[arg(long, conflicts_with_all = ["daily", "series"])]

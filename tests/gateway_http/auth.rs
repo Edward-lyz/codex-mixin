@@ -1,6 +1,62 @@
 use super::*;
 
 #[tokio::test]
+async fn usage_validates_filters_after_authentication() {
+    let mut config = test_config("http://127.0.0.1:1".to_owned());
+    config.accept_codex_oauth = false;
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let base = format!("{gateway}/v1/usage");
+    let response = client
+        .get(format!("{base}?days=invalid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        if cfg!(feature = "client-auth") {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    );
+    for (path, hint) in [
+        ("?period=private-input", "days"),
+        ("/daily?until_ms=123", "days"),
+        ("/turns?since=123", "since_ms"),
+        ("/turns?days=0&since_ms=123", "days"),
+        ("/series?days=30", "window"),
+        ("/series?window=private-input", "window"),
+    ] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .bearer_auth("gateway-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body: Value = response.json().await.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(hint), "{message}");
+        assert!(!message.contains("private-input"));
+    }
+    for (path, buckets) in [("/series", 30), ("/series?window=7d", 7)] {
+        let rows: Vec<Value> = client
+            .get(format!("{base}{path}"))
+            .bearer_auth("gateway-key")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), buckets, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn public_peers_need_the_gateway_key() {
     use tower::ServiceExt;
 
