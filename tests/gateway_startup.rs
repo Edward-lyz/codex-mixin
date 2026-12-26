@@ -485,6 +485,156 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
 }
 
 #[tokio::test]
+async fn unpriced_relay_alias_uses_the_reported_model_per_reply() {
+    // USD per million tokens. Only the reported name tells these first
+    // three replies apart. A listed route (including free) keeps its price.
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let metadata = root.join("metadata.json");
+    fs::write(
+        &metadata,
+        serde_json::to_vec(&json!({"fixture":{"models":{
+            "alpha":{"cost":{"input":2,"output":8,"cache_read":0.25,
+                "tiers":[{"tier":{"type":"context","size":90},"input":4}]}},
+            "beta":{"cost":{"input":3,"output":10}},
+            "sold":{"cost":{"input":5,"output":25}},
+            "free":{"cost":{"input":0,"output":0}}
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    // 100 prompt tokens, 80 cached, 2 output. Alpha selects the long
+    // context tier, costing 20 * 4 + 80 * 0.25 + 2 * 8 millionths.
+    let cases = [
+        ("alias", "alpha", Some(116)),
+        ("alias", "beta", Some(320)),
+        ("alias", "unlisted", None),
+        ("sold", "alpha", Some(550)),
+        ("free", "beta", Some(0)),
+        ("gift", "free", Some(0)),
+        ("invalid", "alpha\n", None),
+    ];
+    let replies = Arc::new(Mutex::new(cases.into_iter()));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let (requested, returned, _) = replies.lock().unwrap().next().unwrap();
+            assert_eq!(body["model"], requested);
+            async move {
+                let chunk = json!({
+                    "id":"reply","object":"chat.completion.chunk","model":returned,
+                    "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":2,
+                        "prompt_tokens_details":{"cached_tokens":80}}
+                });
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = ProviderPreset::Custom.create("relay", "fixture-key");
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    provider.protocol = codex_mixin::provider::ProviderProtocol::OpenAiChat;
+    provider.api_path = "/v1/chat/completions".into();
+    provider.model_source = ProviderModelSource::Static;
+    for model in ["alias", "sold", "free", "gift", "invalid"] {
+        provider.selected_models.push(model.into());
+        provider.cached_models.push(ProviderModel {
+            id: model.into(),
+            ..Default::default()
+        });
+    }
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let address = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0)
+        .await
+        .bind;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    for (requested, _, _) in cases {
+        let stream = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth("fixture-gateway-key")
+            .json(&json!({"model":format!("{requested}-relay"),"stream":true,
+                "messages":[{"role":"user","content":"hello"}]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(stream.contains("[DONE]"), "{stream}");
+    }
+    let usage = async |args: &[&str]| {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage", "--json"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+    };
+    let turns = usage(&["--turns"]).await;
+    assert_eq!(turns.len(), cases.len());
+    for (requested, returned, expected) in cases {
+        let turn = turns
+            .iter()
+            .find(|turn| {
+                turn["upstream_model_id"] == requested && turn["returned_model"] == returned
+            })
+            .unwrap();
+        assert_eq!(turn["provider_id"], "relay");
+        assert_eq!(turn["status"], "completed");
+        if let Some(millionths) = expected {
+            let usd = turn["estimated_cost_usd"].as_f64().unwrap();
+            assert!(
+                (usd * 1_000_000.0 - f64::from(millionths)).abs() < 1e-8,
+                "{turn}"
+            );
+        } else {
+            assert_eq!(turn["estimated_cost_usd"], Value::Null);
+        }
+    }
+    let totals = usage(&[]).await;
+    assert_eq!(totals.len(), 5);
+    let alias = totals
+        .iter()
+        .find(|row| row["model_id"] == "alias")
+        .unwrap();
+    assert_eq!(alias["request_count"], 3);
+    assert_eq!(alias["unpriced_request_count"], 1);
+    let usd = alias["estimated_cost_usd"].as_f64().unwrap();
+    assert!((usd * 1_000_000.0 - 436.0).abs() < 1e-8, "{alias}");
+}
+
+#[tokio::test]
 async fn cache_hit_rates_keep_unreported_prompts_out_after_restart() {
     let app = Router::new().route(
         "/v1/chat/completions",
