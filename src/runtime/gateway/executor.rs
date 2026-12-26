@@ -231,6 +231,21 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        self.resolve_route(model, false).await
+    }
+
+    pub(crate) async fn resolve_messages_route(
+        &self,
+        model: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        self.resolve_route(model, true).await
+    }
+
+    async fn resolve_route(
+        &self,
+        model: &str,
+        accept_native_id: bool,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
         if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
             let target = self
                 .resolve_model_reference(&route.source)
@@ -292,6 +307,14 @@ impl GatewayExecutor {
                 native_responses: None,
                 failover_entry: None,
             });
+        }
+        // Only Messages clients can supply an unqualified provider model.
+        // Never borrow a named account when an official primary is absent.
+        if accept_native_id
+            && !crate::provider::is_official_model_slug(model)
+            && let Some(resolved) = self.providers.resolve_native_model(model)
+        {
+            return self.resolve_model_reference(resolved.catalog_slug);
         }
         custom_result
     }
@@ -420,13 +443,28 @@ impl GatewayExecutor {
             })
     }
 
-    pub(crate) fn resolve_native_provider_model(
+    pub(crate) fn selected_messages_model(
         &self,
-        model: &str,
+        requested_model: &str,
+        catalog_slug: &str,
     ) -> Result<crate::provider::ResolvedProviderModel<'_>, GatewayError> {
-        self.providers
-            .resolve_native_model(model)
-            .ok_or_else(|| GatewayError::BadRequest(format!("model is not routable: {model}")))
+        // The general review fallback can select the first available target.
+        // Messages requires a unique selection unless a mapping chose it.
+        let implicit_review = requested_model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
+            && self
+                .providers
+                .resolve_auxiliary_model(super::AUTO_REVIEW_MODEL_SLUG)
+                .is_none();
+        let selected = if implicit_review {
+            self.providers
+                .resolve_native_model(requested_model)
+                .filter(|model| model.catalog_slug == catalog_slug)
+        } else {
+            self.providers.resolve(catalog_slug)
+        };
+        selected.ok_or_else(|| {
+            GatewayError::BadRequest(format!("model is not routable: {catalog_slug}"))
+        })
     }
 
     pub(crate) fn web_search_enabled_for_custom_request(&self, body: &serde_json::Value) -> bool {
