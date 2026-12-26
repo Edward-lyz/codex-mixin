@@ -24,10 +24,10 @@ use tokio::sync::Notify;
 use wait_timeout::ChildExt;
 
 mod common;
-#[path = "gateway_startup/model_pricing.rs"]
-mod model_pricing;
 #[path = "gateway_startup/diagnostics.rs"]
 mod diagnostics;
+#[path = "gateway_startup/model_pricing.rs"]
+mod model_pricing;
 
 // Windows startup also runs ACL subprocesses; network independence is checked
 // by keeping the catalog connection open until the gateway serves healthz.

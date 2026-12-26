@@ -7,10 +7,11 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::error::{
-    GatewayError, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT, format_error_chain,
-    record_diagnostic_event, tls_certificate_event, tls_trust_failure,
+    GatewayError, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT, record_diagnostic_event,
+    tls_certificate_event, tls_trust_failure,
 };
 use crate::platform::{DesktopNotification, show_notification};
+use crate::upstream::transport_log::{is_local_worker_busy, safe_error_kind};
 
 /// A broken interception proxy fails every upstream request, so the user is
 /// told once per gateway process instead of once per request.
@@ -59,7 +60,6 @@ impl IntoResponse for GatewayError {
 }
 
 fn log_gateway_error(error: &GatewayError) {
-    let error_chain = format_error_chain(error);
     // Typed, never a substring match on free-form error text. Only an error
     // chain that still carries the rustls certificate rejection counts as a
     // handshake failure. `UpstreamStatus` is an ordinary HTTP response with a
@@ -73,19 +73,23 @@ fn log_gateway_error(error: &GatewayError) {
     {
         report_tls_trust_failure();
     }
+    let error_kind = safe_error_kind(error);
     match error {
         GatewayError::Unauthorized => {}
         GatewayError::BadRequest(_)
         | GatewayError::Forbidden(_)
         | GatewayError::PayloadTooLarge
         | GatewayError::Json(_) => {
-            tracing::warn!(error = %error_chain, "gateway request rejected");
+            tracing::warn!(error_kind, "gateway request rejected");
+        }
+        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+            tracing::warn!(error_kind, "gateway worker pool busy");
         }
         GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } | GatewayError::Http(_) => {
-            tracing::error!(error = %error_chain, "gateway upstream request failed");
+            tracing::error!(error_kind, "gateway upstream request failed");
         }
         GatewayError::Io(_) | GatewayError::Other(_) => {
-            tracing::error!(error = %error_chain, "gateway request failed");
+            tracing::error!(error_kind, "gateway request failed");
         }
     }
 }
