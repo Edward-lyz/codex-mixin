@@ -162,8 +162,9 @@ response id。
 `response id ... belongs to context session ...`。若 id 未知且客户端仅发来新问题、
 提示或工具结果，普通请求和 compact 都会在改写归档或调用模型前返回
 `unknown response id ...`（HTTP 400）。此时请重发完整对话历史。
-客户端重放多条记录且包含上一轮的助手消息或工具调用（`function_call`、
-`custom_tool_call`、`tool_search_call`）时，网关可以用这份历史继续。
+客户端重放的历史需要包含最初的用户提问和后续的助手消息或工具调用。如果已有
+归档，网关会比对从开头到首次提问的记录。只带最后一次问答或工具调用与结果的
+请求会保留原有归档并提示补全历史。
 
 ## 压缩接管（compaction）
 

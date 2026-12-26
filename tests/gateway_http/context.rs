@@ -783,33 +783,41 @@ async fn context_missing_response_rejects_deltas_but_accepts_client_history() {
         "content":[{"type":"input_text","text":"distinctive opening request"}]
     });
     let next = json!({"type":"message","role":"user","content":"follow up"});
-    for (endpoint, input) in [
-        ("responses", json!("follow up")),
-        ("responses", json!([next])),
-        (
-            "responses",
-            json!([{"type":"function_call_output","call_id":"call_1","output":"ok"}]),
-        ),
-        // A shared opening is insufficient evidence of a previous answer.
-        ("responses/compact", json!([opening, next])),
-    ] {
-        let response = send(endpoint, input).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
-        let error = response.text().await.unwrap();
-        assert!(error.contains("unknown response id"), "{error}");
+    let answer = json!({"type":"message","role":"assistant","content":"the first answer"});
+    let result = json!({"type":"function_call_output","call_id":"call_1","output":"ok"});
+    for endpoint in ["responses", "responses/compact"] {
+        for input in [
+            json!("follow up"),
+            json!([next]),
+            json!([result]),
+            json!([opening, next]),
+            json!([answer, next]),
+            json!([
+                {"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},
+                result
+            ]),
+            // A later exchange is still a suffix even when it starts with a user.
+            json!([{"role":"user","content":"second question"}, answer, next]),
+        ] {
+            let response = send(endpoint, input).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+            let error = response.text().await.unwrap();
+            assert!(error.contains("unknown response id"), "{error}");
+        }
     }
     assert!(requests.lock().unwrap().is_empty());
     let connection = rusqlite::Connection::open(&path).unwrap();
-    let counts: (usize, usize) = connection
+    let counts: (usize, usize, usize) = connection
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM history), (SELECT COUNT(*) FROM responses)",
+            "SELECT (SELECT COUNT(*) FROM history), (SELECT COUNT(*) FROM responses),
+                    (SELECT COUNT(*) FROM messages)",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
     assert_eq!(
         counts,
-        (3, 1),
+        (3, 1, 3),
         "a rejected delta must not change the archive"
     );
     let replay = replay_context_checkpoint(&gateway, session, &checkpoint).await;
