@@ -243,12 +243,32 @@ async fn quota_cli_returns_dynamic_rows() {
     use serde_json::{Value, json};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = Router::new().route("/v1internal:retrieveUserQuotaSummary", post(|headers: HeaderMap| async move {
-        assert_eq!(headers["authorization"], "Bearer configured-key");
-        Json(json!({"groups":[{"displayName":"Future family","buckets":[
-            {"bucketId":"future.daily","displayName":"Daily","remainingFraction":0.42,"resetTime":"2026-10-16T00:00:00Z"}
-        ]}]}))
-    }));
+    // The summary may omit bucket display names or disable only one window.
+    // Synthetic readings follow the shapes in yetone/magpie's Google tests.
+    let app = Router::new().route(
+        "/v1internal:retrieveUserQuotaSummary",
+        post(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer configured-key");
+            Json(json!({"groups":[
+                {"displayName":"Future family","buckets":[
+                    {"bucketId":"future.daily","displayName":"Daily","remainingFraction":0.42,"resetTime":"2026-10-16T00:00:00Z"}
+                ]},
+                {"displayName":"Gemini Models","buckets":[
+                    {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":"2099-01-01T05:00:00Z"},
+                    {"bucketId":"gemini-paused","window":"weekly","disabled":true},
+                    {"bucketId":"gemini-legacy","displayName":"Weekly Limit","enabled":false}
+                ]},
+                {"displayName":"Gemini 4 Argon","buckets":[
+                    {"bucketId":"gemini-argon","window":"weekly","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.25}
+                ]},
+                {"displayName":"Other Models","buckets":[
+                    {"bucketId":"other","window":"15h","remainingFraction":0.5},
+                    {"bucketId":"special","remainingFraction":1.0},
+                    {"bucketId":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":0.75}
+                ]}
+            ]}))
+        }),
+    );
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -279,12 +299,30 @@ async fn quota_cli_returns_dynamic_rows() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 6, "{rows:?}");
     assert_eq!(rows[0]["quota_id"], "future.daily");
     assert_eq!(rows[0]["remaining"], 42.0);
     assert_eq!(rows[0]["unit"], "percent");
     assert_eq!(rows[0]["source"], "agy_oauth");
     assert_eq!(rows[0]["reset_at"], "2026-10-16T00:00:00Z");
+    let row = |id: &str| rows.iter().find(|row| row["quota_id"] == id).unwrap();
+    let five = row("gemini-5h");
+    assert_eq!(five["label"], "Gemini 5h");
+    assert_eq!(five["window_seconds"], 18_000);
+    assert_eq!(five["remaining"], 0.0);
+    assert_eq!(five["reset_at"], "2099-01-01T05:00:00Z");
+    let argon = row("gemini-argon");
+    assert_eq!(argon["label"], "Gemini 4 Argon 7d");
+    assert_eq!(argon["window_seconds"], 604_800);
+    assert_eq!(argon["remaining"], 25.0);
+    assert_eq!(argon["reset_at"], Value::Null);
+    assert_eq!(row("other")["label"], "Other 15h");
+    assert_eq!(row("other")["window_seconds"], Value::Null);
+    assert_eq!(row("special")["label"], "Other special");
+    assert_eq!(row("special")["window_seconds"], Value::Null);
+    assert_eq!(row("weekly")["label"], "Other 7d");
+    assert_eq!(row("weekly")["window_seconds"], 604_800);
     server.abort();
 }
 
