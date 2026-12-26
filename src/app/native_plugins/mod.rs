@@ -1941,7 +1941,7 @@ fn summary_of(loaded: LoadedPlugin) -> InstalledPluginSummary {
                 .iter()
                 .filter(|c| !a.accepted.contains(*c))
                 .map(|c| {
-                    let why = if !crate::plugin::negotiation::SUPPORTED.contains(&c.as_str()) {
+                    let why = if !a.api.supports(&loaded.manifest, c) {
                         "unsupported"
                     } else if a.offered.contains(c) {
                         "declined"

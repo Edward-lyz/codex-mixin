@@ -531,7 +531,16 @@ pub fn read_health_generation(root: &Path) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+/// Check a standalone manifest against the current host before preparing a package.
 pub fn load_manifest(plugin_dir: &Path) -> anyhow::Result<PluginManifest> {
+    let manifest = read_package_manifest(plugin_dir)?;
+    crate::plugin::negotiation::check_host_requirements(&manifest)?;
+    Ok(manifest)
+}
+
+// Installed packages retain their recorded API. Staged packages negotiate against
+// the actual grants later, when an offer can distinguish a missing permission.
+pub(super) fn read_package_manifest(plugin_dir: &Path) -> anyhow::Result<PluginManifest> {
     let path = plugin_dir.join(MANIFEST_FILE_NAME);
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("read plugin manifest {}", path.display()))?;
@@ -596,7 +605,7 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
             ensure!(!required, "mandatory plugin policy {id} is missing");
             continue;
         }
-        match load_manifest(&dir) {
+        match read_package_manifest(&dir) {
             Ok(manifest)
                 if manifest.id == id
                     && (!(record.enabled && legacy_policy)
@@ -667,7 +676,7 @@ pub fn load_plugin(root: &Path, id: &str) -> anyhow::Result<LoadedPlugin> {
         .cloned()
         .with_context(|| format!("native plugin `{id}` is not installed"))?;
     let dir = installed_dir(root, id)?;
-    let manifest = load_manifest(&dir)?;
+    let manifest = read_package_manifest(&dir)?;
     ensure!(
         manifest.id == id,
         "plugin manifest id `{}` does not match `{id}`",

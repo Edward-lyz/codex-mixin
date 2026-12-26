@@ -576,7 +576,7 @@ pub fn copy_local_plugin_dir(src_dir: &Path, staging_dir: &Path) -> anyhow::Resu
             write_owner_only(&dst, &data)?;
         }
     }
-    super::store::load_manifest(staging_dir)
+    super::store::read_package_manifest(staging_dir)
 }
 
 pub(super) fn extract_tar_gz_safely(
@@ -689,7 +689,7 @@ pub(super) fn extract_tar_gz_safely(
     {
         promote_nested_dir(&nested, staging_dir)?;
     }
-    super::store::load_manifest(staging_dir)
+    super::store::read_package_manifest(staging_dir)
 }
 
 fn find_single_nested_manifest_dir(

@@ -76,7 +76,21 @@ async function checkAccount({ mixin, input }) {
  "optional":[],"ui":{"slots":["plugin_detail"]}}
 ```
 
-先用 `codex-mixin plugin validate ./example --json` 查清单（不会运行代码），再用 `codex-mixin plugin install ./example --grant ui.view@1`。Node 插件是**可信本地代码，不是 OS 沙箱**；授权限制宿主提供的能力，不能把下载的任意脚本变成不可信代码沙箱。声明式插件不启动进程，安装时由宿主静态检查清单，并编译规则。
+把清单保存为 `example/mixin-plugin.json`，在 `example` 的上级目录用目标宿主检查。此时可以还没有 `main.mjs`。
+
+```sh
+codex-mixin --no-tui --json-errors plugin validate ./example --json
+```
+
+`validate` 仅读取清单。对清单 2，它选择双方都支持的最高次版本，逐项检查 `requires` 与当前 API、运行时和权限声明是否兼容。成功返回清单声明的 `plugin_api` 范围和 `executed: false`。清单 1 保留原来的校验方式。
+
+清单校验失败时退出码非零，stdout 为空。上面的命令将错误 JSON 写到 stderr 最后一行，`error.code` 为 `before_commit`，`error.committed` 为 `false`。可根据以下提示排查。
+
+- `unsupported_version` 会列出插件要求的 API 范围和宿主支持的版本。选择兼容的插件版本，或在实际运行插件的机器上升级宿主。
+- `missing_capability` 一次列出不兼容的必需能力。例如仅声明 API 1.0 的 Node 插件要求 `host.log@1` 时，会提示该能力可用于 1.1。用 `codex-mixin --no-tui interface --json` 对照 `plugin_platform`。只有实现了对应版本的握手和回调，才调整清单中的 API 范围。
+- 宿主不支持的 `optional` 项不会阻止校验。安装后用 `codex-mixin --no-tui plugin status --json` 查看 `unavailable_optional`。`unsupported` 表示当前 API 或清单条件不支持，`not_granted` 表示尚未授权，`declined` 表示插件在握手时未接受。
+
+补齐入口文件后，用 `codex-mixin --no-tui plugin plan ./example --json` 检查包内容和授权范围。信任代码并核对权限后，用 `codex-mixin --no-tui plugin install ./example --grant ui.view@1` 安装并验证握手。**Node 插件拥有当前用户的系统权限**，授权只限制它调用的宿主能力。声明式插件由宿主编译规则，不启动进程。
 
 Node 的首帧是 JSON-RPC 2.0 方法 `plugin.handshake`。宿主给出所选 `api`、`offered`、`grants` 和 `limits`；插件返回同一 `api` 和其接受的子集。每次启动新进程都重新验证，先在临时目录试运行再原子替换。未知必需能力、未批准的必需能力、缺少批准来源、不兼容版本或实现拒绝必需能力都拒绝安装。可选能力不影响其他功能。业务请求为 `{call_id,input,settings,credentials?}`；1.1 另有按作用域提供的 `provider_id`、`auth_key` 和 `account_ref`。方法及独立 action 只能取得批准给自己的键。错误保留 JSON-RPC 数字编码及受限 `code/retryable/committed/stage`，不回显脚本异常或标准错误。
 
