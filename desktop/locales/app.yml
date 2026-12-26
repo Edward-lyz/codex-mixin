@@ -1067,6 +1067,18 @@ agents.codex_disconnect_detail:
 agents.disconnect_label:
   en: "Disconnect agent"
   zh-CN: "断开 Agent"
+agents.search:
+  en: "Search agents by name, ID or alias"
+  zh-CN: "按名称、ID 或别名搜索 Agent"
+agents.results:
+  en: "%{shown} of %{total} agents"
+  zh-CN: "匹配 %{shown} 个，共 %{total} 个 Agent"
+agents.no_results:
+  en: "No matching agents"
+  zh-CN: "没有匹配的 Agent"
+agents.empty:
+  en: "No agents returned"
+  zh-CN: "未读取到 Agent 列表"
 agents.load_failed:
   en: "Cannot read agents"
   zh-CN: "读取 Agent 失败"
@@ -1089,8 +1101,8 @@ agents.mode.orchestrator:
   en: "Orchestration client"
   zh-CN: "编排客户端"
 agents.not_detected:
-  en: "Installer not detected"
-  zh-CN: "未检测到安装程序"
+  en: "Not detected on this device"
+  zh-CN: "此设备上未检测到该 Agent"
 agents.group.connected:
   en: "Connected"
   zh-CN: "已接入"
@@ -1098,8 +1110,8 @@ agents.group.available:
   en: "Not Connected"
   zh-CN: "未接入"
 agents.group.missing:
-  en: "Not Installed"
-  zh-CN: "未安装"
+  en: "Not Detected"
+  zh-CN: "未检测到"
 agents.state.drift:
   en: "Configuration changed"
   zh-CN: "配置已改变"
