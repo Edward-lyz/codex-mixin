@@ -1050,7 +1050,7 @@ function usageCard() {
 const usagePage = {
   days: "7", provider: "", chart: "tokens", split: false,
   status: "all", model: "", client: "", substitutions: false, grouped: false, expanded: new Set(),
-  session: "", slot: null, slotTurns: null, slotLoading: false, shown: 100,
+  session: "", slot: null, slotTurns: null, slotLoading: false, slotError: null, shown: 100,
   data: null, loading: false, error: null,
 };
 const USAGE_DAYS = [["1", t("1 天")], ["7", t("7 天")], ["30", t("30 天")]];
@@ -1080,9 +1080,13 @@ async function loadUsageDetails() {
   usagePage.error = null;
   try {
     const data = await api(`/api/usage?days=${days}`);
+    if (!Array.isArray(data?.daily) || !Array.isArray(data.turns)) throw new Error(t("用量数据不完整，请重试。"));
     if (request === usageRequest) usagePage.data = data;
   } catch (error) {
-    if (request === usageRequest) usagePage.error = error.message;
+    if (request === usageRequest) {
+      if (error.status === 401) usagePage.data = null;
+      usagePage.error = error.message;
+    }
   } finally {
     if (request === usageRequest) {
       usagePage.loading = false;
@@ -1091,21 +1095,23 @@ async function loadUsageDetails() {
   }
 }
 
+function resetUsageSlot(slot = null) {
+  ++slotRequest;
+  Object.assign(usagePage, { slot, slotTurns: null, slotLoading: Boolean(slot), slotError: null, shown: TURN_PAGE });
+}
+
 // A chart column narrows the table to the replies of that period.
 async function selectUsageSlot(slot) {
-  const same = usagePage.slot && usagePage.slot.start === slot?.start;
-  usagePage.slot = same ? null : slot;
-  usagePage.shown = TURN_PAGE;
-  usagePage.slotTurns = null;
-  const request = ++slotRequest;
-  if (!usagePage.slot) { render({ animate: false }); return; }
-  usagePage.slotLoading = true;
+  resetUsageSlot(slot);
+  const request = slotRequest;
   render({ animate: false });
+  if (!slot) return;
   try {
     const data = await api(`/api/usage?days=${usagePage.days}&since_ms=${slot.start}&until_ms=${slot.end}`);
-    if (request === slotRequest) usagePage.slotTurns = data.turns || [];
+    if (!Array.isArray(data?.turns)) throw new Error(t("用量数据不完整，请重试。"));
+    if (request === slotRequest) usagePage.slotTurns = data.turns;
   } catch (error) {
-    if (request === slotRequest) toast("bad", t("读取所选时段失败"), error.message);
+    if (request === slotRequest) usagePage.slotError = error.message;
   } finally {
     if (request === slotRequest) {
       usagePage.slotLoading = false;
@@ -1302,7 +1308,7 @@ function usageChart(slots, keys) {
       class: `uchart-col ${selected ? "is-selected" : ""}`.trim(), type: "button",
       title: t("{0} · 合计 {1}\n{2}", slot.label, totalText(slot.total), detail),
       "aria-label": t("{0}，合计 {1}", slot.label, totalText(slot.total)), "aria-pressed": String(selected),
-      onclick: () => selectUsageSlot(slot),
+      onclick: () => selectUsageSlot(selected ? null : slot),
     },
     h("span", { class: "uchart-stack" }, parts.map(([key, , color]) => {
       const value = partValue(slot, key);
@@ -1441,11 +1447,9 @@ function turnsTable(turns) {
 }
 
 function usageFilters(turns, substitutions) {
-  const models = [...new Set(turns.map((turn) => turn.upstream_model_id).filter(Boolean))].sort();
-  if (usagePage.model && !models.includes(usagePage.model)) usagePage.model = "";
-  const clients = [...new Set(turns.map((turn) => turn.client).filter(Boolean))].sort();
-  if (usagePage.client && !clients.includes(usagePage.client)) usagePage.client = "";
-  if (!substitutions) usagePage.substitutions = false;
+  // Keep an active filter visible and clearable even when a window has no matches.
+  const models = [...new Set([usagePage.model, ...turns.map((turn) => turn.upstream_model_id)].filter(Boolean))].sort();
+  const clients = [...new Set([usagePage.client, ...turns.map((turn) => turn.client)].filter(Boolean))].sort();
   const rerender = (patch) => { Object.assign(usagePage, patch, { shown: TURN_PAGE }); render({ animate: false }); };
   const toggle = (label, key) => h("label", { class: "chip" },
     h("input", { type: "checkbox", checked: usagePage[key], onchange: (event) => rerender({ [key]: event.target.checked }) }), label);
@@ -1455,23 +1459,29 @@ function usageFilters(turns, substitutions) {
     h("select", { class: "select select-sm", "aria-label": t("模型"), onchange: (event) => rerender({ model: event.target.value }) },
       h("option", { value: "", text: t("全部模型"), selected: !usagePage.model }),
       models.map((id) => h("option", { value: id, text: id, selected: usagePage.model === id }))),
-    clients.length > 1 ? h("select", { class: "select select-sm", "aria-label": t("客户端"), onchange: (event) => rerender({ client: event.target.value }) },
+    clients.length > 1 || usagePage.client ? h("select", { class: "select select-sm", "aria-label": t("客户端"), onchange: (event) => rerender({ client: event.target.value }) },
       h("option", { value: "", text: t("全部客户端"), selected: !usagePage.client }),
       clients.map((name) => h("option", { value: name, text: name, selected: usagePage.client === name }))) : null,
-    substitutions ? toggle(t("仅看模型替换（{0}）", substitutions), "substitutions") : null,
+    substitutions || usagePage.substitutions ? toggle(t("仅看模型替换（{0}）", substitutions), "substitutions") : null,
     toggle(t("按会话分组"), "grouped"),
-    usagePage.slot ? chip(usagePage.slot.label, () => selectUsageSlot(usagePage.slot)) : null,
+    usagePage.slot ? chip(usagePage.slot.label, () => selectUsageSlot(null)) : null,
     usagePage.session ? chip(t("会话 {0}", turns.find((turn) => turn.session === usagePage.session)?.session_display || usagePage.session), () => rerender({ session: "" })) : null);
 }
 
 RENDERERS.usage = () => {
   if (!gatewayRunning()) return card(null, null, emptyState(t("网关未运行"), t("启动网关后即可查看用量明细。")));
   if (!usagePage.data && !usagePage.loading && !usagePage.error) queueMicrotask(loadUsageDetails);
-  const reload = (patch) => { Object.assign(usagePage, patch, { slot: null, slotTurns: null, shown: TURN_PAGE }); loadUsageDetails(); };
+  const reload = (patch) => {
+    resetUsageSlot();
+    if (patch.days && patch.days !== usagePage.days) usagePage.data = null;
+    Object.assign(usagePage, patch);
+    void loadUsageDetails();
+    render({ animate: false });
+  };
   const daily = usagePage.data?.daily || [];
   const allTurns = usagePage.data?.turns || [];
   const providers = [...new Set([...daily.map((row) => row.provider_id), ...allTurns.map((turn) => turn.provider_id)])].sort();
-  if (usagePage.provider && !providers.includes(usagePage.provider)) Object.assign(usagePage, { provider: "", session: "" });
+  if (usagePage.data && usagePage.provider && !providers.includes(usagePage.provider)) Object.assign(usagePage, { provider: "", session: "" });
   const byProvider = (row) => !usagePage.provider || row.provider_id === usagePage.provider;
 
   const toolbar = h("div", { class: "usage-toolbar" },
@@ -1481,8 +1491,11 @@ RENDERERS.usage = () => {
       providers.map((id) => h("option", { value: id, text: providerName(id), selected: usagePage.provider === id }))),
     h("button", { class: `btn btn-ghost btn-sm ${usagePage.loading ? "is-busy" : ""}`.trim(), type: "button", text: t("刷新"), disabled: usagePage.loading, onclick: () => reload({}) }));
 
-  if (usagePage.error) return [toolbar, card(null, null, h("p", { class: "issue", text: usagePage.error }))];
-  if (!usagePage.data) return [toolbar, h("div", { class: "skeleton" })];
+  const warning = usagePage.error ? h("div", { class: "notice", role: "alert" },
+    h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
+    h("div", null, h("strong", { text: usagePage.data ? t("刷新失败，显示上次读取的用量") : t("无法读取用量") }),
+      h("div", { class: "card-note", text: usagePage.error }))) : null;
+  if (!usagePage.data) return [toolbar, warning || h("div", { class: "skeleton" })];
 
   const days = Number(usagePage.days);
   const rows = usagePage.provider ? daily.filter(byProvider) : daily;
@@ -1508,13 +1521,18 @@ RENDERERS.usage = () => {
   const chartControls = h("div", { class: "usage-toolbar" },
     segmented([["tokens", "Tokens"], ["requests", t("请求")], ["cost", t("费用")]], usagePage.chart, (chart) => { usagePage.chart = chart; render({ animate: false }); }, t("图表指标")),
     segmented([["merge", t("构成")], ["split", t("按 Provider")]], usagePage.split ? "split" : "merge", (value) => { usagePage.split = value === "split"; render({ animate: false }); }, t("图表分组")));
-  const tableNote = usagePage.slotLoading ? t("正在读取所选时段…")
+  const tableNote = usagePage.slotLoading || usagePage.slotError ? usagePage.slot.label
     : t("{0} 条{1}；点击柱子只看该时段", turns.length, usagePage.slot ? `（${usagePage.slot.label}）` : t("，最近 {0} 条以内", allTurns.length));
+  const ledger = usagePage.slotLoading ? h("div", { role: "status" }, emptyState(t("正在读取所选时段…")))
+    : usagePage.slotError ? h("div", { role: "alert" }, emptyState(t("读取所选时段失败"), usagePage.slotError,
+      h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: () => selectUsageSlot(usagePage.slot) })))
+    : turnsTable(turns);
   return [
     toolbar,
+    warning,
     stagger(usageCards(current, previous, slots)),
     card(days === 1 ? t("每小时用量") : t("每日用量"), t("悬停查看明细，点击柱子筛选下方回复"), usageChart(slots, keys), chartControls),
-    card(t("回复明细"), tableNote, h("div", null, usageFilters(source, substitutions), turnsTable(turns)), null, "card-flush"),
+    card(t("回复明细"), tableNote, h("div", null, usageFilters(source, substitutions), ledger), null, "card-flush"),
   ];
 };
 

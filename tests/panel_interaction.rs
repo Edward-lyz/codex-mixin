@@ -263,6 +263,66 @@ async fn panel_serves_an_existing_v3_provider_favicon() {
 }
 
 #[tokio::test]
+async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderPreset::Custom.create("fixture", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let panel = Panel::start(root.path()).await;
+    let read = || {
+        panel
+            .client
+            .get(format!(
+                "{}/api/usage?days=7&since_ms=10&until_ms=20",
+                panel.url
+            ))
+            .bearer_auth(&panel.token)
+            .timeout(ACTION_TIMEOUT)
+            .send()
+    };
+    let unavailable = read().await.unwrap();
+    assert_eq!(unavailable.status(), 502);
+    let error: Value = unavailable.json().await.unwrap();
+    assert!(error["error"]["message"].is_string());
+    assert!(error.get("turns").is_none());
+
+    // Keep the panel and the exact same filter. A loopback gateway now
+    // answers the two CLI reads, with no replies in the selected window.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/usage/daily", get(|| async { Json(json!([])) }))
+        .route(
+            "/v1/usage/turns",
+            get(|Query(query): Query<HashMap<String, u64>>| async move {
+                assert_eq!(query.get("since_ms"), Some(&10));
+                assert_eq!(query.get("until_ms"), Some(&20));
+                Json(json!([]))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    std::fs::write(
+        root.path().join("runtime.json"),
+        json!({"pid":panel.child.id().unwrap(),"bind":bind,"started_at":1}).to_string(),
+    )
+    .unwrap();
+    let retry = read().await.unwrap();
+    assert_eq!(retry.status(), 200);
+    assert_eq!(retry.json::<Value>().await.unwrap()["turns"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
 async fn streaming_endpoint_requires_authentication() {
     let root = tempfile::tempdir().unwrap();
     let panel = Panel::start(root.path()).await;
