@@ -848,11 +848,11 @@ fn exceeds_decode_budget(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
 }
 
-fn compress_for_vision<'a>(
-    raw: &'a [u8],
-    media_type: &'a str,
+fn compress_for_vision(
+    raw: &[u8],
+    media_type: &str,
     profile: ImageCompressionProfile,
-) -> Result<Option<(Vec<u8>, &'a str)>, GatewayError> {
+) -> Result<Option<(Vec<u8>, &'static str)>, GatewayError> {
     if !matches!(
         media_type,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -882,7 +882,7 @@ fn compress_for_vision<'a>(
         }
     };
     let (resized, target_width, target_height) = resize_for_vision(decoded, width, height, profile);
-    encode_for_vision(resized, media_type, profile, target_width, target_height)
+    encode_for_vision(resized, profile, target_width, target_height)
 }
 
 fn inspect_image(raw: &[u8]) -> Option<(image::ImageFormat, u32, u32)> {
@@ -944,22 +944,22 @@ fn resize_for_vision(
 
 fn encode_for_vision(
     resized: DynamicImage,
-    media_type: &str,
     profile: ImageCompressionProfile,
     target_width: u32,
     target_height: u32,
-) -> Result<Option<(Vec<u8>, &str)>, GatewayError> {
+) -> Result<Option<(Vec<u8>, &'static str)>, GatewayError> {
     let mut out = Vec::new();
-    let preserve_alpha = profile == ImageCompressionProfile::Primary
-        && media_type == "image/png"
-        && image_has_transparency(&resized);
+    // WebP and GIF can carry visible information in alpha just as PNG can.
+    // Only the explicit payload fallback may flatten that channel.
+    let preserve_alpha =
+        profile == ImageCompressionProfile::Primary && image_has_transparency(&resized);
     let output_media_type = if preserve_alpha {
         "image/png"
     } else {
         "image/jpeg"
     };
     if preserve_alpha {
-        let rgba = resized.to_rgba8();
+        let rgba = resized.into_rgba8();
         if let Err(error) = PngEncoder::new(&mut out).write_image(
             &rgba,
             target_width,
