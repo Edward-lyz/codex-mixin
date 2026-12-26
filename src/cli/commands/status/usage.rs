@@ -406,6 +406,11 @@ struct ProviderTokenUsageRow {
     cache_creation_tokens: u64,
     output_tokens: u64,
     cache_hit_percent: Option<f64>,
+    // Older gateways supply only the per-row rate, with no sample weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_uncached_input_tokens: Option<u64>,
     average_ttft_ms: Option<f64>,
     output_tps: Option<f64>,
     /// Absent from gateways that predate failure accounting.

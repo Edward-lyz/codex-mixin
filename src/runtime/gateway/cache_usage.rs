@@ -192,9 +192,11 @@ pub(crate) struct ProviderTokenUsage {
     pub(crate) estimated_cost_usd: Option<f64>,
     /// Counted replies whose model has no price, left out of the estimate.
     pub(crate) unpriced_request_count: u64,
-    #[serde(skip)]
+    /// Additive cache hits from prompts whose cache split was measured.
+    #[serde(default)]
     pub(crate) observed_cache_read_tokens: u64,
-    #[serde(skip)]
+    /// The remainder of those prompts, including cache writes.
+    #[serde(default)]
     pub(crate) observed_uncached_input_tokens: u64,
     #[serde(skip)]
     pub(crate) timing_sample_count: u64,
@@ -810,12 +812,17 @@ impl TokenUsageAggregator {
     }
 
     fn finalize_usage(&self, entry: &mut ProviderTokenUsage) {
+        // This is a snapshot. Keep the original token totals, but do not
+        // let unsupported metrics contribute weight when shells combine rows.
+        if !self.cache_metrics_available(&entry.provider_id, &entry.model_id) {
+            entry.observed_cache_read_tokens = 0;
+            entry.observed_uncached_input_tokens = 0;
+        }
         let observed = entry
             .observed_cache_read_tokens
             .saturating_add(entry.observed_uncached_input_tokens);
-        entry.cache_hit_percent = (observed > 0
-            && self.cache_metrics_available(&entry.provider_id, &entry.model_id))
-        .then_some(entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
+        entry.cache_hit_percent = (observed > 0)
+            .then_some(entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
         entry.average_ttft_ms = (entry.timing_sample_count > 0)
             .then_some(entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
         entry.output_tps = (entry.total_generation_micros > 0).then_some(

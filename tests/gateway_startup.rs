@@ -763,6 +763,87 @@ async fn startup_does_not_wait_for_official_catalog_network() {
 }
 
 #[tokio::test]
+async fn usage_reports_additive_cache_samples_separately_from_billed_tokens() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // The adapter suppresses cache metrics for Claude. Keep the whole
+    // fixture static so that no provider or quota service is contacted.
+    let mut provider = ProviderPreset::BaiduOneApi.create("fixture", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.request_policy = Default::default();
+    provider.quota_url = None;
+    provider.quota_username = Some("fixture".into());
+    for model in ["mixed", "miss", "unknown", "claude-hidden"] {
+        provider.selected_models.push(model.into());
+        provider.cached_models.push(ProviderModel {
+            id: model.into(),
+            ..Default::default()
+        });
+    }
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // The mixed row has 100 unreported tokens and one measured prompt
+    // with 80 reads, 10 ordinary inputs and 10 cache writes.
+    rusqlite::Connection::open(root.join("usage.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE token_usage AS
+             SELECT 'fixture' AS provider_id, 'mixed' AS model_id, 2 AS request_count,
+                    110 AS input_tokens, 80 AS cache_read_tokens, 10 AS cache_creation_tokens,
+                    4 AS output_tokens, 80 AS observed_cache_read_tokens,
+                    20 AS observed_uncached_input_tokens
+             UNION ALL SELECT 'fixture', 'miss', 1, 100, 0, 0, 2, 0, 100
+             UNION ALL SELECT 'fixture', 'unknown', 1, 100, 0, 0, 2, 0, 0
+             UNION ALL SELECT 'fixture', 'claude-hidden', 1, 20, 80, 0, 2, 80, 20;
+             CREATE TABLE token_usage_daily AS
+             SELECT unixepoch() / 86400 AS day, * FROM token_usage;",
+        )
+        .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    for view in [&[][..], &["--days", "2"], &["--daily", "--days", "2"]] {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage", "--json"])
+            .args(view)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let row = |model: &str| rows.iter().find(|row| row["model_id"] == model).unwrap();
+        assert_eq!(row("mixed")["input_tokens"], 110);
+        assert_eq!(row("mixed")["cache_creation_tokens"], 10);
+        assert_eq!(row("mixed")["cache_hit_percent"], 80.0);
+        assert_eq!(row("mixed")["observed_cache_read_tokens"], 80);
+        assert_eq!(row("mixed")["observed_uncached_input_tokens"], 20);
+        assert_eq!(row("miss")["cache_hit_percent"], 0.0);
+        assert_eq!(row("miss")["observed_cache_read_tokens"], 0);
+        assert_eq!(row("miss")["observed_uncached_input_tokens"], 100);
+        assert_eq!(row("claude-hidden")["cache_read_tokens"], 80);
+        for model in ["unknown", "claude-hidden"] {
+            assert_eq!(row(model)["cache_hit_percent"], Value::Null);
+            assert_eq!(row(model)["observed_cache_read_tokens"], 0);
+            assert_eq!(row(model)["observed_uncached_input_tokens"], 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn first_start_accepts_client_key_created_during_client_sync() {
     let directory = tempfile::tempdir().unwrap();
     let gateway_config_path = directory.path().join("gateway.json");
