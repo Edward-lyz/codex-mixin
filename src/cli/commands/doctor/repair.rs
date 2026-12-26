@@ -3,10 +3,7 @@ use codex_mixin::config::stored_config_path;
 
 use crate::cli::commands::doctor::{DoctorFix, RepairOutcome};
 use crate::cli::commands::service::start_daemon;
-use crate::cli::runtime::{
-    delete_daemon_metadata, delete_runtime_metadata, load_daemon_metadata, load_runtime_metadata,
-    pid_is_running,
-};
+use crate::cli::runtime::{clean_stale_gateway_metadata, load_runtime_metadata};
 
 pub(super) async fn apply_doctor_fixes(
     fixes: &[DoctorFix],
@@ -42,19 +39,8 @@ pub(super) async fn apply_doctor_fixes(
 async fn apply_doctor_fix(fix: DoctorFix, quiet: bool) -> anyhow::Result<String> {
     match fix {
         DoctorFix::CleanStaleGatewayMetadata => {
-            let mut removed = Vec::new();
-            if let Some(runtime) = load_runtime_metadata()?
-                && !pid_is_running(runtime.pid)?
-            {
-                delete_runtime_metadata()?;
-                removed.push("runtime.json");
-            }
-            if let Some(daemon) = load_daemon_metadata()?
-                && !pid_is_running(daemon.pid)?
-            {
-                delete_daemon_metadata()?;
-                removed.push("daemon.json");
-            }
+            let removed =
+                tokio::task::spawn_blocking(|| clean_stale_gateway_metadata(None)).await??;
             if removed.is_empty() {
                 Ok("no stale runtime metadata to remove".to_owned())
             } else {

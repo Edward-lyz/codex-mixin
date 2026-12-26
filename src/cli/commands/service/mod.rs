@@ -28,7 +28,7 @@ use crate::cli::commands::connect::codex::{
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
     RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, load_runtime_metadata,
-    pid_is_running, remember_log_file, save_runtime_metadata,
+    pid_is_running, remember_log_file,
 };
 
 mod daemon;
@@ -533,6 +533,7 @@ async fn watch_runtime_config(
     live: &mut LiveGateway,
     config: GatewayConfig,
     mut metadata: RuntimeMetadata,
+    owner: Arc<RuntimeMetadataGuard>,
     mut official_changes: tokio::sync::watch::Receiver<u64>,
 ) -> ServeExit {
     let mut served = serving_view(config);
@@ -619,7 +620,10 @@ async fn watch_runtime_config(
             // another pass; a rejected candidate never claims to be applied.
             metadata.config_fingerprint = stamp;
             let saved = metadata.clone();
-            blocking(move || save_runtime_metadata(&saved)).await?;
+            // An in-flight blocking write can outlive cancellation of this
+            // watcher. Retain ownership until the write has actually finished.
+            let writer = Arc::clone(&owner);
+            blocking(move || writer.publish(&saved, None)).await?;
             observed = Some(stamp);
             observed_codex = Some(codex_stamp);
             anyhow::Ok(())
@@ -937,10 +941,10 @@ pub(in crate::cli) async fn start(
     let mut config = GatewayConfig::from_stored_config()?;
     // The daemon supervisor spawns a foreground child. Only the process that
     // actually owns the listener reserves the runtime.
-    let _runtime_guard = if daemon {
+    let runtime_guard = if daemon {
         None
     } else {
-        Some(blocking(RuntimeMetadataGuard::acquire).await?)
+        Some(Arc::new(blocking(RuntimeMetadataGuard::acquire).await?))
     };
     let config_path = resolve_codex_config_path(None)?;
     let auxiliary_provider_enabled = config
@@ -970,9 +974,9 @@ pub(in crate::cli) async fn start(
         config.gateway_api_key = Some(key);
     }
     log_gateway_configuration(&config);
-    if daemon {
+    let Some(runtime_guard) = runtime_guard else {
         return start_daemon(bind, log_file, &config, false);
-    }
+    };
     let listener = bind_gateway_listener(config.bind, automatic_bind).await?;
     let actual_bind = listener.local_addr()?;
     config.bind = actual_bind;
@@ -1119,10 +1123,17 @@ pub(in crate::cli) async fn start(
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         config_fingerprint: config_fingerprint()?,
     };
-    save_runtime_metadata(&runtime)?;
-    // Diagnostics are best-effort: a record that cannot be written must not
-    // abort a start that already succeeded, nor disturb a running daemon's
-    // own record and stop ability.
+    let daemon_log = log_file
+        .clone()
+        .filter(|_| std::env::var_os(daemon::DAEMON_CHILD_ENV).is_some_and(|value| value == "1"));
+    let writer = Arc::clone(&runtime_guard);
+    let runtime = blocking(move || {
+        writer.publish(&runtime, daemon_log)?;
+        Ok(runtime)
+    })
+    .await?;
+    // Only the listener that has committed its ownership records publishes
+    // diagnostic state. A rejected or delayed supervisor must not change it.
     remember_log_file(log_file.as_deref());
     record_gateway_run_started();
     let startup_config_path = config_path.clone();
@@ -1180,8 +1191,9 @@ pub(in crate::cli) async fn start(
             tracing::error!(error = %error, "startup model catalog task failed");
         }
     });
+    let owner = Arc::clone(&runtime_guard);
     let result = serve_with_reloads(config.clone(), listener, async move |live| {
-        watch_runtime_config(live, config, runtime, reload_receiver).await
+        watch_runtime_config(live, config, runtime, owner, reload_receiver).await
     })
     .await
     .map(|_| ());
