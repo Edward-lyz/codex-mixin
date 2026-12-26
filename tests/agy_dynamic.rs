@@ -1,4 +1,8 @@
 mod common;
+// Run the desktop's CLI compatibility fallback on the actual JSON without
+// bringing GPUI into the gateway workspace.
+#[path = "../desktop/src/quota_window.rs"]
+mod desktop_quota_window;
 
 use codex_mixin::provider::{
     ProviderModel, ProviderModelSource, ProviderPreset, apply_discovered_models,
@@ -264,9 +268,13 @@ async fn quota_cli_returns_dynamic_rows() {
                     {"bucketId":"gemini-explicit","window":"5h","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.75}
                 ]},
                 {"displayName":"Other Models","buckets":[
-                    {"bucketId":"other","window":"15h","remainingFraction":0.5},
+                    {"window":"15h","remainingFraction":0.5},
                     {"bucketId":"other-legacy","displayName":"Other Models 15h Limit","remainingFraction":0.5},
                     {"bucketId":"other-boundary","displayName":"Otherwise Weekly Limit","remainingFraction":0.5},
+                    {"bucketId":"legacy-5h","displayName":"Allowance","remainingFraction":0.6},
+                    {"bucketId":"legacy.7d","displayName":"Allowance","remainingFraction":0.4},
+                    {"bucketId":"legacy_17d","displayName":"Allowance","remainingFraction":0.8},
+                    {"bucketId":"old-5h","window":"weekly","remainingFraction":0.75},
                     {"bucketId":"special","remainingFraction":1.0},
                     {"bucketId":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":0.75}
                 ]}
@@ -304,13 +312,13 @@ async fn quota_cli_returns_dynamic_rows() {
         String::from_utf8_lossy(&output.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows.len(), 10, "{rows:?}");
-    assert_eq!(rows[0]["quota_id"], "future.daily");
-    assert_eq!(rows[0]["remaining"], 42.0);
-    assert_eq!(rows[0]["unit"], "percent");
-    assert_eq!(rows[0]["source"], "agy_oauth");
-    assert_eq!(rows[0]["reset_at"], "2026-10-16T00:00:00Z");
+    assert_eq!(rows.len(), 14, "{rows:?}");
     let row = |id: &str| rows.iter().find(|row| row["quota_id"] == id).unwrap();
+    let daily = row("future.daily");
+    assert_eq!(daily["remaining"], 42.0);
+    assert_eq!(daily["unit"], "percent");
+    assert_eq!(daily["source"], "agy_oauth");
+    assert_eq!(daily["reset_at"], "2026-10-16T00:00:00Z");
     let five = row("gemini-5h");
     assert_eq!(five["label"], "Gemini 5h");
     assert_eq!(five["window_seconds"], 18_000);
@@ -325,8 +333,8 @@ async fn quota_cli_returns_dynamic_rows() {
     assert_eq!(row("gemini-legacy-week")["window_seconds"], 604_800);
     assert_eq!(row("gemini-explicit")["label"], "Gemini 4 Argon 5h");
     assert_eq!(row("gemini-explicit")["window_seconds"], 18_000);
-    assert_eq!(row("other")["label"], "Other 15h");
-    assert_eq!(row("other")["window_seconds"], Value::Null);
+    assert_eq!(row("Other Models/15h")["label"], "Other 15h");
+    assert_eq!(row("Other Models/15h")["window_seconds"], Value::Null);
     assert_eq!(row("other-legacy")["label"], "Other 15h");
     assert_eq!(row("other-legacy")["window_seconds"], Value::Null);
     assert_eq!(row("other-boundary")["label"], "Other Otherwise Weekly");
@@ -335,6 +343,20 @@ async fn quota_cli_returns_dynamic_rows() {
     assert_eq!(row("special")["window_seconds"], Value::Null);
     assert_eq!(row("weekly")["label"], "Other 7d");
     assert_eq!(row("weekly")["window_seconds"], 604_800);
+    let desktop_seconds = |id: &str| {
+        let entry = row(id);
+        desktop_quota_window::infer_seconds(
+            entry["window_seconds"].as_u64(),
+            entry["quota_id"].as_str(),
+            entry["label"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(desktop_seconds("Other Models/15h"), None);
+    assert_eq!(desktop_seconds("legacy_17d"), None);
+    assert_eq!(desktop_seconds("legacy-5h"), Some(18_000));
+    assert_eq!(desktop_seconds("legacy.7d"), Some(604_800));
+    assert_eq!(desktop_seconds("old-5h"), Some(604_800));
+    assert_eq!(desktop_seconds("gemini-explicit"), Some(18_000));
     server.abort();
 }
 
