@@ -618,8 +618,9 @@ function enterPanel(token, pluginPage, page = state.page) {
   $("#gate").hidden = true;
   $("#shell").hidden = false;
   navigate(page, { replace: true, focus: false });
-  refresh(true);
+  // Start the registry read before refresh checks its age.
   void loadPluginWindowParts(Boolean(pluginPage));
+  refresh(true);
   if (typeof pluginPage === "string" && /^[a-z0-9_-]{1,64}$/.test(pluginPage)) {
     void openPluginPage(pluginPage);
   }
