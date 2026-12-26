@@ -548,3 +548,96 @@ async fn context_keeps_current_lite_search_and_waits_for_client_when_internal_to
         );
     }
 }
+
+#[tokio::test]
+async fn route_discovery_requires_every_possible_member_and_preserves_client_ownership() {
+    let (upstream, seen) = discovery_upstream(true).await;
+    let mut config = native_fixture_config(upstream, Some(false));
+    for model in &mut config.providers[0].cached_models {
+        match model.id.as_str() {
+            "panel-a" | "final" => model.supports_tool_search = Some(true),
+            "panel-b" => model.supports_web_search = Some(true),
+            _ => {}
+        }
+    }
+    let route = |id: &str, fallback: &str| FailoverRoute {
+        id: Some(id.into()),
+        source: "DeepSeek-V4-Flash-custom".into(),
+        fallbacks: vec![fallback.into()],
+    };
+    config.failover_routes = vec![
+        route("books", "panel-a-custom"),
+        route("gemini-backup", "panel-b-custom"),
+        route("retired", "removed-custom"),
+    ];
+    let schedule = |id: &str, member: &str| FusionProfile {
+        id: id.into(),
+        mode: FusionMode::TimeRotation,
+        time_routes: vec![FusionTimeRoute {
+            start_minute: 0,
+            end_minute: 720,
+            model: member.into(),
+        }],
+        ..fusion_profile()
+    };
+    config.fusion_profiles = vec![
+        schedule("hours", "DeepSeek-V4-Flash-custom"),
+        schedule("partial", "panel-b-custom"),
+        fusion_profile(),
+    ];
+    let gateway = spawn_gateway_with_config(config).await;
+    let read = async |path: &str| {
+        reqwest::Client::new()
+            .get(format!("{gateway}/v1/{path}"))
+            .bearer_auth("gateway-key")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let catalog = read("codex-model-catalog").await;
+    let raw = read("models").await;
+    for (slug, expected) in [
+        ("auto/books", true),
+        ("auto/gemini-backup", false),
+        ("auto/retired", false),
+        ("auto/hours", true),
+        ("auto/partial", false),
+        ("auto/default", false),
+    ] {
+        let entry = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap();
+        assert_eq!(entry["supports_search_tool"], expected, "{slug}");
+        let model = raw["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == slug)
+            .unwrap();
+        assert!(model.get("supports_tool_search").is_none(), "{slug}");
+        assert!(
+            model.get("gateway_client_search_bridge").is_none(),
+            "{slug}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    let mut request = responses_request();
+    request["model"] = json!("auto/books");
+    request["tools"] = json!([client_search()]);
+    let reply = turn(&gateway, &request).await;
+    assert_eq!(reply["model"], "auto/books");
+    assert_eq!(reply["output"][0]["type"], "tool_search_call");
+    assert_eq!(reply["output"][0]["execution"], "client");
+    assert_eq!(reply["output"][0]["call_id"], "discovery-id");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["tools"][0]["name"], "mixin_client_tool_search");
+}

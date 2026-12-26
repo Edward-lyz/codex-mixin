@@ -13,6 +13,12 @@
 
 以上闭环由本机协议客户端和模拟 MCP 服务验证，不等于每个 Codex 桌面版本、每种协议、每个供应商均已实测。旧 Lite 格式仅使用本轮明确的开发者工具声明；不像 Magpie 那样，在本轮未开放发现时仍恢复其他回合的工具。也未实现按厂商猜测支持、遇错自动付费重试或保证跨回合缓存前缀不变。
 
+## 用命名路由时如何判断
+
+在 Codex 目录中看 `auto/<路由名>` 的 `supports_search_tool`。命名故障转移会检查主模型和每个备用模型，按时段切换会检查默认模型和所有时段。全部成员都已明确支持原生工具发现或可用现有网关桥接时，Codex 就可以按需加载工具。成员能力未知、成员已移出当前目录或使用多模型编排时，目录保持关闭。路由名称中写入 `gemini` 不会开启这项能力。
+
+升级后首次启动网关时，Mixin 会按当前启用的模型重新核对托管目录里的路由。即使静态模型列表没有变化，旧目录里误开或误关的工具发现也会自动更正，无需重新接入 Codex。
+
 ## 设计依据
 
 - [Codex 注册 MCP 工具](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L201-L220)、[直出与延迟 MCP 工具并存](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L358-L391)、[工具搜索开关与工具策略](https://github.com/openai/codex/blob/bd7e23d85fa559dd5f9d0017dd03bc2a5f639d1b/codex-rs/core/src/tools/spec_plan.rs#L1109-L1115)：网关能接受请求还不够，客户端必须在其策略允许时从模型目录看到这项能力。

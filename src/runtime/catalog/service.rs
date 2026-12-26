@@ -379,11 +379,19 @@ impl CatalogService {
     }
 
     fn enrich_route_models(&self, models: &mut [ModelInfo], sources: &CatalogSources) {
-        let web_search_by_id: HashMap<String, Option<bool>> = models
+        let mut web_search_by_id = HashMap::new();
+        let mut discovery = super::client_search::ClientSearchMembers::default();
+        for model in models
             .iter()
             .filter(|model| model.owned_by.as_deref() != Some("codex-mixin"))
-            .map(|model| (model.id.clone(), model.supports_web_search))
-            .collect();
+        {
+            web_search_by_id.insert(model.id.clone(), model.supports_web_search);
+            if let Some(provider) = &model.owned_by
+                && (model.supports_tool_search == Some(true) || model.gateway_client_search_bridge)
+            {
+                discovery.insert(&self.config, &model.id, provider);
+            }
+        }
         for model in models
             .iter_mut()
             .filter(|model| model.owned_by.as_deref() == Some("codex-mixin"))
@@ -394,6 +402,8 @@ impl CatalogService {
             let fusion = self.config.route_fusion_profile(&model.id);
             let require_all =
                 fusion.is_some_and(|profile| profile.mode == FusionMode::TimeRotation);
+            model.gateway_client_search_bridge =
+                discovery.supports_members(fusion.map(|profile| profile.mode), &members);
             if let Some(window) = members
                 .iter()
                 .filter_map(|member| self.member_metadata_window(member, sources))

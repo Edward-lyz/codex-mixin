@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use crate::config::GatewayConfig;
 use crate::protocol::model_reasoning::resolve_model_reasoning;
 
 use super::{
@@ -72,15 +73,13 @@ pub fn refresh_managed_oauth_catalog(
             advertised_support,
             Some(official_catalog),
         );
-        let supports_search_tool = if crate::protocol::gemini::is_gemini_model(&reasoning_model_id)
-        {
-            true
-        } else {
-            model
+        let route = super::is_virtual_route(&slug);
+        let supports_search_tool = (!route
+            && crate::protocol::gemini::is_gemini_model(&reasoning_model_id))
+            || model
                 .get("supports_search_tool")
                 .and_then(Value::as_bool)
-                .unwrap_or(true)
-        };
+                .unwrap_or(!route);
         model["supports_search_tool"] = json!(supports_search_tool);
         clamp_managed_gpt_context(&mut model, &official_context_windows);
         enable_fast_service_tier(&mut model);
@@ -126,7 +125,30 @@ pub fn apply_official_context_overrides(
     Ok(())
 }
 
-pub fn migrate_managed_model_metadata(catalog: &mut Value) -> anyhow::Result<bool> {
+pub fn migrate_managed_model_metadata(
+    catalog: &mut Value,
+    config: &GatewayConfig,
+) -> anyhow::Result<bool> {
+    // A static provider can go through an upgrade without a catalog rebuild.
+    // Re-evaluate both positive and negative route hints from the current
+    // selection before an optional OAuth template refresh copies these rows.
+    let mut members = None;
+    migrate_managed_models(catalog, |slug| {
+        if members.is_none() {
+            members = Some(super::client_search::ClientSearchMembers::from_config(
+                config,
+            )?);
+        }
+        Ok(members
+            .as_ref()
+            .is_some_and(|m| m.supports_route(config, slug)))
+    })
+}
+
+fn migrate_managed_models(
+    catalog: &mut Value,
+    mut supports_route: impl FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
     let models = catalog
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -137,7 +159,17 @@ pub fn migrate_managed_model_metadata(catalog: &mut Value) -> anyhow::Result<boo
         .filter(|model| is_managed_custom_model(model))
     {
         changed |= remove_official_lifecycle_metadata(model);
-        changed |= enable_gemini_tool_search(model);
+        if let Some(slug) = model.get("slug").and_then(Value::as_str)
+            && super::is_virtual_route(slug)
+        {
+            let supported = supports_route(slug)?;
+            if model["supports_search_tool"].as_bool() != Some(supported) {
+                model["supports_search_tool"] = json!(supported);
+                changed = true;
+            }
+        } else {
+            changed |= enable_gemini_tool_search(model);
+        }
     }
     Ok(changed)
 }
@@ -148,7 +180,7 @@ fn enable_gemini_tool_search(model: &mut Value) -> bool {
         .and_then(Value::as_str)
         .or_else(|| model.get("slug").and_then(Value::as_str))
         .unwrap_or_default();
-    if !crate::protocol::gemini::is_gemini_model(model_id) {
+    if super::is_virtual_route(model_id) || !crate::protocol::gemini::is_gemini_model(model_id) {
         return false;
     }
     if model.get("supports_search_tool").and_then(Value::as_bool) == Some(true) {
@@ -368,13 +400,14 @@ mod tests {
             ]
         });
 
-        let changed = migrate_managed_model_metadata(&mut catalog).expect("migrate metadata");
+        let changed =
+            migrate_managed_models(&mut catalog, |_| Ok(false)).expect("migrate metadata");
         assert!(changed);
         assert_eq!(catalog["models"][0]["supports_search_tool"], json!(true));
         assert_eq!(catalog["models"][1]["supports_search_tool"], json!(false));
 
         let changed_again =
-            migrate_managed_model_metadata(&mut catalog).expect("idempotent migrate");
+            migrate_managed_models(&mut catalog, |_| Ok(false)).expect("idempotent migrate");
         assert!(!changed_again);
     }
 }
