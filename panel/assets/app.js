@@ -549,7 +549,7 @@ async function runAction(button, action, params, messages = {}) {
     // A successful mutation must not wait for unrelated snapshot/network I/O.
     void refresh(true);
     // Agent state comes from a separate CLI query; re-read it after changes.
-    if (state.page === "apps") void loadAgents();
+    if (state.page === "apps") void loadAgents({ afterChange: true });
     if (state.page === "plugins") reloadPlugins();
     if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   }
@@ -733,7 +733,10 @@ async function refresh(force = false) {
     state.loadError = null;
     updateChrome();
     // An unrelated usage snapshot must not collapse the archive being read.
-    if (state.page !== "plugins" && changed && (force || (!userIsEditing() && !(state.page === "context" && contextArchive.session)))) render({ animate: false });
+    if (state.page !== "plugins" && changed && (force || (!userIsEditing() && !(state.page === "context" && contextArchive.session)))) {
+      if (state.page === "apps") renderAgentInventory();
+      else render({ animate: false });
+    }
   } catch (error) {
     if (sequence !== state.refreshSequence) return;
     if (error.status === 401) return;
@@ -3453,21 +3456,56 @@ RENDERERS.routing = () => {
 
 // ---------- Agents ----------
 
-const agentView = { query: "", loading: false, showUndetected: false, versions: {} };
+const agentView = { query: "", loading: null, reloadPending: false, showUndetected: false, versions: {} };
 
-async function loadAgents() {
-  if (agentView.loading) return;
-  agentView.loading = true;
-  try {
-    state.agents = await api("/api/agents");
-    state.agentsError = null;
-  } catch (error) {
-    if (error.status === 401) return;
-    state.agentsError = error;
-  } finally {
-    agentView.loading = false;
+function loadAgents({ afterChange = false } = {}) {
+  if (agentView.loading) {
+    // A read started before a mutation finished cannot confirm its result.
+    // Ordinary refreshes share that read. Changes queue one fresh inventory.
+    agentView.reloadPending ||= afterChange;
+  } else {
+    agentView.loading = readAgents();
   }
-  if (state.page === "apps" && !userIsEditing()) render({ animate: false });
+  return agentView.loading;
+}
+
+async function readAgents() {
+  try {
+    do {
+      agentView.reloadPending = false;
+      try {
+        const inventory = await api("/api/agents");
+        if (agentView.reloadPending) continue;
+        state.agents = inventory;
+        state.agentsError = null;
+      } catch (error) {
+        if (error.status === 401) return;
+        if (!agentView.reloadPending) state.agentsError = error;
+      }
+    } while (agentView.reloadPending);
+  } finally {
+    agentView.loading = null;
+  }
+  renderAgentInventory();
+}
+
+function renderAgentInventory() {
+  if (state.page !== "apps") return;
+  if (!userIsEditing()) return render({ animate: false });
+  const dialog = $("#operation[open], #confirm[open], #sheet[open]");
+  if (dialog) {
+    dialog.addEventListener("close", renderAgentInventory, { once: true });
+    return;
+  }
+  const active = document.activeElement;
+  // A dialog can return focus to its switch. It has no unsaved draft.
+  if (active?.type === "checkbox") return render({ animate: false });
+  if (active?.name !== "agent-query") return;
+  const selection = [active.selectionStart, active.selectionEnd, active.selectionDirection];
+  render({ animate: false });
+  const search = $('input[name="agent-query"]', $("#view"));
+  search?.focus({ preventScroll: true });
+  search?.setSelectionRange(...selection);
 }
 
 async function checkAgentVersions(button) {
@@ -3481,7 +3519,7 @@ async function checkAgentVersions(button) {
   } finally {
     button.classList.remove("is-busy");
   }
-  render({ animate: false });
+  renderAgentInventory();
 }
 
 function agentStatus(agent) {
@@ -3657,8 +3695,6 @@ RENDERERS.apps = () => {
   ) : null;
   if (!state.agents) return [failure];
   const agents = state.agents.agents || [];
-  if (!agents.length) return [failure, emptyState(t("Agent 列表为空"), null,
-    h("button", { class: "btn", type: "button", text: t("重新检测"), onclick: reload }))];
 
   const templates = new Set(state.agents.template_icons || []);
   const detected = agents.filter((agent) => agent.detected);
@@ -3666,12 +3702,12 @@ RENDERERS.apps = () => {
   const connected = agents.filter((agent) => agent.integration?.state === "managed").length;
   const search = textInput("agent-query", agentView.query, { type: "search", placeholder: t("搜索 {0} 个 Agent", agents.length), "aria-label": t("按名称、ID 或别名搜索 Agent") });
   const summary = h("span", { class: "card-note", role: "status" });
-  const empty = emptyState(t("没有匹配的 Agent"), null,
-    h("button", { class: "btn btn-sm", type: "button", text: t("清除搜索"), onclick: () => {
+  const empty = emptyState(agents.length ? t("没有匹配的 Agent") : t("Agent 列表为空"), null,
+    agents.length ? h("button", { class: "btn btn-sm", type: "button", text: t("清除搜索"), onclick: () => {
       search.value = "";
       applyFilter();
       search.focus();
-    } }));
+    } }) : null);
   const groups = [];
   function group(title, items, collapsible) {
     if (!items.length) return;
