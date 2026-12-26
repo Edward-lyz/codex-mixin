@@ -11,6 +11,13 @@ use crate::cli::InteractiveStart;
 use crate::cli::commands::connect::codex::InstallCodexOptions;
 use crate::cli::commands::plugin::PluginCommand;
 
+// Daemon metadata outlives the caller's working directory. Resolve the path
+// before comparing it with a running daemon or passing it to the child.
+fn log_file_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PathBufValueParser::new().try_map(std::path::absolute)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     author,
@@ -243,7 +250,7 @@ pub(super) enum Command {
         bind: Option<SocketAddr>,
         #[arg(long)]
         daemon: bool,
-        #[arg(long)]
+        #[arg(long, value_parser = log_file_parser())]
         log_file: Option<PathBuf>,
     },
     #[command(hide = true)]
@@ -257,7 +264,7 @@ pub(super) enum Command {
     Restart {
         #[arg(long)]
         bind: Option<SocketAddr>,
-        #[arg(long)]
+        #[arg(long, value_parser = log_file_parser())]
         log_file: Option<PathBuf>,
     },
     #[command(hide = true)]
@@ -399,7 +406,7 @@ pub(super) enum ServiceCommand {
         bind: Option<SocketAddr>,
         #[arg(long, conflicts_with_all = ["managed", "json"])]
         foreground: bool,
-        #[arg(long)]
+        #[arg(long, value_parser = log_file_parser())]
         log_file: Option<PathBuf>,
         /// Use the installed service manager, or the daemon when none is installed.
         #[arg(long, conflicts_with_all = ["bind", "log_file"])]
@@ -427,7 +434,7 @@ pub(super) enum ServiceCommand {
     Restart {
         #[arg(long)]
         bind: Option<SocketAddr>,
-        #[arg(long)]
+        #[arg(long, value_parser = log_file_parser())]
         log_file: Option<PathBuf>,
         #[arg(long, conflicts_with_all = ["bind", "log_file"])]
         managed: bool,

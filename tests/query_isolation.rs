@@ -129,6 +129,7 @@ fn doctor_checks_the_same_log_as_service_logs_without_copying_error_text() {
     .unwrap();
     let query = |args: &[&str]| {
         let output = common::cli(root)
+            .current_dir(root)
             .env("CODEX_GATEWAY_LOG_FILE", &default_log)
             .arg("--no-tui")
             .args(args)
@@ -179,6 +180,108 @@ fn doctor_checks_the_same_log_as_service_logs_without_copying_error_text() {
     fs::remove_file(&custom_log).unwrap();
     fs::create_dir(&custom_log).unwrap();
     assert_eq!(check()["status"], "error");
+    let mut legacy = metadata;
+    legacy["log_file"] = serde_json::json!("gateway.log");
+    fs::write(&daemon, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(query(&["service", "logs"]), b"now INFO default gateway\n");
+    let uncertain = check();
+    assert_eq!(uncertain["status"], "warning");
+    assert!(
+        uncertain["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("startup directory")
+    );
     fs::write(&daemon, "{").unwrap();
     assert_eq!(check()["status"], "error");
+}
+
+#[test]
+fn doctor_finds_a_relative_daemon_log_after_changing_directories() {
+    struct Daemon<'a>(&'a std::path::Path);
+    impl Drop for Daemon<'_> {
+        fn drop(&mut self) {
+            let stopped = common::cli(self.0)
+                .args(["--no-tui", "stop", "--allow-codex-disconnect"])
+                .status();
+            if !std::thread::panicking() {
+                assert!(
+                    stopped
+                        .as_ref()
+                        .is_ok_and(std::process::ExitStatus::success),
+                    "{stopped:?}"
+                );
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let launch = root.join("launch");
+    let query = root.join("query");
+    fs::create_dir(&launch).unwrap();
+    fs::create_dir(&query).unwrap();
+    fs::write(query.join("local.log"), "now ERROR unrelated log\n").unwrap();
+    let mut provider = ProviderPreset::Custom.create("static", "fixture");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["model".to_owned()];
+    provider.cached_models = vec![ProviderModel {
+        id: "model".to_owned(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _daemon = Daemon(root);
+    let started = common::cli(root)
+        .current_dir(&launch)
+        .env("RUST_LOG", "info")
+        .args([
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            "local.log",
+        ])
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("daemon.json")).unwrap()).unwrap();
+    let saved = std::path::Path::new(metadata["log_file"].as_str().unwrap());
+    assert!(saved.is_absolute());
+    assert_eq!(
+        saved.canonicalize().unwrap(),
+        launch.join("local.log").canonicalize().unwrap()
+    );
+    let run = |args: &[&str]| {
+        let output = common::cli(root)
+            .current_dir(&query)
+            .arg("--no-tui")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let logs = run(&["service", "logs"]);
+    assert!(String::from_utf8_lossy(&logs).contains("gateway process starting"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&run(&["doctor", "--quick", "--json"])).unwrap();
+    let log = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "gateway_log")
+        .unwrap();
+    assert_eq!(log["detail"], metadata["log_file"]);
 }
