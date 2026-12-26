@@ -31,6 +31,37 @@ pub(super) struct RuntimeMetadata {
     pub(super) config_fingerprint: Option<u64>,
 }
 
+pub(super) struct GatewayRecords {
+    pub(super) daemon: Option<DaemonMetadata>,
+    pub(super) runtime: Option<RuntimeMetadata>,
+}
+
+impl GatewayRecords {
+    /// Health and process probes run without a lock. The config fingerprint
+    /// can change on a hot reload without changing the listener's identity.
+    pub(super) fn ensure_current(&self) -> anyhow::Result<()> {
+        fn daemon_owner(record: &DaemonMetadata) -> (u32, u64, SocketAddr, &std::path::Path) {
+            (record.pid, record.started_at, record.bind, &record.log_file)
+        }
+        fn runtime_owner(record: &RuntimeMetadata) -> (u32, u64, SocketAddr, Option<&str>) {
+            (
+                record.pid,
+                record.started_at,
+                record.bind,
+                record.version.as_deref(),
+            )
+        }
+        let current = read_records()?;
+        anyhow::ensure!(
+            self.daemon.as_ref().map(daemon_owner) == current.daemon.as_ref().map(daemon_owner)
+                && self.runtime.as_ref().map(runtime_owner)
+                    == current.runtime.as_ref().map(runtime_owner),
+            "gateway owner changed while checking its status. Retry the command."
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct RuntimeMetadataGuard {
     pid: u32,
     _locks: Vec<fs::File>,
@@ -56,10 +87,13 @@ fn open_publication_lock() -> anyhow::Result<fs::File> {
 /// A supervisor must distinguish a genuinely missing runtime record from
 /// the gap between the two atomic writes. Release the read lock before any
 /// PID probes, signals or waits for the listener to exit.
-pub(super) fn read_records() -> anyhow::Result<(Option<DaemonMetadata>, Option<RuntimeMetadata>)> {
+pub(super) fn read_records() -> anyhow::Result<GatewayRecords> {
     let publication = open_publication_lock()?;
     match fs2::FileExt::try_lock_shared(&publication) {
-        Ok(()) => Ok((load_daemon_metadata()?, load_runtime_metadata()?)),
+        Ok(()) => Ok(GatewayRecords {
+            daemon: load_daemon_metadata()?,
+            runtime: load_runtime_metadata()?,
+        }),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
             anyhow::bail!("gateway is publishing its endpoint. Retry the command shortly.")
         }

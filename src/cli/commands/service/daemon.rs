@@ -10,9 +10,9 @@ use std::time::Duration;
 use codex_mixin::config::GatewayConfig;
 
 use crate::cli::runtime::{
-    DaemonMetadata, RuntimeMetadata, clean_stale_gateway_metadata, default_log_file_path,
-    load_daemon_metadata, load_runtime_metadata, pid_is_running, read_records,
-    replacement_bind_for_outdated_runtime, send_signal,
+    DaemonMetadata, GatewayRecords, RuntimeMetadata, clean_stale_gateway_metadata,
+    default_log_file_path, load_daemon_metadata, load_runtime_metadata, pid_is_running,
+    read_records, replacement_bind_for_outdated_runtime, send_signal,
 };
 
 // A service manager also uses "start --log-file". Only a child launched by
@@ -22,19 +22,22 @@ const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GRACEFUL_STOP_ATTEMPTS: usize = 50;
 const FORCED_STOP_ATTEMPTS: usize = 10;
 
-fn live_records() -> anyhow::Result<(Option<DaemonMetadata>, Option<RuntimeMetadata>)> {
-    let (mut daemon, mut runtime) = read_records()?;
-    if let Some(record) = &daemon
+fn live_records(
+    records: &GatewayRecords,
+) -> anyhow::Result<(Option<&DaemonMetadata>, Option<&RuntimeMetadata>)> {
+    let mut daemon = records.daemon.as_ref();
+    let mut runtime = records.runtime.as_ref();
+    if let Some(record) = daemon
         && !pid_is_running(record.pid)?
     {
         daemon = None;
     }
-    if let Some(record) = &runtime
+    if let Some(record) = runtime
         && !pid_is_running(record.pid)?
     {
         runtime = None;
     }
-    if let (Some(daemon), Some(runtime)) = (&daemon, &runtime)
+    if let (Some(daemon), Some(runtime)) = (daemon, runtime)
         && daemon.pid != runtime.pid
     {
         anyhow::bail!(
@@ -52,12 +55,22 @@ pub(crate) fn start_daemon(
     config: &GatewayConfig,
     quiet: bool,
 ) -> anyhow::Result<()> {
-    let (daemon, runtime) = live_records()?;
+    start_from_records(read_records()?, bind, log_file, config, quiet)
+}
+
+pub(super) fn start_from_records(
+    records: GatewayRecords,
+    bind: Option<SocketAddr>,
+    log_file: Option<PathBuf>,
+    config: &GatewayConfig,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    let (daemon, runtime) = live_records(&records)?;
     let requested_log_file = log_file.clone().unwrap_or_else(default_log_file_path);
-    if let Some(runtime) = &runtime {
+    if let Some(runtime) = runtime {
         let requested_bind = bind.unwrap_or(config.bind);
         let outdated = replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION"));
-        let log_changed = match &daemon {
+        let log_changed = match daemon {
             Some(daemon) => requested_log_file != daemon.log_file,
             None => log_file.is_some(),
         };
@@ -91,7 +104,7 @@ pub(crate) fn start_daemon(
             }
         }
         // Stop the PID we evaluated, never a successor from a second snapshot.
-        stop_recorded(runtime.pid, kind, false, quiet)?;
+        stop_recorded(&records, runtime.pid, kind, false, quiet)?;
     } else if let Some(daemon) = daemon {
         if !quiet {
             println!(
@@ -99,12 +112,16 @@ pub(crate) fn start_daemon(
                 daemon.bind
             );
         }
-        stop_recorded(daemon.pid, "daemon", false, quiet)?;
+        stop_recorded(&records, daemon.pid, "daemon", false, quiet)?;
     }
     spawn_daemon(bind, requested_log_file, quiet)
 }
 
-fn spawn_daemon(bind: Option<SocketAddr>, log_file: PathBuf, quiet: bool) -> anyhow::Result<()> {
+pub(super) fn spawn_daemon(
+    bind: Option<SocketAddr>,
+    log_file: PathBuf,
+    quiet: bool,
+) -> anyhow::Result<()> {
     if let Some(parent) = log_file.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -162,16 +179,20 @@ fn spawn_daemon(bind: Option<SocketAddr>, log_file: PathBuf, quiet: bool) -> any
 }
 
 pub(crate) fn stop(force: bool) -> anyhow::Result<()> {
-    stop_with_output(force, false)
+    stop_with_output(read_records()?, force, false)
 }
 
-pub(super) fn stop_with_output(force: bool, quiet: bool) -> anyhow::Result<()> {
-    let (daemon, runtime) = live_records()?;
+pub(super) fn stop_with_output(
+    records: GatewayRecords,
+    force: bool,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    let (daemon, runtime) = live_records(&records)?;
     if let Some(daemon) = daemon {
-        return stop_recorded(daemon.pid, "daemon", force, quiet);
+        return stop_recorded(&records, daemon.pid, "daemon", force, quiet);
     }
     if let Some(runtime) = runtime {
-        return stop_recorded(runtime.pid, "foreground", force, quiet);
+        return stop_recorded(&records, runtime.pid, "foreground", force, quiet);
     }
     let removed = clean_stale_gateway_metadata(None)?;
     if !quiet {
@@ -184,8 +205,15 @@ pub(super) fn stop_with_output(force: bool, quiet: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn stop_recorded(pid: u32, process_kind: &str, force: bool, quiet: bool) -> anyhow::Result<()> {
+fn stop_recorded(
+    records: &GatewayRecords,
+    pid: u32,
+    process_kind: &str,
+    force: bool,
+    quiet: bool,
+) -> anyhow::Result<()> {
     let graceful_attempts = if force { 0 } else { GRACEFUL_STOP_ATTEMPTS };
+    records.ensure_current()?;
     let killed = terminate_process(pid, process_kind, quiet, graceful_attempts)?;
     // Recheck stale records only after the old listener has released its
     // locks. A new owner can already be serving at this point.
@@ -239,7 +267,7 @@ pub(crate) async fn restart(
     quiet: bool,
 ) -> anyhow::Result<()> {
     super::blocking(move || {
-        stop_with_output(false, quiet)?;
+        stop_with_output(read_records()?, false, quiet)?;
         // The stop may overlap another start. Let the new child compete for
         // ownership without treating the winner as another replacement target.
         spawn_daemon(bind, log_file.unwrap_or_else(default_log_file_path), quiet)

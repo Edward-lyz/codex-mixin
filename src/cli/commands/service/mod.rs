@@ -27,8 +27,8 @@ use crate::cli::commands::connect::codex::{
 };
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
-    RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, load_runtime_metadata,
-    pid_is_running,
+    GatewayRecords, RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint,
+    default_log_file_path, pid_is_running, read_records,
 };
 
 mod daemon;
@@ -151,13 +151,25 @@ async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
                 && snapshot.daemon_running()
                 && snapshot.healthy()
                 && snapshot.running_version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
-            restart_under_service(&command, service, &config, keep_daemon_if_denied).await?;
+            restart_under_service(
+                &command,
+                service,
+                Some(snapshot.records),
+                keep_daemon_if_denied,
+            )
+            .await?;
         }
         GatewayLifecycleAction::RestartDaemon => {
-            stop_all_gateways(service).await?;
-            start_gateway_daemon(config.clone()).await?;
+            stop_all_gateways(service, Some(snapshot.records)).await?;
+            start_gateway_daemon().await?;
         }
-        GatewayLifecycleAction::StartDaemon => start_gateway_daemon(config.clone()).await?,
+        GatewayLifecycleAction::StartDaemon => {
+            let daemon_config = config.clone();
+            blocking(move || {
+                daemon::start_from_records(snapshot.records, None, None, &daemon_config, true)
+            })
+            .await?;
+        }
     }
     wait_for_gateway_ready(&config).await
 }
@@ -173,7 +185,7 @@ pub(crate) async fn start_managed() -> anyhow::Result<()> {
 pub(crate) async fn stop_managed(allow_codex_disconnect: bool) -> anyhow::Result<()> {
     crate::cli::commands::connect::codex::ensure_codex_allows_gateway_stop(allow_codex_disconnect)?;
     let service = ServiceCommandLine::current()?.status().await?;
-    stop_all_gateways(service).await
+    stop_all_gateways(service, None).await
 }
 
 /// Restart under the service manager when autostart is enabled, otherwise as
@@ -184,10 +196,10 @@ pub(crate) async fn restart_managed() -> anyhow::Result<()> {
     let command = ServiceCommandLine::current()?;
     let service = command.status().await?;
     if service.installed {
-        restart_under_service(&command, service, &config, false).await?;
+        restart_under_service(&command, service, None, false).await?;
     } else {
-        stop_all_gateways(service).await?;
-        start_gateway_daemon(config.clone()).await?;
+        stop_all_gateways(service, None).await?;
+        start_gateway_daemon().await?;
     }
     wait_for_gateway_ready(&config).await
 }
@@ -236,7 +248,7 @@ pub(crate) async fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         if !service.loaded {
             command.install().await?;
         }
-        stop_all_gateways(service).await?;
+        stop_all_gateways(service, None).await?;
         if service.loaded {
             command.install().await?;
         }
@@ -262,18 +274,18 @@ pub(crate) async fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         return Ok(());
     };
     wait_for_gateway_stopped().await?;
-    start_gateway_daemon(config.clone()).await?;
+    start_gateway_daemon().await?;
     wait_for_gateway_ready(&config).await
 }
 
 async fn restart_under_service(
     command: &ServiceCommandLine,
     service: StartupServiceStatus,
-    config: &GatewayConfig,
+    mut observed: Option<GatewayRecords>,
     keep_daemon_if_denied: bool,
 ) -> anyhow::Result<()> {
     if !keep_daemon_if_denied {
-        stop_all_gateways(service).await?;
+        stop_all_gateways(service, observed.take()).await?;
     }
     if !service.current {
         match command.install().await {
@@ -290,29 +302,46 @@ async fn restart_under_service(
                 if keep_daemon_if_denied {
                     return Ok(());
                 }
-                return start_gateway_daemon(config.clone()).await;
+                return start_gateway_daemon().await;
             }
             Err(error) => return Err(error),
         }
     }
     if keep_daemon_if_denied {
-        stop_all_gateways(service).await?;
+        stop_all_gateways(service, observed).await?;
     }
     blocking(start_startup_service).await
 }
 
 /// Stop the service-manager job and any daemon or foreground gateway recorded
 /// in runtime metadata, then wait until no recorded gateway process remains.
-async fn stop_all_gateways(service: StartupServiceStatus) -> anyhow::Result<()> {
-    if service.installed || service.loaded {
-        blocking(stop_startup_service).await?;
-    }
-    blocking(|| daemon::stop_with_output(false, true)).await?;
+async fn stop_all_gateways(
+    service: StartupServiceStatus,
+    observed: Option<GatewayRecords>,
+) -> anyhow::Result<()> {
+    blocking(move || {
+        if service.installed || service.loaded {
+            if let Some(records) = &observed {
+                records.ensure_current()?;
+            }
+            stop_startup_service()?;
+        }
+        // An automatic restart is authorized only for the owner we probed.
+        // An explicit stop selects the current records at command time.
+        let records = match observed {
+            Some(records) => records,
+            None => read_records()?,
+        };
+        daemon::stop_with_output(records, false, true)
+    })
+    .await?;
     wait_for_gateway_stopped().await
 }
 
-async fn start_gateway_daemon(config: GatewayConfig) -> anyhow::Result<()> {
-    blocking(move || start_daemon(None, None, &config, true)).await
+async fn start_gateway_daemon() -> anyhow::Result<()> {
+    // After a stop, let the child claim the vacant slot. A concurrent
+    // successor must not become a fresh replacement target.
+    blocking(|| daemon::spawn_daemon(None, default_log_file_path(), true)).await
 }
 
 async fn initialize_provider_models(config: &GatewayConfig) {
@@ -361,14 +390,20 @@ async fn wait_for_gateway_ready(config: &GatewayConfig) -> anyhow::Result<()> {
 
 async fn wait_for_gateway_stopped() -> anyhow::Result<()> {
     for _ in 0..GATEWAY_STOP_ATTEMPTS {
-        let recorded = [
-            load_runtime_metadata()?.map(|runtime| runtime.pid),
-            crate::cli::runtime::load_daemon_metadata()?.map(|daemon| daemon.pid),
-        ];
-        let mut running = false;
-        for pid in recorded.into_iter().flatten() {
-            running |= pid_is_running(pid)?;
-        }
+        let running = blocking(|| {
+            let records = read_records()?;
+            let recorded = [
+                records.runtime.map(|runtime| runtime.pid),
+                records.daemon.map(|daemon| daemon.pid),
+            ];
+            for pid in recorded.into_iter().flatten() {
+                if pid_is_running(pid)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await?;
         if !running {
             return Ok(());
         }

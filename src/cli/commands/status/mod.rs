@@ -52,7 +52,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
     }
     let snapshot = gateway_snapshot(&config).await?;
     let GatewaySnapshot {
-        daemon: metadata,
+        records,
         daemon_status,
         running_version,
         bind,
@@ -61,6 +61,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
         activity,
         process_alive,
     } = snapshot;
+    let metadata = records.daemon;
     if let Some(error) = health_error {
         return print_gateway_unavailable(
             json_output,
@@ -143,7 +144,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
 /// by `status` rendering and service lifecycle decisions.
 pub(in crate::cli) struct GatewaySnapshot {
     pub(in crate::cli) activity: serde_json::Value,
-    pub(in crate::cli) daemon: Option<DaemonMetadata>,
+    pub(in crate::cli) records: GatewayRecords,
     pub(in crate::cli) daemon_status: &'static str,
     /// Version reported by the live runtime metadata, if any.
     pub(in crate::cli) running_version: Option<String>,
@@ -170,28 +171,36 @@ impl GatewaySnapshot {
     }
 }
 
-pub(in crate::cli) async fn gateway_snapshot(
-    config: &GatewayConfig,
-) -> anyhow::Result<GatewaySnapshot> {
-    let metadata = load_daemon_metadata()?;
-    let runtime = load_runtime_metadata()?;
-    let daemon_status = match &metadata {
+fn inspect_gateway_processes() -> anyhow::Result<(GatewayRecords, &'static str, bool)> {
+    let records = read_records()?;
+    let daemon_status = match &records.daemon {
         Some(metadata) if pid_is_running(metadata.pid)? => "running",
         Some(_) => "stale",
         None => "not_started",
     };
-    let live_runtime = match runtime {
+    let runtime_alive = match &records.runtime {
         Some(runtime)
-            if metadata
+            if records
+                .daemon
                 .as_ref()
                 .is_some_and(|daemon| daemon.pid == runtime.pid) =>
         {
-            (daemon_status == "running").then_some(runtime)
+            daemon_status == "running"
         }
-        Some(runtime) if pid_is_running(runtime.pid)? => Some(runtime),
-        _ => None,
+        Some(runtime) => pid_is_running(runtime.pid)?,
+        None => false,
     };
-    let bind = match (&live_runtime, &metadata) {
+    Ok((records, daemon_status, runtime_alive))
+}
+
+pub(in crate::cli) async fn gateway_snapshot(
+    config: &GatewayConfig,
+) -> anyhow::Result<GatewaySnapshot> {
+    let (records, daemon_status, runtime_alive) =
+        tokio::task::spawn_blocking(inspect_gateway_processes).await??;
+    let live_runtime = records.runtime.as_ref().filter(|_| runtime_alive);
+    let running_version = live_runtime.and_then(|runtime| runtime.version.clone());
+    let bind = match (live_runtime, &records.daemon) {
         (Some(runtime), _) => runtime.bind,
         (None, Some(metadata)) => metadata.bind,
         (None, None) => config.bind,
@@ -200,13 +209,20 @@ pub(in crate::cli) async fn gateway_snapshot(
         "http://{}/healthz",
         codex_mixin::config::client_address(bind)
     );
-    let process_alive = live_runtime.is_some() || daemon_status == "running";
+    let process_alive = runtime_alive || daemon_status == "running";
     let (activity, health_error) = probe_gateway_health(&healthz, process_alive).await?;
+    // A successful response may already belong to a replacement process.
+    // Never apply it to a version or PID from an older observation.
+    let records = tokio::task::spawn_blocking(move || {
+        records.ensure_current()?;
+        anyhow::Ok(records)
+    })
+    .await??;
     Ok(GatewaySnapshot {
         activity,
-        daemon: metadata,
+        records,
         daemon_status,
-        running_version: live_runtime.and_then(|runtime| runtime.version),
+        running_version,
         bind,
         healthz,
         health_error,

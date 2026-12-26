@@ -524,6 +524,92 @@ async fn daemon_upgrade_keeps_bind_mode() {
     }
 }
 
+#[tokio::test]
+async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    let _cleanup = DaemonGuard(root);
+    let started = daemon_control(root, &["start", "--daemon", "--bind", "127.0.0.1:0"]).await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let runtime_path = root.join("runtime.json");
+    let before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
+    let starts = || {
+        fs::read_to_string(root.join("gateway.log"))
+            .unwrap()
+            .matches("gateway process starting")
+            .count()
+    };
+    let initial_starts = starts();
+    let arguments = &[
+        "--no-tui",
+        "--json-errors",
+        "context",
+        "config",
+        "set",
+        "--enabled",
+        "true",
+        "--json",
+    ];
+    let saved = daemon_control(root, arguments).await;
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(payload["context"]["enabled"], true);
+    let after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
+    assert_ne!(before["pid"], after["pid"]);
+    assert_eq!(
+        starts(),
+        initial_starts + 1,
+        "one save must start exactly one replacement"
+    );
+    let unchanged = daemon_control(root, arguments).await;
+    assert!(
+        unchanged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unchanged.stderr)
+    );
+    let same: serde_json::Value =
+        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
+    assert_eq!(after["pid"], same["pid"]);
+    assert_eq!(starts(), initial_starts + 1);
+    let stopped = daemon_control(root, &["stop", "--allow-codex-disconnect"]).await;
+    assert!(stopped.status.success());
+    let offline = daemon_control(
+        root,
+        &[
+            "--no-tui",
+            "--json-errors",
+            "context",
+            "config",
+            "set",
+            "--enabled",
+            "false",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    assert!(
+        !runtime_path.exists(),
+        "saving a stopped gateway must keep it stopped"
+    );
+    assert_eq!(starts(), initial_starts + 1);
+}
+
 fn write_local_gateway_config(root: &std::path::Path) {
     let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
     provider.base_url = "http://127.0.0.1:9".to_owned();
@@ -655,6 +741,50 @@ async fn foreground_respects_a_live_daemon_without_a_runtime_record() {
     assert_eq!(fs::read(root.join("daemon.json")).unwrap(), daemon);
 }
 
+// The isolated Linux home has no systemd unit. Intercept signals for these
+// control commands only. Complete a handoff on the initial PID check or
+// delay it until a successful HTTP probe leads to a planned replacement.
+#[cfg(target_os = "linux")]
+async fn automatic_service_control(root: &std::path::Path, action: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let adapter = root.join("kill");
+    fs::write(
+        &adapter,
+        r#"#!/bin/sh
+if [ "$1" != -0 ]; then
+    echo "$@" >> "$BARRIER/signals"
+    exit 1
+fi
+if [ -f "$BARRIER/after-probe.json" ]; then
+    mv "$BARRIER/after-probe.json" "$BARRIER/next-runtime.json" || exit 1
+elif [ -f "$BARRIER/next-runtime.json" ]; then
+    mv "$BARRIER/next-runtime.json" "$BARRIER/runtime.json" || exit 1
+fi
+kill "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = tokio::time::timeout(
+        DAEMON_COMMAND_TIMEOUT,
+        common::tokio_cli(root)
+            .args(["--no-tui", "--json-errors", "service", action, "--json"])
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("BARRIER", root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        !root.join("signals").exists(),
+        "service {action} attempted to signal the listener"
+    );
+    output
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn daemon_start_does_not_replace_a_listener_publishing_its_endpoint() {
@@ -743,6 +873,12 @@ async fn daemon_start_does_not_replace_a_listener_publishing_its_endpoint() {
             .unwrap()
             .contains("publishing its endpoint")
     );
+    #[cfg(target_os = "linux")]
+    for action in ["start", "ensure"] {
+        let blocked = automatic_service_control(root, action).await;
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("publishing its endpoint"));
+    }
     assert!(listener.0.try_wait().unwrap().is_none());
     assert_eq!(fs::read(&daemon_path).unwrap(), daemon);
     assert!(!runtime_path.exists());
@@ -757,6 +893,99 @@ async fn daemon_start_does_not_replace_a_listener_publishing_its_endpoint() {
     assert_eq!(report["gateway"], "running");
     assert_eq!(report["pid"], original.pid);
     assert_eq!(report["bind"], original.bind);
+    assert_eq!(report["log"], root.join("original.log").to_str().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn automatic_start_rejects_a_changed_owner_after_health_probe() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    let _cleanup = DaemonGuard(root);
+    let log = root.join("original.log");
+    let started = daemon_control(
+        root,
+        &[
+            "start",
+            "--daemon",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let daemon = fs::read(root.join("daemon.json")).unwrap();
+    let current = fs::read(root.join("runtime.json")).unwrap();
+    let original: RuntimeMetadata = serde_json::from_slice(&current).unwrap();
+    // Observe the real gateway from a second isolated directory. Its config
+    // watcher cannot overwrite the deliberately stale initial observation.
+    for (action, field, handoff) in [
+        ("start", None, "next-runtime.json"),
+        ("ensure", Some("version"), "next-runtime.json"),
+        ("start", Some("started_at"), "next-runtime.json"),
+        ("ensure", Some("pid"), "next-runtime.json"),
+        ("ensure", Some("version"), "after-probe.json"),
+    ] {
+        let observer = tempfile::tempdir().unwrap();
+        let observed = observer.path();
+        write_local_gateway_config(observed);
+        fs::write(observed.join("daemon.json"), &daemon).unwrap();
+        if let Some(field) = field {
+            let mut stale: Value = serde_json::from_slice(&current).unwrap();
+            stale[field] = match field {
+                "version" => json!("0.0.0"),
+                "pid" => json!(std::process::id()),
+                _ => json!(0),
+            };
+            fs::write(
+                observed.join("runtime.json"),
+                serde_json::to_vec(&stale).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(observed.join(handoff), &current).unwrap();
+        let rejected = automatic_service_control(observed, action).await;
+        assert!(!observed.join("after-probe.json").exists());
+        assert!(!observed.join("next-runtime.json").exists());
+        assert!(!rejected.status.success(), "{action} {field:?}");
+        let stderr = String::from_utf8(rejected.stderr).unwrap();
+        let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("gateway owner changed"),
+            "{stderr}"
+        );
+        // A hot reload of the same process is safe across the health probe.
+        let mut reloaded: Value = serde_json::from_slice(&current).unwrap();
+        reloaded["config_fingerprint"] = json!(0);
+        fs::write(
+            observed.join("next-runtime.json"),
+            serde_json::to_vec(&reloaded).unwrap(),
+        )
+        .unwrap();
+        let retry = automatic_service_control(observed, action).await;
+        assert!(!observed.join("next-runtime.json").exists());
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        let report: Value = serde_json::from_slice(&retry.stdout).unwrap();
+        assert_eq!(report["gateway"], "running");
+        assert_eq!(report["pid"], original.pid);
+        assert_eq!(report["bind"], original.bind);
+        assert_eq!(report["log"], log.to_str().unwrap());
+        assert_eq!(fs::read(root.join("daemon.json")).unwrap(), daemon);
+    }
 }
 
 #[cfg(unix)]
@@ -881,92 +1110,6 @@ kill "$@"
         assert!(!runtime_path.exists());
         assert!(!root.join("daemon.json").exists());
     }
-}
-
-#[tokio::test]
-async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    write_local_gateway_config(root);
-    let _cleanup = DaemonGuard(root);
-    let started = daemon_control(root, &["start", "--daemon", "--bind", "127.0.0.1:0"]).await;
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let runtime_path = root.join("runtime.json");
-    let before: serde_json::Value =
-        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
-    let starts = || {
-        fs::read_to_string(root.join("gateway.log"))
-            .unwrap()
-            .matches("gateway process starting")
-            .count()
-    };
-    let initial_starts = starts();
-    let arguments = &[
-        "--no-tui",
-        "--json-errors",
-        "context",
-        "config",
-        "set",
-        "--enabled",
-        "true",
-        "--json",
-    ];
-    let saved = daemon_control(root, arguments).await;
-    assert!(
-        saved.status.success(),
-        "{}",
-        String::from_utf8_lossy(&saved.stderr)
-    );
-    let payload: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
-    assert_eq!(payload["context"]["enabled"], true);
-    let after: serde_json::Value =
-        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
-    assert_ne!(before["pid"], after["pid"]);
-    assert_eq!(
-        starts(),
-        initial_starts + 1,
-        "one save must start exactly one replacement"
-    );
-    let unchanged = daemon_control(root, arguments).await;
-    assert!(
-        unchanged.status.success(),
-        "{}",
-        String::from_utf8_lossy(&unchanged.stderr)
-    );
-    let same: serde_json::Value =
-        serde_json::from_slice(&fs::read(&runtime_path).unwrap()).unwrap();
-    assert_eq!(after["pid"], same["pid"]);
-    assert_eq!(starts(), initial_starts + 1);
-    let stopped = daemon_control(root, &["stop", "--allow-codex-disconnect"]).await;
-    assert!(stopped.status.success());
-    let offline = daemon_control(
-        root,
-        &[
-            "--no-tui",
-            "--json-errors",
-            "context",
-            "config",
-            "set",
-            "--enabled",
-            "false",
-            "--json",
-        ],
-    )
-    .await;
-    assert!(
-        offline.status.success(),
-        "{}",
-        String::from_utf8_lossy(&offline.stderr)
-    );
-    assert!(
-        !runtime_path.exists(),
-        "saving a stopped gateway must keep it stopped"
-    );
-    assert_eq!(starts(), initial_starts + 1);
 }
 
 #[tokio::test]
