@@ -344,6 +344,8 @@ pub(super) fn route_for<'a>(
         return route_by_entry(routes, entry);
     }
     if requested.is_some_and(|model| {
+        let decoded = crate::provider::unflatten_model_id(model);
+        let model = decoded.as_deref().unwrap_or(model);
         model.starts_with(crate::config::FUSION_MODEL_PREFIX)
             || model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
     }) {

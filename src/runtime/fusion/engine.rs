@@ -20,15 +20,34 @@ use super::*;
 pub struct FusionEngine {
     executor: GatewayExecutor,
     profile: FusionProfile,
+    downstream_model: String,
     headers: HeaderMap,
     runtime: Arc<FusionRuntime>,
 }
 
 impl FusionEngine {
-    pub(crate) fn new(executor: &GatewayExecutor, profile: &FusionProfile) -> Self {
+    fn progress_event(&self, delta: &str) -> Bytes {
+        progress_event(
+            &self.downstream_model,
+            self.profile.show_intermediate_results,
+            delta,
+        )
+    }
+
+    pub(crate) fn new(
+        executor: &GatewayExecutor,
+        profile: &FusionProfile,
+        requested_model: Option<&str>,
+    ) -> Self {
+        // Keep profile identity stable for ownership and policy, but reply to
+        // slash-free clients under the exact model ID they selected.
+        let downstream_model = requested_model
+            .filter(|model| crate::provider::unflatten_model_id(model).is_some())
+            .map_or_else(|| profile.model_slug(), str::to_owned);
         Self {
             executor: executor.clone(),
             profile: profile.clone(),
+            downstream_model,
             headers: HeaderMap::new(),
             runtime: Arc::default(),
         }
@@ -65,7 +84,7 @@ impl FusionEngine {
         body: Value,
         routing: Option<&UpstreamRouting>,
     ) -> Result<(ResponseStream, Value), GatewayError> {
-        let fusion_model = self.profile.model_slug();
+        let fusion_model = self.downstream_model.clone();
         let active_model = self.continuation_model(&body, routing);
         if self.profile.mode == FusionMode::Orchestration {
             let previous_response_id = body.get("previous_response_id").and_then(Value::as_str);
@@ -255,7 +274,7 @@ impl FusionEngine {
             let context = match FusionContextTurn::prepare(&self.executor, &body, &self.headers).await {
                 Ok(context) => context,
                 Err(error) => {
-                    yield Ok(failed_event(&self.profile.model_slug(), &error.to_string()));
+                    yield Ok(failed_event(&self.downstream_model, &error.to_string()));
                     return;
                 }
             };
@@ -265,7 +284,7 @@ impl FusionEngine {
             ).await {
                 Ok(plan) => plan,
                 Err(error) => {
-                    yield Ok(failed_event(&self.profile.model_slug(), &error.to_string()));
+                    yield Ok(failed_event(&self.downstream_model, &error.to_string()));
                     return;
                 }
             };
@@ -317,7 +336,7 @@ impl FusionEngine {
 
     fn stream_time_rotation(self, body: Value, routing: Option<UpstreamRouting>) -> ResponseStream {
         let stream = async_stream::stream! {
-            let fusion_model = self.profile.model_slug();
+            let fusion_model = self.downstream_model.clone();
             let active_model = self.profile.active_model_now().to_owned();
             match stream_fusion_response(
                 &self.executor,
@@ -356,9 +375,9 @@ impl FusionEngine {
         context: Option<FusionContextTurn>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
-            let fusion_model = self.profile.model_slug();
+            let fusion_model = self.downstream_model.clone();
             if let Some(note) = single_progress_note(&plan, self.profile.show_intermediate_results) {
-                yield Ok::<Bytes, Infallible>(progress_event(&self.profile, &note));
+                yield Ok::<Bytes, Infallible>(self.progress_event(&note));
             }
             let mut single_body = body.clone();
             single_body["model"] = Value::String(plan.root_model.clone());
@@ -438,8 +457,7 @@ impl FusionEngine {
                             error = %primary_error,
                             "fusion single model failed; falling back to healthy single"
                         );
-                        yield Ok(progress_event(
-                            &self.profile,
+                        yield Ok(self.progress_event(
                             &format!(
                                 "Fusion fallback: {} failed; switching to {}...",
                                 plan.root_model, fallback
@@ -523,7 +541,7 @@ impl FusionEngine {
         deferred_gate: Option<Arc<DeferredTurnGate>>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
-            let fusion_model = self.profile.model_slug();
+            let fusion_model = self.downstream_model.clone();
             let Some(draft_model) = plan.draft_model.clone() else {
                 yield Ok(failed_event(&fusion_model, "Cascade plan has no draft model"));
                 return;
@@ -556,8 +574,7 @@ impl FusionEngine {
                 .flatten();
 
             if !is_continuation {
-                yield Ok::<Bytes, Infallible>(progress_event(
-                    &self.profile,
+                yield Ok::<Bytes, Infallible>(self.progress_event(
                     &format!(
                         "Fusion [{} \u{00b7} {}]: Cascade drafting with {}...",
                         plan.effort.as_str(),
@@ -618,8 +635,7 @@ impl FusionEngine {
                         draft_model = %draft_model,
                         "fusion cascade draft was truncated (incomplete); escalating to strong model"
                     );
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         &format!(
                             "Cascade draft from {} was truncated; escalating to {}...",
                             draft_model, plan.root_model
@@ -655,8 +671,7 @@ impl FusionEngine {
                         draft_model = %draft_model,
                         "fusion cascade draft was empty; escalating to strong model"
                     );
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         &format!(
                             "Cascade draft from {} was empty; escalating to {}...",
                             draft_model, plan.root_model
@@ -688,8 +703,7 @@ impl FusionEngine {
                         error = %error,
                         "fusion cascade draft failed; escalating to strong model"
                     );
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         &format!(
                             "Cascade draft {} failed; escalating to {}...",
                             draft_model, plan.root_model
@@ -726,8 +740,7 @@ impl FusionEngine {
                         cause = if is_continuation { "cumulative_budget" } else { "upstream_timeout" },
                         "fusion cascade draft budget exhausted; escalating to strong model"
                     );
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         &format!(
                             "Cascade draft {} reached its time budget; escalating to {}...",
                             draft_model, plan.root_model
@@ -765,8 +778,7 @@ impl FusionEngine {
                     Arc::new(gate)
                 });
                 if !is_continuation && self.profile.show_intermediate_results {
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         "Tool execution step; deferring cascade judge until final answer.",
                     ));
                 }
@@ -810,8 +822,7 @@ impl FusionEngine {
                 None
             };
             let draft_summary = summarize_collected_response(&collected_draft);
-            yield Ok(progress_event(
-                &self.profile,
+            yield Ok(self.progress_event(
                 &format!("Cascade judging draft with {}...", judge_model),
             ));
 
@@ -958,8 +969,7 @@ impl FusionEngine {
                 let score_note = score
                     .map(|s| format!("{s}/5"))
                     .unwrap_or_else(|| "fallback".to_owned());
-                yield Ok(progress_event(
-                    &self.profile,
+                yield Ok(self.progress_event(
                     &format!("Cascade accepted {draft_model} draft (score {score_note})."),
                 ));
                 for event in replay.events {
@@ -972,8 +982,7 @@ impl FusionEngine {
             let score_note = score
                 .map(|s| format!("{s}/5"))
                 .unwrap_or_else(|| "unavailable".to_owned());
-            yield Ok(progress_event(
-                &self.profile,
+            yield Ok(self.progress_event(
                 &format!(
                     "Cascade score {score_note} (threshold {}), repairing with {}...",
                     plan.cascade_accept_score, plan.root_model
@@ -1012,7 +1021,7 @@ impl FusionEngine {
         deferred_gate: Option<Arc<DeferredTurnGate>>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
-            let fusion_model = self.profile.model_slug();
+            let fusion_model = self.downstream_model.clone();
             let is_continuation = deferred_gate.is_some();
             let authorized_cwd = if self.profile.critic_tools.enabled {
                 let current_task = extract_user_task(&original_body, None);
@@ -1025,8 +1034,7 @@ impl FusionEngine {
                 .and_then(|dir| CriticToolExecutor::new(dir).ok());
 
             if !is_continuation {
-                yield Ok::<Bytes, Infallible>(progress_event(
-                    &self.profile,
+                yield Ok::<Bytes, Infallible>(self.progress_event(
                     &format!(
                         "Fusion [{} \u{00b7} {}]: Critique drafting with root {}...",
                         plan.effort.as_str(),
@@ -1166,8 +1174,7 @@ impl FusionEngine {
                 let gate = deferred_gate
                     .unwrap_or_else(|| Arc::new(DeferredTurnGate::from_plan(&plan, task.clone())));
                 if !is_continuation && self.profile.show_intermediate_results {
-                    yield Ok(progress_event(
-                        &self.profile,
+                    yield Ok(self.progress_event(
                         "Tool execution step; deferring critics until final answer.",
                     ));
                 }
@@ -1224,8 +1231,7 @@ impl FusionEngine {
                 None => Vec::new(),
             };
             let prefetched_ref = &prefetched_evidence;
-            yield Ok(progress_event(
-                &self.profile,
+            yield Ok(self.progress_event(
                 &format!(
                     "Critique reviewing draft with {total_critics} cross-family critic(s)..."
                 ),
@@ -1296,8 +1302,7 @@ impl FusionEngine {
                             text: format_critique_review(&review),
                         });
                         reviews.push((index, model.to_owned(), review));
-                        yield Ok(progress_event(
-                            &self.profile,
+                        yield Ok(self.progress_event(
                             &format!(
                                 "Critic {model} {verdict_label} ({finished}/{total_critics})..."
                             ),
@@ -1316,8 +1321,7 @@ impl FusionEngine {
                             verdict: None,
                             text: error,
                         });
-                        yield Ok(progress_event(
-                            &self.profile,
+                        yield Ok(self.progress_event(
                             &format!("Critic {model} failed ({finished}/{total_critics})..."),
                         ));
                     }
@@ -1392,7 +1396,7 @@ impl FusionEngine {
                         reviews.len()
                     )
                 };
-                yield Ok(progress_event(&self.profile, &note));
+                yield Ok(self.progress_event(&note));
                 for event in replay.events {
                     yield Ok(event);
                 }
@@ -1401,8 +1405,7 @@ impl FusionEngine {
 
             self.runtime.metrics().record_critique_revised();
             let action = if approved { "Finalizing approved draft" } else { "Revising" };
-            yield Ok(progress_event(
-                &self.profile,
+            yield Ok(self.progress_event(
                 &format!(
                     "{action} with root {} using {} critic review(s)...",
                     plan.root_model,
@@ -1440,7 +1443,7 @@ impl FusionEngine {
         feedback: Option<Arc<str>>,
     ) -> ResponseStream {
         let stream = async_stream::stream! {
-            let fusion_model = self.profile.model_slug();
+            let fusion_model = self.downstream_model.clone();
             let mut revision = feedback.and_then(|feedback| {
                 let route = routing.as_ref().filter(|r| !r.derived)?;
                 let prefix = user_task_prefix(&final_body)?;

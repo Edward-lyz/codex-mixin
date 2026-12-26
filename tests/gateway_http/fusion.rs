@@ -1473,10 +1473,7 @@ async fn fusion_critique_policy_runs_on_every_user_turn_then_routes_tool_continu
     assert_eq!(captured.last().unwrap()["model"], "final");
 }
 
-#[tokio::test]
-async fn fusion_time_rotation_routes_directly_to_the_active_model() {
-    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
-    let mut config = test_config(upstream_url);
+fn panel_a_schedule() -> FusionProfile {
     let mut profile = fusion_profile();
     profile.mode = FusionMode::TimeRotation;
     profile.time_routes = vec![
@@ -1491,7 +1488,36 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
             model: "panel-a-custom".to_owned(),
         },
     ];
-    config.fusion_profiles = vec![profile];
+    profile
+}
+
+async fn assert_schedule_terminal(gateway: &str, alias: &str, event_name: &str) {
+    let mut request = fusion_request();
+    request["model"] = json!(alias);
+    let mut bytes = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let terminal = drain_events(&mut bytes).pop().unwrap();
+    assert_eq!(terminal.event.as_deref(), Some(event_name));
+    let payload: Value = serde_json::from_str(&terminal.data).unwrap();
+    assert_eq!(payload["response"]["model"], alias);
+}
+
+#[tokio::test]
+async fn fusion_time_rotation_routes_directly_to_the_active_model() {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream_url);
+    config.fusion_profiles = vec![panel_a_schedule()];
     let gateway_url = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
 
@@ -1506,6 +1532,53 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
     let response_body = response.text().await.unwrap();
     assert!(!response_body.contains("Fusion · Critique Review"));
 
+    // MiniMax exports slash-bearing virtual models in the same flat form as
+    // provider models. Its chosen model must survive the round trip.
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("auto/default")
+    );
+    for path in ["chat/completions", "messages"] {
+        let response = client
+            .post(format!("{gateway_url}/v1/{path}"))
+            .bearer_auth("gateway-key")
+            .json(&json!({
+                "model":alias, "messages":[{"role":"user","content":"hello"}],
+                "max_tokens":64, "stream":false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["model"], alias, "{path}: {body}");
+    }
+    assert_schedule_terminal(&gateway_url, &alias, "response.completed").await;
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert!(captured.iter().all(|body| body["model"] == "panel-a"));
+}
+
+#[tokio::test]
+async fn flat_schedule_keeps_its_own_routing_on_failure() {
+    let (upstream, requests) = spawn_scripted_fusion_upstream(|_, _, _| {
+        (StatusCode::SERVICE_UNAVAILABLE, "busy".to_owned())
+    })
+    .await;
+    let mut config = test_config(upstream);
+    config.fusion_profiles = vec![panel_a_schedule()];
+    config.failover_routes = vec![FailoverRoute {
+        source: "panel-a-custom".to_owned(),
+        fallbacks: vec!["panel-b-custom".to_owned()],
+        ..Default::default()
+    }];
+    let gateway = spawn_gateway_with_config(config).await;
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("auto/default")
+    );
+    assert_schedule_terminal(&gateway, &alias, "response.failed").await;
     let captured = requests.lock().unwrap();
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["model"], "panel-a");

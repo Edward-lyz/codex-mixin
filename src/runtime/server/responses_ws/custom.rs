@@ -260,8 +260,10 @@ async fn proxy_custom_responses_ws(
                 .fusion_profiles
                 .iter()
                 .find(|profile| profile.id == *profile_id)
-                .ok_or_else(|| anyhow::anyhow!("unknown fusion profile: {profile_id}"))?
-                .clone();
+                .ok_or_else(|| anyhow::anyhow!("unknown fusion profile: {profile_id}"))?;
+            let engine = FusionEngine::new(state.gateway.as_ref(), profile, Some(&model))
+                .with_headers(headers.clone())
+                .with_runtime(std::sync::Arc::clone(&state.fusion));
             if should_fuse_turn(&body) {
                 preserved_history = Some(
                     body.get("input")
@@ -269,16 +271,11 @@ async fn proxy_custom_responses_ws(
                         .cloned()
                         .expect("validated custom request input"),
                 );
-                let stream = FusionEngine::new(state.gateway.as_ref(), &profile)
-                    .with_headers(headers.clone())
-                    .with_runtime(std::sync::Arc::clone(&state.fusion))
-                    .stream_with_routing(body, provider_routing);
+                let stream = engine.stream_with_routing(body, provider_routing);
                 (stream, None)
             } else {
                 body["stream"] = Value::Bool(true);
-                let (stream, body) = FusionEngine::new(state.gateway.as_ref(), &profile)
-                    .with_headers(headers.clone())
-                    .with_runtime(std::sync::Arc::clone(&state.fusion))
+                let (stream, body) = engine
                     .stream_final_continuation_and_body(body, provider_routing.as_ref())
                     .await?;
                 (stream, Some(body))

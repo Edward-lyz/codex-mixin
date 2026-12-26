@@ -658,9 +658,13 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert_eq!(requests.lock().unwrap()[0]["model"], "panel-a");
 
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("auto/default")
+    );
     let follow_up = json!({
         "type":"response.create",
-        "model":"auto/default",
+        "model":alias,
         "previous_response_id":completed["response"]["id"],
         "instructions":"You are Codex.\n<collaboration_mode># Collaboration Mode: Default\nExecute the requested work.</collaboration_mode>",
         "input":[{
@@ -674,11 +678,14 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         .await
         .unwrap();
     let follow_up_frames = websocket_response_frames(&mut socket).await;
-    assert!(
+    let progress: Value = serde_json::from_str(
         follow_up_frames
             .iter()
-            .any(|frame| frame.contains("sticky cache"))
-    );
+            .find(|frame| frame.contains("sticky cache"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(progress["model"], alias);
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert_eq!(requests.lock().unwrap().last().unwrap()["model"], "panel-a");
     let follow_up_completed: Value = follow_up_frames
@@ -686,6 +693,7 @@ async fn fusion_uses_same_pipeline_on_custom_websocket() {
         .filter_map(|frame| serde_json::from_str(frame).ok())
         .find(|event: &Value| event["type"] == "response.completed")
         .unwrap();
+    assert_eq!(follow_up_completed["response"]["model"], alias);
 
     let tool_continuation = json!({
         "type":"response.create",
