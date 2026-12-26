@@ -1133,3 +1133,104 @@ async fn native_messages_preserves_client_metadata_user_id_across_hosted_web_sea
     assert_eq!(calls[0].1["metadata"], client_metadata);
     assert_eq!(calls[1].1["metadata"], client_metadata);
 }
+
+#[tokio::test]
+async fn messages_preflight_counts_prompt_and_tools_without_sending_a_turn() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let upstream = spawn_router(Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::BAD_GATEWAY }
+    }))
+    .await;
+    let image_url = format!("{upstream}/not-an-image");
+    let mut config = test_config(upstream);
+    config.providers[0].selected_models = vec!["DeepSeek-V4-Flash".to_owned()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let url = format!("{gateway}/v1/messages/count_tokens");
+    let post_count = |body: &Value| {
+        client
+            .post(&url)
+            .header("x-api-key", "gateway-key")
+            .json(body)
+    };
+    let mut body = json!({
+        "model":"DeepSeek-V4-Flash-custom",
+        "messages":[{"role":"user","content":"abcd"}]
+    });
+    let response = post_count(&body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-codex-mixin-token-count"], "estimated");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"input_tokens":5})
+    );
+
+    body["system"] = json!([{"type":"text","text":"\u{7b80}\u{77ed}\u{56de}\u{7b54}"}]);
+    body["tools"] = json!([{"name":"read","input_schema":{"type":"object"}}]);
+    let with_tools = post_count(&body)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let baseline = with_tools["input_tokens"].as_u64().unwrap();
+    assert!(baseline > 8, "{with_tools}");
+    let image = png_data_url(256, 256);
+    let (_, data) = image.split_once(',').unwrap();
+    body["messages"] = json!([
+        {"role":"user","content":"abcd"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[
+            {"type":"text","text":"result"},
+            {"type":"tool_reference","tool_name":"read"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}
+        ]}]}
+    ]);
+    let with_image = post_count(&body)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let image_budget = with_image["input_tokens"].as_u64().unwrap() - baseline;
+    assert!((1296..1400).contains(&image_budget), "{with_image}");
+    body["max_tokens"] = json!(9999);
+    body["metadata"] = json!({"user_id":"ignored-user-metadata"});
+    body["messages"][2]["content"][0]["content"][2]["source"] =
+        json!({"type":"url","url":image_url});
+    assert_eq!(
+        post_count(&body)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        with_image
+    );
+
+    for model in ["Kimi-K2.7-Code-custom", "unknown-custom"] {
+        body["model"] = json!(model);
+        assert_eq!(
+            post_count(&body).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    body["model"] = json!("DeepSeek-V4-Flash-custom");
+    for messages in [
+        json!([]),
+        json!([{"role":"user","content":true}]),
+        json!([{"role":"user","content":[{"type":"image","source":{}}]}]),
+    ] {
+        body["messages"] = messages;
+        assert_eq!(
+            post_count(&body).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
