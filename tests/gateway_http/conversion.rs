@@ -1315,6 +1315,66 @@ async fn claude_desktop_hides_official_models_without_oauth_tokens() {
 }
 
 #[tokio::test]
+async fn messages_array_tools_keep_unconstrained_items_on_gemini() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let mut config = test_config(upstream);
+    let provider = &mut config.providers[0];
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"gemini-2.5-pro-custom","max_tokens":1024,"stream":true,
+            "messages":[{"role":"user","content":"preview the batch"}],
+            "tools":[{"name":"preview","input_schema":{
+                "type":"object","required":["batch"],"properties":{
+                    "batch":{"type":"array","description":"Mixed values"},
+                    "items":{"type":"array","items":true},
+                    "matrix":{"type":"array","items":{"type":["array","null"]}},
+                    "labels":{"type":"array","items":{"type":"string"}},
+                    "title":{"type":"string"}
+                }
+            }}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("event: message_stop")
+    );
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let declaration = &sent[0]["tools"][0]["functionDeclarations"][0];
+    assert_eq!(declaration["name"], "preview");
+    let schema = &declaration["parameters"];
+    assert_eq!(schema["required"], json!(["batch"]));
+    let fields = &schema["properties"];
+    assert_eq!(
+        fields["batch"],
+        json!({"type":"array","description":"Mixed values","items":{}})
+    );
+    assert_eq!(fields["items"]["items"], json!({}));
+    assert_eq!(
+        fields["matrix"]["items"],
+        json!({"type":"array","nullable":true,"items":{}})
+    );
+    assert_eq!(fields["labels"]["items"], json!({"type":"string"}));
+    assert_eq!(fields["title"], json!({"type":"string"}));
+}
+
+#[tokio::test]
 async fn converts_anthropic_messages_for_openai_chat_models() {
     let (upstream_url, requests) = spawn_mock_openai_chat().await;
     let mut config = test_config(upstream_url);
