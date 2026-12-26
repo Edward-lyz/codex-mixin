@@ -14,7 +14,7 @@ pub(crate) fn message_request_to_responses(
     request: &MessageRequest,
     downstream_model: &str,
 ) -> Result<Value, GatewayError> {
-    message_request_to_responses_inner(request, downstream_model, false)
+    message_request_to_responses_inner(request, downstream_model, None)
 }
 
 pub(crate) fn native_message_request_to_responses(
@@ -22,13 +22,19 @@ pub(crate) fn native_message_request_to_responses(
     raw: &Value,
     downstream_model: &str,
 ) -> Result<Value, GatewayError> {
-    let mut request = request.clone();
-    request.tools.clear();
-    request.tool_choice = None;
-    let mut body = message_request_to_responses_inner(&request, downstream_model, true)?;
-    let mut input = Vec::new();
+    let native_names = request
+        .tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<HashSet<_>>();
+    // Project each result once, alongside the native block it came from.
     let mut single = request.clone();
+    single.tools.clear();
+    single.tool_choice = None;
     single.messages.clear();
+    let mut body =
+        message_request_to_responses_inner(&single, downstream_model, Some(&native_names))?;
+    let mut input = Vec::new();
     single.system = None;
     for (message_index, message) in request.messages.iter().enumerate() {
         let raw_content = raw.pointer(&format!("/messages/{message_index}/content"));
@@ -37,7 +43,8 @@ pub(crate) fn native_message_request_to_responses(
                 role: message.role.clone(),
                 content: vec![block.clone()],
             }];
-            let converted = message_request_to_responses_inner(&single, downstream_model, true)?;
+            let converted =
+                message_request_to_responses_inner(&single, downstream_model, Some(&native_names))?;
             let raw_block = match raw_content {
                 Some(Value::Array(blocks)) => blocks.get(block_index).cloned(),
                 Some(Value::String(text)) => Some(json!({"type":"text","text":text})),
@@ -58,8 +65,9 @@ pub(crate) fn native_message_request_to_responses(
 fn message_request_to_responses_inner(
     request: &MessageRequest,
     downstream_model: &str,
-    preserve_thinking: bool,
+    native_names: Option<&HashSet<&str>>,
 ) -> Result<Value, GatewayError> {
+    let preserve_thinking = native_names.is_some();
     let mut input = Vec::new();
     for message in &request.messages {
         let mut parts = Vec::new();
@@ -122,7 +130,7 @@ fn message_request_to_responses_inner(
                     input.push(json!({
                         "type":"function_call_output",
                         "call_id":tool_use_id,
-                        "output":anthropic_tool_output(content)?
+                        "output":anthropic_tool_output(content, native_names)?
                     }));
                 }
                 // Provider-native reasoning state is opaque to a different protocol.
@@ -260,9 +268,24 @@ fn anthropic_image_url(source: &Value) -> Result<String, GatewayError> {
     }
 }
 
-fn anthropic_tool_output(content: &Value) -> Result<Value, GatewayError> {
+fn anthropic_tool_output(
+    content: &Value,
+    native_names: Option<&HashSet<&str>>,
+) -> Result<Value, GatewayError> {
     match content {
         Value::String(text) => Ok(Value::String(text.clone())),
+        // Historical inline images discard the block's content sidecar.
+        // A reference in that same result could not be restored safely.
+        Value::Array(blocks)
+            if native_names.is_some()
+                && blocks.iter().any(|block| block["type"] == "tool_reference")
+                && blocks.iter().any(|block| block["type"] == "image") =>
+        {
+            Err(GatewayError::BadRequest(
+                "cannot preserve tool references and images in the same contextual tool result"
+                    .into(),
+            ))
+        }
         Value::Array(blocks) => blocks
             .iter()
             .map(|block| match block.get("type").and_then(Value::as_str) {
@@ -277,6 +300,22 @@ fn anthropic_tool_output(content: &Value) -> Result<Value, GatewayError> {
                     "type":"input_image",
                     "image_url":anthropic_image_url(&block["source"])?
                 })),
+                Some("tool_reference") if native_names.is_some() => {
+                    let name = block["tool_name"]
+                        .as_str()
+                        .filter(|name| {
+                            !name.trim().is_empty()
+                                && native_names.is_some_and(|names| names.contains(name))
+                        })
+                        .ok_or_else(|| {
+                            GatewayError::BadRequest(
+                                "tool_reference requires a declared tool_name".into(),
+                            )
+                        })?;
+                    // The native sidecar keeps the typed reference. The context
+                    // loop sees its name without granting a new tool declaration.
+                    Ok(json!({"type":"input_text","text":name}))
+                }
                 Some(other) => Err(GatewayError::BadRequest(format!(
                     "unsupported Anthropic tool result type: {other}"
                 ))),

@@ -87,6 +87,7 @@ pub(crate) fn native_messages_body(
                     .and_then(Value::as_array_mut)
                     .and_then(|blocks| (blocks.len() == 1).then(|| &mut blocks[0]))
             {
+                restore_native_tool_references(block, raw);
                 restore_native_block_fields(block, raw);
             }
             if let Some(last) = messages.last_mut()
@@ -127,6 +128,33 @@ pub(crate) fn native_messages_body(
     }
     result["messages"] = Value::Array(messages);
     Ok(result)
+}
+
+// Only the native Messages sidecar can identify a reference. Never interpret
+// ordinary tool text (even a tool's exact name) as a request to load a tool.
+fn restore_native_tool_references(block: &mut Value, raw: &Value) {
+    if block["type"] != "tool_result"
+        || raw["type"] != "tool_result"
+        || block["tool_use_id"] != raw["tool_use_id"]
+    {
+        return;
+    }
+    let (Some(parts), Some(original)) = (
+        block.get_mut("content").and_then(Value::as_array_mut),
+        raw["content"].as_array(),
+    ) else {
+        return;
+    };
+    if parts.len() == original.len() {
+        for (part, source) in parts.iter_mut().zip(original) {
+            if source["type"] == "tool_reference"
+                && part["type"] == "text"
+                && part["text"] == source["tool_name"]
+            {
+                *part = source.clone();
+            }
+        }
+    }
 }
 
 fn restore_native_block_fields(converted: &mut Value, original: &Value) {
