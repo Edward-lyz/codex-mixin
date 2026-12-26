@@ -1721,6 +1721,18 @@ settings.version:
 usage.cache_hit:
   en: "Cache hit"
   zh-CN: "缓存命中"
+usage.cache_missing_counts:
+  en: "The gateway did not report enough sample counts to combine these rows. Total input can include requests without cache data."
+  zh-CN: "网关未提供计算合计命中率所需的样本数。总输入量可能包含未上报缓存数据的请求。"
+usage.cache_no_sample:
+  en: "No input tokens with cache data in this period. A measured miss would show 0%."
+  zh-CN: "本期没有可统计的缓存样本。如果有样本且全部未命中，会显示 0%。"
+usage.cache_reported:
+  en: "The gateway reported this rate for one row without a sample size. Historical rates are estimates."
+  zh-CN: "此比例来自网关上报的单条记录，缺少样本数。历史命中率为估算值。"
+usage.cache_sample:
+  en: "%{hits} of %{total} input tokens with cache data were hits. Cache writes count as misses. Older gateways could count missing reports as misses. For a measured rate, use UTC days starting after the update."
+  zh-CN: "上报缓存数据的 %{total} 个输入 Token 中，%{hits} 个命中。写入计作未命中。旧版网关可能把未上报的请求计作未命中，核对时请选取网关升级后开始的 UTC 日期。"
 usage.change:
   en: "%{arrow} %{percent}% vs previous"
   zh-CN: "%{arrow} %{percent}% 较上期"
