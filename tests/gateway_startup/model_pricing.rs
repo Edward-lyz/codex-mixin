@@ -19,27 +19,45 @@ fn catalog() -> Value {
     });
     json!({
         "forge":{"models":{
-            "launch":release,
+            "edition":release,
             "legacy":release,
             "regular":{"canonical_model_id":"forge/listed","cost":{"input":2,"output":9}},
             "listed":{"cost":{"input":0,"output":0}},
+            "own":{"canonical_model_id":"forge/own","cost":{"input":0,"output":0}},
             "promo":{"canonical_model_id":"forge/promo-target","cost":{"input":0,"output":0}},
-            "basic":{"canonical_model_id":"forge/shared","cost":{"input":1,"output":2}},
+            "launch":{"canonical_model_id":"forge/shared","cost":{"input":1,"output":2}},
+            "basic":{"canonical_model_id":"forge/contested","cost":{"input":1,"output":2}},
+            "read":{"canonical_model_id":"forge/read-only","cost":{"input":0,"output":0,"cache_read":0.25}},
+            "write":{"canonical_model_id":"forge/write-only","cost":{"input":0,"output":0,"cache_write":6}},
+            "long":{"canonical_model_id":"forge/long-only","cost":{
+                "input":0,"output":0,"tiers":[{"tier":{"type":"context","size":100},"output":9}]
+            }},
+            "alternate":{"canonical_model_id":"forge/exact","cost":{"input":2,"output":9}},
             "first":{"canonical_model_id":"forge/ambiguous","cost":{"input":2,"output":9,"cache_write":6}},
             "second":{"canonical_model_id":"forge/ambiguous","cost":{"input":2,"output":9,"cache_write":8}}
         }},
         "relay":{"models":{
             "fast":{"canonical_model_id":"forge/series-3.1-lite","cost":{"input":8,"output":16}},
             "deal":{"canonical_model_id":"forge/relay-only","cost":{"input":1,"output":3}},
-            "premium":{"canonical_model_id":"relay/shared","cost":{"input":5,"output":8}}
+            "shared":{"canonical_model_id":"relay/shared","cost":{"input":5,"output":8}},
+            "own":{"canonical_model_id":"relay/own","cost":{"input":5,"output":8}},
+            "ambiguous":{"canonical_model_id":"relay/ambiguous","cost":{"input":5,"output":8}},
+            "forge/exact":{"cost":{"input":0,"output":0}},
+            "premium":{"canonical_model_id":"relay/contested","cost":{"input":5,"output":8}}
         }}
     })
 }
 
 async fn messages(Json(request): Json<Value>) -> impl axum::response::IntoResponse {
+    // A different model reported on the reply must not replace a known
+    // request price, including a maker's explicit zero.
+    let model = match request["model"].as_str().unwrap() {
+        "forge/shared" | "forge/listed" => "relay/shared",
+        requested => requested,
+    };
     let events = [
         json!({"type":"message_start","message":{
-            "id":"msg_fixture","type":"message","role":"assistant","model":request["model"],
+            "id":"msg_fixture","type":"message","role":"assistant","model":model,
             "content":[],"stop_reason":null,
             "usage":{"input_tokens":50,"cache_read_input_tokens":60,"cache_creation_input_tokens":10}
         }}),
@@ -71,13 +89,24 @@ async fn canonical_model_estimates_use_only_an_unambiguous_maker_price() {
         ("relay/series-3.1-lite", None),
         ("series-3.1-lite-20261201", None),
         ("listed", Some(0)),
+        ("forge/listed", Some(0)),
+        ("forge/exact", Some(0)),
+        ("forge/own", Some(0)),
+        ("relay/own", Some(640)),
         ("promo-target", None),
-        // The two makers use the same bare name. Each qualified estimate
-        // still uses that maker's input rate for its unlisted cache rates.
-        ("shared", None),
+        ("forge/read-only", Some(15)),
+        ("write-only", Some(60)),
+        ("forge/long-only", Some(45)),
+        // Relay lists the bare id directly. Forge only lists an alias.
+        ("shared", Some(640)),
         ("forge/shared", Some(130)),
         ("relay/shared", Some(640)),
-        ("ambiguous", None),
+        ("ambiguous", Some(640)),
+        ("forge/ambiguous", None),
+        // With only aliases, a shared bare id requires agreement.
+        ("contested", None),
+        ("forge/contested", Some(130)),
+        ("relay/contested", Some(640)),
         ("relay-only", None),
     ];
     let directory = tempfile::tempdir().unwrap();

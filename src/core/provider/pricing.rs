@@ -3,9 +3,9 @@
 //! Prices come from the models.dev catalog the metadata resolver already
 //! caches; the snapshot bundled at build time answers until that cache can be
 //! read.
-//! Listed ids and their existing spelling variants take precedence. When a
-//! maker lists a release under a different name, its canonical id can also
-//! supply an unambiguous price.
+//! A maker's canonical id can supply an unambiguous price for a release
+//! listed under a different name. Resolve names within the requested
+//! namespace before considering a bare id shared across vendors.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -67,6 +67,10 @@ pub(crate) struct ModelPrice {
 }
 
 impl ModelPrice {
+    fn has_charge(&self) -> bool {
+        self.base.has_charge() || self.tiers.iter().any(|(_, rates)| rates.has_charge())
+    }
+
     /// USD for one request. `input` excludes cache reads and writes, as the
     /// usage counters record it; an unlisted cache rate bills at input.
     pub(crate) fn cost_usd(
@@ -100,6 +104,13 @@ impl ModelPrice {
 }
 
 impl Rates {
+    fn has_charge(&self) -> bool {
+        self.input > 0.0
+            || self.output > 0.0
+            || self.cache_read.is_some_and(|rate| rate > 0.0)
+            || self.cache_write.is_some_and(|rate| rate > 0.0)
+    }
+
     fn cost_usd(&self, input: u64, cache_read: u64, cache_write: u64, output: u64) -> f64 {
         let rates = self;
         (input as f64 * rates.input
@@ -121,9 +132,9 @@ pub(crate) struct ModelPrices {
     /// Undated ids whose undated and dated listings all share one price.
     by_family: HashMap<Box<str>, Arc<ModelPrice>>,
     by_alias: HashMap<Box<str>, Arc<ModelPrice>>,
-    /// Exact canonical names, bare and maker-qualified. Keep these out of
-    /// family and alias generation so one inferred name never implies another.
-    by_canonical: HashMap<Box<str>, Arc<ModelPrice>>,
+    /// Exact canonical names, kept out of family and alias generation.
+    /// A known but unpriced name still reserves its maker's namespace.
+    by_canonical: HashMap<Box<str>, Option<Arc<ModelPrice>>>,
     /// Model vendors models.dev names in canonical ids ("openai", "anthropic").
     vendors: HashSet<Box<str>>,
     memo: Mutex<HashMap<Box<str>, Option<Arc<ModelPrice>>>>,
@@ -255,6 +266,22 @@ impl RawCost {
     }
 }
 
+/// Remember disagreements so a third listing cannot erase an earlier conflict.
+fn note_price(
+    prices: &mut HashMap<Box<str>, Option<Arc<ModelPrice>>>,
+    name: Box<str>,
+    price: &Arc<ModelPrice>,
+) {
+    prices
+        .entry(name)
+        .and_modify(|existing| {
+            if existing.as_ref().is_some_and(|existing| existing != price) {
+                *existing = None;
+            }
+        })
+        .or_insert_with(|| Some(Arc::clone(price)));
+}
+
 impl ModelPrices {
     /// The models.dev cache the metadata resolver keeps, else the bundled
     /// snapshot when that cache is absent or unreadable. Never fails: no
@@ -300,7 +327,7 @@ impl ModelPrices {
         type Listing<'a> = (&'a str, &'a str, Option<&'a str>, Arc<ModelPrice>);
         let mut bare = HashMap::<Box<str>, Vec<Listing>>::new();
         let mut qualified = HashMap::<Box<str>, Vec<Listing>>::new();
-        let mut canonical_names = Vec::new();
+        let mut by_canonical = HashMap::new();
         let mut vendors = HashSet::new();
         // Many listings repeat one rate card; keep a single allocation for it.
         let mut interned = HashMap::<PriceKey, Arc<ModelPrice>>::new();
@@ -325,14 +352,15 @@ impl ModelPrices {
                 if let Some((maker, name)) = canonical
                     && maker == provider_id.as_str()
                     && !maker.is_empty()
-                    && name != model_id.as_str()
                     && !name.contains('/')
                 {
                     let name = normalize(name);
-                    if !name.is_empty() && name != id {
-                        canonical_names
-                            .push((format!("{}/{name}", normalize(maker)), price.clone()));
-                        canonical_names.push((name, price.clone()));
+                    if !name.is_empty() {
+                        let full = format!("{}/{name}", normalize(maker));
+                        note_price(&mut by_canonical, full.into_boxed_str(), &price);
+                        if name != id {
+                            note_price(&mut by_canonical, name.into_boxed_str(), &price);
+                        }
                     }
                 }
                 let listing = (provider_id.as_str(), model_id.as_str(), vendor, price);
@@ -368,20 +396,30 @@ impl ModelPrices {
                 })
                 .collect::<HashMap<_, _>>()
         };
+        for (name, price) in &mut by_canonical {
+            // A maker's own direct listing (even zero) outranks its aliases.
+            // Resolve this before 'pick' discards the origin of bare prices.
+            let direct = name.split_once('/').and_then(|(maker, id)| {
+                bare.get(id)?
+                    .iter()
+                    .filter(|(provider, model, _, _)| {
+                        !model.contains('/') && normalize(provider) == maker
+                    })
+                    .min_by_key(|(_, model, _, _)| *model)
+                    .map(|(_, _, _, listed)| Arc::clone(listed))
+            });
+            // An entirely free alias only establishes that its own id is free.
+            if direct.is_some() || !price.as_deref().is_some_and(ModelPrice::has_charge) {
+                *price = direct;
+            }
+        }
         let by_id = pick(bare);
         let by_qualified = pick(qualified);
         // A name several listings share keeps a price only when they agree.
         let unambiguous = |names: &mut dyn Iterator<Item = (&str, &Arc<ModelPrice>)>| {
             let mut found = HashMap::<Box<str>, Option<Arc<ModelPrice>>>::new();
             for (name, price) in names {
-                found
-                    .entry(Box::<str>::from(name))
-                    .and_modify(|existing| {
-                        if existing.as_ref().is_some_and(|existing| existing != price) {
-                            *existing = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(Arc::clone(price)));
+                note_price(&mut found, name.into(), price);
             }
             found
                 .into_iter()
@@ -402,14 +440,6 @@ impl ModelPrices {
                 .filter(|alias| !by_id.contains_key(*alias))
                 .map(|alias| (alias, price))
         }));
-        let mut by_canonical = unambiguous(
-            &mut canonical_names
-                .iter()
-                .map(|(name, price)| (name.as_str(), price)),
-        );
-        // A free listing only establishes that its own id is free. Include
-        // it in the agreement check before excluding it as a fallback.
-        by_canonical.retain(|_, price| price.base.input > 0.0 || price.base.output > 0.0);
         Ok(Self {
             by_id,
             by_qualified,
@@ -430,21 +460,23 @@ impl ModelPrices {
         }
         let id = normalize(model);
         let undated = strip_date_suffix(&id);
-        // A namespaced id that no listing names prices like its bare model
-        // only when the namespace is the model's vendor ("openai/gpt-4o"); a
-        // relay namespace can resell the model at any price.
+        let qualified = model.contains('/').then(|| normalize_qualified(model));
+        let canonical = self.by_canonical.get(qualified.as_deref().unwrap_or(&id));
+        // Once a maker claims this exact name, a different vendor's bare
+        // price must never fill it, even when the maker's aliases disagree.
         let bare = match model.rsplit_once('/') {
-            Some((namespace, _)) => self.vendors.contains(normalize(namespace).as_str()),
+            Some((namespace, _)) => {
+                canonical.is_none() && self.vendors.contains(normalize(namespace).as_str())
+            }
             None => true,
         };
-        let qualified = model.contains('/').then(|| normalize_qualified(model));
         let found = qualified
             .as_deref()
             .and_then(|name| self.by_qualified.get(name))
             .or_else(|| bare.then(|| self.by_id.get(id.as_str())).flatten())
             .or_else(|| bare.then(|| self.by_family.get(undated)).flatten())
             .or_else(|| bare.then(|| self.by_alias.get(undated)).flatten())
-            .or_else(|| self.by_canonical.get(qualified.as_deref().unwrap_or(&id)))
+            .or_else(|| canonical.and_then(Option::as_ref))
             .cloned();
         if memo.len() >= PRICE_MEMO_CAP {
             memo.clear();
