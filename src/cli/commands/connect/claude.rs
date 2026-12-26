@@ -17,9 +17,11 @@ pub(in crate::cli) const MANAGED_CLAUDE_MARKER: &str = codex_mixin::clients::cla
 const MANAGED_CLAUDE_HOOK_MARKER: &str = " report-hook --event ";
 const CLAUDE_EXTENDED_CONTEXT_WINDOW: u64 = 1_000_000;
 
-pub(in crate::cli) fn default_claude_settings_path() -> PathBuf {
-    codex_mixin::platform::home_dir()
-        .join(".claude")
+fn default_claude_settings_path() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| codex_mixin::platform::home_dir().join(".claude"))
         .join("settings.json")
 }
 
