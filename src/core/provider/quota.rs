@@ -365,11 +365,27 @@ pub(super) async fn read_quota_response(
 /// `/dashboard/billing/subscription` and `/api/status` metadata.
 /// The main usage response body is read inside its own future so slow optional
 /// metadata calls never expire or stall the primary response.
+///
+/// Scalar endpoints return their summary and original JSON. OpenCode Go has
+/// independent plan windows and no single amount. Its amounts stay unknown
+/// and the payload is the array of normalized quota rows for the CLI.
 pub async fn fetch_provider_quota_usage(
     provider: &ProviderRuntime,
     url: &reqwest::Url,
     timeout: Option<Duration>,
 ) -> anyhow::Result<(QuotaUsageSummary, serde_json::Value)> {
+    if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo {
+        let rows = super::opencode_go::fetch_windows(provider, url, timeout).await?;
+        let summary = QuotaUsageSummary {
+            used: None,
+            limit: None,
+            remaining: None,
+            currency: None,
+            raw_unit: true,
+            scale: None,
+        };
+        return Ok((summary, serde_json::Value::Array(rows)));
+    }
     fetch_provider_quota_usage_with_parser(provider, url, provider.quota_parser(), timeout).await
 }
 

@@ -37,6 +37,12 @@ fn interface_exposes_provider_catalog() {
         assert!(entry["quota_username_required"].is_boolean());
         assert!(entry["quota_credentials_required"].is_boolean());
     }
+    let go = presets
+        .iter()
+        .find(|entry| entry["id"] == "opencode-go")
+        .unwrap();
+    assert_eq!(go["api_key_required"], true);
+    assert_eq!(go["quota_credentials_required"], false);
     let agy = presets.iter().find(|entry| entry["id"] == "agy").unwrap();
     assert_eq!(agy["auth_mode"], "local_oauth");
     assert_eq!(agy["api_key_required"], false);

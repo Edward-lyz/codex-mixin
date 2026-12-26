@@ -534,7 +534,7 @@ static SPECS: [ProviderSpec; 13] = [
         preset: ProviderPreset::OpenCodeGo,
         auth_mode: AuthMode::ApiKey,
         credential_url: Some("https://opencode.ai/go"),
-        quota_login: QuotaLogin::Credentials,
+        quota_login: QuotaLogin::None,
         id: OPEN_CODE_GO_PRESET_ID,
         display_name: "OpenCode Go",
         description: "OpenCode Go subscription models",

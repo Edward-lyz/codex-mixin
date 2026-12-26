@@ -136,8 +136,22 @@ impl ConnectionView {
             ),
             key: input(String::new(), keep.clone(), true, cx),
             quota_username: input(text(&saved.quota_username), "".into(), false, cx),
-            workspace: input(text(&saved.quota_workspace_id), "".into(), false, cx),
-            cookie: input(String::new(), keep.clone(), true, cx),
+            workspace: input(
+                text(&saved.quota_workspace_id),
+                t!("connection.optional").into(),
+                false,
+                cx,
+            ),
+            cookie: input(
+                String::new(),
+                if saved.quota_workspace_id.is_some() {
+                    keep.clone()
+                } else {
+                    t!("connection.optional").into()
+                },
+                true,
+                cx,
+            ),
             aws_access: input(String::new(), keep.clone(), true, cx),
             aws_secret: input(String::new(), keep.clone(), true, cx),
             aws_session: input(String::new(), t!("connection.optional").into(), true, cx),
@@ -227,6 +241,15 @@ impl ConnectionView {
         state.read(cx).value().trim().to_owned()
     }
 
+    fn ready_to_add(&self, cx: &App) -> bool {
+        if self.preset == "opencode-go" {
+            // The CLI supplies the preset name if the user leaves it blank.
+            !self.inputs.key.read(cx).value().trim().is_empty()
+        } else {
+            !Self::value(&self.inputs.name, cx).is_empty()
+        }
+    }
+
     /// Builds the `provider add|update` command, or `None` while the preset
     /// catalog is still loading.
     fn save_change(&self, cx: &App) -> Option<Change> {
@@ -255,7 +278,7 @@ impl ConnectionView {
         ];
         let mut secrets = Vec::new();
         if creating {
-            if Self::value(&self.inputs.name, cx).is_empty() {
+            if !self.ready_to_add(cx) {
                 return None;
             }
             args.extend(["--preset".to_owned(), preset.id.clone()]);
@@ -280,16 +303,13 @@ impl ConnectionView {
             }
         }
         // An emptied optional field clears the saved value.
-        if let Some(saved) = &self.provider {
-            if saved.website_url.is_some() && Self::value(&self.inputs.website, cx).is_empty() {
-                args.extend(["--website-url".to_owned(), String::new()]);
-            }
-            if saved.quota_workspace_id.is_some()
-                && preset.quota_credentials_required
-                && Self::value(&self.inputs.workspace, cx).is_empty()
-            {
-                args.push("--clear-quota-workspace-id".to_owned());
-            }
+        if self
+            .provider
+            .as_ref()
+            .is_some_and(|saved| saved.website_url.is_some())
+            && Self::value(&self.inputs.website, cx).is_empty()
+        {
+            args.extend(["--website-url".to_owned(), String::new()]);
         }
         if preset.custom_endpoint {
             if let Some(protocol) = &self.protocol {
@@ -356,17 +376,29 @@ impl ConnectionView {
             args.extend(["--baidu-auth-bridge".to_owned(), self.bridge.clone()]);
             args.extend(["--baidu-code-report".to_owned(), self.report.to_string()]);
         }
-        if preset.quota_credentials_required {
+        if preset.quota_credentials_required || preset.id == "opencode-go" {
             let workspace = Self::value(&self.inputs.workspace, cx);
-            if !workspace.is_empty() {
-                args.extend(["--quota-workspace-id".to_owned(), workspace]);
+            if workspace.is_empty()
+                && self
+                    .provider
+                    .as_ref()
+                    .is_some_and(|saved| saved.quota_workspace_id.is_some())
+            {
+                args.extend([
+                    "--clear-quota-workspace-id".to_owned(),
+                    "--clear-quota-auth-cookie".to_owned(),
+                ]);
+            } else {
+                if !workspace.is_empty() {
+                    args.extend(["--quota-workspace-id".to_owned(), workspace]);
+                }
+                secret(
+                    "--quota-auth-cookie",
+                    "CM_QUOTA_COOKIE",
+                    &self.inputs.cookie,
+                    &mut args,
+                );
             }
-            secret(
-                "--quota-auth-cookie",
-                "CM_QUOTA_COOKIE",
-                &self.inputs.cookie,
-                &mut args,
-            );
         }
         let label = if creating {
             t!("connection.add_label")
@@ -768,10 +800,25 @@ impl ConnectionView {
                     ),
                 )
             })
-            .when(preset.quota_credentials_required, |form| {
-                form.child(field("OpenCode Go workspace ID", &self.inputs.workspace))
+            .when(
+                preset.quota_credentials_required || (advanced && preset.id == "opencode-go"),
+                |form| {
+                    let hint = if self
+                        .provider
+                        .as_ref()
+                        .is_some_and(|saved| saved.quota_workspace_id.is_some())
+                    {
+                        tr!("connection.go_clear_billing")
+                    } else {
+                        tr!("connection.go_billing")
+                    };
+                    form.child(
+                        field(t!("connection.go_workspace"), &self.inputs.workspace)
+                            .description(hint),
+                    )
                     .child(field(t!("connection.cookie"), &self.inputs.cookie))
-            })
+                },
+            )
     }
 
     fn render_cache_warmup(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1312,7 +1359,7 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
         let save_view = view.clone();
         let in_flight = submitting.load(Ordering::Acquire);
         let ready = view.read(cx).preset_definition(cx).is_some()
-            && !ConnectionView::value(&view.read(cx).inputs.name, cx).is_empty()
+            && view.read(cx).ready_to_add(cx)
             && !is_busy(cx)
             && !in_flight;
         let close_open = dialog_open.clone();
