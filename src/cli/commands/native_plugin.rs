@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
+use codex_mixin::application::error::OperationError;
 use codex_mixin::application::native_plugins;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -75,7 +76,9 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Validate a local manifest without executing plugin code, downloading or changing state.
+    /// Check a local manifest's API and required capabilities against this host.
+    ///
+    /// Reads only mixin-plugin.json in the package directory. No download, execution or grants.
     Validate {
         path: std::path::PathBuf,
         #[arg(long)]
@@ -412,7 +415,7 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             )
             .await
         }
-        NativePluginCommand::Validate { path, json } => validate_plugin(&path, json),
+        NativePluginCommand::Validate { path, json } => validate_plugin(path, json).await,
         NativePluginCommand::Install {
             approval,
             allow_legacy_downgrade,
@@ -615,8 +618,10 @@ async fn remove_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
     }
 }
 
-fn validate_plugin(path: &std::path::Path, json: bool) -> anyhow::Result<()> {
-    let m = codex_mixin::plugin_host::load_manifest(path)?;
+async fn validate_plugin(path: std::path::PathBuf, json: bool) -> anyhow::Result<()> {
+    let m = tokio::task::spawn_blocking(move || codex_mixin::plugin_host::load_manifest(&path))
+        .await?
+        .map_err(|source| OperationError::BeforeCommit { source })?;
     if json {
         print_json(
             &serde_json::json!({"id":m.id,"manifest_schema":m.schema_version,"plugin_api":m.plugin_api,"requires":m.requires,"optional":m.optional,"permissions":m.permissions,"executed":false}),

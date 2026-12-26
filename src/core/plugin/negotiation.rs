@@ -655,26 +655,30 @@ fn validate_gateway_modifiers(grants: &BTreeSet<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn offer(
-    m: &PluginManifest,
-    grants: &[String],
-    origins: &[String],
-    auth_origins: &[String],
-    credential_grants: &[String],
-) -> anyhow::Result<Activation> {
+fn select_api(m: &PluginManifest) -> anyhow::Result<Api> {
     let api = m.plugin_api.as_ref().context("v2 requires plugin_api")?;
-    let minor = SUPPORTED_APIS
+    SUPPORTED_APIS
         .iter()
-        .filter(|supported| supported.major == api.major)
-        .map(|supported| supported.minor)
-        .filter(|minor| (api.min_minor..=api.max_minor).contains(minor))
-        .max()
-        .context("unsupported_version: no common plugin API")?;
-    let negotiated = Api {
-        major: api.major,
-        minor,
-    };
-    let supported = |cap: &str| {
+        .filter(|candidate| {
+            candidate.major == api.major
+                && (api.min_minor..=api.max_minor).contains(&candidate.minor)
+        })
+        .max_by_key(|candidate| candidate.minor)
+        .copied()
+        .with_context(|| {
+            let supported = SUPPORTED_APIS.iter()
+                .map(|v| format!("{}.{}", v.major, v.minor))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "unsupported_version: no common plugin API. Manifest requires {}.{} through {}.{}. This host supports {supported}. Choose a compatible plugin or host version.",
+                api.major, api.min_minor, api.major, api.max_minor
+            )
+        })
+}
+
+impl Api {
+    pub(crate) fn supports(self, m: &PluginManifest, cap: &str) -> bool {
         SUPPORTED.contains(&cap)
             && match cap {
                 "auth.browser@1" | "auth.refresh@1" => {
@@ -683,7 +687,7 @@ pub fn offer(
                 }
                 "agent.patches@1" => m.capabilities.agent.is_some(),
                 "privacy.detect@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.permissions.read_body
                         && !m.permissions.mutate_body
@@ -695,18 +699,18 @@ pub fn offer(
                         })
                 }
                 "agent.own@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.agent.is_some()
                 }
                 "agent.base@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.agent.is_some()
                         && m.requires.iter().any(|c| c == "agent.patches@1")
                 }
                 "auth.interactive@1" | "auth.import@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                         && m.permissions.secrets == SecretAccess::OwnNamespace
@@ -723,18 +727,18 @@ pub fn offer(
                 | "host.toast@1"
                 | "host.credentials.status@1"
                 | "host.read.usage_summary@1" => {
-                    negotiated.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                    self.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
                 }
                 "host.models.load@1"
                 | "host.models.tag@1"
                 | "host.usage.report@1"
                 | "host.reports.accounts@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                 }
                 "host.auth.lock@1" | "host.auth.set@1" | "host.auth.remove@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                 }
@@ -768,12 +772,12 @@ pub fn offer(
                             .contains(&super::HookStage::OnTurnFinished)
                 }
                 "host.read.providers_list@1" | "host.read.usage_day@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && (m.ui.page.is_some() || !m.ui.panels.is_empty())
                         && m.requires.iter().any(|c| c == "ui.page@1")
                 }
                 "gateway.on_finish@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.permissions.read_body
                 }
@@ -783,13 +787,13 @@ pub fn offer(
                 | "gateway.on_response@1"
                 | "gateway.on_begin@1"
                 | "gateway.on_provider@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.permissions.read_body
                         && m.permissions.mutate_body
                 }
                 "auth.checkin@1" | "auth.calls@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                         && m.permissions.secrets == SecretAccess::OwnNamespace
@@ -798,19 +802,19 @@ pub fn offer(
                             .contains_key(cap.trim_end_matches("@1"))
                 }
                 "auth.vendor_cli@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                 }
                 "auth.actions@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
                         && m.permissions.secrets == SecretAccess::OwnNamespace
                         && m.permissions.credentials.contains_key("auth.action")
                 }
                 "gateway.on_request@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities
                             .hooks
@@ -819,7 +823,7 @@ pub fn offer(
                         && m.permissions.mutate_body
                 }
                 c if !c.starts_with("ui.") && direct_callbacks().any(|(_, grant)| grant == c) => {
-                    negotiated.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
+                    self.minor >= 1 && m.runtime.kind == PluginRuntimeKind::NodeStdio
                 }
                 "provider.selected_credential@1" => m
                     .capabilities
@@ -827,7 +831,7 @@ pub fn offer(
                     .as_ref()
                     .is_some_and(|p| p.credential_purpose.is_some()),
                 "provider.account_pool@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities
                             .provider
@@ -839,7 +843,7 @@ pub fn offer(
                             .contains_key("provider.account_pool")
                 }
                 "provider.fetch@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities
                             .provider
@@ -850,18 +854,16 @@ pub fn offer(
                 }
                 "provider.http@1" | "provider.wire_policy@1" => m.capabilities.provider.is_some(),
                 "ui.action@1" => m.runtime.kind == PluginRuntimeKind::NodeStdio,
-                "ui.page@1" => {
-                    negotiated.minor >= 1 && (m.ui.page.is_some() || !m.ui.panels.is_empty())
-                }
+                "ui.page@1" => self.minor >= 1 && (m.ui.page.is_some() || !m.ui.panels.is_empty()),
                 "ui.page.replace@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.ui
                             .page
                             .as_ref()
                             .is_some_and(|page| page.replaces.is_some())
                 }
                 "ui.page.service@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.ui
                             .page
@@ -869,13 +871,53 @@ pub fn offer(
                             .is_some_and(|page| page.service.is_some())
                 }
                 "ui.page.options@1" => {
-                    negotiated.minor >= 1
+                    self.minor >= 1
                         && (m.ui.page.is_some() || !m.ui.panels.is_empty())
                         && m.capabilities.provider.is_none()
                 }
                 _ => true,
             }
-    };
+    }
+}
+
+// Check what can run on this host without creating an activation or granting permissions.
+pub(crate) fn check_host_requirements(m: &PluginManifest) -> anyhow::Result<()> {
+    if m.schema_version != 2 {
+        return Ok(());
+    }
+    let api = select_api(m)?;
+    let mut unavailable = Vec::new();
+    for cap in &m.requires {
+        if api.supports(m, cap) {
+            continue;
+        }
+        let reason = if !SUPPORTED.contains(&cap.as_str()) {
+            "unknown to this host".to_owned()
+        } else if let Some(other) = SUPPORTED_APIS.iter().find(|v| v.supports(m, cap)) {
+            format!("available on API {}.{}", other.major, other.minor)
+        } else {
+            "check the declared runtime, capabilities and permissions".to_owned()
+        };
+        unavailable.push(format!("{cap} ({reason})"));
+    }
+    ensure!(
+        unavailable.is_empty(),
+        "missing_capability: {} unavailable for this manifest on plugin API {}.{}",
+        unavailable.join(", "),
+        api.major,
+        api.minor
+    );
+    Ok(())
+}
+
+pub fn offer(
+    m: &PluginManifest,
+    grants: &[String],
+    origins: &[String],
+    auth_origins: &[String],
+    credential_grants: &[String],
+) -> anyhow::Result<Activation> {
+    let negotiated = select_api(m)?;
     let mut offered: BTreeSet<_> = BTreeSet::new();
     for cap in grants {
         // Provider settings are changed through host config, which refreshes
@@ -888,7 +930,7 @@ pub fn offer(
             continue;
         }
         ensure!(
-            supported(cap) && m.requires.iter().chain(&m.optional).any(|c| c == cap),
+            negotiated.supports(m, cap) && m.requires.iter().chain(&m.optional).any(|c| c == cap),
             "undeclared or unsupported grant: {cap}"
         );
         offered.insert(cap.clone());
@@ -900,7 +942,7 @@ pub fn offer(
     );
     validate_gateway_modifiers(&offered)?;
     for cap in &m.requires {
-        ensure!(supported(cap), "missing_capability: {cap}");
+        ensure!(negotiated.supports(m, cap), "missing_capability: {cap}");
         ensure!(
             offered.contains(cap),
             "permission_denied: {cap} requires explicit --grant"

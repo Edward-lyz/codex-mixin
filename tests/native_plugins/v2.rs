@@ -55,6 +55,91 @@ for await(const line of readline.createInterface({input:process.stdin})) {
 }
 "#;
 #[tokio::test]
+async fn validate_checks_the_local_host_before_installing_or_running_a_plugin() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let validate = ["--json-errors", "plugin", "validate", path, "--json"];
+    let mut m = manifest("local-check");
+    // The entry need not exist yet. Only the manifest is available to this command.
+    for (api, required, details) in [
+        (
+            json!({"major":2,"min_minor":3,"max_minor":5}),
+            json!(["ui.view@1"]),
+            vec!["unsupported_version", "2.3", "2.5", "1.0", "1.1"],
+        ),
+        (
+            json!({"major":1,"min_minor":2,"max_minor":4}),
+            json!(["ui.view@1"]),
+            vec!["unsupported_version", "1.2", "1.4", "1.1"],
+        ),
+        (
+            json!({"major":1,"min_minor":1,"max_minor":1}),
+            json!(["gateway.on_begin@1"]),
+            vec!["missing_capability", "gateway.on_begin@1", "permissions"],
+        ),
+        (
+            json!({"major":1,"min_minor":0,"max_minor":0}),
+            json!(["host.log@1", "future.required@1"]),
+            vec![
+                "missing_capability",
+                "1.0",
+                "host.log@1",
+                "1.1",
+                "future.required@1",
+                "unknown",
+            ],
+        ),
+    ] {
+        m["plugin_api"] = api;
+        m["requires"] = required;
+        write(&dir, "mixin-plugin.json", &m);
+        let output = run_cli_output(root, &validate, &[]).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        let error = &envelope["error"];
+        assert_eq!(error["code"], "before_commit");
+        assert_eq!(error["committed"], false);
+        let message = error["message"].as_str().unwrap();
+        for detail in details {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+
+    // The newest common API supports host.log. Unknown optional capabilities stay optional.
+    m["plugin_api"] = json!({"major":1,"min_minor":0,"max_minor":4});
+    m["requires"] = json!(["host.log@1"]);
+    write(&dir, "mixin-plugin.json", &m);
+    let valid = run_cli_json(root, &validate, &[]).await;
+    assert_eq!(valid["executed"], false);
+    assert_eq!(valid["optional"], m["optional"]);
+    assert_eq!(valid["plugin_api"], m["plugin_api"]);
+
+    // A host capability still needs a matching runtime.
+    m["runtime"] = json!({"kind":"declarative"});
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(
+        root,
+        &["plugin", "validate", path],
+        "missing_capability: host.log@1",
+    )
+    .await;
+
+    m["schema_version"] = json!(1);
+    m["plugin_api"] = json!("ignored");
+    write(&dir, "mixin-plugin.json", &m);
+    let legacy = run_cli_json(root, &validate, &[]).await;
+    assert_eq!(legacy["manifest_schema"], 1);
+    assert!(legacy["plugin_api"].is_null());
+    assert_eq!(legacy["executed"], false);
+    assert!(!root.join("native-plugins/state.json").exists());
+}
+
+#[tokio::test]
 async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -62,6 +147,12 @@ async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     fs::create_dir(&dir).unwrap();
     let path = dir.to_str().unwrap();
     let mut m = manifest("neg-fixture");
+    m["optional"] = json!([
+        "unknown.future@1",
+        "ui.action@1",
+        "host.log@1",
+        "ui.target@1"
+    ]);
     write(&dir, "mixin-plugin.json", &m);
     fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
     let interface = run_cli_json(root, &["interface", "--json"], &[]).await;
@@ -134,6 +225,14 @@ async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     assert_eq!(
         status["plugins"][0]["unavailable_optional"]["ui.action@1"],
         "declined"
+    );
+    assert_eq!(
+        status["plugins"][0]["unavailable_optional"]["host.log@1"],
+        "unsupported"
+    );
+    assert_eq!(
+        status["plugins"][0]["unavailable_optional"]["ui.target@1"],
+        "not_granted"
     );
     write(&dir, "mixin-plugin.json", &manifest("neg-fixture"));
     fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
