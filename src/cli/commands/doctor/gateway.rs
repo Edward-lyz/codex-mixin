@@ -67,7 +67,9 @@ pub(super) async fn check_gateway_runtime() -> (DoctorCheck, Option<LiveGateway>
                 "http://{}/healthz",
                 codex_mixin::config::client_address(runtime.bind)
             );
+            // The runtime address belongs to this machine, even for a LAN bind.
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(2))
                 .build();
             let client = match client {
@@ -154,6 +156,7 @@ pub(super) async fn check_gateway_models(
         codex_mixin::config::client_address(bind)
     );
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
     {
