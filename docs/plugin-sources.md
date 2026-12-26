@@ -18,6 +18,8 @@ codex-mixin --no-tui plugin install 'npm:@example/mixin-plugin@1.2.3' --approve-
 
 从预览中复制 `plan_digest`，并按预览的权限补充所需 `--grant`、`--grant-origin`、`--grant-credential` 和 `--grant-scope`。审批同时绑定来源、包内容和已有安装修订。下载内容或审批范围改变时，需要重新预览。
 
+同一 ID 只能安装一份插件。换用其他目录、市场索引或下载地址时，如果来源不同或无法确认相同，直接安装会在替换前停止，保留原包、设置和启停状态。用 `plugin source ID --json` 查看现有来源，用 `plugin plan SOURCE --json` 核对候选包。确定要替换时，执行 `plugin install SOURCE --approve-plan PLAN_DIGEST` 并按计划单独授权。换源后保留启停选择，原设置和授权不会转给新来源。原安装含已保存的插件凭据时，审批也不能直接换源。
+
 npm 工件必须由同一注册表域返回，包名、精确版本、SHA-512 完整性和 Mixin 清单版本都需匹配。GitHub 使用完整的 40 位十六进制提交，下载地址采用 codeload 的固定提交归档。两种来源均拒绝 HTTP 重定向。宿主记录实际工件 SHA-256 和解包内容摘要。
 
 ## 查找已停用的缺包插件
