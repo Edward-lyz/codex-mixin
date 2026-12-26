@@ -428,53 +428,7 @@ pub(crate) fn convert_to_gemini(
         None
     };
 
-    // Read schemas from the active tool set, never from the sidecar. This
-    // preserves filtering and changes made by the request pipeline.
-    let mut json_schemas = std::collections::HashMap::new();
-    if let Some(names) =
-        body["__mixin_gemini_generation_config"][JSON_SCHEMA_FUNCTIONS]["names"].as_object()
-    {
-        for tool in active_tools.as_array().into_iter().flatten() {
-            if tool["type"] == "function"
-                && let Some(name) = tool["name"].as_str()
-                && names.contains_key(name)
-                && let Some(schema) = tool.get("parameters").filter(|s| s.is_object())
-            {
-                json_schemas.insert(sanitize_tool_name(name), schema);
-            }
-        }
-    }
-    let mut function_declarations = Vec::new();
-    for tool in tools_chat {
-        if let Some(function) = tool.get("function") {
-            let name = function.get("name").cloned().unwrap_or(json!(""));
-            let description = function.get("description").cloned().unwrap_or(json!(""));
-            if let Some(schema) = name.as_str().and_then(|s| json_schemas.get(s)) {
-                function_declarations.push(json!({
-                    "name":name, "description":description, "parametersJsonSchema":schema
-                }));
-                continue;
-            }
-            let mut parameters = function.get("parameters").cloned().unwrap_or(json!({
-                "type": "object",
-                "properties": {}
-            }));
-            sanitize_gemini_schema(&mut parameters);
-            function_declarations.push(json!({
-                "name": name,
-                "description": description,
-                "parameters": parameters,
-            }));
-        }
-    }
-    if function_declarations
-        .iter()
-        .any(|declaration| declaration["name"] == LOADED_TOOL_DISPATCHER)
-    {
-        return Err(GatewayError::BadRequest(format!(
-            "tool name {LOADED_TOOL_DISPATCHER} is reserved for Gemini tool search"
-        )));
-    }
+    let mut function_declarations = build_function_declarations(body, &active_tools, tools_chat)?;
     if dispatches_loaded_tools {
         function_declarations.push(loaded_tool_dispatcher_declaration());
         // Keep every name a search returned resolvable for the dispatcher
@@ -525,6 +479,61 @@ pub(crate) fn convert_to_gemini(
         request,
         tool_names,
     })
+}
+
+fn build_function_declarations(
+    body: &Value,
+    active_tools: &Value,
+    tools_chat: Vec<Value>,
+) -> Result<Vec<Value>, GatewayError> {
+    // Read schemas from the active tool set, never from the sidecar. This
+    // preserves filtering and changes made by the request pipeline.
+    let mut json_schemas = std::collections::HashMap::new();
+    if let Some(names) =
+        body["__mixin_gemini_generation_config"][JSON_SCHEMA_FUNCTIONS]["names"].as_object()
+    {
+        for tool in active_tools.as_array().into_iter().flatten() {
+            if tool["type"] == "function"
+                && let Some(name) = tool["name"].as_str()
+                && names.contains_key(name)
+                && let Some(schema) = tool.get("parameters").filter(|s| s.is_object())
+            {
+                json_schemas.insert(sanitize_tool_name(name), schema);
+            }
+        }
+    }
+    let mut function_declarations = Vec::new();
+    for tool in tools_chat {
+        if let Some(function) = tool.get("function") {
+            let name = function.get("name").cloned().unwrap_or(json!(""));
+            let description = function.get("description").cloned().unwrap_or(json!(""));
+            if let Some(schema) = name.as_str().and_then(|s| json_schemas.get(s)) {
+                function_declarations.push(json!({
+                    "name":name, "description":description, "parametersJsonSchema":schema
+                }));
+                continue;
+            }
+            let mut parameters = function.get("parameters").cloned().unwrap_or(json!({
+                "type": "object",
+                "properties": {}
+            }));
+            sanitize_gemini_schema(&mut parameters);
+            function_declarations.push(json!({
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }));
+        }
+    }
+    if function_declarations
+        .iter()
+        .any(|declaration| declaration["name"] == LOADED_TOOL_DISPATCHER)
+    {
+        return Err(GatewayError::BadRequest(format!(
+            "tool name {LOADED_TOOL_DISPATCHER} is reserved for Gemini tool search"
+        )));
+    }
+    Ok(function_declarations)
 }
 
 fn extract_hosted_search(
