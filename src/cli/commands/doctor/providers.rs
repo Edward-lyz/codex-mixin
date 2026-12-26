@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use codex_mixin::provider::{
-    ProviderDefinition, ProviderModelSource, ProviderReadinessStatus, discover_provider_models,
-    redact_provider_error,
+    ProviderDefinition, ProviderModelSource, ProviderReadiness, ProviderReadinessStatus,
+    discover_provider_models, redact_provider_error,
 };
 use futures_util::future::join_all;
 
@@ -68,7 +68,7 @@ pub(super) async fn check_doctor_provider(
         return DoctorProviderCheck {
             status: DoctorStatus::Error,
             message,
-            detail: Some(readiness.issues.join(", ")),
+            detail: readiness_detail(&provider, readiness),
             ..base
         };
     }
@@ -80,15 +80,6 @@ pub(super) async fn check_doctor_provider(
             .models_refreshed_at_ms
             .map(|timestamp| format!(", cache timestamp {timestamp}"))
             .unwrap_or_default();
-        let mut details = readiness.issues;
-        if readiness.unavailable_selected_model_count > 0 {
-            details.push(
-                "see unavailable_selected_models in `codex-mixin provider list --json`".to_owned(),
-            );
-        }
-        if let Some(error) = &provider.models_refresh_error {
-            details.push(redact_provider_error(&provider, error));
-        }
         return DoctorProviderCheck {
             status: if readiness.status == ProviderReadinessStatus::Degraded {
                 DoctorStatus::Warning
@@ -101,7 +92,7 @@ pub(super) async fn check_doctor_provider(
                 readiness.selected_model_count,
                 readiness.available_model_count
             ),
-            detail: (!details.is_empty()).then(|| details.join(". ")),
+            detail: readiness_detail(&provider, readiness),
             ..base
         };
     }
@@ -142,6 +133,19 @@ pub(super) async fn check_doctor_provider(
             }
         }
     }
+}
+
+fn readiness_detail(provider: &ProviderDefinition, readiness: ProviderReadiness) -> Option<String> {
+    let mut details = readiness.issues;
+    if readiness.unavailable_selected_model_count > 0 {
+        details.push(
+            "see unavailable_selected_models in `codex-mixin provider list --json`".to_owned(),
+        );
+    }
+    if let Some(error) = &readiness.last_model_refresh_error {
+        details.push(redact_provider_error(provider, error));
+    }
+    (!details.is_empty()).then(|| details.join(". "))
 }
 
 async fn discover_models_with_ech(
