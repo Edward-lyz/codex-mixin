@@ -380,6 +380,82 @@ async fn native_messages_only_compresses_image_content_on_first_send_and_replay(
 }
 
 #[tokio::test]
+async fn native_web_fetch_document_image_survives_payload_retry_and_replay() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                let mut requests = captured.lock().unwrap();
+                requests.push(body);
+                if requests.len() == 1 {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response();
+                }
+                ([(header::CONTENT_TYPE, "text/event-stream")], text_sse()).into_response()
+            }
+        }),
+    ))
+    .await;
+    let gateway = spawn_gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let image = messages_image_block();
+    let url = "https://example.invalid/guide";
+    let input = json!({"attachment":image});
+    let body = json!({
+        "model":"DeepSeek-V4-Flash-custom","max_tokens":256,"stream":true,
+        "tools":[
+            {"type":"web_fetch_20250910","name":"web_fetch"},
+            {"name":"save_attachment","input_schema":{"type":"object","examples":[input]}}
+        ],
+        "messages":[
+            {"role":"user","content":"save the diagram"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_1","name":"web_fetch","input":{"url":url}},
+                {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_1","content":{
+                    "type":"web_fetch_result","url":url,"content":{
+                        "type":"document","title":"guide","source":{
+                            "type":"content","content":[{"type":"text","text":"diagram"},image]
+                        }
+                    }
+                }},
+                {"type":"tool_use","id":"save_1","name":"save_attachment","input":input}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"save_1","content":"saved"}]}
+        ]
+    });
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{gateway}/v1/messages"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.text().await.unwrap().contains("message_stop"));
+    }
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    let path = "/messages/1/content/1/content/content/source/content/1/source";
+    for sent in captured.iter() {
+        let source = sent.pointer(path).unwrap();
+        assert_eq!(source["media_type"], "image/jpeg");
+        assert_eq!(
+            base64_png_dimensions(source["data"].as_str().unwrap()),
+            (64, 48)
+        );
+        assert_eq!(sent["messages"][1]["content"][2]["input"], input);
+        assert_eq!(sent["tools"], body["tools"]);
+    }
+    let first = captured[0].pointer(path).unwrap()["data"].as_str().unwrap();
+    let retry = captured[1].pointer(path).unwrap()["data"].as_str().unwrap();
+    assert!(retry.len() < first.len());
+    assert_eq!(captured[0]["messages"], captured[2]["messages"]);
+}
+
+#[tokio::test]
 async fn native_messages_does_not_retry_a_413_for_an_image_in_a_schema() {
     let (upstream, requests) =
         spawn_compression_upstream(false, Some(StatusCode::PAYLOAD_TOO_LARGE)).await;

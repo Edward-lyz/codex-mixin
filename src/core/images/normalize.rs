@@ -326,16 +326,30 @@ fn collect_anthropic_images<'a>(content: &'a mut Value, sources: &mut Vec<&'a mu
                     collect_anthropic_images(nested, sources);
                 }
             }
-            Some("document") => {
-                if let Some(source) = block.get_mut("source")
-                    && source.get("type").and_then(Value::as_str) == Some("content")
-                    && let Some(nested) = source.get_mut("content")
+            Some("document") => collect_anthropic_document_images(block, sources),
+            Some("web_fetch_tool_result") => {
+                if let Some(result) = block.get_mut("content")
+                    && result.get("type").and_then(Value::as_str) == Some("web_fetch_result")
+                    && let Some(document) = result.get_mut("content")
+                    && document.get("type").and_then(Value::as_str) == Some("document")
                 {
-                    collect_anthropic_images(nested, sources);
+                    collect_anthropic_document_images(document, sources);
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn collect_anthropic_document_images<'a>(
+    document: &'a mut Value,
+    sources: &mut Vec<&'a mut Value>,
+) {
+    if let Some(source) = document.get_mut("source")
+        && source.get("type").and_then(Value::as_str) == Some("content")
+        && let Some(nested) = source.get_mut("content")
+    {
+        collect_anthropic_images(nested, sources);
     }
 }
 
