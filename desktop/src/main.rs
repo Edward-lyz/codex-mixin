@@ -12,6 +12,7 @@ mod notification;
 mod pages;
 mod panel;
 mod quota_card;
+mod quota_window;
 mod sdui;
 mod startup;
 mod store;

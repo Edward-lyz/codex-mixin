@@ -403,36 +403,11 @@ impl QuotaEntry {
     /// Window duration in seconds, preferring the CLI field and falling back to
     /// well-known window ids/labels for older gateways.
     pub fn inferred_window_seconds(&self) -> Option<u64> {
-        if let Some(seconds) = self.window_seconds.filter(|seconds| *seconds > 0) {
-            return Some(seconds);
-        }
-        let id = self
-            .quota_id
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let label = self.label.to_ascii_lowercase();
-        if id.contains("five_hour")
-            || id.contains("5h")
-            || label == "5h"
-            || label.ends_with(" 5h")
-            || label.ends_with("· 5h")
-        {
-            Some(5 * 3_600)
-        } else if id.contains("seven_day")
-            || id.contains("weekly")
-            || id.contains("7d")
-            || label.contains("week")
-            || label == "7d"
-            || label.ends_with(" 7d")
-            || label.ends_with("· 7d")
-        {
-            Some(7 * 86_400)
-        } else if id.contains("monthly") || label.contains("month") {
-            Some(30 * 86_400)
-        } else {
-            None
-        }
+        crate::quota_window::infer_seconds(
+            self.window_seconds,
+            self.quota_id.as_deref(),
+            &self.label,
+        )
     }
 
     /// Remaining fraction `0..=1` of the current reset window, used to place
