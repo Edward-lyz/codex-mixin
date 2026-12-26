@@ -13,6 +13,8 @@ const MAX_PLUGIN_ID_LEN: usize = 64;
 const MAX_DISPLAY_NAME_LEN: usize = 128;
 const MAX_DESCRIPTION_LEN: usize = 1024;
 const MAX_SETTINGS_FIELDS: usize = 64;
+const MAX_OPTION_HINTS: usize = 8;
+const MAX_OPTION_HINT_BYTES: usize = 64;
 const MAX_UI_ACTIONS: usize = 32;
 const MAX_UI_PAGE_TITLE_LEN: usize = 128;
 const MAX_UI_PAGE_ASSETS: usize = 16;
@@ -300,6 +302,36 @@ pub struct SettingField {
     pub placeholder: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<SettingOption>,
+}
+
+impl SettingField {
+    pub(crate) fn validate_selection(&self, value: &Value) -> anyhow::Result<()> {
+        let key = &self.key;
+        let selected = value
+            .as_str()
+            .with_context(|| format!("setting `{key}` must be a string"))?;
+        if self.options.iter().any(|option| option.value == selected) {
+            return Ok(());
+        }
+        ensure!(
+            !self.options.is_empty(),
+            "setting `{key}` has no declared options"
+        );
+        // A pasted value may be private. Show only a bounded list of public
+        // manifest choices, with JSON quoting so the exact value is reusable.
+        let hint = if self.options.len() <= MAX_OPTION_HINTS
+            && self
+                .options
+                .iter()
+                .all(|o| o.value.len() <= MAX_OPTION_HINT_BYTES)
+        {
+            let choices = self.options.iter().map(|o| &o.value).collect::<Vec<_>>();
+            serde_json::to_string(&choices)?
+        } else {
+            "(see settings_schema options in mixin-plugin.json)".to_owned()
+        };
+        anyhow::bail!("setting `{key}` must be one of the declared options {hint}")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Deserialize, Serialize)]

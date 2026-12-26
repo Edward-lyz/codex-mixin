@@ -966,6 +966,114 @@ async fn page_options_updates_declared_values_without_rotating_revision() {
 }
 
 #[tokio::test]
+async fn host_config_and_page_options_require_declared_select_values_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = "select-options";
+    let mut manifest = page_manifest(id);
+    manifest["runtime"] = json!({"kind":"declarative"});
+    manifest["optional"] = json!(["ui.page.options@1"]);
+    let source = write_fixture(root, "choices", &manifest);
+    install_page(root, &source, &["ui.page@1", "ui.page.options@1"]).await;
+    let set = ["plugin", "config", "set", "--id", id, "--values-json"];
+    let saved = run_cli_json(
+        root,
+        &[&set[..], &[r#"{"mode":"slow","limit":7}"#, "--json"]].concat(),
+        &[],
+    )
+    .await;
+    assert_eq!(saved["values"]["mode"], "slow");
+    let revision = installed_revision(root, id).await;
+    let registry = root.join("native-plugins/state.json");
+    let before = fs::read(&registry).unwrap();
+    let page = [
+        "plugin",
+        "page-options",
+        id,
+        "--revision",
+        &revision,
+        "--values-json",
+    ];
+    // Labels and values deliberately differ. A failed mixed patch must not
+    // change the other setting, the approval digest or the page revision.
+    for command in [&set[..], &page[..]] {
+        let output = run_cli_output(
+            root,
+            &[
+                &["--json-errors"][..],
+                command,
+                &[r#"{"mode":"Slow","limit":99}"#, "--json"],
+            ]
+            .concat(),
+            &[],
+        )
+        .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        let error = &envelope["error"];
+        assert_eq!(error["code"], "before_commit");
+        assert_eq!(error["committed"], false);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("setting `mode`"), "{message}");
+        assert!(message.contains(r#"["fast","slow"]"#), "{message}");
+        assert!(!message.contains("Slow"), "{message}");
+        assert_eq!(fs::read(&registry).unwrap(), before);
+    }
+    let options = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "page-options",
+            id,
+            "--revision",
+            &revision,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(options, saved["values"]);
+    let reset = run_cli_json(
+        root,
+        &[&set[..], &[r#"{"mode":null}"#, "--json"]].concat(),
+        &[],
+    )
+    .await;
+    assert_eq!(reset["values"]["mode"], "fast");
+    assert_eq!(reset["values"]["limit"], 7);
+
+    // Schema 1 historically treated select options as suggestions.
+    manifest["schema_version"] = json!(1);
+    manifest["id"] = json!("legacy-select");
+    manifest["ui"] = json!({});
+    let legacy = write_fixture(root, "legacy", &manifest);
+    run_cli_json(
+        root,
+        &["plugin", "install", legacy.to_str().unwrap(), "--json"],
+        &[],
+    )
+    .await;
+    let saved = run_cli_json(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            "legacy-select",
+            "--values-json",
+            r#"{"mode":"custom"}"#,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(saved["values"]["mode"], "custom");
+}
+
+#[tokio::test]
 async fn page_hides_undeclared_stored_settings_and_blocks_host_bound_writes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1056,6 +1164,30 @@ async fn page_hides_undeclared_stored_settings_and_blocks_host_bound_writes() {
         run_cli_json(root, &allowed, &[]).await,
         json!({"limit": 6, "region": "home"})
     );
+    // Only the host can set a credential selector. Reject mistakes before
+    // they disable the currently selected slot or rotate the grant revision.
+    rejected(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            "selector-page",
+            "--values-json",
+            r#"{"region":"elsewhere"}"#,
+        ],
+        r#"["home","away"]"#,
+    )
+    .await;
+    assert_eq!(installed_revision(root, "selector-page").await, revision);
+    let current = run_cli_json(
+        root,
+        &["plugin", "config", "get", "selector-page", "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(current["values"]["region"], "home");
 }
 
 #[tokio::test]

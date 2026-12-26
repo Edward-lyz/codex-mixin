@@ -432,7 +432,8 @@ pub fn page_options(id: &str, revision: &str, values_json: Option<&str>) -> anyh
             !is_host_bound_setting(&loaded.manifest, key),
             "setting `{key}` is host-managed and cannot be changed from a plugin page"
         );
-        validate_page_option(&loaded.manifest, key, value)?;
+        validate_page_option(&loaded.manifest, key, value)
+            .map_err(|source| super::super::error::OperationError::BeforeCommit { source })?;
     }
     let mut state = load_state(&plugin_root)?;
     let record = state
@@ -661,15 +662,7 @@ fn validate_page_option(manifest: &PluginManifest, key: &str, value: &Value) -> 
                 "setting `{key}` exceeds {MAX_PAGE_OPTION_TEXT_BYTES} bytes"
             );
         }
-        SettingFieldKind::Select => {
-            let text = value
-                .as_str()
-                .with_context(|| format!("setting `{key}` must be a string"))?;
-            ensure!(
-                field.options.iter().any(|option| option.value == text),
-                "setting `{key}` must be one of the declared options"
-            );
-        }
+        SettingFieldKind::Select => field.validate_selection(value)?,
         SettingFieldKind::StringList => {
             let items = value
                 .as_array()
