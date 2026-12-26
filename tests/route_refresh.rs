@@ -349,12 +349,16 @@ fn quick_doctor_distinguishes_all_partial_and_empty_model_selections() {
     fixed.model_source = ProviderModelSource::Static;
     let mut empty = fixed.clone();
     fixed.models_refresh_error = Some("refresh failed for fixture".to_owned());
+    let mut unavailable = partial.clone();
+    unavailable.id = "retired-only".to_owned();
+    unavailable.selected_models = vec!["retired".to_owned()];
+    unavailable.models_refresh_error = Some("catalog timeout for fixture".to_owned());
     empty.id = "empty".to_owned();
     empty.selected_models.clear();
     save_stored_config_to_path(
         &root.join("config.json"),
         &StoredGatewayConfig {
-            providers: vec![all, partial, fixed, empty],
+            providers: vec![all, partial, fixed, unavailable, empty],
             ..Default::default()
         },
     )
@@ -390,6 +394,14 @@ fn quick_doctor_distinguishes_all_partial_and_empty_model_selections() {
     }
     let refresh = row("static")["detail"].as_str().unwrap();
     assert!(refresh.contains("refresh failed") && !refresh.contains("fixture"));
+    let missing = row("retired-only");
+    assert_eq!(missing["status"], "error");
+    assert_eq!(missing["selected_model_count"], 1);
+    assert_eq!(missing["routable_model_count"], 0);
+    let detail = missing["detail"].as_str().unwrap();
+    assert!(detail.contains("unavailable_selected_models"));
+    assert!(detail.contains("provider list --json"));
+    assert!(detail.contains("catalog timeout") && !detail.contains("fixture"));
     assert_eq!(row("empty")["status"], "error");
     assert!(
         row("empty")["message"]
