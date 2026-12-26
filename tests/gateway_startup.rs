@@ -988,6 +988,118 @@ async fn automatic_start_rejects_a_changed_owner_after_health_probe() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn service_stop_rechecks_the_owner_before_escalating_to_kill() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The isolated Linux home has no service unit. This adapter never
+    // signals a process. It keeps the same synthetic PID alive across TERM
+    // and can publish a replacement before the supervisor considers KILL.
+    const PID: u32 = 999_999_937;
+    for (force, change) in [
+        (false, Some("started_at")),
+        (true, Some("version")),
+        (true, None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write_local_gateway_config(root);
+        let runtime = root.join("runtime.json");
+        let daemon = root.join("daemon.json");
+        let mut record = json!({
+            "pid": PID, "bind": "127.0.0.1:0", "started_at": 1,
+            "version": "1.0.0", "log_file": root.join("gateway.log"),
+        });
+        let original = serde_json::to_vec(&record).unwrap();
+        fs::write(&runtime, &original).unwrap();
+        fs::write(&daemon, &original).unwrap();
+        if let Some(field) = change {
+            record[field] = if field == "started_at" {
+                json!(2)
+            } else {
+                json!("2.0.0")
+            };
+            fs::write(
+                root.join("successor.json"),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        let adapter = root.join("kill");
+        fs::write(
+            &adapter,
+            r#"#!/bin/sh
+set -eu
+[ "$2" = "$FIXTURE_PID" ] || exit 2
+case "$1" in
+    -0) [ ! -f "$BARRIER/exited" ] ;;
+    -TERM)
+        echo TERM >> "$BARRIER/signals"
+        if [ -f "$BARRIER/successor.json" ]; then
+            cp "$BARRIER/successor.json" "$BARRIER/daemon.json"
+            mv "$BARRIER/successor.json" "$BARRIER/runtime.json"
+        fi ;;
+    -KILL)
+        echo KILL >> "$BARRIER/signals"
+        : > "$BARRIER/exited" ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = common::tokio_cli(root);
+        command
+            .args([
+                "--no-tui",
+                "--json-errors",
+                "service",
+                "stop",
+                "--allow-codex-disconnect",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("FIXTURE_PID", PID.to_string())
+            .env("BARRIER", root)
+            .kill_on_drop(true);
+        if force {
+            command.arg("--force");
+        }
+        let output = tokio::time::timeout(DAEMON_COMMAND_TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let signals = fs::read_to_string(root.join("signals")).unwrap();
+        if change.is_some() {
+            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("gateway owner changed"),
+                "{stderr}"
+            );
+            assert_eq!(signals, "TERM\n");
+            for path in [runtime, daemon] {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+                    record
+                );
+            }
+        } else {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(signals, "TERM\nKILL\n");
+            assert!(!runtime.exists() && !daemon.exists());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn paused_service_commands_preserve_a_new_daemons_endpoint_and_log() {
