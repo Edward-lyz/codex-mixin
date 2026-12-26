@@ -34,6 +34,9 @@ pub(crate) struct UpstreamAttemptSnapshot {
     // downstream delta. Preserve the first identity for the delivery guard,
     // independently of the final name used for passive telemetry.
     first_model: Option<String>,
+    // An empty filtered/truncated answer is final even while the mapper is
+    // waiting for an optional Chat usage trailer.
+    incomplete: bool,
     pub(crate) usage: Option<(bool, bool)>,
 }
 
@@ -49,16 +52,27 @@ impl UpstreamAttemptMetadata {
         Self(Default::default(), Some(Default::default()))
     }
 
-    pub(crate) async fn first_model(&self) -> String {
+    pub(crate) async fn wait_for_prefix(&self, accept_identity: bool) -> Option<String> {
         loop {
-            if let Some(name) = self.snapshot().first_model {
-                return name;
+            let snapshot = self.snapshot();
+            if snapshot.incomplete || (accept_identity && snapshot.first_model.is_some()) {
+                return snapshot.first_model;
             }
             if let Some(ready) = &self.1 {
                 ready.notified().await;
             } else {
                 std::future::pending::<()>().await;
             }
+        }
+    }
+
+    fn note_incomplete(&self) {
+        if let Some(ready) = &self.1 {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .incomplete = true;
+            ready.notify_one();
         }
     }
 

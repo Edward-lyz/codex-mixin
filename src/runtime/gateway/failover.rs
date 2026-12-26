@@ -74,7 +74,7 @@ pub(super) async fn inspect_prefix(
             let next = if let Some(metadata) = metadata {
                 tokio::select! {
                     biased;
-                    name=metadata.first_model()=>return Ok(Some(name)),
+                    name=metadata.wait_for_prefix(true)=>return Ok(name),
                     next=stream.next()=>next,
                 }
             } else {
@@ -359,23 +359,12 @@ pub(super) fn route_for<'a>(
     })
 }
 
-/// Settle one attempt. The last model passes through as is; earlier models
-/// must produce output (or finish) within `FIRST_OUTPUT_TIMEOUT` without an
-/// error, otherwise the attempt fails so the next model is tried.
-pub(super) async fn settle(
-    attempt: Result<(ResponseStream, Value), GatewayError>,
-    last: bool,
-) -> Result<(ResponseStream, Value), GatewayError> {
-    let (stream, body) = attempt?;
-    if last {
-        return Ok((stream, body));
-    }
-    Ok((first_output(stream).await?, body))
-}
-
 /// Wait for the first output delta, a terminal event, or a stream failure,
 /// then replay the buffered bytes ahead of the rest of the stream.
-async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, GatewayError> {
+pub(super) async fn first_output(
+    mut stream: ResponseStream,
+    metadata: Option<&crate::protocol::openai_events::UpstreamAttemptMetadata>,
+) -> Result<ResponseStream, GatewayError> {
     let mut seen: Vec<Bytes> = Vec::new();
     let mut size = 0_usize;
     let wait = async {
@@ -412,6 +401,18 @@ async fn first_output(mut stream: ResponseStream) -> Result<ResponseStream, Gate
         Err(GatewayError::Upstream(
             "stream ended before output".to_owned(),
         ))
+    };
+    // A Chat finish without text can precede usage by a full network round
+    // trip. Waiting for its counters must never replay a filtered prompt.
+    let wait = async {
+        let Some(metadata) = metadata else {
+            return wait.await;
+        };
+        tokio::select! {
+            biased;
+            result = wait => result,
+            _ = metadata.wait_for_prefix(false) => Ok(()),
+        }
     };
     match tokio::time::timeout(FIRST_OUTPUT_TIMEOUT, wait).await {
         Ok(Ok(())) => {}

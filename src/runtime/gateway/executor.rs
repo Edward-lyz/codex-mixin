@@ -685,7 +685,7 @@ impl GatewayExecutor {
                     }
                 }
             };
-            match super::failover::settle(attempt, last).await {
+            match attempt {
                 Ok((mut stream, body)) => {
                     // Observe the provider alone, never the synthetic switch announcement.
                     if slot == 0 || slot == first || remember {
@@ -847,8 +847,8 @@ impl GatewayExecutor {
         // replay. Never run a request mutation twice or reuse a signed body.
         let guarded = hooks.is_some_and(crate::plugin_pipeline::GatewayHooks::guards_attempt);
         let mut replay = guarded.then(|| body.clone());
-        let (mut stream, body) = loop {
-            let metadata = (guarded && target.native_responses.is_none())
+        let (mut stream, body, metadata) = loop {
+            let metadata = ((guarded || has_fallback) && target.native_responses.is_none())
                 .then(UpstreamAttemptMetadata::guarded);
             // A transport future contains all provider protocols. Keep one
             // heap allocation at the attempt boundary instead of embedding
@@ -857,7 +857,7 @@ impl GatewayExecutor {
             let (stream, returned) =
                 Box::pin(executor.dispatch_attempt(plan, body, headers, metadata.clone())).await?;
             let Some(guard) = hooks.filter(|_| guarded) else {
-                break (stream, returned);
+                break (stream, returned, metadata);
             };
             let (stream, reported) =
                 super::failover::inspect_prefix(stream, metadata.as_ref()).await?;
@@ -870,7 +870,7 @@ impl GatewayExecutor {
                 )
                 .await?;
             match decision {
-                AttemptDecision::Accept => break (stream, returned),
+                AttemptDecision::Accept => break (stream, returned, metadata),
                 AttemptDecision::Reject => {
                     return Err(GatewayError::Forbidden(
                         "upstream response rejected by plugin policy".into(),
@@ -898,6 +898,9 @@ impl GatewayExecutor {
             stream = hooks
                 .clone()
                 .wrap(stream, &target.provider_id, &target.upstream_model_id);
+        }
+        if has_fallback {
+            stream = super::failover::first_output(stream, metadata.as_ref()).await?;
         }
         Ok((stream, body))
     }
