@@ -349,6 +349,7 @@ async function streamAction(action, params, onEvent) {
 // Runs one allowlisted action. `button` shows the busy state; the panel
 // refreshes afterwards so the view reflects committed state.
 async function runAction(button, action, params, messages = {}) {
+  const session = panelSession;
   if (state.busy) {
     toast("bad", t("有操作正在执行"), t("请等待当前操作完成后再试。"));
     return null;
@@ -357,7 +358,7 @@ async function runAction(button, action, params, messages = {}) {
     const [title, text, okLabel] = typeof messages.confirm === "function" ? messages.confirm(params) : messages.confirm;
     if (!(await confirmAction(title, text, okLabel))) return null;
   }
-  if (state.busy) return null;
+  if (session !== panelSession || state.busy) return null;
   state.busy = true;
   const controls = [...document.querySelectorAll("[data-action]")].map((node) => [node, node.disabled]);
   controls.forEach(([node]) => (node.disabled = true));
@@ -385,11 +386,12 @@ async function runAction(button, action, params, messages = {}) {
     messages.inline.replaceChildren();
     try {
       const result = await streamAction(action, params, () => {});
+      if (session !== panelSession) return null;
       if (result.json?.ok === false) throw new Error(result.json.message || t("操作失败"));
       toast("ok", messages.ok || t("已完成"), result.json?.message);
       return result;
     } catch (error) {
-      if (error.status !== 401) {
+      if (session === panelSession && error.status !== 401) {
         const [title, detail] = describeError(error);
         messages.inline.replaceChildren(pluginError(title, { message: detail }, () => button.click()));
         messages.onFailure?.(title, detail);
@@ -397,9 +399,11 @@ async function runAction(button, action, params, messages = {}) {
       }
       return null;
     } finally {
-      button.textContent = label;
-      finish();
-      if (pluginView.pagePending) updateNativePluginPage();
+      if (session === panelSession) {
+        button.textContent = label;
+        finish();
+        if (pluginView.pagePending) updateNativePluginPage();
+      }
     }
   }
   const dialog = $("#operation");
@@ -431,12 +435,14 @@ async function runAction(button, action, params, messages = {}) {
   dismiss.textContent = t("取消操作");
   dismiss.disabled = false;
   const dismissOperation = async () => {
+    if (session !== panelSession) return;
     if (!running) { dialog.close(); return; }
     dismiss.disabled = true;
     status.textContent = t("正在取消；已保存的配置会保留…");
     try {
       await api("/api/actions/cancel", { method: "POST", signal: AbortSignal.timeout(10000) });
     } catch (error) {
+      if (session !== panelSession) return;
       status.textContent = t("取消请求失败：{0}。可以重试。", error.message);
       dismiss.disabled = false;
     }
@@ -447,6 +453,7 @@ async function runAction(button, action, params, messages = {}) {
   dialog.showModal();
   try {
     result = await streamAction(action, params, (event) => {
+      if (session !== panelSession) return;
       connection.textContent = t("连接正常 · 已用时 {0} 秒", Math.round((performance.now() - started) / 1000));
       if (event.type === "step") {
         // A new CLI invocation starts only after the previous one succeeded.
@@ -502,6 +509,7 @@ async function runAction(button, action, params, messages = {}) {
         status.textContent = t("配置已保存，正在完成模型刷新等后续步骤…");
       }
     });
+    if (session !== panelSession) return null;
     dialog.dataset.state = "success";
     $("#operation-title").textContent = t("操作完成");
     badge.className = "badge badge-ok";
@@ -518,6 +526,7 @@ async function runAction(button, action, params, messages = {}) {
     details.open = Boolean(messages.showOutput);
     toast("ok", messages.ok || t("已完成"), lastLine(result.stdout));
   } catch (error) {
+    if (session !== panelSession) return null;
     const [title, detail] = describeError(error);
     dialog.dataset.state = error.code === "cancelled" ? "cancelled" : "error";
     $("#operation-title").textContent = error.code === "cancelled" ? t("操作已取消") : title;
@@ -543,30 +552,32 @@ async function runAction(button, action, params, messages = {}) {
     }
     if (error.status === 401) dialog.close();
   } finally {
-    running = false;
-    dismiss.disabled = false;
-    dismiss.textContent = t("关闭");
-    connection.textContent = t("执行已结束 · 用时 {0} 秒", Math.round((performance.now() - started) / 1000));
-    if (dialog.open) dismiss.focus({ preventScroll: true });
-    finish();
-    // A successful mutation must not wait for unrelated snapshot/network I/O.
-    void refresh(true);
-    // Agent state comes from a separate CLI query; re-read it after changes.
-    if (state.page === "apps") {
-      if (action === "agent_connect" && params?.id === "codex") {
-        // Closing the result dialog can precede the post-write inventory.
-        // Leave other actions usable while Codex's selected mode is uncertain.
-        agentView.confirmingCodexMode = true;
-        renderAgentInventory();
+    if (session === panelSession) {
+      running = false;
+      dismiss.disabled = false;
+      dismiss.textContent = t("关闭");
+      connection.textContent = t("执行已结束 · 用时 {0} 秒", Math.round((performance.now() - started) / 1000));
+      if (dialog.open) dismiss.focus({ preventScroll: true });
+      finish();
+      // A successful mutation must not wait for unrelated snapshot/network I/O.
+      void refresh(true);
+      // Agent state comes from a separate CLI query; re-read it after changes.
+      if (state.page === "apps") {
+        if (action === "agent_connect" && params?.id === "codex") {
+          // Closing the result dialog can precede the post-write inventory.
+          // Leave other actions usable while Codex's selected mode is uncertain.
+          agentView.confirmingCodexMode = true;
+          renderAgentInventory();
+        }
+        void loadAgents({ afterChange: true });
       }
-      void loadAgents({ afterChange: true });
+      if (state.page === "plugins") reloadPlugins();
+      if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
     }
-    if (state.page === "plugins") reloadPlugins();
-    if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   }
   // Result sheets and follow-up navigation wait until this result is acknowledged.
   await closed;
-  return result;
+  return session === panelSession ? result : null;
 }
 
 function lastLine(text) {
@@ -601,6 +612,15 @@ function setPanelToken(token) {
   ++state.refreshSequence;
   state.snapshot = null;
   state.loadError = null;
+  state.agents = null;
+  state.agentsError = null;
+  agentView = newAgentView();
+  // The previous operation can still finish on its own panel. Its dialog
+  // and callbacks must no longer own the controls of this session.
+  state.busy = false;
+  if ($("#operation").open) $("#operation").close();
+  if ($("#confirm").open) $("#confirm").close("cancel");
+  if (["apps", "usage"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
   resetUsageSession();
 }
 
@@ -1110,7 +1130,6 @@ function resetUsageSession() {
     status: "all", substitutions: false,
   });
   usagePage.expanded.clear();
-  if (document.body.dataset.page === "usage" && $("#sheet").open) $("#sheet").close();
 }
 
 async function loadUsageDetails() {
@@ -3570,7 +3589,17 @@ RENDERERS.routing = () => {
 
 // ---------- Agents ----------
 
-const agentView = { query: "", loading: null, reloadPending: false, confirmingCodexMode: false, showUndetected: false, versions: {} };
+function newAgentView() {
+  const session = panelSession;
+  return {
+    query: "", loading: null, reloadPending: false, confirmingCodexMode: false, showUndetected: false, versions: {},
+    onDialogClose() {
+      if (session === panelSession) renderAgentInventory();
+    },
+  };
+}
+
+let agentView = newAgentView();
 
 function loadAgents({ afterChange = false } = {}) {
   if (agentView.loading) {
@@ -3584,22 +3613,24 @@ function loadAgents({ afterChange = false } = {}) {
 }
 
 async function readAgents() {
+  const session = panelSession;
   try {
     do {
       agentView.reloadPending = false;
       try {
         const inventory = await api("/api/agents");
+        if (session !== panelSession) return;
         if (agentView.reloadPending) continue;
         agentView.confirmingCodexMode = false;
         state.agents = inventory;
         state.agentsError = null;
       } catch (error) {
-        if (error.status === 401) return;
+        if (session !== panelSession || error.status === 401) return;
         if (!agentView.reloadPending) state.agentsError = error;
       }
     } while (agentView.reloadPending);
   } finally {
-    agentView.loading = null;
+    if (session === panelSession) agentView.loading = null;
   }
   renderAgentInventory();
 }
@@ -3609,7 +3640,7 @@ function renderAgentInventory() {
   if (!userIsEditing()) return render({ animate: false });
   const dialog = $("#operation[open], #confirm[open], #sheet[open]");
   if (dialog) {
-    dialog.addEventListener("close", renderAgentInventory, { once: true });
+    dialog.addEventListener("close", agentView.onDialogClose, { once: true });
     return;
   }
   const active = document.activeElement;
@@ -3624,12 +3655,15 @@ function renderAgentInventory() {
 }
 
 async function checkAgentVersions(button) {
+  const session = panelSession;
   button.classList.add("is-busy");
   try {
     const result = await api("/api/agents/versions");
+    if (session !== panelSession) return;
     for (const entry of result.agents || []) if (entry && entry.id) agentView.versions[entry.id] = entry.cli || entry;
     toast("ok", t("版本检查完成"));
   } catch (error) {
+    if (session !== panelSession) return;
     if (error.status !== 401) toast("bad", t("版本检查失败"), error.message);
   } finally {
     button.classList.remove("is-busy");
@@ -3705,6 +3739,7 @@ function chooseCodexMode() {
 }
 
 function agentRow(agent, templates) {
+  const session = panelSession;
   const status = agentStatus(agent);
   const confirmingMode = agent.id === "codex" && agentView.confirmingCodexMode;
   if (confirmingMode) {
@@ -3718,13 +3753,14 @@ function agentRow(agent, templates) {
   icon.addEventListener("error", () => icon.replaceWith(h("span", { class: "agent-icon agent-icon-fallback", "aria-hidden": "true", text: agent.name.slice(0, 1) })), { once: true });
   const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy || confirmingMode, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
   toggle.addEventListener("change", async () => {
+    if (session !== panelSession) return;
     const connecting = toggle.checked;
     toggle.checked = status.on; // reflect real state until the CLI confirms
     if (agent.id === "codex" && (agentView.confirmingCodexMode || !toggle.isConnected)) return;
     const params = { id: agent.id };
     if (connecting && agent.id === "codex") {
       params.mode = await chooseCodexMode();
-      if (!params.mode || agentView.confirmingCodexMode) return;
+      if (session !== panelSession || !params.mode || agentView.confirmingCodexMode) return;
     }
     if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
     else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: agentDisconnectConfirmation(agent) });
@@ -3746,7 +3782,7 @@ function agentRow(agent, templates) {
     ),
     ["custom_only", "official_account"].includes(codexMode)
       ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], codexMode, async (mode) => {
-          if (agentView.confirmingCodexMode) return;
+          if (session !== panelSession || agentView.confirmingCodexMode) return;
           await runAction(null, "agent_connect", { id: "codex", mode }, { ok: t("Codex 接入模式已切换") });
         }, t("Codex 接入模式"), { deferSelection: true, disabled: confirmingMode })
       : null,
@@ -3804,7 +3840,7 @@ function codexOverridesSubpanel(connected) {
     h("div", { class: "agent-sub-body" }, ...rows),
   );
   details.addEventListener("toggle", () => {
-    agentView.codexOverridesOpen = details.open;
+    if (details.isConnected) agentView.codexOverridesOpen = details.open;
   });
   return details;
 }
