@@ -18,6 +18,7 @@ use crate::protocol::openai_events::{
     map_openai_chat_sse, map_openai_chat_sse_with_usage,
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
+use crate::upstream::transport_log::{is_local_worker_busy, log_provider_failure, safe_error_kind};
 
 use super::responses::map_responses_with_timeout;
 use super::{ResponseStream, UpstreamRouting};
@@ -68,10 +69,11 @@ fn record_provider_stream_failure(
     protocol: ProviderProtocol,
     error: &GatewayError,
 ) {
-    let sanitized = upstream_failure_reason(error)
-        .unwrap_or_else(|| sanitized_gateway_error_category(error).to_owned());
+    let reason = upstream_failure_reason(error);
     let http_status = match error {
-        GatewayError::UpstreamStatus { status, .. } => Some(status.as_u16()),
+        GatewayError::UpstreamStatus { status, .. } if !is_local_worker_busy(error) => {
+            Some(status.as_u16())
+        }
         _ => None,
     };
     executor.plugins.record_request_failure(
@@ -79,10 +81,12 @@ fn record_provider_stream_failure(
         catalog_slug,
         upstream_model_id,
         http_status,
-        sanitized,
+        reason
+            .clone()
+            .unwrap_or_else(|| safe_error_kind(error).to_owned()),
     );
-    if let Some(reason) = upstream_failure_reason(error) {
-        crate::upstream::transport_log::log_provider_failure(
+    if let Some(reason) = reason {
+        log_provider_failure(
             provider.id(),
             catalog_slug,
             upstream_model_id,
@@ -98,21 +102,6 @@ fn record_provider_stream_failure(
             protocol,
             error: reason,
         });
-    }
-}
-
-fn sanitized_gateway_error_category(error: &GatewayError) -> &'static str {
-    match error {
-        GatewayError::BadRequest(_) => "bad_request",
-        GatewayError::Unauthorized => "unauthorized",
-        GatewayError::Forbidden(_) => "forbidden",
-        GatewayError::PayloadTooLarge => "payload_too_large",
-        GatewayError::UpstreamStatus { .. } => "upstream_status",
-        GatewayError::Upstream(_) => "upstream_error",
-        GatewayError::Http(_) => "http_error",
-        GatewayError::Io(_) => "io_error",
-        GatewayError::Json(_) => "json_error",
-        GatewayError::Other(_) => "internal_error",
     }
 }
 
@@ -1372,10 +1361,13 @@ fn restore_reasoning(body: &mut Value, original: Option<ReasoningRestore>) {
     }
 }
 
-/// Short ledger summary for failures that reached or tried to reach the
-/// upstream; local validation errors are not upstream replies.
+/// Short ledger summary of failed attempts, including a full local worker
+/// pool. Validation errors happen before an attempt and stay out of the ledger.
 pub(crate) fn upstream_failure_reason(error: &GatewayError) -> Option<String> {
     match error {
+        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+            Some(safe_error_kind(error).to_owned())
+        }
         GatewayError::UpstreamStatus { status, .. } => Some(format!("HTTP {}", status.as_u16())),
         GatewayError::Upstream(_) => Some("upstream error".to_owned()),
         GatewayError::Http(error) if error.is_timeout() => Some("upstream timeout".to_owned()),

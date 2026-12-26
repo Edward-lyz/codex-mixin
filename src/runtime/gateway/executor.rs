@@ -718,7 +718,13 @@ impl GatewayExecutor {
                         super::failover::record(entry, None, changed).await;
                         return Err(error);
                     };
-                    tracing::warn!(source = route.source, failed = model, fallback = name(next), error = %error, "model failover");
+                    tracing::warn!(
+                        source = route.source,
+                        failed = model,
+                        fallback = name(next),
+                        error_kind = crate::upstream::transport_log::safe_error_kind(&error),
+                        "model failover"
+                    );
                     last_error = Some(error);
                     slot = next;
                 }

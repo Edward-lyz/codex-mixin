@@ -4,7 +4,8 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::error::{GatewayError, format_error_chain};
+use crate::error::GatewayError;
+use crate::upstream::transport_log::{is_local_worker_busy, safe_error_kind};
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
@@ -49,20 +50,23 @@ impl IntoResponse for GatewayError {
 }
 
 fn log_gateway_error(error: &GatewayError) {
-    let error_chain = format_error_chain(error);
+    let error_kind = safe_error_kind(error);
     match error {
         GatewayError::Unauthorized => {}
         GatewayError::BadRequest(_)
         | GatewayError::Forbidden(_)
         | GatewayError::PayloadTooLarge
         | GatewayError::Json(_) => {
-            tracing::warn!(error = %error_chain, "gateway request rejected");
+            tracing::warn!(error_kind, "gateway request rejected");
+        }
+        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+            tracing::warn!(error_kind, "gateway worker pool busy");
         }
         GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } | GatewayError::Http(_) => {
-            tracing::error!(error = %error_chain, "gateway upstream request failed");
+            tracing::error!(error_kind, "gateway upstream request failed");
         }
         GatewayError::Io(_) | GatewayError::Other(_) => {
-            tracing::error!(error = %error_chain, "gateway request failed");
+            tracing::error!(error_kind, "gateway request failed");
         }
     }
 }

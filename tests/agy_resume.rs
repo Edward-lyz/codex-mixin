@@ -149,6 +149,13 @@ error_used = False
 def handle(text):
     global tool_used, error_used
     log({"event":"input","pid":os.getpid(),"text":text})
+    release = os.environ.get("TEST_AGY_RELEASE")
+    if release:
+        deadline = time.monotonic() + 45
+        while not os.path.exists(release):
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.02)
     idx = next_index()
     insert(idx, user_payload(text))
     idx += 1
@@ -340,7 +347,7 @@ async fn start_gateway(
         .env("TEST_AGY_LOG", log)
         .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::fs::File::create(root.join("gateway.log")).unwrap())
         .kill_on_drop(true);
     for (name, value) in environment {
         command.env(name, value);
@@ -907,6 +914,137 @@ async fn agy_off_effort_uses_the_lowest_catalogue_variant() {
         .expect("the CLI was spawned");
     assert_eq!(spawn["model"], "gemini-3.8-flash");
     assert_eq!(spawn["effort"], "low");
+}
+
+async fn configure_worker_failover(root: &Path, primary: &str) {
+    use codex_mixin::config::{FailoverRoute, StoredGatewayConfig};
+    use codex_mixin::provider::{
+        ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol,
+    };
+
+    let config_path = write_config(root);
+    let mut config: StoredGatewayConfig =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut backup = ProviderPreset::Custom.create("backup", "fixture-key");
+    backup.base_url = format!("http://{}", listener.local_addr().unwrap());
+    backup.api_path = "/responses".into();
+    backup.protocol = ProviderProtocol::OpenAiResponses;
+    backup.model_source = ProviderModelSource::Static;
+    backup.selected_models = vec!["standby".into()];
+    backup.cached_models = vec![ProviderModel {
+        id: "standby".into(),
+        ..Default::default()
+    }];
+    config.providers.push(backup);
+    config.failover_routes.push(FailoverRoute {
+        id: Some("desk".into()),
+        source: primary.to_owned(),
+        fallbacks: vec!["standby-backup".into()],
+    });
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let app = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(|| async {
+            let event = json!({
+                "type": "response.completed",
+                "response": {"id":"resp_standby","model":"standby","status":"completed","output":[]}
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!("event: response.completed\ndata: {event}\n\n"),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
+
+#[tokio::test]
+async fn busy_local_workers_keep_client_429_and_failover_without_an_upstream_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let primary = format!("{MODEL}-agy");
+    configure_worker_failover(root, &primary).await;
+    let log = root.join("agy.log");
+    let release = root.join("release");
+    let (_gateway, address) = start_gateway(
+        root,
+        &bin,
+        &log,
+        &[
+            ("TEST_AGY_RELEASE", release.to_str().unwrap()),
+            ("RUST_LOG", "info"),
+        ],
+    )
+    .await;
+    let request =
+        |model: &str, input: &str| json!({"model": model, "stream":true, "input":[user(input)]});
+    // Each input acknowledgement means the fake CLI holds its worker slot.
+    let turns = (0..4)
+        .map(|slot| {
+            tokio::spawn(post_turn(
+                address,
+                None,
+                request(&primary, &format!("hold {slot}")),
+            ))
+        })
+        .collect::<Vec<_>>();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while count_events(&log_events(&log), "input") < turns.len() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("four isolated fake workers are active");
+    let (status, body) = post_turn(address, None, request(&primary, "busy")).await;
+    assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body, "All personal Antigravity workers are busy");
+    let (status, body) = post_turn(address, None, request("auto/desk", "switch")).await;
+    assert!(
+        status.is_success() && body.contains("standby-backup") && body.contains("resp_standby"),
+        "{body}"
+    );
+    assert_eq!(count_events(&log_events(&log), "spawn"), turns.len());
+    std::fs::write(release, b"ready").unwrap();
+    for turn in turns {
+        let (status, body) = turn.await.unwrap();
+        assert!(
+            status.is_success() && body.contains("AGY_RESUME_OK"),
+            "{body}"
+        );
+    }
+    let logs = std::fs::read_to_string(root.join("gateway.log")).unwrap();
+    let attempts = logs
+        .lines()
+        .filter(|line| line.contains("provider_attempt_failed"))
+        .collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 2, "{attempts:#?}");
+    for line in attempts {
+        assert!(
+            line.contains("provider_id=\"agy\"")
+                && line.contains(&format!("upstream_model_id=\"{MODEL}\"")),
+            "{line}"
+        );
+        assert!(
+            line.contains("error_kind=\"local_worker_busy\"")
+                && line.contains("next_step=\"retry_later\""),
+            "{line}"
+        );
+        assert!(
+            !line.contains("http_status=") && !line.contains("check_provider_limits"),
+            "{line}"
+        );
+    }
+    for event in ["model failover", "gateway worker pool busy"] {
+        assert!(
+            logs.lines()
+                .any(|line| line.contains(event)
+                    && line.contains("error_kind=\"local_worker_busy\"")),
+            "{event}"
+        );
+    }
+    assert!(!logs.contains("gateway upstream request failed"));
 }
 
 #[tokio::test]
