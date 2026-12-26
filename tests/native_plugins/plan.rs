@@ -162,6 +162,58 @@ fn replacement_sources(root: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[tokio::test]
+async fn legacy_update_check_settles_after_installing_a_same_version_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (source, _) = replacement_sources(root);
+    let payload = source.join("payload.txt");
+    fs::write(&payload, "first").unwrap();
+    run_cli_json(
+        root,
+        &["plugin", "install", source.to_str().unwrap(), "--json"],
+        &[],
+    )
+    .await;
+    let check = ["plugin", "update-check", ID, "--json"];
+    let registry = root.join("native-plugins/state.json");
+    let state = fs::read(&registry).unwrap();
+    assert!(serde_json::from_slice::<Value>(&state).unwrap()["plugins"][ID]["plan"].is_null());
+    let initial = run_cli_json(root, &check, &[]).await;
+    assert_eq!(initial["status"], "current");
+    assert_eq!(initial["executed"], false);
+
+    fs::write(&payload, "second").unwrap();
+    let pending = run_cli_json(root, &check, &[]).await;
+    assert_eq!(pending["status"], "candidate");
+    assert_eq!(pending["installed_version"], "1.0.0");
+    assert_eq!(pending["candidate"]["version"], "1.0.0");
+    assert_eq!(fs::read(&registry).unwrap(), state);
+    let installed = root
+        .join("native-plugins/installed")
+        .join(ID)
+        .join("payload.txt");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "first");
+    run_cli_json(root, &["plugin", "update", ID, "--json"], &[]).await;
+    assert_eq!(fs::read_to_string(&installed).unwrap(), "second");
+    let after = fs::read(&registry).unwrap();
+    assert!(serde_json::from_slice::<Value>(&after).unwrap()["plugins"][ID]["plan"].is_null());
+    let settled = run_cli_json(root, &check, &[]).await;
+    assert_eq!(settled["status"], "current");
+    assert_eq!(settled["executed"], false);
+    assert_eq!(fs::read(&registry).unwrap(), after);
+
+    #[cfg(unix)]
+    {
+        // Identical files at a new source still need review.
+        let moved = root.join("moved");
+        fs::rename(&source, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &source).unwrap();
+        assert_eq!(run_cli_json(root, &check, &[]).await["status"], "candidate");
+        assert_eq!(fs::read(&registry).unwrap(), after);
+    }
+}
+
+#[tokio::test]
 async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -490,6 +542,22 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     let original = format!("http://{addr}/index/original");
     let mirror = format!("http://{addr}/index/mirror");
     let env = "CODEX_MIXIN_PLUGIN_MARKET_URL";
+    let direct = tempfile::tempdir().unwrap();
+    let archive = format!("http://{addr}/legacy.tar.gz");
+    run_cli_json(
+        direct.path(),
+        &["plugin", "install", &archive, "--json"],
+        &[],
+    )
+    .await;
+    let check = run_cli_json(
+        direct.path(),
+        &["plugin", "update-check", ID, "--json"],
+        &[],
+    )
+    .await;
+    assert_eq!(check["status"], "current");
+    assert_eq!(check["executed"], false);
     let compatible = run_cli_json(
         root,
         &["plugin", "install", ID, "--json"],
