@@ -1146,5 +1146,11 @@ pub(crate) fn context_session(
     engine
         .session_identity(&base, instructions, items, previous)
         .map(Some)
-        .map_err(GatewayError::Other)
+        .map_err(|error| {
+            if error.is::<crate::context::AmbiguousResponseId>() {
+                GatewayError::BadRequest(error.to_string())
+            } else {
+                GatewayError::Other(error)
+            }
+        })
 }

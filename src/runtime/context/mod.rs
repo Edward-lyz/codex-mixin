@@ -20,6 +20,10 @@ pub use types::{
 
 pub const DATABASE_ENV: &str = "CODEX_MIXIN_CONTEXT_DB";
 
+#[derive(Debug, thiserror::Error)]
+#[error("ambiguous response id. Resend the full conversation without previous_response_id")]
+pub(crate) struct AmbiguousResponseId;
+
 /// Resolves the context database path next to the gateway configuration.
 pub fn database_path() -> Result<PathBuf> {
     database_path_with(|name| std::env::var(name).ok())

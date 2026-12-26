@@ -1492,14 +1492,17 @@ impl Store {
     }
 
     pub fn response_owner(&self, response_id: &str) -> Result<Option<String>> {
-        self.connection
-            .query_row(
-                "SELECT session_key FROM responses WHERE response_id = ?1",
-                params![response_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("read context response owner")
+        // Providers can reuse IDs. The primary key only guarantees uniqueness
+        // within a session, so never let row order select a conversation.
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT session_key FROM responses WHERE response_id = ?1 LIMIT 2")?;
+        let mut rows = statement.query([response_id])?;
+        let owner = rows.next()?.map(|row| row.get(0)).transpose()?;
+        if rows.next()?.is_some() {
+            bail!(super::AmbiguousResponseId);
+        }
+        Ok(owner)
     }
 
     /// Returns the archived originals in conversation order.
