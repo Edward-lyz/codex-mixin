@@ -181,24 +181,39 @@ pub fn find_command(name: &str) -> Option<PathBuf> {
             continue;
         }
         for candidate in super::path_executable_candidates(&directory, name) {
-            if !candidate.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if !std::fs::metadata(&candidate)
-                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-                {
-                    continue;
-                }
-            }
-            if matches_editor_launcher(name, &candidate) {
+            if is_executable_file(&candidate) && matches_editor_launcher(name, &candidate) {
                 return Some(candidate);
             }
         }
     }
+    if name == "pi" {
+        return pi_installer_launcher();
+    }
     None
+}
+
+/// The installer only links Pi onto PATH when a suitable directory exists.
+/// Its private copies of other tools must never take part in normal lookup.
+fn pi_installer_launcher() -> Option<PathBuf> {
+    let agent = match std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if let Ok(relative) = path.strip_prefix("~") {
+                super::home_dir_required().ok()?.join(relative)
+            } else {
+                path
+            }
+        }
+        None => super::home_dir_required().ok()?.join(".pi/agent"),
+    };
+    if !agent.is_absolute() || !agent.join("install/managed-install.json").is_file() {
+        return None;
+    }
+    let bin = agent.join("bin");
+    let launcher = bin.join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+    // The public link may be a symlink, the private launcher is a script.
+    (!bin.is_symlink() && !launcher.is_symlink() && is_executable_file(&launcher))
+        .then_some(launcher)
 }
 
 /// Several editors ship an executable named "code". VS Code also puts its
@@ -381,7 +396,7 @@ fn private_inference_product(path: &Path, rebranded_install: bool) -> bool {
         })
 }
 
-fn is_desktop_executable(path: &Path) -> bool {
+fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -469,7 +484,7 @@ pub fn cursor_editor_program() -> anyhow::Result<PathBuf> {
     let found = candidates
         .into_iter()
         .find(|(exe, product, rebranded_install)| {
-            is_desktop_executable(exe) && private_inference_product(product, *rebranded_install)
+            is_executable_file(exe) && private_inference_product(product, *rebranded_install)
         })
         .map(|(exe, _, _)| exe);
     found.ok_or_else(|| {

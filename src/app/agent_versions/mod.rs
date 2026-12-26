@@ -5,8 +5,8 @@
 //!
 //! Detection reads local state only: where a CLI is, how it was installed,
 //! what version it reports, and the version of a desktop app installed beside
-//! it. The newest version comes from the source that would update it (npm or
-//! Homebrew); when that cannot be read, `latest` stays `None` and `error`
+//! it. The newest version comes from the source that would update it (npm,
+//! Homebrew or Pi); when that cannot be read, `latest` stays `None` and `error`
 //! says why, so an unknown version is never shown as up to date. One agent is
 //! upgraded at a time, in this process and across processes. Version and
 //! newest-version answers are cached in this process only, so a fresh CLI
@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use crate::platform;
 use crate::platform::agent_cli::{AgentUpdateLock, DesktopApp, NpmGlobalInstall};
 
+mod pi;
+
 /// Timeout of one CLI version probe.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Skip native binaries and unusually large manifests during npm inspection.
@@ -36,12 +38,12 @@ const MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 const VERSION_CACHE_OK: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a failed version probe is remembered.
 const VERSION_CACHE_FAILED: Duration = Duration::from_secs(10 * 60);
-/// How long a newest version from npm or Homebrew is trusted.
+/// How long a newest version from an update source is trusted.
 const LATEST_CACHE_OK: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a failed newest-version read is remembered.
 const LATEST_CACHE_FAILED: Duration = Duration::from_secs(15 * 60);
-/// Timeout of one request to the npm registry.
-const NPM_TIMEOUT: Duration = Duration::from_secs(8);
+/// Timeout of one request for a released version.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Timeout of one Homebrew version query.
 const BREW_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout of one CLI upgrade, which downloads a release.
@@ -366,6 +368,7 @@ fn spec_for(id: &str) -> Option<&'static AgentSpec> {
 enum LatestSource {
     Npm(String),
     Brew { package: String, cask: bool },
+    ManagedPi,
 }
 
 /// How an installed CLI is brought up to date.
@@ -406,6 +409,7 @@ impl Updater {
     fn latest_cache_key(&self) -> String {
         match &self.latest {
             LatestSource::Npm(package) => format!("latest:npm:{package}"),
+            LatestSource::ManagedPi => "latest:pi:managed".to_owned(),
             LatestSource::Brew { package, cask } => {
                 let kind = if *cask { "cask" } else { "formula" };
                 format!("latest:brew:{kind}:{package}")
@@ -616,12 +620,17 @@ fn inspect_local(spec: &AgentSpec) -> LocalState {
 
 /// What the CLI at `bin` is, with the desktop app's version already read.
 fn inspect_cli(spec: &AgentSpec, bin: PathBuf, app_version: Option<String>) -> LocalState {
+    let real = platform::agent_cli::real_executable(&bin);
+    if spec.id == "pi"
+        && let Some(state) = pi::inspect(&bin, &real)
+    {
+        return state;
+    }
     let mut info = AgentCliInfo {
         app_version,
         path: Some(bin.to_string_lossy().into_owned()),
         ..AgentCliInfo::default()
     };
-    let real = platform::agent_cli::real_executable(&bin);
     // Version and updater detection must inspect the same launcher. npm
     // generates small scripts on systems without executable symlinks.
     let shim = if spec.npm.is_empty() {
@@ -1149,6 +1158,7 @@ async fn latest_version(updater: &Updater) -> CachedAnswer {
     }
     let fetched = match &updater.latest {
         LatestSource::Npm(package) => npm_latest(package).await,
+        LatestSource::ManagedPi => pi::latest().await,
         LatestSource::Brew { package, cask } => {
             brew_latest(updater.program.clone(), package.clone(), *cask).await
         }
@@ -1158,7 +1168,9 @@ async fn latest_version(updater: &Updater) -> CachedAnswer {
 
 /// Newest version of an npm package, the registry's `latest` tag.
 async fn npm_latest(package: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder().timeout(NPM_TIMEOUT).build()?;
+    let client = reqwest::Client::builder()
+        .timeout(RELEASE_TIMEOUT)
+        .build()?;
     let response = client
         .get(format!("{NPM_REGISTRY}{package}/latest"))
         .header(reqwest::header::ACCEPT, "application/json")
