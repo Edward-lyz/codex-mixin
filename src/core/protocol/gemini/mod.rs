@@ -873,10 +873,16 @@ fn append_gemini_input_item(
                 .unwrap_or_else(|| sanitize_tool_name(clean_call_id));
             let mut part = json!({"functionResponse":{"id": clean_call_id, "name": tool_name}});
             let response = &mut part["functionResponse"];
+            // A screenshot becomes an input_text marker on replay. Keep the
+            // same text rendering, without interpreting arbitrary JSON arrays
+            // or native Gemini attachment labels as Chat tool output.
             if let Some(parts) = item.get("output").and_then(Value::as_array)
-                && parts.iter().any(|p| p["type"] == "input_image")
+                && (parts.iter().any(|p| p["type"] == "input_image")
+                    || (!gemini_ingress
+                        && !parts.is_empty()
+                        && parts.iter().all(|p| p["type"] == "input_text")))
             {
-                attach_tool_images(response, parts, gemini_ingress)?;
+                attach_tool_parts(response, parts, gemini_ingress)?;
             } else {
                 let output = match item.get("output") {
                     Some(Value::String(s)) => s.clone(),
@@ -1035,7 +1041,10 @@ fn inline_image_part(part: &Value) -> Result<Value, GatewayError> {
         .ok_or_else(|| GatewayError::BadRequest("input_image missing image_url".to_owned()))?;
     let (mime, data) = url
         .strip_prefix("data:")
-        .and_then(|url| url.split_once(";base64,"))
+        .ok_or_else(|| {
+            GatewayError::BadRequest("Gemini requires an inline base64 image data URL".to_owned())
+        })?
+        .split_once(";base64,")
         .ok_or_else(|| {
             GatewayError::BadRequest("input_image data URL must be base64".to_owned())
         })?;
@@ -1045,7 +1054,7 @@ fn inline_image_part(part: &Value) -> Result<Value, GatewayError> {
 // Inbound Gemini encodes the response object first, then an optional label
 // immediately before each image. Only decode this layout for that adapter.
 // Use the current image bytes after normalization, never the original payload.
-fn attach_tool_images(
+fn attach_tool_parts(
     response: &mut Value,
     parts: &[Value],
     gemini_ingress: bool,
@@ -1102,7 +1111,9 @@ fn attach_tool_images(
     if !gemini_ingress {
         response["response"] = json!({"output": text.join("\n")});
     }
-    response["parts"] = Value::Array(images);
+    if !images.is_empty() {
+        response["parts"] = Value::Array(images);
+    }
     Ok(())
 }
 
