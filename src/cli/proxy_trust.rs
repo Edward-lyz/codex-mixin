@@ -2,8 +2,13 @@
 //!
 //! Gateway clients resolve proxies through `platform::proxy::ProxySelection`;
 //! this module reads that same policy and labels where it came from, so
-//! `doctor` and `interface --json` can explain why upstream requests fail.
-//! It never resolves a proxy of its own.
+//! `doctor` and `interface --json` can describe the route an upstream request
+//! takes. It never resolves a proxy of its own.
+//!
+//! A proxy URL may carry credentials, and a report can be shared verbatim, so
+//! only the validated scheme, host and port are ever exposed. Anything that
+//! does not parse as a supported proxy endpoint is reported as a fixed
+//! placeholder instead of the original text.
 
 use codex_mixin::platform::proxy::ProxySelection;
 use codex_mixin::provider::ProviderDefinition;
@@ -31,6 +36,10 @@ impl ProxySource {
 pub(super) struct ProxiedHost {
     pub(super) host: String,
     pub(super) proxy: String,
+    /// Whether the environment supplied this exact proxy URL. Compared before
+    /// redaction: a credential in `HTTPS_PROXY` must not be mistaken for a
+    /// different, system-configured proxy.
+    pub(super) from_environment: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +66,8 @@ pub(super) fn report(providers: &[ProviderDefinition]) -> ProxyReport {
         };
         let target = ProxiedHost {
             host: host.to_owned(),
-            proxy,
+            proxy: proxy_endpoint(&proxy),
+            from_environment: environment.contains(&proxy),
         };
         if !targets.contains(&target) {
             targets.push(target);
@@ -65,10 +75,7 @@ pub(super) fn report(providers: &[ProviderDefinition]) -> ProxyReport {
     }
     let source = if targets.is_empty() {
         ProxySource::None
-    } else if targets
-        .iter()
-        .all(|target| environment.contains(&target.proxy))
-    {
+    } else if targets.iter().all(|target| target.from_environment) {
         ProxySource::Environment
     } else {
         ProxySource::System
@@ -80,8 +87,40 @@ pub(super) fn report(providers: &[ProviderDefinition]) -> ProxyReport {
     }
 }
 
-/// The proxy URLs the environment can answer with. Used only to label a proxy
-/// the policy already resolved, never to resolve one.
+/// The proxy endpoint without credentials, path or query. `HTTPS_PROXY` and
+/// the OS settings commonly embed `user:password@`, which must not reach a
+/// diagnostic report.
+fn proxy_endpoint(proxy: &str) -> String {
+    const UNPARSEABLE: &str = "(unrecognized proxy endpoint)";
+    // Match reqwest's `IntoUrl`: a value without a scheme is retried with an
+    // `http://` prefix, so `host:port` and an OS `proxy=host:port` setting
+    // describe the same endpoint as `http://host:port`.
+    let parsed = url::Url::parse(proxy)
+        .or_else(|_| url::Url::parse(&format!("http://{proxy}")))
+        .ok();
+    let Some(url) = parsed.filter(url::Url::has_host) else {
+        return UNPARSEABLE.to_owned();
+    };
+    let Some(host) = url.host_str() else {
+        return UNPARSEABLE.to_owned();
+    };
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return UNPARSEABLE.to_owned();
+    }
+    // Explicit only: never print a path, query, username or password.
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}://{host}{port}", url.scheme())
+}
+
+/// The proxy endpoints the environment can answer with, already redacted.
+/// Used only to label a proxy the policy already resolved, never to resolve
+/// one.
 fn environment_proxies() -> Vec<String> {
     [
         "HTTPS_PROXY",
@@ -94,5 +133,6 @@ fn environment_proxies() -> Vec<String> {
     .iter()
     .filter_map(|name| std::env::var(name).ok())
     .filter(|value| !value.trim().is_empty())
+    .map(|value| proxy_endpoint(&value))
     .collect()
 }

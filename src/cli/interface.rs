@@ -66,7 +66,9 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
 }
 
 /// The proxy policy gateway clients apply to the configured upstreams, so a
-/// shell can warn before a TLS-terminating proxy breaks every request.
+/// shell can show the route a request takes. Reported independently of any
+/// certificate failure: a configured proxy is not evidence of interception,
+/// and an untrusted certificate is not evidence of a proxy.
 fn proxy_view() -> Value {
     let providers = codex_mixin::config::load_stored_config()
         .ok()
@@ -82,9 +84,10 @@ fn proxy_view() -> Value {
             .iter()
             .map(|target| json!({"host": target.host, "proxy": target.proxy}))
             .collect::<Vec<_>>(),
-        "hint": report
-            .in_effect
-            .then_some(codex_mixin::error::TLS_TRUST_HINT),
+        "hint": report.in_effect.then_some(
+            "a proxy is configured for these upstreams; if requests fail with certificate errors, \
+             check whether it intercepts TLS. `codex-mixin doctor` separates the two facts.",
+        ),
     })
 }
 

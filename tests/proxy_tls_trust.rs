@@ -1,7 +1,11 @@
-//! A TLS-terminating proxy in front of the upstreams breaks model discovery,
-//! speed tests and gateway output with an untrusted-certificate error that
-//! names neither the proxy nor a way out. Every surface that reports the
-//! failure must name the proxy instead.
+//! An upstream certificate no client trusts breaks model discovery, speed
+//! tests and gateway output at the TLS handshake, and the raw error names
+//! neither the cause nor a way out. These tests pin three separate facts:
+//!
+//! 1. an untrusted certificate is still rejected, never trusted or bypassed;
+//! 2. the proxy policy is reported independently of any certificate failure;
+//! 3. diagnostics carry a fixed event summary, never log excerpts or proxy
+//!    credentials, so a report can be shared verbatim.
 
 mod common;
 
@@ -25,14 +29,17 @@ use tokio_rustls::TlsAcceptor;
 const PROVIDER_ID: &str = "intercepted";
 const MODEL_ID: &str = "intercepted-model";
 const GATEWAY_KEY: &str = "gateway-key";
-const PROXY_HINT: &str = "TLS-terminating proxy";
+const PROXY_HINT: &str = "SSL Proxying";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const DAEMON_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// A marker that must never appear in any diagnostic surface.
+const SECRET: &str = "private-proxy-credential-marker";
 
-/// Discovery through a proxy that re-signs upstream certificates fails, and
-/// the failure is reported with the proxy on every surface: the structured
-/// error envelope, the human error line, `interface --json` and `doctor`.
+/// Discovery through a proxy whose upstream certificate is untrusted fails,
+/// and the failure is reported on every surface: the structured error
+/// envelope, the human error line, `interface --json` and `doctor`.
 #[tokio::test(flavor = "multi_thread")]
-async fn intercepted_discovery_names_the_proxy_on_every_surface() {
+async fn an_untrusted_upstream_certificate_is_explained_on_every_surface() {
     let upstream = spawn_untrusted_upstream().await;
     let (proxy, tunnels) = spawn_connect_proxy().await;
     let proxy_url = format!("http://{proxy}");
@@ -100,19 +107,135 @@ async fn intercepted_discovery_names_the_proxy_on_every_surface() {
     .await;
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
     let check = check(&report, "upstream_tls_trust");
-    assert_eq!(check["status"], "warning", "{report}");
+    // A configured proxy alone is not a failure and is not reported as one.
+    assert_eq!(check["status"], "ok", "{report}");
     assert!(
-        check["fix_hint"]
+        check["detail"]
             .as_str()
-            .is_some_and(|hint| hint.contains(PROXY_HINT)),
+            .is_some_and(|detail| detail.contains(&proxy_url)),
         "{report}"
     );
 }
 
-/// The same provider reached directly stays quiet: no proxy in effect, no
-/// hint, and `doctor` reports the upstream TLS trust as healthy.
+/// A credential-bearing proxy URL is reduced to scheme, host and port in both
+/// the machine-readable and the human report. Neither the credentials nor an
+/// unparseable proxy value is echoed back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_direct_upstream_reports_no_proxy_and_no_hint() {
+async fn proxy_credentials_stay_out_of_every_report() {
+    // A non-loopback upstream host: `ProxySelection` never applies the OS
+    // proxy to loopback, and the test must exercise the same resolution the
+    // gateway performs for a real upstream. The request never leaves the
+    // machine because the proxy is loopback and the test asserts on reports.
+    let upstream = spawn_models_upstream().await;
+    let (proxy, _tunnels) = spawn_connect_proxy().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(
+        root,
+        &config(format!("http://upstream.invalid:{}", upstream.port()), None),
+    );
+    let credentialed = format!("http://user:{SECRET}@{proxy}/?token={SECRET}");
+    let unparseable = format!("not a url {SECRET}");
+
+    let doctor = run_cli(
+        root,
+        Some(&credentialed),
+        &["--no-tui", "doctor", "--quick", "--json"],
+    )
+    .await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let rendered = report.to_string();
+    assert!(!rendered.contains(SECRET), "{rendered}");
+    assert!(
+        rendered.contains(&format!("http://{proxy}")),
+        "the redacted endpoint is still useful: {rendered}"
+    );
+
+    let interface = run_cli(
+        root,
+        Some(&credentialed),
+        &["--no-tui", "interface", "--json"],
+    )
+    .await;
+    let interface: Value = serde_json::from_slice(&interface.stdout).unwrap();
+    assert!(!interface.to_string().contains(SECRET), "{interface}");
+
+    let human = run_cli(
+        root,
+        Some(&credentialed),
+        &["--no-tui", "doctor", "--quick"],
+    )
+    .await;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(!combined.contains(SECRET), "{combined}");
+
+    // A value that is not a URL at all must not be copied verbatim either.
+    let doctor = run_cli(
+        root,
+        Some(&unparseable),
+        &["--no-tui", "doctor", "--quick", "--json"],
+    )
+    .await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(!report.to_string().contains(SECRET), "{report}");
+}
+
+/// The same untrusted certificate with no proxy in the path: still rejected,
+/// and the diagnosis points at the certificate rather than at a proxy that
+/// does not exist. This is the direct-TLS control for the proxied cases.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_untrusted_certificate_is_not_blamed_on_a_proxy() {
+    let upstream = spawn_untrusted_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(root, &config(format!("https://{upstream}"), None));
+
+    let discover = run_cli(
+        root,
+        None,
+        &[
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "discover",
+            PROVIDER_ID,
+        ],
+    )
+    .await;
+    assert!(
+        !discover.status.success(),
+        "an untrusted certificate must not be accepted: {}",
+        String::from_utf8_lossy(&discover.stdout)
+    );
+    let envelope: Value = serde_json::from_str(last_line(&discover.stderr)).unwrap();
+    let hint = envelope["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("certificate"), "{envelope}");
+    assert!(
+        hint.contains("validity dates"),
+        "without a proxy the certificate itself is the lead: {envelope}"
+    );
+
+    let interface = run_cli(root, None, &["--no-tui", "interface", "--json"]).await;
+    let interface: Value = serde_json::from_slice(&interface.stdout).unwrap();
+    assert_eq!(interface["proxy"]["in_effect"], false, "{interface}");
+
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "ok",
+        "{report}"
+    );
+}
+
+/// A healthy direct upstream stays quiet: no proxy in effect, no hint, and
+/// `doctor` reports upstream TLS trust as healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_healthy_direct_upstream_reports_no_proxy_and_no_hint() {
     let upstream = spawn_models_upstream().await;
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -145,11 +268,12 @@ async fn a_direct_upstream_reports_no_proxy_and_no_hint() {
     );
 }
 
-/// Output through the gateway fails the same way, and the run log records the
-/// rejected certificate so `doctor` reports it as an error rather than a
-/// warning about a proxy that might be in the path.
+/// A gateway started through the real `service start --log-file <custom>`
+/// entry point rejects the untrusted upstream certificate, and `doctor` finds
+/// the event in that non-default log even after the gateway has stopped. The
+/// event is attributed to the latest recorded run, not to a live process.
 #[tokio::test(flavor = "multi_thread")]
-async fn intercepted_gateway_output_is_diagnosed_from_the_run_log() {
+async fn a_stopped_gateway_custom_log_still_explains_the_certificate_failure() {
     let upstream = spawn_untrusted_upstream().await;
     let (proxy, _tunnels) = spawn_connect_proxy().await;
     let proxy_url = format!("http://{proxy}");
@@ -159,21 +283,35 @@ async fn intercepted_gateway_output_is_diagnosed_from_the_run_log() {
         root,
         &config(format!("https://{upstream}"), Some(GATEWAY_KEY.to_owned())),
     );
+    let custom_log = root.join("logs").join("custom gateway.log");
+    std::fs::create_dir_all(custom_log.parent().unwrap()).unwrap();
+    let _daemon = Daemon(root);
 
-    let mut command = common::tokio_cli(root);
-    command
-        .args(["start", "--bind", "127.0.0.1:0", "--log-file"])
-        .arg(root.join("gateway.log"))
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("https_proxy", &proxy_url)
-        .env_remove("NO_PROXY")
-        .env_remove("no_proxy")
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    let gateway = common::Gateway(command.spawn().unwrap());
+    // `service start` daemonizes and records the log it was given. Running
+    // from another working directory keeps the custom path non-default.
+    let launch = root.join("launch");
+    std::fs::create_dir(&launch).unwrap();
+    let started = daemon_control(
+        root,
+        Some(&launch),
+        Some(&proxy_url),
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            custom_log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "service start failed: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
     let bind = wait_for_bind(&root.join("runtime.json")).await;
     // The gateway routes on the catalog slug, not the upstream model id.
     let model = format!("{MODEL_ID}-{PROVIDER_ID}");
@@ -190,29 +328,26 @@ async fn intercepted_gateway_output_is_diagnosed_from_the_run_log() {
         .unwrap();
     assert!(
         !response.status().is_success(),
-        "the intercepted upstream answered {}",
+        "the untrusted upstream answered {}",
         response.status()
     );
-    wait_for_log(
-        &root.join("gateway.log"),
-        "upstream certificate is not trusted",
+    wait_for_log(&custom_log, "upstream TLS certificate is not trusted").await;
+
+    // Stop through the real entry point, then diagnose: the event belongs to
+    // the latest recorded run, so a stopped gateway is still diagnosable.
+    let stopped = daemon_control(
+        root,
+        None,
+        Some(&proxy_url),
+        &["--no-tui", "stop", "--allow-codex-disconnect"],
     )
     .await;
-    // `start` writes daemon metadata only when it daemonizes. Record the
-    // foreground gateway so doctor reads the --log-file it was given rather
-    // than the default path.
-    std::fs::write(
-        root.join("daemon.json"),
-        serde_json::to_vec(&json!({
-            "pid": gateway.0.id().unwrap_or_default(),
-            "bind": bind.to_string(),
-            "started_at": 1,
-            "log_file": root.join("gateway.log"),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    drop(gateway);
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}{}",
+        String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
 
     let doctor = run_cli(
         root,
@@ -221,14 +356,43 @@ async fn intercepted_gateway_output_is_diagnosed_from_the_run_log() {
     )
     .await;
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    let check = check(&report, "upstream_tls_trust");
-    assert_eq!(check["status"], "error", "{report}");
+    let log = check(&report, "gateway_log");
+    assert_eq!(
+        log["detail"].as_str().and_then(|detail| {
+            std::fs::canonicalize(detail)
+                .ok()?
+                .to_str()
+                .map(str::to_owned)
+        }),
+        std::fs::canonicalize(&custom_log)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned)),
+        "doctor must read the log `service start` was given: {report}"
+    );
+    let trust = check(&report, "upstream_tls_trust");
+    assert_eq!(trust["status"], "error", "{report}");
     assert!(
-        check["fix_hint"]
+        trust["message"]
             .as_str()
-            .is_some_and(|hint| hint.contains(PROXY_HINT)),
+            .is_some_and(|message| message.contains("latest gateway run")),
         "{report}"
     );
+    assert!(
+        trust["fix_hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains(&proxy_url)),
+        "{report}"
+    );
+    // Only the checks added here are required to be free of raw upstream
+    // error text. The pre-existing `providers[].detail` field is a separate,
+    // unshared diagnostic surface and still carries the upstream chain.
+    for id in ["gateway_log", "upstream_tls_trust"] {
+        let rendered = check(&report, id).to_string();
+        assert!(
+            !rendered.contains("invalid peer certificate") && !rendered.contains("UnknownIssuer"),
+            "{id} carries a fixed summary, not the raw upstream error: {rendered}"
+        );
+    }
 }
 
 fn config(base_url: String, gateway_api_key: Option<String>) -> StoredGatewayConfig {
@@ -256,25 +420,68 @@ fn save_config(root: &Path, config: &StoredGatewayConfig) {
     save_stored_config_to_path(&root.join("config.json"), config).unwrap();
 }
 
+/// Stops the background gateway even when an assertion unwinds the test.
+struct Daemon<'a>(&'a Path);
+
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        let _ = common::cli(self.0)
+            .args(["--no-tui", "stop", "--allow-codex-disconnect"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Runs the binary against `root`, optionally through `proxy`. The shared
 /// isolation points at a dead proxy and bypasses loopback; a real interception
 /// needs neither, so both are replaced.
 async fn run_cli(root: &Path, proxy: Option<&str>, args: &[&str]) -> Output {
+    daemon_control(root, None, proxy, args).await
+}
+
+/// Runs a CLI command with stdout/stderr in files: a detached daemon child can
+/// retain inherited pipe handles, so waiting on the control process must not
+/// wait for EOF on those pipes.
+async fn daemon_control(
+    root: &Path,
+    current_dir: Option<&Path>,
+    proxy: Option<&str>,
+    args: &[&str],
+) -> Output {
     let root = root.to_path_buf();
+    let current_dir = current_dir.map(Path::to_path_buf);
     let proxy = proxy.map(str::to_owned);
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     tokio::task::spawn_blocking(move || {
         let mut command = common::cli(&root);
+        if let Some(dir) = current_dir {
+            command.current_dir(dir);
+        }
         if let Some(proxy) = proxy {
             command
                 .env("HTTPS_PROXY", &proxy)
                 .env("https_proxy", &proxy)
+                .env("HTTP_PROXY", &proxy)
+                .env("http_proxy", &proxy)
                 .env_remove("NO_PROXY")
                 .env_remove("no_proxy")
                 .env_remove("ALL_PROXY")
                 .env_remove("all_proxy");
         }
-        command.args(&args).output().unwrap()
+        let stdout = root.join("cli.stdout");
+        let stderr = root.join("cli.stderr");
+        let status = command
+            .args(&args)
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .status()
+            .unwrap();
+        Output {
+            status,
+            stdout: std::fs::read(stdout).unwrap(),
+            stderr: std::fs::read(stderr).unwrap(),
+        }
     })
     .await
     .unwrap()
@@ -293,8 +500,9 @@ fn check<'a>(report: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("doctor report is missing {id}: {report}"))
 }
 
-/// A TLS upstream whose certificate is signed by a root no client trusts: the
-/// shape a TLS-terminating proxy presents after re-signing a request.
+/// A TLS upstream whose certificate is signed by a root no client trusts.
+/// This proves the certificate is still rejected; it does not prove who
+/// re-signed it, which is why the diagnosis never claims interception.
 async fn spawn_untrusted_upstream() -> SocketAddr {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -384,7 +592,7 @@ async fn spawn_models_upstream() -> SocketAddr {
 }
 
 async fn wait_for_bind(path: &Path) -> String {
-    let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + DAEMON_COMMAND_TIMEOUT;
     loop {
         if let Ok(bytes) = std::fs::read(path)
             && let Ok(runtime) = serde_json::from_slice::<Value>(&bytes)

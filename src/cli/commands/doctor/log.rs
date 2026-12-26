@@ -2,14 +2,14 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use codex_mixin::error::is_tls_trust_failure;
+use codex_mixin::error::{TLS_CERTIFICATE_EVENT, is_tls_trust_failure};
 
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
-use crate::cli::runtime::{daemon_metadata_path, default_log_file_path, load_daemon_metadata};
+use crate::cli::runtime::{daemon_metadata_path, load_daemon_metadata};
 
 pub(super) fn check_gateway_log() -> DoctorCheck {
     // Follow the same choice as `service logs`, including `start --log-file`.
-    let path = match gateway_log_path() {
+    let path = match resolved_gateway_log_path() {
         Ok(Some(path)) => path,
         Ok(None) => {
             // Legacy records have no startup directory. A same-named file in
@@ -33,7 +33,7 @@ pub(super) fn check_gateway_log() -> DoctorCheck {
                 "gateway_log",
                 "Runtime log",
                 DoctorStatus::Error,
-                "cannot locate the gateway log because daemon metadata could not be read",
+                "cannot locate the gateway log because its metadata could not be read",
             )
             .detail(daemon_metadata_path().display().to_string());
         }
@@ -86,6 +86,24 @@ const GATEWAY_START_MARKER: &str = "gateway process starting";
 
 /// Return the file size and ERROR count since the last start in its tail.
 fn scan_recent_log_errors(path: &Path) -> io::Result<(u64, usize)> {
+    let tail = read_current_run(path)?;
+    let errors = tail
+        .current_run
+        .lines()
+        .filter(|line| line.contains(" ERROR "))
+        .count();
+    Ok((tail.bytes, errors))
+}
+
+/// A regular file's last 64 KiB, cut to the most recent startup marker so
+/// only the latest run is inspected. The run may belong to a gateway process
+/// that has already exited.
+struct LogTail {
+    bytes: u64,
+    current_run: String,
+}
+
+fn read_current_run(path: &Path) -> io::Result<LogTail> {
     // Opening a named pipe for reading can block until a writer appears.
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
@@ -102,53 +120,31 @@ fn scan_recent_log_errors(path: &Path) -> io::Result<(u64, usize)> {
     let tail = String::from_utf8_lossy(&tail);
     let current_run = tail
         .rfind(GATEWAY_START_MARKER)
-        .map_or(tail.as_ref(), |index| &tail[index..]);
-    let errors = current_run
-        .lines()
-        .filter(|line| line.contains(" ERROR "))
-        .count();
-    Ok((bytes, errors))
+        .map_or(tail.as_ref(), |index| &tail[index..])
+        .to_owned();
+    Ok(LogTail { bytes, current_run })
 }
 
 /// The log the gateway actually writes, including `start --log-file`.
-/// `Ok(None)` means the recorded path cannot be used safely.
-fn gateway_log_path() -> anyhow::Result<Option<PathBuf>> {
-    match load_daemon_metadata()? {
-        Some(daemon) if daemon.log_file.is_relative() => Ok(None),
-        Some(daemon) => Ok(Some(daemon.log_file)),
-        None => Ok(Some(default_log_file_path())),
-    }
+/// `None` means the recorded path cannot be used safely.
+fn gateway_log_path() -> Option<PathBuf> {
+    resolved_gateway_log_path().ok().flatten()
 }
 
-/// The last line of the current gateway run that reports an upstream
-/// certificate which is not trusted, if the run recorded one.
-pub(super) fn latest_tls_trust_failure() -> Option<String> {
-    let path = gateway_log_path().ok().flatten()?;
-    let tail = current_run_tail(&path)?;
-    tail.lines()
-        .rfind(|line| is_tls_trust_failure(line))
-        .map(|line| truncated(line, 240))
+fn resolved_gateway_log_path() -> anyhow::Result<Option<PathBuf>> {
+    crate::cli::runtime::resolve_gateway_log_path(load_daemon_metadata)
 }
 
-/// The tail of the log, cut to the most recent startup marker so only the
-/// current run is inspected.
-fn current_run_tail(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    let offset = metadata.len().saturating_sub(LOG_SCAN_TAIL_BYTES);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    let tail = String::from_utf8_lossy(&tail);
-    let start = tail.rfind(GATEWAY_START_MARKER).unwrap_or(0);
-    Some(tail[start..].to_owned())
-}
-
-fn truncated(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.trim().to_owned();
-    }
-    let mut text: String = raw.trim().chars().take(max_chars).collect();
-    text.push_str("...");
-    text
+/// Whether the latest recorded gateway run rejected an upstream certificate.
+/// Returns the fixed event summary, never the log line: a shared report must
+/// not carry upstream URLs, headers or free-form upstream error text.
+/// `None` covers both "no such event" and "the log cannot be inspected", and
+/// the sibling `gateway_log` check reports which of the two it is.
+pub(super) fn latest_upstream_certificate_failure() -> Option<&'static str> {
+    let path = gateway_log_path()?;
+    let tail = read_current_run(&path).ok()?;
+    tail.current_run
+        .lines()
+        .any(is_tls_trust_failure)
+        .then_some(TLS_CERTIFICATE_EVENT)
 }
