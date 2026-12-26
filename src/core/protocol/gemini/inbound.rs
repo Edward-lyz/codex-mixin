@@ -189,7 +189,11 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
                 fields(blob, &["mimeType", "data"], "inlineData")?;
                 has_image = true;
                 let mut message = json!({"type":"message", "role":"user"});
-                message["content"] = Value::Array(vec![inline_image(blob)?]);
+                // Responses requires detail on message images, while images
+                // in a function output use a separate, optional-detail shape.
+                let mut image = inline_image(blob)?;
+                image["detail"] = json!("auto");
+                message["content"] = Value::Array(vec![image]);
                 input.push(message);
             } else if let Some(call) = part.get("functionCall") {
                 if role != "model" {

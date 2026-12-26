@@ -1208,6 +1208,82 @@ async fn rewrites_named_unpaired_function_output_before_anthropic_conversion() {
 }
 
 #[tokio::test]
+async fn responses_gets_required_detail_on_messages_and_gemini_user_images() {
+    let (upstream, requests) = spawn_baidu_protocol_upstream().await;
+    let mut config = test_config(upstream);
+    configure_custom_headers_from_env(&mut config);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let image = png_data_url(16, 16);
+    let data = image.split_once(',').unwrap().1;
+    let link = "https://images.example.invalid/diagram.png";
+    let source = json!({"type":"base64","media_type":"image/png","data":data});
+    let response = client.post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"Kimi-K2.7-Code-custom","max_tokens":512,"stream":true,
+            "messages":[
+                {"role":"user","content":"open the diagram"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"shot","name":"view","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"shot","content":[{"type":"image","source":source}]},
+                    {"type":"text","text":"compare"},
+                    {"type":"image","source":source},
+                    {"type":"image","source":{"type":"url","url":link}}
+                ]}
+            ]
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("event: message_stop")
+    );
+
+    let response = client
+        .post(format!(
+            "{gateway}/v1beta/models/Kimi-K2.7-Code-custom:streamGenerateContent?alt=sse"
+        ))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&json!({"contents":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"image/png","data":data}}
+        ]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("\"finishReason\":\"STOP\"")
+    );
+
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let input = &sent[0]["body"]["input"];
+    assert_eq!(input[2]["call_id"], "shot");
+    assert_eq!(
+        input[2]["output"],
+        json!([{"type":"input_image","image_url":image}])
+    );
+    let expected = json!({"type":"input_image","image_url":image,"detail":"auto"});
+    assert_eq!(input[3]["content"][0]["text"], "compare");
+    assert_eq!(input[3]["content"][1], expected);
+    assert_eq!(
+        input[3]["content"][2],
+        json!({"type":"input_image","image_url":link,"detail":"auto"})
+    );
+    assert_eq!(sent[1]["body"]["input"][0]["content"][0], expected);
+}
+
+#[tokio::test]
 async fn converts_anthropic_messages_for_openai_responses_models() {
     let (upstream_url, requests) = spawn_baidu_protocol_upstream().await;
     let mut config = test_config(upstream_url);
