@@ -232,13 +232,27 @@ fn mini_activity_bars(bars: &[MiniActivityBar], cx: &App) -> impl IntoElement {
         }))
 }
 
+pub(crate) fn format_quota_percent(value: f64) -> String {
+    if value > 0.0 && value < 1.0 {
+        "<1%".to_owned()
+    } else if value > 99.0 && value < 100.0 {
+        ">99%".to_owned()
+    } else {
+        format!("{value:.0}%")
+    }
+}
+
 pub(crate) fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
-    match currency {
+    let tiny = value > 0.0 && value < 0.01;
+    let value = if tiny { 0.01 } else { value };
+    let amount = match currency {
         Some("CNY") => format!("\u{00a5}{value:.2}"),
         Some("USD") => format!("${value:.2}"),
         Some(code) => format!("{value:.2} {code}"),
+        None if value > 0.0 && value < 1.0 => format!("{value:.2}"),
         None => compact_number(value),
-    }
+    };
+    if tiny { format!("<{amount}") } else { amount }
 }
 
 fn format_usd(value: f64) -> String {
@@ -285,6 +299,49 @@ fn pick_mini_bars<'a>(
     } else {
         None
     }
+}
+
+fn quota_details(entry: &QuotaEntry) -> Option<String> {
+    if entry.error.is_some() {
+        return None;
+    }
+    let amount = |value| format_currency_amount(value, entry.currency.as_deref());
+    let mut details = Vec::new();
+    if let Some(balance) = entry.wallet_balance()
+        && (entry.remaining != Some(balance)
+            || (entry.used.is_some() && entry.limit.is_some_and(|limit| limit > 0.0)))
+    {
+        details.push(t!("panel.quota_balance", amount = amount(balance)).into_owned());
+    }
+    if let Some(used) = entry.monthly_usage {
+        let spend = match entry.limit {
+            Some(limit) => format!("{} / {}", amount(used), amount(limit)),
+            None => amount(used),
+        };
+        details.push(t!("panel.quota_monthly_spend", amount = spend).into_owned());
+    } else if entry.quota_id.as_deref() == Some("balance")
+        && entry.used.is_none()
+        && let Some(limit) = entry.limit
+    {
+        details.push(t!("panel.quota_limit", amount = amount(limit)).into_owned());
+    }
+    if let Some(sessions) = &entry.sessions {
+        details.push(
+            t!(
+                "panel.quota_sessions",
+                used = sessions.used,
+                limit = sessions.limit
+            )
+            .into_owned(),
+        );
+    }
+    if entry.free == Some(true) {
+        details.push(t!("panel.quota_free").into_owned());
+    }
+    if entry.credits == Some(true) {
+        details.push(t!("panel.quota_credits").into_owned());
+    }
+    (!details.is_empty()).then(|| details.join(" \u{00b7} "))
 }
 
 fn render_quota_row(
@@ -366,7 +423,7 @@ fn render_quota_row(
                                     .text_size(px(if compact { 12.5 } else { 13.0 }))
                                     .font_semibold()
                                     .text_color(pct_color)
-                                    .child(format!("{:.0}%", remaining * 100.0)),
+                                    .child(format_quota_percent(f64::from(remaining * 100.0))),
                             )
                             .children(reset_badge(countdown, cx)),
                     )
@@ -395,7 +452,7 @@ fn render_quota_row(
                     .truncate()
                     .text_size(px(if compact { 12.0 } else { 12.5 }))
                     .text_color(colors.muted_foreground)
-                    .child(entry.label.clone()),
+                    .child(entry.display_label()),
             )
             .child(
                 div()
@@ -441,7 +498,7 @@ fn render_quota_row(
                 .truncate()
                 .text_size(px(if compact { 12.0 } else { 12.5 }))
                 .text_color(colors.muted_foreground)
-                .child(entry.label.clone()),
+                .child(entry.display_label()),
         )
         .child(
             div()
@@ -546,6 +603,21 @@ pub fn render_quota_card(
         .enumerate()
         .map(|(index, entry)| {
             let row = render_quota_row(&provider.id, index, entry, density, series, cx);
+            let row = if let Some(details) = quota_details(entry) {
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(row)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(details),
+                    )
+                    .into_any_element()
+            } else {
+                row
+            };
             let Some(quota_id) = entry.quota_id.as_ref().filter(|key| !key.is_empty()) else {
                 return row;
             };

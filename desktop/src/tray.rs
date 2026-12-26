@@ -11,7 +11,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::console::{Console, Page};
 use crate::model::ServiceStatus;
 use crate::panel;
-use crate::quota_card::format_currency_amount;
+use crate::quota_card::{format_currency_amount, format_quota_percent};
 use crate::store::Store;
 
 #[cfg(target_os = "macos")]
@@ -214,7 +214,7 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
                 });
             if let Some(value) = remaining.or(entry.used) {
                 let reading = if percent {
-                    format!("{value:.0}%")
+                    format_quota_percent(value)
                 } else {
                     let currency = entry.currency.as_deref().filter(|code| {
                         code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic())
@@ -224,11 +224,12 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
                 let amount = if remaining.is_none() {
                     t!("panel.quota_used", amount = &reading).into_owned()
                 } else {
-                    reading
+                    reading.clone()
                 };
                 tooltip = format!(
                     "{tooltip} \u{00b7} {amount} \u{00b7} {} \u{00b7} {}",
-                    entry.label, provider.display_name
+                    entry.display_label(),
+                    provider.display_name
                 );
                 #[cfg(target_os = "macos")]
                 {
@@ -249,7 +250,11 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
                     let magnitude = value.abs();
                     let digits = if magnitude.round() > max {
                         format!("{}+", max as u32 / 10)
-                    } else if !percent && magnitude > 0.0 && magnitude < 1.0 {
+                    } else if percent {
+                        reading.trim_end_matches('%').to_owned()
+                    } else if magnitude > 0.0 && magnitude < 0.1 {
+                        if prefix.is_empty() { "<.1" } else { "<1" }.to_owned()
+                    } else if magnitude > 0.0 && magnitude < 1.0 {
                         format!("{magnitude:.1}").trim_start_matches('0').to_owned()
                     } else {
                         format!("{magnitude:.0}")
@@ -343,6 +348,7 @@ fn render_icon(running: bool, badge: Option<&str>) -> anyhow::Result<Icon> {
         } else {
             TEXT_WIDTH
         };
+        let number = number.replace('<', "&lt;");
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
             <rect x="1" y="2" width="30" height="28" rx="6" fill="{bg}" stroke="{fg}" stroke-width="2"/>
