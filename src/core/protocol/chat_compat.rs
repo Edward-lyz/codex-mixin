@@ -157,8 +157,14 @@ fn append_chat_message(message: &Value, input: &mut Vec<Value>) -> Result<(), Ga
             "content":[{"type":"reasoning_text","text":text}]}));
     }
     if role == "tool" {
-        let content = string(message, "content")?;
-        input.push(json!({"type":"function_call_output","call_id":string(message,"tool_call_id")?,"output":content}));
+        let call_id = string(message, "tool_call_id")?;
+        let mut item = json!({"type":"function_call_output","call_id":call_id});
+        item["output"] = match message.get("content") {
+            Some(Value::String(text)) => Value::String(text.clone()),
+            Some(Value::Array(_)) => Value::Array(chat_content(message, role)?),
+            _ => return Err(bad("tool content must be text or an array")),
+        };
+        input.push(item);
         return Ok(());
     }
     if !matches!(role, "user" | "assistant" | "system" | "developer") {
@@ -197,20 +203,59 @@ fn chat_content(message: &Value, role: &str) -> Result<Vec<Value>, GatewayError>
         Some(Value::Array(content)) => {
             for part in content {
                 match string(part, "type")? {
-                        "text" => parts.push(json!({"type":if role == "assistant" {"output_text"} else {"input_text"},"text":string(part,"text")?})),
-                        "image_url" if role == "user" => {
-                            let image = part.get("image_url").ok_or_else(|| bad("missing image_url"))?;
-                            let url = string(image,"url")?;
-                            parts.push(json!({"type":"input_image","image_url":url,"detail":image.get("detail").cloned().unwrap_or(json!("auto"))}));
+                    "text" => parts.push(json!({
+                        "type":if role == "assistant" {"output_text"} else {"input_text"},
+                        "text":string(part,"text")?
+                    })),
+                    // OpenCode also sends screenshots in tool results. Keep them
+                    // on the call until the target adapter places the media.
+                    "image_url" if matches!(role, "user" | "tool") => {
+                        let image = part
+                            .get("image_url")
+                            .ok_or_else(|| bad("missing image_url"))?;
+                        let url = string(image, "url")?;
+                        if role == "tool" {
+                            validate_tool_image(image, url)?;
                         }
-                        other => return Err(bad(format!("unsupported {role} content type: {other}"))),
+                        parts.push(json!({
+                            "type":"input_image","image_url":url,
+                            "detail":image.get("detail").cloned().unwrap_or(json!("auto"))
+                        }));
                     }
+                    other => return Err(bad(format!("unsupported {role} content type: {other}"))),
+                }
             }
         }
         None | Some(Value::Null) if role == "assistant" && message.get("tool_calls").is_some() => {}
         _ => return Err(bad("message content must be text or an array")),
     }
     Ok(parts)
+}
+
+fn validate_tool_image(image: &Value, url: &str) -> Result<(), GatewayError> {
+    if let Some(detail) = image.get("detail")
+        && !matches!(detail.as_str(), Some("auto" | "low" | "high" | "original"))
+    {
+        return Err(bad("invalid tool image detail"));
+    }
+    let valid = if let Some(data) = url.strip_prefix("data:") {
+        data.split_once(";base64,").is_some_and(|(mime, payload)| {
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) && !payload.is_empty()
+        })
+    } else {
+        url::Url::parse(url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+    };
+    if !valid {
+        return Err(bad("invalid tool image URL"));
+    }
+    Ok(())
 }
 
 fn usage(value: &Value) -> Value {
