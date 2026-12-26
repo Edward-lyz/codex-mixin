@@ -20,6 +20,7 @@ use anyhow::{Context, anyhow, ensure};
 use serde_json::{Value, json};
 
 use crate::platform::ensure_owner_only_dir;
+use crate::plugin::contract::MissingPluginAction;
 use crate::plugin::extensions::Registration;
 use crate::plugin::{
     ActionExecutionResult, HealthRecord, InstalledPluginSummary, MarketEntry, NativePluginStatus,
@@ -94,7 +95,24 @@ pub use crate::plugin_host::tools::{HttpAccess, PluginTools};
 
 pub async fn status() -> anyhow::Result<NativePluginStatus> {
     let plugin_root = root()?;
-    let installed = load_installed_plugins(&plugin_root)?;
+    // Classify missing packages in the same registry snapshot as loaded ones.
+    let (installed, missing_disabled_plugins) = tokio::task::spawn_blocking({
+        let root = plugin_root.clone();
+        move || -> anyhow::Result<_> {
+            let mut missing = BTreeMap::new();
+            let installed =
+                plugin_host::store::load_installed_plugins_with_missing(&root, |id, record| {
+                    let action = if record.plan.is_some() {
+                        MissingPluginAction::Update
+                    } else {
+                        MissingPluginAction::ReviewSource
+                    };
+                    missing.insert(id, action);
+                })?;
+            Ok((installed, missing))
+        }
+    })
+    .await??;
     let health = load_health_records(&plugin_root)?;
     let plugin_reports = plugin_host::reports::status(&plugin_root, &installed);
     let toasts = plugin_host::toasts::pending(&plugin_root, &installed);
@@ -108,6 +126,7 @@ pub async fn status() -> anyhow::Result<NativePluginStatus> {
         node_available: node_ver.is_some(),
         node_version: node_ver,
         plugins,
+        missing_disabled_plugins,
         health,
         plugin_reports,
     })

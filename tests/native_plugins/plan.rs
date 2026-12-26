@@ -281,6 +281,68 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
 }
 
 #[tokio::test]
+async fn status_identifies_missing_disabled_packages_without_restoring_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registry = root.join("native-plugins");
+    let installed = registry.join("installed");
+    for (id, schema) in [("legacy", 1), ("approved", 2)] {
+        let source = root.join(format!("private-source-{id}"));
+        fs::create_dir(&source).unwrap();
+        let manifest = json!({
+            "schema_version":schema, "plugin_api":{"major":1,"min_minor":0,"max_minor":0},
+            "id":id, "name":"Status fixture", "version":"1.0.0", "description":"Local fixture",
+            "kinds":["middleware"], "runtime":{"kind":"declarative"}
+        });
+        fs::write(source.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+        run_cli_json(
+            root,
+            &["plugin", "install", source.to_str().unwrap(), "--json"],
+            &[],
+        )
+        .await;
+        run_cli_json(root, &["plugin", "disable", id, "--json"], &[]).await;
+        fs::rename(installed.join(id), root.join(id)).unwrap();
+    }
+    let state = fs::read(registry.join("state.json")).unwrap();
+    let generation = fs::read(registry.join("generation")).unwrap();
+    let args = ["plugin", "status", "--json"];
+    let status = run_cli_json(root, &args, &[]).await;
+    assert_eq!(status["plugins"], json!([]));
+    assert_eq!(
+        status["missing_disabled_plugins"],
+        json!({"approved":"update","legacy":"review_source"})
+    );
+    assert!(!status.to_string().contains("private-source-"));
+    let text = run_cli_output(root, &["plugin", "status"], &[]).await;
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("approved [disabled, package missing]"));
+    assert!(text.contains("plugin update approved"));
+    assert!(text.contains("legacy [disabled, package missing]"));
+    assert!(text.contains("plugin plan SOURCE"));
+    assert!(!text.contains("plugin update legacy"));
+    assert!(!text.contains("Installed plugins: none"));
+    assert!(!installed.join("approved").exists());
+    assert!(!installed.join("legacy").exists());
+    assert_eq!(fs::read(registry.join("state.json")).unwrap(), state);
+    assert_eq!(fs::read(registry.join("generation")).unwrap(), generation);
+
+    fs::rename(root.join("approved"), installed.join("approved")).unwrap();
+    let mixed = run_cli_json(root, &args, &[]).await;
+    assert_eq!(mixed["plugins"][0]["id"], "approved");
+    assert_eq!(mixed["plugins"][0]["enabled"], false);
+    assert_eq!(
+        mixed["missing_disabled_plugins"],
+        json!({"legacy":"review_source"})
+    );
+    // A partial directory is not eligible for missing-directory recovery.
+    fs::create_dir(installed.join("legacy")).unwrap();
+    let partial = run_cli_json(root, &args, &[]).await;
+    assert!(partial.get("missing_disabled_plugins").is_none());
+}
+
+#[tokio::test]
 async fn node_plan_does_not_start_the_entrypoint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

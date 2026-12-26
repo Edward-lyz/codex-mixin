@@ -428,6 +428,15 @@ pub struct PluginToast {
     pub variant: String,
 }
 
+/// Suggested manual action for a disabled installation whose entire package
+/// directory is gone. The receipt is verified only when the user runs update.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingPluginAction {
+    Update,
+    ReviewSource,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NativePluginStatus {
     #[serde(default)]
@@ -441,6 +450,9 @@ pub struct NativePluginStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_version: Option<String>,
     pub plugins: Vec<InstalledPluginSummary>,
+    /// Keyed by installation ID. Missing packages have no manifest to summarize.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_disabled_plugins: BTreeMap<String, MissingPluginAction>,
     pub health: Vec<HealthRecord>,
     /// Plug-in self-reported model load, tags and extra usage keyed by plug-in
     /// id. Only enabled plug-ins with current activations are listed.

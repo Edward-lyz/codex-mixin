@@ -17,7 +17,7 @@ pub(in crate::cli) enum NativePluginCommand {
     Tools(plugin_tools::ToolsArgs),
     /// Manage named subscription accounts in an approved credential slot.
     Account(plugin_accounts::AccountArgs),
-    /// Show installed native plugins, runtime availability, and health records.
+    /// Show installed plugins, missing disabled packages, available runtimes and health.
     Status {
         #[arg(long)]
         json: bool,
@@ -657,6 +657,8 @@ async fn run_plan(
 }
 
 async fn run_status(json: bool) -> anyhow::Result<()> {
+    use codex_mixin::plugin::contract::MissingPluginAction;
+
     let status = native_plugins::status().await?;
     if json {
         return print_json(&status);
@@ -669,7 +671,7 @@ async fn run_status(json: bool) -> anyhow::Result<()> {
             .as_deref()
             .unwrap_or("not available (declarative plugins still work)")
     );
-    if status.plugins.is_empty() {
+    if status.plugins.is_empty() && status.missing_disabled_plugins.is_empty() {
         println!("Installed plugins: none");
     } else {
         for plugin in &status.plugins {
@@ -682,6 +684,19 @@ async fn run_status(json: bool) -> anyhow::Result<()> {
                 "  {} {} [{}] - {}",
                 plugin.id, plugin.version, state, plugin.description
             );
+        }
+        for (id, action) in &status.missing_disabled_plugins {
+            println!("  {id} [disabled, package missing]");
+            match action {
+                MissingPluginAction::Update => {
+                    println!("    Restore with `codex-mixin --no-tui plugin update {id}`");
+                }
+                MissingPluginAction::ReviewSource => {
+                    println!(
+                        "    No approval receipt. Review the original source with `codex-mixin --no-tui plugin plan SOURCE` before reinstalling."
+                    );
+                }
+            }
         }
     }
     Ok(())

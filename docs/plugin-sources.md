@@ -20,6 +20,15 @@ codex-mixin --no-tui plugin install 'npm:@example/mixin-plugin@1.2.3' --approve-
 
 npm 工件必须由同一注册表域返回，包名、精确版本、SHA-512 完整性和 Mixin 清单版本都需匹配。GitHub 使用完整的 40 位十六进制提交，下载地址采用 codeload 的固定提交归档。两种来源均拒绝 HTTP 重定向。宿主记录实际工件 SHA-256 和解包内容摘要。
 
+## 查找已停用的缺包插件
+
+在任意目录运行 `codex-mixin --no-tui plugin status`。停用的插件如果整个安装目录已丢失，状态列表会显示其 ID、停用状态和下一步操作。查询只读本地状态，保留现有授权和启停选择。
+
+自动化可读取 `plugin status --json` 的可选字段 `missing_disabled_plugins`。它将插件 ID 映射到建议动作，空时省略。原有 `plugins` 数组继续提供有清单的插件摘要。
+
+- `update` 表示有原审批回执。运行 `codex-mixin --no-tui plugin update ID`，宿主会在恢复时核验原来源和包内容。
+- `review_source` 表示缺少审批回执。找到可信的原始来源后，先运行 `codex-mixin --no-tui plugin plan SOURCE --json` 审查，再决定是否重新安装。
+
 ## 检查与更新
 
 ```sh
