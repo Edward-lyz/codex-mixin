@@ -30,6 +30,13 @@ use crate::provider::{ProviderRegistry, ProviderRuntime};
 use crate::upstream::UpstreamAccess;
 use crate::web_search::WebSearchCapabilities;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutePurpose {
+    General,
+    Messages,
+    MessagesCount,
+}
+
 struct ProviderStreamPlan<'a> {
     downstream_model: Option<&'a str>,
     catalog_slug: &'a str,
@@ -231,21 +238,29 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        self.resolve_route(model, false).await
+        self.resolve_route(model, RoutePurpose::General).await
     }
 
     pub(crate) async fn resolve_messages_route(
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        self.resolve_route(model, true).await
+        self.resolve_route(model, RoutePurpose::Messages).await
+    }
+
+    pub(crate) async fn resolve_count_route(
+        &self,
+        model: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        self.resolve_route(model, RoutePurpose::MessagesCount).await
     }
 
     async fn resolve_route(
         &self,
         model: &str,
-        accept_native_id: bool,
+        purpose: RoutePurpose,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        let accept_native_id = purpose != RoutePurpose::General;
         if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
             let target = self
                 .resolve_model_reference(&route.source)
@@ -295,7 +310,10 @@ impl GatewayExecutor {
         if auto_review
             && let Ok(route) = self.default_model_route(model, super::AUTO_REVIEW_MODEL_SLUG)
             && let Some((endpoint, _)) = route.native_responses()
-            && self.upstream.bound_responses_auth(endpoint).await.is_ok()
+            // Local token estimates only need the binding. Looking up
+            // outbound credentials here may trigger an OAuth refresh.
+            && (purpose == RoutePurpose::MessagesCount
+                || self.upstream.bound_responses_auth(endpoint).await.is_ok())
         {
             return Ok(route);
         }
@@ -380,50 +398,6 @@ impl GatewayExecutor {
             native_responses: None,
             failover_entry: None,
         })
-    }
-
-    /// A token estimate needs a binding, never a refreshed upstream credential.
-    pub(crate) async fn resolve_count_route(
-        &self,
-        model: &str,
-    ) -> Result<super::ResolvedModelRoute, GatewayError> {
-        if super::failover::route_by_entry(&self.config.failover_routes, model).is_some() {
-            return self.resolve_model_route(model).await;
-        }
-        let review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
-        let route = if review {
-            // Only the implicit review alias probes outbound auth. Respect a
-            // pinned target (including a delisted one) before trying a binding.
-            let mapped = super::ModelRouter::new(
-                &self.config.fusion_profiles,
-                &self.config.failover_routes,
-                &self.providers,
-            )
-            .resolve(model);
-            if mapped.is_ok()
-                || self.providers.resolve_known(model).is_some()
-                || self.providers.providers().iter().any(|provider| {
-                    provider.definition().enabled
-                        && provider.definition().auto_review_model.is_some()
-                })
-            {
-                return self.bind_model_route(mapped?);
-            }
-            self.default_model_route(model, super::AUTO_REVIEW_MODEL_SLUG)
-                .or(mapped)
-        } else {
-            self.resolve_model_route(model).await
-        };
-        // Preserve the Messages registry's uniqueness check and never
-        // reinterpret a hidden catalog route or an official model as an alias.
-        if route.is_err()
-            && self.providers.resolve_known(model).is_none()
-            && (review || !crate::provider::is_official_model_slug(model))
-            && let Some(selected) = self.providers.resolve_native_model(model)
-        {
-            return self.resolve_model_reference(selected.catalog_slug);
-        }
-        route
     }
 
     pub(crate) async fn resolve_responses_route(
