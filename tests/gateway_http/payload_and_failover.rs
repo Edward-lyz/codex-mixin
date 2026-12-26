@@ -699,6 +699,37 @@ async fn responses_cut_before_output_can_still_use_the_configured_backup() {
 }
 
 #[tokio::test]
+async fn responses_named_terminal_without_json_type_never_replays_on_a_backup() {
+    for status in ["completed", "incomplete"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let event = json!({"response":{"id":"resp_primary","model":body["model"],"status":status,"usage":{"input_tokens":13},"output":[]}});
+                    ([(header::CONTENT_TYPE,"text/event-stream")], format!("event: response.{status}\ndata: {event}\n\n"))
+                }
+            }),
+        );
+        let text = timeout_request(upstream, true)
+            .await
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            text.contains(&format!("event: response.{status}")),
+            "{text}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{text}");
+        assert!(!text.contains("failover_status"), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn responses_cut_after_output_reports_one_failure_without_replaying_the_request() {
     for (prefix, tail) in [
         ("event: response.created\n", ""),
@@ -744,28 +775,44 @@ async fn responses_cut_after_output_reports_one_failure_without_replaying_the_re
 }
 
 #[tokio::test]
-async fn responses_early_done_is_also_recorded_as_a_failed_turn() {
-    for (metered, completed) in [(true, false), (false, false), (true, true)] {
+async fn responses_usage_stops_at_the_same_terminal_as_the_client() {
+    let progress = json!({"type":"response.in_progress","response":{"id":"resp_cut","usage":{"input_tokens":11}}});
+    let unmetered = json!({"type":"response.in_progress","response":{"id":"resp_cut"}});
+    let completed = json!({"response":{"id":"resp_done","status":"completed","output":[],"usage":{"input_tokens":13}}});
+    let completed = format!("event: response.completed\ndata: {completed}\n\n");
+    let late_failure = json!({"type":"response.failed","response":{"id":"resp_ignored","usage":{"input_tokens":99}}});
+    let late_success = json!({"type":"response.completed","response":{"id":"resp_ignored","usage":{"input_tokens":99}}});
+    let early_done = format!("data: {progress}\n\ndata: [DONE]\n\n");
+    // One HTTP body chunk can contain several complete events. Neither a
+    // later error nor late usage can change the turn accepted by the mapper.
+    for (wire, expected, tokens) in [
+        (early_done.clone(), "failed", Some(11)),
+        (
+            format!("data: {unmetered}\n\ndata: [DONE]\n\n"),
+            "failed",
+            None,
+        ),
+        (
+            format!("{completed}data: [DONE]\n\n"),
+            "completed",
+            Some(13),
+        ),
+        (
+            format!("{completed}data: {late_failure}\n\n"),
+            "completed",
+            Some(13),
+        ),
+        (
+            format!("{early_done}data: {late_success}\n\n"),
+            "failed",
+            Some(11),
+        ),
+    ] {
         let upstream = Router::new().route(
             "/v1/responses",
-            post(move || async move {
-                let mut event = json!({"type":"response.in_progress","response":{"id":"resp_cut"}});
-                if metered {
-                    event["response"]["usage"] = json!({"input_tokens":1});
-                }
-                let prefix = if completed {
-                    // An explicit SSE event name also carries the type.
-                    event.as_object_mut().unwrap().remove("type");
-                    event["response"]["status"] = json!("completed");
-                    event["response"]["output"] = json!([]);
-                    "event: response.completed\n"
-                } else {
-                    ""
-                };
-                (
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    format!("{prefix}data: {event}\n\ndata: [DONE]\n\n"),
-                )
+            post(move || {
+                let wire = wire.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
             }),
         );
         let mut config = timeout_config(upstream, false).await;
@@ -780,12 +827,12 @@ async fn responses_early_done_is_also_recorded_as_a_failed_turn() {
         let text = response.error_for_status().unwrap().text().await.unwrap();
         assert_eq!(
             text.contains("event: response.failed"),
-            !completed,
+            expected == "failed",
             "{text}"
         );
         assert_eq!(
             text.contains("event: response.completed"),
-            completed,
+            expected == "completed",
             "{text}"
         );
         let turn = tokio::time::timeout(Duration::from_secs(5), async {
@@ -809,9 +856,9 @@ async fn responses_early_done_is_also_recorded_as_a_failed_turn() {
         })
         .await
         .unwrap();
-        let expected = if completed { "completed" } else { "failed" };
         assert_eq!(turn["status"], expected, "{turn}");
-        assert_eq!(turn["input_tokens"].as_u64(), metered.then_some(1));
+        assert_eq!(turn["input_tokens"].as_u64(), tokens);
+        assert!(!text.contains("resp_ignored"), "{text}");
     }
 }
 
