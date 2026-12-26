@@ -228,6 +228,67 @@ async fn gemini_inbound_preserves_system_instructions_for_official_models() {
 }
 
 #[tokio::test]
+async fn gemini_inbound_keeps_json_schema_unions_separate_from_native_parameters() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let send = |declarations: Value| {
+        client
+            .post(format!(
+                "{gateway}/v1beta/models/DeepSeek-V4-Flash-custom:generateContent"
+            ))
+            .header("x-goog-api-key", "gateway-key")
+            .json(&json!({
+                "contents":[{"role":"user","parts":[{"text":"Find a book."}]}],
+                "tools":[{"functionDeclarations":declarations}]
+            }))
+            .send()
+    };
+    let schema = json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "type":{"type":["string","null"],"enum":["book","article",null]},
+            "limits":{"type":"array","items":{"type":["integer","number","null"]}},
+            "metadata":{"type":"object","default":{"type":"literal","nullable":true}},
+            "nullable":{"type":"array","items":true}
+        },
+        "required":["type"]
+    });
+    let response = send(json!([
+        {"name":"find","parametersJsonSchema":schema},
+        {"name":"read","parameters":{"type":"OBJECT","properties":{"id":{"type":"STRING","nullable":true}}}}
+    ])).await.unwrap();
+    let status = response.status();
+    let reply: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["candidates"][0]["finishReason"], "STOP");
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded[0]["tools"][0]["function"]["parameters"], schema);
+        assert_eq!(
+            recorded[0]["tools"][1]["function"]["parameters"],
+            json!({"type":"object","properties":{"id":{"anyOf":[{"type":"string"},{"type":"null"}]}}})
+        );
+    }
+
+    for invalid in [
+        json!({"name":"find","parameters":schema}),
+        json!({"name":"find","parameters":{},"parametersJsonSchema":schema}),
+        json!({"name":"find","parametersJsonSchema":false}),
+        json!({"name":"find","parametersJsonSchema":{"type":"array"}}),
+        json!({"name":"find","parametersJsonSchema":{"type":"object","properties":{"x":{"type":[]}}}}),
+        json!({"name":"find","parametersJsonSchema":{"type":"object","properties":{"x":{"type":["null","null"]}}}}),
+        json!({"name":"find","parametersJsonSchema":{"type":"object","properties":{"x":{"type":["string","missing"]}}}}),
+    ] {
+        let response = send(json!([invalid])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn gemini_inbound_accepts_signed_function_response_replay() {
     // Antigravity CLI echoes the call's thoughtSignature onto the functionResponse part and
     // can send the response under either role.
