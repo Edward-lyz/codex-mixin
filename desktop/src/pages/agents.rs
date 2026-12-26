@@ -5,15 +5,16 @@ use std::sync::OnceLock;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _,
 };
 use rust_i18n::t;
 use serde::Deserialize;
@@ -49,11 +50,25 @@ enum AgentRead {
 struct Agent {
     id: String,
     name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     icon: Option<String>,
     detected: bool,
     #[serde(default)]
     cli: AgentVersion,
     integration: Integration,
+}
+
+impl Agent {
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name.to_lowercase().contains(query)
+            || self.id.to_lowercase().contains(query)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.to_lowercase().contains(query))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -171,6 +186,7 @@ pub(super) fn agent_icon(id: &str, cx: &App) -> AnyElement {
 }
 
 pub struct AgentsPage {
+    search: Entity<InputState>,
     agents: Option<Vec<Agent>>,
     error: Option<SharedString>,
     loading: bool,
@@ -182,7 +198,13 @@ pub struct AgentsPage {
 }
 
 impl AgentsPage {
-    pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("agents.search")));
+        let search_subscription = cx.subscribe(&search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let store = Store::global(cx);
         // Reload after every change so connect/disconnect results show.
         let subscription = cx.observe(&store, |page, store: Entity<Store>, cx| {
@@ -195,6 +217,7 @@ impl AgentsPage {
             }
         });
         let mut page = Self {
+            search,
             agents: None,
             error: None,
             loading: false,
@@ -202,7 +225,7 @@ impl AgentsPage {
             show_undetected: false,
             codex_overrides_open: false,
             revision: Store::global(cx).read(cx).revision,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, search_subscription],
         };
         page.reload(cx);
         page
@@ -709,32 +732,48 @@ impl AgentsPage {
 impl Render for AgentsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let Some(agents) = self.agents.clone() else {
+        let retry = || {
+            Button::new("retry-agents")
+                .label(t!("providers.retry"))
+                .loading(self.loading)
+                .disabled(self.loading)
+                .on_click(cx.listener(|page, _, _, cx| page.reload(cx)))
+        };
+        let Some(agents) = self.agents.as_deref().filter(|agents| !agents.is_empty()) else {
             return match self.error.clone() {
                 Some(error) => placeholder(
                     IconName::TriangleAlert,
                     t!("agents.load_failed"),
                     Some(error),
-                    None,
+                    Some(retry()),
                     cx,
                 )
                 .into_any_element(),
+                None if self.agents.is_some() => {
+                    placeholder(IconName::Bot, t!("agents.empty"), None, Some(retry()), cx)
+                        .into_any_element()
+                }
                 None => placeholder(IconName::LoaderCircle, t!("agents.loading"), None, None, cx)
                     .into_any_element(),
             };
         };
-        let connected: Vec<&Agent> = agents
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let (connected, other): (Vec<_>, Vec<_>) = agents
             .iter()
-            .filter(|agent| agent.integration.connected())
-            .collect();
-        let available: Vec<&Agent> = agents
-            .iter()
-            .filter(|agent| agent.detected && !agent.integration.connected())
-            .collect();
-        let missing: Vec<&Agent> = agents
-            .iter()
-            .filter(|agent| !agent.detected && !agent.integration.connected())
-            .collect();
+            .filter(|agent| agent.matches(&query))
+            .partition(|agent| agent.integration.connected());
+        let (available, missing): (Vec<_>, Vec<_>) =
+            other.into_iter().partition(|agent| agent.detected);
+        let count = connected.len() + available.len() + missing.len();
+        let summary = if query.is_empty() {
+            tr!(
+                "agents.summary",
+                connected = connected.len(),
+                detected = agents.iter().filter(|agent| agent.detected).count()
+            )
+        } else {
+            tr!("agents.results", shown = count, total = agents.len())
+        };
         let group_title = |label: SharedString, count: usize| {
             h_flex()
                 .gap_1p5()
@@ -746,23 +785,44 @@ impl Render for AgentsPage {
                 .child(div().font_normal().child(count.to_string()))
         };
         let mut groups = Vec::new();
-        for (label, members) in [
-            (tr!("agents.group.connected"), &connected),
-            (tr!("agents.group.available"), &available),
+        // Search reveals undetected matches without changing the disclosure
+        // the user chose while browsing the full inventory.
+        for (label, members, collapsible) in [
+            (tr!("agents.group.connected"), connected, false),
+            (tr!("agents.group.available"), available, false),
+            (tr!("agents.group.missing"), missing, query.is_empty()),
         ] {
             if members.is_empty() {
                 continue;
             }
-            let rows: Vec<_> = members
-                .iter()
-                .enumerate()
-                .map(|(index, agent)| self.render_agent(agent, index == 0, cx).into_any_element())
-                .collect();
-            groups.push(
-                v_flex()
-                    .gap_1p5()
-                    .child(group_title(label, members.len()))
+            let title = group_title(label, members.len());
+            let header = if collapsible {
+                h_flex()
+                    .id("toggle-undetected")
+                    .gap_1()
+                    .cursor_pointer()
+                    .child(title)
                     .child(
+                        Icon::new(if self.show_undetected {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(colors.muted_foreground),
+                    )
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.show_undetected = !page.show_undetected;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                title.into_any_element()
+            };
+            groups.push(v_flex().gap_1p5().child(header).when(
+                !collapsible || self.show_undetected,
+                |group| {
+                    group.child(
                         v_flex()
                             .rounded_xl()
                             .overflow_hidden()
@@ -770,21 +830,13 @@ impl Render for AgentsPage {
                             .border_color(colors.border)
                             .bg(colors.group_box)
                             .shadow_xs()
-                            .children(rows),
+                            .children(members.into_iter().enumerate().map(|(index, agent)| {
+                                self.render_agent(agent, index == 0, cx).into_any_element()
+                            })),
                     )
-                    .into_any_element(),
-            );
+                },
+            ));
         }
-        let missing_rows: Vec<_> = if self.show_undetected {
-            missing
-                .iter()
-                .enumerate()
-                .map(|(index, agent)| self.render_agent(agent, index == 0, cx).into_any_element())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let missing_count = missing.len();
         div()
             .id("agents-scroll")
             .size_full()
@@ -801,11 +853,7 @@ impl Render for AgentsPage {
                     .child(page_header(
                         IconName::Bot,
                         t!("console.page.agents"),
-                        Some(tr!(
-                            "agents.summary",
-                            connected = connected.len(),
-                            detected = agents.iter().filter(|agent| agent.detected).count()
-                        )),
+                        Some(summary),
                         Button::new("check-agent-versions")
                             .ghost()
                             .small()
@@ -819,47 +867,20 @@ impl Render for AgentsPage {
                     .when_some(self.error.clone(), |body, error| {
                         body.child(div().text_xs().text_color(colors.danger).child(error))
                     })
+                    .child(
+                        Input::new(&self.search)
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small()),
+                    )
                     .children(groups)
-                    .when(missing_count > 0, |body| {
-                        body.child(
-                            v_flex()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .id("toggle-undetected")
-                                        .gap_1()
-                                        .cursor_pointer()
-                                        .child(group_title(
-                                            tr!("agents.group.missing"),
-                                            missing_count,
-                                        ))
-                                        .child(
-                                            Icon::new(if self.show_undetected {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            })
-                                            .xsmall()
-                                            .text_color(colors.muted_foreground),
-                                        )
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            page.show_undetected = !page.show_undetected;
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(!missing_rows.is_empty(), |group| {
-                                    group.child(
-                                        v_flex()
-                                            .rounded_xl()
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(colors.border)
-                                            .bg(colors.group_box)
-                                            .shadow_xs()
-                                            .children(missing_rows),
-                                    )
-                                }),
-                        )
+                    .when(count == 0, |body| {
+                        body.child(div().h(gpui_kit::rems(12.0)).child(placeholder(
+                            IconName::Search,
+                            t!("agents.no_results"),
+                            None,
+                            None,
+                            cx,
+                        )))
                     }),
             )
             .into_any_element()
