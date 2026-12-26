@@ -111,19 +111,27 @@ fn importing_a_backup_preserves_unreadable_and_newer_configurations() {
         String::new(),
         r#"{"config_version":3,"providers":["#.to_owned(),
         json!({"config_version": version, "providers": "private-local-value"}).to_string(),
+        json!({"provider_preset": "private-local-value"}).to_string(),
+        json!({"encryption": "private-local-value", "nonce": "", "ciphertext": ""}).to_string(),
         json!({"config_version": version + 1, "providers": [], "future": true}).to_string(),
     ] {
         fs::write(&config, &original).unwrap();
-        let output = common::cli(root).args(import).output().unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
-        let message = error["error"]["message"].as_str().unwrap();
-        assert!(message.contains("left unchanged"));
-        assert!(!message.contains("private-local-value"));
-        assert!(fs::read_to_string(&config).unwrap() == original);
-        assert!(!root.join("config.json.key").exists());
+        for args in [&import[..], &["--no-tui", "config", "import", backup]] {
+            let output = common::cli(root).args(args).output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains("private-local-value"));
+            if args.contains(&"--json-errors") {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("left unchanged"));
+            } else {
+                assert!(stderr.contains("left unchanged"));
+            }
+            assert!(fs::read_to_string(&config).unwrap() == original);
+            assert!(!root.join("config.json.key").exists());
+        }
     }
 
     // A first restore and a confirmed replacement of readable state still work.
