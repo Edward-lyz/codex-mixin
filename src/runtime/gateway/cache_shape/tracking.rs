@@ -10,7 +10,7 @@ use crate::gateway::UpstreamRouting;
 use crate::protocol::sse::SseDecoder;
 
 use super::super::cache_usage::{ProviderTokenUsage, TokenUsageAggregator, UpstreamCacheUsage};
-use super::super::responses::{MISSING_TERMINAL_RESPONSE, is_terminal};
+use super::super::responses::MISSING_TERMINAL_RESPONSE;
 use super::shape::{CacheShape, PrefixChanges, PrefixReport, PrefixState};
 use crate::provider::ProviderProtocol;
 use crate::usage::{ANONYMOUS_SESSION, TurnQuery, TurnStatus, TurnUsage, session_tag, unix_millis};
@@ -527,6 +527,20 @@ impl UpstreamCacheObserver {
         self.awaiting_terminal_delivery = false;
     }
 
+    pub(crate) fn needs_event(&self, data: &[u8]) -> bool {
+        event_needs_observation(
+            data,
+            self.first_token_at.is_none(),
+            self.returned_model.is_none(),
+        )
+    }
+
+    pub(crate) fn record_stream_failure(&mut self, message: &str) {
+        if self.failure.is_none() {
+            self.failure = Some(message.to_owned());
+        }
+    }
+
     pub(crate) fn observe_value(&mut self, value: &Value) {
         // AGY envelopes Gemini content in `response`; inspect the same payload
         // for timing, reasoning and usage rather than only unwrapping counters.
@@ -942,37 +956,15 @@ where
             {
                 for event in decoder.push(bytes) {
                     if event.data == "[DONE]" {
-                        // Chat uses this sentinel. Responses must carry an
-                        // actual terminal event or a partial turn is a failure.
-                        if report.observation.protocol == super::shape::OPENAI_RESPONSES {
-                            if !report.terminal && report.failure.is_none() {
-                                report.failure = Some(MISSING_TERMINAL_RESPONSE.to_owned());
-                            }
-                        } else {
-                            report.terminal = true;
-                        }
+                        report.terminal = true;
                         continue;
                     }
-                    // Like the Responses mapper, prefer JSON type and accept
-                    // the SSE name when a provider omits that field.
-                    let terminal_name = event.event.as_deref().filter(|kind| {
-                        report.observation.protocol == super::shape::OPENAI_RESPONSES && is_terminal(kind)
-                    });
-                    if terminal_name.is_none() && !event_needs_observation(
-                        event.data.as_bytes(),
-                        report.first_token_at.is_none(),
-                        report.returned_model.is_none(),
-                    ) {
+                    if !report.needs_event(event.data.as_bytes()) {
                         continue;
                     }
-                    let Ok(mut data) = serde_json::from_str::<Value>(&event.data) else {
+                    let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
                         continue;
                     };
-                    if let Some(kind) = terminal_name
-                        && data.is_object() && !data["type"].is_string()
-                    {
-                        data["type"] = Value::String(kind.to_owned());
-                    }
                     report.observe_value(&data);
                 }
             }

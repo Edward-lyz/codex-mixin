@@ -32,6 +32,7 @@ where
         plaintext_collaboration,
         None,
         None,
+        None,
     )
 }
 
@@ -42,6 +43,7 @@ pub(super) fn map_responses_with_timeout<S>(
     plaintext_collaboration: bool,
     custom_timeout: Option<CustomResponsesTimeout>,
     attempt_metadata: Option<UpstreamAttemptMetadata>,
+    observation: Option<super::PrefixObservation>,
 ) -> ResponseStream
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -49,6 +51,7 @@ where
     let virtual_route = super::router::virtual_route_id(&downstream_model).is_some();
     async_stream::stream! {
         let mut decoder = SseDecoder::default();
+        let mut observer = observation.map(super::UpstreamCacheObserver::new);
         let mut response_id = None;
         let mut failure = None;
         tokio::pin!(upstream);
@@ -79,11 +82,15 @@ where
                             && (event.data.contains("\"response\"") || event.data.contains("\\u"));
                         if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate && !route_metadata
                         {
-                            if (attempt_metadata.is_some() || (custom_timeout.is_some() && response_id.is_none()))
+                            let needs_metadata = (attempt_metadata.is_some() || (custom_timeout.is_some() && response_id.is_none()))
                                 && event_name == "message"
-                                && (event.data.contains("\"response\"") || event.data.contains("\\u"))
+                                && (event.data.contains("\"response\"") || event.data.contains("\\u"));
+                            if (needs_metadata || observer.as_ref().is_some_and(|report| report.needs_event(event.data.as_bytes())))
                                 && let Ok(payload) = serde_json::from_str::<Value>(&event.data)
                             {
+                                if let Some(report) = observer.as_mut() {
+                                    report.observe_value(&payload);
+                                }
                                 note_response_metadata(attempt_metadata.as_ref(), &mut response_id, &payload, event_name);
                             }
                             yield Ok(encode_raw_event(event_name, &event.data));
@@ -91,6 +98,9 @@ where
                         }
                         match serde_json::from_str::<Value>(&event.data) {
                             Ok(mut payload) => {
+                                if custom_timeout.is_some() {
+                                    accept_custom_event(observer.as_mut(), &mut payload, event_name);
+                                }
                                 note_response_metadata(attempt_metadata.as_ref(), &mut response_id, &payload, event_name);
                                 if plaintext_collaboration
                                     && let Err(error) = crate::protocol::convert::collaboration::restore_event(&mut payload)
@@ -118,6 +128,9 @@ where
                                 {
                                     match serde_json::from_str::<Value>(&recovered_data) {
                                         Ok(mut payload) => {
+                                            if custom_timeout.is_some() {
+                                                accept_custom_event(observer.as_mut(), &mut payload, &recovered_name);
+                                            }
                                             note_response_metadata(attempt_metadata.as_ref(), &mut response_id, &payload, &recovered_name);
                                             if plaintext_collaboration
                                                 && let Err(error) = crate::protocol::convert::collaboration::restore_event(&mut payload)
@@ -181,6 +194,9 @@ where
         // sentinel before that point must not leave the client waiting for one.
         if custom_timeout.is_some() || failure.is_some() {
             let message = failure.unwrap_or_else(|| MISSING_TERMINAL_RESPONSE.to_owned());
+            if let Some(report) = observer.as_mut() {
+                report.record_stream_failure(&message);
+            }
             // Only custom streams stop at their terminal frame. A later
             // official transport error must not fail an already completed ID.
             let response_id = custom_timeout.and(response_id);
@@ -191,6 +207,21 @@ where
         }
     }
     .boxed()
+}
+
+fn accept_custom_event(
+    observer: Option<&mut super::UpstreamCacheObserver>,
+    payload: &mut Value,
+    event_name: &str,
+) {
+    // A named event can omit the JSON discriminator. Give the first-output
+    // guard, accounting and downstream adapters the same terminal identity.
+    if is_terminal(event_name) && payload.is_object() && !payload["type"].is_string() {
+        payload["type"] = Value::String(event_name.to_owned());
+    }
+    if let Some(observer) = observer {
+        observer.observe_value(payload);
+    }
 }
 
 fn note_response_metadata(

@@ -931,13 +931,23 @@ async fn stream_openai_responses(
         .extensions()
         .get::<crate::upstream::CustomResponsesTimeout>()
         .copied();
+    // Only the custom Responses mapper stops at the first terminal frame.
+    // Observe exactly what it consumes, even when a chunk has trailing events.
+    let upstream = upstream.bytes_stream();
+    let mut observation = observation;
+    let upstream = if custom_timeout.is_some() {
+        upstream.left_stream()
+    } else {
+        observe_upstream_cache_usage(upstream, observation.take()).right_stream()
+    };
     let stream = map_responses_with_timeout(
-        observe_upstream_cache_usage(upstream.bytes_stream(), observation),
+        upstream,
         upstream_model_id.to_owned(),
         downstream_model.to_owned(),
         plaintext_collaboration,
         custom_timeout,
         attempt_metadata,
+        observation,
     );
     Ok(match search {
         Some(search) => {
