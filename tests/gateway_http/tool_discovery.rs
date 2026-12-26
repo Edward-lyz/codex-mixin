@@ -350,6 +350,88 @@ fn assert_wires(native: bool, wires: &[Value]) {
 }
 
 #[tokio::test]
+async fn native_messages_keeps_declared_tool_references_through_context_and_replay() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let database = tempfile::tempdir().unwrap();
+    let gateway = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
+    let client = reqwest::Client::new();
+    let send = |body: &Value| {
+        client
+            .post(format!("{gateway}/v1/messages"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "native-client-tool-search")
+            .json(body)
+            .send()
+    };
+    let reference = json!({"type":"tool_reference","tool_name":"books_read","cache_control":{"type":"ephemeral"}});
+    let mut body = json!({
+        "model":"DeepSeek-V4-Flash-custom","stream":true,"max_tokens":1024,
+        "tools":[
+            {"name":"ToolSearch","input_schema":{"type":"object"}},
+            {"name":"books_read","input_schema":{"type":"object"},"defer_loading":true}
+        ],
+        "messages":[
+            {"role":"user","content":"Find the book reader."},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"search-a","name":"ToolSearch","input":{"query":"books"}},
+                {"type":"tool_use","id":"search-b","name":"ToolSearch","input":{"query":"reader"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"search-a","content":[reference]},
+                {"type":"tool_result","tool_use_id":"search-b","content":[
+                    {"type":"text","text":"books_read"},{"type":"tool_reference","tool_name":"books_read"}
+                ]}
+            ]}
+        ]
+    });
+    for replay in [false, true] {
+        if replay {
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"hello codex"}),
+                json!({"role":"user","content":"Read the first page."}),
+            ]);
+        }
+        let response = send(&body).await.unwrap();
+        let status = response.status();
+        let stream = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{stream}");
+        assert!(stream.contains("message_stop"), "{stream}");
+        let captured = requests.lock().unwrap();
+        let sent = captured.last().unwrap();
+        assert_eq!(sent["messages"][2], body["messages"][2]);
+        assert_eq!(sent["tools"][1], body["tools"][1]);
+        assert!(!sent.to_string().contains("__mixin_native_block"));
+    }
+    for invalid in [
+        json!([{"type":"tool_reference","tool_name":"undeclared"}]),
+        json!([{"type":"tool_reference"}]),
+        json!([reference,{"type":"image","source":{"type":"url","url":"https://example.invalid/book.png"}}]),
+    ] {
+        body["messages"][2]["content"][0]["content"] = invalid;
+        let response = send(&body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let (chat_url, chat_requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(chat_url);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let chat = spawn_gateway_with_config(config).await;
+    body["messages"][2]["content"][0]["content"] = json!([reference]);
+    let response = client
+        .post(format!("{chat}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(chat_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn native_discovery_remains_native_for_known_supported_and_unknown_models() {
     for capability in [Some(true), None] {
         let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
