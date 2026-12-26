@@ -877,6 +877,110 @@ async fn startup_does_not_wait_for_official_catalog_network() {
 }
 
 #[tokio::test]
+async fn service_status_distinguishes_a_mixin_gateway_from_a_reused_port() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap();
+    let mut provider = ProviderPreset::Custom.create("static", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["test-model".to_owned()];
+    provider.cached_models = vec![ProviderModel {
+        id: "test-model".to_owned(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_bind: Some(bind.to_string()),
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (reply, current) = tokio::sync::watch::channel((StatusCode::OK, String::new()));
+    let app = Router::new()
+        .route(
+            "/healthz",
+            axum::routing::get(move || {
+                let (status, body) = current.borrow().clone();
+                async move { (status, [(header::LOCATION, "/elsewhere")], body) }
+            }),
+        )
+        .route(
+            "/elsewhere",
+            axum::routing::get(|| async {
+                axum::Json(json!({"ok": true, "provider_readiness": "healthy"}))
+            }),
+        );
+    let other = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let args = ["--no-tui", "service", "status", "--json"];
+    let legacy = json!({"ok": true, "provider_readiness": "degraded"}).to_string();
+    for response in [
+        (
+            StatusCode::OK,
+            "<html>private fixture page</html>".to_owned(),
+        ),
+        (StatusCode::OK, json!({"ok": true}).to_string()),
+        (
+            StatusCode::OK,
+            json!({"ok": false, "provider_readiness": "healthy"}).to_string(),
+        ),
+        (StatusCode::OK, format!("{legacy}{}", " ".repeat(8192))),
+        (StatusCode::TEMPORARY_REDIRECT, String::new()),
+    ] {
+        reply.send_replace(response);
+        let output = daemon_control(root, &args).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(status["gateway"], "stopped", "{status}");
+        assert!(status.get("endpoint").is_none());
+        assert!(
+            status["error"]
+                .as_str()
+                .unwrap()
+                .contains(&bind.to_string())
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private fixture page"));
+    }
+    // Older gateways reported provider readiness before activity was added.
+    reply.send_replace((StatusCode::OK, legacy));
+    let output = daemon_control(root, &args).await;
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["gateway"], "running");
+    assert!(status["activity"].is_null());
+
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args([
+                "--no-tui",
+                "service",
+                "start",
+                "--foreground",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    let output = daemon_control(root, &args).await;
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["gateway"], "running", "{status}");
+    assert_eq!(status["bind"], runtime.bind);
+    assert_eq!(status["activity"]["active_requests"], 0);
+    other.abort();
+}
+
+#[tokio::test]
 async fn first_start_accepts_client_key_created_during_client_sync() {
     let directory = tempfile::tempdir().unwrap();
     let gateway_config_path = directory.path().join("gateway.json");
