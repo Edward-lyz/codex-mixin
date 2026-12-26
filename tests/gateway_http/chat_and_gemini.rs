@@ -623,6 +623,141 @@ async fn chat_endpoint_maps_real_function_calls() {
 }
 
 #[tokio::test]
+async fn chat_tool_parts_preserve_text_blocks_and_call_ids() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(upstream).await;
+    let blocks = json!([{"type":"text","text":"  first\nline"}, {"type":"text","text":"second  "}]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/chat/completions"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":"DeepSeek-V4-Flash-custom","messages":[
+            {"role":"user","content":"Check both reports."},
+            {"role":"assistant","tool_calls":[
+                {"id":"report_a","type":"function","function":{"name":"read","arguments":"{}"}},
+                {"id":"report_b","type":"function","function":{"name":"read","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"report_a","content":blocks},
+            {"role":"tool","tool_call_id":"report_b","content":"unaltered"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: Value = response.json().await.unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "hello codex");
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let results = sent[0]["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["type"], "tool_result");
+    assert_eq!(results[0]["tool_use_id"], "report_a");
+    assert_eq!(results[0]["content"], blocks);
+    assert_eq!(results[1]["type"], "tool_result");
+    assert_eq!(results[1]["tool_use_id"], "report_b");
+    assert_eq!(results[1]["content"], "unaltered");
+}
+
+#[tokio::test]
+async fn chat_tool_parts_send_screenshots_after_parallel_results_once() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let image = png_data_url(14, 11);
+    let mut body = json!({"model":"DeepSeek-V4-Flash-custom","messages":[
+        {"role":"user","content":"Check the preview."},
+        {"role":"assistant","content":null,"tool_calls":[
+            {"id":"preview","type":"function","function":{"name":"capture","arguments":"{}"}},
+            {"id":"status","type":"function","function":{"name":"check","arguments":"{}"}}
+        ]},
+        {"role":"tool","tool_call_id":"preview","content":[
+            {"type":"text","text":"Before"},
+            {"type":"image_url","image_url":{"url":image}},
+            {"type":"text","text":"After"}
+        ]},
+        {"role":"tool","tool_call_id":"status","content":[{"type":"text","text":"Ready"}]}
+    ]});
+    let client = reqwest::Client::new();
+    for is_replay in [false, true] {
+        let response = client
+            .post(format!("{gateway}/v1/chat/completions"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: Value = response.json().await.unwrap();
+        let assistant = &reply["choices"][0]["message"];
+        assert_eq!(assistant["content"], "hello openai");
+        if !is_replay {
+            body["messages"].as_array_mut().unwrap().extend([
+                assistant.clone(),
+                json!({"role":"user","content":"Continue."}),
+            ]);
+        }
+    }
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let fresh = &sent[0]["messages"];
+    assert_eq!(fresh.as_array().unwrap().len(), 5);
+    assert_eq!(fresh[2]["role"], "tool");
+    assert_eq!(fresh[2]["tool_call_id"], "preview");
+    assert!(
+        fresh[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Before\nAfter\n")
+    );
+    assert_eq!(
+        fresh[3],
+        json!({"role":"tool","tool_call_id":"status","content":"Ready"})
+    );
+    assert_eq!(fresh[4]["role"], "user");
+    assert!(
+        fresh[4]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("preview")
+    );
+    assert_eq!(fresh[4]["content"][1]["image_url"]["url"], image);
+    let replay = &sent[1]["messages"];
+    assert_eq!(
+        replay[2]["content"],
+        format!("Before\nAfter\n{TOOL_IMAGE_PLACEHOLDER}")
+    );
+    assert_eq!(replay[3], fresh[3]);
+    assert_eq!(replay[4]["role"], "assistant");
+    assert!(!replay.to_string().contains("data:image"));
+}
+
+#[tokio::test]
+async fn chat_tool_parts_reject_unsupported_content_before_forwarding() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    for part in [
+        json!({"type":"encrypted_content","encrypted_content":"private-fixture"}),
+        json!({"type":"image_url","image_url":{"url":"file:///private-fixture.png"}}),
+        json!({"type":"image_url","image_url":{"url":png_data_url(4, 4),"detail":{"value":"private-fixture"}}}),
+    ] {
+        let response = client.post(format!("{gateway}/v1/chat/completions"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":"DeepSeek-V4-Flash-custom","messages":[
+                {"role":"user","content":"Read."},
+                {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"prefix"}, part]}
+            ]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.text().await.unwrap().contains("private-fixture"));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn chat_replays_deepseek_reasoning_through_responses_and_chat_upstreams() {
     for protocol in [
         ProviderProtocol::OpenAiResponses,
