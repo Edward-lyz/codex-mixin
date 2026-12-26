@@ -177,6 +177,10 @@ pub(super) enum Command {
         provider: Option<String>,
     },
     /// Inspect request usage from the gateway or native Agent sessions.
+    ///
+    /// Older gateways could count missing cache reports as misses. For a
+    /// measured cache hit rate, use --days to select UTC days that started
+    /// after upgrading the gateway.
     Usage {
         #[arg(long)]
         json: bool,
