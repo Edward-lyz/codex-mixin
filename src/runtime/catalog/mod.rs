@@ -10,6 +10,12 @@ pub mod official_models;
 mod service;
 mod template;
 
+// User-chosen route names carry no model-family capability evidence.
+fn is_virtual_route(id: &str) -> bool {
+    id.starts_with(crate::config::FUSION_MODEL_PREFIX)
+        || id.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
+}
+
 pub use generation::{codex_catalog_from_models_with_metadata, codex_oauth_proxy_catalog};
 pub use managed::{
     apply_official_context_overrides, migrate_managed_model_metadata, refresh_managed_oauth_catalog,

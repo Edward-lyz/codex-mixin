@@ -72,15 +72,13 @@ pub fn refresh_managed_oauth_catalog(
             advertised_support,
             Some(official_catalog),
         );
-        let supports_search_tool = if crate::protocol::gemini::is_gemini_model(&reasoning_model_id)
-        {
-            true
-        } else {
-            model
+        let route = super::is_virtual_route(&reasoning_model_id);
+        let supports_search_tool = (!route
+            && crate::protocol::gemini::is_gemini_model(&reasoning_model_id))
+            || model
                 .get("supports_search_tool")
                 .and_then(Value::as_bool)
-                .unwrap_or(true)
-        };
+                .unwrap_or(!route);
         model["supports_search_tool"] = json!(supports_search_tool);
         clamp_managed_gpt_context(&mut model, &official_context_windows);
         enable_fast_service_tier(&mut model);
@@ -148,7 +146,7 @@ fn enable_gemini_tool_search(model: &mut Value) -> bool {
         .and_then(Value::as_str)
         .or_else(|| model.get("slug").and_then(Value::as_str))
         .unwrap_or_default();
-    if !crate::protocol::gemini::is_gemini_model(model_id) {
+    if super::is_virtual_route(model_id) || !crate::protocol::gemini::is_gemini_model(model_id) {
         return false;
     }
     if model.get("supports_search_tool").and_then(Value::as_bool) == Some(true) {
