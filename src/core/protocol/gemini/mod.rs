@@ -690,6 +690,24 @@ pub(crate) fn sanitize_gemini_schema(schema: &mut Value) {
         "required",
         "items",
     ];
+    // Do not mistake tuple or containment constraints for an unconstrained
+    // element schema when filtering unsupported JSON Schema keywords.
+    let free_items = obj
+        .get("items")
+        .is_none_or(|items| items.as_bool() == Some(true))
+        && obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "items"
+                    | "title"
+                    | "description"
+                    | "nullable"
+                    | "default"
+                    | "examples"
+                    | "$comment"
+            )
+        });
     obj.retain(|k, _| ALLOWED_KEYS.contains(&k.as_str()));
 
     if let Some(types) = obj.get("type").and_then(Value::as_array) {
@@ -741,7 +759,11 @@ pub(crate) fn sanitize_gemini_schema(schema: &mut Value) {
             sanitize_gemini_schema(prop);
         }
     }
-    if let Some(items) = obj.get_mut("items") {
+    if free_items && obj.get("type").and_then(Value::as_str) == Some("array") {
+        // Gemini requires an items schema. An empty one keeps arbitrary
+        // element values legal, as in the client's untyped batch.
+        obj.insert("items".to_owned(), json!({}));
+    } else if let Some(items) = obj.get_mut("items") {
         sanitize_gemini_schema(items);
     }
 }
