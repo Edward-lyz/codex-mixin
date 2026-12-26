@@ -485,6 +485,14 @@ fn quota_usage_with_status(
     value: &serde_json::Value,
     status_meta: Option<&NewApiStatusMetadata>,
 ) -> anyhow::Result<QuotaUsageSummary> {
+    if parser == ProviderQuotaParser::Generic
+        && value["mode"] == "unrestricted"
+        && value["unit"] == "USD"
+        && value.get("balance").is_some()
+        && value["subscription"].is_null()
+    {
+        return sub2api_wallet_usage(value);
+    }
     if parser == ProviderQuotaParser::DeepSeek {
         return deepseek_quota_usage(value);
     }
@@ -662,6 +670,28 @@ fn deepseek_quota_usage(value: &serde_json::Value) -> anyhow::Result<QuotaUsageS
         limit: None,
         remaining: Some(balance.0),
         currency: balance.1,
+        raw_unit: false,
+        scale: None,
+    })
+}
+
+// Sub2API /v1/usage returns the account wallet even when it cannot load the
+// key's dashboard statistics. The key's lifetime spend and a refillable
+// wallet are independent. Their sum is not a spending limit.
+fn sub2api_wallet_usage(value: &serde_json::Value) -> anyhow::Result<QuotaUsageSummary> {
+    anyhow::ensure!(value["isValid"] != false, "Sub2API key is invalid");
+    let amount = |v: &serde_json::Value| json_f64(v).filter(|n| n.is_finite() && *n >= 0.0);
+    let remaining = amount(&value["balance"]).or_else(|| amount(&value["remaining"]));
+    let used = value.pointer("/usage/total/actual_cost").and_then(amount);
+    anyhow::ensure!(
+        remaining.is_some() || used.is_some(),
+        "Sub2API wallet has no valid balance or spend"
+    );
+    Ok(QuotaUsageSummary {
+        used,
+        limit: None,
+        remaining,
+        currency: Some("USD".to_owned()),
         raw_unit: false,
         scale: None,
     })
