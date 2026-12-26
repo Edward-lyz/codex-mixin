@@ -526,12 +526,9 @@ impl Candidate {
         if previous.plan.is_some() {
             return self.reusable_receipt(Some(previous)).is_some();
         }
-        // Legacy records stored full direct URLs and local paths, but only
-        // the market ID. Never infer an index from the current configuration.
-        if let Some(dir) = previous.source.strip_prefix("local:") {
-            return std::fs::canonicalize(dir)
-                .is_ok_and(|p| self.identity == format!("local:{}", p.display()));
-        }
+        // Staging canonicalizes the candidate. Resolving the recorded path again
+        // would trust a symlink installed there later. A bare legacy market ID
+        // likewise cannot establish the index that originally served the package.
         previous.source == self.identity
     }
 

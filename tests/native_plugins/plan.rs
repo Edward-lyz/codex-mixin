@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::path::PathBuf;
 
 const ID: &str = "scoped-attempt-fixture";
 
@@ -141,10 +142,7 @@ async fn source_and_revision_bound_plan_survives_only_approved_upgrades() {
     .await;
 }
 
-#[tokio::test]
-async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+fn replacement_sources(root: &Path) -> (PathBuf, PathBuf) {
     let original = root.join("private-original");
     let other = root.join("private-candidate");
     for (dir, version) in [(&original, "1.0.0"), (&other, "2.0.0")] {
@@ -153,10 +151,21 @@ async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
             "schema_version":1, "id":ID, "name":"Same ID", "version":version,
             "description":"Source fixture", "kinds":["middleware"],
             "runtime":{"kind":"declarative"},
-            "settings_schema":[{"key":"label","label":"Label","kind":"text","default":"fresh"}]
+            "settings_schema":[
+                {"key":"label","label":"Label","kind":"text","default":"fresh"},
+                {"key":"session","label":"Session","kind":"secret"}
+            ]
         });
         fs::write(dir.join("mixin-plugin.json"), manifest.to_string()).unwrap();
     }
+    (original, other)
+}
+
+#[tokio::test]
+async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (original, other) = replacement_sources(root);
     let install = ["plugin", "install", original.to_str().unwrap(), "--json"];
     run_cli_json(root, &install, &[]).await;
     run_cli_json(
@@ -215,6 +224,34 @@ async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
         run_cli_json(root, &config, &[]).await["values"]["label"],
         "private-label"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // A new spelling of the original source is safe. Moving the old name to
+        // another directory must not make that directory the trusted source.
+        let alias = root.join("alias");
+        symlink(&original, &alias).unwrap();
+        let via_alias = ["plugin", "install", alias.to_str().unwrap(), "--json"];
+        assert_eq!(
+            run_cli_json(root, &via_alias, &[]).await["version"],
+            "1.0.0"
+        );
+        let before = fs::read(&registry).unwrap();
+        fs::rename(&original, root.join("moved-original")).unwrap();
+        symlink(other, &original).unwrap();
+        reject(root, &["plugin", "install", other], "--approve-plan").await;
+        reject(root, &install, "--approve-plan").await;
+        assert_eq!(fs::read(&registry).unwrap(), before);
+        assert_eq!(
+            run_cli_json(root, &config, &[]).await["values"]["label"],
+            "private-label"
+        );
+        assert_eq!(
+            run_cli_json(root, &["plugin", "source", ID, "--json"], &[]).await["version"],
+            "1.0.0"
+        );
+    }
     let plan = run_cli_json(root, &review, &[]).await;
     replace[4] = plan["plan_digest"].as_str().unwrap();
     let replaced = run_cli_json(root, &replace, &[]).await;
@@ -224,6 +261,79 @@ async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
         run_cli_json(root, &config, &[]).await["values"]["label"],
         "fresh"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn source_replacement_rechecks_credentials_when_it_gets_the_commit_lock() {
+    use codex_mixin::plugin_host::{lock_state, update_plugin_secrets};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (original, other) = replacement_sources(root);
+    let install = ["plugin", "install", original.to_str().unwrap(), "--json"];
+    let old = run_cli_json(root, &install, &[]).await;
+    let other = other.to_str().unwrap();
+    let plan = run_cli_json(root, &["plugin", "plan", other, "--json"], &[]).await;
+    let store = root.join("native-plugins");
+    let before = fs::read(store.join("state.json")).unwrap();
+    let writer = lock_state(&store).unwrap();
+    // lock_state restores 0600 before blocking. Use the owner-only mode change
+    // on this empty fixture lock to wait until install has passed preflight.
+    writer
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+    let child = common::tokio_cli(root)
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "plugin",
+            "install",
+            other,
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+            "--json",
+        ])
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while writer.metadata().unwrap().permissions().mode() & 0o100 != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("install reached the registry lock");
+    // A v1 secret-only configuration write leaves the registry record unchanged.
+    update_plugin_secrets(&store, ID, |values| {
+        values.insert("session".into(), "synthetic-session".into());
+        true
+    })
+    .unwrap();
+    drop(writer);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("synthetic-session"));
+    let report: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(report["error"]["code"], "permission_denied");
+    assert_eq!(report["error"]["stage"], "approval");
+    assert_eq!(report["error"]["committed"], false);
+    assert!(stderr.contains("credential-bearing"));
+    assert_eq!(fs::read(store.join("state.json")).unwrap(), before);
+    let source = run_cli_json(root, &["plugin", "source", ID, "--json"], &[]).await;
+    assert_eq!(source["source"], old["source"]);
+    assert_eq!(source["version"], old["version"]);
+    let config = ["plugin", "config", "get", ID, "--json"];
+    let saved = run_cli_json(root, &config, &[]).await;
+    assert_eq!(saved["configured_secrets"], json!(["session"]));
+    run_cli_json(root, &install, &[]).await;
+    assert_eq!(run_cli_json(root, &config, &[]).await, saved);
 }
 
 #[tokio::test]
