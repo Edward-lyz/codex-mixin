@@ -89,7 +89,7 @@ impl Integration {
         )
     }
 
-    fn label(&self) -> SharedString {
+    fn label(&self, agent_id: &str) -> SharedString {
         let state = match self.state.as_str() {
             "managed" if self.mode.as_deref() == Some("native_models") => {
                 t!("agents.state.native_managed")
@@ -103,9 +103,11 @@ impl Integration {
             "pending_removal" => t!("agents.state.pending_removal"),
             other => t!("agents.state.unknown", state = other),
         };
+        // Drift can carry the previous Codex mode from a recovery record.
+        let active_codex = agent_id == "codex" && self.state == "managed";
         let mode = match self.mode.as_deref() {
-            Some("codex_oauth_proxy") => Some(t!("agents.codex_mode_official")),
-            Some("custom_only") => Some(t!("agents.codex_mode_custom")),
+            Some("codex_oauth_proxy") if active_codex => Some(t!("agents.codex_mode_official")),
+            Some("custom_only") if active_codex => Some(t!("agents.codex_mode_custom")),
             Some("native_credentials") => Some(t!("agents.mode.native_credentials")),
             Some("native_runtime") => Some(t!("agents.mode.native_runtime")),
             Some("native_app") => Some(t!("agents.mode.native_app")),
@@ -627,8 +629,9 @@ impl AgentsPage {
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .when(show_state, |line| {
-                                    line.child(status_dot(dot))
-                                        .child(div().truncate().child(agent.integration.label()))
+                                    line.child(status_dot(dot)).child(
+                                        div().truncate().child(agent.integration.label(&agent.id)),
+                                    )
                                 })
                                 .when_some(
                                     problem.as_ref().filter(|_| drift_detail),
