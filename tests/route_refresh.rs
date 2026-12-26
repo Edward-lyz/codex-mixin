@@ -329,6 +329,81 @@ async fn refresh_distinguishes_unbound_official_fallback_from_unwarmed_binding()
     }
 }
 
+#[test]
+fn quick_doctor_distinguishes_all_partial_and_empty_model_selections() {
+    use codex_mixin::provider::{ModelSelectionMode, ProviderModelSource};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut all = ProviderPreset::Custom.create("east", "fixture");
+    all.base_url = "http://127.0.0.1:9".to_owned();
+    all.model_selection = ModelSelectionMode::All;
+    all.selected_models.clear();
+    all.cached_models = provider_models(&["chat", "other"]);
+    let mut partial = all.clone();
+    partial.id = "west".to_owned();
+    partial.model_selection = ModelSelectionMode::Selected;
+    partial.selected_models = vec!["chat".to_owned(), "retired".to_owned()];
+    let mut fixed = partial.clone();
+    fixed.id = "static".to_owned();
+    fixed.model_source = ProviderModelSource::Static;
+    let mut empty = fixed.clone();
+    fixed.models_refresh_error = Some("refresh failed for fixture".to_owned());
+    empty.id = "empty".to_owned();
+    empty.selected_models.clear();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![all, partial, fixed, empty],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let output = common::cli(root)
+        .args(["--no-tui", "doctor", "--quick", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let providers = report["providers"].as_array().unwrap();
+    let row = |id: &str| {
+        providers
+            .iter()
+            .find(|item| item["provider_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(row("east")["status"], "ok");
+    assert_eq!(row("east")["selected_model_count"], 2);
+    assert_eq!(row("east")["routable_model_count"], 2);
+    for id in ["west", "static"] {
+        let check = row(id);
+        assert_eq!(check["status"], "warning", "{check}");
+        assert_eq!(check["selected_model_count"], 2);
+        assert_eq!(check["routable_model_count"], 1);
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unavailable_selected_models")
+        );
+    }
+    let refresh = row("static")["detail"].as_str().unwrap();
+    assert!(refresh.contains("refresh failed") && !refresh.contains("fixture"));
+    assert_eq!(row("empty")["status"], "error");
+    assert!(
+        row("empty")["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider select empty")
+    );
+    assert!(
+        providers
+            .iter()
+            .all(|item| item["paid_inference_performed"] == false)
+    );
+}
+
 fn fusion_profile() -> FusionProfile {
     FusionProfile {
         id: "panel-route".to_owned(),

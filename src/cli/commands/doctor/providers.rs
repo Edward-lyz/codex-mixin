@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use codex_mixin::provider::{
-    ProviderDefinition, ProviderModelSource, discover_provider_models, redact_provider_error,
+    ProviderDefinition, ProviderModelSource, ProviderReadinessStatus, discover_provider_models,
+    redact_provider_error,
 };
 use futures_util::future::join_all;
 
@@ -33,7 +34,7 @@ pub(super) async fn check_doctor_provider(
         enabled: provider.enabled,
         protocol: format!("{:?}", provider.protocol),
         status: DoctorStatus::Ok,
-        selected_model_count: provider.selected_models.len(),
+        selected_model_count: readiness.selected_model_count,
         routable_model_count: readiness.routable_model_count,
         message: String::new(),
         detail: None,
@@ -55,40 +56,52 @@ pub(super) async fn check_doctor_provider(
         };
     }
     if readiness.routable_model_count == 0 {
+        let message = if readiness.selected_model_count == 0 && readiness.available_model_count > 0
+        {
+            format!(
+                "{} model(s) available but none selected. See `codex-mixin provider select {} --help`.",
+                readiness.available_model_count, provider.id
+            )
+        } else {
+            "no selected models are currently available".to_owned()
+        };
         return DoctorProviderCheck {
             status: DoctorStatus::Error,
-            message: "no selected models are currently available".to_owned(),
+            message,
             detail: Some(readiness.issues.join(", ")),
             ..base
         };
     }
     let openai = provider.preset_id.as_deref() == Some("openai");
-    if provider.model_source == ProviderModelSource::Static && !openai {
-        return DoctorProviderCheck {
-            message: format!(
-                "static model source is healthy with {} routable model(s); no paid inference was performed",
-                readiness.routable_model_count
-            ),
-            ..base
-        };
-    }
-    if !probe_live {
-        let cached_model_count = provider.cached_models.len();
+    let static_source = provider.model_source == ProviderModelSource::Static && !openai;
+    if static_source || !probe_live {
+        let source = if static_source { "static" } else { "cached" };
         let refreshed = provider
             .models_refreshed_at_ms
-            .map(|timestamp| format!("; cache timestamp {timestamp}"))
+            .map(|timestamp| format!(", cache timestamp {timestamp}"))
             .unwrap_or_default();
+        let mut details = readiness.issues;
+        if readiness.unavailable_selected_model_count > 0 {
+            details.push(
+                "see unavailable_selected_models in `codex-mixin provider list --json`".to_owned(),
+            );
+        }
+        if let Some(error) = &provider.models_refresh_error {
+            details.push(redact_provider_error(&provider, error));
+        }
         return DoctorProviderCheck {
-            status: if provider.models_refresh_error.is_some() {
+            status: if readiness.status == ProviderReadinessStatus::Degraded {
                 DoctorStatus::Warning
             } else {
                 DoctorStatus::Ok
             },
             message: format!(
-                "quick check used {} cached model(s) without contacting upstream{refreshed}",
-                cached_model_count
+                "{} of {} selected model(s) routable from {} {source} model(s){refreshed}. No upstream request made.",
+                readiness.routable_model_count,
+                readiness.selected_model_count,
+                readiness.available_model_count
             ),
-            detail: provider.models_refresh_error.clone(),
+            detail: (!details.is_empty()).then(|| details.join(". ")),
             ..base
         };
     }
