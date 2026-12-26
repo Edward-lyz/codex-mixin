@@ -245,7 +245,7 @@ fn format_usd(value: f64) -> String {
     format!("${value:.2}")
 }
 
-fn format_count(value: u64) -> String {
+pub(crate) fn format_count(value: u64) -> String {
     let raw = value.to_string();
     let mut out = String::with_capacity(raw.len() + raw.len() / 3);
     for (index, ch) in raw.chars().rev().enumerate() {

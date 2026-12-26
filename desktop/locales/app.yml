@@ -2045,9 +2045,33 @@ usage.turn.count:
 usage.turn.result_count:
   en: "%{visible} / %{total} requests"
   zh-CN: "%{visible} / %{total} 条请求"
-usage.turn.cost:
-  en: "Cost"
-  zh-CN: "费用"
+usage.turn.cache_write:
+  en: "Cache Write"
+  zh-CN: "缓存写入"
+usage.turn.reasoning:
+  en: "Reasoning Tokens"
+  zh-CN: "思考 Token"
+usage.turn.reasoning_chars:
+  en: "Reasoning Chars"
+  zh-CN: "思考字符数"
+usage.turn.substitution:
+  en: "Requested %{requested} · Upstream returned %{returned}"
+  zh-CN: "请求模型 %{requested} · 上游返回 %{returned}"
+usage.turn.cost_priced:
+  en: "Estimated at the requested upstream model’s API list prices. The estimate adds no separate fee for reasoning tokens. See the provider’s bill for actual charges."
+  zh-CN: "按请求的上游模型 API 标价估算，思考 Token 不重复累加。实际扣费以服务商账单为准。"
+usage.turn.cost_local:
+  en: "Local session records report usage without a gateway cost estimate."
+  zh-CN: "本地会话记录提供用量，没有网关费用估算。"
+usage.turn.cost_failed:
+  en: "The failed request is excluded from estimated costs."
+  zh-CN: "请求失败，未计入预估费用。"
+usage.turn.cost_missing:
+  en: "Usage was recorded without an estimate. Check whether the model has a listed price."
+  zh-CN: "已记录用量，暂无费用估算。可检查该模型是否有可用标价。"
+usage.turn.cost_no_usage:
+  en: "This reply has no token counts for an estimate."
+  zh-CN: "这条回复没有可用于估算的 Token 计数。"
 usage.turn.session_requests:
   en: "Requests in this session · %{count}"
   zh-CN: "同会话请求 · %{count}"
