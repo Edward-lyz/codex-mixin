@@ -1458,9 +1458,9 @@ const RING_STROKE_MAX = 11;
 const RING_BAND = 30;
 const RING_GAP = 3;
 const RING_MAX = 4;
-const QUOTA_LABELS = { five_hour: t("5 小时"), weekly: t("每周"), monthly: t("每月"), balance: t("余额"), quota: t("额度") };
+const QUOTA_LABELS = { five_hour: t("5 小时"), weekly: t("每周"), monthly: t("每月"), monthly_usage: t("本月支出"), balance: t("余额"), quota: t("额度") };
 const SVG_NS = "http://www.w3.org/2000/svg";
-const amountFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+const amountFormat = new Intl.NumberFormat(document.documentElement.lang || undefined, { maximumFractionDigits: 2 });
 
 function quotaView() {
   try {
@@ -1474,26 +1474,40 @@ function finiteAmount(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-// Normalise one CLI quota row; ratio is null when no limit is known.
+// Wallet balances and monthly spending caps are independent CLI amounts.
 function quotaEntry(row) {
-  const used = finiteAmount(row.used ?? row.value);
-  const limit = finiteAmount(row.limit);
-  const remaining = finiteAmount(row.balance ?? row.remaining);
   const percent = row.unit === "percent";
+  const monthly = Object.hasOwn(row, "monthly_usage");
+  const wallet = monthly || row.kind === "balance" || row.quota_id === "balance";
+  const used = finiteAmount(monthly ? row.monthly_usage : row.used ?? row.value);
+  const limit = finiteAmount(row.limit ?? (percent ? 100 : null));
+  const balance = finiteAmount(row.balance ?? (wallet ? row.remaining : null));
+  const remaining = wallet ? null : finiteAmount(row.remaining);
+  const percentLeft = remaining ?? (used !== null && limit ? Math.max(limit - used, 0) : null);
   let ratio = null;
-  if (limit && used !== null) ratio = used / limit;
-  else if (limit && remaining !== null) ratio = (limit - remaining) / limit;
-  const id = row.quota_id || "quota";
+  if (limit && !row.error) {
+    if (used !== null) ratio = used / limit;
+    else if (remaining !== null) ratio = (limit - remaining) / limit;
+  }
+  const id = monthly ? "monthly_usage" : row.quota_id || "quota";
   const label = QUOTA_LABELS[id] || row.label || row.display_name || id;
   const currency = percent ? "" : str(row.currency ?? row.unit, "");
   let value = t("额度未知");
   if (row.error) value = t("查询失败");
-  else if (percent && used !== null) value = t("剩余 {0}%", amountFormat.format(Math.max(100 - used, 0)));
+  else if (percent && percentLeft !== null) value = t("剩余 {0}%", amountFormat.format(percentLeft));
+  else if (balance !== null) value = t("余额 {0} {1}", amountFormat.format(balance), currency).trim();
   else if (used !== null && limit) value = `${amountFormat.format(used)} / ${amountFormat.format(limit)} ${currency}`.trim();
   else if (remaining !== null) value = t("余额 {0} {1}", amountFormat.format(remaining), currency).trim();
   else if (used !== null) value = t("已用 {0} {1}", amountFormat.format(used), currency).trim();
   const detail = [];
-  if (!percent && remaining !== null && limit) detail.push(t("剩余 {0} {1}", amountFormat.format(remaining), currency).trim());
+  if (monthly && balance !== null) {
+    if (used !== null) detail.push(t("本月已用 {0} {1}", amountFormat.format(used), currency).trim());
+    if (limit !== null) detail.push(t("月上限 {0} {1}", amountFormat.format(limit), currency).trim());
+  } else if (balance !== null && used !== null && !percent) {
+    const amount = limit ? `${amountFormat.format(used)} / ${amountFormat.format(limit)}` : amountFormat.format(used);
+    detail.push(t("已用 {0} {1}", amount, currency).trim());
+  }
+  if (!percent && remaining !== null && limit && used !== null) detail.push(t("剩余 {0} {1}", amountFormat.format(remaining), currency).trim());
   if (row.credits === true) detail.push(t("额度用完后继续使用积分"));
   if (row.free === true) detail.push(t("免费额度"));
   if (finiteAmount(row.outlasts) !== null && row.outlasts > 0) detail.push(t("重置后保留 {0} {1}", amountFormat.format(row.outlasts), currency).trim());
@@ -1513,7 +1527,7 @@ function quotaEntry(row) {
     marker: finiteAmount(row.marker),
     error: row.error ? String(row.error) : "",
     ratio: ratio === null || !Number.isFinite(ratio) ? null : Math.max(ratio, 0),
-    reset: reset && !Number.isNaN(reset.getTime()) ? t("{0} 重置", reset.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })) : "",
+    reset: reset && !Number.isNaN(reset.getTime()) ? t("{0} 重置", reset.toLocaleString(document.documentElement.lang || undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })) : "",
   };
 }
 
@@ -1534,24 +1548,24 @@ function svgNode(tag, attrs) {
 }
 
 function percentText(ratio) {
-  return ratio === null ? "\u2014" : `${Math.round(ratio * 100)}%`;
+  if (ratio > 0 && ratio < 0.01) return "<1%";
+  if (ratio > 0.99 && ratio < 1) return ">99%";
+  return `${Math.round(ratio * 100)}%`;
 }
 
-function quotaRings(entries, animate) {
+function quotaRings(shown, animate) {
   const center = RING_SIZE / 2;
   const svg = svgNode("svg", { viewBox: `0 0 ${RING_SIZE} ${RING_SIZE}`, class: "quota-rings", "aria-hidden": "true" });
   const turn = svgNode("g", { transform: `rotate(-90 ${center} ${center})` });
   svg.append(turn);
-  const shown = entries.slice(0, RING_MAX);
   const stroke = Math.min(RING_STROKE_MAX, (RING_BAND - RING_GAP * (shown.length - 1)) / shown.length);
   shown.forEach((entry, index) => {
     const radius = center - stroke / 2 - index * (stroke + RING_GAP);
     const circumference = 2 * Math.PI * radius;
-    const idle = entry.error || entry.ratio === null ? "is-idle" : "";
-    const ring = svgNode("g", { class: `quota-ring ring-${index + 1} ${idle}`.trim() });
+    const ring = svgNode("g", { class: `quota-ring ring-${index + 1}` });
     ring.style.setProperty("--ring-stroke", String(stroke));
     ring.append(svgNode("circle", { class: "quota-ring-track", cx: center, cy: center, r: radius }));
-    const fill = Math.min(entry.ratio ?? 0, 1);
+    const fill = Math.min(entry.ratio, 1);
     if (fill > 0) {
       const target = circumference * (1 - fill);
       const arc = svgNode("circle", { class: "quota-ring-fill", cx: center, cy: center, r: radius, "stroke-dasharray": circumference.toFixed(2), "stroke-dashoffset": (animate ? circumference : target).toFixed(2) });
@@ -1563,12 +1577,13 @@ function quotaRings(entries, animate) {
   return svg;
 }
 
-function quotaLegend(entries, view) {
-  return h("ul", { class: "quota-legend" }, entries.map((entry, index) => {
+function quotaLegend(entries, view, shown = []) {
+  return h("ul", { class: "quota-legend" }, entries.map((entry) => {
     const tone = entry.error ? "is-bad" : entry.ratio !== null && entry.ratio >= QUOTA_WARN_RATIO ? "is-warn" : "";
-    const swatch = view === "ring" ? h("span", { class: `quota-swatch ${index < RING_MAX ? `ring-${index + 1}` : "is-extra"}`, "aria-hidden": "true" }) : null;
+    const index = shown.indexOf(entry);
+    const swatch = index >= 0 ? h("span", { class: `quota-swatch ring-${index + 1}`, "aria-hidden": "true" }) : null;
     const bar = view === "bar" && entry.ratio !== null && !entry.error
-      ? h("div", { class: "progress quota-bar", role: "progressbar", "aria-label": t("{0}已用", entry.label), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(Math.min(entry.ratio, 1) * 100)) },
+      ? h("div", { class: "progress quota-bar", role: "progressbar", "aria-label": t("{0}已用", entry.label), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.min(entry.ratio, 1) * 100), "aria-valuetext": t("已用 {0}", percentText(entry.ratio)) },
         h("div", { class: `progress-bar ${tone}`.trim(), style: { transform: `scaleX(${Math.min(entry.ratio, 1)})` } }),
         entry.marker === null ? null : h("span", { class: "quota-marker", "aria-hidden": "true", style: { left: `${Math.min(entry.marker, 100)}%` } }))
       : null;
@@ -1576,7 +1591,7 @@ function quotaLegend(entries, view) {
       h("div", { class: "quota-entry-head" },
         swatch,
         h("span", { class: "quota-entry-label", text: entry.label }),
-        h("span", { class: "quota-entry-pct num", text: entry.error ? "" : percentText(entry.ratio) })),
+        entry.ratio === null ? null : h("span", { class: "quota-entry-pct num", text: t("已用 {0}", percentText(entry.ratio)) })),
       h("div", { class: "quota-entry-value num", text: entry.value }),
       bar,
       entry.error ? h("p", { class: "quota-entry-note", text: entry.error }) : null,
@@ -1585,17 +1600,21 @@ function quotaLegend(entries, view) {
 }
 
 function quotaTile(group, view, animate) {
-  // The center shows the tightest window, the one that runs out first.
-  const ringed = group.entries.filter((entry) => !entry.error && entry.ratio !== null);
+  // Keep the highest reported usage in the chart even with more than four windows.
+  const ringed = view === "ring" ? group.entries.filter((entry) => entry.ratio !== null) : [];
   const primary = ringed.reduce((top, entry) => (!top || entry.ratio > top.ratio ? entry : top), null);
+  const shown = ringed.slice(0, RING_MAX);
+  if (primary && !shown.includes(primary)) shown[RING_MAX - 1] = primary;
   const label = group.entries.map((entry) => `${entry.label} ${entry.error ? t("查询失败") : `${entry.value}${entry.ratio === null ? "" : t("，已用 {0}", percentText(entry.ratio))}`}`).join("；");
-  const visual = view === "ring"
-    ? h("div", { class: "quota-visual" }, quotaRings(group.entries, animate),
-      h("div", { class: "quota-center" }, h("strong", { class: `num ${primary && primary.ratio >= QUOTA_WARN_RATIO ? "is-warn" : ""}`.trim(), text: primary ? percentText(primary.ratio) : "\u2014" })))
+  const visual = primary
+    ? h("div", { class: "quota-visual", "aria-hidden": "true", title: primary.label }, quotaRings(shown, animate),
+      h("div", { class: "quota-center" },
+        h("strong", { class: `num ${primary.ratio >= QUOTA_WARN_RATIO ? "is-warn" : ""}`.trim(), text: percentText(primary.ratio) }),
+        h("span", { text: t("已用") })))
     : null;
   return h("article", { class: `quota-tile quota-tile-${view}`, "aria-label": `${group.name}：${label}` },
     visual,
-    h("div", { class: "quota-body" }, h("h3", { class: "quota-name", text: group.name }), quotaLegend(group.entries, view)));
+    h("div", { class: "quota-body" }, h("h3", { class: "quota-name", text: group.name }), quotaLegend(group.entries, view, shown)));
 }
 
 async function loadQuota() {

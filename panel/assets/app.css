@@ -1157,7 +1157,6 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .quota-ring-track,
 .quota-ring-fill { fill: none; stroke-width: var(--ring-stroke, 11); }
 .quota-ring-track { stroke: color-mix(in oklab, var(--ring-color) 18%, transparent); }
-.quota-ring.is-idle .quota-ring-track { stroke: var(--ink-08); stroke-dasharray: 2 4; }
 .quota-ring-fill {
   stroke: var(--ring-color);
   stroke-linecap: round;
@@ -1172,14 +1171,15 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   gap: 1px;
   pointer-events: none;
 }
-.quota-center strong { font-size: 26px; font-weight: 600; line-height: 1.1; letter-spacing: -0.02em; }
+.quota-center strong { font-size: 18px; font-weight: 600; line-height: 1.1; letter-spacing: -0.02em; }
+.quota-center span { font-size: 11px; color: var(--ink-64); }
 .quota-center strong.is-warn { color: var(--alert-text); }
 .quota-body { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 .quota-name { overflow: hidden; font-size: var(--fs-sm); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .quota-legend { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; margin: 0; padding: 0; list-style: none; }
 .quota-entry { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
-.quota-entry-head { display: flex; align-items: center; gap: 7px; color: var(--ink-64); font-size: var(--fs-xs); }
-.quota-entry-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 7px; color: var(--ink-64); font-size: var(--fs-xs); }
+.quota-entry-label { flex: 1 1 5em; min-width: 0; overflow-wrap: anywhere; }
 .quota-entry-pct { flex: none; color: var(--ink-90); font-weight: 600; }
 .quota-entry.is-warn .quota-entry-pct { color: var(--alert-text); }
 .quota-swatch {
@@ -1189,7 +1189,6 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
   border-radius: 50%;
   background: var(--ring-color);
 }
-.quota-swatch.is-extra { background: var(--ink-16); }
 .quota-entry-value { overflow: hidden; font-family: var(--font-mono); font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
 .quota-entry.is-bad .quota-entry-value { color: var(--alert-text); }
 .quota-entry-note { color: var(--ink-64); font-size: 11px; overflow-wrap: anywhere; }
@@ -2046,6 +2045,7 @@ button.picker-item { grid-template-columns: minmax(0, 1fr); }
   .quota-grid { grid-template-columns: minmax(0, 1fr); }
   .quota-tile { gap: 16px; }
   .quota-visual { width: 96px; height: 96px; }
+  .quota-center strong { font-size: 14px; }
   .shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar {
     position: sticky;
