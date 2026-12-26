@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
-use crate::model::{Provider, QuotaEntry};
+use crate::model::{Provider, QuotaEntry, QuotaReading, QuotaRole};
 use crate::pages::usage::compact_number;
 use crate::store::{Snapshot, Store};
 use crate::tr;
@@ -63,7 +63,7 @@ pub struct ProviderMiniSeries {
 
 /// Picks semantic status colour for a remaining fraction relative to remaining
 /// window time.
-fn status_color(remaining: f32, pace: Option<f32>, cx: &App) -> Hsla {
+fn status_color(remaining: f64, pace: Option<f64>, cx: &App) -> Hsla {
     let colors = cx.theme().colors;
     if remaining <= 0.15 {
         return colors.danger;
@@ -85,7 +85,7 @@ fn status_color(remaining: f32, pace: Option<f32>, cx: &App) -> Hsla {
 
 /// Picks the text colour of the percentage figure: normal foreground when on
 /// pace, semantic warning/danger when burning faster than pace.
-fn percent_text_color(remaining: f32, pace: Option<f32>, cx: &App) -> Hsla {
+fn percent_text_color(remaining: f64, pace: Option<f64>, cx: &App) -> Hsla {
     let colors = cx.theme().colors;
     let bar = status_color(remaining, pace, cx);
     if bar == colors.danger {
@@ -100,8 +100,8 @@ fn percent_text_color(remaining: f32, pace: Option<f32>, cx: &App) -> Hsla {
 /// Horizontal remaining-quota bar with an optional vertical pace tick mark
 /// showing the remaining fraction of the reset window.
 fn pace_progress_bar(
-    remaining: f32,
-    pace: Option<f32>,
+    remaining: f64,
+    pace: Option<f64>,
     bar_color: Hsla,
     cx: &App,
 ) -> impl IntoElement {
@@ -122,7 +122,7 @@ fn pace_progress_bar(
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(relative(clamped_remaining))
+                    .w(relative(clamped_remaining as f32))
                     .min_w(px(6.0))
                     .rounded_full()
                     .bg(bar_color),
@@ -134,7 +134,7 @@ fn pace_progress_bar(
                     .absolute()
                     .top(px(-1.5))
                     .bottom(px(-1.5))
-                    .left(relative(pace_pos))
+                    .left(relative(pace_pos as f32))
                     .w(px(2.0))
                     .rounded_full()
                     .bg(colors.foreground.opacity(0.55)),
@@ -232,17 +232,30 @@ fn mini_activity_bars(bars: &[MiniActivityBar], cx: &App) -> impl IntoElement {
         }))
 }
 
-pub(crate) fn format_quota_percent(value: f64) -> String {
-    if value > 0.0 && value < 1.0 {
-        "<1%".to_owned()
-    } else if value > 99.0 && value < 100.0 {
-        ">99%".to_owned()
+fn format_quota_percent(value: f64) -> String {
+    if value > 0.0 && value < 0.01 {
+        "<0.01%".to_owned()
+    } else if value > 99.99 && value < 100.0 {
+        ">99.99%".to_owned()
+    } else if value > 100.0 && value < 100.01 {
+        ">100%".to_owned()
     } else {
-        format!("{value:.0}%")
+        let amount = format!("{value:.2}");
+        format!("{}%", amount.trim_end_matches('0').trim_end_matches('.'))
     }
 }
 
-pub(crate) fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
+pub(crate) fn format_reading(reading: QuotaReading, currency: Option<&str>) -> String {
+    let amount = || format_currency_amount(reading.value, currency);
+    match reading.role {
+        QuotaRole::Balance => t!("panel.quota_balance", amount = amount()).into_owned(),
+        QuotaRole::Remaining => amount(),
+        QuotaRole::RemainingPercent => format_quota_percent(reading.value),
+        QuotaRole::Used => t!("panel.quota_used", amount = amount()).into_owned(),
+    }
+}
+
+fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
     let tiny = value > 0.0 && value < 0.01;
     let value = if tiny { 0.01 } else { value };
     let amount = match currency {
@@ -305,25 +318,35 @@ fn quota_details(entry: &QuotaEntry) -> Option<String> {
     if entry.error.is_some() {
         return None;
     }
-    let amount = |value| format_currency_amount(value, entry.currency.as_deref());
+    let amount = |value| {
+        if entry.is_percent_window() {
+            format_quota_percent(value)
+        } else {
+            format_currency_amount(value, entry.currency.as_deref())
+        }
+    };
     let mut details = Vec::new();
-    if let Some(balance) = entry.wallet_balance()
-        && (entry.remaining != Some(balance)
-            || (entry.used.is_some() && entry.limit.is_some_and(|limit| limit > 0.0)))
-    {
-        details.push(t!("panel.quota_balance", amount = amount(balance)).into_owned());
-    }
-    if let Some(used) = entry.monthly_usage {
-        let spend = match entry.limit {
-            Some(limit) => format!("{} / {}", amount(used), amount(limit)),
-            None => amount(used),
-        };
-        details.push(t!("panel.quota_monthly_spend", amount = spend).into_owned());
-    } else if entry.quota_id.as_deref() == Some("balance")
-        && entry.used.is_none()
-        && let Some(limit) = entry.limit
-    {
-        details.push(t!("panel.quota_limit", amount = amount(limit)).into_owned());
+    if entry.wallet_balance().is_some() {
+        if let Some(used) = entry.monthly_usage.or(entry.used) {
+            let spend = match entry.limit {
+                Some(limit) if !entry.is_percent_window() => {
+                    format!("{} / {}", amount(used), amount(limit))
+                }
+                _ => amount(used),
+            };
+            details.push(if entry.monthly_usage.is_some() {
+                t!("panel.quota_monthly_spend", amount = spend).into_owned()
+            } else {
+                t!("panel.quota_used", amount = spend).into_owned()
+            });
+        } else if !entry.is_percent_window()
+            && let Some(limit) = entry.limit
+        {
+            details.push(t!("panel.quota_limit", amount = amount(limit)).into_owned());
+        }
+        if let Some(left) = entry.allowance_remaining() {
+            details.push(t!("panel.quota_left", amount = amount(left)).into_owned());
+        }
     }
     if let Some(sessions) = &entry.sessions {
         details.push(
@@ -381,13 +404,15 @@ fn render_quota_row(
             .into_any_element();
     }
 
-    let remaining_fraction = entry.remaining_fraction();
-    let pace = entry.remaining_pace_fraction();
+    let reading = entry.reading();
     let countdown = entry.reset_countdown();
-
-    if entry.is_percent_window()
-        && let Some(remaining) = remaining_fraction
+    if let Some(QuotaReading {
+        role: QuotaRole::RemainingPercent,
+        value,
+    }) = reading
     {
+        let remaining = value / 100.0;
+        let pace = entry.remaining_pace_fraction();
         let pct_color = percent_text_color(remaining, pace, cx);
         // Only warnings need colour in the monochrome menu.
         let bar_color = if compact {
@@ -423,7 +448,7 @@ fn render_quota_row(
                                     .text_size(px(if compact { 12.5 } else { 13.0 }))
                                     .font_semibold()
                                     .text_color(pct_color)
-                                    .child(format_quota_percent(f64::from(remaining * 100.0))),
+                                    .child(format_quota_percent(value)),
                             )
                             .children(reset_badge(countdown, cx)),
                     )
@@ -433,10 +458,11 @@ fn render_quota_row(
             .into_any_element();
     }
 
-    if let (Some(used), Some(limit)) = (entry.used, entry.limit)
+    if reading.is_some_and(|reading| reading.role == QuotaRole::Remaining)
+        && let (Some(used), Some(limit)) = (entry.used, entry.limit)
         && limit > 0.0
     {
-        let frac = (used / limit).clamp(0.0, 1.0) as f32;
+        let frac = (used / limit).clamp(0.0, 1.0);
         let amount_text = format!(
             "{} / {}",
             format_currency_amount(used, entry.currency.as_deref()),
@@ -458,7 +484,7 @@ fn render_quota_row(
                 div()
                     .flex_1()
                     .min_w(px(36.0))
-                    .child(neutral_progress_bar(frac, cx)),
+                    .child(neutral_progress_bar(frac as f32, cx)),
             )
             .child(
                 div()
@@ -476,17 +502,9 @@ fn render_quota_row(
             .into_any_element();
     }
 
-    let balance_text = if let Some(remaining) = entry.remaining {
-        format_currency_amount(remaining, entry.currency.as_deref())
-    } else if let Some(used) = entry.used {
-        t!(
-            "panel.quota_used",
-            amount = format_currency_amount(used, entry.currency.as_deref())
-        )
-        .to_string()
-    } else {
-        "\u{2014}".to_owned()
-    };
+    let reading_text = reading
+        .map(|reading| format_reading(reading, entry.currency.as_deref()))
+        .unwrap_or_else(|| "\u{2014}".to_owned());
     h_flex()
         .gap_2()
         .items_center()
@@ -506,7 +524,7 @@ fn render_quota_row(
                 .text_size(px(if compact { 12.0 } else { 12.5 }))
                 .font_semibold()
                 .text_color(colors.foreground)
-                .child(balance_text),
+                .child(reading_text),
         )
         .children(reset_badge(countdown, cx))
         .into_any_element()
@@ -621,7 +639,7 @@ pub fn render_quota_card(
             let Some(quota_id) = entry.quota_id.as_ref().filter(|key| !key.is_empty()) else {
                 return row;
             };
-            if !compact || entry.error.is_some() || entry.remaining.or(entry.used).is_none() {
+            if !compact || entry.reading().is_none() {
                 return row;
             }
             let key = (provider.id.clone(), quota_id.clone());

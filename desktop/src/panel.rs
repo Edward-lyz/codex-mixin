@@ -560,8 +560,7 @@ impl StatusPanel {
                             || (snapshot.error.is_none()
                                 && snapshot.value.iter().flatten().any(|entry| {
                                     entry.quota_id.as_ref() == Some(key)
-                                        && entry.error.is_none()
-                                        && entry.remaining.or(entry.used).is_some()
+                                        && entry.reading().is_some()
                                 })))
                 })
             });

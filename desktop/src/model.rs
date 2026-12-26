@@ -318,6 +318,20 @@ pub(crate) struct QuotaSessions {
     pub(crate) limit: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuotaRole {
+    Balance,
+    Remaining,
+    RemainingPercent,
+    Used,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuotaReading {
+    pub(crate) role: QuotaRole,
+    pub(crate) value: f64,
+}
+
 impl QuotaEntry {
     pub(crate) fn display_label(&self) -> String {
         if self.currency.is_none()
@@ -342,22 +356,48 @@ impl QuotaEntry {
         }
     }
 
+    // Plugins can omit an allowance and still receive their wallet amount in
+    // both fields from the CLI. Only a distinct remaining value is unambiguous.
+    pub(crate) fn allowance_remaining(&self) -> Option<f64> {
+        self.remaining
+            .filter(|amount| Some(*amount) != self.wallet_balance())
+    }
+
+    /// One primary reading for both the card and its pinned tray value.
+    pub(crate) fn reading(&self) -> Option<QuotaReading> {
+        if self.error.is_some() {
+            return None;
+        }
+        let (role, value) = if let Some(balance) = self.wallet_balance() {
+            (QuotaRole::Balance, balance)
+        } else if self.is_percent_window() {
+            (
+                QuotaRole::RemainingPercent,
+                self.remaining_fraction()? * 100.0,
+            )
+        } else if let Some(left) = self.remaining {
+            (QuotaRole::Remaining, left)
+        } else if let Some(limit) = self.limit.filter(|limit| *limit > 0.0) {
+            (QuotaRole::Remaining, (limit - self.used?).max(0.0))
+        } else {
+            (QuotaRole::Used, self.used?)
+        };
+        Some(QuotaReading { role, value })
+    }
+
     /// Remaining fraction in `0..=1` when the quota has a known limit.
-    pub fn remaining_fraction(&self) -> Option<f32> {
+    pub fn remaining_fraction(&self) -> Option<f64> {
         if self.error.is_some() {
             return None;
         }
         let limit = self
             .limit
-            .or_else(|| (self.unit.as_deref() == Some("percent")).then_some(100.0))
+            .or_else(|| self.is_percent_window().then_some(100.0))
             .filter(|limit| *limit > 0.0)?;
-        // The CLI can copy a wallet balance into an absent remaining field.
-        // Only a distinct allowance or measured spend describes this limit.
         let remaining = self
-            .remaining
-            .filter(|amount| Some(*amount) != self.wallet_balance())
+            .allowance_remaining()
             .or_else(|| self.monthly_usage.or(self.used).map(|used| limit - used))?;
-        Some((remaining / limit).clamp(0.0, 1.0) as f32)
+        Some((remaining / limit).clamp(0.0, 1.0))
     }
 
     /// Window duration in seconds, preferring the CLI field and falling back to
@@ -397,7 +437,7 @@ impl QuotaEntry {
 
     /// Remaining fraction `0..=1` of the current reset window, used to place
     /// the pace tick mark on the remaining-quota progress bar.
-    pub fn remaining_pace_fraction(&self) -> Option<f32> {
+    pub fn remaining_pace_fraction(&self) -> Option<f64> {
         if self.error.is_some() {
             return None;
         }
@@ -411,7 +451,7 @@ impl QuotaEntry {
         if remaining_secs < 0.0 || remaining_secs > window_secs {
             return None;
         }
-        Some((remaining_secs / window_secs).clamp(0.0, 1.0) as f32)
+        Some((remaining_secs / window_secs).clamp(0.0, 1.0))
     }
 
     pub fn is_percent_window(&self) -> bool {
