@@ -8,20 +8,27 @@ use crate::cli::runtime::{
     pid_is_running,
 };
 
-pub(super) async fn apply_doctor_fixes(fixes: &[DoctorFix]) -> Vec<RepairOutcome> {
+pub(super) async fn apply_doctor_fixes(
+    fixes: &[DoctorFix],
+    json_output: bool,
+) -> Vec<RepairOutcome> {
     let mut outcomes = Vec::new();
     for &fix in fixes {
-        println!("auto-fix: {} ...", fix.description());
-        let result = apply_doctor_fix(fix).await;
+        if !json_output {
+            println!("auto-fix: {} ...", fix.description());
+        }
+        let result = apply_doctor_fix(fix, json_output).await;
         let (ok, message) = match result {
             Ok(message) => (true, message),
             Err(error) => (false, format!("{error:#}")),
         };
-        println!(
-            "auto-fix: {} => {}",
-            fix.description(),
-            if ok { &message } else { "failed" }
-        );
+        if !json_output {
+            println!(
+                "auto-fix: {} => {}",
+                fix.description(),
+                if ok { &message } else { "failed" }
+            );
+        }
         outcomes.push(RepairOutcome {
             fix,
             description: fix.description().to_owned(),
@@ -32,7 +39,7 @@ pub(super) async fn apply_doctor_fixes(fixes: &[DoctorFix]) -> Vec<RepairOutcome
     outcomes
 }
 
-async fn apply_doctor_fix(fix: DoctorFix) -> anyhow::Result<String> {
+async fn apply_doctor_fix(fix: DoctorFix, quiet: bool) -> anyhow::Result<String> {
     match fix {
         DoctorFix::CleanStaleGatewayMetadata => {
             let mut removed = Vec::new();
@@ -56,7 +63,7 @@ async fn apply_doctor_fix(fix: DoctorFix) -> anyhow::Result<String> {
         }
         DoctorFix::StartGateway => {
             let config = GatewayConfig::from_stored_config()?;
-            tokio::task::spawn_blocking(move || start_daemon(None, None, &config, false)).await??;
+            tokio::task::spawn_blocking(move || start_daemon(None, None, &config, quiet)).await??;
             let bind = load_runtime_metadata()?
                 .map(|runtime| runtime.bind.to_string())
                 .unwrap_or_else(|| "unknown".to_owned());

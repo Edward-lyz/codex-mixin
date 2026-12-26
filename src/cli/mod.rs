@@ -43,8 +43,8 @@ use settings::{
 
 use benchmark_proxy::{benchmark_start, benchmark_status};
 use claude::{
-    claude_status, install_claude, sync_claude_hooks, sync_installed_claude_client_key,
-    sync_installed_claude_models, uninstall_claude,
+    claude_status, install_claude, sync_installed_claude_client_key, sync_installed_claude_models,
+    uninstall_claude,
 };
 use codex::{
     InstallCodexOptions, install_codex, refresh_default_managed_codex_catalog,
@@ -178,15 +178,7 @@ fn remove_client_integration(
             )
         }
         "claude-desktop" => claude_desktop::uninstall(config_root),
-        "claude" => {
-            let hook_settings_path = settings_path.clone();
-            uninstall_claude(settings_path)?;
-            codex_mixin::config::revoke_gateway_client_key(
-                codex_mixin::gateway_access::GatewayClient::Claude,
-            )?;
-            sync_claude_hooks(hook_settings_path)?;
-            report_hook::sync_installation()
-        }
+        "claude" => uninstall_claude(settings_path),
         "dsh" => {
             let dsh_home = dsh_home.unwrap_or_else(codex_mixin::platform::dsh_home);
             let hooks_path = dsh_home.join("hooks.json");
@@ -223,8 +215,10 @@ fn restore_managed_clients() -> anyhow::Result<Vec<&'static str>> {
     if codex::restore_codex_for_quit()? {
         restored.push("Codex");
     }
-    let clients: [(&str, &'static str, InstalledCheck); 5] = [
-        ("claude", "Claude Code", claude::claude_is_installed),
+    if claude::restore_claude_for_quit()? {
+        restored.push("Claude Code");
+    }
+    let clients: [(&str, &'static str, InstalledCheck); 4] = [
         (
             "claude-desktop",
             "Claude Desktop",
@@ -631,7 +625,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 json,
             } => {
                 if restore_clients {
-                    for client in restore_managed_clients()? {
+                    for client in tokio::task::spawn_blocking(restore_managed_clients)
+                        .await
+                        .context("join client restoration")??
+                    {
                         progress_step(&format!("Restored {client} configuration"));
                     }
                 }
@@ -710,12 +707,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     Ok(())
                 }
             }
-            ConnectCommand::Claude { settings_path } => {
-                let hook_settings_path = settings_path.clone();
-                install_claude(settings_path)?;
-                sync_claude_hooks(hook_settings_path)?;
-                report_hook::sync_installation()
-            }
+            ConnectCommand::Claude { settings_path } => install_claude(settings_path),
             ConnectCommand::Dsh { dsh_home } => {
                 let dsh_home = dsh_home.unwrap_or_else(codex_mixin::platform::dsh_home);
                 let hooks_path = dsh_home.join("hooks.json");
@@ -835,9 +827,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else if series {
                 usage_series(json, window.as_deref(), provider.as_deref(), by_provider).await
             } else if daily {
-                usage_daily(json, days).await
+                usage_daily(json, days, provider.as_deref()).await
             } else {
-                usage(json, days).await
+                usage(json, days, provider.as_deref()).await
             }
         }
         Command::Config {
@@ -957,21 +949,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             CodexSwitchTarget::Official => codex::switch_to_official().await,
             CodexSwitchTarget::Mixin => codex::switch_to_mixin().await,
         },
-        Command::InstallClaude { settings } => {
-            let hook_settings_path = settings.clone();
-            install_claude(settings)?;
-            sync_claude_hooks(hook_settings_path)?;
-            report_hook::sync_installation()
-        }
-        Command::UninstallClaude { settings } => {
-            let hook_settings_path = settings.clone();
-            uninstall_claude(settings)?;
-            codex_mixin::config::revoke_gateway_client_key(
-                codex_mixin::gateway_access::GatewayClient::Claude,
-            )?;
-            sync_claude_hooks(hook_settings_path)?;
-            report_hook::sync_installation()
-        }
+        Command::InstallClaude { settings } => install_claude(settings),
+        Command::UninstallClaude { settings } => uninstall_claude(settings),
         Command::ClaudeStatus { settings } => claude_status(settings),
         Command::RefreshCodexCatalog => {
             refresh_default_managed_codex_catalog().await?;

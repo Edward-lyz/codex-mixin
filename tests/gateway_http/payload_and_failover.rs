@@ -688,6 +688,204 @@ async fn responses_timeout_bounds_idle_reads_and_never_replays_partial_output() 
 }
 
 #[tokio::test]
+async fn responses_cut_before_output_can_still_use_the_configured_backup() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body["model"].clone());
+            async move {
+                let data = if body["model"] == "panel-a" {
+                    COMPLETED_RESPONSE
+                } else {
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n"
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], data)
+            }
+        }),
+    );
+    let body = timeout_request(upstream, true)
+        .await
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        body.matches("event: response.completed").count(),
+        1,
+        "{body}"
+    );
+    assert!(!body.contains("response.failed") && !body.contains("resp_cut"));
+    assert_eq!(*calls.lock().unwrap(), ["DeepSeek-V4-Flash", "panel-a"]);
+}
+
+#[tokio::test]
+async fn responses_named_terminal_without_json_type_never_replays_on_a_backup() {
+    for status in ["completed", "incomplete"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let event = json!({"response":{"id":"resp_primary","model":body["model"],"status":status,"usage":{"input_tokens":13},"output":[]}});
+                    ([(header::CONTENT_TYPE,"text/event-stream")], format!("event: response.{status}\ndata: {event}\n\n"))
+                }
+            }),
+        );
+        let text = timeout_request(upstream, true)
+            .await
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            text.contains(&format!("event: response.{status}")),
+            "{text}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{text}");
+        assert!(!text.contains("failover_status"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn responses_cut_after_output_reports_one_failure_without_replaying_the_request() {
+    for (prefix, tail) in [
+        ("event: response.created\n", ""),
+        ("", "data: {\"type\":\"response.out"),
+        ("event: message\n", "data: [DONE]\n\n"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route("/v1/responses", post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let wire = concat!(
+                    "data: ",
+                    r#"{"type":"response.created","response":{"id":"resp_cut","status":"in_progress"}}"#, "\n\n",
+                    "event: response.output_text.delta\ndata: ",
+                    r#"{"type":"response.output_text.delta","delta":"partial"}"#, "\n\n",
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("{prefix}{wire}{tail}"))
+            }
+        }));
+        let mut bytes = timeout_request(upstream, true)
+            .await
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        let events = drain_events(&mut bytes);
+        assert!(bytes.is_empty(), "{tail:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(
+            events[1].event.as_deref(),
+            Some("response.output_text.delta")
+        );
+        assert_eq!(events[2].event.as_deref(), Some("response.failed"));
+        let failure: Value = serde_json::from_str(&events[2].data).unwrap();
+        assert_eq!(failure["response"]["id"], "resp_cut");
+        assert_eq!(failure["response"]["model"], "DeepSeek-V4-Flash-custom");
+        assert_eq!(failure["response"]["status"], "failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn responses_usage_stops_at_the_same_terminal_as_the_client() {
+    let progress = json!({"type":"response.in_progress","response":{"id":"resp_cut","usage":{"input_tokens":11}}});
+    let unmetered = json!({"type":"response.in_progress","response":{"id":"resp_cut"}});
+    let completed = json!({"response":{"id":"resp_done","status":"completed","output":[],"usage":{"input_tokens":13}}});
+    let completed = format!("event: response.completed\ndata: {completed}\n\n");
+    let late_failure = json!({"type":"response.failed","response":{"id":"resp_ignored","usage":{"input_tokens":99}}});
+    let late_success = json!({"type":"response.completed","response":{"id":"resp_ignored","usage":{"input_tokens":99}}});
+    let early_done = format!("data: {progress}\n\ndata: [DONE]\n\n");
+    // One HTTP body chunk can contain several complete events. Neither a
+    // later error nor late usage can change the turn accepted by the mapper.
+    for (wire, expected, tokens) in [
+        (early_done.clone(), "failed", Some(11)),
+        (
+            format!("data: {unmetered}\n\ndata: [DONE]\n\n"),
+            "failed",
+            None,
+        ),
+        (
+            format!("{completed}data: [DONE]\n\n"),
+            "completed",
+            Some(13),
+        ),
+        (
+            format!("{completed}data: {late_failure}\n\n"),
+            "completed",
+            Some(13),
+        ),
+        (
+            format!("{early_done}data: {late_success}\n\n"),
+            "failed",
+            Some(11),
+        ),
+    ] {
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let wire = wire.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+            }),
+        );
+        let mut config = timeout_config(upstream, false).await;
+        // The turn ledger is shared by other gateway fixtures.
+        let provider = format!("cut-{}", uuid::Uuid::new_v4().simple());
+        config.providers[0].id = provider.clone();
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body["model"] = json!(format!("DeepSeek-V4-Flash-{provider}"));
+        let client = reqwest::Client::new();
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+        let text = response.error_for_status().unwrap().text().await.unwrap();
+        assert_eq!(
+            text.contains("event: response.failed"),
+            expected == "failed",
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("event: response.completed"),
+            expected == "completed",
+            "{text}"
+        );
+        let turn = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let turns = client
+                    .get(format!("{gateway}/v1/usage/turns?provider={provider}"))
+                    .bearer_auth("gateway-key")
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Vec<Value>>()
+                    .await
+                    .unwrap();
+                if let Some(turn) = turns.into_iter().next() {
+                    break turn;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(turn["status"], expected, "{turn}");
+        assert_eq!(turn["input_tokens"].as_u64(), tokens);
+        assert!(!text.contains("resp_ignored"), "{text}");
+    }
+}
+
+#[tokio::test]
 async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof() {
     for (status, escaped) in [
         ("completed", false),

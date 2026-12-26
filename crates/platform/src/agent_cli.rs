@@ -476,6 +476,14 @@ pub fn run_command_with_input(
 /// of it.
 pub fn probe_version_output(program: &Path, timeout: Duration) -> anyhow::Result<String> {
     let mut command = super::launcher_command(program);
+    // Some Cline releases start a detached npm update even for --version.
+    // Keep the opt-out local to the probe, including script launchers.
+    if program
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("cline"))
+    {
+        command.env("CLINE_NO_AUTO_UPDATE", "1");
+    }
     command.arg("--version");
     Ok(run_command(
         command,

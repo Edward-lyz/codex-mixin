@@ -71,6 +71,13 @@ impl<'a> ModelRouter<'a> {
         }
     }
 
+    pub(super) fn has_review_mapping(self, model: &str) -> bool {
+        model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)
+            && self.providers.providers().iter().any(|provider| {
+                provider.definition().enabled && provider.definition().auto_review_model.is_some()
+            })
+    }
+
     pub(crate) fn resolve(self, model: &str) -> Result<ResolvedModelRoute, GatewayError> {
         if let Some(profile_id) = virtual_route_id(model) {
             // Resolve the primary target here; the request plan retains the
@@ -115,11 +122,7 @@ impl<'a> ModelRouter<'a> {
                 failover_entry: None,
             });
         }
-        if model.eq_ignore_ascii_case(AUTO_REVIEW_MODEL_SLUG)
-            && self.providers.providers().iter().any(|provider| {
-                provider.definition().enabled && provider.definition().auto_review_model.is_some()
-            })
-        {
+        if self.has_review_mapping(model) {
             return Err(GatewayError::BadRequest(
                 "configured Codex review model is unavailable".to_owned(),
             ));

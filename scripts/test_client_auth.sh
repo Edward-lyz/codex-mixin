@@ -17,7 +17,7 @@ while IFS='|' read -r scope source test_name extra; do
 
   args=(test --locked --features client-auth)
   case "$scope" in
-    cors | gateway_http | gateway_startup)
+    cors | gateway_http | gateway_startup | official_client_contexts)
       args+=(--test "$scope" "$test_name")
       ;;
     crommacode)

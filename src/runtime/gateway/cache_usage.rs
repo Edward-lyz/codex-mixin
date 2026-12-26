@@ -192,9 +192,11 @@ pub(crate) struct ProviderTokenUsage {
     pub(crate) estimated_cost_usd: Option<f64>,
     /// Counted replies whose model has no price, left out of the estimate.
     pub(crate) unpriced_request_count: u64,
-    #[serde(skip)]
+    /// Additive cache hits from prompts whose cache split was measured.
+    #[serde(default)]
     pub(crate) observed_cache_read_tokens: u64,
-    #[serde(skip)]
+    /// The remainder of those prompts, including cache writes.
+    #[serde(default)]
     pub(crate) observed_uncached_input_tokens: u64,
     #[serde(skip)]
     pub(crate) timing_sample_count: u64,
@@ -687,6 +689,8 @@ impl TokenUsageAggregator {
         drop(state);
         if let (Some(path), Some(day)) = (self.persist_path.clone(), day) {
             let timing_recorded = is_representative_timing_sample(usage);
+            let (observed_cache_read_tokens, observed_uncached_input_tokens) =
+                usage.cache_hit_sample().unwrap_or_default();
             let output_tps = match (usage.output_tokens, usage.generation_micros) {
                 (Some(tokens), Some(micros)) if timing_recorded && micros > 0 => {
                     tokens as f64 * 1_000_000.0 / micros as f64
@@ -703,11 +707,8 @@ impl TokenUsageAggregator {
                     cache_read_tokens: usage.cache_read_tokens.unwrap_or(0),
                     cache_creation_tokens: usage.cache_creation_tokens.unwrap_or(0),
                     output_tokens: usage.output_tokens.unwrap_or(0),
-                    observed_cache_read_tokens: usage.cache_read_tokens.unwrap_or(0),
-                    observed_uncached_input_tokens: usage
-                        .input_tokens
-                        .unwrap_or(0)
-                        .saturating_add(usage.cache_creation_tokens.unwrap_or(0)),
+                    observed_cache_read_tokens,
+                    observed_uncached_input_tokens,
                     timing_sample_count: u64::from(timing_recorded),
                     total_ttft_micros: usage.ttft_micros.unwrap_or(0),
                     total_generation_micros: usage.generation_micros.unwrap_or(0),
@@ -810,12 +811,17 @@ impl TokenUsageAggregator {
     }
 
     fn finalize_usage(&self, entry: &mut ProviderTokenUsage) {
+        // This is a snapshot. Keep the original token totals, but do not
+        // let unsupported metrics contribute weight when shells combine rows.
+        if !self.cache_metrics_available(&entry.provider_id, &entry.model_id) {
+            entry.observed_cache_read_tokens = 0;
+            entry.observed_uncached_input_tokens = 0;
+        }
         let observed = entry
             .observed_cache_read_tokens
             .saturating_add(entry.observed_uncached_input_tokens);
-        entry.cache_hit_percent = (observed > 0
-            && self.cache_metrics_available(&entry.provider_id, &entry.model_id))
-        .then_some(entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
+        entry.cache_hit_percent = (observed > 0)
+            .then_some(entry.observed_cache_read_tokens as f64 / observed as f64 * 100.0);
         entry.average_ttft_ms = (entry.timing_sample_count > 0)
             .then_some(entry.total_ttft_micros as f64 / entry.timing_sample_count as f64 / 1_000.0);
         entry.output_tps = (entry.total_generation_micros > 0).then_some(
@@ -962,13 +968,12 @@ fn add_usage(
     entry.output_tokens = entry
         .output_tokens
         .saturating_add(usage.output_tokens.unwrap_or(0));
-    if let (Some(cache_read), Some(uncached)) = (usage.cache_read_tokens, usage.input_tokens) {
+    if let Some((cache_read, uncached)) = usage.cache_hit_sample() {
         entry.observed_cache_read_tokens =
             entry.observed_cache_read_tokens.saturating_add(cache_read);
         entry.observed_uncached_input_tokens = entry
             .observed_uncached_input_tokens
-            .saturating_add(uncached)
-            .saturating_add(usage.cache_creation_tokens.unwrap_or(0));
+            .saturating_add(uncached);
     }
     if is_representative_timing_sample(usage)
         && let (Some(ttft_micros), Some(generation_micros), Some(output_tokens)) = (
@@ -1053,6 +1058,16 @@ pub(crate) struct UpstreamCacheUsage {
 }
 
 impl UpstreamCacheUsage {
+    // Only complete splits contribute to a hit rate. An explicit zero is a
+    // measured miss, while a missing counter must not dilute other replies.
+    fn cache_hit_sample(&self) -> Option<(u64, u64)> {
+        Some((
+            self.cache_read_tokens?,
+            self.input_tokens?
+                .saturating_add(self.cache_creation_tokens.unwrap_or(0)),
+        ))
+    }
+
     pub(crate) fn absorb(&mut self, usage: &Value) {
         // Anthropic Messages reports uncached input directly; DeepSeek and other
         // Chat Completions upstreams split it into hit and miss counters, and

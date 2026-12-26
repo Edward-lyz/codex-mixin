@@ -95,6 +95,76 @@ fn provider_ids(value: &Value) -> Vec<String> {
 }
 
 #[test]
+fn importing_a_backup_preserves_unreadable_and_newer_configurations() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let config = root.join("config.json");
+    let version = u64::from(codex_mixin::provider::CONFIG_VERSION);
+    let import = ["--no-tui", "--json-errors", "config", "import", backup];
+    for original in [
+        String::new(),
+        r#"{"config_version":3,"providers":["#.to_owned(),
+        json!({"config_version": version, "providers": "private-local-value"}).to_string(),
+        json!({"provider_preset": "private-local-value"}).to_string(),
+        json!({"encryption": "private-local-value", "nonce": "", "ciphertext": ""}).to_string(),
+        json!({"config_version": version + 1, "providers": [], "future": true}).to_string(),
+    ] {
+        fs::write(&config, &original).unwrap();
+        for args in [&import[..], &["--no-tui", "config", "import", backup]] {
+            let output = common::cli(root).args(args).output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains("private-local-value"));
+            if args.contains(&"--json-errors") {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("left unchanged"));
+            } else {
+                assert!(stderr.contains("left unchanged"));
+            }
+            assert!(fs::read_to_string(&config).unwrap() == original);
+            assert!(!root.join("config.json.key").exists());
+        }
+    }
+
+    // A first restore and a confirmed replacement of readable state still work.
+    fs::rename(&config, root.join("saved-original.json")).unwrap();
+    #[cfg(unix)]
+    {
+        let link = root.join("linked.json");
+        std::os::unix::fs::symlink(&config, &link).unwrap();
+        let rejected = common::cli(root)
+            .env("CODEX_GATEWAY_CONFIG", &link)
+            .args(import)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(link.is_symlink());
+    }
+    run_ok(root, &config, &import);
+    run_ok(
+        root,
+        &config,
+        &["--no-tui", "provider", "disable", "mymodels"],
+    );
+    run_ok(root, &config, &import);
+    let restored = run_json(
+        root,
+        &config,
+        &["--no-tui", "config", "--scope", "stored", "--json"],
+    );
+    assert_eq!(provider_ids(&restored), ["mymodels"]);
+    assert_eq!(restored["providers"][0]["enabled"], true);
+}
+
+#[test]
 fn an_older_configuration_retires_pi_providers_and_upgrades_on_first_write() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -182,6 +252,124 @@ fn an_older_configuration_retires_pi_providers_and_upgrades_on_first_write() {
     assert_eq!(snapshot["encryption"].as_str(), Some("aes-256-gcm"));
     assert!(snapshot.get("ciphertext").is_some());
     assert!(snapshot.get("config_version").is_none());
+}
+
+#[test]
+fn migration_errors_do_not_print_values_from_the_old_file_or_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    let snapshot = root.join("config.json.v1.backup");
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let marker = "private-migration-field";
+    let check = |target: &str| {
+        let original = fs::read(&config).unwrap();
+        for json_errors in [false, true] {
+            let mut cmd = common::cli(root);
+            cmd.env("RUST_LOG", "warn");
+            if json_errors {
+                cmd.arg("--json-errors");
+            }
+            let output = cmd
+                .args(["--no-tui", "config", "import", backup])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains(marker));
+            let message = if json_errors {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                error["error"]["message"].as_str().unwrap().to_owned()
+            } else {
+                stderr
+            };
+            assert!(message.contains(target));
+            assert!(message.contains("move it aside"));
+            assert!(fs::read(&config).unwrap() == original);
+        }
+    };
+    // Legacy retirement can log both a provider and the route referencing it
+    // before the old document fails its final CORS validation.
+    let mut retired = legacy_config(3);
+    retired["providers"][1]["preset_id"] = json!("agy-business");
+    retired["providers"][1]["id"] = json!(marker);
+    retired["failover_routes"][0]["source"] = json!(format!("{marker}/model-a"));
+    retired["cors_allowed_origins"] = json!(["https://example.invalid/path"]);
+    for damaged in [
+        retired,
+        json!({"provider_preset": marker}),
+        json!({"upstream_kind": marker}),
+        json!({"encryption": marker, "nonce": "", "ciphertext": ""}),
+    ] {
+        fs::write(&config, damaged.to_string()).unwrap();
+        check("config.json");
+    }
+    fs::write(&config, r#"{"provider_preset":"custom"}"#).unwrap();
+    let invalid = json!({"encryption": marker, "nonce": "", "ciphertext": ""}).to_string();
+    fs::write(&snapshot, &invalid).unwrap();
+    check("config.json.v1.backup");
+    assert!(fs::read_to_string(&snapshot).unwrap() == invalid);
+}
+
+#[test]
+fn importing_over_a_legacy_file_requires_a_recoverable_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let config = root.join("config.json");
+    let snapshot = root.join("config.json.v1.backup");
+    let mut original = json!({
+        "provider_preset": "custom",
+        "upstream_base_url": "https://legacy.invalid",
+        "gateway_bind": "127.0.0.1:4567",
+        "local_note": "original"
+    });
+    fs::write(&config, original.to_string()).unwrap();
+    let import = ["--no-tui", "config", "import", backup];
+    let expect_conflict = |document: &str, previous: &[u8]| {
+        let blocked = common::cli(root).args(import).output().unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("migration snapshot"));
+        assert!(fs::read_to_string(&config).unwrap() == document);
+        assert!(fs::read(&snapshot).unwrap() == previous);
+    };
+
+    // A failed earlier write left an incomplete file under the final name.
+    fs::write(&snapshot, b"partial").unwrap();
+    expect_conflict(&original.to_string(), b"partial");
+    fs::rename(&snapshot, root.join("previous-partial")).unwrap();
+    run_ok(root, &config, &import);
+    let saved = fs::read(&snapshot).unwrap();
+    let envelope: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(envelope["encryption"], "aes-256-gcm");
+    let show = ["--no-tui", "config", "--scope", "stored", "--json"];
+    assert_eq!(provider_ids(&run_json(root, &config, &show)), ["mymodels"]);
+
+    // Restoring the private snapshot must recover the old settings. A retry
+    // can reuse it, but an unrecognized user edit makes it a different file.
+    fs::copy(&snapshot, &config).unwrap();
+    let restored = run_json(root, &config, &show);
+    assert_eq!(restored["gateway_bind"], "127.0.0.1:4567");
+    assert_eq!(
+        restored["providers"][0]["base_url"],
+        "https://legacy.invalid"
+    );
+    run_ok(root, &config, &import);
+    assert!(fs::read(&snapshot).unwrap() == saved);
+    original["local_note"] = json!("edited");
+    fs::write(&config, original.to_string()).unwrap();
+    expect_conflict(&original.to_string(), &saved);
 }
 
 #[test]
@@ -309,5 +497,69 @@ fn a_newer_configuration_than_this_binary_refuses_to_load() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("unsupported config version"),
         "the failure must name the unsupported version"
+    );
+}
+
+#[test]
+fn export_through_an_alias_cannot_replace_live_state_or_rollback_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    fs::write(&config, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(
+        root,
+        &config,
+        &["--no-tui", "provider", "disable", "mymodels"],
+    );
+    let snapshot = format!(
+        "config.json.v{}-migration.backup",
+        codex_mixin::provider::CONFIG_VERSION
+    );
+    let original = fs::read(root.join(&snapshot)).unwrap();
+    let folder = root.join("archives");
+    fs::create_dir(&folder).unwrap();
+    let reserved = "CONFIG.JSON.V1.BACKUP";
+    assert!(!root.join(reserved).exists());
+    let aliases = [
+        folder.join(".."),
+        #[cfg(unix)]
+        {
+            let link = root.join("state-link");
+            std::os::unix::fs::symlink(root, &link).unwrap();
+            link
+        },
+    ];
+    for alias in aliases {
+        for name in [
+            "config.json",
+            "config.json.key",
+            "config.json.lock",
+            reserved,
+            &snapshot,
+        ] {
+            let output = common::cli(root)
+                .args(["--no-tui", "--json-errors", "config", "export"])
+                .arg(alias.join(name))
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "export replaced {name}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("configuration backup"));
+        }
+    }
+    assert!(!root.join(reserved).exists());
+    assert!(fs::read(root.join(&snapshot)).unwrap() == original);
+    let show = ["--no-tui", "config", "--scope", "stored", "--json"];
+    let stored = run_json(root, &config, &show);
+    assert_eq!(provider_ids(&stored), ["mymodels"]);
+
+    // An explicit export to the same filename in another directory still works.
+    let backup = folder.join(reserved);
+    let backup = backup.to_str().unwrap();
+    run_ok(root, &config, &["--no-tui", "config", "export", backup]);
+    let restored = root.join("restored/config.json");
+    run_ok(root, &restored, &["--no-tui", "config", "import", backup]);
+    assert_eq!(
+        provider_ids(&run_json(root, &restored, &show)),
+        ["mymodels"]
     );
 }

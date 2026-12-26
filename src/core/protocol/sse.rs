@@ -82,8 +82,12 @@ pub fn encode_raw_event(event: &str, data: &str) -> Bytes {
     let mut encoded = Vec::with_capacity(event.len() + data.len() + 16);
     encoded.extend_from_slice(b"event: ");
     encoded.extend_from_slice(event.as_bytes());
-    encoded.extend_from_slice(b"\ndata: ");
-    encoded.extend_from_slice(data.as_bytes());
+    // A blank line dispatches the event. Prefix every line, including empty
+    // and trailing lines, so the receiver reconstructs the original data.
+    for line in data.split('\n') {
+        encoded.extend_from_slice(b"\ndata: ");
+        encoded.extend_from_slice(line.as_bytes());
+    }
     encoded.extend_from_slice(b"\n\n");
     Bytes::from(encoded)
 }
@@ -166,11 +170,16 @@ fn parse_event(raw: &[u8]) -> Option<SseEvent> {
         }
         if let Some(value) = line.strip_prefix(b"event:") {
             event = Some(ascii_trim_start(value).to_owned());
-        } else if let Some(value) = line.strip_prefix(b"data:") {
+        } else if let Some(value) = line
+            .strip_prefix(b"data:")
+            .or_else(|| (line == b"data").then_some(&[][..]))
+        {
             if has_data {
                 data.push('\n');
             }
-            data.push_str(ascii_trim_start(value));
+            // SSE removes only the single optional space after the colon.
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            data.push_str(std::str::from_utf8(value).unwrap_or(""));
             has_data = true;
         }
         if remainder.is_empty() {
@@ -180,6 +189,11 @@ fn parse_event(raw: &[u8]) -> Option<SseEvent> {
     }
     if !has_data {
         return None;
+    }
+    // Chat-compatible providers may pad the single-line terminator.
+    // Preserve whitespace in actual payloads, including empty data lines.
+    if data != "[DONE]" && data.trim_ascii_start() == "[DONE]" && !data.contains('\n') {
+        data = "[DONE]".to_owned();
     }
     Some(SseEvent { event, data })
 }

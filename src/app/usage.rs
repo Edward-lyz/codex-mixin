@@ -169,6 +169,13 @@ pub fn offline_turns(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Pairing {
+    SameSession,
+    NearbyModel,
+    FoldedCodexWrite,
+}
+
 fn remove_gateway_duplicates(
     state_dir: &Path,
     local: &mut Vec<LocalCall>,
@@ -213,15 +220,17 @@ fn remove_gateway_duplicates(
         return Ok(());
     }
     let anonymous = session_tag(ANONYMOUS_SESSION);
-    // Match by session first, before an unrelated conversation with the same
-    // counters could consume a gateway reply via the closer-time heuristic.
-    for same_session in [true, false] {
-        let window = if same_session {
-            SAME_SESSION_WINDOW_MS
-        } else {
-            CLOSE_REPLY_WINDOW_MS
-        };
+    // Exhaust both existing exact-split passes before a folded cache write
+    // can consume a gateway reply, even if the folded call is closer.
+    for (pairing, window) in [
+        (Pairing::SameSession, SAME_SESSION_WINDOW_MS),
+        (Pairing::NearbyModel, CLOSE_REPLY_WINDOW_MS),
+        (Pairing::FoldedCodexWrite, CLOSE_REPLY_WINDOW_MS),
+    ] {
         local.retain(|call| {
+            if matches!(pairing, Pairing::FoldedCodexWrite) && call.agent != LocalAgent::Codex {
+                return true;
+            }
             let Some(candidates) = signature(
                 call.input_tokens,
                 call.cache_read_tokens,
@@ -252,7 +261,7 @@ fn remove_gateway_duplicates(
                     }
                     continue;
                 }
-                if can_pair(call, turn, same_session, &anonymous) {
+                if can_pair(call, turn, pairing, &anonymous) {
                     pair = Some((offset + position, distance));
                     if turn.at_ms <= at_ms {
                         break;
@@ -270,7 +279,7 @@ fn remove_gateway_duplicates(
     Ok(())
 }
 
-fn can_pair(local: &LocalCall, gateway: &TurnUsage, same_session: bool, anonymous: &str) -> bool {
+fn can_pair(local: &LocalCall, gateway: &TurnUsage, pairing: Pairing, anonymous: &str) -> bool {
     // An unattributed gateway row must not remove a native record from its
     // Agent's filtered view, where that gateway row cannot be shown.
     if !gateway
@@ -280,16 +289,35 @@ fn can_pair(local: &LocalCall, gateway: &TurnUsage, same_session: bool, anonymou
     {
         return false;
     }
-    if same_session {
-        return gateway.session != anonymous && gateway.session == local.session;
+    let same_conversation = gateway.session != anonymous && gateway.session == local.session;
+    let same_writes =
+        local.cache_creation_tokens.unwrap_or(0) == gateway.cache_creation_tokens.unwrap_or(0);
+    let model = local.model.as_str();
+    let identities = [
+        gateway.catalog_slug.as_str(),
+        gateway.upstream_model_id.as_str(),
+        gateway.returned_model.as_deref().unwrap_or_default(),
+    ];
+    match pairing {
+        Pairing::SameSession => same_conversation && same_writes,
+        Pairing::NearbyModel => {
+            same_writes
+                && !model.is_empty()
+                && identities
+                    .into_iter()
+                    .any(|other| !other.is_empty() && model_matches(model, other))
+        }
+        // The weaker token evidence needs an exact model ID. Never strip a
+        // namespace or snapshot date here. A reported zero is an explicit split.
+        Pairing::FoldedCodexWrite => {
+            !same_writes
+                && same_conversation
+                && local.cache_read_tokens.is_some()
+                && local.cache_read_tokens == gateway.cache_read_tokens
+                && (local.cache_creation_tokens.is_none()
+                    || gateway.cache_creation_tokens.is_none())
+                && !model.is_empty()
+                && identities.contains(&model)
+        }
     }
-    let model = &local.model;
-    !model.is_empty()
-        && [
-            gateway.catalog_slug.as_str(),
-            gateway.upstream_model_id.as_str(),
-            gateway.returned_model.as_deref().unwrap_or_default(),
-        ]
-        .into_iter()
-        .any(|other| !other.is_empty() && model_matches(model, other))
 }

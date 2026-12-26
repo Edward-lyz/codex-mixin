@@ -200,6 +200,40 @@ pub fn persist_temp_path(temporary: tempfile::TempPath, path: &Path) -> anyhow::
     Ok(())
 }
 
+/// Finish a blocking publication. New files were synced before publication.
+/// For a reused file the caller passes the handle it read and verified, as
+/// the previous writer could have stopped before syncing the contents.
+/// Unix needs a separate flush of the directory entry. Windows flushes the
+/// published file through a writable handle.
+/// On error the name stays in place. The caller must retry the sync before
+/// relying on this file as a recovery point for a destructive write.
+pub fn sync_published_file(path: &Path, reused: Option<&fs::File>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(file) = reused {
+            file.sync_all()?;
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let _ = reused;
+        fs::File::options().write(true).open(path)?.sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, reused);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot sync a published file on this platform",
+        ))
+    }
+}
+
 pub fn write_atomic_if_changed(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
     if path.exists() && fs::read(path)? == contents {
         return Ok(false);

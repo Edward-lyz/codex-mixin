@@ -169,6 +169,44 @@ fn read_json_capped(path: &Path, limit: u64) -> Option<Value> {
     serde_json::from_slice(&raw).ok()
 }
 
+// Use only the identity selected for this CLI process. A usable login alone
+// is insufficient evidence that two replies belong to the same account.
+pub(crate) fn claude_allowance_owner(profile: Option<&Path>, token: &str) -> Option<String> {
+    if !token.trim().is_empty() {
+        return Some(fingerprint(&["claude-allowance-token", token.trim()]));
+    }
+    let [credentials, state] = if let Some(profile) = profile {
+        [
+            profile.join(".credentials.json"),
+            profile.join(".claude.json"),
+        ]
+    } else {
+        if let Ok(token) = std::env::var(super::claude_code::TOKEN_ENV)
+            && !token.trim().is_empty()
+        {
+            return Some(fingerprint(&["claude-allowance-token", token.trim()]));
+        }
+        crate::platform::oauth::claude_code_login_paths()
+    };
+    if let Some(document) = read_json_capped(&state, MAX_CLAUDE_STATE_BYTES)
+        && let Some(account) = document.get("oauthAccount")
+        && let Some(id) = text(account, "accountUuid")
+    {
+        return Some(fingerprint(&[
+            "claude-allowance-account",
+            id,
+            text(account, "organizationUuid").unwrap_or_default(),
+        ]));
+    }
+    // Some native CLI logins have no account UUID. A refresh token rotation
+    // then invalidates the snapshot, even if it was a same-account refresh.
+    let document = read_json(&credentials)?;
+    Some(fingerprint(&[
+        "claude-allowance-refresh",
+        text(document.get("claudeAiOauth")?, "refreshToken")?,
+    ]))
+}
+
 /// Mixin runs the official CLI, which keeps managing its own login; the
 /// login only needs to exist. A setup token lives in the environment, an
 /// interactive login in the credential file or the account state file.

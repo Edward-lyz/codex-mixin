@@ -24,6 +24,8 @@ use tokio::sync::Notify;
 use wait_timeout::ChildExt;
 
 mod common;
+#[path = "gateway_startup/model_pricing.rs"]
+mod model_pricing;
 
 // Windows startup also runs ACL subprocesses; network independence is checked
 // by keeping the catalog connection open until the gateway serves healthz.
@@ -408,6 +410,120 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
 }
 
 #[tokio::test]
+async fn cache_hit_rates_keep_unreported_prompts_out_after_restart() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let mut usage = json!({"prompt_tokens":100,"completion_tokens":2});
+            if body["model"] == "miss" {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":0});
+            } else if body["messages"].to_string().contains("measured-hit") {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":80});
+            }
+            let chunk = json!({
+                "id":"sample","object":"chat.completion.chunk","model":body["model"],
+                "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":usage
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    provider.protocol = codex_mixin::provider::ProviderProtocol::OpenAiChat;
+    provider.api_path = "/v1/chat/completions".into();
+    provider.model_source = ProviderModelSource::Static;
+    for model in ["unknown", "miss", "mixed"] {
+        provider.selected_models.push(model.into());
+        provider.cached_models.push(ProviderModel {
+            id: model.into(),
+            ..Default::default()
+        });
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut daily = Vec::new();
+    for restart in [false, true] {
+        let runtime = root.join(format!("runtime-{restart}.json"));
+        let mut gateway = common::Gateway(
+            common::tokio_cli(root)
+                .env("CODEX_GATEWAY_RUNTIME_FILE", &runtime)
+                .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+        let address = wait_for_runtime(&runtime, &mut gateway.0).await.bind;
+        let usage = async |args: &[&str]| {
+            let output = common::tokio_cli(root)
+                .env("CODEX_GATEWAY_RUNTIME_FILE", &runtime)
+                .args(["--no-tui", "usage", "--json"])
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+        };
+        if !restart {
+            for (model, prompt) in [
+                ("unknown", "plain"),
+                ("miss", "plain"),
+                ("mixed", "plain"),
+                ("mixed", "measured-hit"),
+            ] {
+                client
+                    .post(format!("http://{address}/v1/chat/completions"))
+                    .json(&json!({"model":format!("{model}-local"),"stream":true,
+                        "messages":[{"role":"user","content":prompt}]}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+            }
+            // Reading turns flushes pending SQLite writes before the process stops.
+            assert_eq!(usage(&["--turns"]).await.len(), 4);
+        }
+        let totals = usage(&[]).await;
+        let row = |model: &str| totals.iter().find(|row| row["model_id"] == model).unwrap();
+        assert_eq!(row("unknown")["cache_hit_percent"], Value::Null);
+        assert_eq!(row("miss")["cache_hit_percent"], 0.0);
+        assert_eq!(row("mixed")["cache_hit_percent"], 80.0);
+        assert_eq!(row("mixed")["input_tokens"], 120);
+        assert_eq!(row("mixed")["cache_read_tokens"], 80);
+        // Allow the requests to straddle a UTC midnight.
+        let days = usage(&["--daily", "--days", "2"]).await;
+        assert!(days.len() >= 3);
+        daily.push(
+            days.iter()
+                .map(|row| json!([row["day"], row["model_id"], row["cache_hit_percent"]]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(daily[0], daily[1]);
+}
+
+#[tokio::test]
 async fn daemon_upgrade_keeps_bind_mode() {
     enum Replacement {
         Outdated,
@@ -520,6 +636,82 @@ async fn daemon_upgrade_keeps_bind_mode() {
             "{client_config}"
         );
     }
+}
+
+#[tokio::test]
+async fn usage_provider_filters_totals_and_daily_rows_for_shared_models() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let providers = ["relay", "relay-alt"].map(|id| {
+        let mut provider = ProviderPreset::Custom.create(id, "fixture-key");
+        provider.base_url = "http://127.0.0.1:9".into();
+        provider.model_source = ProviderModelSource::Static;
+        provider.selected_models = vec!["shared".into()];
+        provider.cached_models = vec![ProviderModel {
+            id: "shared".into(),
+            ..Default::default()
+        }];
+        provider
+    });
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: providers.into(),
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A stopped gateway's ledger, with different prices for the same model.
+    rusqlite::Connection::open(root.join("usage.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE token_usage AS
+             SELECT 'relay' AS provider_id, 'shared' AS model_id, 1 AS request_count,
+                    40 AS input_tokens, 60 AS cache_read_tokens, 0 AS cache_creation_tokens,
+                    3 AS output_tokens, 60 AS observed_cache_read_tokens,
+                    40 AS observed_uncached_input_tokens, 0.25 AS estimated_cost_usd
+             UNION ALL SELECT 'relay-alt', 'shared', 7, 140, 0, 0, 30, 0, 140, 5.0;
+             CREATE TABLE token_usage_daily AS
+             SELECT unixepoch() / 86400 AS day, * FROM token_usage;",
+        )
+        .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    let read = async |args: &[&str]| {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for view in [&[][..], &["--days", "2"], &["--daily", "--days", "2"]] {
+        let mut args = view.to_vec();
+        args.extend(["--provider", "relay"]);
+        let text = read(&args).await;
+        assert!(text.contains("relay/shared"), "{text}");
+        assert!(!text.contains("relay-alt"), "{text}");
+        args.push("--json");
+        let rows: Vec<Value> = serde_json::from_str(&read(&args).await).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["provider_id"], "relay");
+        assert_eq!(rows[0]["estimated_cost_usd"], 0.25);
+        assert_eq!(rows[0]["cache_hit_percent"], 60.0);
+    }
+    let missing = read(&["--daily", "--provider", "absent", "--json"]).await;
+    assert_eq!(serde_json::from_str::<Value>(&missing).unwrap(), json!([]));
+    let all = read(&["--json"]).await;
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&all).unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -760,6 +952,87 @@ async fn startup_does_not_wait_for_official_catalog_network() {
 
     let config = fs::read_to_string(codex_home.join("config.toml")).unwrap();
     assert_eq!(config.matches("# codex-mixin managed config.").count(), 1);
+}
+
+#[tokio::test]
+async fn usage_reports_additive_cache_samples_separately_from_billed_tokens() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // The adapter suppresses cache metrics for Claude. Keep the whole
+    // fixture static so that no provider or quota service is contacted.
+    let mut provider = ProviderPreset::BaiduOneApi.create("fixture", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.request_policy = Default::default();
+    provider.quota_url = None;
+    provider.quota_username = Some("fixture".into());
+    for model in ["mixed", "miss", "unknown", "claude-hidden"] {
+        provider.selected_models.push(model.into());
+        provider.cached_models.push(ProviderModel {
+            id: model.into(),
+            ..Default::default()
+        });
+    }
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // The mixed row has 100 unreported tokens and one measured prompt
+    // with 80 reads, 10 ordinary inputs and 10 cache writes.
+    rusqlite::Connection::open(root.join("usage.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE token_usage AS
+             SELECT 'fixture' AS provider_id, 'mixed' AS model_id, 2 AS request_count,
+                    110 AS input_tokens, 80 AS cache_read_tokens, 10 AS cache_creation_tokens,
+                    4 AS output_tokens, 80 AS observed_cache_read_tokens,
+                    20 AS observed_uncached_input_tokens
+             UNION ALL SELECT 'fixture', 'miss', 1, 100, 0, 0, 2, 0, 100
+             UNION ALL SELECT 'fixture', 'unknown', 1, 100, 0, 0, 2, 0, 0
+             UNION ALL SELECT 'fixture', 'claude-hidden', 1, 20, 80, 0, 2, 80, 20;
+             CREATE TABLE token_usage_daily AS
+             SELECT unixepoch() / 86400 AS day, * FROM token_usage;",
+        )
+        .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    for view in [&[][..], &["--days", "2"], &["--daily", "--days", "2"]] {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage", "--json"])
+            .args(view)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let row = |model: &str| rows.iter().find(|row| row["model_id"] == model).unwrap();
+        assert_eq!(row("mixed")["input_tokens"], 110);
+        assert_eq!(row("mixed")["cache_creation_tokens"], 10);
+        assert_eq!(row("mixed")["cache_hit_percent"], 80.0);
+        assert_eq!(row("mixed")["observed_cache_read_tokens"], 80);
+        assert_eq!(row("mixed")["observed_uncached_input_tokens"], 20);
+        assert_eq!(row("miss")["cache_hit_percent"], 0.0);
+        assert_eq!(row("miss")["observed_cache_read_tokens"], 0);
+        assert_eq!(row("miss")["observed_uncached_input_tokens"], 100);
+        assert_eq!(row("claude-hidden")["cache_read_tokens"], 80);
+        for model in ["unknown", "claude-hidden"] {
+            assert_eq!(row(model)["cache_hit_percent"], Value::Null);
+            assert_eq!(row(model)["observed_cache_read_tokens"], 0);
+            assert_eq!(row(model)["observed_uncached_input_tokens"], 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1276,6 +1549,121 @@ async fn spawn_blocking_quota_warmup_upstream(blocked_model: String) -> BlockedQ
         blocked,
         release,
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_drains_a_reply_but_a_stalled_upload_cannot_hold_the_gateway_open() {
+    use tokio::io::AsyncWriteExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir_all(root.join("codex")).unwrap();
+    fs::write(root.join("codex/auth.json"), "{}").unwrap();
+    let upstream = spawn_blocking_quota_warmup_upstream("finish".into()).await;
+    let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
+    provider.base_url = upstream.url;
+    provider.protocol = codex_mixin::provider::ProviderProtocol::OpenAiResponses;
+    provider.api_path = "/v1/responses".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["finish".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "finish".into(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args([
+                "--no-tui",
+                "service",
+                "start",
+                "--foreground",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = root.join("runtime.json");
+    let address = wait_for_runtime(&runtime, &mut gateway.0).await.bind;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let reply = tokio::spawn(
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model":"finish-local","input":"hello","stream":true}))
+            .send(),
+    );
+    tokio::time::timeout(STARTUP_TIMEOUT, upstream.blocked.notified())
+        .await
+        .expect("the first request did not reach the loopback upstream");
+    // A second client starts an ordinary POST but never finishes its upload.
+    let mut stalled = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let partial = concat!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n",
+        "Content-Type: application/json\r\nContent-Length: 32\r\n\r\n{"
+    );
+    stalled.write_all(partial.as_bytes()).await.unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let health: Value = client
+                .get(format!("http://{address}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if health["activity"]["active_requests"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both requests must be in flight before shutdown");
+
+    codex_mixin::platform::send_process_signal(gateway.0.id().unwrap(), "TERM").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::net::TcpStream::connect(&address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway kept accepting new connections during shutdown");
+    upstream.release.notify_one();
+    let body = reply
+        .await
+        .unwrap()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("response.completed"), "{body}");
+    let status = tokio::time::timeout(Duration::from_secs(8), gateway.0.wait())
+        .await
+        .expect("an unfinished request kept the foreground gateway alive")
+        .unwrap();
+    assert!(status.success());
+    assert!(!runtime.exists());
+    drop(stalled);
 }
 
 struct QuotaWarmupServer {

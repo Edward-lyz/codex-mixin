@@ -2692,6 +2692,96 @@ async fn fusion_recovered_model_receives_half_open_probe_after_cooldown() {
 }
 
 #[tokio::test]
+async fn fusion_concurrent_failures_count_once_per_cooldown() {
+    use tokio::sync::Notify;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post({
+            let attempts = attempts.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            move |Json(body): Json<Value>| {
+                let attempt =
+                    (body["model"] == "panel-a").then(|| attempts.fetch_add(1, Ordering::SeqCst));
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    if attempt == Some(0) {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let answer = match attempt {
+                        Some(0..=2) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        Some(_) => "fast answer",
+                        None => "backup answer",
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        custom_text_sse(answer),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let mut config = test_config(spawn_router(upstream).await);
+    config.fusion_profiles = vec![fusion_profile()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let mut request = responses_request();
+    request["model"] = json!("auto/default");
+    request["input"] = json!("explain what a mutex is");
+    let send = |session: &str| {
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&request)
+            .send();
+        async move {
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("response.completed"), "{body}");
+            body
+        }
+    };
+    let advance = |seconds| async move {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+
+    // Both turns reached the fast model before the first 503. The late 503
+    // must neither double the initial 30 s window nor restart it 10 s later.
+    let late = tokio::spawn(send("held"));
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    assert!(send("first-failure").await.contains("backup answer"));
+    advance(10).await;
+    release.notify_one();
+    assert!(late.await.unwrap().contains("backup answer"));
+    assert!(send("cooling").await.contains("backup answer"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // A failed recovery at t=31 s really does earn the next 60 s window.
+    advance(21).await;
+    assert!(send("probe").await.contains("backup answer"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    advance(31).await;
+    assert!(send("backoff").await.contains("backup answer"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    advance(30).await;
+    assert!(send("recovered").await.contains("fast answer"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
 async fn fusion_exposes_derived_vision_and_context_window_and_routes_images_to_vision_root() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(upstream_url);

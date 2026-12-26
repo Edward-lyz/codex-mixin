@@ -146,6 +146,8 @@ struct Turn {
     catalog_slug: String,
     #[serde(default)]
     upstream_model_id: String,
+    returned_model: Option<String>,
+    model_matches: Option<bool>,
     status: String,
     #[serde(default)]
     error: Option<String>,
@@ -157,6 +159,9 @@ struct Turn {
     cache_read_tokens: Option<u64>,
     #[serde(default)]
     cache_creation_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    reasoning_chars: u64,
     #[serde(default)]
     cache_hit_percent: Option<f64>,
     #[serde(default)]
@@ -194,6 +199,41 @@ impl Turn {
 
     fn is_local(&self) -> bool {
         self.source.as_deref() == Some("local_session")
+    }
+
+    fn cost_detail(&self) -> (String, SharedString) {
+        if self.failed() {
+            return (NO_VALUE.to_owned(), tr!("usage.turn.cost_failed"));
+        }
+        if self.is_local() {
+            return (NO_VALUE.to_owned(), tr!("usage.turn.cost_local"));
+        }
+        let Some(cost) = self
+            .estimated_cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        else {
+            let detail = if self.tokens().is_some() {
+                tr!("usage.turn.cost_missing")
+            } else {
+                tr!("usage.turn.cost_no_usage")
+            };
+            return (NO_VALUE.to_owned(), detail);
+        };
+        // Display the recorded estimate at reply precision, without repricing
+        // the turn against today's rates or adding reasoning tokens again.
+        let label = if cost > 0.0 && cost < 0.000001 {
+            "<$0.000001".to_owned()
+        } else {
+            let mut amount = format!("${cost:.6}");
+            for _ in 0..4 {
+                if !amount.ends_with('0') {
+                    break;
+                }
+                amount.pop();
+            }
+            amount
+        };
+        (label, tr!("usage.turn.cost_priced"))
     }
 
     fn title(&self) -> SharedString {
@@ -2021,7 +2061,15 @@ impl UsagePage {
                 .child(div().text_sm().font_medium().truncate().child(value))
         };
         let optional = |value: Option<u64>| {
-            value.map_or_else(|| NO_VALUE.to_owned(), |value| compact_number(value as f64))
+            value.map_or_else(|| NO_VALUE.to_owned(), crate::quota_card::format_count)
+        };
+        let (cost, cost_note) = turn.cost_detail();
+        let reasoning = match turn.reasoning_tokens {
+            None if turn.reasoning_chars > 0 => pair(
+                tr!("usage.turn.reasoning_chars"),
+                crate::quota_card::format_count(turn.reasoning_chars),
+            ),
+            tokens => pair(tr!("usage.turn.reasoning"), optional(tokens)),
         };
         let same_session =
             |other: &&Turn| other.session == turn.session && other.client == turn.client;
@@ -2082,17 +2130,40 @@ impl UsagePage {
                         turn.output_tps
                             .map_or_else(|| NO_VALUE.to_owned(), |tps| format!("{tps:.1}/s")),
                     ))
+                    .child(reasoning)
+                    .child(pair(tr!("usage.cost"), cost)),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
                     .child(pair(tr!("usage.turn.input"), optional(turn.input_tokens)))
-                    .child(pair(tr!("usage.turn.output"), optional(turn.output_tokens)))
                     .child(pair(
                         tr!("usage.turn.cache"),
                         optional(turn.cache_read_tokens),
                     ))
                     .child(pair(
-                        tr!("usage.turn.cost"),
-                        turn.estimated_cost_usd
-                            .map_or_else(|| NO_VALUE.to_owned(), |cost| format!("${cost:.4}")),
-                    )),
+                        tr!("usage.turn.cache_write"),
+                        optional(turn.cache_creation_tokens),
+                    ))
+                    .child(pair(tr!("usage.turn.output"), optional(turn.output_tokens))),
+            )
+            .when_some(
+                turn.returned_model
+                    .as_deref()
+                    .filter(|model| turn.model_matches == Some(false) && !model.is_empty()),
+                |panel, returned| {
+                    panel.child(div().text_xs().text_color(colors.warning).child(t!(
+                        "usage.turn.substitution",
+                        requested = &turn.upstream_model_id,
+                        returned = returned
+                    )))
+                },
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(cost_note),
             )
             .when_some(turn.error.clone(), |panel, error| {
                 panel.child(

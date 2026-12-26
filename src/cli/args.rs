@@ -119,7 +119,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ConnectCommand,
     },
-    /// Show the current setup and gateway state.
+    /// Show the current setup and gateway state. Use `models` to list model IDs.
     Info {
         #[arg(long)]
         json: bool,
@@ -164,8 +164,13 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    #[command(hide = true)]
+    /// List model IDs exposed by the current gateway configuration.
+    ///
+    /// The gateway can be stopped. Run `codex-mixin service status` to check its
+    /// endpoint. Use `codex-mixin provider list` to check model selections
+    /// and `codex-mixin doctor --quick` to diagnose missing models.
     Models {
+        /// Include model sources and known capabilities in a JSON array.
         #[arg(long)]
         json: bool,
     },
@@ -177,6 +182,10 @@ pub(super) enum Command {
         provider: Option<String>,
     },
     /// Inspect request usage from the gateway or native Agent sessions.
+    ///
+    /// Older gateways could count missing cache reports as misses. For a
+    /// measured cache hit rate, use --days to select UTC days that started
+    /// after upgrading the gateway.
     Usage {
         #[arg(long)]
         json: bool,
@@ -197,7 +206,7 @@ pub(super) enum Command {
         /// Group `--series` buckets by provider id.
         #[arg(long, requires = "series")]
         by_provider: bool,
-        /// Only include rows served by this provider (for --turns or --series).
+        /// Only include usage served by this provider ID.
         #[arg(long)]
         provider: Option<String>,
         /// Maximum turns to return, newest first (requires --turns).

@@ -28,8 +28,11 @@ pub(super) async fn messages(
         .ok_or_else(|| GatewayError::BadRequest("missing Desktop model route".to_owned()))?;
     let model = route_model(route)
         .map_err(|_| GatewayError::BadRequest("invalid Claude Desktop model route".to_owned()))?;
+    // Desktop saves an encoded catalog ID. A stale ID must not be rebound
+    // to a different provider offering a matching native model name.
+    let route = state.gateway.resolve_model_route(&model).await?;
     body["model"] = json!(model);
-    super::messages_http::messages_body(state, headers, body).await
+    super::messages_http::messages_body(state, headers, body, &model, route).await
 }
 
 pub(super) async fn models(

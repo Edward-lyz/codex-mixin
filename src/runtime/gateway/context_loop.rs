@@ -1137,13 +1137,20 @@ pub(crate) fn context_session(
     // One client session id can carry several personas; the engine keeps the
     // main conversation on the raw key and forks auxiliary ones away from it.
     let instructions = body.get("instructions").and_then(Value::as_str);
+    let previous = body.get("previous_response_id").and_then(Value::as_str);
     let items: &[Value] = body
         .get("input")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
     engine
-        .session_identity(&base, instructions, items)
+        .session_identity(&base, instructions, items, previous)
         .map(Some)
-        .map_err(GatewayError::Other)
+        .map_err(|error| {
+            if error.is::<crate::context::AmbiguousResponseId>() {
+                GatewayError::BadRequest(error.to_string())
+            } else {
+                GatewayError::Other(error)
+            }
+        })
 }

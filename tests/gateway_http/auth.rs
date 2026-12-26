@@ -1,6 +1,69 @@
 use super::*;
 
 #[tokio::test]
+async fn doctor_contacts_the_local_gateway_directly_with_an_http_proxy() {
+    use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut config = test_config("http://127.0.0.1:9".to_owned());
+    config.providers[0].model_source = ProviderModelSource::Static;
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: config.providers,
+            gateway_api_key: config.gateway_api_key,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !root.join("runtime.json").exists() {
+            assert!(gateway.0.try_wait().unwrap().is_none(), "gateway exited");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("gateway did not publish its runtime address");
+
+    let proxied = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&proxied);
+    let proxy = spawn_router(Router::new().fallback(move || {
+        received.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::BAD_GATEWAY }
+    }))
+    .await;
+    let output = common::tokio_cli(root)
+        .args(["--no-tui", "doctor", "--quick", "--json"])
+        .env("HTTP_PROXY", &proxy)
+        .env("http_proxy", &proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(proxied.load(Ordering::SeqCst), 0);
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for id in ["gateway", "gateway_models"] {
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        assert_eq!(check["status"], "ok", "{check}");
+    }
+}
+
+#[tokio::test]
 async fn public_peers_need_the_gateway_key() {
     use tower::ServiceExt;
 

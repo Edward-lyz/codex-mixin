@@ -779,9 +779,13 @@ impl FusionRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let consecutive = cooldowns
-            .get(model_ref)
-            .map_or(1, |entry| entry.consecutive_failures.saturating_add(1));
+        // Concurrent turns can fail after another turn started cooldown.
+        // Keep the original probe deadline and count only one failure per window.
+        let consecutive = match cooldowns.get(model_ref) {
+            Some(entry) if now < entry.until => return,
+            Some(entry) => entry.consecutive_failures.saturating_add(1),
+            None => 1,
+        };
         let factor = 1u32 << consecutive.saturating_sub(1).min(2);
         let duration = self
             .initial_cooldown

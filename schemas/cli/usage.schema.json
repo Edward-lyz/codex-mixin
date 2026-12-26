@@ -28,10 +28,21 @@
         "type": "integer"
       },
       "cache_hit_percent": {
+        "description": "Hit percentage from the recorded sample weights. Null when their sum is zero. Historical rates may include partial reports or missing reports recorded as misses before the gateway cache accounting fix.",
         "type": [
           "null",
           "number"
         ]
+      },
+      "observed_cache_read_tokens": {
+        "description": "Cache reads recorded for the hit rate. Sum across rows before dividing by the sum of both observed counters. Older totals can include reads with no corresponding input measurement.",
+        "type": "integer",
+        "minimum": 0
+      },
+      "observed_uncached_input_tokens": {
+        "description": "Uncached inputs plus cache writes recorded for the hit rate. Older totals can include inputs with no cache report. A zero sum of both observed counters means the rate is unknown.",
+        "type": "integer",
+        "minimum": 0
       },
       "average_ttft_ms": {
         "type": [

@@ -15,6 +15,18 @@ codex-mixin agent disconnect reasonix
 
 The same connect/disconnect commands accept the IDs below. Restart the Agent after configuration changes. Mixin does not install a missing extension or synthesize vendor credentials.
 
+## Claude Code profiles
+
+Run Mixin with the same [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) as Claude Code. For example, in a shell with a separate work profile, run `export CLAUDE_CONFIG_DIR="$HOME/.claude-work"` before `codex-mixin agent connect claude`. Keep that variable set for status, sync and `codex-mixin agent disconnect claude`. Each command resolves the directory from its own environment.
+
+Mixin uses `settings.json` in that directory. Use an absolute path for `CLAUDE_CONFIG_DIR`. A relative value stops the command before it can write to the current project. An unset or empty variable selects `~/.claude/settings.json`. An explicit `--settings-path` takes precedence for `connect claude`, `connect status` and `connect remove claude`.
+
+You can connect personal and work profiles to the same Mixin gateway. Disconnecting one profile restores its settings and keeps the shared Claude key active for the other connected profiles. Disconnecting the last profile revokes the key. Mixin keeps the settings paths and key fingerprints in an owner-only file beside its configuration. This local record survives a portable backup import. Starting the gateway or refreshing the catalog repairs the selected managed profile if the backup predates its key.
+
+A second Mixin installation cannot take over a profile with an existing token during startup, catalog refresh or reporting hook sync. To move a profile intentionally, select it with `CLAUDE_CONFIG_DIR` and run `codex-mixin connect claude` from the new installation.
+
+`codex-mixin service stop --restore-clients` checks all registered Claude profiles and restores those belonging to this gateway, including profiles outside the current shell's directory. If a registered profile cannot be read or restored, or it still uses the gateway key after losing its managed marker, Mixin reports the error and leaves the gateway running. Repair the affected file and retry the command.
+
 ## Native application discovery
 
 `agent list --json` reports installed programs independently of integration state. `cli.path` / `cli.version` describe the command-line installation; `cli.app_path` / `cli.app_version` describe the desktop installation. An application can be detected without a CLI or readable version. Saved configuration and integration journals alone do not establish that software is installed.

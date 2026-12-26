@@ -29,6 +29,57 @@ async fn maps_fast_service_tier_to_anthropic_request_and_beta() {
 }
 
 #[tokio::test]
+async fn responses_normalizes_images_with_or_without_the_message_type() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let image = png_data_url(2000, 1000);
+    let mut request = json!({
+        "model":"gpt-5.6-sol-custom","stream":true,
+        "input":[{"role":"user","content":[
+            {"type":"input_text","text":"Read the heading."},
+            {"type":"input_image","image_url":image,"detail":"high"}
+        ]}]
+    });
+    // Exercise the short form first, then replay it with a warm cache.
+    // Both envelopes must send the same normalized bytes.
+    for explicit in [false, true, false] {
+        if explicit {
+            request["input"][0]["type"] = json!("message");
+        } else {
+            request["input"][0].as_object_mut().unwrap().remove("type");
+        }
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+    }
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    let expected = &sent[1]["messages"][0]["content"];
+    assert_eq!(expected[0]["text"], "Read the heading.");
+    let url = expected[1]["image_url"]["url"].as_str().unwrap();
+    assert_eq!(data_url_dimensions(url), (1568, 784));
+    for body in sent.iter() {
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(body["messages"][0].get("content") == Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn responses_parallel_tool_results_keep_media_after_all_results() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let config = test_config(upstream_url);
@@ -2044,6 +2095,68 @@ async fn forwards_official_compact_request_and_opaque_token() {
             .get("x-request-id")
             .and_then(|value| value.to_str().ok()),
         Some("request-123")
+    );
+}
+
+#[tokio::test]
+async fn chat_upstream_keeps_each_user_and_tool_image_detail() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let image = png_data_url(9, 12);
+    let screenshot = png_data_url(15, 10);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"gpt-5.6-sol-custom","stream":true,
+            "input":[
+                {"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"Compare the previews."},
+                    {"type":"input_image","image_url":image,"detail":"low"},
+                    {"type":"input_image","image_url":image,"detail":"original"},
+                    {"type":"input_image","image_url":image,"detail":"auto"},
+                    {"type":"input_image","image_url":image}
+                ]},
+                {"type":"function_call","call_id":"shot","name":"capture","arguments":"{}"},
+                {"type":"function_call_output","call_id":"shot","output":[
+                    {"type":"input_image","image_url":screenshot,"detail":"high"}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let messages = &sent[0]["messages"];
+    let user = &messages[0]["content"];
+    for (index, detail) in ["low", "original", "auto"].iter().enumerate() {
+        assert_eq!(
+            user[index + 1],
+            json!({
+                "type":"image_url","image_url":{"url":image,"detail":detail}
+            })
+        );
+    }
+    assert_eq!(user[4]["image_url"], json!({"url":image}));
+    assert_eq!(messages[2]["tool_call_id"], "shot");
+    assert!(messages[2]["content"].is_string());
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(
+        messages[3]["content"][1]["image_url"],
+        json!({
+            "url":screenshot,"detail":"high"
+        })
     );
 }
 

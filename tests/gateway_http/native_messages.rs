@@ -1,5 +1,215 @@
 use super::*;
 
+async fn request_messages_model(gateway: &str, model: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":model,"max_tokens":80,"stream":true,"messages":[{"role":"user","content":"hello"}]}))
+        .send().await.unwrap()
+}
+
+#[tokio::test]
+async fn native_messages_accepts_a_unique_selected_model_without_a_provider_suffix() {
+    for mode in [ModelSelectionMode::Selected, ModelSelectionMode::All] {
+        let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+        let mut config = test_config(url);
+        let mut other = config.providers[0].clone();
+        other.id = "other".to_owned();
+        other.selected_models = vec!["panel-a".to_owned()];
+        config.providers.push(other);
+        config.providers[0].model_selection = mode;
+        if mode == ModelSelectionMode::All {
+            config.providers[0].selected_models.clear();
+        }
+        let gateway = spawn_gateway_with_config(config).await;
+        for model in [
+            "DeepSeek-V4-Flash",
+            "deepseek-v4-flash",
+            "DeepSeek-V4-Flash-custom",
+        ] {
+            let response = request_messages_model(&gateway, model).await;
+            assert_eq!(response.status(), StatusCode::OK, "{mode:?} {model}");
+            assert!(response.text().await.unwrap().contains("message_stop"));
+        }
+        let mut body = responses_request();
+        body["model"] = json!("DeepSeek-V4-Flash");
+        let response = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|r| r["model"] == "DeepSeek-V4-Flash"));
+    }
+}
+
+#[tokio::test]
+async fn native_messages_never_picks_an_ambiguous_hidden_or_reserved_target() {
+    let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    config.providers[0].selected_models = vec!["panel-a".to_owned()];
+    let mut other = config.providers[0].clone();
+    other.id = "other".to_owned();
+    other.cached_models.push(ProviderModel {
+        id: "DeepSeek-V4-Flash-custom".to_owned(),
+        ..Default::default()
+    });
+    other.model_selection = ModelSelectionMode::All;
+    other.selected_models.clear();
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    for model in [
+        "panel-a",
+        "PANEL-A",
+        "DeepSeek-V4-Flash-custom",
+        "deepseek-v4-flash-custom",
+        "gpt-5.5",
+        "auto/missing",
+        "unknown",
+    ] {
+        let response = request_messages_model(&gateway, model).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    let response = request_messages_model(&gateway, "panel-a-other").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.text().await.unwrap().contains("message_stop"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn native_messages_never_reinterprets_a_desktop_catalog_id() {
+    let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    config.gateway_client_keys.claude_desktop = Some("desktop-key".to_owned());
+    let gateway = spawn_gateway_with_config(config).await;
+    for (id, expected) in [
+        ("panel-a", StatusCode::BAD_REQUEST),
+        ("panel-a-custom", StatusCode::OK),
+    ] {
+        let route = codex_mixin::clients::claude_desktop::route_id(id);
+        let response = reqwest::Client::new()
+            .post(format!("{gateway}/claude-desktop/v1/messages"))
+            .bearer_auth("desktop-key")
+            .json(&json!({"model":route,"max_tokens":80,"stream":true,"messages":[{"role":"user","content":"hello"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), expected, "{id}");
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "panel-a");
+}
+
+#[tokio::test]
+async fn native_messages_implicit_review_uses_the_only_selected_provider_in_either_order() {
+    for reverse in [false, true] {
+        let (cached_url, cached) = spawn_mock_upstream(MockMode::Text).await;
+        let (all_url, selected) = spawn_mock_upstream(MockMode::Text).await;
+        let mut config = test_config(cached_url);
+        config.providers[0].cached_models.push(ProviderModel {
+            id: "codex-auto-review".to_owned(),
+            ..Default::default()
+        });
+        config.providers[0].model_selection = ModelSelectionMode::Selected;
+        config.providers[0].selected_models = vec!["panel-a".to_owned()];
+        let mut all = config.providers[0].clone();
+        all.id = "all".to_owned();
+        all.base_url = all_url;
+        all.model_selection = ModelSelectionMode::All;
+        all.selected_models.clear();
+        config.providers.push(all);
+        if reverse {
+            config.providers.reverse();
+        }
+        let gateway = spawn_gateway_with_config(config).await;
+        let response = request_messages_model(&gateway, "codex-auto-review").await;
+        assert_eq!(response.status(), StatusCode::OK, "reverse={reverse}");
+        assert!(response.text().await.unwrap().contains("message_stop"));
+        assert!(cached.lock().unwrap().is_empty());
+        let requests = selected.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "codex-auto-review");
+    }
+}
+
+#[tokio::test]
+async fn native_messages_rejects_ambiguous_implicit_review_models() {
+    let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    config.providers[0].cached_models.push(ProviderModel {
+        id: "codex-auto-review".to_owned(),
+        ..Default::default()
+    });
+    config.providers[0].selected_models = vec!["codex-auto-review".to_owned()];
+    let mut other = config.providers[0].clone();
+    other.id = "other".to_owned();
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = request_messages_model(&gateway, "codex-auto-review").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_messages_rejects_a_delisted_review_mapping_without_a_fallback() {
+    let (url, pinned) = spawn_mock_upstream(MockMode::Text).await;
+    let (other_url, other_requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    let mut other = config.providers[0].clone();
+    config.providers[0].auto_review_model = Some("review-x".to_owned());
+    config.providers[0]
+        .selected_models
+        .push("review-x".to_owned());
+    other.id = "other".to_owned();
+    other.base_url = other_url;
+    other.cached_models.push(ProviderModel {
+        id: "codex-auto-review".to_owned(),
+        ..Default::default()
+    });
+    other.model_selection = ModelSelectionMode::All;
+    other.selected_models.clear();
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = request_messages_model(&gateway, "codex-auto-review").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("configured Codex review model is unavailable")
+    );
+    assert!(pinned.lock().unwrap().is_empty());
+    assert!(other_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_messages_honors_the_configured_review_mapping_over_a_bare_alias() {
+    let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    let mut other = config.providers[0].clone();
+    config.providers[0].auto_review_model = Some("panel-a".to_owned());
+    other.id = "other".to_owned();
+    other.cached_models.push(ProviderModel {
+        id: "codex-auto-review".to_owned(),
+        ..Default::default()
+    });
+    other.model_selection = ModelSelectionMode::All;
+    other.selected_models.clear();
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = request_messages_model(&gateway, "codex-auto-review").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.text().await.unwrap().contains("message_stop"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "panel-a");
+}
+
 #[tokio::test]
 async fn anthropic_messages_ignores_legacy_model_level_endpoint() {
     let hits = Arc::new(Mutex::new(Vec::<String>::new()));

@@ -82,15 +82,16 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
         bootstrap_unrefreshed_selected_models(&mut parsed);
         backfill_data_report_executable(&mut parsed);
         let providers_before_retirement = parsed.providers.len();
-        parsed.providers.retain(|provider| {
-            if provider.preset_id.as_deref() != Some("agy-business") {
-                return true;
-            }
-            tracing::warn!(provider = %provider.id, "skipping retired provider preset");
-            false
-        });
-        let retired_provider_removed = parsed.providers.len() < providers_before_retirement;
-        if retired_provider_removed || dropped_pi_providers > 0 {
+        parsed
+            .providers
+            .retain(|provider| provider.preset_id.as_deref() != Some("agy-business"));
+        // Import also parses the file being replaced. Keep its provider and
+        // route names private even when a later validation step fails.
+        let retired = providers_before_retirement - parsed.providers.len();
+        if retired > 0 {
+            tracing::warn!(count = retired, "skipping retired provider preset");
+        }
+        if retired > 0 || dropped_pi_providers > 0 {
             disable_routes_for_dropped_providers(&mut parsed);
         }
         parsed.apply_model_order();
@@ -310,14 +311,18 @@ fn disable_routes_for_dropped_providers(config: &mut StoredGatewayConfig) {
             unavailable_routes.push(route.entry_model());
         }
     }
+    let before = config.disabled_routes.len();
     for route in unavailable_routes {
         if !config.disabled_routes.contains(&route) {
-            tracing::warn!(
-                route = %route,
-                "model route disabled because a referenced provider was skipped"
-            );
             config.disabled_routes.push(route);
         }
+    }
+    let disabled = config.disabled_routes.len() - before;
+    if disabled > 0 {
+        tracing::warn!(
+            count = disabled,
+            "model routes disabled because a referenced provider was skipped"
+        );
     }
 }
 /// Collects `fusion_profiles` IDs from raw config JSON that predate adaptive
@@ -477,14 +482,12 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
             fusion_profiles: legacy.fusion_profiles,
             ..Default::default()
         };
-        tracing::warn!(
-            provider = "agy-business",
-            "skipping retired provider preset"
-        );
+        tracing::warn!(count = 1, "skipping retired provider preset");
         disable_routes_for_dropped_providers(&mut config);
         return Ok(config);
     }
-    let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))?;
+    let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))
+        .map_err(|_| anyhow!("unsupported legacy provider preset"))?;
     if preset == ProviderPreset::OpenAi {
         // The default ChatGPT account is not an API-key provider. Its login is
         // projected as a normal `openai` instance on read, so the legacy file
@@ -515,7 +518,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
             "openai_chat" | "openai-chat" | "chat_completions" | "chat-completions" => {
                 ProviderProtocol::OpenAiChat
             }
-            other => anyhow::bail!("unsupported legacy upstream kind: {other}"),
+            _ => anyhow::bail!("unsupported legacy upstream kind"),
         };
     }
     if let Some(path) = legacy.upstream_messages_path {

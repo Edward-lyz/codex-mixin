@@ -11,7 +11,7 @@ use base64::Engine;
 use fs2::FileExt;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 const CONFIG_ENCRYPTION: &str = "aes-256-gcm";
@@ -215,7 +215,6 @@ pub fn reconcile_stored_codex_primary() -> anyhow::Result<bool> {
             }
         }
     }
-    backup_legacy_config_if_needed(&path)?;
     save_stored_config_to_path_unlocked(&path, &parsed)?;
     Ok(true)
 }
@@ -240,7 +239,6 @@ pub fn mutate_stored_config_at_path<T>(
         None => super::initial_stored_config_at(path)?,
     };
     let result = mutation(&mut config)?;
-    backup_legacy_config_if_needed(path)?;
     save_stored_config_to_path_unlocked(path, &config)?;
     Ok(result)
 }
@@ -267,7 +265,6 @@ pub(crate) fn mutate_stored_config_and_then<T>(
         None => super::initial_stored_config_at(&path).map_err(CommitStepError::BeforeCommit)?,
     };
     let result = mutation(&mut config).map_err(CommitStepError::BeforeCommit)?;
-    backup_legacy_config_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
     save_stored_config_to_path_unlocked(&path, &config).map_err(CommitStepError::BeforeCommit)?;
     after_save(&result).map_err(CommitStepError::AfterCommit)?;
     Ok(result)
@@ -325,11 +322,7 @@ pub(crate) fn mutate_stored_config_with_credential_and_then<T>(
         None => super::initial_stored_config_at(&path).map_err(CommitStepError::BeforeCommit)?,
     };
     let result = mutation(&mut config).map_err(CommitStepError::BeforeCommit)?;
-    // Rollback data for the configuration must exist before the login is
-    // published: a legacy version 1 file keeps its backup, and a version 2 file
-    // is snapshotted, both under this same writer lock. If either cannot be
-    // written the commit stops before the login changes.
-    backup_legacy_config_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
+    // Every older config needs its rollback file before the login changes.
     write_migration_snapshot_if_needed(&path).map_err(CommitStepError::BeforeCommit)?;
     // Read the login only after the mutation validated: the caller cannot hand
     // in a stale copy of what is on disk.
@@ -384,33 +377,49 @@ fn restore_login(path: &std::path::Path, previous: Option<&[u8]>) -> anyhow::Res
 ///
 /// The snapshot is the original file itself when it was already encrypted (the
 /// same key decrypts both), or the plaintext wrapped by `encrypt_config`, so a
-/// rollback is a plain file restore. Version 1 files keep their existing
-/// `.v1.backup`; a missing configuration has nothing to roll back to.
+/// rollback is a plain file restore. Version 1 keeps its original filename
+/// convention and uses the same private, no-clobber publication as later versions.
 fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<()> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(());
     }
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw)?;
-    let version = serde_json::from_slice::<serde_json::Value>(&plaintext)
-        .ok()
-        .and_then(|document| document.get("config_version").cloned())
-        .and_then(|version| version.as_u64());
-    let Some(stored_version) = version.and_then(|version| u32::try_from(version).ok()) else {
-        return Ok(());
+    // Neither the decoder nor the old schema's errors may quote private
+    // document values in the CLI's error chain.
+    let invalid = || {
+        anyhow!(
+            "existing configuration {} is unreadable or unsupported; move it aside before retrying",
+            path.display()
+        )
     };
-    if stored_version >= CONFIG_VERSION {
+    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw).map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&plaintext).map_err(|_| invalid())?;
+    let stored_version = super::migration::stored_config_version(text);
+    if stored_version == Some(CONFIG_VERSION) {
         return Ok(());
     }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("invalid config filename: {}", path.display()))?;
-    let snapshot_path =
-        path.with_file_name(format!("{file_name}.v{CONFIG_VERSION}-migration.backup"));
-    if snapshot_path.exists() {
-        verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)?;
-        return Ok(());
+    // An absent version only denotes v1 when the document matches its schema.
+    // Import and direct saves may reach this point without loading the old file.
+    parse_stored_config(text).map_err(|_| invalid())?;
+    let snapshot_path = if stored_version.is_none() {
+        path.with_added_extension("v1.backup")
+    } else {
+        path.with_added_extension(format!("v{CONFIG_VERSION}-migration.backup"))
+    };
+    let sync_snapshot = |reused: Option<&fs::File>| {
+        crate::platform::sync_published_file(&snapshot_path, reused).with_context(|| {
+            format!(
+                "sync published migration snapshot {}",
+                snapshot_path.display()
+            )
+        })
+    };
+    let reuse_snapshot = || {
+        let verified = verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        sync_snapshot(Some(&verified))
+    };
+    if snapshot_path.try_exists()? || snapshot_path.is_symlink() {
+        return reuse_snapshot();
     }
     let content = if encrypted {
         raw
@@ -433,88 +442,51 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         .context("sync migration snapshot")?;
     // `persist_noclobber` never replaces a snapshot that already exists.
     match temporary.persist_noclobber(&snapshot_path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_migration_snapshot(&snapshot_path, path, &plaintext, stored_version)
-        }
+        Ok(_) => sync_snapshot(None),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => reuse_snapshot(),
         Err(error) => Err(error.error)
             .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
     }
 }
 
-/// Refuse to treat an unrelated file as the migration snapshot.
+/// Keep the verified file open so the sync targets the same contents.
 fn verify_migration_snapshot(
     snapshot_path: &std::path::Path,
     config_path: &std::path::Path,
     expected_plaintext: &[u8],
-    stored_version: u32,
-) -> anyhow::Result<()> {
-    let raw = fs::read(snapshot_path)
+) -> anyhow::Result<fs::File> {
+    anyhow::ensure!(
+        fs::symlink_metadata(snapshot_path)?.is_file(),
+        "migration snapshot {} must be a regular file; move it aside before upgrading",
+        snapshot_path.display()
+    );
+    let mut file = fs::File::open(snapshot_path)
+        .with_context(|| format!("open migration snapshot {}", snapshot_path.display()))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
         .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
-    let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).with_context(|| {
-        format!(
-            "migration snapshot {} was not written by this configuration; restore or remove it before upgrading",
+    let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).map_err(|_| {
+        anyhow!(
+            "cannot read migration snapshot {}; move it aside before upgrading",
             snapshot_path.display()
         )
     })?;
     if !encrypted {
         anyhow::bail!(
-            "migration snapshot {} is not encrypted; restore or remove it before upgrading",
+            "migration snapshot {} is not encrypted; move it aside before upgrading",
             snapshot_path.display()
         );
     }
+    // Match every original byte, including the version and any unknown fields.
     if plaintext != expected_plaintext {
         anyhow::bail!(
-            "migration snapshot {} does not hold the configuration being replaced; restore or remove it before upgrading",
+            "migration snapshot {} does not hold the configuration being replaced; move it aside before upgrading",
             snapshot_path.display()
         );
     }
-    let version = serde_json::from_slice::<serde_json::Value>(&plaintext)
-        .ok()
-        .and_then(|document| document.get("config_version").cloned())
-        .and_then(|version| version.as_u64());
-    if version != Some(u64::from(stored_version)) {
-        anyhow::bail!(
-            "migration snapshot {} is not a version {stored_version} configuration; restore or remove it before upgrading",
-            snapshot_path.display()
-        );
-    }
-    Ok(())
+    Ok(file)
 }
 
-fn backup_legacy_config_if_needed(path: &std::path::Path) -> anyhow::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let document: serde_json::Value =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-    if document.get("config_version").is_some() || document.get("encryption").is_some() {
-        return Ok(());
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("invalid config filename: {}", path.display()))?;
-    let backup_path = path.with_file_name(format!("{file_name}.v1.backup"));
-    if backup_path.exists() {
-        return Ok(());
-    }
-    let mut backup = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&backup_path)
-        .with_context(|| format!("create legacy config backup {}", backup_path.display()))?;
-    set_private_file_permissions(&backup_path)?;
-    let encrypted = encrypt_config(path, raw.into_bytes())?;
-    backup
-        .write_all(&encrypted)
-        .with_context(|| format!("write {}", backup_path.display()))?;
-    backup
-        .sync_all()
-        .with_context(|| format!("sync {}", backup_path.display()))?;
-    Ok(())
-}
 pub fn save_stored_config_to_path(
     path: &std::path::Path,
     config: &StoredGatewayConfig,
@@ -609,16 +581,36 @@ pub fn export_stored_config(path: &std::path::Path) -> anyhow::Result<()> {
     export_stored_config_from_path(&stored_config_path(), path)
 }
 
+/// Resolve the containing directory even for names not created yet. Exporting
+/// a plaintext config must not turn its future key or snapshot into a backup.
+fn backup_path_identity(path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .context("missing configuration backup parent")?;
+            parent.canonicalize()?.join(
+                path.file_name()
+                    .context("missing configuration backup filename")?,
+            )
+        }
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", path.display())),
+    };
+    // A missing leaf has no on-disk spelling to resolve on a case-insensitive
+    // volume. Reserve ASCII case variants in this directory only.
+    let leaf = resolved
+        .file_name()
+        .context("missing configuration backup filename")?;
+    Ok(resolved.with_file_name(leaf.to_ascii_lowercase()))
+}
+
 fn export_stored_config_from_path(
     stored_path: &std::path::Path,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
     let stored_path = std::path::absolute(stored_path)?;
     let path = std::path::absolute(path)?;
-    anyhow::ensure!(
-        path != stored_path && path != config_key_path(&stored_path)?,
-        "configuration backup cannot replace the encrypted config or its key"
-    );
     let mut config = load_stored_config_from_path(&stored_path)?
         .ok_or_else(|| anyhow!("provider configuration is missing"))?;
     // A persisted listener is machine-local runtime state. Let the target host
@@ -626,13 +618,32 @@ fn export_stored_config_from_path(
     config.gateway_bind = None;
     let content =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec_pretty(&config)?);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .context("missing configuration backup parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid backup filename: {}", path.display()))?;
+    // Publish in the same directory we checked, including when a directory
+    // link or '..' in the requested path points back to the active state.
+    let path = parent.canonicalize()?.join(file_name);
+    let destination = backup_path_identity(&path)?;
+    let protected = [
+        stored_path.clone(),
+        config_key_path(&stored_path)?,
+        stored_path.with_added_extension("lock"),
+        stored_path.with_added_extension("v1.backup"),
+    ];
+    let snapshots = (2..=CONFIG_VERSION)
+        .map(|version| stored_path.with_added_extension(format!("v{version}-migration.backup")));
+    for file in protected.into_iter().chain(snapshots) {
+        anyhow::ensure!(
+            destination != backup_path_identity(&file)?,
+            "configuration backup cannot replace the config, its key, lock or rollback snapshots; choose a different path"
+        );
+    }
     let temporary_path =
         path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
     let mut file = fs::OpenOptions::new()
@@ -694,7 +705,36 @@ fn import_stored_config_to_path(
         !config.providers.is_empty(),
         "configuration backup has no providers"
     );
-    save_stored_config_to_path(&stored_path, &config)
+    let _lock = lock_stored_config(&stored_path, LockPurpose::Write)?;
+    check_import_target(&stored_path).with_context(|| {
+        format!(
+            "existing configuration {} was left unchanged; check it with a compatible Mixin or move it aside before retrying the import",
+            stored_path.display()
+        )
+    })?;
+    save_stored_config_to_path_unlocked(&stored_path, &config)
+}
+
+// Check the actual document under the writer lock. Local account discovery
+// and login projection are unrelated to whether it is safe to replace.
+fn check_import_target(path: &std::path::Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "the import destination must be a regular file"
+        ),
+    }
+    let raw = fs::read(path)?;
+    // The envelope, legacy enum validators and serde can all quote private
+    // document values. Only report the failing stage to either CLI renderer.
+    let (plaintext, _) = decrypt_config_if_needed(path, &raw)
+        .map_err(|_| anyhow!("cannot decrypt existing configuration; check its matching key"))?;
+    let text = std::str::from_utf8(&plaintext).context("decode existing configuration as UTF-8")?;
+    parse_stored_config(text)
+        .map_err(|_| anyhow!("invalid or unsupported existing configuration"))?;
+    Ok(())
 }
 
 fn config_key_path(path: &std::path::Path) -> anyhow::Result<PathBuf> {
@@ -769,8 +809,7 @@ fn decrypt_config_if_needed(path: &std::path::Path, raw: &[u8]) -> anyhow::Resul
     };
     anyhow::ensure!(
         envelope.encryption == CONFIG_ENCRYPTION,
-        "unsupported config encryption {}",
-        envelope.encryption
+        "unsupported config encryption"
     );
     let nonce: [u8; CONFIG_NONCE_BYTES] = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(envelope.nonce)

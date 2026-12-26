@@ -188,18 +188,31 @@ impl ContextEngine {
         base: &str,
         instructions: Option<&str>,
         items: &[Value],
+        previous_response_id: Option<&str>,
     ) -> Result<String> {
         let Some(instructions) = instructions.filter(|text| !text.is_empty()) else {
             return Ok(base.to_owned());
         };
-        // A chained request carries no item array; it continues the session by
-        // definition, so it can neither fork nor re-anchor. A checkpoint item
-        // is the same promise: the token is bound to this session, and the
-        // items it expands to cannot be compared against the archive here.
-        if items.is_empty() || items.iter().any(checkpoint::is_checkpoint_item) {
+        // Checkpoints are authenticated and expanded after session selection.
+        if items.iter().any(checkpoint::is_checkpoint_item) {
             return Ok(base.to_owned());
         }
         let persona = persona_fingerprint(instructions);
+        // Both strings and arrays can carry just the new turn. Resolve the
+        // owner before treating a missing array as an empty conversation.
+        if let Some(previous) = previous_response_id
+            && let Some(owner) = self.lock()?.response_owner(previous)?
+        {
+            if owner == base || owner == forked_session(base, &persona) {
+                return Ok(owner);
+            }
+            // Let begin_chained_turn reject a foreign owner without changing
+            // the persona anchor for this thread.
+            return Ok(base.to_owned());
+        }
+        if items.is_empty() {
+            return Ok(base.to_owned());
+        }
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
         let continues = history_len > 0 && divergence == history_len;
@@ -381,12 +394,13 @@ impl ContextEngine {
                 session_display_name(&owner)
             );
         }
-        let (history_len, overlap) = store.history_prefix(session, &incoming, fingerprint, 0)?;
-        let full_replay =
-            history_len > 0 && overlap == history_len || overlap > 0 && overlap < incoming.len();
-        if full_replay {
-            drop(store);
-            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        if has_client_history(&incoming) {
+            let (history_len, overlap) =
+                store.history_prefix(session, &incoming, fingerprint, 0)?;
+            if overlap > 0 && (overlap == history_len || overlap < incoming.len()) {
+                drop(store);
+                return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+            }
         }
         let anchor = store.response_anchor(session, response_id)?;
         let Some((mut output, prefix_len, tip)) = anchor else {
@@ -423,6 +437,18 @@ impl ContextEngine {
             drop(incoming);
             return self.current_view(session, window_tokens, Some(Cow::Owned(expanded)));
         };
+        // An exact replay can start with any role, for example an assistant
+        // greeting. Match the archived input and this particular parent's
+        // output without reading original bodies behind compressed blocks.
+        if !output.is_empty()
+            && let Some((prefix, rest)) = incoming.split_at_checked(prefix_len)
+            && rest.len() >= output.len()
+            && common_prefix_length(&output, rest)? == output.len()
+            && store.history_prefix(session, prefix, fingerprint, 0)?.1 == prefix_len
+        {
+            drop(store);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        }
         output.extend(incoming);
         store.sync_history_from(session, &output, fingerprint, prefix_len, tip.as_deref())?;
         drop(store);
@@ -614,8 +640,9 @@ impl ContextEngine {
         incoming: &[Value],
     ) -> Result<Vec<Value>> {
         let store = self.lock()?;
+        let owner = store.response_owner(response_id)?;
         let Some(recorded) = store.response_output(session, response_id)? else {
-            if let Some(owner) = store.response_owner(response_id)? {
+            if let Some(owner) = owner {
                 bail!(
                     "response id {response_id} belongs to context session {}",
                     crate::context::types::session_display_name(&owner)
@@ -636,7 +663,7 @@ impl ContextEngine {
         if overlap == full.len() && incoming.len() >= full.len() {
             return Ok(incoming.to_vec());
         }
-        if incoming.is_empty() || overlap == 0 || overlap == incoming.len() {
+        if overlap == 0 || overlap == incoming.len() || !has_client_history(incoming) {
             full.extend_from_slice(incoming);
             return Ok(full);
         }
@@ -1125,6 +1152,37 @@ fn common_prefix_length(left: &[Value], right: &[Value]) -> Result<usize> {
         length += 1;
     }
     Ok(length)
+}
+
+/// A repeated opening and further user messages can all be one new delta.
+/// A replay also carries a response following the initial request.
+fn has_client_history(items: &[Value]) -> bool {
+    let mut conversation = items.iter().skip_while(|item| {
+        matches!(item["role"].as_str(), Some("developer" | "system"))
+            || item["type"] == "configuration_update"
+    });
+    if conversation
+        .next()
+        .is_none_or(|item| item["role"] != "user")
+    {
+        return false;
+    }
+    conversation.any(|item| {
+        item["role"] == "assistant"
+            || matches!(
+                item["type"].as_str(),
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "tool_search_call"
+                        | "local_shell_call"
+                        | "computer_call"
+                        | "code_interpreter_call"
+                        | "image_generation_call"
+                        | "mcp_approval_request"
+                )
+            )
+    })
 }
 
 /// Stable short fingerprint of a persona's instructions text.

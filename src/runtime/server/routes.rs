@@ -315,6 +315,10 @@ impl LiveGateway {
     }
 }
 
+// The CLI supervisor escalates a normal stop after five seconds. Leave time
+// for the foreground process to release its runtime metadata before that.
+const SIGNAL_HTTP_DRAIN: std::time::Duration = std::time::Duration::from_millis(4_500);
+
 pub async fn serve_with_reloads(
     mut config: GatewayConfig,
     listener: tokio::net::TcpListener,
@@ -346,9 +350,9 @@ pub async fn serve_with_reloads(
     .into_future();
     tokio::pin!(serving);
     tracing::info!(%bind, "codex-mixin listening");
-    let exit = tokio::select! {
-        () = shutdown.recv() => ServeExit::Shutdown,
-        exit = control(&mut live) => exit,
+    let (exit, signalled) = tokio::select! {
+        () = shutdown.recv() => (ServeExit::Shutdown, true),
+        exit = control(&mut live) => (exit, false),
         result = &mut serving => {
             if let Some(tasks) = live.tasks.take() { tasks.shutdown().await; }
             result?;
@@ -356,13 +360,32 @@ pub async fn serve_with_reloads(
         }
     };
     let _ = drain.send(());
+    // Axum stops accepting but can wait forever for even a partial upload.
+    // Bound the wait on process exit only. An embedding caller's explicit
+    // reload or shutdown must still wait for its connections to finish.
+    let drain_http = async {
+        if !signalled {
+            return serving.await;
+        }
+        match tokio::time::timeout(SIGNAL_HTTP_DRAIN, serving).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    %bind,
+                    timeout_ms = SIGNAL_HTTP_DRAIN.as_millis(),
+                    "gateway HTTP drain timed out; closing remaining connections on process exit"
+                );
+                Ok(())
+            }
+        }
+    };
     let (_, result) = tokio::join!(
         async {
             if let Some(tasks) = live.tasks.take() {
                 tasks.shutdown().await;
             }
         },
-        serving
+        drain_http
     );
     result?;
     Ok(exit)

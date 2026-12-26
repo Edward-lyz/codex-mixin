@@ -143,6 +143,107 @@ async fn custom_tool_loop_marks_commentary_and_final_answer() {
 }
 
 #[tokio::test]
+async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
+    check_repeated_question(false).await;
+}
+
+#[tokio::test]
+async fn context_replays_an_assistant_greeting_and_the_parent_answer_once() {
+    check_repeated_question(true).await;
+}
+
+async fn check_repeated_question(with_greeting: bool) {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let client = reqwest::Client::new();
+    let send = |body: &Value| {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "repeated-question")
+            .json(body)
+            .send()
+    };
+    let mut body = responses_request();
+    let question = json!({
+        "type":"message","role":"user",
+        "content":[{"type":"input_text","text":"one more example"}]
+    });
+    let mut opening = Vec::new();
+    if with_greeting {
+        opening.push(json!({
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"welcome to the session"}]
+        }));
+    }
+    opening.push(question.clone());
+    body["input"] = json!(opening);
+    let first = send(&body).await.unwrap().error_for_status().unwrap();
+    let mut encoded = first.bytes().await.unwrap().to_vec();
+    let completed = drain_events(&mut encoded)
+        .into_iter()
+        .find(|event| event.event.as_deref() == Some("response.completed"))
+        .and_then(|event| serde_json::from_str::<Value>(&event.data).ok())
+        .expect("completed response");
+    let response = &completed["response"];
+    body["previous_response_id"] = response["id"].clone();
+    let mut replay = opening;
+    replay.extend(response["output"].as_array().unwrap().iter().cloned());
+    replay.push(question.clone());
+    let detail = json!({"type":"message","role":"user","content":"show the tradeoffs"});
+    let connection = rusqlite::Connection::open(path).unwrap();
+    // Each turn names the same parent. Retrying a shorter delta must trim its
+    // old tail, and replaying the answer must not append it again.
+    for (input, with_detail) in [
+        (json!([question, detail]), true),
+        (json!([question]), false),
+        (json!("one more example"), false),
+        (Value::Array(replay), false),
+    ] {
+        body["input"] = input;
+        let reply = send(&body).await.unwrap().error_for_status().unwrap();
+        reply.bytes().await.unwrap();
+        let recorded = requests.lock().unwrap();
+        let current = recorded.last().unwrap();
+        assert_eq!(current["system"], recorded[0]["system"]);
+        assert_eq!(current["tools"], recorded[0]["tools"]);
+        let history = current["messages"].to_string();
+        assert_eq!(history.matches("one more example").count(), 2, "{history}");
+        assert_eq!(history.matches("hello codex").count(), 1, "{history}");
+        assert_eq!(
+            history.matches("welcome to the session").count(),
+            usize::from(with_greeting),
+            "{history}"
+        );
+        assert_eq!(
+            history.matches("show the tradeoffs").count(),
+            usize::from(with_detail),
+            "{history}"
+        );
+        let roles: String = connection
+            .query_row(
+                "SELECT group_concat(m.body_kind, ',' ORDER BY h.position)
+                 FROM history h JOIN messages m USING (session_key, reference)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = if with_detail {
+            "user,assistant,user,user"
+        } else {
+            "user,assistant,user"
+        };
+        let greeting = if with_greeting { "assistant," } else { "" };
+        assert_eq!(roles, format!("{greeting}{expected}"));
+    }
+    assert_eq!(requests.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
 async fn context_status_round_is_hidden_from_the_client() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ContextStatusThenText).await;
     let mut config = test_config(upstream_url);
@@ -2215,8 +2316,16 @@ async fn auxiliary_persona_forks_off_the_main_session() {
     config.context.enabled = true;
     let database = tempfile::tempdir().unwrap();
     let database_path = database.path().join("context.db");
-    let gateway_url = spawn_gateway_with_context(config, &database_path).await;
+    let gateway_url = spawn_gateway_with_context(config.clone(), &database_path).await;
     let client = reqwest::Client::new();
+    let completed_id = |mut bytes: Vec<u8>| {
+        let event = drain_events(&mut bytes)
+            .into_iter()
+            .find(|event| event.event.as_deref() == Some("response.completed"))
+            .unwrap();
+        let data: Value = serde_json::from_str(&event.data).unwrap();
+        data["response"]["id"].as_str().unwrap().to_owned()
+    };
 
     let main = client
         .post(format!("{gateway_url}/v1/responses"))
@@ -2227,7 +2336,7 @@ async fn auxiliary_persona_forks_off_the_main_session() {
         .await
         .unwrap();
     assert_eq!(main.status(), StatusCode::OK);
-    let _ = main.bytes().await.unwrap();
+    let main_id = completed_id(main.bytes().await.unwrap().to_vec());
 
     let title_body = json!({
         "model": "DeepSeek-V4-Flash-custom",
@@ -2246,7 +2355,7 @@ async fn auxiliary_persona_forks_off_the_main_session() {
         .await
         .unwrap();
     assert_eq!(title.status(), StatusCode::OK);
-    let _ = title.bytes().await.unwrap();
+    let title_id = completed_id(title.bytes().await.unwrap().to_vec());
 
     let recorded = requests.lock().unwrap().clone();
     assert_eq!(recorded.len(), 2, "round count: {recorded:?}");
@@ -2256,6 +2365,79 @@ async fn auxiliary_persona_forks_off_the_main_session() {
         !title_view.contains("dev rules"),
         "the auxiliary request inherited the main view: {title_view}"
     );
+
+    // A restarted gateway has no in-memory instruction anchors. Each delta
+    // still names a completed turn in its own archive, even with new instructions.
+    let reopened = spawn_gateway_with_context(config, &database_path).await;
+    let resume = |session: &str, previous: &str, instructions: &str, input: Value| {
+        client
+            .post(format!("{reopened}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&json!({
+                "model":"DeepSeek-V4-Flash-custom", "stream":true,
+                "previous_response_id":previous, "instructions":instructions,
+                "input":input
+            }))
+            .send()
+    };
+    let delta = json!([{"type":"message","role":"user","content":"continue here"}]);
+    let foreign = resume(
+        "other-thread",
+        &main_id,
+        "New main instructions",
+        delta.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        foreign
+            .text()
+            .await
+            .unwrap()
+            .contains("belongs to context session")
+    );
+    let title_instructions = title_body["instructions"].as_str().unwrap();
+    for (id, instructions, expected, excluded, input) in [
+        (
+            &main_id,
+            "New main instructions",
+            "say hi",
+            "Name the session",
+            delta.clone(),
+        ),
+        (
+            &title_id,
+            title_instructions,
+            "Name the session",
+            "say hi",
+            delta,
+        ),
+        (
+            &title_id,
+            title_instructions,
+            "Name the session",
+            "say hi",
+            json!("continue here"),
+        ),
+    ] {
+        let response = resume("thread-persona", id, instructions, input)
+            .await
+            .unwrap();
+        let status = response.status();
+        let stream = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{stream}");
+        let recorded = requests.lock().unwrap();
+        let last = recorded.last().unwrap();
+        assert!(last["system"].to_string().contains(instructions));
+        let history = last["messages"].to_string();
+        for text in [expected, "hello codex", "continue here"] {
+            assert_eq!(history.matches(text).count(), 1, "{history}");
+        }
+        assert!(!history.contains(excluded), "{history}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 5);
 
     let connection = rusqlite::Connection::open(&database_path).unwrap();
     let keys: String = connection
@@ -2273,4 +2455,64 @@ async fn auxiliary_persona_forks_off_the_main_session() {
         .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 2, "main and forked sessions: {keys}");
+}
+
+#[tokio::test]
+async fn repeated_provider_response_id_cannot_choose_between_personas() {
+    // This native Responses fixture always returns the same response ID.
+    let (upstream, requests) = spawn_baidu_protocol_upstream().await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    configure_custom_headers_from_env(&mut config);
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let client = reqwest::Client::new();
+    let send = |body: Value| {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "same-thread")
+            .json(&body)
+            .send()
+    };
+    for (instructions, text) in [("Main", "Solve this"), ("Helper", "Create a title")] {
+        let response = send(json!({
+            "model":"gpt-5.6-sol-custom", "stream":true, "instructions":instructions,
+            "input":[{"type":"message","role":"user","content":text}]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stream = response.text().await.unwrap();
+        assert!(stream.contains("resp_baidu"), "{stream}");
+    }
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let owners: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM responses WHERE response_id = 'resp_baidu'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owners, 2);
+
+    for instructions in ["Main", "Helper", ""] {
+        let response = send(json!({
+            "model":"gpt-5.6-sol-custom", "stream":true, "instructions":instructions,
+            "previous_response_id":"resp_baidu", "input":"continue"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let message = response.text().await.unwrap();
+        assert!(message.contains("ambiguous response id"), "{message}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let history: i64 = connection
+        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(history, 2);
 }

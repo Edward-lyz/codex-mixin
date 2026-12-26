@@ -229,7 +229,7 @@ fn try_normalize_provider_images_inline(
     let mut replacements = Vec::new();
     let mut stale_tool_indices = Vec::new();
     for (index, item) in input.iter().enumerate() {
-        match item.get("type").and_then(Value::as_str) {
+        match input_item_type(item) {
             Some("message") => {
                 if let Some(parts) = item.get("content").and_then(Value::as_array)
                     && !collect_cached_part_replacements(
@@ -528,10 +528,17 @@ fn is_model_output(item: &Value) -> bool {
         )
 }
 
+// Responses allows the message envelope type to be omitted. Recognize the
+// same role/content shape on both image paths without rewriting the envelope.
+fn input_item_type(item: &Value) -> Option<&str> {
+    item.get("type").and_then(Value::as_str).or_else(|| {
+        (item.get("role").is_some_and(Value::is_string) && item.get("content").is_some())
+            .then_some("message")
+    })
+}
+
 fn input_message_role(item: &Value) -> Option<&str> {
-    // The Responses converter also accepts role/content messages without a type.
-    let item_type = item.get("type").and_then(Value::as_str);
-    if item_type == Some("message") || (item_type.is_none() && item.get("content").is_some()) {
+    if input_item_type(item) == Some("message") {
         item.get("role").and_then(Value::as_str)
     } else {
         None
@@ -588,7 +595,7 @@ fn normalize_input_item_images(
     profile: ImageCompressionProfile,
     stats: &mut ImageNormalizationStats,
 ) -> Result<(), GatewayError> {
-    match item.get("type").and_then(Value::as_str) {
+    match input_item_type(item) {
         Some("message") => {
             if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
                 for part in parts {
