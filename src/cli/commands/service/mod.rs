@@ -28,7 +28,7 @@ use crate::cli::commands::connect::codex::{
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
     RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, delete_runtime_metadata,
-    load_runtime_metadata, pid_is_running, save_runtime_metadata,
+    load_runtime_metadata, pid_is_running, remember_log_file, save_runtime_metadata,
 };
 
 mod daemon;
@@ -954,6 +954,12 @@ pub(in crate::cli) async fn start(
     if daemon {
         return start_daemon(bind, log_file, &config, false);
     }
+    // Only a real foreground gateway publishes where its log lives, and only
+    // once it holds the running identity: a second start that the
+    // already-running check below rejects must not repoint `service logs` and
+    // `doctor` at a log no gateway ever wrote. Reporting commands never reach
+    // here, so they cannot repoint it either. A daemonized child re-enters
+    // this same path, so one publication covers both.
     if let Some(runtime) = load_runtime_metadata()? {
         if pid_is_running(runtime.pid)? {
             anyhow::bail!(
@@ -1113,6 +1119,10 @@ pub(in crate::cli) async fn start(
     };
     save_runtime_metadata(&runtime)?;
     let _runtime_guard = RuntimeMetadataGuard { pid };
+    // Diagnostics are best-effort: a record that cannot be written must not
+    // abort a start that already succeeded, nor disturb a running daemon's
+    // own record and stop ability.
+    remember_log_file(log_file.as_deref());
     let startup_config_path = config_path.clone();
     // Catalog sync reads configuration repeatedly. On Windows each protected
     // read can launch an ACL process; keep this off the readiness path.

@@ -410,6 +410,287 @@ async fn a_stopped_gateway_custom_log_still_explains_the_certificate_failure() {
     }
 }
 
+/// Isolation control for the certificate diagnosis: an ordinary upstream
+/// HTTP failure whose response body quotes certificate errors verbatim must
+/// produce no certificate event, no remediation hint and no TLS diagnosis,
+/// while a genuinely untrusted certificate on the same path still does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
+    let quoting = spawn_certificate_quoting_http_error_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let _daemon = Daemon(root);
+    let log = run_gateway_once(
+        root,
+        format!("http://{quoting}"),
+        "http-error gateway.log",
+        "gateway upstream request failed",
+    )
+    .await;
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    // The upstream body really did reach the gateway log, so the absence of
+    // the event below is meaningful rather than an empty fixture.
+    assert!(
+        text.contains("invalid peer certificate"),
+        "the fixture must exercise the misleading error text: {text}"
+    );
+    assert!(
+        !text.contains("upstream_tls_certificate_untrusted"),
+        "an ordinary HTTP status must not emit the certificate event: {text}"
+    );
+
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "ok",
+        "a plain HTTP failure is not a certificate rejection: {report}"
+    );
+
+    // The same text through the CLI's structured and human error surfaces.
+    let discover = run_cli(
+        root,
+        None,
+        &[
+            "--no-tui",
+            "--json-errors",
+            "providers",
+            "discover",
+            PROVIDER_ID,
+        ],
+    )
+    .await;
+    if !discover.status.success() {
+        let envelope: Value = serde_json::from_str(last_line(&discover.stderr)).unwrap();
+        assert!(
+            envelope["error"]["hint"].is_null(),
+            "a business error must not carry the TLS remediation hint: {envelope}"
+        );
+    }
+
+    // Control: the very same gateway path with an untrusted certificate.
+    let untrusted = spawn_untrusted_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let _daemon = Daemon(root);
+    let log = run_gateway_once(
+        root,
+        format!("https://{untrusted}"),
+        "untrusted gateway.log",
+        "upstream_tls_certificate_untrusted",
+    )
+    .await;
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "error",
+        "the control must still detect the real certificate rejection: {report}"
+    );
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("upstream_tls_certificate_untrusted"),
+        "the control must emit the certificate event"
+    );
+}
+
+/// A start that the already-running check rejects never ran a gateway, so it
+/// must leave the recorded log location alone: otherwise `service logs` and
+/// `doctor` would read the log of a command that produced no gateway run,
+/// and the running daemon could no longer be diagnosed or stopped from its
+/// own record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_second_start_keeps_the_running_gateway_log_record() {
+    let upstream = spawn_models_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(root, &config(format!("http://{upstream}"), None));
+    let first_log = root.join("logs").join("running gateway.log");
+    let rejected_log = root.join("logs").join("rejected start.log");
+    std::fs::create_dir_all(first_log.parent().unwrap()).unwrap();
+    let _daemon = Daemon(root);
+
+    let started = daemon_control(
+        root,
+        None,
+        None,
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            first_log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "the first start failed: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    wait_for_log(&first_log, "codex-mixin listening").await;
+
+    // A foreground second start is refused because the daemon already runs.
+    // It still opens its own log sink before the check, so this is exactly
+    // the case that used to repoint the record.
+    let rejected = run_cli(
+        root,
+        None,
+        &[
+            "--no-tui",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            rejected_log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        !rejected.status.success(),
+        "a second start must be refused: {}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    // The refusal is written to the rejected command's own log sink, not to
+    // stderr, because `--log-file` redirects the command's errors too.
+    let rejected_text = std::fs::read_to_string(&rejected_log).unwrap_or_default();
+    assert!(
+        rejected_text.contains("already running"),
+        "the refusal must be the already-running check: stderr={} log={rejected_text}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(root.join("gateway-log.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["log_file"].as_str(),
+        first_log.to_str(),
+        "the rejected start must not repoint the record: {record}"
+    );
+
+    // The running daemon is still the one diagnosed, and still stoppable.
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let log = check(&report, "gateway_log");
+    assert_eq!(
+        log["detail"].as_str().and_then(|detail| {
+            std::fs::canonicalize(detail)
+                .ok()?
+                .to_str()
+                .map(str::to_owned)
+        }),
+        std::fs::canonicalize(&first_log)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned)),
+        "doctor must still read the running gateway's log: {report}"
+    );
+
+    let logs = run_cli(root, None, &["--no-tui", "service", "logs", "-n", "5"]).await;
+    assert!(
+        logs.status.success(),
+        "service logs failed: {}",
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&logs.stdout).contains("codex-mixin listening"),
+        "service logs must read the running gateway's log, not the rejected one"
+    );
+
+    let stopped = daemon_control(
+        root,
+        None,
+        None,
+        &["--no-tui", "stop", "--allow-codex-disconnect"],
+    )
+    .await;
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}{}",
+        String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(
+        reqwest::get(format!("http://{bind}/v1/models"))
+            .await
+            .is_err(),
+        "the gateway must actually have stopped"
+    );
+}
+
+/// Starts a real gateway against `base_url`, sends one chat request through
+/// it, waits for `needle` in its log, and stops it through the real `stop`
+/// entry point. Returns the log path so the caller can diagnose the stopped
+/// run exactly as `doctor` does.
+async fn run_gateway_once(
+    root: &Path,
+    base_url: String,
+    log_name: &str,
+    needle: &str,
+) -> std::path::PathBuf {
+    save_config(root, &config(base_url, Some(GATEWAY_KEY.to_owned())));
+    let log = root.join("logs").join(log_name);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+
+    let started = daemon_control(
+        root,
+        None,
+        None,
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "service start failed: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    let model = format!("{MODEL_ID}-{PROVIDER_ID}");
+    let response = reqwest::Client::new()
+        .post(format!("http://{bind}/v1/chat/completions"))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    wait_for_log(&log, needle).await;
+
+    let stopped = daemon_control(
+        root,
+        None,
+        None,
+        &["--no-tui", "stop", "--allow-codex-disconnect"],
+    )
+    .await;
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}{}",
+        String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    log
+}
+
 /// The ordinary report commands share the foreground logging variable with a
 /// foreground gateway, so they must not repoint the recorded gateway log at
 /// the reporting log. Pinned through the real entry points: start a gateway,
@@ -683,6 +964,31 @@ async fn spawn_untrusted_upstream() -> SocketAddr {
             });
         }
     });
+    address
+}
+
+/// An upstream whose only response is an ordinary HTTP 502 whose body quotes
+/// certificate errors verbatim. Nothing about this exchange is a TLS
+/// handshake failure, so no certificate event or hint may come out of it.
+async fn spawn_certificate_quoting_http_error_upstream() -> SocketAddr {
+    let body = "upstream connect error: self-signed certificate in certificate chain; \
+        invalid peer certificate: UnknownIssuer; unable to get local issuer certificate; \
+        certificate verify failed";
+    let app = axum::Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"object": "list", "data": [{"id": MODEL_ID}]})) }),
+        )
+        .fallback(move || async move {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                body,
+            )
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     address
 }
 

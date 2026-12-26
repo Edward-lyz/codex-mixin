@@ -30,41 +30,20 @@ pub enum GatewayError {
     Other(#[from] anyhow::Error),
 }
 
-/// Lower-case markers of a TLS handshake that failed because the peer
-/// certificate chain is not trusted.
+/// Whether an error chain carries the certificate decision rustls actually
+/// made.
 ///
 /// This is a property of the certificate the peer presented, not proof of an
 /// interception proxy. A TLS-terminating proxy (Charles, mitmproxy, Fiddler,
 /// a corporate MITM appliance) re-signs upstream certificates with its own
-/// root and produces exactly these errors, but so do an expired, self-signed
+/// root and produces exactly this rejection, but so do an expired, self-signed
 /// or enterprise-reissued upstream certificate with no proxy involved. The
 /// proxy policy is therefore reported separately, and certificate validation
 /// is never relaxed for either cause.
-const TLS_TRUST_MARKERS: &[&str] = &[
-    "unknownissuer",
-    "unknown ca",
-    "invalid peer certificate",
-    "certificate verify failed",
-    "unable to get local issuer certificate",
-    "self-signed certificate",
-    "self signed certificate",
-];
-
-/// Whether an error chain reports an upstream certificate that is not trusted.
 ///
-/// Matches the rendered chain, so it is only for error chains that are already
-/// known to be transport failures. Prefer the typed `tls_trust_failure` when
-/// the error value is still available: a plain HTTP error whose body happens
-/// to contain these words is not a TLS failure.
-pub fn is_tls_trust_failure(chain: &str) -> bool {
-    let chain = chain.to_ascii_lowercase();
-    TLS_TRUST_MARKERS
-        .iter()
-        .any(|marker| chain.contains(marker))
-}
-
-/// Typed form of `is_tls_trust_failure`: the certificate decision rustls
-/// actually made, found in the error chain.
+/// Deliberately typed rather than a substring match on rendered error text:
+/// an ordinary HTTP status, a request rejection or a configuration problem
+/// whose message mentions certificates is not a handshake failure.
 ///
 /// reqwest 0.12 / hyper 1.x nest the `rustls::Error` inside two `io::Error`
 /// wrappers (the connect layer and rustls's own `InvalidData`), so walking
@@ -92,6 +71,17 @@ fn certificate_error(error: &(dyn Error + 'static)) -> Option<rustls::Certificat
 /// The fixed summary used in diagnostics. Deliberately free of any upstream
 /// URL, header or free-form error text so a report can be shared verbatim.
 pub const TLS_CERTIFICATE_EVENT: &str = "an upstream TLS certificate was not trusted";
+
+/// The log line the gateway writes for that event, as a single fixed message.
+///
+/// The gateway's log is `tracing_subscriber`'s compact text format, so there
+/// is no structured field to query. Anchoring on the whole fixed message
+/// still separates the event from an unrelated line that merely quotes the
+/// same words: an ordinary upstream HTTP error whose response body happens to
+/// mention certificates is logged as `error = ...` on a `gateway upstream
+/// request failed` line, which does not have this message.
+pub const TLS_CERTIFICATE_EVENT_MESSAGE: &str =
+    "upstream_tls_certificate_untrusted: an upstream TLS certificate was not trusted";
 
 /// Checks worth making when an upstream certificate is not trusted.
 ///

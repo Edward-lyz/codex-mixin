@@ -34,13 +34,23 @@ pub(super) struct GatewayLogRecord {
 
 /// A foreground `start --log-file` writes no daemon metadata, so the log
 /// location is a fallback used only when nothing recorded one.
-pub(super) fn remember_log_file_from_env(log_file: Option<&std::path::Path>) {
+///
+/// Called from the start flow only after the gateway has acquired its running
+/// identity (the already-running check passed and the listener is bound), so
+/// a rejected start never repoints this record. Best-effort by design: a
+/// write failure is reported and the start continues.
+pub(super) fn remember_log_file(log_file: Option<&std::path::Path>) {
     let Some(log_file) = log_file.filter(|path| path.is_absolute()) else {
         return;
     };
-    let _ = save_gateway_log_record(&GatewayLogRecord {
+    if let Err(error) = save_gateway_log_record(&GatewayLogRecord {
         log_file: log_file.to_path_buf(),
-    });
+    }) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the gateway log location could not be recorded for diagnostics"
+        );
+    }
 }
 
 fn gateway_log_record_path() -> PathBuf {

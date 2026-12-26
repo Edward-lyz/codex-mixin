@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use codex_mixin::error::TLS_CERTIFICATE_EVENT;
+use codex_mixin::error::TLS_CERTIFICATE_EVENT_MESSAGE;
 
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::runtime::{daemon_metadata_path, load_daemon_metadata};
@@ -147,10 +147,12 @@ pub(super) enum CertificateEvidence {
     Unknown,
 }
 
-/// Reads the standalone certificate event, never free-form error text: a
-/// plain HTTP error or a rejected request that mentions certificates must not
-/// be diagnosed as a TLS handshake failure. The gateway writes this event
-/// only when it observes the typed certificate rejection.
+/// Reads the standalone certificate event message, never free-form error
+/// text: a plain HTTP error or a rejected request that mentions certificates
+/// must not be diagnosed as a TLS handshake failure. The gateway writes this
+/// exact fixed message only when it observes the typed certificate rejection,
+/// so a `gateway upstream request failed` line whose upstream response body
+/// quotes the same words does not match it.
 pub(super) fn latest_upstream_certificate_failure() -> CertificateEvidence {
     let Some(path) = gateway_log_path() else {
         return CertificateEvidence::Unknown;
@@ -161,7 +163,7 @@ pub(super) fn latest_upstream_certificate_failure() -> CertificateEvidence {
             let rejected = tail
                 .current_run
                 .lines()
-                .any(|line| line.contains(TLS_CERTIFICATE_EVENT));
+                .any(|line| line.contains(TLS_CERTIFICATE_EVENT_MESSAGE));
             if rejected {
                 CertificateEvidence::Rejected
             } else {
