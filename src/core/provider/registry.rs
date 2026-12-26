@@ -296,7 +296,9 @@ impl ProviderRuntime {
             && model.supports_tool_search == Some(false)
             && matches!(
                 self.protocol_for_model(&model.id),
-                ProviderProtocol::OpenAiResponses | ProviderProtocol::OpenAiChat
+                ProviderProtocol::OpenAiResponses
+                    | ProviderProtocol::OpenAiChat
+                    | ProviderProtocol::AnthropicMessages
             )
     }
 

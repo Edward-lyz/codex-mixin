@@ -143,6 +143,87 @@ async fn responses_without_native_discovery_client_discovers_invokes_and_revokes
     run_client(true).await;
 }
 
+#[tokio::test]
+async fn messages_client_discovers_invokes_and_revokes_mcp_from_catalog() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| {
+                let mut log = seen.lock().unwrap();
+                log.push(body);
+                let reply = match log.len() {
+                    1 => tool_sse_with_id(
+                        "discovery-id",
+                        "tool_search",
+                        json!({"query":"book","limit":8.0}),
+                    ),
+                    2 => tool_sse_with_id("lookup-id", "mcp__shelf__lookup", json!({"isbn":"12"})),
+                    _ => text_sse(),
+                };
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], reply) }
+            }
+        }),
+    ))
+    .await;
+    let mut config = test_config(upstream);
+    let model = &mut config.providers[0].cached_models[0];
+    model.supports_function_tools = Some(true);
+    model.supports_tool_search = Some(false);
+    model.supports_web_search = Some(false);
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut request = catalog_request(&gateway, true).await;
+    assert!(seen.lock().unwrap().is_empty());
+    let (mcp, invocations) = local_mcp().await;
+    discover_one(&gateway, &mcp, &mut request, &invocations).await;
+    invoke_one(&gateway, &mcp, &mut request).await;
+    assert_eq!(turn(&gateway, &request).await["status"], "completed");
+    request["tools"] = json!([]);
+    assert_eq!(turn(&gateway, &request).await["status"], "completed");
+    assert_eq!(invocations.lock().unwrap().len(), 2);
+
+    let wires = seen.lock().unwrap();
+    assert_eq!(wires.len(), 4);
+    assert_eq!(wires[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(wires[0]["tools"][0]["name"], "tool_search");
+    assert_eq!(wires[0]["tools"][0]["input_schema"]["type"], "object");
+    assert_eq!(wires[1]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(wires[1]["tools"][1]["name"], "mcp__shelf__lookup");
+    assert_eq!(wires[1]["tools"][1]["description"], "current schema");
+    let result = &wires[2]["messages"].as_array().unwrap().last().unwrap()["content"][0];
+    assert_eq!(result["tool_use_id"], "lookup-id");
+    assert_eq!(result["content"], "shelf-result-12");
+    assert!(
+        wires[3]
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[tokio::test]
+async fn messages_web_search_alone_does_not_advertise_client_discovery() {
+    let (upstream, seen) = spawn_mock_upstream(MockMode::Text).await;
+    for (functions, search) in [
+        (None, Some(false)),
+        (Some(false), Some(false)),
+        (Some(true), None),
+    ] {
+        let mut config = test_config(upstream.clone());
+        let model = &mut config.providers[0].cached_models[0];
+        model.supports_function_tools = functions;
+        model.supports_tool_search = search;
+        model.supports_web_search = Some(true);
+        let gateway = spawn_gateway_with_config(config).await;
+        assert_eq!(
+            projected_catalog(&gateway).await["supports_search_tool"],
+            false
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 async fn run_client(native: bool) {
     let (upstream, seen) = discovery_upstream(native).await;
     let config = if native {
@@ -170,7 +251,7 @@ async fn run_client(native: bool) {
     assert_eq!(invocations.lock().unwrap().len(), 2);
 }
 
-async fn catalog_request(gateway: &str, native: bool) -> Value {
+async fn catalog_request(gateway: &str, closed_directory: bool) -> Value {
     let projected = projected_catalog(gateway).await;
     assert_eq!(projected["supports_search_tool"], true);
     let raw: Value = reqwest::Client::new()
@@ -195,7 +276,7 @@ async fn catalog_request(gateway: &str, native: bool) -> Value {
         // Standard Codex can send a pinned MCP namespace while omitting all
         // deferred MCP tools. The other fixture supplies a closed directory.
         let pinned = json!({"type":"namespace","name":"mcp__desk","tools":[{"type":"function","name":"clock","parameters":{"type":"object"}}]});
-        request["tools"] = json!([client_search(), if native { dir } else { pinned }]);
+        request["tools"] = json!([client_search(), if closed_directory { dir } else { pinned }]);
     }
     request
 }
