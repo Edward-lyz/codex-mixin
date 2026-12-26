@@ -1312,6 +1312,53 @@ function turnTime(ms) {
   return new Date(ms).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
+// Show the recorded estimate. Today's catalog prices cannot reconstruct a
+// historical reply's rate or context tier.
+function turnCostButton(turn) {
+  const cost = turn.estimated_cost_usd;
+  const priced = !turnFailed(turn) && Number.isFinite(cost) && cost >= 0;
+  const label = priced ? usd(cost) : t("未估算");
+  return h("button", {
+    class: "chip-btn mono", type: "button", text: label, title: t("查看费用与用量"),
+    "aria-haspopup": "dialog", "aria-label": t("查看 {0} 的费用与用量，{1}", turn.upstream_model_id, label),
+    onclick: () => {
+      const counters = [
+        [t("未缓存输入"), turn.input_tokens],
+        [t("缓存读取"), turn.cache_read_tokens],
+        [t("缓存写入"), turn.cache_creation_tokens],
+        [t("输出"), turn.output_tokens],
+      ];
+      const knownUsage = counters.some(([, value]) => Number.isFinite(value));
+      const note = turnFailed(turn) ? t("请求失败，未计入预估费用。")
+        : priced ? t("按上游模型的 API 标价估算，实际扣费以服务商账单为准。")
+        : !knownUsage ? t("这条回复没有可用于估算的 Token 计数。")
+        : cost === null ? t("已记录用量，缺少可用的模型标价。")
+        : t("这条记录未提供费用估算。");
+      const amount = !priced ? label : cost > 0 && cost < 0.000001 ? "<$0.000001"
+        : `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+      const rows = [
+        [t("服务商 ID"), str(turn.provider_id)],
+        [t("目录模型"), str(turn.catalog_slug)],
+        [t("上游请求模型"), str(turn.upstream_model_id)],
+        [t("上游返回模型"), str(turn.returned_model)],
+      ];
+      const facts = (items) => h("dl", { class: "kv" }, items.flatMap(([key, value]) => [
+        h("dt", { text: key }), h("dd", { class: "mono", text: value }),
+      ]));
+      openSheet(t("费用与用量"), h("div", { class: "form" },
+        h("div", { class: "metric" },
+          h("span", { class: "metric-label", text: `${t("预估费用")} · ${turnTime(turn.at_ms)}` }),
+          h("strong", { class: "metric-value", text: amount }),
+          h("span", { class: "metric-sub", text: note })),
+        facts(rows),
+        h("strong", { text: t("Token 明细") }),
+        facts([...counters, [t("思考 Token"), turn.reasoning_tokens]].map(([key, value]) =>
+          [key, Number.isFinite(value) ? numberFormat.format(value) : "\u2014"])),
+        h("p", { class: "card-note", text: t("未单列缓存价格时采用输入价。思考 Token 不单独累加。破折号表示未报告。") })));
+    },
+  });
+}
+
 function turnRow(turn) {
   const failed = turnFailed(turn);
   const substituted = turnSubstituted(turn);
@@ -1337,7 +1384,7 @@ function turnRow(turn) {
     h("td", { class: `r ${cacheIsLow(turn) ? "is-low" : ""}`.trim(), title: cacheIsLow(turn) ? t("长提示的缓存命中低于 50%") : null },
       compact(turn.cache_read_tokens), h("span", { class: "row-sub", text: ` ${fixed(turn.cache_hit_percent, 0, "%")}` })),
     h("td", { class: "r", text: compact(turn.output_tokens) }),
-    h("td", { class: "r", text: usd(failed ? null : turn.estimated_cost_usd) }),
+    h("td", { class: "r" }, turnCostButton(turn)),
     h("td", { class: "r", text: reasoning, title: turn.reasoning_chars ? t("思考文本 {0} 字", compact(turn.reasoning_chars)) : null }),
     h("td", { class: "r", text: fixed(turn.ttft_ms, 0, " ms") }),
     h("td", { class: "r", text: fixed(turn.output_tps, 1, " t/s") }));
