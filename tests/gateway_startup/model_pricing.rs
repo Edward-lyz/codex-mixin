@@ -225,106 +225,252 @@ async fn pricing_gateway(
     (gateway, address, client)
 }
 
-#[tokio::test]
-async fn gemini_thinking_is_priced_even_when_no_candidate_tokens_are_reported() {
-    // A token limit can be reached entirely in hidden reasoning. The second
-    // reply splits cumulative counts across frames and repeats the last one.
-    let upstream = Router::new().fallback(post(|Json(body): Json<Value>| async move {
-        let events = if body.to_string().contains("limit-only") {
-            vec![json!({
-                "candidates":[{"finishReason":"MAX_TOKENS"}],
-                "usageMetadata":{"promptTokenCount":1,"thoughtsTokenCount":12,"totalTokenCount":13}
-            })]
-        } else {
-            let counts = json!({"promptTokenCount":1,"thoughtsTokenCount":4});
-            vec![
-                json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}],
-                    "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":3}}),
-                json!({"usageMetadata":counts}),
-                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":counts}),
-            ]
-        };
-        let stream: String = events
+async fn metered_gateway(
+    root: &std::path::Path,
+    protocol: ProviderProtocol,
+    frames: fn(&str) -> Vec<Value>,
+) -> (common::Gateway, String, reqwest::Client) {
+    let upstream = Router::new().fallback(post(move |Json(body): Json<Value>| async move {
+        let mut stream: String = frames(&body.to_string())
             .iter()
             .map(|event| format!("data: {event}\n\n"))
             .collect();
+        if protocol == ProviderProtocol::OpenAiChat {
+            stream.push_str("data: [DONE]\n\n");
+        }
         ([(header::CONTENT_TYPE, "text/event-stream")], stream)
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
     provider.base_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    provider.protocol = ProviderProtocol::GoogleGemini;
-    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".into();
+    provider.protocol = protocol;
+    provider.api_path = match protocol {
+        ProviderProtocol::GoogleGemini => "/v1beta/models/{model}:streamGenerateContent",
+        ProviderProtocol::OpenAiChat => "/v1/chat/completions",
+        _ => unreachable!(),
+    }
+    .into();
     provider.model_source = ProviderModelSource::Static;
-    provider.selected_models = vec!["gemini-meter".into()];
+    provider.selected_models = vec!["meter".into()];
     provider.cached_models = vec![ProviderModel {
-        id: "gemini-meter".into(),
+        id: "meter".into(),
         ..Default::default()
     }];
+    let prices =
+        json!({"fixture":{"models":{"meter":{"cost":{"input":2,"output":9,"cache_read":0.25}}}}});
+    pricing_gateway(root, provider, prices).await
+}
+
+async fn metered_response(
+    client: &reqwest::Client,
+    address: &str,
+    input: &str,
+    stream: bool,
+) -> Value {
+    let body = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth("fixture-gateway-key")
+        .json(&json!({"model":"meter-local","input":input,"stream":stream}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    if !stream {
+        return serde_json::from_str(&body).unwrap();
+    }
+    let event = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.incomplete")
+            )
+        })
+        .unwrap_or_else(|| panic!("{body}"));
+    let response = &event["response"];
+    assert_eq!(
+        event["type"],
+        format!("response.{}", response["status"].as_str().unwrap())
+    );
+    response.clone()
+}
+
+async fn usage_rows(root: &std::path::Path, args: &[&str]) -> Vec<Value> {
+    let result = common::tokio_cli(root)
+        .args(["--no-tui", "usage", "--json"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn assert_cost(row: &Value, millionths: f64) {
+    assert!(
+        (row["estimated_cost_usd"].as_f64().unwrap() * 1e6 - millionths).abs() < 1e-8,
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_thinking_is_priced_even_when_no_candidate_tokens_are_reported() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let prices = json!({"fixture":{"models":{"gemini-meter":{"cost":{"input":2,"output":9}}}}});
-    let (_gateway, address, client) = pricing_gateway(root, provider, prices).await;
+    let (_gateway, address, client) = metered_gateway(root, ProviderProtocol::GoogleGemini, |body| {
+        if body.contains("limit-only") {
+            vec![json!({
+                "candidates":[{"finishReason":"MAX_TOKENS"}],
+                "usageMetadata":{"promptTokenCount":1,"thoughtsTokenCount":12,"totalTokenCount":13}
+            })]
+        } else {
+            // Split cumulative counts across frames and repeat the last one.
+            let counts = json!({"thoughtsTokenCount":4});
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}],
+                    "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":3}}),
+                json!({"usageMetadata":counts}),
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":counts}),
+            ]
+        }
+    }).await;
 
-    for (input, terminal, output, thoughts) in [
-        ("limit-only", "response.incomplete", 12, 12),
-        ("split", "response.completed", 7, 4),
+    for (input, status, output, thoughts) in [
+        ("limit-only", "incomplete", 12, 12),
+        ("split", "completed", 7, 4),
     ] {
-        let stream = client
-            .post(format!("http://{address}/v1/responses"))
-            .bearer_auth("fixture-gateway-key")
-            .json(&json!({"model":"gemini-meter-local","input":input,"stream":true}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        let event = stream
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-            .find(|event| event["type"] == terminal)
-            .unwrap_or_else(|| panic!("{stream}"));
-        let usage = &event["response"]["usage"];
+        let response = metered_response(&client, &address, input, true).await;
+        assert_eq!(response["status"], status);
+        let usage = &response["usage"];
+        assert_eq!(usage["input_tokens"], 1);
         assert_eq!(usage["output_tokens"], output);
         assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], thoughts);
-        if terminal == "response.incomplete" {
+        if status == "incomplete" {
             assert_eq!(
-                event["response"]["incomplete_details"]["reason"],
+                response["incomplete_details"]["reason"],
                 "max_output_tokens"
             );
         }
     }
-    let usage = async |args: &[&str]| {
-        let result = common::tokio_cli(root)
-            .args(["--no-tui", "usage", "--json"])
-            .args(args)
-            .output()
-            .await
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        serde_json::from_slice::<Vec<Value>>(&result.stdout).unwrap()
-    };
-    let turns = usage(&["--turns"]).await;
+    let turns = usage_rows(root, &["--turns"]).await;
     assert_eq!(turns.len(), 2);
     for (thoughts, output, millionths) in [(12, 12, 110.0), (4, 7, 65.0)] {
         let row = turns
             .iter()
             .find(|row| row["reasoning_tokens"] == thoughts)
             .unwrap();
-        assert_eq!(row["upstream_model_id"], "gemini-meter");
+        assert_eq!(row["upstream_model_id"], "meter");
         assert_eq!(row["input_tokens"], 1);
+        assert_eq!(row["cache_read_tokens"], Value::Null);
+        assert_eq!(row["cache_hit_percent"], Value::Null);
         assert_eq!(row["output_tokens"], output);
-        assert!((row["estimated_cost_usd"].as_f64().unwrap() * 1e6 - millionths).abs() < 1e-8);
+        assert_cost(row, millionths);
     }
-    let totals = usage(&[]).await;
+    let totals = usage_rows(root, &[]).await;
     assert_eq!(totals.len(), 1);
     assert_eq!(totals[0]["request_count"], 2);
     assert_eq!(totals[0]["output_tokens"], 19);
     assert_eq!(totals[0]["unpriced_request_count"], 0);
-    assert!((totals[0]["estimated_cost_usd"].as_f64().unwrap() * 1e6 - 175.0).abs() < 1e-8);
+    assert_cost(&totals[0], 175.0);
+}
+
+#[tokio::test]
+async fn gemini_partial_counts_agree_in_stream_json_and_ledger() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (_gateway, address, client) = metered_gateway(root, ProviderProtocol::GoogleGemini, |body| {
+        let mut first = json!({"promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":3});
+        let mut last = json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"thoughtsTokenCount":4}});
+        if body.contains("late-cache") {
+            first.as_object_mut().unwrap().remove("cachedContentTokenCount");
+            last["usageMetadata"]["cachedContentTokenCount"] = json!(80);
+            last = json!({"usageMetadata":null,"response":last});
+        } else if body.contains("explicit-zero") {
+            first["thoughtsTokenCount"] = json!(4);
+            last["usageMetadata"] = json!({"promptTokenCount":0,"cachedContentTokenCount":0,"thoughtsTokenCount":0});
+        }
+        vec![
+            json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"usageMetadata":first}),
+            last,
+        ]
+    }).await;
+    for (input, stream) in [("cached", true), ("cached", false), ("late-cache", false)] {
+        let response = metered_response(&client, &address, input, stream).await;
+        assert_eq!(response["status"], "completed");
+        let usage = &response["usage"];
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 80);
+        assert_eq!(usage["output_tokens"], 7);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 4);
+        assert_eq!(usage["total_tokens"], 107);
+    }
+    let turns = usage_rows(root, &["--turns"]).await;
+    assert_eq!(turns.len(), 3);
+    for row in &turns {
+        assert_eq!(row["input_tokens"], 20);
+        assert_eq!(row["cache_read_tokens"], 80);
+        assert_eq!(row["output_tokens"], 7);
+        assert_eq!(row["reasoning_tokens"], 4);
+        assert_cost(row, 123.0);
+    }
+    let response = metered_response(&client, &address, "explicit-zero", false).await;
+    let usage = &response["usage"];
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 0);
+    assert_eq!(usage["total_tokens"], 3);
+    let turns = usage_rows(root, &["--turns"]).await;
+    let zero = turns
+        .iter()
+        .find(|row| row["reasoning_tokens"] == 0)
+        .unwrap();
+    assert_eq!(zero["input_tokens"], 0);
+    assert_eq!(zero["cache_read_tokens"], 0);
+    assert_eq!(zero["output_tokens"], 3);
+    assert_cost(zero, 27.0);
+}
+
+#[tokio::test]
+async fn empty_gemini_metadata_on_chat_stop_preserves_reported_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (_gateway, address, client) = metered_gateway(root, ProviderProtocol::OpenAiChat, |body| {
+        let mut stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        if body.contains("null-meta") {
+            stop["usageMetadata"] = Value::Null;
+        } else if body.contains("empty-meta") {
+            stop["usageMetadata"] = json!({});
+        }
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"hello"}}],
+                "usage":{"prompt_tokens":1,"completion_tokens":7,
+                    "completion_tokens_details":{"reasoning_tokens":4}}}),
+            stop,
+        ]
+    })
+    .await;
+    for input in ["null-meta", "empty-meta", "plain-stop"] {
+        let response = metered_response(&client, &address, input, true).await;
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["usage"]["output_tokens"], 7);
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            4
+        );
+    }
+    let turns = usage_rows(root, &["--turns"]).await;
+    assert_eq!(turns.len(), 3);
+    for row in &turns {
+        assert_eq!(row["input_tokens"], 1);
+        assert_eq!(row["output_tokens"], 7);
+        assert_eq!(row["reasoning_tokens"], 4);
+        assert_cost(row, 65.0);
+    }
 }

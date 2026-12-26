@@ -1067,6 +1067,7 @@ fn add_aggregated_usage(entry: &mut ProviderTokenUsage, usage: &ProviderTokenUsa
 /// them differently, so they are normalised to uncached input plus cache reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct UpstreamCacheUsage {
+    gemini_prompt: Option<u64>,
     gemini_output: crate::protocol::gemini::OutputTokens,
     pub(crate) input_tokens: Option<u64>,
     pub(crate) cache_read_tokens: Option<u64>,
@@ -1123,16 +1124,22 @@ impl UpstreamCacheUsage {
     }
 
     /// Gemini reports `usageMetadata`, where `promptTokenCount` includes the
-    /// cached part. Return the thought count for the per-turn breakdown.
+    /// cached part. Keep the full prompt to handle a later cache count.
+    /// Return newly reported thoughts for the per-turn breakdown.
     pub(crate) fn absorb_gemini(&mut self, metadata: &Value) -> Option<u64> {
         let field = |name: &str| metadata.get(name).and_then(Value::as_u64);
+        let prompt = field("promptTokenCount");
         let cached = field("cachedContentTokenCount");
-        if let Some(prompt) = field("promptTokenCount") {
-            self.cache_read_tokens = Some(cached.unwrap_or(0));
-            self.input_tokens = Some(prompt.saturating_sub(cached.unwrap_or(0)));
+        if prompt.is_some() || cached.is_some() {
+            self.gemini_prompt = prompt.or(self.gemini_prompt);
+            self.cache_read_tokens = cached.or(self.cache_read_tokens);
+            if let Some(prompt) = self.gemini_prompt {
+                self.input_tokens =
+                    Some(prompt.saturating_sub(self.cache_read_tokens.unwrap_or(0)));
+            }
         }
         let (output, thoughts) = self.gemini_output.observe(metadata);
-        self.output_tokens = output;
+        self.output_tokens = output.or(self.output_tokens);
         thoughts
     }
 
