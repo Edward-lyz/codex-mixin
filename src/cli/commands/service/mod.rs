@@ -27,8 +27,8 @@ use crate::cli::commands::connect::codex::{
 };
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
-    RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, delete_runtime_metadata,
-    load_runtime_metadata, pid_is_running, remember_log_file, save_runtime_metadata,
+    RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, load_runtime_metadata,
+    pid_is_running, remember_log_file, save_runtime_metadata,
 };
 
 mod daemon;
@@ -935,6 +935,13 @@ pub(in crate::cli) async fn start(
     log_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut config = GatewayConfig::from_stored_config()?;
+    // The daemon supervisor spawns a foreground child. Only the process that
+    // actually owns the listener reserves the runtime.
+    let _runtime_guard = if daemon {
+        None
+    } else {
+        Some(blocking(RuntimeMetadataGuard::acquire).await?)
+    };
     let config_path = resolve_codex_config_path(None)?;
     let auxiliary_provider_enabled = config
         .providers
@@ -965,23 +972,6 @@ pub(in crate::cli) async fn start(
     log_gateway_configuration(&config);
     if daemon {
         return start_daemon(bind, log_file, &config, false);
-    }
-    // Only a real foreground gateway publishes where its log lives, and only
-    // once it holds the running identity: a second start that the
-    // already-running check below rejects must not repoint `service logs` and
-    // `doctor` at a log no gateway ever wrote. Reporting commands never reach
-    // here, so they cannot repoint it either. A daemonized child re-enters
-    // this same path, so one publication covers both.
-    if let Some(runtime) = load_runtime_metadata()? {
-        if pid_is_running(runtime.pid)? {
-            anyhow::bail!(
-                "gateway already running: pid {}, bind {}",
-                runtime.pid,
-                runtime.bind
-            );
-        }
-        tracing::warn!(pid = runtime.pid, "removing stale gateway runtime metadata");
-        delete_runtime_metadata()?;
     }
     let listener = bind_gateway_listener(config.bind, automatic_bind).await?;
     let actual_bind = listener.local_addr()?;
@@ -1130,7 +1120,6 @@ pub(in crate::cli) async fn start(
         config_fingerprint: config_fingerprint()?,
     };
     save_runtime_metadata(&runtime)?;
-    let _runtime_guard = RuntimeMetadataGuard { pid };
     // Diagnostics are best-effort: a record that cannot be written must not
     // abort a start that already succeeded, nor disturb a running daemon's
     // own record and stop ability.
