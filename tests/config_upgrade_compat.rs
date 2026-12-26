@@ -255,6 +255,60 @@ fn an_older_configuration_retires_pi_providers_and_upgrades_on_first_write() {
 }
 
 #[test]
+fn migration_errors_do_not_print_values_from_the_old_file_or_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    let snapshot = root.join("config.json.v1.backup");
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let marker = "private-migration-field";
+    let check = |target: &str| {
+        let original = fs::read(&config).unwrap();
+        for json_errors in [false, true] {
+            let mut cmd = common::cli(root);
+            if json_errors {
+                cmd.arg("--json-errors");
+            }
+            let output = cmd
+                .args(["--no-tui", "config", "import", backup])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains(marker));
+            let message = if json_errors {
+                let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+                error["error"]["message"].as_str().unwrap().to_owned()
+            } else {
+                stderr
+            };
+            assert!(message.contains(target));
+            assert!(message.contains("move it aside"));
+            assert!(fs::read(&config).unwrap() == original);
+        }
+    };
+    for damaged in [
+        json!({"provider_preset": marker}),
+        json!({"upstream_kind": marker}),
+        json!({"encryption": marker, "nonce": "", "ciphertext": ""}),
+    ] {
+        fs::write(&config, damaged.to_string()).unwrap();
+        check("config.json");
+    }
+    fs::write(&config, r#"{"provider_preset":"custom"}"#).unwrap();
+    let invalid = json!({"encryption": marker, "nonce": "", "ciphertext": ""}).to_string();
+    fs::write(&snapshot, &invalid).unwrap();
+    check("config.json.v1.backup");
+    assert!(fs::read_to_string(&snapshot).unwrap() == invalid);
+}
+
+#[test]
 fn importing_over_a_legacy_file_requires_a_recoverable_original() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

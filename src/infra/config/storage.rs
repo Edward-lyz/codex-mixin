@@ -384,22 +384,40 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         return Ok(());
     }
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw)?;
-    let text = std::str::from_utf8(&plaintext).context("decode configuration before migration")?;
+    // Neither the decoder nor the old schema's errors may quote private
+    // document values in the CLI's error chain.
+    let invalid = || {
+        anyhow!(
+            "existing configuration {} is unreadable or unsupported; move it aside before retrying",
+            path.display()
+        )
+    };
+    let (plaintext, encrypted) = decrypt_config_if_needed(path, &raw).map_err(|_| invalid())?;
+    let text = std::str::from_utf8(&plaintext).map_err(|_| invalid())?;
     let stored_version = super::migration::stored_config_version(text);
     if stored_version == Some(CONFIG_VERSION) {
         return Ok(());
     }
     // An absent version only denotes v1 when the document matches its schema.
     // Import and direct saves may reach this point without loading the old file.
-    parse_stored_config(text).context("validate configuration before migration")?;
+    parse_stored_config(text).map_err(|_| invalid())?;
     let snapshot_path = if stored_version.is_none() {
         path.with_added_extension("v1.backup")
     } else {
         path.with_added_extension(format!("v{CONFIG_VERSION}-migration.backup"))
     };
+    // A previous attempt may have published the name but failed to sync it.
+    let sync_snapshot = || {
+        crate::platform::sync_published_file(&snapshot_path).with_context(|| {
+            format!(
+                "sync published migration snapshot {}",
+                snapshot_path.display()
+            )
+        })
+    };
     if snapshot_path.try_exists()? || snapshot_path.is_symlink() {
-        return verify_migration_snapshot(&snapshot_path, path, &plaintext);
+        verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        return sync_snapshot();
     }
     let content = if encrypted {
         raw
@@ -422,13 +440,16 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         .context("sync migration snapshot")?;
     // `persist_noclobber` never replaces a snapshot that already exists.
     match temporary.persist_noclobber(&snapshot_path) {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_migration_snapshot(&snapshot_path, path, &plaintext)
+            verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
         }
-        Err(error) => Err(error.error)
-            .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
+        Err(error) => {
+            return Err(error.error)
+                .with_context(|| format!("create migration snapshot {}", snapshot_path.display()));
+        }
     }
+    sync_snapshot()
 }
 
 /// Refuse to treat an unrelated file as the migration snapshot.
@@ -444,9 +465,9 @@ fn verify_migration_snapshot(
     );
     let raw = fs::read(snapshot_path)
         .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
-    let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).with_context(|| {
-        format!(
-            "migration snapshot {} was not written by this configuration; move it aside before upgrading",
+    let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).map_err(|_| {
+        anyhow!(
+            "cannot read migration snapshot {}; move it aside before upgrading",
             snapshot_path.display()
         )
     })?;
@@ -788,8 +809,7 @@ fn decrypt_config_if_needed(path: &std::path::Path, raw: &[u8]) -> anyhow::Resul
     };
     anyhow::ensure!(
         envelope.encryption == CONFIG_ENCRYPTION,
-        "unsupported config encryption {}",
-        envelope.encryption
+        "unsupported config encryption"
     );
     let nonce: [u8; CONFIG_NONCE_BYTES] = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(envelope.nonce)
