@@ -23,6 +23,7 @@ pub fn router(state: AppState) -> Router {
         // Empryo probes its configured base URL before fetching /models.
         .route("/v1", get(models))
         .route("/v1/models", get(models_with_format))
+        .route("/v1/models/{*model}", get(model))
         .route("/mcp/mixin/tools", post(super::plugin_mcp::tools))
         .route(
             "/mcp/mixin/tools/{plugin}",
@@ -456,6 +457,33 @@ async fn models_with_format(
     }
     models(State(state), headers).await
 }
+
+async fn model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Result<Response, GatewayError> {
+    check_gateway_auth(&state, &headers).await?;
+    let Path(requested) =
+        path.map_err(|_| GatewayError::BadRequest("invalid model id".to_owned()))?;
+    let id = crate::provider::unflatten_model_id(&requested).unwrap_or(requested);
+    // Match the advertised catalog, including virtual routes, without revealing
+    // cached models that the user has not selected.
+    let models = state.fetch_models().await?;
+    match models.into_iter().find(|model| model.id == id) {
+        Some(model) => Ok(Json(model).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {
+                "message": "Model not found",
+                "type": "invalid_request_error",
+                "code": "model_not_found"
+            }})),
+        )
+            .into_response()),
+    }
+}
+
 async fn muse_models(
     State(state): State<AppState>,
     headers: HeaderMap,
