@@ -9,7 +9,7 @@ use codex_mixin::catalog::{
     apply_auto_review_override, codex_catalog_from_models_with_metadata, load_template_catalog,
 };
 use codex_mixin::config::GatewayConfig;
-use codex_mixin::error::{TLS_TRUST_HINT, is_tls_trust_failure};
+use codex_mixin::error::{TLS_TRUST_HINT, is_tls_trust_failure, tls_trust_failure};
 use codex_mixin::server::AppState;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -73,6 +73,36 @@ use status::{
     export_config, import_config, models, probe_web_search, quota, show_config, status, usage,
     usage_daily, usage_offline_turns, usage_series, usage_turns,
 };
+
+/// Where this command logs, and whether that log is a real gateway's.
+///
+/// Reporting commands log to their own reporting file and are deliberately
+/// excluded from the gateway record: they must never repoint `service logs`
+/// or `doctor` away from the gateway's own log. A foreground gateway writes
+/// no daemon metadata, so this record is the only trace of its `--log-file`
+/// after it exits.
+fn command_log(command: &Option<Command>) -> (Option<PathBuf>, bool) {
+    match command {
+        Some(Command::Start {
+            daemon: false,
+            log_file: Some(path),
+            ..
+        })
+        | Some(Command::Service {
+            command:
+                ServiceCommand::Start {
+                    foreground: true,
+                    log_file: Some(path),
+                    ..
+                },
+            ..
+        }) => (Some(path.clone()), true),
+        Some(Command::ReportHook { .. } | Command::ReportReplay { .. }) => {
+            (Some(runtime::default_report_hook_log_path()), false)
+        }
+        _ => (None, false),
+    }
+}
 
 fn progress_is_interactive() -> bool {
     io::stdout().is_terminal()
@@ -383,28 +413,7 @@ where
         &cli,
         io::stdin().is_terminal() && io::stdout().is_terminal(),
     );
-    let foreground_log_file = match &cli.command {
-        Some(Command::Start {
-            daemon: false,
-            log_file: Some(path),
-            ..
-        }) => Some(path.clone()),
-        Some(Command::Service {
-            command:
-                ServiceCommand::Start {
-                    foreground: true,
-                    log_file: Some(path),
-                    ..
-                },
-        }) => Some(path.clone()),
-        Some(Command::ReportHook { .. } | Command::ReportReplay { .. }) => {
-            Some(runtime::default_report_hook_log_path())
-        }
-        _ => None,
-    };
-    // A foreground gateway writes no daemon metadata, so remember where its
-    // log is for `service logs` and `doctor` after it exits.
-    runtime::remember_log_file_from_env(foreground_log_file.as_deref());
+    let (foreground_log_file, is_gateway_log) = command_log(&cli.command);
     let quiet_parent_logs = foreground_log_file.is_none()
         && !matches!(
             &cli.command,
@@ -433,6 +442,9 @@ where
             pid = std::process::id(),
             "gateway process starting"
         );
+    }
+    if is_gateway_log {
+        runtime::remember_log_file_from_env(foreground_log_file.as_deref());
     }
     if !ducx_auth_carrier
         && !tool_report_hook
@@ -497,7 +509,10 @@ fn exit_with_command_error(
         eprintln!("{}", interface::command_error(&error));
     } else if !has_foreground_log || print_to_stderr {
         eprintln!("Error: {rendered}");
-        if is_tls_trust_failure(&rendered) {
+        // Prefer the typed certificate rejection over a substring match, so
+        // an ordinary HTTP error or a rejected request whose text happens to
+        // mention certificates is not reported as a TLS handshake failure.
+        if tls_trust_failure(error.as_ref()) || is_tls_trust_failure(&rendered) {
             eprintln!("hint: {TLS_TRUST_HINT}");
         }
     }

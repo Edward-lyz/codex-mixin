@@ -51,11 +51,42 @@ const TLS_TRUST_MARKERS: &[&str] = &[
 ];
 
 /// Whether an error chain reports an upstream certificate that is not trusted.
+///
+/// Matches the rendered chain, so it is only for error chains that are already
+/// known to be transport failures. Prefer the typed `tls_trust_failure` when
+/// the error value is still available: a plain HTTP error whose body happens
+/// to contain these words is not a TLS failure.
 pub fn is_tls_trust_failure(chain: &str) -> bool {
     let chain = chain.to_ascii_lowercase();
     TLS_TRUST_MARKERS
         .iter()
         .any(|marker| chain.contains(marker))
+}
+
+/// Typed form of `is_tls_trust_failure`: the certificate decision rustls
+/// actually made, found in the error chain.
+///
+/// reqwest 0.12 / hyper 1.x nest the `rustls::Error` inside two `io::Error`
+/// wrappers (the connect layer and rustls's own `InvalidData`), so walking
+/// `Error::source` alone never reaches it; `io::Error::get_ref` has to be
+/// followed as well. Matching the typed variant keeps an ordinary HTTP error
+/// or a request rejection from being reported as a TLS handshake failure.
+pub fn tls_trust_failure(error: &(dyn Error + 'static)) -> bool {
+    certificate_error(error).is_some()
+}
+
+/// The rustls certificate rejection in an error chain, if there is one.
+fn certificate_error(error: &(dyn Error + 'static)) -> Option<rustls::CertificateError> {
+    if let Some(rustls::Error::InvalidCertificate(reason)) = error.downcast_ref::<rustls::Error>() {
+        return Some(reason.clone());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io.get_ref()
+        && let Some(reason) = certificate_error(inner)
+    {
+        return Some(reason);
+    }
+    error.source().and_then(certificate_error)
 }
 
 /// The fixed summary used in diagnostics. Deliberately free of any upstream

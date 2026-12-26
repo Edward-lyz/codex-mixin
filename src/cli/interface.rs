@@ -220,8 +220,11 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             "code": code,
             "message": message,
             // Present only when the failure is an untrusted upstream
-            // certificate; shells render it as a remediation hint.
-            "hint": codex_mixin::error::is_tls_trust_failure(&message)
+            // certificate; shells render it as a remediation hint. The typed
+            // check comes first so an HTTP error whose text mentions a
+            // certificate is not mistaken for a handshake failure.
+            "hint": (codex_mixin::error::tls_trust_failure(error.as_ref())
+                || codex_mixin::error::is_tls_trust_failure(&message))
                 .then_some(codex_mixin::error::TLS_TRUST_HINT),
             "committed": committed,
             "stage": stage,

@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -108,7 +109,9 @@ async fn an_untrusted_upstream_certificate_is_explained_on_every_surface() {
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
     let check = check(&report, "upstream_tls_trust");
     // A configured proxy alone is not a failure and is not reported as one.
-    assert_eq!(check["status"], "ok", "{report}");
+    // No gateway has run yet, so the certificate state is unknown rather
+    // than a clean bill of health; the proxy policy itself is still reported.
+    assert_eq!(check["status"], "warning", "{report}");
     assert!(
         check["detail"]
             .as_str()
@@ -159,6 +162,17 @@ async fn proxy_credentials_stay_out_of_every_report() {
     .await;
     let interface: Value = serde_json::from_slice(&interface.stdout).unwrap();
     assert!(!interface.to_string().contains(SECRET), "{interface}");
+    // Redaction must not change the attribution: a credential-bearing
+    // environment proxy is still an environment proxy, not a system one.
+    assert_eq!(interface["proxy"]["source"], "environment", "{interface}");
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let trust = check(&report, "upstream_tls_trust");
+    assert!(
+        trust["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("(environment)")),
+        "the proxy source stays environment after redaction: {trust}"
+    );
 
     let human = run_cli(
         root,
@@ -225,9 +239,10 @@ async fn a_direct_untrusted_certificate_is_not_blamed_on_a_proxy() {
 
     let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    // No gateway has run, so this is unknown, not healthy.
     assert_eq!(
         check(&report, "upstream_tls_trust")["status"],
-        "ok",
+        "warning",
         "{report}"
     );
 }
@@ -263,7 +278,7 @@ async fn a_healthy_direct_upstream_reports_no_proxy_and_no_hint() {
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
     assert_eq!(
         check(&report, "upstream_tls_trust")["status"],
-        "ok",
+        "warning",
         "{report}"
     );
 }
@@ -395,6 +410,121 @@ async fn a_stopped_gateway_custom_log_still_explains_the_certificate_failure() {
     }
 }
 
+/// The ordinary report commands share the foreground logging variable with a
+/// foreground gateway, so they must not repoint the recorded gateway log at
+/// the reporting log. Pinned through the real entry points: start a gateway,
+/// stop it, run the report commands, then check that `doctor` still reads the
+/// gateway's own log and still finds the certificate event in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn report_commands_do_not_repoint_the_recorded_gateway_log() {
+    let upstream = spawn_untrusted_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(
+        root,
+        &config(format!("https://{upstream}"), Some(GATEWAY_KEY.to_owned())),
+    );
+    let custom_log = root.join("logs").join("foreground gateway.log");
+    std::fs::create_dir_all(custom_log.parent().unwrap()).unwrap();
+    let _daemon = Daemon(root);
+
+    let started = daemon_control(
+        root,
+        None,
+        None,
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            custom_log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "service start failed: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    let model = format!("{MODEL_ID}-{PROVIDER_ID}");
+    let response = reqwest::Client::new()
+        .post(format!("http://{bind}/v1/chat/completions"))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    wait_for_log(&custom_log, "upstream TLS certificate is not trusted").await;
+
+    let stopped = daemon_control(
+        root,
+        None,
+        None,
+        &["--no-tui", "stop", "--allow-codex-disconnect"],
+    )
+    .await;
+    assert!(stopped.status.success(), "stop failed");
+
+    // The report hook and replay paths log to their own file. Neither may
+    // overwrite the record that says where the gateway logged. Both run
+    // through the real CLI entry points.
+    run_report_hook(
+        root,
+        "post-tool-use",
+        &json!({
+            "session_id": "session-one",
+            "tool_name": "Read",
+            "tool_input": {"file_path": root.join("README.md")},
+            "cwd": root,
+        }),
+    );
+    let replay = daemon_control(root, None, None, &["--no-tui", "report-replay"]).await;
+    assert!(
+        replay.status.success(),
+        "report-replay failed: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+
+    let record = std::fs::read_to_string(root.join("gateway-log.json"))
+        .unwrap_or_else(|error| format!("<no gateway-log.json: {error}>"));
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let log = check(&report, "gateway_log");
+    assert_eq!(
+        log["detail"].as_str().and_then(|detail| {
+            std::fs::canonicalize(detail)
+                .ok()?
+                .to_str()
+                .map(str::to_owned)
+        }),
+        std::fs::canonicalize(&custom_log)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned)),
+        "the report commands must not repoint the gateway log; gateway-log.json = {record}; \
+         report = {report}"
+    );
+    assert!(
+        !log["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("report-hook")),
+        "doctor must not read the reporting log: {report}"
+    );
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "error",
+        "{report}"
+    );
+}
+
 fn config(base_url: String, gateway_api_key: Option<String>) -> StoredGatewayConfig {
     let mut provider = ProviderPreset::Custom.create(PROVIDER_ID, "upstream-key");
     provider.base_url = base_url;
@@ -414,6 +544,30 @@ fn config(base_url: String, gateway_api_key: Option<String>) -> StoredGatewayCon
         providers: vec![provider],
         ..StoredGatewayConfig::default()
     }
+}
+
+/// Runs the real report hook entry point with a JSON body on stdin, the way
+/// a coding client's hook invokes it.
+fn run_report_hook(root: &Path, event: &str, body: &Value) {
+    let mut command = common::cli(root);
+    command
+        .args(["--no-tui", "report-hook", "--event", event])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn report hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(body.to_string().as_bytes())
+        .expect("write hook body");
+    let output = child.wait_with_output().expect("wait for report hook");
+    assert!(
+        output.status.success(),
+        "{event} hook failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn save_config(root: &Path, config: &StoredGatewayConfig) {
