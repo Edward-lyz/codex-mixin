@@ -536,6 +536,74 @@ async fn chat_endpoint_returns_json_or_sse_and_real_usage() {
 }
 
 #[tokio::test]
+async fn chat_and_gemini_stream_responses_with_data_only_events() {
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            // Some Responses providers use the default SSE event name.
+            ([(header::CONTENT_TYPE, "text/event-stream")], concat!(
+                "data: ", r#"{"type":"response.output_text.delta","item_id":"answer","delta":"hello"}"#, "\r\n\r\n",
+                "event: message\ndata: ", r#"{"type":"response.output_text.delta","item_id":"answer","delta":" world"}"#, "\n\n",
+                "data: ", r#"{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#, "\n\n"
+            ))
+        }),
+    )).await;
+    let mut config = test_config(upstream);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    for (path, request, text_path, finish_path, usage_path, stop) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":"DeepSeek-V4-Flash-custom","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}),
+            "/choices/0/delta/content",
+            "/choices/0/finish_reason",
+            "/usage/total_tokens",
+            "stop",
+        ),
+        (
+            "/v1beta/models/DeepSeek-V4-Flash-custom:streamGenerateContent?alt=sse",
+            json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+            "/candidates/0/content/parts/0/text",
+            "/candidates/0/finishReason",
+            "/usageMetadata/totalTokenCount",
+            "STOP",
+        ),
+    ] {
+        let response = client
+            .post(format!("{gateway}{path}"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut bytes = response.bytes().await.unwrap().to_vec();
+        let events: Vec<Value> = drain_events(&mut bytes)
+            .into_iter()
+            .filter(|event| event.data != "[DONE]")
+            .map(|event| serde_json::from_str(&event.data).unwrap())
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|item| item.pointer(text_path)?.as_str())
+            .collect();
+        assert_eq!(text, "hello world", "{path}: {events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|item| item.pointer(finish_path).and_then(Value::as_str) == Some(stop))
+                .count(),
+            1
+        );
+        assert_eq!(events.last().unwrap().pointer(usage_path), Some(&json!(5)));
+        assert!(events.iter().all(|item| item.get("error").is_none()));
+    }
+}
+
+#[tokio::test]
 async fn chat_endpoint_maps_real_function_calls() {
     let (upstream, _) = spawn_mock_upstream(MockMode::Tool).await;
     let gateway = spawn_gateway(upstream).await;

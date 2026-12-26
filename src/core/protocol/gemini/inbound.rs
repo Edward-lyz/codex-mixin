@@ -616,7 +616,10 @@ pub(crate) fn to_gemini_stream(upstream: ResponseStream, model: String) -> Respo
             for event in decoder.push(&bytes) {
                 if event.data == "[DONE]" { continue; }
                 let payload: Value = match serde_json::from_str(&event.data) { Ok(payload) => payload, Err(_) => { yield Ok(stream_error()); return; } };
-                let kind = event.event.as_deref().or_else(|| payload["type"].as_str()).unwrap_or("");
+                // The SSE default name carries no Responses event type.
+                let kind = event.event.as_deref()
+                    .filter(|name| !matches!(*name, "" | "message"))
+                    .or_else(|| payload["type"].as_str()).unwrap_or("");
                 match kind {
                     "response.output_text.delta" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                         let Some(text) = payload["delta"].as_str() else { yield Ok(stream_error()); return; };
