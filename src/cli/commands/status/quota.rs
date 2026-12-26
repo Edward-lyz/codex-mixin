@@ -152,7 +152,7 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                     provider_results.extend(
                         fetch_opencode_go_quota_results(
                             &client,
-                            provider.definition(),
+                            provider,
                             OPENCODE_GO_DASHBOARD_BASE,
                         )
                         .await,
@@ -249,7 +249,14 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
             let limit = &result["limit"];
             let remaining = &result["remaining"];
             let currency = result["currency"].as_str().unwrap_or("");
-            if !used.is_null() && !limit.is_null() {
+            if result["unit"] == "percent" && used.is_number() && remaining.is_number() {
+                let reset = result["reset_at"]
+                    .as_str()
+                    .filter(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).is_ok())
+                    .map(|timestamp| format!(", resets {timestamp}"))
+                    .unwrap_or_default();
+                println!("{provider_label}: used {used}%, remaining {remaining}%{reset}");
+            } else if !used.is_null() && !limit.is_null() {
                 println!(
                     "{provider_label}: used {used} / {limit} {currency}, remaining {remaining}"
                 );

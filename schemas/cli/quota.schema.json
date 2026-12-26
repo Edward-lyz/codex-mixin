@@ -16,7 +16,10 @@
         "type": "string"
       },
       "error": {
-        "type": "null"
+        "type": [
+          "null",
+          "string"
+        ]
       },
       "label": {
         "type": "string"

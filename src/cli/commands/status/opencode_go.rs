@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use codex_mixin::provider::ProviderDefinition;
+use codex_mixin::provider::{ProviderDefinition, ProviderRuntime, fetch_opencode_go_quota};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use regex::Regex;
 
@@ -29,20 +29,27 @@ pub(crate) struct OpenCodeGoBilling {
 
 pub(crate) async fn fetch_opencode_go_quota_results(
     client: &reqwest::Client,
-    provider: &ProviderDefinition,
+    runtime: &ProviderRuntime,
     dashboard_base: &str,
 ) -> Vec<serde_json::Value> {
+    let provider = runtime.definition();
+    // Keep the explicitly configured dashboard and its separate wallet row.
+    // A key-only setup never needs a browser session.
     let Some(workspace_id) = provider
         .quota_workspace_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        return vec![opencode_go_error_result(
-            provider,
-            provider.display_name.clone(),
-            "quota endpoint is not configured".to_owned(),
-        )];
+        return fetch_opencode_go_quota(runtime)
+            .await
+            .unwrap_or_else(|error| {
+                vec![opencode_go_error_result(
+                    provider,
+                    provider.display_name.clone(),
+                    error.to_string(),
+                )]
+            });
     };
     let Some(auth_cookie) = provider
         .quota_auth_cookie

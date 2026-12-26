@@ -208,12 +208,14 @@ codex-mixin config relocate /path/to/mixin
 | Gemini CLI | `gemini-cli` | Google OAuth |
 | GitHub Copilot | `copilot` | GitHub 设备码 |
 | [Kiro](docs/kiro.md) | `kiro` | 本机 Kiro 或 `kiro-cli` 登录 |
-| OpenCode Go | `opencode-go` | API Key |
+| OpenCode Go | `opencode-go` | API Key，支持直接查询套餐额度 |
 | Baidu OneAPI | `baidu-oneapi` | API Key 或 DUCX 登录 |
 | OpenRouter | `openrouter` | API Key |
 | DeepSeek | `deepseek` | API Key |
 | Amazon Bedrock | `aws-bedrock` | Bedrock API Key 或 AWS SigV4 |
 | 自定义兼容端点 | `custom` | 自定义请求头和密钥，按上游选择协议 |
+
+仅配置 OpenCode Go 密钥时，运行 `codex-mixin --no-tui quota --provider <服务商ID>` 即可查看 5 小时、周和月额度及已知重置时间。已配置工作区 ID 与 Cookie 的实例继续读取网页账单。
 
 </details>
 

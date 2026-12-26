@@ -208,12 +208,14 @@ The gateway translates requests and streaming responses between OpenAI Responses
 | Gemini CLI | `gemini-cli` | Google OAuth |
 | GitHub Copilot | `copilot` | GitHub device code |
 | [Kiro](docs/kiro.md) | `kiro` | Local Kiro or `kiro-cli` login |
-| OpenCode Go | `opencode-go` | API key |
+| OpenCode Go | `opencode-go` | API key, including plan usage |
 | Baidu OneAPI | `baidu-oneapi` | API key or DUCX login |
 | OpenRouter | `openrouter` | API key |
 | DeepSeek | `deepseek` | API key |
 | Amazon Bedrock | `aws-bedrock` | Bedrock API key or AWS SigV4 |
 | Custom endpoint | `custom` | Custom headers and key; choose the upstream protocol |
+
+With just an OpenCode Go API key, run `codex-mixin --no-tui quota --provider <provider-id>` to see five-hour, weekly and monthly usage and known reset times. Providers with a saved workspace ID and cookie continue to use the billing dashboard.
 
 </details>
 
