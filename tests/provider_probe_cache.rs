@@ -194,3 +194,162 @@ async fn check_repeated_refresh(case: &str) {
         assert!(cache["providers"][id]["models"][MODEL_ID].is_object());
     }
 }
+
+// New API refusals can be HTTP 200 as well as 401 (yetone/magpie c9e47f04).
+// A relay may also echo request data or include default counters on failure.
+#[tokio::test]
+async fn refused_quota_replies_never_supply_balances_or_echo_response_bodies() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.json");
+    let metadata = root.path().join("models.json");
+    std::fs::write(&metadata, "{}").unwrap();
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data": [{"id": MODEL_ID}]})) }),
+        )
+        .route(
+            "/api/usage/token/",
+            get(|| async {
+                Json(json!({
+                    "success": false, "message": "New-Api-User missing synthetic-echo",
+                    "data": {"used": 0, "limit": 0}
+                }))
+            }),
+        )
+        .route(
+            "/api/user/self",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "success": false, "message": "New-Api-User mismatch synthetic-echo"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/proxy",
+            get(|| async { (StatusCode::BAD_GATEWAY, "synthetic-echo") }),
+        )
+        .route(
+            "/v1/usage",
+            get(|| async {
+                Json(json!({"success": true, "used": 2, "limit": 10, "currency": "USD"}))
+            }),
+        )
+        .route(
+            "/v1/dashboard/billing/usage",
+            get(|| async { Json(json!({"total_usage": 375})) }),
+        )
+        .route(
+            "/v1/dashboard/billing/subscription",
+            get(|| async { Json(json!({"success": false, "hard_limit_usd": 99, "limit": 99})) }),
+        )
+        .route(
+            "/api/status",
+            get(|| async {
+                Json(json!({"success": false, "data": {
+                    "display_in_currency": true, "quota_per_unit": 1000, "quota_display_type": "USD"
+                }}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let interrupted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = interrupted.local_addr().unwrap();
+    let close = tokio::spawn(async move {
+        let _ = interrupted.accept().await;
+    });
+    let mut providers: Vec<_> = [
+        ("discoverable", None),
+        ("refused", Some("/api/usage/token/")),
+        ("unauthorized", Some("/api/user/self")),
+        ("proxy", Some("/proxy")),
+        ("billing", Some("/v1/dashboard/billing/usage")),
+    ]
+    .into_iter()
+    .map(|(id, path)| {
+        let mut provider = ProviderPreset::Custom.create(id, "local-test-key");
+        provider.base_url = base.clone();
+        provider.quota_url = path.map(|path| format!("{base}{path}"));
+        provider
+    })
+    .collect();
+    let mut disconnected = ProviderPreset::Custom.create("interrupted", "local-test-key");
+    disconnected.base_url = format!("http://{address}");
+    disconnected.quota_url = Some(format!("http://{address}/quota?username=synthetic-echo"));
+    providers.push(disconnected);
+    save_stored_config_to_path(
+        &config,
+        &StoredGatewayConfig {
+            providers,
+            ..StoredGatewayConfig::default()
+        },
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = common::tokio_cli(root.path());
+        cmd.env("PATH", "")
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .arg("--no-tui");
+        cmd
+    };
+    let discovered = command()
+        .args(["providers", "discover", "discoverable"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        discovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discovered.stderr)
+    );
+    let saved = codex_mixin::config::load_stored_config_from_path(&config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.providers[0].quota_url,
+        Some(format!("{base}/v1/usage"))
+    );
+    let output = command().args(["quota", "--json"]).output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for bytes in [
+        &output.stdout,
+        &output.stderr,
+        &discovered.stdout,
+        &discovered.stderr,
+    ] {
+        assert!(!String::from_utf8_lossy(bytes).contains("synthetic-echo"));
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |id: &str| rows.iter().find(|row| row["provider_id"] == id).unwrap();
+    assert_eq!(row("discoverable")["remaining"], 8.0);
+    for (id, hint) in [
+        ("refused", "New-Api-User"),
+        ("unauthorized", "401"),
+        ("proxy", "502"),
+    ] {
+        let failed = row(id);
+        assert!(failed["error"].as_str().unwrap().contains(hint), "{failed}");
+        assert!(failed["value"].is_null() && failed["remaining"].is_null());
+        assert!(failed["raw"].is_null());
+    }
+    assert!(
+        row("unauthorized")["error"]
+            .as_str()
+            .unwrap()
+            .contains("New-Api-User")
+    );
+    let billing = row("billing");
+    assert_eq!(billing["used"], 3.75);
+    assert!(billing["limit"].is_null() && billing["currency"].is_null());
+    assert!(row("interrupted")["error"].is_string());
+    close.abort();
+    server.abort();
+}

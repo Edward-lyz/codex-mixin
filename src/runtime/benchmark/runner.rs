@@ -59,15 +59,8 @@ pub(super) async fn fetch_used_quota(
     let quota_url = provider
         .quota_url()
         .context("quota endpoint is not configured")?;
-    let (summary, payload) =
+    let (summary, _) =
         crate::provider::fetch_provider_quota_usage(provider, &quota_url, None).await?;
-    if payload.get("success").and_then(Value::as_bool) == Some(false) {
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("quota endpoint reported failure");
-        anyhow::bail!("quota endpoint failed: {message}");
-    }
     let currency = if summary.raw_unit {
         None
     } else {
