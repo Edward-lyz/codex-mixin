@@ -4,29 +4,154 @@ use serde_json::Value;
 
 mod common;
 
-fn list_agents(root: &std::path::Path) -> Value {
-    let result = common::cli(root)
+#[test]
+fn npm_versions_use_only_the_selected_launcher() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const CHILD: &str = "CODEX_MIXIN_TEST_NPM_LAUNCHERS";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        inspect_npm_launchers(&root);
+        std::fs::write(root.join("checked"), b"ok").unwrap();
+        return;
+    }
+
+    // A full inventory also looks in system folders outside PATH. Exercise
+    // only the fixture agents through the same public discovery entry point,
+    // in a child with a private PATH and home.
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    common::isolate(&mut command, root);
+    let output = command
+        .args([
+            "--exact",
+            "npm_versions_use_only_the_selected_launcher",
+            "--nocapture",
+        ])
+        .current_dir(root)
+        .env(CHILD, root)
         .env("PATH", root.join("bin with spaces"))
         .env("PROBE_LOG", root.join("probe.log"))
         .env_remove("CLINE_NO_AUTO_UPDATE")
-        .args(["--no-tui", "agent", "list", "--json"])
         .output()
         .unwrap();
     assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        output.status.success() && root.join("checked").is_file(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&result.stdout).unwrap()
 }
 
-fn agent<'a>(listing: &'a Value, id: &str) -> &'a Value {
-    listing["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == id)
-        .unwrap()
+fn inspect_npm_launchers(root: &std::path::Path) {
+    use codex_mixin::application::agent_versions::discover_agent;
+    use serde_json::json;
+    use std::fs;
+
+    let bin = root.join("bin with spaces");
+    let manifest = |package: &str, name: &str, entry: Value| {
+        let directory = bin.join("node_modules").join(package);
+        fs::create_dir_all(directory.join("dist")).unwrap();
+        fs::write(directory.join("dist/main.js"), "// synthetic entry").unwrap();
+        fs::write(
+            directory.join("package.json"),
+            json!({"name":name,"version":"3.4.5-beta.3","bin":entry}).to_string(),
+        )
+        .unwrap();
+    };
+    for (id, package, entry) in [
+        ("cline", "cline", json!("./dist/main.js")),
+        (
+            "gemini",
+            "@google/gemini-cli",
+            json!({"gemini":"dist/main.js"}),
+        ),
+    ] {
+        manifest(package, package, entry);
+        #[cfg(unix)]
+        let launcher = {
+            let path = bin.join(id);
+            write_script(
+                &path,
+                &format!(
+                    "echo started >>\"$PROBE_LOG\"\nexec node \"$basedir/node_modules/{package}/dist/main.js\" \"$@\""
+                ),
+            );
+            path
+        };
+        #[cfg(windows)]
+        let launcher = {
+            let path = bin.join(format!("{id}.cmd"));
+            fs::write(
+                &path,
+                format!(
+                    "@echo started >>\"%PROBE_LOG%\"\r\nnode \"%~dp0node_modules\\{package}\\dist\\main.js\" %*\r\n"
+                ),
+            )
+            .unwrap();
+            path
+        };
+        assert_eq!(
+            codex_mixin::platform::agent_cli::find_command(id).as_ref(),
+            Some(&launcher)
+        );
+        let info = discover_agent(id).unwrap();
+        assert_eq!(info.path.as_deref(), launcher.to_str());
+        assert_eq!(info.version.as_deref(), Some("3.4.5-beta.3"), "{info:?}");
+        assert!(info.latest.is_none());
+        assert!(!info.update);
+    }
+    assert!(!root.join("probe.log").exists());
+
+    #[cfg(unix)]
+    {
+        // The package's short name is gemini-cli, so its string bin does
+        // not declare a command named gemini. A comment cannot launch Cline.
+        manifest(
+            "@google/gemini-cli",
+            "@google/gemini-cli",
+            json!("dist/main.js"),
+        );
+        write_script(
+            &bin.join("gemini"),
+            r#"[ -z "$CLINE_NO_AUTO_UPDATE" ] || exit 43
+if [ "$1" = "--version" ]; then echo 'Gemini 2.3.4'; exit 0; fi
+exec node "$basedir/node_modules/@google/gemini-cli/dist/main.js" "$@""#,
+        );
+        write_script(
+            &bin.join("cline"),
+            r#"# exec node "$basedir/node_modules/cline/dist/main.js" "$@"
+old="$basedir/node_modules/cline/dist/main.js"
+echo 'exec node "$basedir/node_modules/cline/dist/main.js" "$@"' >&2
+if [ "$1" = "--version" ]; then
+    [ "$CLINE_NO_AUTO_UPDATE" = 1 ] || exit 42
+    echo 'Cline 1.2.3' >&2
+    exit 0
+fi
+exec node "$basedir/node_modules/cline/dist/replacement.js" "$@""#,
+        );
+        assert_eq!(
+            discover_agent("cline").unwrap().version.as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            discover_agent("gemini").unwrap().version.as_deref(),
+            Some("2.3.4")
+        );
+
+        manifest("cline", "unrelated", json!("dist/main.js"));
+        write_script(
+            &bin.join("cline"),
+            r#"if [ "$1" = "--version" ]; then echo 'Cline 4.5.6'; exit 0; fi
+exec node "$basedir/node_modules/cline/dist/main.js" "$@""#,
+        );
+        assert_eq!(
+            discover_agent("cline").unwrap().version.as_deref(),
+            Some("4.5.6")
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -35,96 +160,6 @@ fn write_script(path: &std::path::Path, body: &str) {
 
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-#[test]
-fn npm_launchers_report_their_own_package_versions_without_starting_agents() {
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let bin = root.join("bin with spaces");
-    let agents = [
-        ("cline", "cline", "3.4.5"),
-        ("gemini", "@google/gemini-cli", "0.2.1-beta.3"),
-    ];
-    for (id, package, version) in agents {
-        let package_dir = bin.join("node_modules").join(package);
-        fs::create_dir_all(package_dir.join("dist")).unwrap();
-        fs::write(package_dir.join("dist/main.js"), "// synthetic entry").unwrap();
-        fs::write(
-            package_dir.join("package.json"),
-            serde_json::json!({
-                "name": package, "version": version, "bin": {(id): "dist/main.js"}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        write_script(
-            &bin.join(id),
-            &format!(
-                "echo started >>\"$PROBE_LOG\"\nexec node \"$basedir/node_modules/{package}/dist/main.js\" \"$@\""
-            ),
-        );
-        #[cfg(windows)]
-        fs::write(
-            bin.join(format!("{id}.cmd")),
-            format!(
-                "@echo started >>\"%PROBE_LOG%\"\r\nnode \"%~dp0node_modules\\{package}\\dist\\main.js\" %*\r\n"
-            ),
-        )
-        .unwrap();
-    }
-    let listing = list_agents(root);
-    assert!(!root.join("probe.log").exists());
-    for (id, _, version) in agents {
-        let row = agent(&listing, id);
-        assert_eq!(row["detected"], true, "{row}");
-        #[cfg(unix)]
-        let launcher = bin.join(id);
-        #[cfg(windows)]
-        let launcher = bin.join(format!("{id}.cmd"));
-        assert_eq!(row["cli"]["path"], launcher.to_str().unwrap());
-        assert_eq!(row["cli"]["version"], version, "{row}");
-        assert!(row["cli"]["latest"].is_null());
-        assert_eq!(row["cli"]["update"], false);
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_cline_probe_disables_auto_update_and_ignores_unrelated_metadata() {
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let bin = root.join("bin with spaces");
-    let package = bin.join("node_modules/cline");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("index.js"), "// unrelated entry").unwrap();
-    fs::write(
-        package.join("package.json"),
-        r#"{"name":"unrelated","bin":"index.js","version":"9.9.9"}"#,
-    )
-    .unwrap();
-    let launcher = bin.join("cline");
-    write_script(
-        &launcher,
-        r#"target="$basedir/node_modules/cline/index.js"
-[ "$1" = "--version" ] && [ "$CLINE_NO_AUTO_UPDATE" = 1 ] || exit 42
-echo 'Cline 1.2.3' >&2"#,
-    );
-    write_script(
-        &bin.join("kimi"),
-        r#"[ -z "$CLINE_NO_AUTO_UPDATE" ] || exit 43
-echo 'Kimi 2.3.4'"#,
-    );
-    let listing = list_agents(root);
-    let row = agent(&listing, "cline");
-    assert_eq!(row["cli"]["path"], launcher.to_str().unwrap());
-    assert_eq!(row["cli"]["version"], "1.2.3", "{row}");
-    assert_eq!(agent(&listing, "kimi")["cli"]["version"], "2.3.4");
 }
 
 #[test]
