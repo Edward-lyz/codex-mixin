@@ -5,20 +5,47 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use codex_mixin::config::GatewayConfig;
 
-use crate::cli::commands::service::start;
 use crate::cli::runtime::{
-    DaemonMetadata, RuntimeMetadata, config_fingerprint, default_log_file_path,
-    delete_daemon_metadata, delete_runtime_metadata, load_daemon_metadata, load_runtime_metadata,
-    pid_is_running, replacement_bind_for_outdated_runtime, save_daemon_metadata, send_signal,
+    DaemonMetadata, RuntimeMetadata, clean_stale_gateway_metadata, default_log_file_path,
+    load_daemon_metadata, load_runtime_metadata, pid_is_running,
+    replacement_bind_for_outdated_runtime, send_signal,
 };
 
+// A service manager also uses "start --log-file". Only a child launched by
+// this supervisor owns a daemon record.
+pub(super) const DAEMON_CHILD_ENV: &str = "CODEX_MIXIN_INTERNAL_DAEMON_CHILD";
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GRACEFUL_STOP_ATTEMPTS: usize = 50;
 const FORCED_STOP_ATTEMPTS: usize = 10;
+
+fn live_records() -> anyhow::Result<(Option<DaemonMetadata>, Option<RuntimeMetadata>)> {
+    let mut daemon = load_daemon_metadata()?;
+    let mut runtime = load_runtime_metadata()?;
+    if let Some(record) = &daemon
+        && !pid_is_running(record.pid)?
+    {
+        daemon = None;
+    }
+    if let Some(record) = &runtime
+        && !pid_is_running(record.pid)?
+    {
+        runtime = None;
+    }
+    if let (Some(daemon), Some(runtime)) = (&daemon, &runtime)
+        && daemon.pid != runtime.pid
+    {
+        anyhow::bail!(
+            "conflicting live gateway metadata: daemon pid {}, runtime pid {}",
+            daemon.pid,
+            runtime.pid
+        );
+    }
+    Ok((daemon, runtime))
+}
 
 pub(crate) fn start_daemon(
     bind: Option<SocketAddr>,
@@ -26,106 +53,59 @@ pub(crate) fn start_daemon(
     config: &GatewayConfig,
     quiet: bool,
 ) -> anyhow::Result<()> {
-    let daemon = load_daemon_metadata()?;
-    let runtime = load_runtime_metadata()?;
-    let daemon_running = daemon
-        .as_ref()
-        .map(|metadata| pid_is_running(metadata.pid))
-        .transpose()?
-        .unwrap_or(false);
-    let runtime_running = runtime
-        .as_ref()
-        .map(|metadata| pid_is_running(metadata.pid))
-        .transpose()?
-        .unwrap_or(false);
-    if daemon_running
-        && runtime_running
-        && daemon.as_ref().map(|metadata| metadata.pid)
-            != runtime.as_ref().map(|metadata| metadata.pid)
-    {
-        anyhow::bail!(
-            "conflicting live gateway metadata: daemon pid {}, runtime pid {}",
-            daemon.as_ref().expect("live daemon metadata").pid,
-            runtime.as_ref().expect("live runtime metadata").pid
-        );
-    }
+    let (daemon, runtime) = live_records()?;
     let requested_log_file = log_file.clone().unwrap_or_else(default_log_file_path);
-    if runtime_running {
-        let runtime = runtime.as_ref().expect("live runtime metadata");
-        if let Some(existing_bind) =
-            replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION"))
-        {
+    if let Some(runtime) = &runtime {
+        let requested_bind = bind.unwrap_or(config.bind);
+        let outdated = replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION"));
+        let log_changed = match &daemon {
+            Some(daemon) => requested_log_file != daemon.log_file,
+            None => log_file.is_some(),
+        };
+        let kind = if daemon.is_some() {
+            "daemon"
+        } else {
+            "foreground"
+        };
+        if outdated.is_none() && runtime.bind == requested_bind && !log_changed {
             if !quiet {
+                println!(
+                    "gateway {kind} already running: pid {}, bind {}",
+                    runtime.pid, runtime.bind
+                );
+            }
+            return Ok(());
+        }
+        if !quiet {
+            if let Some(existing_bind) = outdated {
                 println!(
                     "replacing gateway version {} with {} on {}",
                     runtime.version.as_deref().unwrap_or("unknown"),
                     env!("CARGO_PKG_VERSION"),
                     existing_bind
                 );
-            }
-            stop_with_output(false, quiet)?;
-        } else if let Some(daemon) = &daemon {
-            let requested_bind = bind.unwrap_or(config.bind);
-            if running_daemon_needs_replacement(
-                runtime,
-                daemon,
-                requested_bind,
-                &requested_log_file,
-            ) {
-                if !quiet {
-                    println!(
-                        "restarting gateway to apply current configuration on {}",
-                        runtime.bind
-                    );
-                }
-                stop_with_output(false, quiet)?;
             } else {
-                if !quiet {
-                    println!(
-                        "gateway daemon already running: pid {}, bind {}",
-                        runtime.pid, runtime.bind
-                    );
-                }
-                return Ok(());
-            }
-        } else {
-            let requested_bind = bind.unwrap_or(config.bind);
-            let needs_replacement =
-                replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION")).is_some()
-                    || runtime.bind != requested_bind
-                    || log_file.is_some();
-            if needs_replacement {
-                if !quiet {
-                    println!(
-                        "restarting gateway to apply current configuration on {}",
-                        runtime.bind
-                    );
-                }
-                stop_with_output(false, quiet)?;
-            } else {
-                if !quiet {
-                    println!(
-                        "gateway already running: pid {}, bind {}",
-                        runtime.pid, runtime.bind
-                    );
-                }
-                return Ok(());
+                println!(
+                    "restarting gateway to apply current configuration on {}",
+                    runtime.bind
+                );
             }
         }
-    } else if daemon_running {
-        let daemon = daemon.as_ref().expect("live daemon metadata");
+        // Stop the PID we evaluated, never a successor from a second snapshot.
+        stop_recorded(runtime.pid, kind, false, quiet)?;
+    } else if let Some(daemon) = daemon {
         if !quiet {
             println!(
                 "replacing gateway with missing runtime metadata on {}",
                 daemon.bind
             );
         }
-        stop_with_output(false, quiet)?;
+        stop_recorded(daemon.pid, "daemon", false, quiet)?;
     }
-    delete_daemon_metadata()?;
-    // Only the child holding the runtime lock may discard stale metadata.
-    // A concurrent foreground start may already have published its endpoint.
-    let log_file = log_file.unwrap_or_else(default_log_file_path);
+    spawn_daemon(bind, requested_log_file, quiet)
+}
+
+fn spawn_daemon(bind: Option<SocketAddr>, log_file: PathBuf, quiet: bool) -> anyhow::Result<()> {
     if let Some(parent) = log_file.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -134,7 +114,11 @@ pub(crate) fn start_daemon(
         .append(true)
         .open(&log_file)?;
     let mut command = ProcessCommand::new(std::env::current_exe()?);
-    command.arg("start").arg("--log-file").arg(&log_file);
+    command
+        .arg("start")
+        .arg("--log-file")
+        .arg(&log_file)
+        .env(DAEMON_CHILD_ENV, "1");
     // A saved/runtime endpoint is not an explicit CLI override. Let the child
     // retain automatic allocation, persistence, and managed-client updates.
     if let Some(bind) = bind {
@@ -169,14 +153,6 @@ pub(crate) fn start_daemon(
             log_file.display()
         )
     })?;
-    let config_fingerprint = config_fingerprint()?;
-    save_daemon_metadata(&DaemonMetadata {
-        pid,
-        bind,
-        log_file: log_file.clone(),
-        started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        config_fingerprint,
-    })?;
     if !quiet {
         println!("gateway daemon started in background; terminal can be closed safely");
         println!("pid: {pid}");
@@ -186,72 +162,35 @@ pub(crate) fn start_daemon(
     Ok(())
 }
 
-pub(crate) fn running_daemon_needs_replacement(
-    runtime: &RuntimeMetadata,
-    daemon: &DaemonMetadata,
-    requested_bind: SocketAddr,
-    requested_log_file: &Path,
-) -> bool {
-    replacement_bind_for_outdated_runtime(runtime, env!("CARGO_PKG_VERSION")).is_some()
-        || requested_bind != runtime.bind
-        || requested_log_file != daemon.log_file
-}
-
 pub(crate) fn stop(force: bool) -> anyhow::Result<()> {
     stop_with_output(force, false)
 }
 
 pub(super) fn stop_with_output(force: bool, quiet: bool) -> anyhow::Result<()> {
-    let daemon = load_daemon_metadata()?;
-    let runtime = load_runtime_metadata()?;
-    let daemon_running = daemon
-        .as_ref()
-        .map(|metadata| pid_is_running(metadata.pid))
-        .transpose()?
-        .unwrap_or(false);
-    let runtime_running = runtime
-        .as_ref()
-        .map(|metadata| pid_is_running(metadata.pid))
-        .transpose()?
-        .unwrap_or(false);
-    if daemon_running
-        && runtime_running
-        && daemon.as_ref().map(|metadata| metadata.pid)
-            != runtime.as_ref().map(|metadata| metadata.pid)
-    {
-        anyhow::bail!(
-            "conflicting live gateway metadata: daemon pid {}, runtime pid {}",
-            daemon.as_ref().expect("live daemon metadata").pid,
-            runtime.as_ref().expect("live runtime metadata").pid
-        );
+    let (daemon, runtime) = live_records()?;
+    if let Some(daemon) = daemon {
+        return stop_recorded(daemon.pid, "daemon", force, quiet);
     }
-    let (pid, process_kind) = if daemon_running {
-        (daemon.as_ref().expect("live daemon metadata").pid, "daemon")
-    } else if runtime_running {
-        (
-            runtime.as_ref().expect("live runtime metadata").pid,
-            "foreground",
-        )
-    } else {
-        let stale_pid = daemon
-            .as_ref()
-            .map(|metadata| metadata.pid)
-            .or_else(|| runtime.as_ref().map(|metadata| metadata.pid));
-        delete_daemon_metadata()?;
-        delete_runtime_metadata()?;
-        if !quiet {
-            if let Some(pid) = stale_pid {
-                println!("removed stale gateway metadata for pid {pid}");
-            } else {
-                println!("gateway is not recorded");
-            }
+    if let Some(runtime) = runtime {
+        return stop_recorded(runtime.pid, "foreground", force, quiet);
+    }
+    let removed = clean_stale_gateway_metadata(None)?;
+    if !quiet {
+        if removed.is_empty() {
+            println!("gateway is not recorded");
+        } else {
+            println!("removed stale gateway metadata: {}", removed.join(", "));
         }
-        return Ok(());
-    };
+    }
+    Ok(())
+}
+
+fn stop_recorded(pid: u32, process_kind: &str, force: bool, quiet: bool) -> anyhow::Result<()> {
     let graceful_attempts = if force { 0 } else { GRACEFUL_STOP_ATTEMPTS };
     let killed = terminate_process(pid, process_kind, quiet, graceful_attempts)?;
-    delete_daemon_metadata()?;
-    delete_runtime_metadata()?;
+    // Recheck stale records only after the old listener has released its
+    // locks. A new owner can already be serving at this point.
+    clean_stale_gateway_metadata(Some(pid))?;
     if !quiet {
         let outcome = if killed { "killed" } else { "stopped" };
         println!("gateway {process_kind} {outcome}: pid {pid}");
@@ -300,15 +239,13 @@ pub(crate) async fn restart(
     log_file: Option<PathBuf>,
     quiet: bool,
 ) -> anyhow::Result<()> {
-    stop_with_output(false, quiet)?;
-    if quiet {
-        let mut config = GatewayConfig::from_stored_config()?;
-        if let Some(bind) = bind {
-            config.bind = bind;
-        }
-        return start_daemon(bind, log_file, &config, true);
-    }
-    start(bind, true, log_file).await
+    super::blocking(move || {
+        stop_with_output(false, quiet)?;
+        // The stop may overlap another start. Let the new child compete for
+        // ownership without treating the winner as another replacement target.
+        spawn_daemon(bind, log_file.unwrap_or_else(default_log_file_path), quiet)
+    })
+    .await
 }
 
 pub(crate) fn logs(lines: usize, follow: bool) -> anyhow::Result<()> {

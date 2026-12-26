@@ -33,15 +33,15 @@ pub(super) struct RuntimeMetadata {
 
 pub(super) struct RuntimeMetadataGuard {
     pid: u32,
-    _lock: fs::File,
+    _locks: Vec<fs::File>,
 }
 
-impl RuntimeMetadataGuard {
-    /// Reserve this instance before binding or publishing a port. The metadata
-    /// itself is atomically replaced on reload, so lock a stable sibling and
-    /// keep it open through the final metadata cleanup.
-    pub(super) fn acquire() -> anyhow::Result<Self> {
-        let path = runtime_metadata_path().with_added_extension("lock");
+// Both records are atomically replaced and their paths can be overridden
+// independently. Never remove the stable siblings or wait for a live owner.
+fn try_lock_records() -> anyhow::Result<Option<Vec<fs::File>>> {
+    let mut locks = Vec::new();
+    for record in [runtime_metadata_path(), daemon_metadata_path()] {
+        let path = record.with_added_extension("lock");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -51,51 +51,119 @@ impl RuntimeMetadataGuard {
             .read(true)
             .write(true)
             .open(&path)
-            .with_context(|| format!("open gateway runtime lock {}", path.display()))?;
-        let acquired = match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => true,
+            .with_context(|| format!("open gateway metadata lock {}", path.display()))?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => locks.push(lock),
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                false
+                return Ok(None);
             }
-            Err(error) => return Err(error).context("lock gateway runtime"),
-        };
-        // Older gateways only publish a PID. Preserve their ownership and
-        // report the live endpoint whenever it is already available.
-        let previous = load_runtime_metadata()?;
-        if let Some(runtime) = &previous
-            && pid_is_running(runtime.pid)?
+            Err(error) => return Err(error).context("lock gateway metadata"),
+        }
+    }
+    Ok(Some(locks))
+}
+
+impl RuntimeMetadataGuard {
+    pub(super) fn acquire() -> anyhow::Result<Self> {
+        let locks = try_lock_records()?;
+        // An older process may hold no locks and have only one record left.
+        let runtime = load_runtime_metadata()?;
+        let daemon = load_daemon_metadata()?;
+        for (pid, bind) in [
+            runtime.as_ref().map(|record| (record.pid, record.bind)),
+            daemon.as_ref().map(|record| (record.pid, record.bind)),
+        ]
+        .into_iter()
+        .flatten()
         {
-            anyhow::bail!(
-                "gateway already running: pid {}, bind {}",
-                runtime.pid,
-                runtime.bind
+            anyhow::ensure!(
+                !pid_is_running(pid)?,
+                "gateway already running: pid {pid}, bind {bind}"
             );
         }
-        anyhow::ensure!(
-            acquired,
-            "gateway already starting or running for this runtime file"
-        );
-        if let Some(runtime) = previous {
-            tracing::warn!(pid = runtime.pid, "removing stale gateway runtime metadata");
-            delete_runtime_metadata()?;
+        let locks = locks.context("gateway already starting or running for this instance")?;
+        if runtime.is_some() {
+            fs::remove_file(runtime_metadata_path())?;
+        }
+        if daemon.is_some() {
+            fs::remove_file(daemon_metadata_path())?;
         }
         Ok(Self {
             pid: std::process::id(),
-            _lock: lock,
+            _locks: locks,
         })
+    }
+
+    /// Only the listening process publishes metadata. The short-lived
+    /// supervisor must never overwrite a successor after a delayed wake-up.
+    pub(super) fn publish(
+        &self,
+        runtime: &RuntimeMetadata,
+        log_file: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        if let Some(log_file) = log_file {
+            let daemon = DaemonMetadata {
+                pid: self.pid,
+                bind: runtime.bind,
+                log_file,
+                started_at: runtime.started_at,
+                config_fingerprint: runtime.config_fingerprint,
+            };
+            write_atomic_if_changed(
+                &daemon_metadata_path(),
+                &serde_json::to_vec_pretty(&daemon)?,
+            )?;
+        }
+        write_atomic_if_changed(
+            &runtime_metadata_path(),
+            &serde_json::to_vec_pretty(runtime)?,
+        )?;
+        Ok(())
     }
 }
 
 impl Drop for RuntimeMetadataGuard {
     fn drop(&mut self) {
-        if load_runtime_metadata()
-            .ok()
-            .flatten()
-            .is_some_and(|metadata| metadata.pid == self.pid)
-        {
-            let _ = delete_runtime_metadata();
+        if let Err(error) = remove_records(|pid| Ok(pid == self.pid)) {
+            tracing::warn!(%error, "could not remove gateway metadata on exit");
         }
     }
+}
+
+/// A stop or repair can resume after another gateway has taken over. Acquire
+/// the same locks as a listener and re-read both records before removing any.
+pub(super) fn clean_stale_gateway_metadata(
+    stopped: Option<u32>,
+) -> anyhow::Result<Vec<&'static str>> {
+    let Some(_locks) = try_lock_records()? else {
+        return Ok(Vec::new());
+    };
+    remove_records(|pid| Ok(stopped.is_none_or(|target| target == pid) && !pid_is_running(pid)?))
+}
+
+fn remove_records(
+    removable: impl Fn(u32) -> anyhow::Result<bool>,
+) -> anyhow::Result<Vec<&'static str>> {
+    let mut removed = Vec::new();
+    for (pid, path, name) in [
+        (
+            load_runtime_metadata()?.map(|record| record.pid),
+            runtime_metadata_path(),
+            "runtime.json",
+        ),
+        (
+            load_daemon_metadata()?.map(|record| record.pid),
+            daemon_metadata_path(),
+            "daemon.json",
+        ),
+    ] {
+        let Some(pid) = pid else { continue };
+        if removable(pid)? {
+            fs::remove_file(path)?;
+            removed.push(name);
+        }
+    }
+    Ok(removed)
 }
 
 pub(super) fn state_dir() -> PathBuf {
@@ -164,20 +232,20 @@ pub(super) fn default_report_hook_log_path() -> PathBuf {
 
 pub(super) fn load_daemon_metadata() -> anyhow::Result<Option<DaemonMetadata>> {
     let path = daemon_metadata_path();
-    if !path.exists() {
-        return Ok(None);
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    let raw = fs::read_to_string(&path)?;
-    Ok(Some(serde_json::from_str(&raw)?))
 }
 
 pub(super) fn load_runtime_metadata() -> anyhow::Result<Option<RuntimeMetadata>> {
     let path = runtime_metadata_path();
-    if !path.exists() {
-        return Ok(None);
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    let raw = fs::read_to_string(&path)?;
-    Ok(Some(serde_json::from_str(&raw)?))
 }
 
 /// The address client installs should target: a live gateway's actual bind
@@ -210,37 +278,6 @@ pub(super) fn config_fingerprint() -> anyhow::Result<Option<u64>> {
     let nanos = u64::try_from(nanos)
         .map_err(|_| anyhow::anyhow!("config modification time is outside the supported range"))?;
     Ok(Some(nanos))
-}
-
-pub(super) fn save_daemon_metadata(metadata: &DaemonMetadata) -> anyhow::Result<()> {
-    let path = daemon_metadata_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_vec_pretty(metadata)?)?;
-    Ok(())
-}
-
-pub(super) fn save_runtime_metadata(metadata: &RuntimeMetadata) -> anyhow::Result<()> {
-    let path = runtime_metadata_path();
-    write_atomic_if_changed(&path, &serde_json::to_vec_pretty(metadata)?)?;
-    Ok(())
-}
-
-pub(super) fn delete_daemon_metadata() -> anyhow::Result<()> {
-    let path = daemon_metadata_path();
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-pub(super) fn delete_runtime_metadata() -> anyhow::Result<()> {
-    let path = runtime_metadata_path();
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    Ok(())
 }
 
 pub(super) fn pid_is_running(pid: u32) -> anyhow::Result<bool> {

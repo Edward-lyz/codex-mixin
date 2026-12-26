@@ -618,6 +618,168 @@ async fn concurrent_foreground_starts_leave_one_recoverable_gateway() {
 }
 
 #[tokio::test]
+async fn foreground_respects_a_live_daemon_without_a_runtime_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    let _cleanup = DaemonGuard(root);
+    let started = daemon_control(root, &["start", "--daemon", "--bind", "127.0.0.1:0"]).await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let daemon = fs::read(root.join("daemon.json")).unwrap();
+    // A legacy daemon has no lock at the new runtime path. Its live PID is
+    // the only surviving evidence that this instance already has an owner.
+    let legacy = tempfile::tempdir().unwrap();
+    write_local_gateway_config(legacy.path());
+    let legacy_record = legacy.path().join("daemon.json");
+    fs::write(&legacy_record, &daemon).unwrap();
+    let output = daemon_control(
+        legacy.path(),
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--foreground",
+            "--bind",
+            "127.0.0.1:0",
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("gateway already running"));
+    assert!(!legacy.path().join("runtime.json").exists());
+    assert_eq!(fs::read(legacy_record).unwrap(), daemon);
+    assert_eq!(fs::read(root.join("daemon.json")).unwrap(), daemon);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paused_service_commands_preserve_a_new_daemons_endpoint_and_log() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (arguments, pause_at) in [
+        (
+            &["--no-tui", "service", "start", "--bind", "127.0.0.1:0"][..],
+            "-0",
+        ),
+        (&["stop", "--allow-codex-disconnect"][..], "-0"),
+        (&["stop", "--allow-codex-disconnect"][..], "-TERM"),
+        (
+            &["--no-tui", "service", "restart", "--bind", "127.0.0.1:0"][..],
+            "-TERM",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write_local_gateway_config(root);
+        let _cleanup = DaemonGuard(root);
+        let mut original = common::Gateway(
+            common::tokio_cli(root)
+                .args([
+                    "--no-tui",
+                    "service",
+                    "start",
+                    "--foreground",
+                    "--bind",
+                    "127.0.0.1:0",
+                ])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+        let runtime_path = root.join("runtime.json");
+        let old = wait_for_runtime(&runtime_path, &mut original.0).await;
+        // Only this control process sees the shim. Pause either after reading
+        // its old snapshot or after delivering TERM but before reaping it.
+        let adapter = root.join("kill");
+        fs::write(
+            &adapter,
+            r#"#!/bin/sh
+if [ "$2" = "$OLD_PID" ] && [ "$1" = "$PAUSE_AT" ]; then
+    if [ "$1" = -TERM ]; then kill "$@" || exit 1; fi
+    : > "$BARRIER/paused"
+    attempts=0
+    while [ ! -f "$BARRIER/resume" ]; do
+        [ "$attempts" -lt 1500 ] || exit 1
+        sleep 0.02
+        attempts=$((attempts + 1))
+    done
+    if [ "$1" = -TERM ]; then exit 0; fi
+fi
+kill "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut control = common::tokio_cli(root)
+            .args(arguments)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("OLD_PID", old.pid.to_string())
+            .env("PAUSE_AT", pause_at)
+            .env("BARRIER", root)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
+            while !root.join("paused").exists() {
+                assert!(control.try_wait().unwrap().is_none(), "{arguments:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if pause_at == "-0" {
+            original.0.kill().await.unwrap();
+        } else {
+            tokio::time::timeout(STARTUP_TIMEOUT, original.0.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let log = root.join("successor.log");
+        let started = daemon_control(
+            root,
+            &[
+                "start",
+                "--daemon",
+                "--bind",
+                "127.0.0.1:0",
+                "--log-file",
+                log.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            started.status.success(),
+            "{}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let read = |name: &str| {
+            serde_json::from_slice::<Value>(&fs::read(root.join(name)).unwrap()).unwrap()
+        };
+        let successor = read("daemon.json");
+        assert_eq!(successor["log_file"], log.to_str().unwrap());
+        fs::write(root.join("resume"), "").unwrap();
+        let status = tokio::time::timeout(DAEMON_COMMAND_TIMEOUT, control.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.success(), arguments[0] == "stop", "{arguments:?}");
+        assert_eq!(read("daemon.json"), successor, "{arguments:?}");
+        let runtime = read("runtime.json");
+        assert_eq!(runtime["pid"], successor["pid"]);
+        assert_eq!(runtime["bind"], successor["bind"]);
+        let stopped = daemon_control(root, &["stop", "--allow-codex-disconnect"]).await;
+        assert!(stopped.status.success());
+        assert!(!runtime_path.exists());
+        assert!(!root.join("daemon.json").exists());
+    }
+}
+
+#[tokio::test]
 async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
