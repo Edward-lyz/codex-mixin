@@ -295,8 +295,13 @@ async fn metadata(origin: &Url, package: &str, version: &str) -> anyhow::Result<
         NPM_REGISTRY_ENV,
     )
     .await?;
-    let metadata: NpmMetadata =
-        serde_json::from_slice(&bytes).context("invalid npm version metadata")?;
+    // Serde type errors can quote private registry values in the CLI error chain.
+    let metadata: NpmMetadata = serde_json::from_slice(&bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "invalid npm version metadata from {}. Verify {NPM_REGISTRY_ENV} if set",
+            origin.origin().ascii_serialization()
+        )
+    })?;
     ensure!(
         metadata.name == package,
         "npm registry returned a different package"

@@ -767,9 +767,14 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
     let redirects = Arc::clone(&hit_redirect);
     let fail_next_archive = Arc::new(AtomicBool::new(false));
     let unavailable = Arc::clone(&fail_next_archive);
+    let invalid_metadata = Arc::new(AtomicBool::new(false));
+    let wrong_type = Arc::clone(&invalid_metadata);
     let origin = base.clone();
     let app = Router::new().fallback(get(move |uri: axum::extract::OriginalUri| {
         let response = match uri.0.path() {
+            "/fixture/1.0.0" | "/fixture/latest" if wrong_type.load(Ordering::Relaxed) => {
+                Json("private-registry-response").into_response()
+            }
             "/npm-new.tgz" if unavailable.swap(false, Ordering::Relaxed) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "private-registry-response").into_response()
             }
@@ -907,6 +912,33 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
     assert_eq!(run_cli_json(root, &restore, &env).await, receipt);
     let source = run_cli_json(root, &["plugin", "source", "npm-fixture", "--json"], &env).await;
     assert_eq!(source["details"]["origin_matches_receipt"], true);
+    assert_eq!(source["approval"]["plan_digest"], stale);
+    // A registry can return HTTP 200 with a private string in place of the metadata object.
+    invalid_metadata.store(true, Ordering::Relaxed);
+    for [command, target] in [["plan", npm], ["update-check", "npm-fixture"]] {
+        let plain = ["plugin", command, target];
+        let json = ["--json-errors", "plugin", command, target, "--json"];
+        for args in [plain.as_slice(), json.as_slice()] {
+            let output = run_cli_output(root, args, &env).await;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(!error.contains("private-registry-response"));
+            assert!(error.contains("plugin installation unchanged"));
+            assert!(error.contains("invalid npm version metadata"));
+            assert!(error.contains(&base) && error.contains(NPM_ENV));
+            if args == json.as_slice() {
+                let report: Value = serde_json::from_str(error.lines().last().unwrap()).unwrap();
+                assert_eq!(report["error"]["code"], "before_commit");
+                assert_eq!(report["error"]["committed"], false);
+            }
+        }
+    }
+    invalid_metadata.store(false, Ordering::Relaxed);
+    assert_eq!(
+        run_cli_json(root, &["plugin", "source", "npm-fixture", "--json"], &env).await,
+        source
+    );
     let check = run_cli_json(
         root,
         &["plugin", "update-check", "npm-fixture", "--json"],
