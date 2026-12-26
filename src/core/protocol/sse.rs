@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use memchr::memchr;
+use memchr::memchr2;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -13,31 +13,49 @@ pub struct SseEvent {
 pub struct SseDecoder {
     buffer: Vec<u8>,
     scan_from: usize,
+    seen_frame: bool,
 }
 
 impl SseDecoder {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         let mut events = Vec::new();
+        self.push_framed(chunk, |_, event| events.extend(event));
+        events
+    }
+
+    /// Expose the exact bytes for each complete frame, including comments
+    /// and separators, while retaining an unfinished tail for the next read.
+    /// An empty final read disambiguates a split CRLF from a standalone CR.
+    pub(crate) fn push_framed(
+        &mut self,
+        chunk: &[u8],
+        mut emit: impl FnMut(&[u8], Option<SseEvent>),
+    ) {
         if self.buffer.is_empty() {
             if chunk.is_empty() {
-                return events;
+                return;
             }
-            let consumed = scan_sse_events(chunk, 0, &mut events);
+            let consumed = scan_sse_events(chunk, 0, false, &mut self.seen_frame, &mut emit);
             if consumed < chunk.len() {
                 self.buffer.extend_from_slice(&chunk[consumed..]);
             }
             self.scan_from = self.buffer.len().saturating_sub(3);
-            return events;
+            return;
         }
         self.buffer.extend_from_slice(chunk);
         let scan_from = self.scan_from.min(self.buffer.len());
-        let consumed = scan_sse_events(&self.buffer, scan_from, &mut events);
+        let consumed = scan_sse_events(
+            &self.buffer,
+            scan_from,
+            chunk.is_empty(),
+            &mut self.seen_frame,
+            &mut emit,
+        );
         if consumed > 0 {
             self.buffer.copy_within(consumed.., 0);
             self.buffer.truncate(self.buffer.len() - consumed);
         }
         self.scan_from = self.buffer.len().saturating_sub(3);
-        events
     }
 
     pub fn remaining(&self) -> &[u8] {
@@ -45,23 +63,36 @@ impl SseDecoder {
     }
 }
 
-fn scan_sse_events(buf: &[u8], scan_from: usize, events: &mut Vec<SseEvent>) -> usize {
+fn scan_sse_events(
+    buf: &[u8],
+    scan_from: usize,
+    eof: bool,
+    seen_frame: &mut bool,
+    emit: &mut impl FnMut(&[u8], Option<SseEvent>),
+) -> usize {
     let mut event_start = 0;
     let mut cursor = scan_from;
     while cursor < buf.len() {
-        let Some(relative_break) = memchr(b'\n', &buf[cursor..]) else {
+        let Some(relative_break) = memchr2(b'\n', b'\r', &buf[cursor..]) else {
             break;
         };
         let first_break = cursor + relative_break;
-        let second_break_start = first_break + 1;
+        let second_break_start = first_break + line_break_len(buf, first_break).unwrap_or(1);
         let Some(second_break_len) = line_break_len(buf, second_break_start) else {
             cursor = second_break_start;
             continue;
         };
-        if let Some(event) = parse_event(&buf[event_start..first_break]) {
-            events.push(event);
-        }
         let event_end = second_break_start + second_break_len;
+        // Keep the final LF with its CR if a CRLF separator straddles reads.
+        if !eof && event_end == buf.len() && buf.ends_with(b"\r") {
+            break;
+        }
+        let mut content = &buf[event_start..first_break];
+        if !*seen_frame {
+            content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+            *seen_frame = true;
+        }
+        emit(&buf[event_start..event_end], parse_event(content));
         event_start = event_end;
         cursor = event_end;
     }
@@ -132,6 +163,7 @@ pub fn drain_events(buffer: &mut Vec<u8>) -> Vec<SseEvent> {
     let mut decoder = SseDecoder {
         buffer: std::mem::take(buffer),
         scan_from: 0,
+        seen_frame: false,
     };
     let events = decoder.push(&[]);
     *buffer = decoder.buffer;
@@ -140,8 +172,8 @@ pub fn drain_events(buffer: &mut Vec<u8>) -> Vec<SseEvent> {
 
 fn line_break_len(buffer: &[u8], index: usize) -> Option<usize> {
     match buffer.get(index) {
-        Some(b'\n') => Some(1),
         Some(b'\r') if buffer.get(index + 1) == Some(&b'\n') => Some(2),
+        Some(b'\n' | b'\r') => Some(1),
         _ => None,
     }
 }
@@ -152,11 +184,13 @@ fn parse_event(raw: &[u8]) -> Option<SseEvent> {
     let mut has_data = false;
     let mut rest = raw;
     loop {
-        let (line, remainder) = match memchr(b'\n', rest) {
-            Some(offset) => (&rest[..offset], &rest[offset + 1..]),
+        let (line, remainder) = match memchr2(b'\n', b'\r', rest) {
+            Some(offset) => (
+                &rest[..offset],
+                &rest[offset + line_break_len(rest, offset).unwrap_or(1)..],
+            ),
             None => (rest, &[][..]),
         };
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() || line.first() == Some(&b':') {
             if remainder.is_empty() {
                 break;
