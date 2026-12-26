@@ -2043,6 +2043,110 @@ async fn returns_the_second_provider_413_without_a_third_attempt() {
     assert_eq!(response.text().await.unwrap(), "still too large");
 }
 
+fn uncompressed_strip_data_url() -> String {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+    // A narrow, uncompressed strip exceeds the normal long-edge budget. The
+    // same bytes also shrink reliably when the provider requests a retry.
+    let mut png = Vec::new();
+    let pixels = vec![127; 1600 * 50];
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::default(),
+    )
+    .write_image(&pixels, 1600, 50, image::ColorType::L8.into())
+    .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    format!("data:image/png;base64,{data}")
+}
+
+#[tokio::test]
+async fn original_detail_keeps_pixels_when_the_same_image_is_cached_at_default_detail() {
+    let (gateway, requests, _, _home) = spawn_gateway_with_mock_official(
+        OfficialWebSocketBehavior::Persistent,
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let url = uncompressed_strip_data_url();
+    let original = json!({"type":"input_image","image_url":url,"detail":"original"});
+    let ordinary = json!({"type":"input_image","image_url":url});
+    let body = json!({
+        "model":"gpt-5.5", "stream":true,
+        "input":[{"type":"message","role":"user","content":[ordinary,original]}]
+    });
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+    }
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["input"], captured[1]["input"]);
+    let parts = &captured[0]["input"][0]["content"];
+    assert_eq!(parts[1], original);
+    assert_eq!(
+        data_url_dimensions(parts[0]["image_url"].as_str().unwrap()),
+        (1568, 49)
+    );
+}
+
+#[tokio::test]
+async fn payload_retry_only_shrinks_images_that_allow_it() {
+    let url = uncompressed_strip_data_url();
+    let (_, data) = url.split_once(',').unwrap();
+    let original = json!({"type":"input_image","image_url":url,"detail":"original"});
+    let ordinary = json!({"type":"input_image","image_url":url});
+    let (upstream, requests) =
+        spawn_compression_upstream(false, Some(StatusCode::PAYLOAD_TOO_LARGE)).await;
+    let gateway = spawn_gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let mut body = responses_request();
+    for content in [json!([ordinary, original]), json!([original])] {
+        body["input"] = json!([{"type":"message","role":"user","content":content}]);
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    // Only the mixed request can shrink. A retry of the original alone
+    // would send exactly the bytes the provider just rejected.
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    for (index, sent) in captured.iter().enumerate() {
+        let parts = sent["body"]["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), if index < 2 { 2 } else { 1 });
+        let source = &parts.last().unwrap()["source"];
+        assert_eq!(source["media_type"], "image/png");
+        assert_eq!(source["data"], data);
+        if index < 2 {
+            assert_eq!(
+                base64_png_dimensions(parts[0]["source"]["data"].as_str().unwrap()),
+                [(1568, 49), (768, 24)][index]
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn does_not_retry_a_provider_413_without_embedded_images() {
     let attempts = Arc::new(AtomicUsize::new(0));
