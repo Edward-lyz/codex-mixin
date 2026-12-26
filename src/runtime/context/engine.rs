@@ -1117,7 +1117,7 @@ fn require_client_history(
     response_id: &str,
     incoming: &[Value],
 ) -> Result<()> {
-    if !has_client_history(incoming) || !replays_opening(store, session, incoming)? {
+    if !replays_opening(store, session, incoming)? {
         bail!(
             "unknown response id {response_id}. Resend the full conversation history from the original request"
         );
@@ -1130,8 +1130,17 @@ fn replays_opening(store: &Store, session: &str, items: &[Value]) -> Result<bool
     let Some(first) = items.iter().position(|item| item["role"] == "user") else {
         return Ok(false);
     };
+    // A greeting is part of the opening to verify. Only a reply *after*
+    // the first user request counts as evidence of an earlier exchange.
+    if !has_client_history(&items[first..]) {
+        return Ok(false);
+    }
     let (length, shared) = store.history_prefix(session, &items[..=first], fingerprint, 0)?;
-    if length == 0 || shared > first {
+    if length == 0 {
+        // Without a local opening we cannot authenticate a leading reply.
+        return Ok(first == 0 || has_client_history(items));
+    }
+    if shared > first {
         return Ok(true);
     }
     if shared < first {
