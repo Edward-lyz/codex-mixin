@@ -261,16 +261,20 @@ impl GatewayExecutor {
         if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(model, upstream_model);
         }
-        let custom_result = super::ModelRouter::new(
+        let router = super::ModelRouter::new(
             &self.config.fusion_profiles,
             &self.config.failover_routes,
             &self.providers,
-        )
-        .resolve(model);
+        );
+        let custom_result = router.resolve(model);
         if let Ok(route) = custom_result {
             return self.bind_model_route(route);
         }
-        if self.providers.resolve_known(model).is_some() {
+        // A configured but delisted review target must not silently send a
+        // Messages prompt to a different account or provider.
+        if self.providers.resolve_known(model).is_some()
+            || (accept_native_id && router.has_review_mapping(model))
+        {
             return custom_result;
         }
         let auto_review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
@@ -296,6 +300,7 @@ impl GatewayExecutor {
             return Ok(route);
         }
         if auto_review
+            && !accept_native_id
             && let Some(resolved) = self
                 .providers
                 .resolve_available_model(super::AUTO_REVIEW_MODEL_SLUG)
@@ -308,10 +313,11 @@ impl GatewayExecutor {
                 failover_entry: None,
             });
         }
-        // Only Messages clients can supply an unqualified provider model.
-        // Never borrow a named account when an official primary is absent.
+        // An implicit Messages review target must also be a unique selected
+        // model. The generic review fallback can prefer a cached, unselected
+        // provider over one with all models enabled. Keep GPT names reserved.
         if accept_native_id
-            && !crate::provider::is_official_model_slug(model)
+            && (auto_review || !crate::provider::is_official_model_slug(model))
             && let Some(resolved) = self.providers.resolve_native_model(model)
         {
             return self.resolve_model_reference(resolved.catalog_slug);
