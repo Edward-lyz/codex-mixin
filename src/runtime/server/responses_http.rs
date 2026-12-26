@@ -39,10 +39,10 @@ pub(super) async fn responses(
         return forward_official_responses(&state, endpoint, upstream_model_id, headers, body)
             .await;
     }
-    // A negotiated response hook needs a canonical event stream even when
-    // the caller requested a single JSON document. Keep the normal fast path.
+    // Custom routes and response hooks consume a canonical stream internally.
+    // Collect for JSON clients with the same total deadline as Chat/Messages.
     if (body["stream"] == false || body["stream"].is_null())
-        && state.gateway.plugins.has_gateway_hooks()
+        && (route.native_responses().is_none() || state.gateway.plugins.has_gateway_hooks())
     {
         body["stream"] = Value::Bool(true);
         let state = state.with_downstream(ClientProtocol::Responses, false);
