@@ -523,6 +523,82 @@ async fn daemon_upgrade_keeps_bind_mode() {
 }
 
 #[tokio::test]
+async fn usage_provider_filters_totals_and_daily_rows_for_shared_models() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let providers = ["relay", "relay-alt"].map(|id| {
+        let mut provider = ProviderPreset::Custom.create(id, "fixture-key");
+        provider.base_url = "http://127.0.0.1:9".into();
+        provider.model_source = ProviderModelSource::Static;
+        provider.selected_models = vec!["shared".into()];
+        provider.cached_models = vec![ProviderModel {
+            id: "shared".into(),
+            ..Default::default()
+        }];
+        provider
+    });
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: providers.into(),
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A stopped gateway's ledger, with different prices for the same model.
+    rusqlite::Connection::open(root.join("usage.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE token_usage AS
+             SELECT 'relay' AS provider_id, 'shared' AS model_id, 1 AS request_count,
+                    40 AS input_tokens, 60 AS cache_read_tokens, 0 AS cache_creation_tokens,
+                    3 AS output_tokens, 60 AS observed_cache_read_tokens,
+                    40 AS observed_uncached_input_tokens, 0.25 AS estimated_cost_usd
+             UNION ALL SELECT 'relay-alt', 'shared', 7, 140, 0, 0, 30, 0, 140, 5.0;
+             CREATE TABLE token_usage_daily AS
+             SELECT unixepoch() / 86400 AS day, * FROM token_usage;",
+        )
+        .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    let read = async |args: &[&str]| {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for view in [&[][..], &["--days", "2"], &["--daily", "--days", "2"]] {
+        let mut args = view.to_vec();
+        args.extend(["--provider", "relay"]);
+        let text = read(&args).await;
+        assert!(text.contains("relay/shared"), "{text}");
+        assert!(!text.contains("relay-alt"), "{text}");
+        args.push("--json");
+        let rows: Vec<Value> = serde_json::from_str(&read(&args).await).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["provider_id"], "relay");
+        assert_eq!(rows[0]["estimated_cost_usd"], 0.25);
+        assert_eq!(rows[0]["cache_hit_percent"], 60.0);
+    }
+    let missing = read(&["--daily", "--provider", "absent", "--json"]).await;
+    assert_eq!(serde_json::from_str::<Value>(&missing).unwrap(), json!([]));
+    let all = read(&["--json"]).await;
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&all).unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

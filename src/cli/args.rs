@@ -197,7 +197,7 @@ pub(super) enum Command {
         /// Group `--series` buckets by provider id.
         #[arg(long, requires = "series")]
         by_provider: bool,
-        /// Only include rows served by this provider (for --turns or --series).
+        /// Only include usage served by this provider ID.
         #[arg(long)]
         provider: Option<String>,
         /// Maximum turns to return, newest first (requires --turns).
