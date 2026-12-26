@@ -300,13 +300,48 @@ pub struct QuotaEntry {
     pub limit: Option<f64>,
     pub used: Option<f64>,
     pub remaining: Option<f64>,
+    pub(crate) monthly_usage: Option<f64>,
+    pub(crate) sessions: Option<QuotaSessions>,
+    pub(crate) credits: Option<bool>,
+    pub(crate) free: Option<bool>,
+    balance: Option<f64>,
+    kind: Option<String>,
     pub unit: Option<String>,
     pub currency: Option<String>,
     pub reset_at: Option<String>,
     pub window_seconds: Option<u64>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct QuotaSessions {
+    pub(crate) used: u64,
+    pub(crate) limit: u64,
+}
+
 impl QuotaEntry {
+    pub(crate) fn display_label(&self) -> String {
+        if self.currency.is_none()
+            && !self.is_percent_window()
+            && let Some(unit) = self
+                .unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !self.label.eq_ignore_ascii_case(unit)
+        {
+            return format!("{} ({unit})", self.label);
+        }
+        self.label.clone()
+    }
+
+    pub(crate) fn wallet_balance(&self) -> Option<f64> {
+        if self.kind.as_deref() == Some("balance") || self.quota_id.as_deref() == Some("balance") {
+            self.balance.or(self.remaining)
+        } else {
+            self.balance
+        }
+    }
+
     /// Remaining fraction in `0..=1` when the quota has a known limit.
     pub fn remaining_fraction(&self) -> Option<f32> {
         if self.error.is_some() {
@@ -316,9 +351,12 @@ impl QuotaEntry {
             .limit
             .or_else(|| (self.unit.as_deref() == Some("percent")).then_some(100.0))
             .filter(|limit| *limit > 0.0)?;
+        // The CLI can copy a wallet balance into an absent remaining field.
+        // Only a distinct allowance or measured spend describes this limit.
         let remaining = self
             .remaining
-            .or_else(|| self.used.map(|used| (limit - used).max(0.0)))?;
+            .filter(|amount| Some(*amount) != self.wallet_balance())
+            .or_else(|| self.monthly_usage.or(self.used).map(|used| limit - used))?;
         Some((remaining / limit).clamp(0.0, 1.0) as f32)
     }
 
@@ -868,6 +906,7 @@ mod tests {
                 .map(|secs| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339()),
             window_seconds,
             error: None,
+            ..Default::default()
         }
     }
 
