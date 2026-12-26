@@ -333,7 +333,7 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
         .hint("Run plugin status and verify the installed manifests."),
     });
     checks.push(check_connected_clients());
-    checks.push(check_gateway_log());
+    checks.push(tokio::task::spawn_blocking(check_gateway_log).await?);
     let providers = match provider_task {
         Some(task) => task.await??,
         None => Vec::new(),
