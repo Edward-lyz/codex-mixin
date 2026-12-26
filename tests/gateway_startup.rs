@@ -408,6 +408,120 @@ async fn discovery_reloads_enabled_anthropic_provider_without_inference() {
 }
 
 #[tokio::test]
+async fn cache_hit_rates_keep_unreported_prompts_out_after_restart() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let mut usage = json!({"prompt_tokens":100,"completion_tokens":2});
+            if body["model"] == "miss" {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":0});
+            } else if body["messages"].to_string().contains("measured-hit") {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":80});
+            }
+            let chunk = json!({
+                "id":"sample","object":"chat.completion.chunk","model":body["model"],
+                "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":usage
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    provider.protocol = codex_mixin::provider::ProviderProtocol::OpenAiChat;
+    provider.api_path = "/v1/chat/completions".into();
+    provider.model_source = ProviderModelSource::Static;
+    for model in ["unknown", "miss", "mixed"] {
+        provider.selected_models.push(model.into());
+        provider.cached_models.push(ProviderModel {
+            id: model.into(),
+            ..Default::default()
+        });
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut daily = Vec::new();
+    for restart in [false, true] {
+        let runtime = root.join(format!("runtime-{restart}.json"));
+        let mut gateway = common::Gateway(
+            common::tokio_cli(root)
+                .env("CODEX_GATEWAY_RUNTIME_FILE", &runtime)
+                .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        );
+        let address = wait_for_runtime(&runtime, &mut gateway.0).await.bind;
+        let usage = async |args: &[&str]| {
+            let output = common::tokio_cli(root)
+                .env("CODEX_GATEWAY_RUNTIME_FILE", &runtime)
+                .args(["--no-tui", "usage", "--json"])
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+        };
+        if !restart {
+            for (model, prompt) in [
+                ("unknown", "plain"),
+                ("miss", "plain"),
+                ("mixed", "plain"),
+                ("mixed", "measured-hit"),
+            ] {
+                client
+                    .post(format!("http://{address}/v1/chat/completions"))
+                    .json(&json!({"model":format!("{model}-local"),"stream":true,
+                        "messages":[{"role":"user","content":prompt}]}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+            }
+            // Reading turns flushes pending SQLite writes before the process stops.
+            assert_eq!(usage(&["--turns"]).await.len(), 4);
+        }
+        let totals = usage(&[]).await;
+        let row = |model: &str| totals.iter().find(|row| row["model_id"] == model).unwrap();
+        assert_eq!(row("unknown")["cache_hit_percent"], Value::Null);
+        assert_eq!(row("miss")["cache_hit_percent"], 0.0);
+        assert_eq!(row("mixed")["cache_hit_percent"], 80.0);
+        assert_eq!(row("mixed")["input_tokens"], 120);
+        assert_eq!(row("mixed")["cache_read_tokens"], 80);
+        // Allow the requests to straddle a UTC midnight.
+        let days = usage(&["--daily", "--days", "2"]).await;
+        assert!(days.len() >= 3);
+        daily.push(
+            days.iter()
+                .map(|row| json!([row["day"], row["model_id"], row["cache_hit_percent"]]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(daily[0], daily[1]);
+}
+
+#[tokio::test]
 async fn daemon_upgrade_keeps_bind_mode() {
     enum Replacement {
         Outdated,
