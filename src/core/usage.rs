@@ -1104,7 +1104,7 @@ fn query_series(
 pub(crate) fn read_ledger_turns(
     state_dir: &Path,
     query: &TurnQuery,
-    candidates: Option<&mut HashMap<[u64; 4], VecDeque<usize>>>,
+    candidates: Option<&mut HashMap<[u64; 3], VecDeque<usize>>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     let path = state_dir.join(USAGE_LEDGER_FILENAME);
     if !path.try_exists()? {
@@ -1113,22 +1113,27 @@ pub(crate) fn read_ledger_turns(
     query_turns(&path, query, None, candidates).context("read local gateway usage ledger")
 }
 
-// Complete, exact token splits are a prerequisite for matching. In particular,
-// a native event with missing input/output must not mask a metered reply.
+// Index the part of the prompt that was not read from cache. One meter
+// may include writes in input. Pairing still checks the split and identity.
+// Missing input or output must never mask a metered reply.
 pub(crate) fn signature(
     input: Option<u64>,
     read: Option<u64>,
     creation: Option<u64>,
     output: Option<u64>,
-) -> Option<[u64; 4]> {
-    Some([input?, read.unwrap_or(0), creation.unwrap_or(0), output?])
+) -> Option<[u64; 3]> {
+    Some([
+        input?.checked_add(creation.unwrap_or(0))?,
+        read.unwrap_or(0),
+        output?,
+    ])
 }
 
 fn query_turns(
     path: &Path,
     query: &TurnQuery,
     providers: Option<&HashSet<String>>,
-    mut candidates: Option<&mut HashMap<[u64; 4], VecDeque<usize>>>,
+    mut candidates: Option<&mut HashMap<[u64; 3], VecDeque<usize>>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

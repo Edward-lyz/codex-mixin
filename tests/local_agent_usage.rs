@@ -86,19 +86,7 @@ fn lists_native_calls_offline_and_pairs_gateway_copies_before_limiting() {
     // A stopped gateway's SQLite ledger can still replace exactly one
     // overlapping native reply, even when both native replies used the
     // same model and returned the same counts within the matching window.
-    let ledger = Connection::open(root.join("usage.sqlite3")).unwrap();
-    ledger
-        .execute_batch(
-            "CREATE TABLE token_usage_turns (
-                id INTEGER PRIMARY KEY, at_ms INTEGER, session TEXT, provider_id TEXT,
-                catalog_slug TEXT, upstream_model_id TEXT, returned_model TEXT,
-                protocol TEXT, prefix_state TEXT, input_tokens INTEGER,
-                cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
-                output_tokens INTEGER, reasoning_tokens INTEGER, reasoning_chars INTEGER,
-                ttft_ms REAL, output_tps REAL, client TEXT
-            );",
-        )
-        .unwrap();
+    let ledger = gateway_ledger(root);
     ledger
         .execute(
             "INSERT INTO token_usage_turns VALUES
@@ -146,6 +134,99 @@ fn lists_native_calls_offline_and_pairs_gateway_copies_before_limiting() {
 
     let conflicting = usage_command(root, &["--include-local", "--provider", "relay"]);
     assert!(!conflicting.status.success());
+}
+
+#[test]
+fn codex_cache_writes_split_on_only_one_side_keep_the_gateway_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let now = Utc::now();
+    // All prompts have 130 input tokens including 110 reads. Only the last
+    // two pairs describe the same reply with the write split on one side.
+    let samples = [
+        (None, Some(9), false),
+        (Some(0), Some(9), true),
+        (Some(7), Some(9), true),
+        (None, Some(9), true),
+        (Some(9), None, true),
+    ];
+    let time = |i: usize| now - TimeDelta::seconds(100 - i as i64 * 15);
+    let mut total = 0;
+    write_log(
+        root,
+        "codex/sessions/2026/01/01/rollout-writes.jsonl",
+        samples.iter().enumerate().map(|(i, (write, _, _))| {
+            let mut counters = json!({
+                "input_tokens":130,"cached_input_tokens":110,"output_tokens":40+i
+            });
+            if let Some(write) = write {
+                counters["cache_write_input_tokens"] = json!(write);
+            }
+            total += 170 + i;
+            json!({"type":"token_usage_record","timestamp":time(i).to_rfc3339(),"payload":{
+                "session_id":"test-codex-session","response_id":format!("response-{i}"),
+                "model":"shared-relay","thread_token_usage":{"total_tokens":total},"usage":counters
+            }})
+        }),
+    );
+    let args = ["--include-local", "--agent", "codex"];
+    let local = usage(root, &args);
+    assert_eq!(local.len(), samples.len());
+    let session = local[0]["session"].as_str().unwrap();
+    let ledger = gateway_ledger(root);
+    for (i, (_, write, same_session)) in samples.into_iter().enumerate() {
+        ledger
+            .execute(
+                "INSERT INTO token_usage_turns VALUES
+                 (NULL, ?1, ?2, 'relay', 'shared-relay', 'shared', NULL,
+                  'responses', 'cold', ?3, 110, ?4, ?5, NULL, 0, NULL, NULL, 'Codex')",
+                params![
+                    time(i).timestamp_millis() - 1000,
+                    if same_session { session } else { "other-tag" },
+                    20 - write.unwrap_or(0),
+                    write,
+                    40 + i,
+                ],
+            )
+            .unwrap();
+    }
+    drop(ledger);
+    let rows = usage(root, &args);
+    let unpaired: Vec<_> = rows
+        .iter()
+        .filter(|row| row["source"] == "local_session")
+        .map(|row| row["output_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(unpaired, [42, 41, 40]);
+    assert_eq!(rows.len(), 8);
+    let page = usage(
+        root,
+        &["--include-local", "--agent", "codex", "--limit", "2"],
+    );
+    assert_eq!(page.len(), 2);
+    assert!(
+        page.iter()
+            .all(|row| row["source"] == "gateway" && row["provider_id"] == "relay")
+    );
+    assert_eq!(page[0]["output_tokens"], 44);
+    assert_eq!(page[1]["output_tokens"], 43);
+}
+
+fn gateway_ledger(root: &Path) -> Connection {
+    let ledger = Connection::open(root.join("usage.sqlite3")).unwrap();
+    ledger
+        .execute_batch(
+            "CREATE TABLE token_usage_turns (
+                id INTEGER PRIMARY KEY, at_ms INTEGER, session TEXT, provider_id TEXT,
+                catalog_slug TEXT, upstream_model_id TEXT, returned_model TEXT,
+                protocol TEXT, prefix_state TEXT, input_tokens INTEGER,
+                cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+                output_tokens INTEGER, reasoning_tokens INTEGER, reasoning_chars INTEGER,
+                ttft_ms REAL, output_tps REAL, client TEXT
+            );",
+        )
+        .unwrap();
+    ledger
 }
 
 fn write_log(root: &Path, path: &str, rows: impl IntoIterator<Item = Value>) {

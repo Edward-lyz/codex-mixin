@@ -280,8 +280,20 @@ fn can_pair(local: &LocalCall, gateway: &TurnUsage, same_session: bool, anonymou
     {
         return false;
     }
+    let same_conversation = gateway.session != anonymous && gateway.session == local.session;
+    let same_writes =
+        local.cache_creation_tokens.unwrap_or(0) == gateway.cache_creation_tokens.unwrap_or(0);
     if same_session {
-        return gateway.session != anonymous && gateway.session == local.session;
+        return same_conversation && same_writes;
+    }
+    // Only the short, model-matched pass may reconcile a Codex write
+    // folded into input. A reported zero is an explicit split, too.
+    let folded_write = local.agent == LocalAgent::Codex
+        && same_conversation
+        && local.cache_read_tokens == gateway.cache_read_tokens
+        && (local.cache_creation_tokens.is_none() || gateway.cache_creation_tokens.is_none());
+    if !same_writes && !folded_write {
+        return false;
     }
     let model = &local.model;
     !model.is_empty()
