@@ -143,6 +143,64 @@ async fn custom_tool_loop_marks_commentary_and_final_answer() {
 }
 
 #[tokio::test]
+async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let client = reqwest::Client::new();
+    let send = |body: &Value| {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "repeated-question")
+            .json(body)
+            .send()
+    };
+    let mut body = responses_request();
+    let question = json!({
+        "type":"message","role":"user",
+        "content":[{"type":"input_text","text":"one more example"}]
+    });
+    body["input"] = json!([question]);
+    let first = send(&body).await.unwrap().error_for_status().unwrap();
+    let mut encoded = first.bytes().await.unwrap().to_vec();
+    let completed = drain_events(&mut encoded)
+        .into_iter()
+        .find(|event| event.event.as_deref() == Some("response.completed"))
+        .and_then(|event| serde_json::from_str::<Value>(&event.data).ok())
+        .expect("completed response");
+    let response = &completed["response"];
+    body["previous_response_id"] = response["id"].clone();
+    // Repeat the exact opening question, retry it in string form and then
+    // replay both sides of the conversation with the same parent.
+    for input in [
+        json!([question]),
+        json!("one more example"),
+        json!([question, response["output"][0], question]),
+    ] {
+        body["input"] = input;
+        let reply = send(&body).await.unwrap().error_for_status().unwrap();
+        reply.bytes().await.unwrap();
+        let recorded = requests.lock().unwrap();
+        let current = recorded.last().unwrap();
+        assert_eq!(current["system"], recorded[0]["system"]);
+        assert_eq!(current["tools"], recorded[0]["tools"]);
+        let history = current["messages"].to_string();
+        assert_eq!(history.matches("one more example").count(), 2, "{history}");
+        assert_eq!(history.matches("hello codex").count(), 1, "{history}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let length: usize = connection
+        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(length, 3);
+}
+
+#[tokio::test]
 async fn context_status_round_is_hidden_from_the_client() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ContextStatusThenText).await;
     let mut config = test_config(upstream_url);
