@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -17,46 +17,50 @@ pub(in crate::cli) const MANAGED_CLAUDE_MARKER: &str = codex_mixin::clients::cla
 const MANAGED_CLAUDE_HOOK_MARKER: &str = " report-hook --event ";
 const CLAUDE_EXTENDED_CONTEXT_WINDOW: u64 = 1_000_000;
 
-fn default_claude_settings_path() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| codex_mixin::platform::home_dir().join(".claude"))
-        .join("settings.json")
-}
-
 pub(in crate::cli) fn resolve_claude_settings_path(
     settings_path: Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
-    std::path::absolute(settings_path.unwrap_or_else(default_claude_settings_path))
-        .map_err(Into::into)
+    if let Some(path) = settings_path {
+        return Ok(std::path::absolute(path)?);
+    }
+    let directory = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|path| !path.is_empty()) {
+        Some(path) => {
+            anyhow::ensure!(
+                Path::new(&path).is_absolute(),
+                "CLAUDE_CONFIG_DIR must be an absolute path"
+            );
+            PathBuf::from(path)
+        }
+        None => codex_mixin::platform::home_dir_required()?.join(".claude"),
+    };
+    Ok(std::path::absolute(directory.join("settings.json"))?)
 }
 
 pub(in crate::cli) fn install_claude(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let client = codex_mixin::gateway_access::GatewayClient::Claude;
-    codex_mixin::application::client::install_with_client_key(client, || {
+    let settings_path = resolve_claude_settings_path(settings_path)?;
+    codex_mixin::application::client::install_claude_profile(&settings_path, || {
         let gateway_config = GatewayConfig::from_stored_config()?;
         let official_models = selected_official_models(&gateway_config)?;
         let gateway_bind = effective_gateway_bind(&gateway_config)?;
         install_claude_with_models(
-            settings_path,
+            &settings_path,
             &gateway_config,
             &official_models,
             gateway_bind,
             true,
         )
         .map(|_| ())
-    })
+    })?;
+    sync_claude_hooks(Some(settings_path))
 }
 
 fn install_claude_with_models(
-    settings_path: Option<PathBuf>,
+    settings_path: &Path,
     gateway_config: &GatewayConfig,
     official_models: &[ProviderModel],
     gateway_bind: std::net::SocketAddr,
     announce: bool,
 ) -> anyhow::Result<bool> {
-    let settings_path = resolve_claude_settings_path(settings_path)?;
     let (model_picker, default_model) = claude_model_picker(gateway_config, official_models)?;
     let base_url = format!(
         "http://{}",
@@ -64,7 +68,7 @@ fn install_claude_with_models(
     );
     let client_key = gateway_config.require_client_key(GatewayClient::Claude)?;
     let changed = codex_mixin::clients::claude::install(
-        &settings_path,
+        settings_path,
         &base_url,
         &default_model,
         model_picker,
@@ -104,7 +108,7 @@ pub(in crate::cli) fn sync_claude_models(
         return Ok(false);
     }
     install_claude_with_models(
-        Some(settings_path),
+        &settings_path,
         gateway_config,
         official_models,
         gateway_bind,
@@ -263,26 +267,30 @@ pub(in crate::cli) fn sync_installed_claude_client_key() -> anyhow::Result<()> {
 
 pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
     let settings_path = resolve_claude_settings_path(settings_path)?;
-    let enabled = reporting_enabled()?;
-    if !enabled && !settings_path.exists() {
+    if !settings_path.try_exists()? {
         return Ok(());
     }
-    let mut settings: Value = if settings_path.exists() {
+    let mut settings: Value =
         serde_json::from_slice(&fs::read(&settings_path)?).map_err(|error| {
             anyhow::anyhow!(
                 "invalid Claude Code settings {}: {error}",
                 settings_path.display()
             )
-        })?
-    } else {
-        json!({})
-    };
+        })?;
+    let enabled = settings
+        .pointer("/codex_mixin_managed/marker")
+        .and_then(Value::as_str)
+        == Some(MANAGED_CLAUDE_MARKER)
+        && reporting_enabled()?;
     let object = settings.as_object_mut().ok_or_else(|| {
         anyhow::anyhow!(
             "Claude Code settings must be a JSON object: {}",
             settings_path.display()
         )
     })?;
+    if !enabled && !object.contains_key("hooks") {
+        return Ok(());
+    }
     let hooks = object
         .entry("hooks")
         .or_insert_with(|| json!({}))
@@ -336,7 +344,8 @@ pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyho
 
 pub(in crate::cli) fn uninstall_claude(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
     let settings_path = resolve_claude_settings_path(settings_path)?;
-    codex_mixin::clients::claude::uninstall(&settings_path)?;
+    codex_mixin::application::client::uninstall_claude_profile(&settings_path)?;
+    sync_claude_hooks(Some(settings_path.clone()))?;
     println!("claude code settings restored: {}", settings_path.display());
     println!("managed Claude Code settings restored; restart Claude Code to apply");
     Ok(())
