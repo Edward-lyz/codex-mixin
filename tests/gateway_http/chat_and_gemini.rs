@@ -597,11 +597,16 @@ async fn responses_forward_multiline_data_without_dropping_empty_or_indented_lin
 
 #[tokio::test]
 async fn chat_upstream_accepts_a_done_marker_with_extra_leading_whitespace() {
-    for marker in ["data:  [DONE]", "data:\t[DONE]"] {
+    for (marker, finish) in [
+        ("data:  [DONE]", Some("stop")),
+        ("data:\t[DONE]", Some("stop")),
+        ("data: \x0c[DONE]", None),
+    ] {
         let upstream = spawn_router(Router::new().route(
             "/v1/chat/completions",
             post(move || async move {
-                let stop = json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]});
+                let stop = json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":finish}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
                 ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {stop}\n\n{marker}\n\n"))
             }),
         )).await;
@@ -627,6 +632,7 @@ async fn chat_upstream_accepts_a_done_marker_with_extra_leading_whitespace() {
             "{wire}"
         );
         assert!(!wire.contains("response.failed"), "{wire}");
+        assert!(wire.contains("\"total_tokens\":5"), "{wire}");
     }
 }
 
