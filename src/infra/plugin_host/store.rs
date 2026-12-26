@@ -577,6 +577,13 @@ pub fn load_manifest(plugin_dir: &Path) -> anyhow::Result<PluginManifest> {
 }
 
 pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> {
+    load_installed_plugins_with_missing(root, |_, _| {})
+}
+
+pub(crate) fn load_installed_plugins_with_missing(
+    root: &Path,
+    mut missing_disabled: impl FnMut(String, &InstalledPluginRecord),
+) -> anyhow::Result<Vec<LoadedPlugin>> {
     let state = load_state(root)?;
     let mut loaded = Vec::with_capacity(state.plugins.len());
     for (id, record) in state.plugins {
@@ -604,6 +611,13 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
                 );
             }
             ensure!(!required, "mandatory plugin policy {id} is missing");
+            if !record.enabled
+                && dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                missing_disabled(id, &record);
+            }
             continue;
         }
         match load_manifest(&dir) {
