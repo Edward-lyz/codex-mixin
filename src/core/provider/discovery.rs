@@ -6,7 +6,9 @@ use anyhow::Context;
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::anthropic::{ModelInfo, ModelsResponse};
+use crate::anthropic::{
+    ModelInfo, ModelsResponse, is_json_api_error_value, models_response_envelope,
+};
 
 use super::models_dev::fetch_models_dev_catalog;
 use super::resolver::{
@@ -550,6 +552,21 @@ async fn fetch_openai_catalog(
         }
         body
     };
+    // Reject error envelopes before replacing the HTTP cache or publishing
+    // an incomplete catalog that could disable the user's existing routes.
+    let envelope = models_response_envelope(&body)
+        .context("provider models endpoint returned invalid JSON")?;
+    if is_json_api_error_value(&envelope) {
+        let code = envelope
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+            .map(|code| format!(" ({})", redact_provider_error(provider.definition(), code)))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "provider {} models endpoint returned an API error{code}",
+            provider.id()
+        );
+    }
     let models: ModelsResponse =
         serde_json::from_str(&body).context("provider models endpoint returned invalid JSON")?;
     if status != reqwest::StatusCode::NOT_MODIFIED {
