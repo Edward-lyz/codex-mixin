@@ -730,15 +730,31 @@ async fn a_foreground_start_records_its_own_certificate_event() {
     wait_for_log(&log, "upstream_tls_certificate_untrusted").await;
     wait_for_log(&events, "upstream_tls_certificate_untrusted").await;
 
-    // One file, one run: the run marker and the certificate event agree.
+    // Order, not just presence: doctor clears an earlier rejection when it
+    // sees a run marker, so the marker landing after its own run's event
+    // would hide a real failure. The single ordered writer guarantees this.
     let recorded = std::fs::read_to_string(&events).unwrap();
+    let marker = recorded
+        .find("\"event\":\"gateway_run_started\"")
+        .unwrap_or_else(|| panic!("the foreground start must mark its run: {recorded}"));
+    let rejection = recorded
+        .find("\"event\":\"upstream_tls_certificate_untrusted\"")
+        .unwrap_or_else(|| panic!("the foreground gateway must record the event: {recorded}"));
     assert!(
-        recorded.contains("\"event\":\"gateway_run_started\""),
-        "the foreground start must mark its own run: {recorded}"
+        marker < rejection,
+        "the run marker must be written before that run's certificate event: {recorded}"
     );
-    assert!(
-        recorded.contains("\"event\":\"upstream_tls_certificate_untrusted\""),
-        "the foreground gateway must record the structured event: {recorded}"
+    assert_eq!(
+        recorded.matches("gateway_run_started").count(),
+        1,
+        "exactly one run must be marked for this gateway: {recorded}"
+    );
+
+    // And doctor's own reader agrees with that ordering.
+    assert_eq!(
+        codex_mixin::error::latest_certificate_evidence(&events),
+        codex_mixin::error::CertificateEvidence::Rejected,
+        "the reader must attribute the event to this run: {recorded}"
     );
 
     // The foreground process must still shut down cleanly, and doctor must
@@ -824,6 +840,25 @@ async fn a_blocking_diagnostics_target_never_stalls_the_gateway() {
     .unwrap();
     assert!(!response.status().is_success());
     wait_for_log(&log, "upstream_tls_certificate_untrusted").await;
+
+    // A wedged target must not accumulate one blocked writer per failure, so
+    // repeated failures stay cheap and the process stays healthy. The gateway
+    // notifies once per process, so these exercise the recording path through
+    // repeated certificate failures rather than repeated notifications.
+    for _ in 0..8 {
+        let response = reqwest::Client::new()
+            .post(format!("http://{bind}/v1/chat/completions"))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+    }
 
     let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
