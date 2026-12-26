@@ -360,6 +360,51 @@ async fn native_messages_reset_after(last: &'static str, expected_status: &str) 
     release.notify_one();
     assert_eq!(received, prefix.as_bytes());
     let tail = response.text().await.unwrap();
+    assert_native_relay_turn(&gateway, &provider, expected_status).await;
+    tail
+}
+
+#[tokio::test]
+async fn native_messages_rejects_invalid_bytes_before_observing_a_later_stop() {
+    let prefix = b": keepalive\n\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
+    let stop = b"data: {\"type\":\"message_stop\",\"usage\":{\"input_tokens\":99}}\n\n";
+    for malformed in [
+        &b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"\xff\"}}\n\n"[..],
+        b"event: content_block_delta\ndata:\n\n",
+        b"event: content_block_delta\ndata\n\n",
+        b"data: {broken\n\n",
+        b"data: null\n\n",
+    ] {
+        let wire = [prefix.as_slice(), malformed, stop.as_slice()].concat();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let calls = hits.clone();
+        let upstream = Router::new().route(
+            "/v1/messages",
+            post(move |_body: bytes::Bytes| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let wire = wire.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+            }),
+        );
+        let mut config = test_config(spawn_router(upstream).await);
+        let provider = format!("relay-{}", uuid::Uuid::new_v4().simple());
+        config.providers[0].id = provider.clone();
+        let gateway = spawn_gateway_with_config(config).await;
+        let reply = request_native_stream(&gateway, &format!("DeepSeek-V4-Flash-{provider}")).await;
+        let bytes = reply.bytes().await.unwrap();
+        let tail = bytes.strip_prefix(prefix.as_slice()).unwrap();
+        let error = std::str::from_utf8(tail).unwrap();
+        let data = error.strip_prefix("event: error\ndata: ").unwrap().strip_suffix("\n\n").unwrap();
+        let payload: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(payload, json!({"type":"error","error":{
+            "type":"api_error","message":"invalid upstream Messages event"
+        }}));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_native_relay_turn(&gateway, &provider, "failed").await;
+    }
+}
+
+async fn assert_native_relay_turn(gateway: &str, provider: &str, expected_status: &str) {
     let client = reqwest::Client::new();
     let turns = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -385,7 +430,6 @@ async fn native_messages_reset_after(last: &'static str, expected_status: &str) 
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["status"], expected_status);
     assert_eq!(turns[0]["input_tokens"], 7);
-    tail
 }
 
 #[tokio::test]

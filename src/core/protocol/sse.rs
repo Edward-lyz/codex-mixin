@@ -200,7 +200,10 @@ fn parse_event(raw: &[u8]) -> Option<SseEvent> {
         }
         if let Some(value) = line.strip_prefix(b"event:") {
             event = Some(ascii_trim_start(value).to_owned());
-        } else if let Some(value) = line.strip_prefix(b"data:") {
+        } else if let Some(value) = line
+            .strip_prefix(b"data:")
+            .or_else(|| (line == b"data").then_some(&[][..]))
+        {
             if has_data {
                 data.push('\n');
             }
