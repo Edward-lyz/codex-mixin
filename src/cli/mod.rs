@@ -9,7 +9,7 @@ use codex_mixin::catalog::{
     apply_auto_review_override, codex_catalog_from_models_with_metadata, load_template_catalog,
 };
 use codex_mixin::config::GatewayConfig;
-use codex_mixin::error::{TLS_TRUST_HINT, is_tls_trust_failure, tls_trust_failure};
+use codex_mixin::error::{TLS_TRUST_HINT, tls_trust_failure};
 use codex_mixin::server::AppState;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -74,14 +74,14 @@ use status::{
     usage_daily, usage_offline_turns, usage_series, usage_turns,
 };
 
-/// Where this command logs, and whether that log is a real gateway's.
+/// The file this command writes its own log to, if any.
 ///
-/// Reporting commands log to their own reporting file and are deliberately
-/// excluded from the gateway record: they must never repoint `service logs`
-/// or `doctor` away from the gateway's own log. A foreground gateway writes
-/// no daemon metadata, so this record is the only trace of its `--log-file`
-/// after it exits.
-fn command_log(command: &Option<Command>) -> (Option<PathBuf>, bool) {
+/// Reporting commands log to their own reporting file rather than the
+/// gateway's. Only choosing the sink happens here: publishing a path as the
+/// gateway's log location belongs to the start flow, once the gateway
+/// actually holds its running identity, so neither a report command nor a
+/// rejected start can repoint `service logs` and `doctor`.
+fn command_log(command: &Option<Command>) -> Option<PathBuf> {
     match command {
         Some(Command::Start {
             daemon: false,
@@ -96,11 +96,11 @@ fn command_log(command: &Option<Command>) -> (Option<PathBuf>, bool) {
                     ..
                 },
             ..
-        }) => (Some(path.clone()), true),
+        }) => Some(path.clone()),
         Some(Command::ReportHook { .. } | Command::ReportReplay { .. }) => {
-            (Some(runtime::default_report_hook_log_path()), false)
+            Some(runtime::default_report_hook_log_path())
         }
-        _ => (None, false),
+        _ => None,
     }
 }
 
@@ -413,7 +413,7 @@ where
         &cli,
         io::stdin().is_terminal() && io::stdout().is_terminal(),
     );
-    let (foreground_log_file, is_gateway_log) = command_log(&cli.command);
+    let foreground_log_file = command_log(&cli.command);
     let quiet_parent_logs = foreground_log_file.is_none()
         && !matches!(
             &cli.command,
@@ -442,9 +442,6 @@ where
             pid = std::process::id(),
             "gateway process starting"
         );
-    }
-    if is_gateway_log {
-        runtime::remember_log_file_from_env(foreground_log_file.as_deref());
     }
     if !ducx_auth_carrier
         && !tool_report_hook
@@ -509,10 +506,10 @@ fn exit_with_command_error(
         eprintln!("{}", interface::command_error(&error));
     } else if !has_foreground_log || print_to_stderr {
         eprintln!("Error: {rendered}");
-        // Prefer the typed certificate rejection over a substring match, so
-        // an ordinary HTTP error or a rejected request whose text happens to
-        // mention certificates is not reported as a TLS handshake failure.
-        if tls_trust_failure(error.as_ref()) || is_tls_trust_failure(&rendered) {
+        // Only the typed certificate rejection counts: an ordinary HTTP
+        // error or a rejected request whose text happens to mention
+        // certificates is not a TLS handshake failure.
+        if tls_trust_failure(error.as_ref()) {
             eprintln!("hint: {TLS_TRUST_HINT}");
         }
     }
