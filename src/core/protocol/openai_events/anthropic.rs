@@ -124,20 +124,19 @@ pub(crate) fn anthropic_error_name(event: &crate::protocol::sse::SseEvent) -> bo
 
 /// A relay may signal failure only by SSE name or use a Responses error
 /// envelope on a Messages endpoint. Never turn it into success at a later
-/// message_stop. Keep the diagnostic for standard errors, but do not expose
-/// arbitrary text or headers from an unrecognized envelope.
+/// message_stop. Normalize the diagnostic before either logging or metering.
 pub(crate) fn anthropic_event_data(
     event: &crate::protocol::sse::SseEvent,
 ) -> Result<Value, serde_json::Error> {
     let parsed = serde_json::from_str::<Value>(&event.data);
     let value = parsed.as_ref().ok();
     let kind = value.and_then(|v| v["type"].as_str());
-    if kind != Some("error")
-        && (anthropic_error_name(event)
-            || kind == Some("response.failed")
-            || (kind.is_none()
-                && value
-                    .is_some_and(|v| matches!(&v["error"], Value::Object(_) | Value::String(_)))))
+    let standard = kind == Some("error");
+    if standard
+        || anthropic_error_name(event)
+        || kind == Some("response.failed")
+        || (kind.is_none()
+            && value.is_some_and(|v| matches!(&v["error"], Value::Object(_) | Value::String(_))))
     {
         // The failure itself may carry the final model and counters. Keep
         // those fields for metering, but suppress the foreign diagnostic.
@@ -145,8 +144,23 @@ pub(crate) fn anthropic_event_data(
             .ok()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        // Only a standard error.message can supply a public description.
+        // Keep plain language such as "Overloaded", excluding addresses,
+        // paths, identifiers and control characters even without a URL scheme.
+        let message = failure
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .filter(|message| standard && !message.trim().is_empty())
+            .map(crate::protocol::sse::public_stream_message)
+            .filter(|message| {
+                message
+                    .trim_end_matches('.')
+                    .chars()
+                    .all(|c| c.is_alphabetic() || c == ' ')
+            })
+            .unwrap_or("upstream stream error");
+        failure["error"] = json!({"message":message});
         failure["type"] = json!("error");
-        failure["error"] = Value::Null;
         return Ok(failure);
     }
     parsed

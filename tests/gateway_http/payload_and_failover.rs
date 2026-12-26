@@ -959,7 +959,19 @@ async fn recorded_provider_turn(client: &reqwest::Client, gateway: &str, provide
 
 #[tokio::test]
 async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_stop() {
+    // The current-thread runtime keeps this subscriber local to the HTTP test.
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(Arc::new(logs.reopen().unwrap()))
+            .finish(),
+    );
     let named = "event: error\ndata: {\"message\":\"https://private.invalid\"}\n\n";
+    let typed_url =
+        "data: {\"type\":\"error\",\"error\":{\"message\":\"https://private.invalid\"}}\n\n";
+    let typed_string = "data: {\"type\":\"error\",\"error\":\"private.invalid\"}\n\n";
     let full = text_sse_with("partial");
     let (prefix, _) = full.split_once("event: message_delta").unwrap();
     // Simulate a relay appending a normal tail in the same write. Its 99
@@ -970,20 +982,44 @@ async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_s
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
     );
     let client = reqwest::Client::new();
-    for (error, stream, output_tokens) in [
-        (named, true, 1),
-        (named, false, 1),
-        ("event: error\ndata: private.invalid\n\n", true, 1),
-        ("data: {\"error\":\"private.invalid\"}\n\n", true, 1),
+    let generic = "upstream stream error";
+    for (error, stream, output_tokens, expected) in [
+        (named, true, 1, generic),
+        (named, false, 1, generic),
+        (typed_url, true, 1, generic),
+        (typed_url, false, 1, generic),
+        (typed_string, true, 1, generic),
+        (typed_string, false, 1, generic),
+        ("event: error\ndata: private.invalid\n\n", true, 1, generic),
+        (
+            "data: {\"error\":\"private.invalid\"}\n\n",
+            true,
+            1,
+            generic,
+        ),
+        (
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"Bearer credential\"}}\n\n",
+            true,
+            1,
+            generic,
+        ),
         (
             "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"model\":\"snapshot\",\"usage\":{\"input_tokens\":10,\"output_tokens\":7},\"error\":{\"message\":\"private.invalid\"}}}\n\n",
             true,
             7,
+            generic,
         ),
         (
             "data: {\"type\":\"error\",\"error\":{\"message\":\"fixture failure\"}}\n\n",
             true,
             1,
+            "fixture failure",
+        ),
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            true,
+            1,
+            "Overloaded",
         ),
     ] {
         let wire = format!("{prefix}{error}{late}");
@@ -1011,7 +1047,11 @@ async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_s
         let status = response.status();
         let result = response.text().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{error}: {result}");
-        assert!(!result.contains("private.invalid"), "{result}");
+        assert!(
+            !result.contains("private.invalid") && !result.contains("Bearer credential"),
+            "{result}"
+        );
+        assert!(result.contains(expected), "{result}");
         if stream {
             assert_eq!(status, StatusCode::OK);
             assert!(result.contains("partial"), "{result}");
@@ -1023,14 +1063,12 @@ async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_s
             assert!(
                 !result.contains("response.completed") && !result.contains("response.incomplete")
             );
-            if error.contains("fixture failure") {
-                assert!(result.contains("fixture failure"), "{result}");
-            }
         } else {
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{result}");
         }
         let turn = recorded_provider_turn(&client, &gateway, &provider).await;
         assert_eq!(turn["status"], "failed", "{error}: {turn}");
+        assert_eq!(turn["error"], expected, "{turn}");
         assert_eq!(turn["input_tokens"], 10);
         assert_eq!(turn["output_tokens"], output_tokens);
         if error.contains("snapshot") {
@@ -1038,6 +1076,15 @@ async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_s
         }
         assert!(!turn.to_string().contains("private.invalid"), "{turn}");
     }
+    let logged = std::fs::read_to_string(logs.path()).unwrap();
+    assert!(
+        logged.contains("upstream response stream failed") && logged.contains("Overloaded"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("private.invalid") && !logged.contains("Bearer credential"),
+        "{logged}"
+    );
 }
 
 #[tokio::test]
