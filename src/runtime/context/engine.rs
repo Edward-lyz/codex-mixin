@@ -394,12 +394,15 @@ impl ContextEngine {
                 session_display_name(&owner)
             );
         }
-        let (history_len, overlap) = store.history_prefix(session, &incoming, fingerprint, 0)?;
-        let full_replay =
-            history_len > 0 && overlap == history_len || overlap > 0 && overlap < incoming.len();
-        if full_replay {
-            drop(store);
-            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        // A single new item cannot replay both the opening and its reply.
+        // Repeating the opening question still needs the recorded answer.
+        if incoming.len() > 1 {
+            let (history_len, overlap) =
+                store.history_prefix(session, &incoming, fingerprint, 0)?;
+            if overlap > 0 && (overlap == history_len || overlap < incoming.len()) {
+                drop(store);
+                return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+            }
         }
         let anchor = store.response_anchor(session, response_id)?;
         let Some((mut output, prefix_len, tip)) = anchor else {
