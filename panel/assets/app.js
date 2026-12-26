@@ -3453,15 +3453,17 @@ RENDERERS.routing = () => {
 
 // ---------- Agents ----------
 
-const agentView = { query: "", loading: false, versions: {} };
+const agentView = { query: "", loading: false, showUndetected: false, versions: {} };
 
 async function loadAgents() {
   if (agentView.loading) return;
   agentView.loading = true;
   try {
     state.agents = await api("/api/agents");
+    state.agentsError = null;
   } catch (error) {
-    if (error.status !== 401) state.agentsError = error;
+    if (error.status === 401) return;
+    state.agentsError = error;
   } finally {
     agentView.loading = false;
   }
@@ -3635,43 +3637,88 @@ RENDERERS.apps = () => {
     loadAgents();
     return [h("div", { class: "skeleton" })];
   }
-  if (!state.agents) return [errorCard(state.agentsError)];
-  const agents = state.agents.agents || [];
-  const templates = new Set(state.agents.template_icons || []);
-  const installed = agents.filter((agent) => agent.detected);
-  const missing = agents.filter((agent) => !agent.detected);
-  const connected = agents.filter((agent) => agent.integration?.state === "managed").length;
-
-  const search = textInput("agent-query", agentView.query, { type: "search", placeholder: t("搜索 {0} 个 Agent", agents.length), "aria-label": t("搜索 Agent") });
-  const lists = [];
-  const applyFilter = () => {
-    agentView.query = search.value;
-    const query = search.value.trim().toLowerCase();
-    for (const list of lists) {
-      let visible = 0;
-      for (const row of list.querySelectorAll(".agent-row")) {
-        row.hidden = Boolean(query) && !row.dataset.search.includes(query);
-        if (!row.hidden) visible += 1;
-      }
-      list.closest(".agent-group").hidden = visible === 0;
+  const reload = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.classList.add("is-busy");
+    try {
+      await loadAgents();
+    } finally {
+      button.disabled = false;
+      button.classList.remove("is-busy");
     }
   };
+  const failure = state.agentsError ? h("div", { class: "notice", role: "alert" },
+    h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
+    h("div", null,
+      h("strong", { text: state.agents ? t("重新检测失败，显示上一次的 Agent 列表") : t("无法读取 Agent 列表") }),
+      h("div", { class: "card-note", text: state.agentsError.message }),
+      state.agents ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
+  ) : null;
+  if (!state.agents) return [failure];
+  const agents = state.agents.agents || [];
+  if (!agents.length) return [failure, emptyState(t("Agent 列表为空"), null,
+    h("button", { class: "btn", type: "button", text: t("重新检测"), onclick: reload }))];
+
+  const templates = new Set(state.agents.template_icons || []);
+  const detected = agents.filter((agent) => agent.detected);
+  const missing = agents.filter((agent) => !agent.detected);
+  const connected = agents.filter((agent) => agent.integration?.state === "managed").length;
+  const search = textInput("agent-query", agentView.query, { type: "search", placeholder: t("搜索 {0} 个 Agent", agents.length), "aria-label": t("按名称、ID 或别名搜索 Agent") });
+  const summary = h("span", { class: "card-note", role: "status" });
+  const empty = emptyState(t("没有匹配的 Agent"), null,
+    h("button", { class: "btn btn-sm", type: "button", text: t("清除搜索"), onclick: () => {
+      search.value = "";
+      applyFilter();
+      search.focus();
+    } }));
+  const groups = [];
+  function group(title, items, collapsible) {
+    if (!items.length) return;
+    const header = h(collapsible ? "summary" : "header", { class: "agent-group-head" });
+    const list = h("div", { class: "agent-list", role: "list" }, ...items.map((agent) => agentRow(agent, templates)));
+    const section = h(collapsible ? "details" : "section", { class: "agent-group card card-flush", "aria-label": title }, header, list);
+    if (collapsible) section.addEventListener("toggle", () => {
+      if (section.isConnected && !agentView.query.trim()) agentView.showUndetected = section.open;
+    });
+    groups.push({ title, header, list, section, collapsible });
+  }
+  group(t("已检测到"), detected, false);
+  group(t("未检测到"), missing, true);
+
+  function applyFilter() {
+    const query = search.value.trim().toLowerCase();
+    let shown = 0;
+    for (const { title, header, list, section, collapsible } of groups) {
+      let visible = 0;
+      for (const row of list.children) {
+        row.hidden = !row.dataset.search.includes(query);
+        if (!row.hidden) visible += 1;
+      }
+      section.hidden = visible === 0;
+      header.textContent = `${title} · ${visible}`;
+      if (collapsible) {
+        // Capture a manual toggle even if its queued event hasn't fired yet.
+        if (query && !agentView.query.trim()) agentView.showUndetected = section.open;
+        section.open = Boolean(query) || agentView.showUndetected;
+      }
+      shown += visible;
+    }
+    agentView.query = search.value;
+    empty.hidden = shown !== 0;
+    summary.textContent = query ? t("匹配 {0} 个，共 {1} 个 Agent", shown, agents.length)
+      : t("{0} 个已接入 · {1} 个已检测到", connected, detected.length);
+  }
   search.addEventListener("input", applyFilter);
+  applyFilter();
   const check = h("button", { class: "btn btn-ghost", type: "button", text: t("检查更新") });
   check.addEventListener("click", () => checkAgentVersions(check));
-  const reload = h("button", { class: "btn btn-ghost btn-icon", type: "button", "aria-label": t("重新检测"), onclick: loadAgents }, h("span", { class: "icon icon-refresh", "aria-hidden": "true" }));
-
-  const group = (title, items, collapsed) => {
-    const list = h("div", { class: "agent-list", role: "list" }, ...items.map((agent) => agentRow(agent, templates)));
-    lists.push(list);
-    if (!collapsed) return h("section", { class: "agent-group card card-flush", "aria-label": title }, h("header", { class: "agent-group-head", text: `${title} · ${items.length}` }), list);
-    return h("details", { class: "agent-group card card-flush", open: agentView.query ? true : null }, h("summary", { class: "agent-group-head", text: `${title} · ${items.length}` }), list);
-  };
-  requestAnimationFrame(applyFilter);
+  const detect = h("button", { class: "btn btn-ghost btn-icon", type: "button", "aria-label": t("重新检测"), onclick: reload }, h("span", { class: "icon icon-refresh", "aria-hidden": "true" }));
   return [
-    h("div", { class: "toolbar" }, h("div", { class: "toolbar-search" }, search), h("span", { class: "card-note", text: t("{0} 个已接入 · {1} 个已安装", connected, installed.length) }), h("div", { class: "card-actions" }, check, reload)),
-    installed.length ? group(t("已安装"), installed, false) : null,
-    missing.length ? group(t("未检测到"), missing, true) : null,
+    failure,
+    h("div", { class: "toolbar" }, h("div", { class: "toolbar-search" }, search), summary, h("div", { class: "card-actions" }, check, detect)),
+    ...groups.map(({ section }) => section),
+    empty,
   ];
 };
 
