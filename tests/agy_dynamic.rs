@@ -259,10 +259,14 @@ async fn quota_cli_returns_dynamic_rows() {
                     {"bucketId":"gemini-legacy","displayName":"Weekly Limit","enabled":false}
                 ]},
                 {"displayName":"Gemini 4 Argon","buckets":[
-                    {"bucketId":"gemini-argon","window":"weekly","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.25}
+                    {"bucketId":"gemini-argon","window":"weekly","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.25},
+                    {"bucketId":"gemini-legacy-week","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.5},
+                    {"bucketId":"gemini-explicit","window":"5h","displayName":"Gemini 4 Argon Weekly Limit","remainingFraction":0.75}
                 ]},
                 {"displayName":"Other Models","buckets":[
                     {"bucketId":"other","window":"15h","remainingFraction":0.5},
+                    {"bucketId":"other-legacy","displayName":"Other Models 15h Limit","remainingFraction":0.5},
+                    {"bucketId":"other-boundary","displayName":"Otherwise Weekly Limit","remainingFraction":0.5},
                     {"bucketId":"special","remainingFraction":1.0},
                     {"bucketId":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":0.75}
                 ]}
@@ -300,7 +304,7 @@ async fn quota_cli_returns_dynamic_rows() {
         String::from_utf8_lossy(&output.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(rows.len(), 10, "{rows:?}");
     assert_eq!(rows[0]["quota_id"], "future.daily");
     assert_eq!(rows[0]["remaining"], 42.0);
     assert_eq!(rows[0]["unit"], "percent");
@@ -317,8 +321,16 @@ async fn quota_cli_returns_dynamic_rows() {
     assert_eq!(argon["window_seconds"], 604_800);
     assert_eq!(argon["remaining"], 25.0);
     assert_eq!(argon["reset_at"], Value::Null);
+    assert_eq!(row("gemini-legacy-week")["label"], "Gemini 4 Argon 7d");
+    assert_eq!(row("gemini-legacy-week")["window_seconds"], 604_800);
+    assert_eq!(row("gemini-explicit")["label"], "Gemini 4 Argon 5h");
+    assert_eq!(row("gemini-explicit")["window_seconds"], 18_000);
     assert_eq!(row("other")["label"], "Other 15h");
     assert_eq!(row("other")["window_seconds"], Value::Null);
+    assert_eq!(row("other-legacy")["label"], "Other 15h");
+    assert_eq!(row("other-legacy")["window_seconds"], Value::Null);
+    assert_eq!(row("other-boundary")["label"], "Other Otherwise Weekly");
+    assert_eq!(row("other-boundary")["window_seconds"], Value::Null);
     assert_eq!(row("special")["label"], "Other special");
     assert_eq!(row("special")["window_seconds"], Value::Null);
     assert_eq!(row("weekly")["label"], "Other 7d");
