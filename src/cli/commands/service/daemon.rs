@@ -213,8 +213,7 @@ fn stop_recorded(
     quiet: bool,
 ) -> anyhow::Result<()> {
     let graceful_attempts = if force { 0 } else { GRACEFUL_STOP_ATTEMPTS };
-    records.ensure_current()?;
-    let killed = terminate_process(pid, process_kind, quiet, graceful_attempts)?;
+    let killed = terminate_process(records, pid, process_kind, quiet, graceful_attempts)?;
     // Recheck stale records only after the old listener has released its
     // locks. A new owner can already be serving at this point.
     clean_stale_gateway_metadata(Some(pid))?;
@@ -226,24 +225,29 @@ fn stop_recorded(
 }
 
 fn terminate_process(
+    records: &GatewayRecords,
     pid: u32,
     process_kind: &str,
     quiet: bool,
     graceful_attempts: usize,
 ) -> anyhow::Result<bool> {
+    records.ensure_current()?;
     send_signal(pid, "TERM")?;
     if wait_for_process_exit(pid, graceful_attempts)? {
         return Ok(false);
     }
+    // A live PID after TERM can already belong to a successor, even when
+    // --force skips the grace period. Check the original records again.
+    records.ensure_current()?;
+    send_signal(pid, "KILL")?;
     if !quiet {
         let reason = if graceful_attempts == 0 {
             "forced stop requested"
         } else {
             "did not stop within 5s"
         };
-        println!("gateway {process_kind} {reason}; sending SIGKILL: pid {pid}");
+        println!("gateway {process_kind} {reason}. Sent SIGKILL to pid {pid}");
     }
-    send_signal(pid, "KILL")?;
     anyhow::ensure!(
         wait_for_process_exit(pid, FORCED_STOP_ATTEMPTS)?,
         "gateway {process_kind} did not exit within 1s after SIGKILL: pid {pid}"
