@@ -9,6 +9,7 @@ use codex_mixin::catalog::{
     apply_auto_review_override, codex_catalog_from_models_with_metadata, load_template_catalog,
 };
 use codex_mixin::config::GatewayConfig;
+use codex_mixin::error::{TLS_TRUST_HINT, is_tls_trust_failure};
 use codex_mixin::server::AppState;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -28,6 +29,7 @@ const COUNT_UNITS: [(u64, &str); 6] = [
 pub(crate) mod commands;
 mod interface;
 mod metadata;
+mod proxy_trust;
 mod runtime;
 
 use commands::{
@@ -484,13 +486,17 @@ fn exit_with_command_error(
     print_to_stderr: bool,
     json_errors: bool,
 ) -> ! {
+    let rendered = format!("{error:#}");
     if has_foreground_log {
-        tracing::error!(error = %format!("{error:#}"), "command failed");
+        tracing::error!(error = %rendered, "command failed");
     }
     if json_errors {
         eprintln!("{}", interface::command_error(&error));
     } else if !has_foreground_log || print_to_stderr {
-        eprintln!("Error: {error:#}");
+        eprintln!("Error: {rendered}");
+        if is_tls_trust_failure(&rendered) {
+            eprintln!("hint: {TLS_TRUST_HINT}");
+        }
     }
     std::process::exit(1);
 }
