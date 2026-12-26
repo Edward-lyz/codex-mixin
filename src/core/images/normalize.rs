@@ -183,6 +183,19 @@ fn normalize_cached_data_image(
     Ok(normalized)
 }
 
+/// A client requesting original pixels leaves sizing to the destination model.
+/// Check before every cache lookup, since the same bytes can also appear at
+/// ordinary detail in this request or its payload retry.
+fn compressible_image_part(part: &Value) -> bool {
+    if part.get("type").and_then(Value::as_str) != Some("input_image") {
+        return false;
+    }
+    let detail = part
+        .get("detail")
+        .or_else(|| part.get("image_url")?.get("detail"));
+    detail.and_then(Value::as_str) != Some("original")
+}
+
 fn collect_cached_part_replacements(
     parts: &[Value],
     profile: ImageCompressionProfile,
@@ -191,7 +204,7 @@ fn collect_cached_part_replacements(
     replacements: &mut Vec<(usize, usize, bool, String, usize)>,
 ) -> bool {
     for (part_index, part) in parts.iter().enumerate() {
-        if part.get("type").and_then(Value::as_str) != Some("input_image") {
+        if !compressible_image_part(part) {
             continue;
         }
         let Some(image_url) = part.get("image_url").and_then(image_url_str) else {
@@ -647,7 +660,7 @@ fn normalize_tool_output_images(
     let mut fresh = ImageNormalizationStats::default();
     let mut replacements = Vec::new();
     for (index, part) in parts.iter().enumerate() {
-        if part.get("type").and_then(Value::as_str) != Some("input_image") {
+        if !compressible_image_part(part) {
             continue;
         }
         let Some(image_url) = part.get("image_url").and_then(image_url_str) else {
@@ -738,7 +751,7 @@ fn normalize_image_part(
     profile: ImageCompressionProfile,
     stats: &mut ImageNormalizationStats,
 ) -> Result<(), GatewayError> {
-    if part.get("type").and_then(Value::as_str) != Some("input_image") {
+    if !compressible_image_part(part) {
         return Ok(());
     }
     let Some(image_url) = part.get_mut("image_url") else {
