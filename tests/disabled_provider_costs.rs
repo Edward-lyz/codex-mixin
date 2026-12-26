@@ -102,6 +102,88 @@ async fn selection_syncs_without_probes() {
     assert_eq!(completions.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn managed_catalog_refresh_preserves_web_search_by_provider_slug() {
+    let (address, completions) = spawn_paid_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("codex");
+    std::fs::create_dir_all(&home).unwrap();
+    let providers = ["blue", "green"].map(|id| {
+        let mut provider = ProviderPreset::Custom.create(id, "fixture-key");
+        provider.base_url = format!("http://{address}");
+        provider.model_selection = ModelSelectionMode::All;
+        provider.cached_models = vec![ProviderModel {
+            id: "shared".into(),
+            supports_web_search: Some(id == "blue"),
+            supports_tool_search: Some(id == "green"),
+            ..Default::default()
+        }];
+        if id == "green" {
+            // A bare model ID can itself be another provider's complete slug.
+            provider.cached_models.push(ProviderModel {
+                id: "shared-blue".into(),
+                ..Default::default()
+            });
+        }
+        provider
+    });
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: providers.to_vec(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let metadata = root.join("metadata.json");
+    std::fs::write(&metadata, b"{}").unwrap();
+    let settings = "model_provider = 'codex-mixin-custom'\nmodel_catalog_json = 'catalog.json'\n\
+                    web_search = 'disabled'\n[model_providers.codex-mixin-custom]\nname = 'Codex Mixin'\n\
+                    base_url = 'http://127.0.0.1:18787/v1'\nwire_api = 'responses'\n";
+    std::fs::write(home.join("config.toml"), settings).unwrap();
+    let catalog_path = home.join("catalog.json");
+    std::fs::write(&catalog_path, br#"{"models":[]}"#).unwrap();
+    for command in ["catalog", "refresh-codex-catalog"] {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", command])
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = if command == "catalog" {
+            output.stdout
+        } else {
+            std::fs::read(&catalog_path).unwrap()
+        };
+        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        let row = |slug: &str| models.iter().find(|model| model["slug"] == slug).unwrap();
+        assert_eq!(
+            row("shared-blue")["web_search_tool_type"],
+            "text",
+            "{command}"
+        );
+        assert!(row("shared-green").get("web_search_tool_type").is_none());
+        assert!(
+            row("shared-blue-green")
+                .get("web_search_tool_type")
+                .is_none()
+        );
+        assert_eq!(row("shared-green")["supports_search_tool"], true);
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        settings
+    );
+    assert_eq!(completions.load(Ordering::SeqCst), 0);
+}
+
 async fn spawn_paid_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     let completions = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&completions);

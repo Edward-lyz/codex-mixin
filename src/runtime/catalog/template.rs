@@ -3,17 +3,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::UPSTREAM_MODEL_MARKER;
 use super::managed::is_managed_custom_model;
 
 pub fn apply_web_search_capabilities(
     catalog: &mut Value,
     supported_models: &HashSet<String>,
 ) -> anyhow::Result<bool> {
-    let supported_models = supported_models
-        .iter()
-        .map(|model| model.to_ascii_lowercase())
-        .collect::<HashSet<_>>();
     let models = catalog
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -27,11 +22,9 @@ pub fn apply_web_search_capabilities(
             .get("slug")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("custom model is missing slug"))?;
-        let upstream_model = model
-            .get(UPSTREAM_MODEL_MARKER)
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| slug.strip_suffix("-custom").unwrap_or(slug));
-        let supported = supported_models.contains(&upstream_model.to_ascii_lowercase());
+        // WebSearchCapabilities keys evidence by the exact provider-qualified
+        // route. A bare upstream ID may itself be another route's slug.
+        let supported = supported_models.contains(slug);
         if supported && model.get("web_search_tool_type").and_then(Value::as_str) != Some("text") {
             model["web_search_tool_type"] = json!("text");
             changed = true;
