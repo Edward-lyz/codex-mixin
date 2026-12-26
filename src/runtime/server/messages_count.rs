@@ -23,7 +23,7 @@ pub(super) async fn count_tokens(
         catalog_slug,
         native_responses: None,
         ..
-    } = state.gateway.resolve_model_route(model).await?
+    } = state.gateway.resolve_count_route(model).await?
     {
         let resolved = state.gateway.resolved_provider_model(&catalog_slug)?;
         state
@@ -80,6 +80,26 @@ fn estimate_input(mut body: Value) -> Result<u64, GatewayError> {
     Ok(total)
 }
 
+// Hosted result envelopes also carry encrypted search pages, signatures and
+// file payloads. Count only user-visible fields, including nested results.
+fn hosted_result_tokens(value: &Value) -> u64 {
+    match value {
+        Value::String(text) => estimate_text_tokens(text),
+        Value::Array(items) => items
+            .iter()
+            .map(hosted_result_tokens)
+            .fold(0, u64::saturating_add),
+        Value::Object(fields) => [
+            "stdout", "stderr", "text", "title", "url", "message", "content",
+        ]
+        .into_iter()
+        .filter_map(|key| fields.get(key))
+        .map(hosted_result_tokens)
+        .fold(0, u64::saturating_add),
+        _ => 0,
+    }
+}
+
 fn estimate_content(content: &mut Value) -> Result<u64, GatewayError> {
     if let Some(text) = content.as_str() {
         return Ok(estimate_text_tokens(text));
@@ -89,6 +109,20 @@ fn estimate_content(content: &mut Value) -> Result<u64, GatewayError> {
         .ok_or_else(|| GatewayError::BadRequest("content must be a string or array".to_owned()))?;
     let mut total = 0_u64;
     for block in blocks {
+        match block["type"].as_str() {
+            Some("server_tool_use") => {
+                // Same name and input fields as a client-side tool call.
+                block["type"] = json!("tool_use");
+            }
+            Some(kind) if kind.ends_with("_tool_result") => {
+                let result = block.get("content").ok_or_else(|| {
+                    GatewayError::BadRequest("hosted tool result missing content".to_owned())
+                })?;
+                total = total.saturating_add(hosted_result_tokens(result));
+                continue;
+            }
+            _ => {}
+        }
         // Claude Code returns names of deferred tools inside tool results.
         if block["type"] == "tool_reference" {
             let name = block["tool_name"].as_str().ok_or_else(|| {

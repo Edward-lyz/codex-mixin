@@ -353,6 +353,50 @@ impl GatewayExecutor {
         })
     }
 
+    /// A token estimate needs a binding, never a refreshed upstream credential.
+    pub(crate) async fn resolve_count_route(
+        &self,
+        model: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        if super::failover::route_by_entry(&self.config.failover_routes, model).is_some() {
+            return self.resolve_model_route(model).await;
+        }
+        let review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
+        let route = if review {
+            // Only the implicit review alias probes outbound auth. Respect a
+            // pinned target (including a delisted one) before trying a binding.
+            let mapped = super::ModelRouter::new(
+                &self.config.fusion_profiles,
+                &self.config.failover_routes,
+                &self.providers,
+            )
+            .resolve(model);
+            if mapped.is_ok()
+                || self.providers.resolve_known(model).is_some()
+                || self.providers.providers().iter().any(|provider| {
+                    provider.definition().enabled
+                        && provider.definition().auto_review_model.is_some()
+                })
+            {
+                return self.bind_model_route(mapped?);
+            }
+            self.default_model_route(model, super::AUTO_REVIEW_MODEL_SLUG)
+                .or(mapped)
+        } else {
+            self.resolve_model_route(model).await
+        };
+        // Preserve the Messages registry's uniqueness check and never
+        // reinterpret a hidden catalog route or an official model as an alias.
+        if route.is_err()
+            && self.providers.resolve_known(model).is_none()
+            && (review || !crate::provider::is_official_model_slug(model))
+            && let Some(selected) = self.providers.resolve_native_model(model)
+        {
+            return self.resolve_model_reference(selected.catalog_slug);
+        }
+        route
+    }
+
     pub(crate) async fn resolve_responses_route(
         &self,
         model: &str,
