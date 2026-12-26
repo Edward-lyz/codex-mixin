@@ -343,12 +343,10 @@ pub(super) fn route_for<'a>(
     if let Some(entry) = selected_entry {
         return route_by_entry(routes, entry);
     }
-    if requested.is_some_and(|model| {
-        let decoded = crate::provider::unflatten_model_id(model);
-        let model = decoded.as_deref().unwrap_or(model);
-        model.starts_with(crate::config::FUSION_MODEL_PREFIX)
-            || model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
-    }) {
+    if requested
+        .and_then(super::router::virtual_route_id)
+        .is_some()
+    {
         return None;
     }
     routes.iter().find(|route| {

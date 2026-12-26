@@ -204,6 +204,7 @@ async fn handle_official_ws_request(
                 send_responses_ws_failure(
                     context.client_sender,
                     None,
+                    None,
                     error,
                     "invalid_request_error",
                 )
@@ -277,8 +278,14 @@ async fn handle_official_ws_request(
             error = %error,
             "official responses websocket request failed"
         );
-        send_responses_ws_failure(context.client_sender, response_id, error, "server_error")
-            .await?;
+        send_responses_ws_failure(
+            context.client_sender,
+            response_id,
+            None,
+            error,
+            "server_error",
+        )
+        .await?;
     }
     Ok(())
 }
@@ -321,8 +328,14 @@ async fn handle_custom_ws_request(
                 error = %format!("{error:#}"),
                 "custom responses websocket request failed"
             );
-            send_responses_ws_failure(context.client_sender, None, error, "invalid_request_error")
-                .await?;
+            send_responses_ws_failure(
+                context.client_sender,
+                None,
+                None,
+                error,
+                "invalid_request_error",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -341,6 +354,7 @@ fn disconnect_official_ws_for_custom_request(context: &mut ResponsesWsContext<'_
 async fn send_responses_ws_failure(
     client_sender: &mut ResponsesClientSender,
     response_id: Option<String>,
+    model: Option<&str>,
     error: impl std::fmt::Display,
     code: &str,
 ) -> anyhow::Result<()> {
@@ -348,7 +362,7 @@ async fn send_responses_ws_failure(
         .send(AxumWsMessage::Text(
             crate::protocol::sse::response_failed_payload(
                 response_id,
-                None,
+                model,
                 error.to_string(),
                 code,
             )

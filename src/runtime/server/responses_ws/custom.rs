@@ -9,6 +9,7 @@ use super::super::AppState;
 use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
+use crate::error::GatewayError;
 use crate::fusion::{FusionEngine, should_fuse_turn};
 use crate::gateway::{RequestPlan, ResolvedModelRoute, StreamedResponseOutput};
 use crate::protocol::convert::collaboration;
@@ -275,9 +276,30 @@ async fn proxy_custom_responses_ws(
                 (stream, None)
             } else {
                 body["stream"] = Value::Bool(true);
-                let (stream, body) = engine
+                let (stream, body) = match engine
                     .stream_final_continuation_and_body(body, provider_routing.as_ref())
-                    .await?;
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(
+                        GatewayError::UpstreamStatus { .. }
+                        | GatewayError::Http(_)
+                        | GatewayError::Upstream(_),
+                    ) => {
+                        // A valid tool continuation can fail before a stream
+                        // exists. Keep provider details out of the client frame.
+                        super::send_responses_ws_failure(
+                            client_sender,
+                            None,
+                            Some(&model),
+                            "upstream request failed",
+                            "server_error",
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
+                    Err(other) => return Err(other.into()),
+                };
                 (stream, Some(body))
             }
         }

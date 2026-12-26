@@ -1367,6 +1367,7 @@ fn rewrite_named_unpaired_function_outputs(body: &mut serde_json::Value) -> usiz
 }
 
 fn rewrite_response_model(mut stream: ResponseStream, downstream_model: String) -> ResponseStream {
+    let virtual_route = super::router::virtual_route_id(&downstream_model).is_some();
     let rewritten = async_stream::stream! {
         let mut decoder = SseDecoder::default();
         while let Some(chunk) = stream.next().await {
@@ -1376,13 +1377,18 @@ fn rewrite_response_model(mut stream: ResponseStream, downstream_model: String) 
             };
             for event in decoder.push(&bytes) {
                 let event_name = event.event.as_deref().unwrap_or("message");
-                if !event_contains_response_metadata(event_name) {
+                let named = event_contains_response_metadata(event_name);
+                let route_metadata = virtual_route && event_name == "message"
+                    && (event.data.contains("\"response\"") || event.data.contains("\\u"));
+                if !named && !route_metadata {
                     yield Ok::<Bytes, Infallible>(encode_raw_event(event_name, &event.data));
                     continue;
                 }
                 match serde_json::from_str::<serde_json::Value>(&event.data) {
                     Ok(mut payload) => {
-                        if let Some(response) = payload.get_mut("response") {
+                        if (named || payload["type"].as_str().is_some_and(event_contains_response_metadata))
+                            && let Some(response) = payload.get_mut("response").filter(|value| value.is_object())
+                        {
                             response["model"] =
                                 serde_json::Value::String(downstream_model.clone());
                         }

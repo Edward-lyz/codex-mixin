@@ -44,6 +44,7 @@ pub(super) fn map_responses_with_timeout<S>(
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    let virtual_route = super::router::virtual_route_id(&downstream_model).is_some();
     async_stream::stream! {
         let mut decoder = SseDecoder::default();
         tokio::pin!(upstream);
@@ -70,7 +71,9 @@ where
                                 && (["response.completed", "response.incomplete", "response.failed", "\"error\""]
                                     .iter().any(|name| event.data.contains(name))
                                     || escaped_terminal_event(event.data.as_bytes()))));
-                        if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate
+                        let route_metadata = virtual_route && event_name == "message"
+                            && (event.data.contains("\"response\"") || event.data.contains("\\u"));
+                        if !event_contains_response_metadata(event_name) && !collaboration_item && !terminal_candidate && !route_metadata
                         {
                             if let Some(metadata) = attempt_metadata.as_ref()
                                 && event_name == "message"
@@ -93,8 +96,10 @@ where
                                 }
                                 rewrite_response_model_field(
                                     &mut payload,
+                                    event_name,
                                     &upstream_model,
                                     &downstream_model,
+                                    virtual_route,
                                 );
                                 yield Ok(encode_raw_event(event_name, &payload.to_string()));
                                 // A provider may leave the socket open after a terminal
@@ -118,8 +123,10 @@ where
                                             }
                                             rewrite_response_model_field(
                                                 &mut payload,
+                                                &recovered_name,
                                                 &upstream_model,
                                                 &downstream_model,
+                                                virtual_route,
                                             );
                                             yield Ok(encode_raw_event(&recovered_name, &payload.to_string()));
                                             if custom_timeout.is_some() && terminal_event(&payload, &recovered_name) {
@@ -296,13 +303,23 @@ fn split_malformed_metadata_events(event_name: &str, data: &str) -> Vec<(String,
     }
 }
 
-fn rewrite_response_model_field(payload: &mut Value, upstream_model: &str, downstream_model: &str) {
-    if let Some(model) = payload
+fn rewrite_response_model_field(
+    payload: &mut Value,
+    event_name: &str,
+    upstream_model: &str,
+    downstream_model: &str,
+    virtual_route: bool,
+) {
+    // Providers may report a snapshot instead of the requested model. A
+    // virtual route owns its public identity; direct requests keep snapshots.
+    let route_metadata = virtual_route
+        && event_contains_response_metadata(payload["type"].as_str().unwrap_or(event_name));
+    if let Some(response) = payload
         .get_mut("response")
-        .and_then(|response| response.get_mut("model"))
-        && model.as_str() == Some(upstream_model)
+        .filter(|value| value.is_object())
+        && (route_metadata || response["model"].as_str() == Some(upstream_model))
     {
-        *model = Value::String(downstream_model.to_owned());
+        response["model"] = Value::String(downstream_model.to_owned());
     }
 }
 

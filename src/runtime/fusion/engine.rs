@@ -355,12 +355,13 @@ impl FusionEngine {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        model = active_model,
-                        error = %error,
-                        "fusion time route failed"
-                    );
-                    yield Ok(failed_event(&fusion_model, &error.to_string()));
+                    let message = if is_recoverable_upstream_error(&error) {
+                        "upstream request failed".to_owned()
+                    } else {
+                        error.to_string()
+                    };
+                    tracing::warn!(model = active_model, error = %message, "fusion time route failed");
+                    yield Ok(failed_event(&fusion_model, &message));
                 }
             }
         };
