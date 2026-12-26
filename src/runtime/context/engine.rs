@@ -437,6 +437,18 @@ impl ContextEngine {
             drop(incoming);
             return self.current_view(session, window_tokens, Some(Cow::Owned(expanded)));
         };
+        // An exact replay can start with any role, for example an assistant
+        // greeting. Match the archived input and this particular parent's
+        // output without reading original bodies behind compressed blocks.
+        if !output.is_empty()
+            && let Some((prefix, rest)) = incoming.split_at_checked(prefix_len)
+            && rest.len() >= output.len()
+            && common_prefix_length(&output, rest)? == output.len()
+            && store.history_prefix(session, prefix, fingerprint, 0)?.1 == prefix_len
+        {
+            drop(store);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        }
         output.extend(incoming);
         store.sync_history_from(session, &output, fingerprint, prefix_len, tip.as_deref())?;
         drop(store);
