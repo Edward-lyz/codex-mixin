@@ -242,9 +242,26 @@ async fn claude_profiles_share_access_until_the_last_disconnect() {
 
     // Startup must reissue the key and register the still-managed personal
     // profile before a second connect/disconnect can revoke that credential.
-    let _gateway = start_claude_gateway(&root, &profile).await;
-    let mut active: Value = serde_json::from_slice(&fs::read(&personal).unwrap()).unwrap();
+    // Its background catalog refresh may also legitimately rewrite this file
+    // after runtime.json appears. Observe a real refresh before testing the
+    // byte-for-byte isolation of subsequent explicit profile commands.
     let original: Value = serde_json::from_slice(&previous).unwrap();
+    assert!(original["modelPicker"].is_object());
+    let mut stale = original.clone();
+    stale.as_object_mut().unwrap().remove("modelPicker");
+    fs::write(&personal, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let _gateway = start_claude_gateway(&root, &profile).await;
+    let mut active = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let current: Value = serde_json::from_slice(&fs::read(&personal).unwrap()).unwrap();
+            if current["modelPicker"] == original["modelPicker"] {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("startup did not restore the personal profile's model picker");
     assert!(active["env"]["ANTHROPIC_AUTH_TOKEN"] != original["env"]["ANTHROPIC_AUTH_TOKEN"]);
     active["hooks"] = json!({"Stop":[{"hooks":[{"type":"command","command":"personal-hook"}]}]});
     let personal_bytes = serde_json::to_vec(&active).unwrap();
