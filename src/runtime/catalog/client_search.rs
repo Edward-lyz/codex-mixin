@@ -35,13 +35,30 @@ impl ClientSearchMembers {
         }
         // Use the same effective endpoint and bridge policy as the serving
         // registry. Constructing a registry does not start any gateway tasks.
-        let registry = ProviderRegistry::new(config.providers.clone())?;
-        for provider in registry
-            .providers()
-            .iter()
-            .filter(|p| p.definition().enabled)
-        {
+        let official = super::official_models::selected_official_models(config)?;
+        // The legacy binding only publishes the current account selection.
+        // Keep cold-start route placeholders out of its advertised models.
+        let legacy = config
+            .default_openai_provider()
+            .filter(|primary| primary.is_default_account_binding())
+            .map(|primary| {
+                let ids = official
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect::<HashSet<_>>();
+                (primary.id.as_str(), ids)
+            });
+        let registry = ProviderRegistry::new(
+            super::official_models::runtime_provider_definitions(config, official),
+        )?;
+        for provider in registry.providers() {
             for model in &provider.definition().cached_models {
+                if let Some((id, selected)) = &legacy
+                    && provider.id() == *id
+                    && !selected.contains(&model.id)
+                {
+                    continue;
+                }
                 if model.supports_tool_search != Some(true)
                     && !provider.bridges_client_search(model)
                 {
@@ -50,31 +67,6 @@ impl ClientSearchMembers {
                 let slug = catalog_model_slug(&model.id, provider.id());
                 if registry.resolve(&slug).is_some() {
                     members.insert(config, &slug, provider.id());
-                }
-            }
-        }
-        if let Some(default) = config.default_openai_provider()
-            && default.is_default_account_binding()
-        {
-            // As in the serving registry, an explicitly cached entry takes
-            // precedence over metadata added from the selected account list.
-            let cached: std::collections::HashMap<_, _> = default
-                .cached_models
-                .iter()
-                .map(|model| (model.id.as_str(), model.supports_tool_search))
-                .collect();
-            for model in super::official_models::selected_official_models(config)? {
-                if cached
-                    .get(model.id.as_str())
-                    .copied()
-                    .unwrap_or(model.supports_tool_search)
-                    == Some(true)
-                {
-                    members.insert(
-                        config,
-                        &catalog_model_slug(&model.id, &default.id),
-                        &default.id,
-                    );
                 }
             }
         }

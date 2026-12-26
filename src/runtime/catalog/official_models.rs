@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use crate::config::{GatewayConfig, load_stored_config_read_only, stored_config_path};
 use crate::provider::{
-    ModelSelectionMode, ProviderModel, compare_model_ids, official_models_from_catalog,
+    ModelSelectionMode, ProviderDefinition, ProviderModel, compare_model_ids,
+    official_models_from_catalog,
 };
 
 use super::{apply_official_context_overrides, load_template_catalog};
@@ -202,6 +203,65 @@ pub fn selected_official_models(config: &GatewayConfig) -> anyhow::Result<Vec<Pr
             model
         })
         .collect())
+}
+
+/// Build the same routing cache for serving requests and migrating a managed
+/// catalog. A named primary already has a provider row. Its explicit metadata
+/// wins even when the account directory advertises different capabilities.
+pub(crate) fn runtime_provider_definitions(
+    config: &GatewayConfig,
+    selected_official: Vec<ProviderModel>,
+) -> Vec<ProviderDefinition> {
+    let mut providers = config.providers.clone();
+    let Some(primary) = config.default_openai_provider() else {
+        return providers;
+    };
+    let index = providers
+        .iter()
+        .position(|provider| provider.id == primary.id)
+        .unwrap_or_else(|| {
+            providers.push(primary.clone());
+            providers.len() - 1
+        });
+    let provider = &mut providers[index];
+    for model in selected_official {
+        if !provider
+            .cached_models
+            .iter()
+            .any(|cached| cached.id == model.id)
+        {
+            provider.cached_models.push(model);
+        }
+    }
+    // Explicit legacy selections and route references remain addressable
+    // during cold start, independently of the published catalog.
+    let legacy_references = config
+        .failover_routes
+        .iter()
+        .flat_map(crate::config::FailoverRoute::models)
+        .map(String::as_str)
+        .chain(
+            config
+                .fusion_profiles
+                .iter()
+                .flat_map(crate::config::FusionProfile::referenced_models),
+        )
+        .filter_map(|reference| reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX));
+    let legacy_models: Vec<&str> = match primary.model_selection {
+        ModelSelectionMode::Selected => {
+            primary.selected_models.iter().map(String::as_str).collect()
+        }
+        ModelSelectionMode::All => legacy_references.collect(),
+    };
+    for id in legacy_models {
+        if !provider.cached_models.iter().any(|model| model.id == id) {
+            provider.cached_models.push(ProviderModel {
+                id: id.to_owned(),
+                ..Default::default()
+            });
+        }
+    }
+    providers
 }
 
 pub fn apply_account_model_metadata(
