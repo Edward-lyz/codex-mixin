@@ -33,6 +33,8 @@ pub fn isolate(command: &mut Command, root: &Path) {
         // `$GROK_HOME/sessions`, so keep it on the isolated home as well.
         .env("GROK_HOME", root.join("home").join(".grok"))
         .env("CLAUDE_CONFIG_DIR", root.join("home").join(".claude"))
+        // Pi's private bin directory can otherwise point at a real install.
+        .env_remove("PI_CODING_AGENT_DIR")
         // A developer's exported setup token would add a discovered provider.
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env("CODEX_GATEWAY_CONFIG", root.join("config.json"))
