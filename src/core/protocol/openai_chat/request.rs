@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::content::{append_input_item, relocate_tool_message_images};
 use super::tools::convert_tools;
 use super::*;
@@ -34,8 +36,14 @@ pub(crate) fn responses_to_openai_chat(
         Some(Value::String(text)) => messages.push(json!({"role":"user","content":text})),
         Some(Value::Array(items)) => {
             let replay_model = body.get("model").and_then(Value::as_str);
-            for item in items {
-                append_input_item(item, &mut messages, replay_model, compaction_secret)?;
+            // A decoded checkpoint also becomes a system message, but it
+            // separates histories and must never move through a tool batch.
+            for segment in items.split_inclusive(|item| item["type"] == "compaction") {
+                let start = messages.len();
+                for item in segment {
+                    append_input_item(item, &mut messages, replay_model, compaction_secret)?;
+                }
+                group_tool_results(&mut messages[start..]);
             }
         }
         Some(_) => {
@@ -154,6 +162,40 @@ pub(crate) fn responses_to_openai_chat(
         request,
         tool_names,
     })
+}
+
+// Codex can put a developer resize notice between two tool results. Chat
+// requires all replies adjacent to the assistant, before image relocation.
+// Only move notices in a complete, unambiguous exchange. Stable ordering
+// preserves the order of both the results and the notices.
+fn group_tool_results(messages: &mut [Value]) {
+    let is_tool = |message: &Value| message["role"] == "tool";
+    for turn in messages.chunk_by_mut(|_, next| is_tool(next) || next["role"] == "system") {
+        let Some((assistant, replies)) = turn.split_first_mut() else {
+            continue;
+        };
+        let Some(calls) = assistant["tool_calls"].as_array() else {
+            continue;
+        };
+        if !replies.iter().skip_while(|m| is_tool(m)).any(is_tool) {
+            continue;
+        }
+        let mut pending: HashSet<_> = calls
+            .iter()
+            .filter_map(|call| call["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if pending.len() == calls.len()
+            && replies.iter().filter(|m| is_tool(m)).all(|reply| {
+                reply["tool_call_id"]
+                    .as_str()
+                    .is_some_and(|id| pending.remove(id))
+            })
+            && pending.is_empty()
+        {
+            replies.sort_by_key(|message| !is_tool(message));
+        }
+    }
 }
 
 #[cfg(test)]

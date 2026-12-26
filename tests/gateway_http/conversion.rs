@@ -229,6 +229,132 @@ async fn responses_parallel_tool_results_keep_media_with_client_search_output() 
 }
 
 #[tokio::test]
+async fn chat_keeps_parallel_results_together_across_resize_notices_and_replay() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let notice = "<image_resize_notice>Resized from 32x32 to 16x16.</image_resize_notice>";
+    let mut request = json!({
+        "model":"gpt-5.6-sol-custom","stream":true,
+        "input":[
+            {"role":"user","content":"compare"},
+            {"type":"function_call","call_id":"notes","name":"read_file","arguments":"{}"},
+            {"type":"function_call","call_id":"img","name":"view_image","arguments":"{}"},
+            {"type":"function_call_output","call_id":"img","output":[
+                {"type":"input_image","image_url":png_data_url(16,16)}
+            ]},
+            {"role":"developer","content":[{"type":"input_text","text":notice}]},
+            {"type":"message","role":"system","content":"check the title"},
+            {"type":"function_call_output","call_id":"notes","output":"notes text"},
+            {"role":"user","content":"what changed?"}
+        ]
+    });
+    for replay in [false, true] {
+        if replay {
+            request["input"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"title changed"}),
+                json!({"role":"user","content":"check again"}),
+            ]);
+        }
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+        let sent = requests.lock().unwrap();
+        let messages = sent.last().unwrap()["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "compare");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "notes");
+        assert_eq!(messages[1]["tool_calls"][1]["id"], "img");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "img");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "notes");
+        assert_eq!(messages[3]["content"], "notes text");
+        let notice_at = if replay {
+            assert_eq!(messages.len(), 9);
+            assert_eq!(messages[2]["content"], TOOL_IMAGE_PLACEHOLDER);
+            assert_eq!(messages[8]["content"], "check again");
+            4
+        } else {
+            assert_eq!(messages.len(), 8);
+            assert_eq!(messages[4]["role"], "user");
+            assert_eq!(messages[4]["content"][1]["type"], "image_url");
+            5
+        };
+        assert_eq!(messages[notice_at]["role"], "system");
+        assert_eq!(messages[notice_at]["content"][0]["text"], notice);
+        assert_eq!(messages[notice_at + 1]["content"], "check the title");
+        assert_eq!(messages[notice_at + 2]["content"], "what changed?");
+    }
+}
+
+#[tokio::test]
+async fn chat_keeps_notices_in_place_for_incomplete_or_mismatched_tool_results() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    // The mock records even invalid exchanges. Neither a duplicate nor a
+    // result beyond a new turn or checkpoint can complete the original batch.
+    for (id, boundary) in [
+        ("a", None),
+        ("other", None),
+        ("b", Some(json!({"role":"user","content":"new turn"}))),
+        ("b", Some(json!({"role":"assistant","content":"new reply"}))),
+        (
+            "b",
+            Some(json!({"type":"compaction","encrypted_content":"opaque"})),
+        ),
+    ] {
+        let mut input = vec![
+            json!({"type":"function_call","call_id":"a","name":"read","arguments":"{}"}),
+            json!({"type":"function_call","call_id":"b","name":"read","arguments":"{}"}),
+            json!({"role":"system","content":"keep here"}),
+            json!({"type":"function_call_output","call_id":"a","output":"first"}),
+        ];
+        if let Some(boundary) = boundary {
+            input.push(boundary);
+        }
+        input.push(json!({"type":"function_call_output","call_id":id,"output":"second"}));
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":"gpt-5.6-sol-custom","stream":true,"input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+        let sent = requests.lock().unwrap();
+        let messages = sent.last().unwrap()["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "system");
+        assert_eq!(messages[1]["content"], "keep here");
+        assert_eq!(messages[2]["tool_call_id"], "a");
+        assert_eq!(messages.last().unwrap()["tool_call_id"], id);
+    }
+}
+
+#[tokio::test]
 async fn responses_does_not_pull_a_late_tool_result_into_an_incomplete_turn() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let gateway_url = spawn_gateway(upstream_url).await;
