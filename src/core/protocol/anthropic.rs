@@ -73,26 +73,33 @@ where
     D: serde::Deserializer<'de>,
 {
     // Catalogs may repeat keys or emit both canonical names and their aliases.
-    // Value keeps the last duplicate; canonical non-null metadata wins aliases.
+    // Value keeps the last duplicate. Prefer each usable canonical value.
     let models = Vec::<Value>::deserialize(deserializer)?;
     models
         .into_iter()
         .map(|mut model| {
             if let Some(fields) = model.as_object_mut() {
-                for (canonical, aliases) in [
-                    ("display_name", &["name"][..]),
-                    ("context_window", &["context_length"][..]),
-                    (
-                        "max_output_tokens",
-                        &["max_tokens", "max_completion_tokens"][..],
-                    ),
+                if let Some(name) = fields.remove("name")
+                    && fields.get("display_name").is_none_or(Value::is_null)
+                {
+                    fields.insert("display_name".to_owned(), name);
+                }
+                // LiteLLM may only advertise an input limit. An unusable optional
+                // budget must not hide another limit or invalidate the whole list.
+                for keys in [
+                    ["context_window", "context_length", "max_input_tokens"],
+                    ["max_output_tokens", "max_tokens", "max_completion_tokens"],
                 ] {
-                    for alias in aliases {
-                        if let Some(value) = fields.remove(*alias)
-                            && fields.get(canonical).is_none_or(Value::is_null)
-                        {
-                            fields.insert(canonical.to_owned(), value);
+                    // Remove all aliases before serde checks for duplicate fields.
+                    let limits = keys.map(|key| {
+                        let value = fields.remove(key)?;
+                        if !value.is_null() && !value.is_u64() {
+                            tracing::debug!(field = key, "ignoring malformed catalog token limit");
                         }
+                        value.as_u64().filter(|&tokens| tokens > 0)
+                    });
+                    if let Some(limit) = limits.into_iter().flatten().next() {
+                        fields.insert(keys[0].to_owned(), Value::from(limit));
                     }
                 }
             }
