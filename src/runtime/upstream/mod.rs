@@ -831,16 +831,9 @@ impl UpstreamAccess {
                 *native_body = Some(body);
                 response
             } else {
-                let sent = self
+                let (response, retained) = self
                     .send_json_retaining(upstream_request, request, provider.aws_sigv4())
-                    .await;
-                let (response, retained) = sent.inspect_err(|error| {
-                    tracing::error!(
-                        provider_id = provider.id(),
-                        error = %crate::error::format_error_chain(error),
-                        "provider messages request failed before receiving a response"
-                    );
-                })?;
+                    .await?;
                 request = retained;
                 response
             };

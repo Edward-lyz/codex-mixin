@@ -1058,13 +1058,7 @@ impl WarmupManager {
                     }
                     Some(AgyWarmupTransport::Http) => self
                         .upstream
-                        .send_gemini_http(
-                            provider,
-                            job.key.model.as_str(),
-                            job.key.model.as_str(),
-                            None,
-                            replay.clone(),
-                        )
+                        .send_gemini_http(provider, job.key.model.as_str(), None, replay.clone())
                         .await
                         .map(|response| response.bytes_stream().boxed()),
                     None => {
