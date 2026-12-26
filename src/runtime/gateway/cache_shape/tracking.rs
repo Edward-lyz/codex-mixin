@@ -936,6 +936,17 @@ pub(crate) fn observe_upstream_cache_usage<S>(
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    observe_provider_stream(upstream, observation, false)
+}
+
+pub(crate) fn observe_provider_stream<S>(
+    upstream: S,
+    observation: Option<PrefixObservation>,
+    translated_anthropic: bool,
+) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
     async_stream::stream! {
         let mut decoder = SseDecoder::default();
         let mut report = observation.map(UpstreamCacheObserver::new);
@@ -959,13 +970,25 @@ where
                         report.terminal = true;
                         continue;
                     }
-                    if !report.needs_event(event.data.as_bytes()) {
+                    // The truncating delta can omit usage, even after the
+                    // first token. Escaped JSON names are valid too.
+                    let possible_stop = translated_anthropic
+                        && (event.data.contains("message_delta") || event.data.contains(r"\u"));
+                    if !possible_stop && !report.needs_event(event.data.as_bytes()) {
                         continue;
                     }
                     let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
                         continue;
                     };
                     report.observe_value(&data);
+                    if translated_anthropic
+                        && crate::protocol::openai_events::anthropic_output_truncated(&data)
+                    {
+                        // The mapper returns at this event. Never count a
+                        // later, unconsumed frame from the same network read.
+                        report.terminal = true;
+                        break;
+                    }
                 }
             }
             yield chunk;
