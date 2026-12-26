@@ -17,12 +17,11 @@ fn encode_sse(event: &str, payload: &Value) -> Option<Bytes> {
     }
 }
 
-pub(super) fn progress_event(profile: &FusionProfile, delta: &str) -> Bytes {
-    let model = profile.model_slug();
+pub(super) fn progress_event(model: &str, show_intermediate_results: bool, delta: &str) -> Bytes {
     // Planning precedes response.created. In final-only mode, send a comment
     // instead of a reasoning delta without an active output item. Serialize the
     // status to keep line breaks in model names out of the SSE framing.
-    if !profile.show_intermediate_results {
+    if !show_intermediate_results {
         let status = json!({"item_id": "fusion_progress", "model": model, "delta": delta});
         return Bytes::from(format!(": {status}\n\n"));
     }

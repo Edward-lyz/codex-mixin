@@ -62,9 +62,13 @@ impl<'a> ModelRouter<'a> {
     }
 
     pub(crate) fn resolve(self, model: &str) -> Result<ResolvedModelRoute, GatewayError> {
-        if let Some(profile_id) = model
+        // Slash-free clients also receive virtual route IDs in flat form.
+        // Decode for profile lookup only, keeping the original client ID.
+        let decoded = crate::provider::unflatten_model_id(model);
+        let entry = decoded.as_deref().unwrap_or(model);
+        if let Some(profile_id) = entry
             .strip_prefix(FUSION_MODEL_PREFIX)
-            .or_else(|| model.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
+            .or_else(|| entry.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
         {
             // Resolve the primary target here; the request plan retains the
             // named entry so execution selects its own fallback chain.
