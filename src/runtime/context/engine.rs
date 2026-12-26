@@ -386,9 +386,12 @@ impl ContextEngine {
         window_tokens: u64,
     ) -> Result<TurnView> {
         let mut store = self.lock()?;
-        if let Some(owner) = store.response_owner(response_id)?
-            && owner != session
-        {
+        let Some(owner) = store.response_owner(response_id)? else {
+            require_client_history(&store, session, response_id, &incoming)?;
+            drop(store);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        };
+        if owner != session {
             bail!(
                 "response id {response_id} belongs to context session {}",
                 session_display_name(&owner)
@@ -404,11 +407,7 @@ impl ContextEngine {
         }
         let anchor = store.response_anchor(session, response_id)?;
         let Some((mut output, prefix_len, tip)) = anchor else {
-            if incoming.is_empty() {
-                bail!("unknown response id {response_id}");
-            }
-            drop(store);
-            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+            bail!("unknown response id {response_id}");
         };
         if output.iter().any(checkpoint::is_checkpoint_item) {
             // A compaction response carries a checkpoint instead of assistant
@@ -648,13 +647,7 @@ impl ContextEngine {
                     crate::context::types::session_display_name(&owner)
                 );
             }
-            if incoming.is_empty() {
-                bail!("unknown response id {response_id}");
-            }
-            tracing::warn!(
-                response_id,
-                "context engine rebuilds an unknown response id from the client history"
-            );
+            require_client_history(&store, session, response_id, incoming)?;
             return Ok(incoming.to_vec());
         };
         let mut full = store.history_items(session)?;
@@ -1141,6 +1134,62 @@ fn session_aliases(id: &str) -> [String; 4] {
         )
         .to_string(),
     ]
+}
+
+/// A suffix can contain a complete exchange of its own. Require the opening
+/// through the first user request before replacing an existing archive.
+fn require_client_history(
+    store: &Store,
+    session: &str,
+    response_id: &str,
+    incoming: &[Value],
+) -> Result<()> {
+    if !replays_opening(store, session, incoming)? {
+        bail!(
+            "unknown response id {response_id}. Resend the full conversation history from the original request"
+        );
+    }
+    tracing::warn!("context engine rebuilds an unknown response id from the client history");
+    Ok(())
+}
+
+fn replays_opening(store: &Store, session: &str, items: &[Value]) -> Result<bool> {
+    let Some(first) = items.iter().position(|item| item["role"] == "user") else {
+        return Ok(false);
+    };
+    // A greeting is part of the opening to verify. Only a reply *after*
+    // the first user request counts as evidence of an earlier exchange.
+    if !has_client_history(&items[first..]) {
+        return Ok(false);
+    }
+    let (length, shared) = store.history_prefix(session, &items[..=first], fingerprint, 0)?;
+    if length == 0 {
+        // Without a local opening we cannot authenticate a leading reply.
+        return Ok(first == 0 || has_client_history(items));
+    }
+    if shared > first {
+        return Ok(true);
+    }
+    if shared < first {
+        return Ok(false);
+    }
+    // Responses clients also send a single text prompt in shorthand. Compare
+    // the other representation without rewriting the client's actual items.
+    let alternate = match &items[first]["content"] {
+        Value::String(text) => json!({
+            "type":"message", "role":"user", "content":[{"type":"input_text","text":text}]
+        }),
+        Value::Array(parts)
+            if parts.len() == 1
+                && parts[0]["type"] == "input_text"
+                && parts[0]["text"].is_string() =>
+        {
+            json!({"role":"user", "content":parts[0]["text"]})
+        }
+        _ => return Ok(false),
+    };
+    let (_, shared) = store.history_prefix(session, &[alternate], fingerprint, first)?;
+    Ok(shared == 1)
 }
 
 fn common_prefix_length(left: &[Value], right: &[Value]) -> Result<usize> {
