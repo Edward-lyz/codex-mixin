@@ -208,6 +208,9 @@ pub(crate) fn allowance_recorder(
     let path = limits_path(&provider_id);
     let (updates, mut pending) = tokio::sync::watch::channel(Value::Null);
     let record = move |headers: &Value| {
+        let Some(owner) = owner.as_deref() else {
+            return;
+        };
         let now = Utc::now();
         let windows = measured_windows(headers);
         if windows.is_empty() {
@@ -381,9 +384,10 @@ pub fn fetch_claude_code_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec
     let snapshot = read_allowance(file)?;
     let profile = uses_isolated_profile(provider_id)
         .then(|| crate::platform::oauth::claude_code_account_config_dir(provider_id));
-    let owner = claude_allowance_owner(profile.as_deref(), &provider.definition().auth.api_key);
+    let owner = claude_allowance_owner(profile.as_deref(), &provider.definition().auth.api_key)
+        .context("cannot identify the current Claude Code account for its allowance")?;
     anyhow::ensure!(
-        snapshot["owner"].as_str() == owner.as_deref(),
+        snapshot["owner"].as_str() == Some(owner.as_str()),
         "no allowance recorded for the current Claude Code account yet"
     );
     let now = Utc::now();

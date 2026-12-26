@@ -122,7 +122,9 @@ fn install_fake_cli(root: &Path) -> std::path::PathBuf {
     // An interactive login leaves this credential file behind.
     let login = root.join("home/.claude/.credentials.json");
     std::fs::create_dir_all(login.parent().unwrap()).unwrap();
-    std::fs::write(&login, r#"{"claudeAiOauth":{"refreshToken":"refresh"}}"#).unwrap();
+    if !login.exists() {
+        std::fs::write(&login, r#"{"claudeAiOauth":{"refreshToken":"refresh"}}"#).unwrap();
+    }
     bin
 }
 
@@ -634,16 +636,29 @@ async fn partial_reply_keeps_only_this_accounts_active_week_with_its_capture_tim
 }
 
 #[tokio::test]
-async fn allowance_lock_contention_does_not_hold_up_the_stream_or_reuse_unbound_windows() {
+async fn refresh_only_logins_are_isolated_and_lock_contention_does_not_hold_up_the_stream() {
     let root = tempfile::tempdir().unwrap();
     let snapshot = root.path().join("oauth/claude-code-limits.json");
-    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
-    // A login without an account ID provides no evidence for carrying the
-    // previous week forward, even if the provider ID did not change.
+    let (gateway, address, path) = start_claude_gateway(root.path()).await;
     allowance_turn(address, "both windows").await;
     let initial = next_snapshot(&snapshot, 0).await;
+    assert_eq!(quota_rows(root.path(), &path).await.len(), 2);
+    assert!(!initial.to_string().contains("refresh"));
+    drop(gateway);
+    // Both accounts lack an account UUID. B must not see A's weekly
+    // allowance on cold start or after B's first partial reply.
+    fs::write(
+        root.path().join("home/.claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"refreshToken":"synthetic-refresh-b"}}"#,
+    )
+    .unwrap();
+    let cold = quota_rows(root.path(), &path).await;
+    assert_eq!(cold.len(), 1);
+    assert!(cold[0]["value"].is_null() && cold[0]["error"].is_string());
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
     allowance_turn(address, "five-hour only").await;
     let current = next_snapshot(&snapshot, initial["captured_at_ms"].as_i64().unwrap()).await;
+    assert!(!current.to_string().contains("synthetic-refresh-b"));
     assert!(current["windows"]["seven_day"].is_null());
     let rows = quota_rows(root.path(), &path).await;
     assert_eq!(rows.len(), 1);
@@ -664,43 +679,14 @@ async fn allowance_lock_contention_does_not_hold_up_the_stream_or_reuse_unbound_
     drop(lock);
 }
 
-#[test]
-fn claude_code_allowance_from_replies_reaches_quota() {
-    // Reuses the gateway test's login layout; the allowance arrives with replies.
+#[tokio::test]
+async fn claude_code_allowance_from_replies_reaches_quota() {
     let root = tempfile::tempdir().unwrap();
     let snapshot = root.path().join("oauth/claude-code-limits.json");
-    std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-    let reset = chrono::Utc::now().timestamp() + 3600;
-    std::fs::write(
-        &snapshot,
-        json!({"captured_at_ms": chrono::Utc::now().timestamp_millis(), "windows": {
-            "five_hour": {"utilization": 0.35, "reset": reset},
-            "seven_day": {"utilization": 0.05, "reset": reset + 86400}}})
-        .to_string(),
-    )
-    .unwrap();
-    let login = root.path().join("home/.claude/.credentials.json");
-    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
-    std::fs::write(&login, r#"{"claudeAiOauth":{"refreshToken":"refresh"}}"#).unwrap();
-    let bin = install_fake_cli(root.path());
-    let mut quota = common::cli(root.path());
-    quota
-        .env(
-            "PATH",
-            std::env::join_paths(
-                std::iter::once(bin)
-                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-            )
-            .unwrap(),
-        )
-        .args(["--no-tui", "quota", "--provider", "claude-code", "--json"]);
-    let output = quota.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
+    allowance_turn(address, "both windows").await;
+    let mut measured = next_snapshot(&snapshot, 0).await;
+    let rows = quota_rows(root.path(), &path).await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["quota_id"], "five_hour");
     assert_eq!(rows[0]["used"], 35.0);
@@ -708,33 +694,26 @@ fn claude_code_allowance_from_replies_reaches_quota() {
     assert_eq!(rows[1]["used"], 5.0);
 
     // Before a new reply arrives there is no reading for the next week.
-    let mut expired: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
-    expired["windows"]["seven_day"]["reset"] = json!(chrono::Utc::now().timestamp() - 60);
-    fs::write(&snapshot, expired.to_string()).unwrap();
-    let output = quota.output().unwrap();
-    assert!(output.status.success());
-    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    measured["windows"]["seven_day"]["reset"] = json!(chrono::Utc::now().timestamp() - 60);
+    fs::write(&snapshot, measured.to_string()).unwrap();
+    let rows = quota_rows(root.path(), &path).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["quota_id"], "five_hour");
 
     // A missing measurement cannot stand in for a reported zero.
-    fs::write(
-        &snapshot,
-        json!({
-            "captured_at_ms": chrono::Utc::now().timestamp_millis(),
-            "windows": {
-                "five_hour": {"reset": reset},
-                "seven_day": {"utilization": 0.0, "reset": 0}
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let output = quota.output().unwrap();
-    assert!(output.status.success());
-    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    measured["windows"]["five_hour"]["utilization"] = Value::Null;
+    measured["windows"]["seven_day"] = json!({"utilization": 0.0, "reset": 0});
+    fs::write(&snapshot, measured.to_string()).unwrap();
+    let rows = quota_rows(root.path(), &path).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["quota_id"], "seven_day");
     assert_eq!(rows[0]["used"], 0.0);
     assert_eq!(rows[0]["reset_at"], Value::Null);
+
+    // A legacy snapshot has no proof that it belongs to the active login.
+    measured.as_object_mut().unwrap().remove("owner");
+    fs::write(&snapshot, measured.to_string()).unwrap();
+    let rows = quota_rows(root.path(), &path).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["value"].is_null() && rows[0]["error"].is_string());
 }
