@@ -3,6 +3,7 @@ pub(super) const CUSTOM_MODEL_MARKER: &str = "codex_mixin_managed";
 pub(super) const UPSTREAM_MODEL_MARKER: &str = "codex_mixin_upstream_model";
 pub(super) const SUPPORTS_THINKING_MARKER: &str = "codex_mixin_supports_thinking";
 
+mod client_search;
 mod generation;
 mod managed;
 pub mod official;
