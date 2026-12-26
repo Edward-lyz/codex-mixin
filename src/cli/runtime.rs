@@ -121,21 +121,13 @@ impl Drop for RuntimeMetadataGuard {
     }
 }
 
-/// Where the running gateway writes its structured diagnostics events.
+/// Where this process writes structured diagnostics events.
 ///
-/// The server layer must not resolve stored configuration, so the CLI passes
-/// this path down through an environment variable and the daemon child
-/// inherits it. Diagnostics read the same path rather than parsing log text.
+/// State-directory resolution stays in the CLI; the server layer is handed
+/// the result through [`codex_mixin::error::configure_diagnostic_events`].
 pub(super) fn diagnostic_events_path() -> PathBuf {
-    std::env::var_os(codex_mixin::error::DIAGNOSTIC_EVENTS_FILE_ENV)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| state_dir().join("gateway-events.jsonl"))
+    state_dir().join("gateway-events.jsonl")
 }
-
-/// The variable the daemon parent passes to its child so the server layer,
-/// which must not resolve stored configuration, learns where to write.
-pub(super) const DIAGNOSTIC_EVENTS_ENV: &str = codex_mixin::error::DIAGNOSTIC_EVENTS_FILE_ENV;
 
 pub(super) fn state_dir() -> PathBuf {
     stored_config_path()

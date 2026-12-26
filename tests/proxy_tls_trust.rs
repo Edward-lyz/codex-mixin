@@ -671,6 +671,176 @@ async fn an_unwritable_diagnostics_record_still_starts_and_stops_the_gateway() {
     );
 }
 
+/// The common foreground entrypoint records its events too.
+///
+/// This start is not spawned by a daemon parent, so nothing hands it an event
+/// file location: it has to install one itself, and the run marker and the
+/// certificate event must land in the same file doctor reads. The shared
+/// fixture deliberately carries no event-file variable, so this exercises the
+/// real foreground path rather than an inherited configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_start_records_its_own_certificate_event() {
+    let untrusted = spawn_untrusted_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(
+        root,
+        &config(format!("https://{untrusted}"), Some(GATEWAY_KEY.to_owned())),
+    );
+    let log = root.join("logs").join("foreground.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let events = root.join("gateway-events.jsonl");
+    assert!(
+        !events.exists(),
+        "nothing must have recorded an event before the foreground start"
+    );
+
+    let mut gateway = common::tokio_cli(root);
+    gateway
+        .args([
+            "--no-tui",
+            "service",
+            "start",
+            "--foreground",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+        ])
+        .arg(&log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = gateway.spawn().unwrap();
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    wait_for_log(&log, "codex-mixin listening").await;
+
+    let model = format!("{MODEL_ID}-{PROVIDER_ID}");
+    let response = reqwest::Client::new()
+        .post(format!("http://{bind}/v1/chat/completions"))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    wait_for_log(&log, "upstream_tls_certificate_untrusted").await;
+    wait_for_log(&events, "upstream_tls_certificate_untrusted").await;
+
+    // One file, one run: the run marker and the certificate event agree.
+    let recorded = std::fs::read_to_string(&events).unwrap();
+    assert!(
+        recorded.contains("\"event\":\"gateway_run_started\""),
+        "the foreground start must mark its own run: {recorded}"
+    );
+    assert!(
+        recorded.contains("\"event\":\"upstream_tls_certificate_untrusted\""),
+        "the foreground gateway must record the structured event: {recorded}"
+    );
+
+    // The foreground process must still shut down cleanly, and doctor must
+    // read that same file afterwards.
+    codex_mixin::platform::send_process_signal(child.id().unwrap(), "TERM").unwrap();
+    let status = tokio::time::timeout(STARTUP_TIMEOUT, child.wait())
+        .await
+        .expect("the foreground gateway did not exit after SIGTERM")
+        .unwrap();
+    assert!(status.success(), "unexpected exit status: {status}");
+
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "error",
+        "doctor must read the foreground run's own event file: {report}"
+    );
+}
+
+/// A diagnostics target that can block a writer must not wedge the gateway.
+///
+/// A FIFO blocks on `open` until a reader appears. Recording is best-effort
+/// and off the request path, so a start with such a target still serves, still
+/// reports the certificate failure on its own log, and still exits; doctor
+/// treats the unreadable target as unknown rather than as a clean bill of
+/// health.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_diagnostics_target_never_stalls_the_gateway() {
+    let untrusted = spawn_untrusted_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(
+        root,
+        &config(format!("https://{untrusted}"), Some(GATEWAY_KEY.to_owned())),
+    );
+    let log = root.join("logs").join("fifo.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let events = root.join("gateway-events.jsonl");
+    // A test-only OS fixture, exactly as tests may prepare per-OS state. No
+    // production code grows a special-file API for this.
+    let made = std::process::Command::new("mkfifo")
+        .arg(&events)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo failed");
+
+    let mut gateway = common::tokio_cli(root);
+    gateway
+        .args([
+            "--no-tui",
+            "service",
+            "start",
+            "--foreground",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+        ])
+        .arg(&log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = gateway.spawn().unwrap();
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    wait_for_log(&log, "codex-mixin listening").await;
+
+    let model = format!("{MODEL_ID}-{PROVIDER_ID}");
+    let response = tokio::time::timeout(
+        STARTUP_TIMEOUT,
+        reqwest::Client::new()
+            .post(format!("http://{bind}/v1/chat/completions"))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+            }))
+            .send(),
+    )
+    .await
+    .expect("a blocking diagnostics target stalled the request path")
+    .unwrap();
+    assert!(!response.status().is_success());
+    wait_for_log(&log, "upstream_tls_certificate_untrusted").await;
+
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "warning",
+        "an unreadable event target is unknown, not a clean bill of health: {report}"
+    );
+
+    codex_mixin::platform::send_process_signal(child.id().unwrap(), "TERM").unwrap();
+    let status = tokio::time::timeout(STARTUP_TIMEOUT, child.wait())
+        .await
+        .expect("a blocking diagnostics target kept the gateway from exiting")
+        .unwrap();
+    assert!(status.success(), "unexpected exit status: {status}");
+}
+
 /// A start that the already-running check rejects never ran a gateway, so it
 /// must leave the recorded log location alone: otherwise `service logs` and
 /// `doctor` would read the log of a command that produced no gateway run,

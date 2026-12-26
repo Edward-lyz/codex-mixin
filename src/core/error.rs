@@ -89,14 +89,26 @@ pub const TLS_CERTIFICATE_EVENT_SUMMARY: &str = "an upstream TLS certificate was
 /// it too, so a record that merely quotes the summary is not evidence.
 pub const TLS_CERTIFICATE_EVENT_MODULE: &str = "codex_mixin::runtime::server::error_response";
 
-/// Environment variable naming the structured diagnostics event file.
+/// Where the process writes structured diagnostics events, one JSON object
+/// per line. Fixed fields only, so an event is never confused with free-form
+/// log text that happens to quote the same words.
 ///
-/// The gateway is started by the CLI, which resolves the state directory and
-/// passes the path down; the server layer itself must not consult stored
-/// configuration, so it reads only this variable. Records are one JSON
-/// object per line, which keeps an event distinguishable from free-form log
-/// text that happens to quote the same words.
-pub const DIAGNOSTIC_EVENTS_FILE_ENV: &str = "CODEX_MIXIN_DIAGNOSTIC_EVENTS_FILE";
+/// The CLI resolves the state directory and installs the path once, before
+/// the gateway starts; the server layer must not consult stored
+/// configuration, so it only ever reads this cell. A process-wide cell rather
+/// than an environment variable because the foreground gateway *is* this
+/// process: an inherited variable would configure the daemon child but leave
+/// the common foreground entrypoint unconfigured.
+static DIAGNOSTIC_EVENTS_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Installs the event file location for this process.
+///
+/// Idempotent and safe to call for every CLI command: only a gateway writes
+/// events, so installing the path for a report command has no effect beyond
+/// remembering where its events would go.
+pub fn configure_diagnostic_events(path: std::path::PathBuf) {
+    let _ = DIAGNOSTIC_EVENTS_PATH.set(path);
+}
 
 /// The run marker written once a gateway holds its running identity, so a
 /// later reader can tell an old run's certificate failure from this run's.
@@ -119,32 +131,43 @@ pub fn tls_certificate_event() -> DiagnosticEvent<'static> {
     }
 }
 
-/// The event file the gateway was told to write, if the CLI configured one.
-pub fn diagnostic_events_path_from_env() -> Option<std::path::PathBuf> {
-    std::env::var_os(DIAGNOSTIC_EVENTS_FILE_ENV)
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
+/// The event file the CLI configured, if it configured one.
+pub fn diagnostic_events_path() -> Option<&'static std::path::Path> {
+    DIAGNOSTIC_EVENTS_PATH
+        .get()
+        .map(std::path::PathBuf::as_path)
 }
 
 /// Appends one structured event. Best-effort by contract: diagnostics must
 /// never change the outcome of a request or of a start, so a write failure is
-/// reported on the log and otherwise ignored.
+/// reported on the log and otherwise ignored, and the write itself never runs
+/// on the caller's thread.
+///
+/// Serializing here and handing owned bytes to a plain thread keeps file I/O
+/// out of the async request and start paths: opening a FIFO or a device can
+/// block indefinitely, and a blocked runtime worker would stall unrelated
+/// requests even though this record is only a diagnostic. A detached thread
+/// may be cut off by process exit, which is acceptable for a best-effort
+/// record and is why the caller logs the event as well.
 pub fn record_diagnostic_event(event: &DiagnosticEvent<'_>) {
-    let Some(path) = diagnostic_events_path_from_env() else {
+    let Some(path) = diagnostic_events_path().map(std::path::Path::to_path_buf) else {
         return;
     };
-    if let Err(error) = append_diagnostic_event(&path, event) {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "a diagnostics event could not be recorded"
-        );
-    }
+    let Ok(mut line) = serde_json::to_vec(event) else {
+        return;
+    };
+    line.push(b'\n');
+    std::thread::spawn(move || {
+        if let Err(error) = append_diagnostic_event(&path, &line) {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "a diagnostics event could not be recorded"
+            );
+        }
+    });
 }
 
-fn append_diagnostic_event(
-    path: &std::path::Path,
-    event: &DiagnosticEvent<'_>,
-) -> anyhow::Result<()> {
+fn append_diagnostic_event(path: &std::path::Path, line: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
 
     use anyhow::Context as _;
@@ -153,14 +176,14 @@ fn append_diagnostic_event(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create diagnostics event directory {}", parent.display()))?;
     }
+
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open diagnostics event file {}", path.display()))?;
-    let mut line = serde_json::to_vec(event).context("serialize a diagnostics event")?;
-    line.push(b'\n');
-    file.write_all(&line)
+
+    file.write_all(line)
         .with_context(|| format!("append to diagnostics event file {}", path.display()))?;
     Ok(())
 }
@@ -188,10 +211,12 @@ pub fn latest_certificate_evidence(path: &std::path::Path) -> CertificateEvidenc
 
     const TAIL_BYTES: u64 = 64 * 1024;
 
-    let Ok(metadata) = std::fs::metadata(path) else {
+    // Opening a FIFO for reading blocks until a writer appears, so only a
+    // regular file is inspected, exactly as for the gateway log reader.
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return CertificateEvidence::Unknown;
     };
-    if !metadata.is_file() {
+    if !metadata.file_type().is_file() {
         return CertificateEvidence::Unknown;
     }
     let read = (|| -> std::io::Result<String> {
