@@ -7,6 +7,32 @@ use uuid::Uuid;
 use crate::error::GatewayError;
 use crate::provider::ProviderProtocol;
 
+// Only Mixin assigns the context. A provider can echo the same message or
+// error code in its response body and must still be treated as an HTTP peer.
+pub(crate) fn is_local_worker_busy(error: &GatewayError) -> bool {
+    matches!(error, GatewayError::UpstreamStatus {
+        status: reqwest::StatusCode::TOO_MANY_REQUESTS, context, ..
+    } if context == super::agy::WORKER_POOL_CONTEXT)
+}
+
+/// Free-form errors and their sources can include upstream data. Use these
+/// categories in the final request and failover logs as well as telemetry.
+pub(crate) fn safe_error_kind(error: &GatewayError) -> &'static str {
+    match error {
+        GatewayError::BadRequest(_) => "bad_request",
+        GatewayError::Unauthorized => "unauthorized",
+        GatewayError::Forbidden(_) => "forbidden",
+        GatewayError::PayloadTooLarge => "payload_too_large",
+        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => "local_worker_busy",
+        GatewayError::UpstreamStatus { .. } => "upstream_status",
+        GatewayError::Upstream(_) => "upstream_error",
+        GatewayError::Http(_) => "http_error",
+        GatewayError::Io(_) => "io_error",
+        GatewayError::Json(_) => "json_error",
+        GatewayError::Other(_) => "internal_error",
+    }
+}
+
 /// A failed attempt can still be followed by a successful fallback. Keep
 /// this separate from the final request error and from usage accounting.
 pub(crate) fn log_provider_failure(
@@ -17,6 +43,9 @@ pub(crate) fn log_provider_failure(
     error: &GatewayError,
 ) {
     let (http_status, (error_kind, next_step)) = match error {
+        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+            (None, (safe_error_kind(error), "retry_later"))
+        }
         GatewayError::UpstreamStatus { status, body, .. } => {
             (Some(status.as_u16()), status_diagnostic(*status, body))
         }
