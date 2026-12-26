@@ -112,6 +112,16 @@ where
     }
 }
 
+/// A translated reply may exhaust its context window before the output limit.
+/// The downstream mapper and upstream metering end at this same delta.
+pub(crate) fn anthropic_output_truncated(data: &Value) -> bool {
+    data["type"] == "message_delta"
+        && matches!(
+            data["delta"]["stop_reason"].as_str(),
+            Some("max_tokens" | "model_context_window_exceeded")
+        )
+}
+
 fn handle_anthropic_event(
     state: &mut MapperState,
     data: &Value,
@@ -456,12 +466,11 @@ fn handle_anthropic_event(
             {
                 state.usage.output_tokens = Some(output_tokens);
             }
+            // Native Messages exposes the provider stop reason verbatim.
+            if !state.native_messages && anthropic_output_truncated(data) {
+                return Ok(state.finalize_chat_incomplete("max_output_tokens"));
+            }
             match stop_reason {
-                // Native Messages exposes the provider stop reason verbatim.
-                // Responses consumers instead need a non-success terminal.
-                Some("max_tokens") if !state.native_messages => {
-                    Ok(state.finalize_chat_incomplete("max_output_tokens"))
-                }
                 Some("tool_use") => Ok(state.finish_text(AssistantMessagePhase::Commentary)),
                 Some(_) => Ok(state.finish_text(AssistantMessagePhase::FinalAnswer)),
                 None => Ok(Vec::new()),

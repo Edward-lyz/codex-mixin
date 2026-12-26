@@ -858,30 +858,78 @@ async fn responses_usage_stops_at_the_same_terminal_as_the_client() {
             expected == "completed",
             "{text}"
         );
-        let turn = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let turns = client
-                    .get(format!("{gateway}/v1/usage/turns?provider={provider}"))
-                    .bearer_auth("gateway-key")
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap()
-                    .json::<Vec<Value>>()
-                    .await
-                    .unwrap();
-                if let Some(turn) = turns.into_iter().next() {
-                    break turn;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let turn = recorded_provider_turn(&client, &gateway, &provider).await;
         assert_eq!(turn["status"], expected, "{turn}");
         assert_eq!(turn["input_tokens"].as_u64(), tokens);
         assert!(!text.contains("resp_ignored"), "{text}");
+    }
+}
+
+async fn recorded_provider_turn(client: &reqwest::Client, gateway: &str, provider: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let turns = client
+                .get(format!("{gateway}/v1/usage/turns?provider={provider}"))
+                .bearer_auth("gateway-key")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap();
+            if let Some(turn) = turns.into_iter().next() {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_truncation_closes_usage_before_a_separate_message_stop() {
+    for reason in ["model_context_window_exceeded", "max_tokens"] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let signal = release.clone();
+        let upstream = spawn_router(Router::new().route(
+            "/v1/messages",
+            post(move |_body: bytes::Bytes| {
+                let signal = signal.clone();
+                async move {
+                    let wire = async_stream::stream! {
+                        let events = text_sse().replace("end_turn", reason);
+                        let (prefix, _) = events.split_once("event: message_stop").unwrap();
+                        yield Ok::<_, std::convert::Infallible>(prefix.to_owned());
+                        // Force a real chunk boundary without a timing assumption.
+                        signal.notified().await;
+                        yield Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned());
+                    };
+                    ([(header::CONTENT_TYPE,"text/event-stream")], Body::from_stream(wire))
+                }
+            }),
+        )).await;
+        let mut config = test_config(upstream);
+        let provider = format!("limit-{}", uuid::Uuid::new_v4().simple());
+        config.providers[0].id = provider.clone();
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body["model"] = json!(format!("DeepSeek-V4-Flash-{provider}"));
+        let client = reqwest::Client::new();
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+        let wire = response.error_for_status().unwrap().text().await.unwrap();
+        release.notify_one();
+        assert_eq!(
+            wire.matches("event: response.incomplete").count(),
+            1,
+            "{wire}"
+        );
+        let turn = recorded_provider_turn(&client, &gateway, &provider).await;
+        assert_eq!(turn["status"], "completed", "{reason}: {turn}");
+        assert_eq!(turn["input_tokens"], 10);
+        assert_eq!(turn["output_tokens"], 2);
     }
 }
 
@@ -925,6 +973,74 @@ async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof()
             assert_eq!(payload["response"]["error"]["message"], "fixture failure");
         }
     }
+}
+
+#[tokio::test]
+async fn anthropic_context_window_stop_marks_the_partial_reply_across_gateway_clients() {
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(|_body: bytes::Bytes| async {
+            let wire =
+                text_sse_with("partial").replace("end_turn", "model_context_window_exceeded");
+            ([(header::CONTENT_TYPE, "text/event-stream")], wire)
+        }),
+    ))
+    .await;
+    let gateway = spawn_gateway(upstream).await;
+    let client = reqwest::Client::new();
+    for (path, mut body, text) in collected_requests() {
+        if path == "/v1/messages" {
+            // Keep the provider's precise stop reason on native Messages.
+            body["stream"] = json!(true);
+            let response = send_timeout_request(&client, &gateway, path, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let wire = response.text().await.unwrap();
+            assert!(wire.contains("model_context_window_exceeded"), "{wire}");
+            assert!(wire.contains("partial"), "{wire}");
+            continue;
+        }
+        let response = send_timeout_request(&client, &gateway, path, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let reply: Value = response.json().await.unwrap();
+        assert_eq!(
+            reply.pointer(text).and_then(Value::as_str),
+            Some("partial"),
+            "{path}: {reply}"
+        );
+        match path {
+            "/v1/responses" => {
+                assert_eq!(reply["status"], "incomplete");
+                assert_eq!(reply["incomplete_details"]["reason"], "max_output_tokens");
+                assert_eq!(reply["usage"]["total_tokens"], 12);
+            }
+            "/v1/chat/completions" => {
+                assert_eq!(reply["choices"][0]["finish_reason"], "length");
+                assert_eq!(reply["usage"]["total_tokens"], 12);
+            }
+            _ => assert_eq!(reply["candidates"][0]["finishReason"], "MAX_TOKENS"),
+        }
+    }
+    let response =
+        send_timeout_request(&client, &gateway, "/v1/responses", responses_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut bytes = response.bytes().await.unwrap().to_vec();
+    let terminals: Vec<Value> = drain_events(&mut bytes)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.event.as_deref(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        })
+        .map(|event| serde_json::from_str(&event.data).unwrap())
+        .collect();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["type"], "response.incomplete");
+    assert_eq!(
+        terminals[0]["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(terminals[0]["response"]["usage"]["total_tokens"], 12);
 }
 
 #[tokio::test]

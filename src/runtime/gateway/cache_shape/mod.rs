@@ -13,5 +13,5 @@ mod tracking;
 pub(crate) use shape::CacheShape;
 pub(crate) use tracking::{
     CacheShapeTracker, FailedTurn, PrefixObservation, UpstreamCacheObserver, contains_output_delta,
-    observe_upstream_cache_usage, record_provider_prefix, stream_failure,
+    observe_provider_stream, observe_upstream_cache_usage, record_provider_prefix, stream_failure,
 };

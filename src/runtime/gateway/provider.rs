@@ -658,7 +658,11 @@ async fn stream_anthropic_messages(
         &executor.usage_agent(headers),
         shape,
     );
-    let upstream = observe_upstream_cache_usage(upstream, observation);
+    let upstream = super::cache_shape::observe_provider_stream(
+        upstream,
+        observation,
+        native_messages.is_none(),
+    );
     let response = map_anthropic_sse_with_image_routes(
         upstream,
         downstream_body,
