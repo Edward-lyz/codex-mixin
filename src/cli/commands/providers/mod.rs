@@ -106,8 +106,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             .providers
             .iter()
             .map(|provider| {
-                let readiness = provider.readiness();
-                let login = provider.oauth_binding_state();
+                let (readiness, login) = provider.readiness_with_binding();
                 let auth_configured = if provider.preset_id.as_deref() == Some("openai") {
                     if let Some(state) = &login {
                         state.is_ready()
@@ -265,11 +264,9 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         .providers
         .iter()
         .map(|provider| {
-            let readiness = provider.readiness();
+            let (readiness, login) = provider.readiness_with_binding();
             if provider.enabled
-                && !readiness.issues.is_empty()
-                && let Some(OAuthBindingState::ReauthRequired(issue)) =
-                    provider.oauth_binding_state()
+                && let Some(OAuthBindingState::ReauthRequired(issue)) = login
             {
                 login_hints.push(login_recovery(provider, &issue));
             }
