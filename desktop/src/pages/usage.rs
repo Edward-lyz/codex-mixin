@@ -129,6 +129,13 @@ enum UsageView {
     Turns,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnFilter {
+    All,
+    Failed,
+    Unpriced,
+}
+
 /// One upstream reply from `usage --turns`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Turn {
@@ -286,6 +293,13 @@ impl Turn {
         .reduce(u64::saturating_add)
     }
 
+    fn unpriced(&self) -> bool {
+        self.status == "completed"
+            && !self.is_local()
+            && self.tokens().is_some()
+            && self.estimated_cost_usd.is_none()
+    }
+
     /// Clock time for today's turns, date and time for older ones.
     fn time(&self, today: chrono::NaiveDate) -> SharedString {
         let Some(time) = chrono::DateTime::from_timestamp_millis(self.at_ms) else {
@@ -388,7 +402,7 @@ pub struct UsagePage {
     follow: bool,
     /// Last quota refresh started by this page, to avoid refreshing on every visit.
     last_quota_refresh: Option<Instant>,
-    failed_only: bool,
+    turn_filter: TurnFilter,
     selected_turn: Option<String>,
     /// Turns that arrived with the last read, drawn with an entrance.
     fresh: HashSet<String>,
@@ -532,7 +546,7 @@ impl UsagePage {
             active: true,
             follow: true,
             last_quota_refresh: None,
-            failed_only: false,
+            turn_filter: TurnFilter::All,
             selected_turn: None,
             fresh: HashSet::new(),
             search,
@@ -1683,10 +1697,18 @@ impl UsagePage {
             )
             .child(
                 Segmented::new("turn-filter")
-                    .items([tr!("usage.turn.all"), tr!("usage.turn.failed_only")])
-                    .selected(usize::from(self.failed_only))
+                    .items([
+                        tr!("usage.turn.all"),
+                        tr!("usage.turn.failed_only"),
+                        tr!("usage.turn.unpriced"),
+                    ])
+                    .selected(self.turn_filter as usize)
                     .on_change(cx.listener(|page, index: &usize, _, cx| {
-                        page.failed_only = *index == 1;
+                        page.turn_filter = match *index {
+                            1 => TurnFilter::Failed,
+                            2 => TurnFilter::Unpriced,
+                            _ => TurnFilter::All,
+                        };
                         page.turn_list.reset(0);
                         cx.notify();
                     })),
@@ -1821,7 +1843,11 @@ impl UsagePage {
         let visible: Vec<usize> = turns
             .iter()
             .enumerate()
-            .filter(|(_, turn)| !self.failed_only || turn.failed())
+            .filter(|(_, turn)| match self.turn_filter {
+                TurnFilter::All => true,
+                TurnFilter::Failed => turn.failed(),
+                TurnFilter::Unpriced => turn.unpriced(),
+            })
             .filter(|(_, turn)| {
                 self.agent_filter.as_deref().is_none_or(|agent| {
                     turn.client
@@ -1991,7 +2017,13 @@ impl UsagePage {
                     .border_color(colors.border)
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(if visible_count == turns.len() {
+                    .child(if self.turn_filter == TurnFilter::Unpriced {
+                        t!(
+                            "usage.turn.unpriced_count",
+                            visible = visible_count,
+                            total = turns.len()
+                        )
+                    } else if visible_count == turns.len() {
                         t!("usage.turn.count", count = visible_count)
                     } else {
                         t!(
@@ -2284,8 +2316,22 @@ impl Render for TurnRow {
             )
             .child(
                 v_flex()
+                    .id(("turn-model", self.source))
                     .flex_1()
                     .min_w_0()
+                    .when(
+                        turn.unpriced() && !turn.upstream_model_id.is_empty(),
+                        |cell| {
+                            let label = tr!(
+                                "usage.turn.unpriced_model",
+                                provider = turn.provider_id,
+                                model = turn.upstream_model_id
+                            );
+                            cell.tooltip(move |window, cx| {
+                                Tooltip::new(label.clone()).build(window, cx)
+                            })
+                        },
+                    )
                     .child(div().truncate().child(if turn.catalog_slug.is_empty() {
                         NO_VALUE.to_owned()
                     } else {
