@@ -174,12 +174,15 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         .expect("completed response");
     let response = &completed["response"];
     body["previous_response_id"] = response["id"].clone();
-    // Repeat the exact opening question, retry it in string form and then
-    // replay both sides of the conversation with the same parent.
-    for input in [
-        json!([question]),
-        json!("one more example"),
-        json!([question, response["output"][0], question]),
+    let detail = json!({"type":"message","role":"user","content":"show the tradeoffs"});
+    let connection = rusqlite::Connection::open(path).unwrap();
+    // Each turn names the same parent. Retrying a shorter delta must trim its
+    // old tail, and replaying the answer must not append it again.
+    for (input, with_detail) in [
+        (json!([question, detail]), true),
+        (json!([question]), false),
+        (json!("one more example"), false),
+        (json!([question, response["output"][0], question]), false),
     ] {
         body["input"] = input;
         let reply = send(&body).await.unwrap().error_for_status().unwrap();
@@ -191,13 +194,27 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         let history = current["messages"].to_string();
         assert_eq!(history.matches("one more example").count(), 2, "{history}");
         assert_eq!(history.matches("hello codex").count(), 1, "{history}");
+        assert_eq!(
+            history.matches("show the tradeoffs").count(),
+            usize::from(with_detail),
+            "{history}"
+        );
+        let roles: String = connection
+            .query_row(
+                "SELECT group_concat(m.body_kind, ',' ORDER BY h.position)
+                 FROM history h JOIN messages m USING (session_key, reference)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = if with_detail {
+            "user,assistant,user,user"
+        } else {
+            "user,assistant,user"
+        };
+        assert_eq!(roles, expected);
     }
-    assert_eq!(requests.lock().unwrap().len(), 4);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    let length: usize = connection
-        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(length, 3);
+    assert_eq!(requests.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
