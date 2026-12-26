@@ -18,6 +18,8 @@ pub use default_account::{
     reconcile_default_openai_account, validate_default_openai_account,
 };
 pub use kiro::fetch_kiro_quota;
+mod opencode_go;
+pub use opencode_go::fetch_opencode_go_quota;
 mod adapter;
 pub mod baidu;
 pub mod capabilities;

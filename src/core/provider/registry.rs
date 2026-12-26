@@ -822,7 +822,7 @@ fn insert_route(
     Ok(())
 }
 
-fn endpoint_url(base_url: &str, path: &str) -> anyhow::Result<Url> {
+pub(super) fn endpoint_url(base_url: &str, path: &str) -> anyhow::Result<Url> {
     let mut base_url = Url::parse(base_url)?;
     let base_path = base_url.path().trim_end_matches('/');
     let path = if path.starts_with('/') {
