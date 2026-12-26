@@ -3,9 +3,9 @@
 //! Prices come from the models.dev catalog the metadata resolver already
 //! caches; the snapshot bundled at build time answers until that cache can be
 //! read.
-//! Only an exact model id (namespace and separators normalized), its undated
-//! form, or an unambiguous dated or vendor alias is priced: a wrong price is
-//! worse than none.
+//! Listed ids and their existing spelling variants take precedence. When a
+//! maker lists a release under a different name, its canonical id can also
+//! supply an unambiguous price.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -121,6 +121,9 @@ pub(crate) struct ModelPrices {
     /// Undated ids whose undated and dated listings all share one price.
     by_family: HashMap<Box<str>, Arc<ModelPrice>>,
     by_alias: HashMap<Box<str>, Arc<ModelPrice>>,
+    /// Exact canonical names, bare and maker-qualified. Keep these out of
+    /// family and alias generation so one inferred name never implies another.
+    by_canonical: HashMap<Box<str>, Arc<ModelPrice>>,
     /// Model vendors models.dev names in canonical ids ("openai", "anthropic").
     vendors: HashSet<Box<str>>,
     memo: Mutex<HashMap<Box<str>, Option<Arc<ModelPrice>>>>,
@@ -297,6 +300,7 @@ impl ModelPrices {
         type Listing<'a> = (&'a str, &'a str, Option<&'a str>, Arc<ModelPrice>);
         let mut bare = HashMap::<Box<str>, Vec<Listing>>::new();
         let mut qualified = HashMap::<Box<str>, Vec<Listing>>::new();
+        let mut canonical_names = Vec::new();
         let mut vendors = HashSet::new();
         // Many listings repeat one rate card; keep a single allocation for it.
         let mut interned = HashMap::<PriceKey, Arc<ModelPrice>>::new();
@@ -309,12 +313,28 @@ impl ModelPrices {
                     .entry(price_key(&price))
                     .or_insert_with(|| Arc::new(price))
                     .clone();
-                let vendor = model
+                let canonical = model
                     .canonical_model_id
                     .as_deref()
-                    .and_then(|canonical| canonical.split_once('/'))
-                    .map(|(vendor, _)| vendor);
+                    .and_then(|canonical| canonical.split_once('/'));
+                let vendor = canonical.map(|(vendor, _)| vendor);
                 vendors.extend(vendor.map(|vendor| Box::<str>::from(normalize(vendor))));
+                let id = normalize(model_id);
+                // A reseller's discounted or accelerated variant can point
+                // at the same release without quoting the maker's price.
+                if let Some((maker, name)) = canonical
+                    && maker == provider_id.as_str()
+                    && !maker.is_empty()
+                    && name != model_id.as_str()
+                    && !name.contains('/')
+                {
+                    let name = normalize(name);
+                    if !name.is_empty() && name != id {
+                        canonical_names
+                            .push((format!("{}/{name}", normalize(maker)), price.clone()));
+                        canonical_names.push((name, price.clone()));
+                    }
+                }
                 let listing = (provider_id.as_str(), model_id.as_str(), vendor, price);
                 if model_id.contains('/') {
                     qualified
@@ -322,9 +342,7 @@ impl ModelPrices {
                         .or_default()
                         .push(listing.clone());
                 }
-                bare.entry(Box::<str>::from(normalize(model_id)))
-                    .or_default()
-                    .push(listing);
+                bare.entry(id.into_boxed_str()).or_default().push(listing);
             }
         }
         let pick = |listings: HashMap<Box<str>, Vec<Listing>>| {
@@ -384,11 +402,20 @@ impl ModelPrices {
                 .filter(|alias| !by_id.contains_key(*alias))
                 .map(|alias| (alias, price))
         }));
+        let mut by_canonical = unambiguous(
+            &mut canonical_names
+                .iter()
+                .map(|(name, price)| (name.as_str(), price)),
+        );
+        // A free listing only establishes that its own id is free. Include
+        // it in the agreement check before excluding it as a fallback.
+        by_canonical.retain(|_, price| price.base.input > 0.0 || price.base.output > 0.0);
         Ok(Self {
             by_id,
             by_qualified,
             by_family,
             by_alias,
+            by_canonical,
             vendors,
             memo: Mutex::default(),
         })
@@ -410,13 +437,14 @@ impl ModelPrices {
             Some((namespace, _)) => self.vendors.contains(normalize(namespace).as_str()),
             None => true,
         };
-        let found = model
-            .contains('/')
-            .then(|| self.by_qualified.get(normalize_qualified(model).as_str()))
-            .flatten()
+        let qualified = model.contains('/').then(|| normalize_qualified(model));
+        let found = qualified
+            .as_deref()
+            .and_then(|name| self.by_qualified.get(name))
             .or_else(|| bare.then(|| self.by_id.get(id.as_str())).flatten())
             .or_else(|| bare.then(|| self.by_family.get(undated)).flatten())
             .or_else(|| bare.then(|| self.by_alias.get(undated)).flatten())
+            .or_else(|| self.by_canonical.get(qualified.as_deref().unwrap_or(&id)))
             .cloned();
         if memo.len() >= PRICE_MEMO_CAP {
             memo.clear();
