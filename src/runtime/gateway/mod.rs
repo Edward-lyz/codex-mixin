@@ -35,7 +35,8 @@ pub(crate) use provider::{
     ProviderResponseRequest, stream_provider_response, upstream_failure_reason,
 };
 pub(crate) use responses::{
-    StreamedResponseOutput, collect_response_stream, map_openai_responses_sse,
+    StreamedResponseOutput, collect_response_stream, collect_responses_json,
+    map_openai_responses_sse,
 };
 pub(crate) use router::{
     AUTO_REVIEW_MODEL_SLUG, ModelRouter, ResolvedModelRoute, stable_session_routing,

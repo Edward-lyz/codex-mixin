@@ -380,9 +380,53 @@ impl StreamedResponseOutput {
     }
 }
 
+/// Provider diagnostics can contain the request URL or authentication
+/// headers. Do not copy those into a downstream error or the usage ledger.
+pub(super) fn public_stream_message(message: &str) -> &str {
+    let lower = message.to_ascii_lowercase();
+    // A header can be printed as text, a query parameter, or JSON.
+    if [
+        "://",
+        "authorization",
+        "bearer ",
+        "api-key",
+        "api_key",
+        "api key",
+        "apikey",
+        "cookie",
+        "access_token",
+        "session_token",
+        "password",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return "upstream stream error";
+    }
+    message
+}
+
 pub(crate) async fn collect_response_stream(
-    mut stream: ResponseStream,
+    stream: ResponseStream,
 ) -> Result<CollectedResponse, GatewayError> {
+    let response = collect_responses_json(stream).await?;
+    // A filtered document is meaningful to Responses clients. Other adapters
+    // and Fusion must not treat partial filtered text as a completed answer.
+    if response
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str)
+        == Some("content_filter")
+    {
+        return Err(GatewayError::Upstream(
+            "upstream response did not complete".to_owned(),
+        ));
+    }
+    Ok(CollectedResponse { response })
+}
+
+pub(crate) async fn collect_responses_json(
+    mut stream: ResponseStream,
+) -> Result<Value, GatewayError> {
     let mut decoder = SseDecoder::default();
     let mut completed = None;
     let mut terminal_error = None;
@@ -406,6 +450,7 @@ pub(crate) async fn collect_response_stream(
                             | "response.output_item.done"
                             | "response.incomplete"
                             | "response.failed"
+                            | "error"
                     )
                 )
             {
@@ -432,30 +477,24 @@ pub(crate) async fn collect_response_stream(
                 "response.output_item.done" => {
                     observed_output.observe(&payload, event.data.len());
                 }
-                "response.incomplete" => {
-                    if payload
-                        .pointer("/response/incomplete_details/reason")
-                        .and_then(Value::as_str)
-                        == Some("max_output_tokens")
-                    {
-                        completed = payload.get_mut("response").map(Value::take);
-                        continue;
-                    }
-                    terminal_error = Some(
+                "response.incomplete"
+                    if matches!(
                         payload
-                            .pointer("/error/message")
-                            .or_else(|| payload.pointer("/response/error/message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("upstream response did not complete")
-                            .to_owned(),
-                    );
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str),
+                        Some("max_output_tokens" | "content_filter")
+                    ) =>
+                {
+                    completed = payload.get_mut("response").map(Value::take);
                 }
-                "response.failed" => {
+                "response.incomplete" | "response.failed" | "error" => {
                     terminal_error = Some(
                         payload
                             .pointer("/error/message")
                             .or_else(|| payload.pointer("/response/error/message"))
+                            .or_else(|| payload.get("message"))
                             .and_then(Value::as_str)
+                            .map(public_stream_message)
                             .unwrap_or("upstream response did not complete")
                             .to_owned(),
                     );
@@ -476,7 +515,7 @@ pub(crate) async fn collect_response_stream(
         ));
     }
     observed_output.fill(&mut response)?;
-    Ok(CollectedResponse { response })
+    Ok(response)
 }
 
 #[cfg(test)]

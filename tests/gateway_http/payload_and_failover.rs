@@ -730,6 +730,212 @@ async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof()
 }
 
 #[tokio::test]
+async fn responses_json_keeps_filtered_native_output_and_usage() {
+    let event = json!({"type":"response.incomplete","response":{
+        "id":"resp_filtered","status":"incomplete","model":"DeepSeek-V4-Flash",
+        "incomplete_details":{"reason":"content_filter"},
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]}],
+        "usage":{"input_tokens":79,"output_tokens":13,"total_tokens":92}
+    }});
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let wire = format!("event: response.incomplete\ndata: {event}\n\n");
+            async { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+        }),
+    );
+    let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+    let mut body = responses_request();
+    body["stream"] = json!(false);
+    let response =
+        send_timeout_request(&reqwest::Client::new(), &gateway, "/v1/responses", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = response.json().await.unwrap();
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(response["incomplete_details"]["reason"], "content_filter");
+    assert_eq!(response["output"][0]["content"][0]["text"], "visible");
+    assert_eq!(response["usage"]["total_tokens"], 92);
+
+    // A consumer that cannot express this Responses status must not publish
+    // the partial text as a normal completion.
+    let chat = json!({"model":"DeepSeek-V4-Flash-custom","messages":[{"role":"user","content":"hi"}],"stream":false});
+    let response = send_timeout_request(
+        &reqwest::Client::new(),
+        &gateway,
+        "/v1/chat/completions",
+        chat,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!response.text().await.unwrap().contains("visible"));
+}
+
+#[tokio::test]
+async fn responses_chat_finish_preserves_trailing_usage_and_partial_output() {
+    let client = reqwest::Client::new();
+    for (finish, reason) in [
+        ("stop", None),
+        ("length", Some("max_output_tokens")),
+        ("content_filter", Some("content_filter")),
+    ] {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                let text = json!({"choices":[{"index":0,"delta":{"content":"visible"},"finish_reason":null}]});
+                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                let usage = json!({"choices":[],"usage":{"prompt_tokens":79,"completion_tokens":13,"total_tokens":92}});
+                let wire = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(format!("data: {text}\n\ndata: {end}\n\n"));
+                    tokio::task::yield_now().await;
+                    yield Ok(format!("data: {usage}\n\ndata: [DONE]\n\n"));
+                };
+                ([(header::CONTENT_TYPE,"text/event-stream")], Body::from_stream(wire))
+            }),
+        );
+        let mut config = timeout_config(upstream, false).await;
+        config.providers[0].protocol = ProviderProtocol::OpenAiChat;
+        config.providers[0].api_path = "/v1/chat/completions".to_owned();
+        let gateway = spawn_gateway_with_config(config).await;
+        for stream in [false, true] {
+            let mut body = responses_request();
+            body["stream"] = json!(stream);
+            let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{finish} {stream}");
+            let result: Value = if stream {
+                let mut bytes = response.bytes().await.unwrap().to_vec();
+                let terminals: Vec<Value> = drain_events(&mut bytes)
+                    .into_iter()
+                    .filter(|event| {
+                        matches!(
+                            event.event.as_deref(),
+                            Some("response.completed" | "response.incomplete" | "response.failed")
+                        )
+                    })
+                    .map(|event| serde_json::from_str(&event.data).unwrap())
+                    .collect();
+                assert_eq!(terminals.len(), 1);
+                terminals[0]["response"].clone()
+            } else {
+                response.json().await.unwrap()
+            };
+            let status = if reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            };
+            assert_eq!(result["status"], status, "{finish}");
+            assert_eq!(result["incomplete_details"]["reason"], json!(reason));
+            assert_eq!(result["output"][0]["content"][0]["text"], "visible");
+            assert_eq!(result["usage"]["total_tokens"], 92, "{finish} {stream}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_filtered_chat_does_not_wait_for_eof_or_replay() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async {
+                let wire = async_stream::stream! {
+                    let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]});
+                    yield Ok::<_, std::convert::Infallible>(format!("data: {finish}\n\n"));
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        yield Ok(": heartbeat\n\n".to_owned());
+                    }
+                };
+                ([(header::CONTENT_TYPE,"text/event-stream")], Body::from_stream(wire))
+            }
+        }),
+    );
+    let mut config = failover_config(spawn_router(upstream).await);
+    config.request_timeout = Duration::from_secs(5);
+    config.providers[0].protocol = ProviderProtocol::OpenAiChat;
+    config.providers[0].api_path = "/v1/chat/completions".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut body = responses_request();
+    body["stream"] = json!(false);
+    let client = reqwest::Client::new();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_timeout_request(&client, &gateway, "/v1/responses", body),
+    )
+    .await
+    .unwrap();
+    let result: Value = response.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(result["status"], "incomplete");
+    assert_eq!(result["incomplete_details"]["reason"], "content_filter");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn responses_json_withholds_sensitive_error_diagnostics() {
+    for message in [
+        "provider rejected Authorization: Bearer private-credential",
+        "cannot reach https://internal.invalid/v1?key=private-credential",
+        r#"headers={"X-Api-Key":"private-credential"}"#,
+        "x-api-key=private-credential",
+        r#"headers={"Cookie":"session=private-credential"}"#,
+    ] {
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                let event = json!({"type":"error","message":message});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("event: error\ndata: {event}\n\n"),
+                )
+            }),
+        );
+        let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+        let mut body = responses_request();
+        body["stream"] = json!(false);
+        let response =
+            send_timeout_request(&reqwest::Client::new(), &gateway, "/v1/responses", body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let result = response.text().await.unwrap();
+        assert!(
+            !result.contains("private-credential") && !result.contains("internal.invalid"),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_json_preserves_the_upstream_error_message() {
+    for error in [
+        json!({"type":"error","message":"fixture failure","param":"private"}),
+        json!({"type":"error","error":{"message":"fixture failure","param":"private"}}),
+        json!({"type":"response.failed","response":{"status":"failed","error":{"message":"fixture failure","param":"private"}}}),
+    ] {
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let wire = format!(
+                    "event: {}\ndata: {error}\n\n",
+                    error["type"].as_str().unwrap()
+                );
+                async { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+            }),
+        );
+        let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+        let mut body = responses_request();
+        body["stream"] = json!(false);
+        let response =
+            send_timeout_request(&reqwest::Client::new(), &gateway, "/v1/responses", body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["error"]["message"], "fixture failure");
+        assert!(!result.to_string().contains("private"));
+    }
+}
+
+#[tokio::test]
 async fn responses_json_rejects_invalid_completion_objects() {
     let client = reqwest::Client::new();
     for data in [r#"{"response":null}"#, r#"{"response":"private"}"#, "{"] {
