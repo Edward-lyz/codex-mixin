@@ -381,9 +381,7 @@ impl ContextEngine {
                 session_display_name(&owner)
             );
         }
-        // A single new item cannot replay both the opening and its reply.
-        // Repeating the opening question still needs the recorded answer.
-        if incoming.len() > 1 {
+        if has_client_history(&incoming) {
             let (history_len, overlap) =
                 store.history_prefix(session, &incoming, fingerprint, 0)?;
             if overlap > 0 && (overlap == history_len || overlap < incoming.len()) {
@@ -639,7 +637,7 @@ impl ContextEngine {
         if overlap == full.len() && incoming.len() >= full.len() {
             return Ok(incoming.to_vec());
         }
-        if incoming.is_empty() || overlap == 0 || overlap == incoming.len() {
+        if overlap == 0 || overlap == incoming.len() || !has_client_history(incoming) {
             full.extend_from_slice(incoming);
             return Ok(full);
         }
@@ -1128,6 +1126,37 @@ fn common_prefix_length(left: &[Value], right: &[Value]) -> Result<usize> {
         length += 1;
     }
     Ok(length)
+}
+
+/// A repeated opening and further user messages can all be one new delta.
+/// A replay also carries a response following the initial request.
+fn has_client_history(items: &[Value]) -> bool {
+    let mut conversation = items.iter().skip_while(|item| {
+        matches!(item["role"].as_str(), Some("developer" | "system"))
+            || item["type"] == "configuration_update"
+    });
+    if conversation
+        .next()
+        .is_none_or(|item| item["role"] != "user")
+    {
+        return false;
+    }
+    conversation.any(|item| {
+        item["role"] == "assistant"
+            || matches!(
+                item["type"].as_str(),
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "tool_search_call"
+                        | "local_shell_call"
+                        | "computer_call"
+                        | "code_interpreter_call"
+                        | "image_generation_call"
+                        | "mcp_approval_request"
+                )
+            )
+    })
 }
 
 /// Stable short fingerprint of a persona's instructions text.
