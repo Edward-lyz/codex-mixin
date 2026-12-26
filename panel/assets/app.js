@@ -612,16 +612,29 @@ function showGate(message) {
   $("#gate-token").focus();
 }
 
-function enterPanel(token, pluginPage) {
+function enterPanel(token, pluginPage, page = state.page) {
   setPanelToken(token);
   sessionStorage.setItem(TOKEN_KEY, token);
   $("#gate").hidden = true;
   $("#shell").hidden = false;
-  navigate(state.page, { replace: true, focus: false });
+  navigate(page, { replace: true, focus: false });
   refresh(true);
   void loadPluginWindowParts(Boolean(pluginPage));
   if (typeof pluginPage === "string" && /^[a-z0-9_-]{1,64}$/.test(pluginPage)) {
     void openPluginPage(pluginPage);
+  }
+}
+
+// A same-tab panel link can fire popstate before hashchange. Consume its
+// token before navigating, then let the second event see only the clean URL.
+function followPanelLocation(event) {
+  const next = readHash();
+  if (next.token) {
+    const page = PAGES.some((candidate) => candidate.id === next.page) ? next.page : state.page;
+    history.replaceState(null, "", `#${page}`);
+    enterPanel(next.token, next.pluginPage, page);
+  } else if (event.type === "popstate" && (next.page || "home") !== state.page) {
+    navigate(next.page || "home", { replace: true });
   }
 }
 
@@ -6113,16 +6126,8 @@ function boot() {
     const value = $("#gate-token").value.trim();
     if (value) enterPanel(value);
   });
-  window.addEventListener("popstate", () => navigate(readHash().page || "home", { replace: true }));
-  // A restarted panel prints a new token; opening that URL in an existing
-  // tab only changes the hash, so pick the token up here too.
-  window.addEventListener("hashchange", () => {
-    const next = readHash();
-    if (!next.token) return;
-    if (next.page && PAGES.some((candidate) => candidate.id === next.page)) state.page = next.page;
-    history.replaceState(null, "", `#${state.page}`);
-    enterPanel(next.token, next.pluginPage);
-  });
+  window.addEventListener("popstate", followPanelLocation);
+  window.addEventListener("hashchange", followPanelLocation);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && state.token) refresh(false);
     else clearTimeout(state.timer);
