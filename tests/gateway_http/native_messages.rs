@@ -315,6 +315,93 @@ async fn native_messages_keeps_sessions_isolated() {
     assert!(captured[1]["messages"].to_string().contains("private beta"));
 }
 
+fn messages_image_block() -> Value {
+    // A tiny deterministic noisy PNG makes the JPEG smaller without a large fixture.
+    let mut seed = 17_u32;
+    let pixels = image::RgbImage::from_fn(64, 48, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [r, g, b, _] = seed.to_be_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    json!({
+        "type":"image", "source":{"type":"base64","media_type":"image/png","data":data}
+    })
+}
+
+#[tokio::test]
+async fn native_messages_only_compresses_image_content_on_first_send_and_replay() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let image = messages_image_block();
+    let input = json!({"attachment":image});
+    let schema = json!({
+        "type":"object", "properties":{"attachment":{"type":"object","examples":[image]}}
+    });
+    let body = json!({
+        "model":"DeepSeek-V4-Flash-custom", "max_tokens":256, "stream":true,
+        "tools":[{"name":"save_attachment","input_schema":schema}],
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"save this"},image]},
+            {"role":"assistant","content":[
+                {"type":"tool_use","name":"save_attachment","id":"save_1","input":input}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"save_1","content":"saved"}]}
+        ]
+    });
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{gateway}/v1/messages"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.text().await.unwrap().contains("message_stop"));
+    }
+
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for sent in captured.iter() {
+        assert_eq!(sent["tools"][0]["input_schema"], schema);
+        assert_eq!(sent["messages"][1]["content"][0]["input"], input);
+        let source = &sent["messages"][0]["content"][1]["source"];
+        assert_eq!(source["media_type"], "image/jpeg");
+        assert_eq!(
+            base64_png_dimensions(source["data"].as_str().unwrap()),
+            (64, 48)
+        );
+    }
+    assert_eq!(captured[0]["messages"], captured[1]["messages"]);
+}
+
+#[tokio::test]
+async fn native_messages_does_not_retry_a_413_for_an_image_in_a_schema() {
+    let (upstream, requests) =
+        spawn_compression_upstream(false, Some(StatusCode::PAYLOAD_TOO_LARGE)).await;
+    let gateway = spawn_gateway(upstream).await;
+    let schema = json!({"type":"object", "examples":[messages_image_block()]});
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"DeepSeek-V4-Flash-custom", "max_tokens":256, "stream":true,
+            "tools":[{"name":"save_attachment","input_schema":schema}],
+            "messages":[{"role":"user","content":"what formats can I save?"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["body"]["tools"][0]["input_schema"], schema);
+}
+
 #[tokio::test]
 async fn native_messages_context_retries_image_413() {
     let requests = Arc::new(Mutex::new(Vec::new()));
