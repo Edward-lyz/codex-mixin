@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::sse::encode_event;
 use futures_util::stream;
 use serde_json::json;
 
