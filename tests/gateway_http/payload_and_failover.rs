@@ -958,6 +958,123 @@ async fn recorded_provider_turn(client: &reqwest::Client, gateway: &str, provide
 }
 
 #[tokio::test]
+async fn translated_messages_stop_at_the_first_error_even_with_a_later_message_stop() {
+    let named = "event: error\ndata: {\"message\":\"https://private.invalid\"}\n\n";
+    let full = text_sse_with("partial");
+    let (prefix, _) = full.split_once("event: message_delta").unwrap();
+    // Simulate a relay appending a normal tail in the same write. Its 99
+    // output tokens must not replace the last accepted counters, including
+    // the 7 reported by the failure itself in the metered case.
+    let late = concat!(
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":99}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let client = reqwest::Client::new();
+    for (error, stream, output_tokens) in [
+        (named, true, 1),
+        (named, false, 1),
+        ("event: error\ndata: private.invalid\n\n", true, 1),
+        ("data: {\"error\":\"private.invalid\"}\n\n", true, 1),
+        (
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"model\":\"snapshot\",\"usage\":{\"input_tokens\":10,\"output_tokens\":7},\"error\":{\"message\":\"private.invalid\"}}}\n\n",
+            true,
+            7,
+        ),
+        (
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"fixture failure\"}}\n\n",
+            true,
+            1,
+        ),
+    ] {
+        let wire = format!("{prefix}{error}{late}");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let wire = wire.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+            }),
+        );
+        let provider = format!("error-{}", uuid::Uuid::new_v4().simple());
+        let mut config = failover_config(spawn_router(upstream).await);
+        config.providers[0].id = provider.clone();
+        let model = format!("DeepSeek-V4-Flash-{provider}");
+        config.failover_routes[0].source = model.clone();
+        config.failover_routes[0].fallbacks = vec![format!("panel-a-{provider}")];
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body["model"] = json!(model);
+        body["stream"] = json!(stream);
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+        let status = response.status();
+        let result = response.text().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{error}: {result}");
+        assert!(!result.contains("private.invalid"), "{result}");
+        if stream {
+            assert_eq!(status, StatusCode::OK);
+            assert!(result.contains("partial"), "{result}");
+            assert_eq!(
+                result.matches("event: response.failed").count(),
+                1,
+                "{result}"
+            );
+            assert!(
+                !result.contains("response.completed") && !result.contains("response.incomplete")
+            );
+            if error.contains("fixture failure") {
+                assert!(result.contains("fixture failure"), "{result}");
+            }
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{result}");
+        }
+        let turn = recorded_provider_turn(&client, &gateway, &provider).await;
+        assert_eq!(turn["status"], "failed", "{error}: {turn}");
+        assert_eq!(turn["input_tokens"], 10);
+        assert_eq!(turn["output_tokens"], output_tokens);
+        if error.contains("snapshot") {
+            assert_eq!(turn["returned_model"], "snapshot");
+        }
+        assert!(!turn.to_string().contains("private.invalid"), "{turn}");
+    }
+}
+
+#[tokio::test]
+async fn translated_messages_allow_failover_only_before_output_and_ignore_errors_after_stop() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let model = body["model"].as_str().unwrap();
+            seen.lock().unwrap().push(model.to_owned());
+            let error = "event: error\ndata: {\"message\":\"unavailable\"}\n\n";
+            let wire = if model == "DeepSeek-V4-Flash" {
+                format!("{error}{}", text_sse_with("discarded"))
+            } else {
+                format!(
+                    "data: {{\"type\":\"future_event\",\"error\":null}}\n\n{}{error}",
+                    text_sse_with("backup")
+                )
+            };
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+        }),
+    );
+    let gateway = spawn_gateway_with_config(failover_config(spawn_router(upstream).await)).await;
+    let result = failover_request(&gateway, "DeepSeek-V4-Flash-custom").await;
+    assert_eq!(*calls.lock().unwrap(), ["DeepSeek-V4-Flash", "panel-a"]);
+    assert!(
+        result.contains("backup") && result.contains("response.completed"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("discarded") && !result.contains("response.failed"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn anthropic_truncation_closes_usage_before_a_separate_message_stop() {
     for reason in ["model_context_window_exceeded", "max_tokens"] {
         let release = Arc::new(tokio::sync::Notify::new());

@@ -973,7 +973,9 @@ where
                 && let Some(report) = report.as_mut()
             {
                 for event in decoder.push(bytes) {
-                    if event.data == "[DONE]" {
+                    let named_failure = translated_anthropic
+                        && crate::protocol::openai_events::anthropic_error_name(&event);
+                    if !named_failure && event.data == "[DONE]" {
                         report.terminal = true;
                         continue;
                     }
@@ -981,15 +983,21 @@ where
                     // first token. Escaped JSON names are valid too.
                     let possible_stop = translated_anthropic
                         && (event.data.contains("message_delta") || event.data.contains(r"\u"));
-                    if !possible_stop && !report.needs_event(event.data.as_bytes()) {
+                    if !named_failure && !possible_stop && !report.needs_event(event.data.as_bytes()) {
                         continue;
                     }
-                    let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+                    let parsed = if translated_anthropic {
+                        crate::protocol::openai_events::anthropic_event_data(&event)
+                    } else {
+                        serde_json::from_str::<Value>(&event.data)
+                    };
+                    let Ok(data) = parsed else {
                         continue;
                     };
                     report.observe_value(&data);
                     if translated_anthropic
-                        && crate::protocol::openai_events::anthropic_output_truncated(&data)
+                        && (matches!(data["type"].as_str(), Some("error" | "message_stop"))
+                            || crate::protocol::openai_events::anthropic_output_truncated(&data))
                     {
                         // The mapper returns at this event. Never count a
                         // later, unconsumed frame from the same network read.
