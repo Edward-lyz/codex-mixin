@@ -521,7 +521,7 @@ async function runAction(button, action, params, messages = {}) {
         row.firstElementChild.textContent = t("✓ 已完成");
       }
     }
-    resultSummary.textContent = t("执行已结束，无需继续等待。可以关闭此窗口继续操作。");
+    resultSummary.textContent = messages.summary || t("执行已结束，无需继续等待。可以关闭此窗口继续操作。");
     resultSummary.hidden = false;
     details.open = Boolean(messages.showOutput);
     toast("ok", messages.ok || t("已完成"), lastLine(result.stdout));
@@ -3733,15 +3733,18 @@ async function checkAgentVersions(button) {
 
 function agentStatus(agent) {
   const integration = agent.integration || {};
+  const officialMode = agent.id === "codex" ? t("官方账号 + 自定义模型") : t("官方账号模式");
   // A recovery record can carry the last mode even when the files are gone.
   const mode = agent.id === "codex" && integration.state !== "managed" ? null : ({
-    custom_only: t("仅自定义模式"), codex_oauth_proxy: t("官方账号模式"), official_account: t("官方账号模式"),
+    custom_only: t("仅自定义模式"), codex_oauth_proxy: officialMode, official_account: officialMode,
     native_models: t("厂商原生模型管理"), native_credentials: t("原生凭据存储"),
     native_runtime: t("原生运行时"), native_app: t("原生应用 API"), confirmed_import: t("应用内确认导入"),
   })[integration.mode] || integration.mode || null;
   switch (integration.state) {
-    case "managed":
-      return { tone: "is-ok", text: [integration.mode === "native_models" ? t("原生模型已托管") : t("已接入"), mode].filter(Boolean).join(" · "), on: true };
+    case "managed": {
+      const label = agent.id === "codex" ? t("已配置") : integration.mode === "native_models" ? t("原生模型已托管") : t("已接入");
+      return { tone: "is-ok", text: [label, mode].filter(Boolean).join(" · "), on: true };
+    }
     case "unmanaged":
       return { tone: "", text: [t("未接入"), mode].filter(Boolean).join(" · "), on: false };
     case "pending":
@@ -3801,6 +3804,10 @@ function chooseCodexMode() {
 function agentRow(agent, templates) {
   const session = panelSession;
   const status = agentStatus(agent);
+  const connectMessages = agent.id === "codex" ? {
+    ok: t("Codex 接入配置已更新"),
+    summary: t("当前会话的服务商和计费方式尚未核实。请重启 Codex 应用或新开 CLI 会话，在全新对话中确认模型。可在「用量」核对网关已记录请求的服务商和预估费用，实际扣费以服务商账单为准。"),
+  } : { ok: t("{0} 已接入", agent.name) };
   const confirmingMode = agent.id === "codex" && agentView.confirmingCodexMode;
   if (confirmingMode) {
     status.text = state.agentsError ? t("无法确认接入模式，请重新检测") : t("正在确认接入模式…");
@@ -3822,7 +3829,7 @@ function agentRow(agent, templates) {
       params.mode = await chooseCodexMode();
       if (session !== panelSession || !params.mode || agentView.confirmingCodexMode) return;
     }
-    if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
+    if (connecting) await runAction(null, "agent_connect", params, connectMessages);
     else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: agentDisconnectConfirmation(agent) });
   });
   const detailParts = [status.text];
@@ -3838,12 +3845,15 @@ function agentRow(agent, templates) {
       "div",
       { class: "agent-main" },
       h("div", { class: "agent-title" }, h("span", { class: "agent-name", text: agent.name }), versions ? h("span", { class: "agent-version mono", text: versions }) : null),
-      status.locked ? null : h("div", { class: "agent-status", title: detailParts.join(" · ") }, h("span", { class: `dot ${status.tone}`, "aria-hidden": "true" }), h("span", { class: "agent-status-text", text: status.text })),
+      status.locked ? null : h("div", { class: "agent-status", title: detailParts.join(" · ") },
+        h("span", { class: `dot ${status.tone}`, "aria-hidden": "true" }),
+        h("span", { class: "agent-status-text", text: status.text }),
+        codexConnected && !confirmingMode ? helpTip(connectMessages.summary) : null),
     ),
     ["custom_only", "official_account"].includes(codexMode)
       ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], codexMode, async (mode) => {
           if (session !== panelSession || agentView.confirmingCodexMode) return;
-          await runAction(null, "agent_connect", { id: "codex", mode }, { ok: t("Codex 接入模式已切换") });
+          await runAction(null, "agent_connect", { id: "codex", mode }, connectMessages);
         }, t("Codex 接入模式"), { deferSelection: true, disabled: confirmingMode })
       : null,
     cli.update && cli.latest

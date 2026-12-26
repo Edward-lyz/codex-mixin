@@ -1043,9 +1043,18 @@ agents.check_versions:
 agents.codex_mode_title:
   en: "Connect Codex"
   zh-CN: "接入 Codex"
+agents.codex_configured:
+  en: "Configured"
+  zh-CN: "已配置"
+agents.codex_update_label:
+  en: "Codex connection settings update"
+  zh-CN: "Codex 接入配置更新"
+agents.codex_mode_help:
+  en: "The current chat’s provider and billing are unverified. Restart the Codex app or start a new CLI session and check the model in a fresh chat. Usage shows the provider and any cost estimate for recorded gateway requests. Check the provider’s bill for actual charges."
+  zh-CN: "当前会话的服务商和计费方式尚未核实。请重启 Codex 应用或新开 CLI 会话，在全新对话中确认模型。可在「用量」核对网关已记录请求的服务商和预估费用，实际扣费以服务商账单为准。"
 agents.codex_mode_detail:
-  en: "Keep your OpenAI sign-in to use official and custom models together. Custom Models Only disables official plugins, cloud tasks and account features."
-  zh-CN: "保留 OpenAI 登录，可同时使用官方和自定义模型。选择「仅自定义模型」后，官方插件、云端任务和账号功能将不可用。"
+  en: "Keep your OpenAI sign-in to use official and custom models together. Custom Models Only disables official plugins, cloud tasks and account features. After setup, restart the Codex app or start a new CLI session."
+  zh-CN: "保留 OpenAI 登录，可同时使用官方和自定义模型。选择「仅自定义模型」后，官方插件、云端任务和账号功能将不可用。接入后请重启 Codex 应用或新开 CLI 会话。"
 agents.codex_mode_official:
   en: "Official Account + Custom Models"
   zh-CN: "官方账号 + 自定义模型"

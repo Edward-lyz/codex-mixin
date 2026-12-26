@@ -564,9 +564,14 @@ pub(super) enum CorsCommand {
     },
 }
 
+const CODEX_SETUP_HELP: &str = "Codex setup updates the configuration. The current chat's provider and billing remain unverified.
+Restart the Codex app or start a new CLI session and check the model in a fresh chat.
+Run `codex-mixin usage --turns --json` to check provider_id and estimated_cost_usd for recorded gateway requests. Check your provider's bill for actual charges.";
+
 #[derive(Debug, Subcommand)]
 pub(super) enum ConnectCommand {
     /// Install Codex integration.
+    #[command(after_help = CODEX_SETUP_HELP)]
     Codex(InstallCodexOptions),
     /// Install and sign in to the managed DUCX authentication carrier.
     Ducx {
@@ -1209,9 +1214,11 @@ pub(super) enum AgentCommand {
         json: bool,
     },
     /// Connect an agent without stopping the shared gateway.
+    #[command(after_help = CODEX_SETUP_HELP)]
     Connect {
         #[arg(value_parser = connectable_agent_id)]
         id: String,
+        /// Codex only. Official account mode also allows custom models.
         #[arg(long, value_enum)]
         mode: Option<AgentConnectMode>,
     },
