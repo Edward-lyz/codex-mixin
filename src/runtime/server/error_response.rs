@@ -7,8 +7,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::error::{
-    GatewayError, TLS_CERTIFICATE_EVENT, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT,
-    format_error_chain, tls_trust_failure,
+    GatewayError, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT, format_error_chain,
+    record_diagnostic_event, tls_certificate_event, tls_trust_failure,
 };
 use crate::platform::{DesktopNotification, show_notification};
 
@@ -98,13 +98,11 @@ fn report_tls_trust_failure() {
         hint = TLS_TRUST_HINT,
         "upstream TLS certificate is not trusted; check the proxy policy and the upstream certificate"
     );
-    // A standalone, fixed event that doctor consumes. Free-form error text is
-    // not evidence of a handshake failure: only this line, written when the
-    // typed certificate rejection above was observed, counts as one.
-    tracing::warn!(
-        event = TLS_CERTIFICATE_EVENT,
-        "{TLS_CERTIFICATE_EVENT_MESSAGE}"
-    );
+    // For people reading the log. Diagnostics do not parse this line.
+    tracing::warn!(event = TLS_CERTIFICATE_EVENT_MESSAGE);
+    // What doctor consumes: a structured record, so free-form log text that
+    // quotes the same words can never be mistaken for this event.
+    record_diagnostic_event(&tls_certificate_event());
     notify_tls_trust_failure_once();
 }
 

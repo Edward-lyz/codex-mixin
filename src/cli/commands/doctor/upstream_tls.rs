@@ -1,7 +1,7 @@
-use codex_mixin::error::TLS_CERTIFICATE_EVENT;
+use codex_mixin::error::{CertificateEvidence, TLS_CERTIFICATE_EVENT};
 use codex_mixin::provider::ProviderDefinition;
 
-use crate::cli::commands::doctor::log::{CertificateEvidence, latest_upstream_certificate_failure};
+use crate::cli::commands::doctor::log::latest_upstream_certificate_failure;
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::proxy_trust;
 
@@ -9,13 +9,13 @@ use crate::cli::proxy_trust;
 ///
 /// 1. the proxy policy gateway clients apply to the configured upstreams;
 /// 2. whether the latest recorded gateway run rejected an upstream
-///    certificate, read from the same log as `service logs`;
+///    certificate, read from the structured diagnostics event file;
 /// 3. whether interception is proven. It is not: an untrusted certificate
 ///    also comes from an expired, self-signed or enterprise-reissued upstream
 ///    certificate with no proxy involved, so nothing here claims a proxy
 ///    re-signed anything.
 ///
-/// The event belongs to the latest run in the log, which may belong to a
+/// The event belongs to the latest recorded run, which may belong to a
 /// gateway process that has already exited.
 pub(super) fn check_upstream_tls_trust(providers: &[ProviderDefinition]) -> DoctorCheck {
     const ID: &str = "upstream_tls_trust";

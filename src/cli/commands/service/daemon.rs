@@ -134,7 +134,16 @@ pub(crate) fn start_daemon(
         .append(true)
         .open(&log_file)?;
     let mut command = ProcessCommand::new(std::env::current_exe()?);
-    command.arg("start").arg("--log-file").arg(&log_file);
+    command
+        .arg("start")
+        .arg("--log-file")
+        .arg(&log_file)
+        // The server layer cannot resolve stored configuration, so the child
+        // is told where its structured diagnostics events belong.
+        .env(
+            crate::cli::runtime::DIAGNOSTIC_EVENTS_ENV,
+            crate::cli::runtime::diagnostic_events_path(),
+        );
     // A saved/runtime endpoint is not an explicit CLI override. Let the child
     // retain automatic allocation, persistence, and managed-client updates.
     if let Some(bind) = bind {
@@ -169,10 +178,9 @@ pub(crate) fn start_daemon(
             log_file.display()
         )
     })?;
-    // Survives `stop`, which deletes the live-process metadata below.
-    save_gateway_log_record(&GatewayLogRecord {
-        log_file: log_file.clone(),
-    })?;
+    // The live-process record is committed first: the child already runs, so
+    // an optional diagnostic pointer must never be able to abort this command
+    // and leave a gateway running with no daemon metadata to stop it by.
     let config_fingerprint = config_fingerprint()?;
     save_daemon_metadata(&DaemonMetadata {
         pid,
@@ -181,6 +189,18 @@ pub(crate) fn start_daemon(
         started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         config_fingerprint,
     })?;
+    // Survives `stop`, which deletes the live-process metadata above.
+    // Best-effort, exactly like the foreground path: the daemon record above
+    // already names this log file, so a failure here only loses the
+    // post-stop fallback, never the ability to diagnose or stop the daemon.
+    if let Err(error) = save_gateway_log_record(&GatewayLogRecord {
+        log_file: log_file.clone(),
+    }) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the gateway log location could not be recorded for diagnostics"
+        );
+    }
     if !quiet {
         println!("gateway daemon started in background; terminal can be closed safely");
         println!("pid: {pid}");

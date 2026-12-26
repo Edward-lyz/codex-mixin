@@ -2,8 +2,6 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use codex_mixin::error::TLS_CERTIFICATE_EVENT_MESSAGE;
-
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::runtime::{daemon_metadata_path, load_daemon_metadata};
 
@@ -125,51 +123,17 @@ fn read_current_run(path: &Path) -> io::Result<LogTail> {
     Ok(LogTail { bytes, current_run })
 }
 
-/// The log the gateway actually writes, including `start --log-file`.
-/// `None` means the recorded path cannot be used safely.
-fn gateway_log_path() -> Option<PathBuf> {
-    resolved_gateway_log_path().ok().flatten()
-}
-
 fn resolved_gateway_log_path() -> anyhow::Result<Option<PathBuf>> {
     crate::cli::runtime::resolve_gateway_log_path(load_daemon_metadata)
 }
 
-/// What the latest recorded gateway run shows about upstream certificates.
-pub(super) enum CertificateEvidence {
-    /// The fixed event the gateway writes when it observes a typed
-    /// certificate rejection. Free-form error text is not evidence.
-    Rejected,
-    /// The log was inspected and the latest run has no such event.
-    Clear,
-    /// No log could be inspected: no verifiable path, unreadable file, or no
-    /// run recorded yet. This is unknown, not a clean bill of health.
-    Unknown,
-}
-
-/// Reads the standalone certificate event message, never free-form error
-/// text: a plain HTTP error or a rejected request that mentions certificates
-/// must not be diagnosed as a TLS handshake failure. The gateway writes this
-/// exact fixed message only when it observes the typed certificate rejection,
-/// so a `gateway upstream request failed` line whose upstream response body
-/// quotes the same words does not match it.
-pub(super) fn latest_upstream_certificate_failure() -> CertificateEvidence {
-    let Some(path) = gateway_log_path() else {
-        return CertificateEvidence::Unknown;
-    };
-    match read_current_run(&path) {
-        Ok(tail) if tail.current_run.trim().is_empty() => CertificateEvidence::Unknown,
-        Ok(tail) => {
-            let rejected = tail
-                .current_run
-                .lines()
-                .any(|line| line.contains(TLS_CERTIFICATE_EVENT_MESSAGE));
-            if rejected {
-                CertificateEvidence::Rejected
-            } else {
-                CertificateEvidence::Clear
-            }
-        }
-        Err(_) => CertificateEvidence::Unknown,
-    }
+/// Reads the structured certificate event, never free-form log text.
+///
+/// The gateway appends one JSON object per event, and only a whole record
+/// whose `event` and `module` fields match counts as evidence. An ordinary
+/// upstream HTTP error, a rejected request, or any other log line that merely
+/// mentions certificates therefore cannot be diagnosed as a TLS handshake
+/// failure, whatever words it contains.
+pub(super) fn latest_upstream_certificate_failure() -> codex_mixin::error::CertificateEvidence {
+    codex_mixin::error::latest_certificate_evidence(&crate::cli::runtime::diagnostic_events_path())
 }
