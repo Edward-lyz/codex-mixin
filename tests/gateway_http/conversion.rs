@@ -2048,6 +2048,68 @@ async fn forwards_official_compact_request_and_opaque_token() {
 }
 
 #[tokio::test]
+async fn chat_upstream_keeps_each_user_and_tool_image_detail() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let image = png_data_url(9, 12);
+    let screenshot = png_data_url(15, 10);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"gpt-5.6-sol-custom","stream":true,
+            "input":[
+                {"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"Compare the previews."},
+                    {"type":"input_image","image_url":image,"detail":"low"},
+                    {"type":"input_image","image_url":image,"detail":"original"},
+                    {"type":"input_image","image_url":image,"detail":"auto"},
+                    {"type":"input_image","image_url":image}
+                ]},
+                {"type":"function_call","call_id":"shot","name":"capture","arguments":"{}"},
+                {"type":"function_call_output","call_id":"shot","output":[
+                    {"type":"input_image","image_url":screenshot,"detail":"high"}
+                ]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let messages = &sent[0]["messages"];
+    let user = &messages[0]["content"];
+    for (index, detail) in ["low", "original", "auto"].iter().enumerate() {
+        assert_eq!(
+            user[index + 1],
+            json!({
+                "type":"image_url","image_url":{"url":image,"detail":detail}
+            })
+        );
+    }
+    assert_eq!(user[4]["image_url"], json!({"url":image}));
+    assert_eq!(messages[2]["tool_call_id"], "shot");
+    assert!(messages[2]["content"].is_string());
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(
+        messages[3]["content"][1]["image_url"],
+        json!({
+            "url":screenshot,"detail":"high"
+        })
+    );
+}
+
+#[tokio::test]
 async fn maps_openai_chat_stream_to_responses_sse() {
     let (upstream_url, requests) = spawn_mock_openai_chat().await;
     let mut config = test_config(upstream_url);
