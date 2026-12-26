@@ -21,16 +21,21 @@ pub(crate) struct OutputTokens {
 }
 
 impl OutputTokens {
-    /// Total output and the reasoning portion already included in it.
+    /// Only publish a new total if this frame reports an output counter.
+    /// The second value is the newly reported reasoning portion, already
+    /// included in the total.
     pub(crate) fn observe(&mut self, metadata: &Value) -> (Option<u64>, Option<u64>) {
         let count = |key: &str| metadata.get(key).and_then(Value::as_u64);
-        self.candidates = count("candidatesTokenCount").or(self.candidates);
-        self.thoughts = count("thoughtsTokenCount").or(self.thoughts);
-        let output = self
-            .candidates
-            .map(|tokens| tokens.saturating_add(self.thoughts.unwrap_or(0)))
-            .or(self.thoughts);
-        (output, self.thoughts)
+        let candidates = count("candidatesTokenCount");
+        let thoughts = count("thoughtsTokenCount");
+        self.candidates = candidates.or(self.candidates);
+        self.thoughts = thoughts.or(self.thoughts);
+        let output = candidates.or(thoughts).map(|_| {
+            self.candidates
+                .unwrap_or(0)
+                .saturating_add(self.thoughts.unwrap_or(0))
+        });
+        (output, thoughts)
     }
 }
 

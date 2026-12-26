@@ -161,14 +161,22 @@ where
                     }
                     return;
                 }
-                let usage = data
-                    .get("usageMetadata")
-                    .or_else(|| data.pointer("/response/usageMetadata"));
-                if let Some(usage) = usage {
-                    state.usage.input_tokens = usage.get("promptTokenCount").and_then(Value::as_u64);
-                    state.usage.input_reported = state.usage.input_tokens.is_some();
-                    state.usage.cached_tokens = usage.get("cachedContentTokenCount").and_then(Value::as_u64);
-                    (state.usage.output_tokens, state.usage.reasoning_tokens) = output_tokens.observe(usage);
+                // Read the envelope and payload in the same order as the
+                // ledger. An empty envelope must not hide a reported count.
+                for usage in [
+                    data.get("usageMetadata"),
+                    data.get("response").and_then(|inner| inner.get("usageMetadata")),
+                ].into_iter().flatten() {
+                    if let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+                        state.usage.input_tokens = Some(prompt);
+                        state.usage.input_reported = true;
+                    }
+                    if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+                        state.usage.cached_tokens = Some(cached);
+                    }
+                    let (output, thoughts) = output_tokens.observe(usage);
+                    state.usage.output_tokens = output.or(state.usage.output_tokens);
+                    state.usage.reasoning_tokens = thoughts.or(state.usage.reasoning_tokens);
                 }
                 if let Some(sig) = data
                     .get("thoughtSignature")
