@@ -13,6 +13,110 @@ use serde_json::{Value, json};
 mod common;
 
 #[tokio::test]
+async fn claude_config_dir_scopes_connection_and_disconnect() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut provider = ProviderPreset::Custom.create("fixture", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    provider.model_source = codex_mixin::provider::ProviderModelSource::Static;
+    provider.cached_models = vec![ProviderModel {
+        id: "test-model".to_owned(),
+        context_window: Some(64_000),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["test-model".to_owned()];
+    let config = root.join("config.json");
+    save_stored_config_to_path(
+        &config,
+        &StoredGatewayConfig {
+            gateway_bind: Some("127.0.0.1:0".to_owned()),
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let personal = root.join("home/.claude/settings.json");
+    let work = root.join("work profile");
+    let settings = work.join("settings.json");
+    let credentials = work.join(".credentials.json");
+    fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let untouched = br#"{"model":"personal","theme":"light"}"#;
+    let mut original = json!({
+        "model": "work",
+        "theme": "dark",
+        "env": {"ANTHROPIC_AUTH_TOKEN": "original", "KEEP": "yes"},
+        "hooks": {"Stop": [{"hooks": [{"type":"command", "command":"user-hook"}]}]}
+    });
+    fs::write(&personal, untouched).unwrap();
+    fs::write(&settings, serde_json::to_vec(&original).unwrap()).unwrap();
+    let login = br#"{"unmanaged":"preserve"}"#;
+    fs::write(&credentials, login).unwrap();
+    let cli = |args: &[&str]| {
+        let mut cmd = common::tokio_cli(&root);
+        cmd.args(["--no-tui", "--json-errors"])
+            .args(args)
+            .env("CLAUDE_CONFIG_DIR", &work);
+        cmd
+    };
+    let connect = ["agent", "connect", "claude"];
+    let connected = run_cli(cli(&connect), &connect, &root).await;
+    let stop = ["service", "stop", "--force"];
+    let stopped = run_cli(cli(&stop), &stop, &root).await;
+    for output in [connected, stopped] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        fs::read(&personal).unwrap() == untouched,
+        "changed the default Claude profile"
+    );
+    let mut active: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(active["model"], "test-model-fixture");
+    assert_eq!(active["env"]["KEEP"], "yes");
+    assert_eq!(active["hooks"], original["hooks"]);
+    let stored = load_stored_config_from_path(&config).unwrap().unwrap();
+    let key = stored.gateway_client_keys.claude.unwrap();
+    assert!(active["env"]["ANTHROPIC_AUTH_TOKEN"] == key);
+    assert!(fs::read(&credentials).unwrap() == login);
+    let status = ["connect", "status"];
+    let installed = run_cli(cli(&status), &status, &root).await;
+    assert!(installed.status.success());
+    assert!(String::from_utf8_lossy(&installed.stdout).contains("work profile"));
+    let mut explicit = cli(&status);
+    explicit.arg("--settings-path").arg(&personal);
+    let other = run_cli(explicit, &status, &root).await;
+    assert!(other.status.success());
+    assert!(String::from_utf8_lossy(&other.stdout).contains("not installed"));
+    let mut fallback = cli(&status);
+    fallback.env("CLAUDE_CONFIG_DIR", "");
+    let default_profile = run_cli(fallback, &status, &root).await;
+    assert!(default_profile.status.success());
+    assert!(String::from_utf8_lossy(&default_profile.stdout).contains("not installed"));
+
+    active["theme"] = json!("system");
+    fs::write(&settings, serde_json::to_vec(&active).unwrap()).unwrap();
+    let disconnect = ["agent", "disconnect", "claude"];
+    let removed = run_cli(cli(&disconnect), &disconnect, &root).await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let restored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    original["theme"] = json!("system");
+    assert!(restored == original, "did not restore work settings");
+    assert!(fs::read(&personal).unwrap() == untouched);
+    assert!(fs::read(&credentials).unwrap() == login);
+    let stored = load_stored_config_from_path(&config).unwrap().unwrap();
+    assert!(stored.gateway_client_keys.claude.is_none());
+}
+
+#[tokio::test]
 async fn oneapi_rate_labels_reach_native_client_configs() {
     use codex_mixin::provider::{ProviderModel, ProviderModelSource};
 

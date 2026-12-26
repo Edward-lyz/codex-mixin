@@ -15,6 +15,12 @@ codex-mixin agent disconnect reasonix
 
 The same connect/disconnect commands accept the IDs below. Restart the Agent after configuration changes. Mixin does not install a missing extension or synthesize vendor credentials.
 
+## Claude Code profiles
+
+Run Mixin with the same [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) as Claude Code. For example, in a shell with a separate work profile, run `export CLAUDE_CONFIG_DIR="$HOME/.claude-work"` before `codex-mixin agent connect claude`. Keep that variable set for status, sync and `codex-mixin agent disconnect claude`. Each command resolves the directory from its own environment.
+
+Mixin uses `settings.json` in that directory. An unset or empty variable selects `~/.claude/settings.json`. An explicit `--settings-path` takes precedence for `connect claude`, `connect status` and `connect remove claude`.
+
 ## Native application discovery
 
 `agent list --json` reports installed programs independently of integration state. `cli.path` / `cli.version` describe the command-line installation; `cli.app_path` / `cli.app_version` describe the desktop installation. An application can be detected without a CLI or readable version. Saved configuration and integration journals alone do not establish that software is installed.
