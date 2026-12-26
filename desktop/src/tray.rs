@@ -11,7 +11,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::console::{Console, Page};
 use crate::model::ServiceStatus;
 use crate::panel;
-use crate::quota_card::{format_currency_amount, format_quota_percent};
+use crate::quota_card::format_reading;
 use crate::store::Store;
 
 #[cfg(target_os = "macos")]
@@ -196,71 +196,55 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
                 entries
                     .iter()
                     .find(|e| e.quota_id.as_ref() == Some(quota_id))
-            })
-            .filter(|entry| entry.error.is_none());
-        if let (Some(provider), Some(entry)) = (provider, entry) {
-            let percent = entry.is_percent_window();
-            let remaining = entry
-                .remaining_fraction()
-                .filter(|_| percent)
-                .map(|f| f64::from(f * 100.0))
-                .or(entry.remaining)
-                .or_else(|| {
-                    entry
-                        .limit
-                        .filter(|limit| *limit > 0.0)
-                        .zip(entry.used)
-                        .map(|(limit, used)| (limit - used).max(0.0))
-                });
-            if let Some(value) = remaining.or(entry.used) {
-                let reading = if percent {
-                    format_quota_percent(value)
+            });
+        if let (Some(provider), Some(entry)) = (provider, entry)
+            && let Some(reading) = entry.reading()
+        {
+            let currency = entry
+                .currency
+                .as_deref()
+                .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()));
+            let amount = format_reading(reading, currency);
+            tooltip = format!(
+                "{tooltip} \u{00b7} {amount} \u{00b7} {} \u{00b7} {}",
+                entry.display_label(),
+                provider.display_name
+            );
+            #[cfg(target_os = "macos")]
+            {
+                title = Some(amount);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Keep tiny tray slots to three glyphs. The tooltip carries
+                // the unit and precision. Never put CLI strings into the SVG.
+                use crate::model::QuotaRole;
+                let prefix = if reading.role == QuotaRole::Used {
+                    "\u{2191}"
+                } else if reading.value < 0.0 {
+                    "-"
                 } else {
-                    let currency = entry.currency.as_deref().filter(|code| {
-                        code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic())
-                    });
-                    format_currency_amount(value, currency)
+                    ""
                 };
-                let amount = if remaining.is_none() {
-                    t!("panel.quota_used", amount = &reading).into_owned()
-                } else {
-                    reading.clone()
-                };
-                tooltip = format!(
-                    "{tooltip} \u{00b7} {amount} \u{00b7} {} \u{00b7} {}",
-                    entry.display_label(),
-                    provider.display_name
-                );
-                #[cfg(target_os = "macos")]
-                {
-                    title = Some(amount);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // Keep tiny tray slots to three glyphs. The tooltip carries
-                    // the unit and precision. Never put CLI strings into the SVG.
-                    let prefix = if remaining.is_none() {
-                        "\u{2191}"
-                    } else if value < 0.0 {
-                        "-"
+                let max = if prefix.is_empty() { 999.0 } else { 99.0 };
+                let magnitude = reading.value.abs();
+                let percent = reading.role == QuotaRole::RemainingPercent;
+                let digits = if magnitude.round() > max {
+                    format!("{}+", max as u32 / 10)
+                } else if percent && magnitude > 99.0 && magnitude < 100.0 {
+                    ">99".to_owned()
+                } else if magnitude > 0.0 && magnitude < 1.0 {
+                    if percent || !prefix.is_empty() || magnitude > 0.9 {
+                        "<1".to_owned()
+                    } else if magnitude < 0.1 {
+                        "<.1".to_owned()
                     } else {
-                        ""
-                    };
-                    let max = if prefix.is_empty() { 999.0 } else { 99.0 };
-                    let magnitude = value.abs();
-                    let digits = if magnitude.round() > max {
-                        format!("{}+", max as u32 / 10)
-                    } else if percent {
-                        reading.trim_end_matches('%').to_owned()
-                    } else if magnitude > 0.0 && magnitude < 0.1 {
-                        if prefix.is_empty() { "<.1" } else { "<1" }.to_owned()
-                    } else if magnitude > 0.0 && magnitude < 1.0 {
                         format!("{magnitude:.1}").trim_start_matches('0').to_owned()
-                    } else {
-                        format!("{magnitude:.0}")
-                    };
-                    title = Some(format!("{prefix}{digits}"));
-                }
+                    }
+                } else {
+                    format!("{magnitude:.0}")
+                };
+                title = Some(format!("{prefix}{digits}"));
             }
         }
         if title.is_none() {

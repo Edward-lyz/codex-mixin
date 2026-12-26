@@ -950,6 +950,9 @@ panel.quota_remaining:
 panel.quota_used:
   en: "Used %{amount}"
   zh-CN: "已用 %{amount}"
+panel.quota_left:
+  en: "%{amount} left"
+  zh-CN: "剩余 %{amount}"
 panel.quota_balance:
   en: "Balance %{amount}"
   zh-CN: "余额 %{amount}"
