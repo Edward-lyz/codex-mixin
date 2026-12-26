@@ -818,6 +818,15 @@ connection.quota_warmup_select_model:
 connection.cookie:
   en: "OpenCode Go cookie"
   zh-CN: "OpenCode Go Cookie"
+connection.go_workspace:
+  en: "Workspace ID"
+  zh-CN: "工作区 ID"
+connection.go_billing:
+  en: "For dashboard billing, enter both the workspace ID and cookie."
+  zh-CN: "如需网页账单，请同时填写工作区 ID 和 Cookie。"
+connection.go_clear_billing:
+  en: "Clearing the workspace ID also removes the cookie."
+  zh-CN: "清空工作区 ID 会同时移除 Cookie。"
 connection.review_model:
   en: "Auto review model"
   zh-CN: "自动审查模型"

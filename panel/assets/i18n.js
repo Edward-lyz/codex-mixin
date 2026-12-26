@@ -463,6 +463,8 @@ const EN = {
  "额度用户名": "Quota username",
  "Baidu OneAPI 额度接口必填": "Required for the Baidu OneAPI quota API",
  "工作区 ID": "Workspace ID",
+ "如需网页账单，请同时填写工作区 ID 和 Cookie。": "For dashboard billing, enter both the workspace ID and cookie.",
+ "清空工作区 ID 会同时移除 Cookie。": "Clearing the workspace ID also removes the cookie.",
  "例如：wrk_abc123": "e.g. wrk_abc123",
  "清除额度凭据": "Clear quota credentials",
  "额度凭据已清除": "Quota credentials cleared",

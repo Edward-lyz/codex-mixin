@@ -2,6 +2,8 @@
 //! inside the "Add provider" dialog for a new one. Fields follow the preset
 //! the CLI describes in `interface --json`; validation stays in the CLI.
 
+mod draft;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -68,7 +70,7 @@ pub struct ConnectionView {
     cache_warmup: bool,
     quota_warmup: bool,
     quota_warmup_model: Option<String>,
-    dirty: bool,
+    edits: draft::Edits,
     advanced: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -79,7 +81,7 @@ fn text(value: &Option<String>) -> String {
 
 impl ConnectionView {
     pub(super) fn is_dirty(&self) -> bool {
-        self.dirty
+        self.edits.is_dirty()
     }
 
     pub fn new(provider: Option<Provider>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -103,9 +105,13 @@ impl ConnectionView {
                         .masked(masked)
                         .default_value(value)
                 });
-                subscriptions.push(cx.subscribe(&state, |view, _, event, cx| {
+                subscriptions.push(cx.subscribe(&state, |view, input, event, cx| {
                     if matches!(event, InputEvent::Change) {
-                        view.dirty = true;
+                        if input == view.inputs.cookie {
+                            view.edits.cookie_changed();
+                        } else {
+                            view.edits.changed();
+                        }
                         cx.notify();
                     }
                 }));
@@ -136,8 +142,22 @@ impl ConnectionView {
             ),
             key: input(String::new(), keep.clone(), true, cx),
             quota_username: input(text(&saved.quota_username), "".into(), false, cx),
-            workspace: input(text(&saved.quota_workspace_id), "".into(), false, cx),
-            cookie: input(String::new(), keep.clone(), true, cx),
+            workspace: input(
+                text(&saved.quota_workspace_id),
+                t!("connection.optional").into(),
+                false,
+                cx,
+            ),
+            cookie: input(
+                String::new(),
+                if saved.quota_workspace_id.is_some() {
+                    keep.clone()
+                } else {
+                    t!("connection.optional").into()
+                },
+                true,
+                cx,
+            ),
             aws_access: input(String::new(), keep.clone(), true, cx),
             aws_secret: input(String::new(), keep.clone(), true, cx),
             aws_session: input(String::new(), t!("connection.optional").into(), true, cx),
@@ -196,7 +216,7 @@ impl ConnectionView {
             preset,
             preset_scroll: ScrollHandle::new(),
             inputs,
-            dirty: false,
+            edits: draft::Edits::default(),
             advanced: false,
             _subscriptions: subscriptions,
         }
@@ -204,7 +224,7 @@ impl ConnectionView {
 
     /// A saved provider snapshot arrived; a clean form shows it.
     pub fn sync(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if !self.dirty {
+        if !self.is_dirty() {
             self.protocol = Some(provider.protocol.clone());
             self.bridge = provider
                 .baidu_auth_bridge
@@ -225,6 +245,15 @@ impl ConnectionView {
 
     fn value(state: &Entity<InputState>, cx: &App) -> String {
         state.read(cx).value().trim().to_owned()
+    }
+
+    fn ready_to_add(&self, cx: &App) -> bool {
+        if self.preset == "opencode-go" {
+            // The CLI supplies the preset name if the user leaves it blank.
+            !self.inputs.key.read(cx).value().trim().is_empty()
+        } else {
+            !Self::value(&self.inputs.name, cx).is_empty()
+        }
     }
 
     /// Builds the `provider add|update` command, or `None` while the preset
@@ -255,7 +284,7 @@ impl ConnectionView {
         ];
         let mut secrets = Vec::new();
         if creating {
-            if Self::value(&self.inputs.name, cx).is_empty() {
+            if !self.ready_to_add(cx) {
                 return None;
             }
             args.extend(["--preset".to_owned(), preset.id.clone()]);
@@ -280,16 +309,13 @@ impl ConnectionView {
             }
         }
         // An emptied optional field clears the saved value.
-        if let Some(saved) = &self.provider {
-            if saved.website_url.is_some() && Self::value(&self.inputs.website, cx).is_empty() {
-                args.extend(["--website-url".to_owned(), String::new()]);
-            }
-            if saved.quota_workspace_id.is_some()
-                && preset.quota_credentials_required
-                && Self::value(&self.inputs.workspace, cx).is_empty()
-            {
-                args.push("--clear-quota-workspace-id".to_owned());
-            }
+        if self
+            .provider
+            .as_ref()
+            .is_some_and(|saved| saved.website_url.is_some())
+            && Self::value(&self.inputs.website, cx).is_empty()
+        {
+            args.extend(["--website-url".to_owned(), String::new()]);
         }
         if preset.custom_endpoint {
             if let Some(protocol) = &self.protocol {
@@ -356,16 +382,21 @@ impl ConnectionView {
             args.extend(["--baidu-auth-bridge".to_owned(), self.bridge.clone()]);
             args.extend(["--baidu-code-report".to_owned(), self.report.to_string()]);
         }
-        if preset.quota_credentials_required {
-            let workspace = Self::value(&self.inputs.workspace, cx);
-            if !workspace.is_empty() {
-                args.extend(["--quota-workspace-id".to_owned(), workspace]);
-            }
-            secret(
-                "--quota-auth-cookie",
-                "CM_QUOTA_COOKIE",
-                &self.inputs.cookie,
+        if preset.quota_credentials_required || preset.id == "opencode-go" {
+            draft::billing_args(
                 &mut args,
+                self.provider
+                    .as_ref()
+                    .is_some_and(|saved| saved.quota_workspace_id.is_some()),
+                Self::value(&self.inputs.workspace, cx),
+                |args| {
+                    secret(
+                        "--quota-auth-cookie",
+                        "CM_QUOTA_COOKIE",
+                        &self.inputs.cookie,
+                        args,
+                    )
+                },
             );
         }
         let label = if creating {
@@ -432,23 +463,38 @@ impl ConnectionView {
 
     /// Saves the form; the draft stays dirty until the CLI confirms it, so a
     /// failed save keeps the user's input. Resolves to whether it succeeded.
-    pub fn save(&mut self, cx: &mut Context<Self>) -> gpui_kit::Task<bool> {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Task<bool> {
         if is_busy(cx) {
             return gpui_kit::Task::ready(false);
         }
         let Some(change) = self.save_change(cx) else {
             return gpui_kit::Task::ready(false);
         };
-        let saved = run_change_then(change, cx);
-        cx.spawn(async move |view, cx| {
-            let ok = saved.await;
-            if ok {
-                view.update(cx, |view, cx| {
-                    view.dirty = false;
-                    cx.notify();
-                })
-                .ok();
+        let submitted = self.edits.revision();
+        let cookie_hint = (self.preset == "opencode-go").then(|| {
+            if Self::value(&self.inputs.workspace, cx).is_empty() {
+                tr!("connection.optional")
+            } else {
+                tr!("connection.keep_secret")
             }
+        });
+        let saved = run_change_then(change, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let ok = saved.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    let clear_cookie = || {
+                        let Some(hint) = cookie_hint else { return };
+                        view.inputs.cookie.update(cx, |input, cx| {
+                            // set_value also drops undo history without emitting Change.
+                            input.set_value("", window, cx);
+                            input.set_placeholder(hint, window, cx);
+                        });
+                    };
+                    view.edits.finish_save(submitted, ok, clear_cookie);
+                    cx.notify();
+                });
+            });
             ok
         })
     }
@@ -649,7 +695,7 @@ impl ConnectionView {
                                     protocol_view
                                         .update(cx, |view, cx| {
                                             view.protocol = protocol;
-                                            view.dirty = true;
+                                            view.edits.changed();
                                             cx.notify();
                                         })
                                         .ok();
@@ -738,7 +784,7 @@ impl ConnectionView {
                                         .update(cx, |view, cx| {
                                             view.bridge =
                                                 bridge.unwrap_or_else(|| "disabled".to_owned());
-                                            view.dirty = true;
+                                            view.edits.changed();
                                             cx.notify();
                                         })
                                         .ok();
@@ -760,7 +806,7 @@ impl ConnectionView {
                                 report_view
                                     .update(cx, |view, cx| {
                                         view.report = *checked;
-                                        view.dirty = true;
+                                        view.edits.changed();
                                         cx.notify();
                                     })
                                     .ok();
@@ -768,10 +814,25 @@ impl ConnectionView {
                     ),
                 )
             })
-            .when(preset.quota_credentials_required, |form| {
-                form.child(field("OpenCode Go workspace ID", &self.inputs.workspace))
+            .when(
+                preset.quota_credentials_required || (advanced && preset.id == "opencode-go"),
+                |form| {
+                    let hint = if self
+                        .provider
+                        .as_ref()
+                        .is_some_and(|saved| saved.quota_workspace_id.is_some())
+                    {
+                        tr!("connection.go_clear_billing")
+                    } else {
+                        tr!("connection.go_billing")
+                    };
+                    form.child(
+                        field(t!("connection.go_workspace"), &self.inputs.workspace)
+                            .description(hint),
+                    )
                     .child(field(t!("connection.cookie"), &self.inputs.cookie))
-            })
+                },
+            )
     }
 
     fn render_cache_warmup(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -786,7 +847,7 @@ impl ConnectionView {
                         switch_view
                             .update(cx, |view, cx| {
                                 view.cache_warmup = *enabled;
-                                view.dirty = true;
+                                view.edits.changed();
                                 cx.notify();
                             })
                             .ok();
@@ -846,7 +907,7 @@ impl ConnectionView {
                         switch_view
                             .update(cx, |view, cx| {
                                 view.quota_warmup = *enabled;
-                                view.dirty = true;
+                                view.edits.changed();
                                 cx.notify();
                             })
                             .ok();
@@ -878,7 +939,7 @@ impl ConnectionView {
                                         model_view
                                             .update(cx, |view, cx| {
                                                 view.quota_warmup_model = model;
-                                                view.dirty = true;
+                                                view.edits.changed();
                                                 cx.notify();
                                             })
                                             .ok();
@@ -1080,7 +1141,9 @@ impl ConnectionView {
                             .label(tr!("common.apply"))
                             .loading(is_busy(cx))
                             .disabled(is_busy(cx))
-                            .on_click(cx.listener(|view, _, _, cx| view.save(cx).detach())),
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.save(window, cx).detach()),
+                            ),
                     ),
             )
             .with_animation(
@@ -1256,7 +1319,7 @@ impl Render for ConnectionView {
             .relative()
             .size_full()
             .child(content)
-            .when(self.dirty, |view| view.child(self.render_save_bar(cx)))
+            .when(self.is_dirty(), |view| view.child(self.render_save_bar(cx)))
             .into_any_element()
     }
 }
@@ -1312,7 +1375,7 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
         let save_view = view.clone();
         let in_flight = submitting.load(Ordering::Acquire);
         let ready = view.read(cx).preset_definition(cx).is_some()
-            && !ConnectionView::value(&view.read(cx).inputs.name, cx).is_empty()
+            && view.read(cx).ready_to_add(cx)
             && !is_busy(cx)
             && !in_flight;
         let close_open = dialog_open.clone();
@@ -1353,7 +1416,7 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
                             .on_click(move |_, window, cx| {
                                 // The dialog stays open on failure so nothing typed is lost.
                                 save_submitting.store(true, Ordering::Release);
-                                let saved = save_view.update(cx, |view, cx| view.save(cx));
+                                let saved = save_view.update(cx, |view, cx| view.save(window, cx));
                                 let open = save_open.clone();
                                 let submitting = save_submitting.clone();
                                 window

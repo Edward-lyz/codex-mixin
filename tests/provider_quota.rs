@@ -1,8 +1,161 @@
 mod common;
+#[path = "../desktop/src/quota_window.rs"]
+mod desktop_quota_window;
 
 use axum::{Json, Router, routing::get};
 use codex_mixin::{config::StoredGatewayConfig, provider::ProviderPreset};
 use serde_json::{Value, json};
+
+async fn go_quota_output(status: axum::http::StatusCode, response: Value, args: &[&str]) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/zen/go", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/zen/go/v1/usage",
+        get(move |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer go-fixture");
+            assert!(!headers["x-opencode-session"].is_empty());
+            assert!(!headers.contains_key("cookie"));
+            (status, Json(response))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = ProviderPreset::OpenCodeGo.create("my-plan", "go-fixture");
+    provider.base_url = base;
+    let output = read_go_quota(provider, args).await;
+    server.abort();
+    output
+}
+
+async fn read_go_quota(
+    provider: codex_mixin::provider::ProviderDefinition,
+    args: &[&str],
+) -> String {
+    let root = tempfile::tempdir().unwrap();
+    let config = StoredGatewayConfig {
+        providers: vec![provider],
+        ..Default::default()
+    };
+    std::fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let output = common::tokio_cli(root.path())
+        .args(["--no-tui", "quota", "--provider", "my-plan"])
+        .args(args)
+        .env("PATH", "")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("go-fixture"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("go-fixture"));
+    text
+}
+
+#[tokio::test]
+async fn go_key_rejects_a_quota_override_on_another_origin() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut provider = ProviderPreset::OpenCodeGo.create("my-plan", "go-fixture");
+    provider.base_url = format!("http://localhost:{}/zen/go", address.port());
+    provider.quota_url = Some(format!("http://{address}/v1/usage?marker=go-fixture"));
+    let output = read_go_quota(provider, &["--json"]).await;
+    let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+    assert!(rows[0]["error"].as_str().unwrap().contains("same origin"));
+}
+
+#[tokio::test]
+async fn go_key_reports_fixed_resets_before_first_use_without_a_dashboard_login() {
+    // Synthetic OpenCode Go /v1/usage like yetone/magpie#11464. Only the
+    // unused rolling window has a moving placeholder for its reset.
+    let usage = json!({"usage": {
+        "rolling": {"status":"ok","percent":0,"resetsAt":"2099-01-02T05:00:00.000Z"},
+        "weekly": {"status":"ok","percent":0,"resetsAt":"2099-01-05T00:00:00.000Z"},
+        "monthly": {"status":"ok","percent":0,"resetsAt":"2099-01-20T03:08:37.000Z"}
+    }});
+    let output = go_quota_output(axum::http::StatusCode::OK, usage.clone(), &["--json"]).await;
+    let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["provider_id"], "my-plan");
+        assert_eq!(row["used"], 0.0);
+        assert_eq!(row["remaining"], 100.0);
+        assert_eq!(row["unit"], "percent");
+        assert_eq!(row["currency"], Value::Null);
+    }
+    assert_eq!(rows[0]["quota_id"], "five_hour");
+    assert_eq!(rows[0]["reset_at"], Value::Null);
+    assert_eq!(rows[0]["window_seconds"], 18_000);
+    assert_eq!(rows[1]["quota_id"], "weekly");
+    assert_eq!(rows[1]["window_seconds"], 604_800);
+    assert_eq!(rows[1]["reset_at"], "2099-01-05T00:00:00.000Z");
+    assert_eq!(rows[2]["quota_id"], "monthly");
+    assert_eq!(rows[2]["window_seconds"], Value::Null);
+    assert_eq!(rows[2]["reset_at"], "2099-01-20T03:08:37.000Z");
+    // A reset countdown needs only the timestamp. The desktop pace marker
+    // must not infer a 30-day month from the CLI's label or quota ID.
+    let duration = |row: &Value| {
+        desktop_quota_window::infer_seconds(
+            row["window_seconds"].as_u64(),
+            row["quota_id"].as_str(),
+            row["label"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(duration(&rows[0]), Some(18_000));
+    assert_eq!(duration(&rows[1]), Some(604_800));
+    assert_eq!(duration(&rows[2]), None);
+    let plain = go_quota_output(axum::http::StatusCode::OK, usage, &[]).await;
+    assert!(plain.contains("remaining 100.0%"), "{plain}");
+    assert!(plain.contains("2099-01-05T00:00:00.000Z"), "{plain}");
+    assert!(!plain.contains("2099-01-02T05:00:00.000Z"));
+}
+
+#[tokio::test]
+async fn go_key_keeps_exhausted_windows_distinct_from_missing_readings_and_refusals() {
+    use axum::http::StatusCode;
+    let usage = json!({"usage": {
+        "rolling": {"status":"ok","percent":37,"resetsAt":"2099-01-02T05:00:00Z"},
+        "weekly": {"status":"rate-limited","percent":100,"resetsAt":"invalid"},
+        "monthly": {"status":"ok","percent":null}
+    }});
+    let output = go_quota_output(StatusCode::OK, usage, &["--json"]).await;
+    let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["remaining"], 63.0);
+    assert_eq!(rows[0]["reset_at"], "2099-01-02T05:00:00Z");
+    assert_eq!(rows[1]["remaining"], 0.0);
+    assert_eq!(rows[1]["reset_at"], Value::Null);
+
+    let refused = json!({
+        "success": false, "message":"go-fixture", "usage":{"weekly":{"status":"ok", "percent":0}}
+    });
+    for (status, reply, expected) in [
+        (StatusCode::UNAUTHORIZED, refused.clone(), "401"),
+        (StatusCode::FORBIDDEN, refused.clone(), "subscription"),
+        (StatusCode::OK, refused, "failure"),
+        (
+            StatusCode::OK,
+            json!({"usage":{"weekly":{"status":"ok","percent":null}}}),
+            "no valid",
+        ),
+    ] {
+        let output = go_quota_output(status, reply, &["--json"]).await;
+        let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]["error"].as_str().unwrap().contains(expected),
+            "{rows:?}"
+        );
+        assert_eq!(rows[0]["value"], Value::Null);
+        assert_eq!(rows[0]["remaining"], Value::Null);
+    }
+}
 
 fn usd_status(display_in_currency: bool) -> Value {
     json!({

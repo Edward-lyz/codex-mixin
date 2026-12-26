@@ -32,6 +32,7 @@ pub use oauth_binding::{
 };
 mod model_alias;
 mod model_order;
+mod opencode_go;
 mod pricing;
 pub(crate) use model_alias::{flat_model_id, unflatten_model_id};
 pub use model_order::{ModelOrder, compare_model_ids};

@@ -72,7 +72,6 @@ pub(crate) async fn fetch_opencode_go_quota_results(
                 let window_seconds: Option<u64> = match window.quota_id {
                     "five_hour" => Some(5 * 3_600),
                     "weekly" => Some(7 * 86_400),
-                    "monthly" => Some(30 * 86_400),
                     _ => None,
                 };
                 results.push(serde_json::json!({

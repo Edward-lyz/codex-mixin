@@ -11,6 +11,7 @@ use super::{ProviderAuthHeader, ProviderQuotaParser, ProviderRuntime};
 const AUX_QUOTA_METADATA_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_QUOTA_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_QUOTA_REDIRECTS: usize = 3;
+const GO_WINDOWS_ONLY: &str = "Use the quota command to read the separate OpenCode Go plan windows";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaUsageSummary {
@@ -138,7 +139,7 @@ fn quota_subscription_url(usage_url: &reqwest::Url) -> Option<reqwest::Url> {
 /// `(scheme, host, port)` so provider secret headers (`x-api-key`,
 /// `x-goog-api-key`, custom headers) cannot leak across origins and
 /// unauthenticated status probes cannot be redirected to local hosts.
-fn same_origin_quota_client() -> anyhow::Result<reqwest::Client> {
+pub(super) fn same_origin_quota_client() -> anyhow::Result<reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
@@ -338,15 +339,53 @@ async fn fetch_new_api_status_outcome(
     }
 }
 
+pub(super) async fn read_quota_response(
+    response: reqwest::Response,
+) -> anyhow::Result<serde_json::Value> {
+    let status = response.status();
+    let bytes = match read_bounded_bytes(response, MAX_QUOTA_RESPONSE_BYTES).await {
+        BoundedRead::Ok(bytes) => bytes,
+        BoundedRead::TooLarge => {
+            anyhow::bail!("quota endpoint response exceeded size limit")
+        }
+        BoundedRead::IoError(error) => return Err(error.without_url().into()),
+    };
+    let parsed = serde_json::from_slice(&bytes);
+    if !status.is_success() {
+        return Err(quota_failure(Some(status), parsed.as_ref().ok()));
+    }
+    let value = parsed?;
+    if quota_refused(&value) {
+        return Err(quota_failure(None, Some(&value)));
+    }
+    Ok(value)
+}
+
 /// Fetches and parses a provider's quota endpoint together with any paired
 /// `/dashboard/billing/subscription` and `/api/status` metadata.
 /// The main usage response body is read inside its own future so slow optional
 /// metadata calls never expire or stall the primary response.
+///
+/// Scalar endpoints return their summary and original JSON. OpenCode Go has
+/// independent plan windows and no single amount. Its amounts stay unknown
+/// and the payload is the array of normalized quota rows for the CLI.
 pub async fn fetch_provider_quota_usage(
     provider: &ProviderRuntime,
     url: &reqwest::Url,
     timeout: Option<Duration>,
 ) -> anyhow::Result<(QuotaUsageSummary, serde_json::Value)> {
+    if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo {
+        let rows = super::opencode_go::fetch_windows(provider, url, timeout).await?;
+        let summary = QuotaUsageSummary {
+            used: None,
+            limit: None,
+            remaining: None,
+            currency: None,
+            raw_unit: true,
+            scale: None,
+        };
+        return Ok((summary, serde_json::Value::Array(rows)));
+    }
     fetch_provider_quota_usage_with_parser(provider, url, provider.quota_parser(), timeout).await
 }
 
@@ -357,7 +396,7 @@ pub(crate) async fn fetch_provider_quota_usage_with_parser(
     timeout: Option<Duration>,
 ) -> anyhow::Result<(QuotaUsageSummary, serde_json::Value)> {
     if parser == ProviderQuotaParser::OpenCodeGo {
-        anyhow::bail!("OpenCode Go quota is fetched from the dashboard HTML");
+        anyhow::bail!(GO_WINDOWS_ONLY);
     }
     let client = same_origin_quota_client()?;
     let sub_url = (parser == ProviderQuotaParser::Generic)
@@ -369,23 +408,7 @@ pub(crate) async fn fetch_provider_quota_usage_with_parser(
 
     let usage_fut = async {
         let response = send_quota_get(&client, provider, url, timeout).await?;
-        let status = response.status();
-        let bytes = match read_bounded_bytes(response, MAX_QUOTA_RESPONSE_BYTES).await {
-            BoundedRead::Ok(bytes) => bytes,
-            BoundedRead::TooLarge => {
-                anyhow::bail!("quota endpoint response exceeded size limit")
-            }
-            BoundedRead::IoError(error) => return Err(error.without_url().into()),
-        };
-        let parsed = serde_json::from_slice(&bytes);
-        if !status.is_success() {
-            return Err(quota_failure(Some(status), parsed.as_ref().ok()));
-        }
-        let value = parsed?;
-        if quota_refused(&value) {
-            return Err(quota_failure(None, Some(&value)));
-        }
-        Ok::<_, anyhow::Error>(value)
+        read_quota_response(response).await
     };
     let sub_fut = async {
         let sub_url = sub_url?;
@@ -549,7 +572,7 @@ fn quota_usage_with_status(
         return deepseek_quota_usage(value);
     }
     if parser == ProviderQuotaParser::OpenCodeGo {
-        anyhow::bail!("OpenCode Go quota is fetched from the dashboard HTML");
+        anyhow::bail!(GO_WINDOWS_ONLY);
     }
     if parser == ProviderQuotaParser::Generic
         && let Some(data) = value.get("data")

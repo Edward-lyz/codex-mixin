@@ -36,9 +36,9 @@ pub(super) fn infer_seconds(
         || label.ends_with(" 7d")
     {
         Some(7 * 86_400)
-    } else if has_id("monthly") || matches!(label, "month" | "monthly") {
-        Some(30 * 86_400)
     } else {
+        // A billing month has no fixed duration. Its reset can still be
+        // displayed, but a pace indicator needs a measured window length.
         None
     }
 }

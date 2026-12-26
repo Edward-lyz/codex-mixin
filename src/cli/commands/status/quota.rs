@@ -148,7 +148,7 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                     }
                     return (index, provider_results);
                 }
-                if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo {
+                if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo && provider.quota_url().is_none() {
                     provider_results.extend(
                         fetch_opencode_go_quota_results(
                             &client,
@@ -175,6 +175,9 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                 };
                 let result = fetch_provider_quota_usage(provider, &url, None).await;
                 match result {
+                    Ok((_, serde_json::Value::Array(rows))) if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo => {
+                        provider_results.extend(rows);
+                    }
                     Ok((usage, raw)) => {
                         let currency = if usage.raw_unit {
                             None
@@ -249,7 +252,14 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
             let limit = &result["limit"];
             let remaining = &result["remaining"];
             let currency = result["currency"].as_str().unwrap_or("");
-            if !used.is_null() && !limit.is_null() {
+            if result["unit"] == "percent" && used.is_number() && remaining.is_number() {
+                let reset = result["reset_at"]
+                    .as_str()
+                    .filter(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).is_ok())
+                    .map(|timestamp| format!(", resets {timestamp}"))
+                    .unwrap_or_default();
+                println!("{provider_label}: used {used}%, remaining {remaining}%{reset}");
+            } else if !used.is_null() && !limit.is_null() {
                 println!(
                     "{provider_label}: used {used} / {limit} {currency}, remaining {remaining}"
                 );

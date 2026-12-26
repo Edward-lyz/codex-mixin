@@ -59,8 +59,15 @@ pub(super) async fn fetch_used_quota(
     let quota_url = provider
         .quota_url()
         .context("quota endpoint is not configured")?;
-    let (summary, _) =
-        crate::provider::fetch_provider_quota_usage(provider, &quota_url, None).await?;
+    // Benchmarks compare scalar counters. Reject window-only plans before
+    // making a request that cannot yield a billable delta.
+    let (summary, _) = crate::provider::fetch_provider_quota_usage_with_parser(
+        provider,
+        &quota_url,
+        provider.quota_parser(),
+        None,
+    )
+    .await?;
     let currency = if summary.raw_unit {
         None
     } else {

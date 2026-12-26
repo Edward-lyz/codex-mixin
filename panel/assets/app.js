@@ -2631,6 +2631,10 @@ function clearButton(label, provider, options, okText) {
   return actionButton(label, "provider_update", { id: provider.id, options }, { ok: okText, confirm: [`${label}？`, t("保存的凭据会被删除，之后需要重新填写。"), label] }, "btn-sm");
 }
 
+function showBillingFields(definition) {
+  return definition.quota_credentials_required || definition.id === "opencode-go";
+}
+
 function connectionTab(provider) {
   if (provider.kind === "official") {
     const form = h("form", { class: "svc-form", autocomplete: "off" }, formGroup(t("连接配置"),
@@ -2677,9 +2681,9 @@ function connectionTab(provider) {
   }
   const groups = [formGroup(t("连接配置"), ...connection)];
   if (definition.quota_username_required) groups.push(formGroup(t("百度额度"), formRow(t("额度用户名"), inlineInput("quota_username", provider.quota_username, { placeholder: t("Baidu OneAPI 额度接口必填") }))));
-  if (definition.quota_credentials_required) {
+  if (showBillingFields(definition)) {
     groups.push(formGroup("OpenCode Go",
-      formRow(t("工作区 ID"), inlineInput("quota_workspace_id", provider.quota_workspace_id, { placeholder: t("例如：wrk_abc123") })),
+      formRow(t("工作区 ID"), inlineInput("quota_workspace_id", provider.quota_workspace_id, { placeholder: t("例如：wrk_abc123") }), provider.quota_workspace_id ? t("清空工作区 ID 会同时移除 Cookie。") : t("如需网页账单，请同时填写工作区 ID 和 Cookie。")),
       formRow("Auth Cookie", h("div", { class: "card-actions" }, inlineSecret("quota_auth_cookie", provider.quota_auth_cookie_configured), provider.quota_auth_cookie_configured ? clearButton(t("清除额度凭据"), provider, { clear_quota_workspace_id: true, clear_quota_auth_cookie: true }, t("额度凭据已清除")) : null)),
     ));
   }
@@ -2739,7 +2743,13 @@ function connectionChanges(provider, values) {
     if (values.baidu_auth_bridge !== (provider.baidu_auth_bridge || "disabled")) options.baidu_auth_bridge = values.baidu_auth_bridge;
     if (values.baidu_code_report !== Boolean(provider.baidu_code_report)) options.baidu_code_report = values.baidu_code_report;
   }
-  text("quota_workspace_id", provider.quota_workspace_id);
+  if (provider.quota_workspace_id && values.quota_workspace_id === "") {
+    delete options.quota_auth_cookie;
+    options.clear_quota_workspace_id = true;
+    options.clear_quota_auth_cookie = true;
+  } else {
+    text("quota_workspace_id", provider.quota_workspace_id);
+  }
   return options;
 }
 
@@ -2754,7 +2764,7 @@ function openAddProvider() {
     protocol: formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), catalog.default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
     website: formRow(t("官网地址"), inlineInput("website_url", "", { inputmode: "url" })),
     quota: formRow(t("额度用户名"), inlineInput("quota_username", "", { placeholder: t("Baidu OneAPI 额度接口必填") })),
-    workspace: formRow(t("工作区 ID"), inlineInput("quota_workspace_id", "", { placeholder: t("例如：wrk_abc123") })),
+    workspace: formRow(t("工作区 ID"), inlineInput("quota_workspace_id", "", { placeholder: t("例如：wrk_abc123") }), t("如需网页账单，请同时填写工作区 ID 和 Cookie。")),
     cookie: formRow("Auth Cookie", inlineSecret("quota_auth_cookie", false)),
     region: formRow("AWS Region", inlineInput("aws_region", catalog.default_aws_region)),
     awsId: formRow("Access Key ID", inlineSecret("aws_access_key_id", false)),
@@ -2776,10 +2786,12 @@ function openAddProvider() {
     if (definition.id === "openai") show.add("deviceCode");
     if (definition.custom_endpoint) for (const name of ["base", "protocol", "website"]) show.add(name);
     if (definition.quota_username_required) show.add("quota");
-    if (definition.quota_credentials_required) for (const name of ["workspace", "cookie"]) show.add(name);
+    if (showBillingFields(definition)) for (const name of ["workspace", "cookie"]) show.add(name);
     const keyTitle = rows.key.querySelector(".frow-title > span");
     if (keyTitle) keyTitle.textContent = definition.id === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
-    const required = new Set(["display"]);
+    const go = definition.id === "opencode-go";
+    rows.display.querySelector("input").placeholder = go ? definition.display_name : "";
+    const required = new Set(go ? [] : ["display"]);
     if (definition.api_key_required) required.add("key");
     if (definition.custom_endpoint) required.add("base");
     if (definition.auth_mode === "aws_sigv4") for (const name of ["awsId", "awsSecret", "region"]) required.add(name);
