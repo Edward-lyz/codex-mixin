@@ -716,15 +716,13 @@ fn check_import_target(path: &std::path::Path) -> anyhow::Result<()> {
         ),
     }
     let raw = fs::read(path)?;
-    let (plaintext, _) = decrypt_config_if_needed(path, &raw)?;
+    // The envelope, legacy enum validators and serde can all quote private
+    // document values. Only report the failing stage to either CLI renderer.
+    let (plaintext, _) = decrypt_config_if_needed(path, &raw)
+        .map_err(|_| anyhow!("cannot decrypt existing configuration; check its matching key"))?;
     let text = std::str::from_utf8(&plaintext).context("decode existing configuration as UTF-8")?;
-    if let Err(error) = parse_stored_config(text) {
-        // Serde's type diagnostics can quote the rejected private value.
-        if error.is::<serde_json::Error>() {
-            anyhow::bail!("invalid configuration JSON or field type");
-        }
-        return Err(error);
-    }
+    parse_stored_config(text)
+        .map_err(|_| anyhow!("invalid or unsupported existing configuration"))?;
     Ok(())
 }
 
