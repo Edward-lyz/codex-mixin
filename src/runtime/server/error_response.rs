@@ -1,10 +1,17 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::error::{GatewayError, format_error_chain};
+use crate::error::{GatewayError, TLS_TRUST_HINT, format_error_chain, is_tls_trust_failure};
+use crate::platform::{DesktopNotification, show_notification};
+
+/// A broken interception proxy fails every upstream request, so the user is
+/// told once per gateway process instead of once per request.
+static TLS_TRUST_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
@@ -50,6 +57,9 @@ impl IntoResponse for GatewayError {
 
 fn log_gateway_error(error: &GatewayError) {
     let error_chain = format_error_chain(error);
+    if is_tls_trust_failure(&error_chain) {
+        report_tls_trust_failure();
+    }
     match error {
         GatewayError::Unauthorized => {}
         GatewayError::BadRequest(_)
@@ -65,4 +75,35 @@ fn log_gateway_error(error: &GatewayError) {
             tracing::error!(error = %error_chain, "gateway request failed");
         }
     }
+}
+
+/// Names the interception in the log; the raw error only blames the
+/// certificate, which leaves the proxy invisible.
+fn report_tls_trust_failure() {
+    tracing::warn!(
+        hint = TLS_TRUST_HINT,
+        "upstream certificate is not trusted; a TLS-terminating proxy may be intercepting upstream requests"
+    );
+    notify_tls_trust_failure_once();
+}
+
+/// Delivers the desktop notification off the request path: the helper blocks
+/// on OS tooling, and the response must not wait for it.
+fn notify_tls_trust_failure_once() {
+    if TLS_TRUST_NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let notification = DesktopNotification {
+            title: "Codex Mixin".to_owned(),
+            subtitle: "Upstream TLS certificate is not trusted".to_owned(),
+            body: TLS_TRUST_HINT.to_owned(),
+        };
+        if let Err(error) = show_notification(&notification) {
+            tracing::debug!(
+                error = %format!("{error:#}"),
+                "upstream TLS trust notification could not be delivered"
+            );
+        }
+    });
 }

@@ -21,6 +21,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "codex_models_cache": std::path::absolute(paths.models_cache)?,
             "context_db": std::path::absolute(codex_mixin::context::database_path()?)?,
         },
+        "proxy": proxy_view(),
         "capabilities": {
             "config_relocation": true,
             "structured_errors": true,
@@ -62,6 +63,29 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
+}
+
+/// The proxy policy gateway clients apply to the configured upstreams, so a
+/// shell can warn before a TLS-terminating proxy breaks every request.
+fn proxy_view() -> Value {
+    let providers = codex_mixin::config::load_stored_config()
+        .ok()
+        .flatten()
+        .map(|config| config.providers)
+        .unwrap_or_default();
+    let report = crate::cli::proxy_trust::report(&providers);
+    json!({
+        "in_effect": report.in_effect,
+        "source": report.source.as_str(),
+        "targets": report
+            .targets
+            .iter()
+            .map(|target| json!({"host": target.host, "proxy": target.proxy}))
+            .collect::<Vec<_>>(),
+        "hint": report
+            .in_effect
+            .then_some(codex_mixin::error::TLS_TRUST_HINT),
+    })
 }
 
 /// Where the published `official` provider row comes from.
@@ -186,11 +210,16 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             None => ("operation_failed", None, None),
         }
     };
+    let message = format!("{error:#}");
     json!({
         "protocol_version": PROTOCOL_VERSION,
         "error": {
             "code": code,
-            "message": format!("{error:#}"),
+            "message": message,
+            // Present only when the failure is an untrusted upstream
+            // certificate; shells render it as a remediation hint.
+            "hint": codex_mixin::error::is_tls_trust_failure(&message)
+                .then_some(codex_mixin::error::TLS_TRUST_HINT),
             "committed": committed,
             "stage": stage,
         },

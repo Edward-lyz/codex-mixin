@@ -30,6 +30,32 @@ pub enum GatewayError {
     Other(#[from] anyhow::Error),
 }
 
+/// Lower-case markers of a TLS handshake that failed because the peer
+/// certificate chain is not trusted. A TLS-terminating interception proxy
+/// (Charles, mitmproxy, Fiddler, corporate MITM appliances) re-signs upstream
+/// certificates with its own root, which no client here trusts; model
+/// discovery, speed tests and streaming output then all fail at once.
+const TLS_TRUST_MARKERS: &[&str] = &[
+    "unknownissuer",
+    "unknown ca",
+    "invalid peer certificate",
+    "certificate verify failed",
+    "unable to get local issuer certificate",
+    "self-signed certificate",
+    "self signed certificate",
+];
+
+/// Whether an error chain reports an upstream certificate that is not trusted.
+pub fn is_tls_trust_failure(chain: &str) -> bool {
+    let chain = chain.to_ascii_lowercase();
+    TLS_TRUST_MARKERS
+        .iter()
+        .any(|marker| chain.contains(marker))
+}
+
+/// What a user can do about an upstream certificate that is not trusted.
+pub const TLS_TRUST_HINT: &str = "upstream TLS certificate is not trusted: a TLS-terminating proxy (Charles, mitmproxy, Fiddler, corporate MITM) re-signs upstream certificates with a root codex-mixin does not trust. Bypass the proxy for the upstream host (NO_PROXY, the system proxy exception list, or Charles SSL Proxying off for that host) and retry; `codex-mixin doctor` confirms it.";
+
 pub fn format_error_chain(error: &(dyn Error + 'static)) -> String {
     let mut chain = error.to_string();
     let mut source = error.source();

@@ -13,12 +13,14 @@ mod log;
 mod providers;
 mod repair;
 mod report;
+mod upstream_tls;
 
 use gateway::{check_gateway_models, check_gateway_runtime};
 use log::check_gateway_log;
 use providers::check_doctor_providers;
 use repair::apply_doctor_fixes;
 use report::print_doctor_report;
+use upstream_tls::check_upstream_tls_trust;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,6 +336,11 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
     });
     checks.push(check_connected_clients());
     checks.push(tokio::task::spawn_blocking(check_gateway_log).await?);
+    checks.push(check_upstream_tls_trust(
+        stored
+            .as_ref()
+            .map_or(&[][..], |config| config.providers.as_slice()),
+    ));
     let providers = match provider_task {
         Some(task) => task.await??,
         None => Vec::new(),

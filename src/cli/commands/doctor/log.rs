@@ -1,27 +1,33 @@
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use codex_mixin::error::is_tls_trust_failure;
 
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::runtime::{daemon_metadata_path, default_log_file_path, load_daemon_metadata};
 
 pub(super) fn check_gateway_log() -> DoctorCheck {
     // Follow the same choice as `service logs`, including `start --log-file`.
-    let path = match load_daemon_metadata() {
-        Ok(Some(daemon)) if daemon.log_file.is_relative() => {
+    let path = match gateway_log_path() {
+        Ok(Some(path)) => path,
+        Ok(None) => {
             // Legacy records have no startup directory. A same-named file in
             // the current directory could belong to an unrelated application.
+            let recorded = load_daemon_metadata()
+                .ok()
+                .flatten()
+                .map(|daemon| daemon.log_file)
+                .unwrap_or_default();
             return DoctorCheck::new(
                 "gateway_log",
                 "Runtime log",
                 DoctorStatus::Warning,
                 "the recorded log path is relative and its startup directory is unknown",
             )
-            .detail(daemon.log_file.display().to_string())
+            .detail(recorded.display().to_string())
             .hint("run codex-mixin service logs from the gateway's startup directory");
         }
-        Ok(Some(daemon)) => daemon.log_file,
-        Ok(None) => default_log_file_path(),
         Err(_) => {
             return DoctorCheck::new(
                 "gateway_log",
@@ -102,4 +108,47 @@ fn scan_recent_log_errors(path: &Path) -> io::Result<(u64, usize)> {
         .filter(|line| line.contains(" ERROR "))
         .count();
     Ok((bytes, errors))
+}
+
+/// The log the gateway actually writes, including `start --log-file`.
+/// `Ok(None)` means the recorded path cannot be used safely.
+fn gateway_log_path() -> anyhow::Result<Option<PathBuf>> {
+    match load_daemon_metadata()? {
+        Some(daemon) if daemon.log_file.is_relative() => Ok(None),
+        Some(daemon) => Ok(Some(daemon.log_file)),
+        None => Ok(Some(default_log_file_path())),
+    }
+}
+
+/// The last line of the current gateway run that reports an upstream
+/// certificate which is not trusted, if the run recorded one.
+pub(super) fn latest_tls_trust_failure() -> Option<String> {
+    let path = gateway_log_path().ok().flatten()?;
+    let tail = current_run_tail(&path)?;
+    tail.lines()
+        .rfind(|line| is_tls_trust_failure(line))
+        .map(|line| truncated(line, 240))
+}
+
+/// The tail of the log, cut to the most recent startup marker so only the
+/// current run is inspected.
+fn current_run_tail(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let offset = metadata.len().saturating_sub(LOG_SCAN_TAIL_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let start = tail.rfind(GATEWAY_START_MARKER).unwrap_or(0);
+    Some(tail[start..].to_owned())
+}
+
+fn truncated(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.trim().to_owned();
+    }
+    let mut text: String = raw.trim().chars().take(max_chars).collect();
+    text.push_str("...");
+    text
 }
