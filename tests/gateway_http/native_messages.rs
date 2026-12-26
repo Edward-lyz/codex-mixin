@@ -407,6 +407,204 @@ async fn native_messages_preserves_thinking_and_options_with_context() {
 }
 
 #[tokio::test]
+async fn native_messages_relay_preserves_complete_frames_and_rejects_partial_tails() {
+    let prefix = concat!(
+        ": native keepalive\r\n\r\n",
+        "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\r\n\r\n",
+        "event: content_block_delta\r\nid: 77\r\ndata: {\"type\":\"content_block_delta\",\r\n",
+        "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\r\n\r\n"
+    );
+    let named_stop = "event: message_stop\r\ndata: {}\r\n\r\n";
+    let cr_stop = "event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r";
+    let data_stop = "data: {\"type\":\"message_stop\"}\n\n";
+    let native_error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"provider interrupted\"}}\n\n";
+    for (tail, expected) in [
+        (named_stop, Some(named_stop)),
+        (cr_stop, Some(cr_stop)),
+        (data_stop, Some(data_stop)),
+        (native_error, Some(native_error)),
+        ("", None),
+        ("event: message_delta\n", None),
+        ("event: message_delta\ndata: {\"type\":\"message_", None),
+        ("data: {broken\n\n", None),
+        ("data: [DONE]\n\n", None),
+    ] {
+        let wire = format!("{prefix}{tail}");
+        let upstream = Router::new().route(
+            "/v1/messages",
+            post(move |_body: bytes::Bytes| {
+                let wire = wire.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+            }),
+        );
+        let gateway = spawn_gateway(spawn_router(upstream).await).await;
+        let reply = request_native_stream(&gateway, "DeepSeek-V4-Flash-custom").await;
+        let text = reply.text().await.unwrap();
+        if let Some(end) = expected {
+            assert_eq!(text, format!("{prefix}{end}"));
+        } else {
+            let error = text.strip_prefix(prefix).unwrap();
+            assert!(error.starts_with("event: error\n"), "{text}");
+            let mut rest = error.as_bytes().to_vec();
+            let events = drain_events(&mut rest);
+            assert!(rest.is_empty());
+            assert_eq!(events.len(), 1);
+            let payload: Value = serde_json::from_str(&events[0].data).unwrap();
+            assert_eq!(payload["type"], "error");
+            assert_eq!(payload["error"]["type"], "api_error");
+        }
+    }
+}
+
+async fn request_native_stream(gateway: &str, model: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":model,"max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hello"}]}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn native_messages_keeps_split_utf8_and_mixed_line_endings_byte_exact() {
+    let start = "\u{feff}: keepalive\r\n\r\n";
+    let text = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\u{82b1}\"}}\r\n\r\n";
+    let stop = "event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r\n";
+    let wire = format!("{start}{text}{stop}").into_bytes();
+    let split = start.len() + text.find('\u{82b1}').unwrap() + 1;
+    let payload = bytes::Bytes::copy_from_slice(&wire);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let signal = release.clone();
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move |_body: bytes::Bytes| {
+            let signal = signal.clone();
+            let payload = payload.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(payload.slice(..split));
+                    signal.notified().await;
+                    yield Ok(payload.slice(split..payload.len()-1));
+                    signal.notified().await;
+                    yield Ok(payload.slice(payload.len()-1..));
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let gateway = spawn_gateway(spawn_router(upstream).await).await;
+    let mut response = request_native_stream(&gateway, "DeepSeek-V4-Flash-custom").await;
+    let mut received = Vec::new();
+    for len in [start.len(), start.len() + text.len()] {
+        while received.len() < len {
+            received.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        release.notify_one();
+        assert_eq!(received.as_slice(), &wire[..len]);
+    }
+    received.extend_from_slice(&response.bytes().await.unwrap());
+    assert_eq!(received, wire);
+}
+
+#[tokio::test]
+async fn native_messages_preserves_the_bom_on_a_data_only_error_once() {
+    let wire = "\u{feff}data: {\"type\":\"error\",\"error\":{\"message\":\"stopped\"}}\r\n\r\n";
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move |_body: bytes::Bytes| async move {
+            ([(header::CONTENT_TYPE, "text/event-stream")], wire)
+        }),
+    );
+    let gateway = spawn_gateway(spawn_router(upstream).await).await;
+    let reply = request_native_stream(&gateway, "DeepSeek-V4-Flash-custom").await;
+    assert_eq!(reply.bytes().await.unwrap().as_ref(), wire.as_bytes());
+}
+
+#[tokio::test]
+async fn native_messages_does_not_forward_half_a_frame_on_a_transport_error() {
+    let partial = "event: content_block_delta\ndata: {\"delta\":";
+    let tail = native_messages_reset_after(partial, "failed").await;
+    assert!(tail.starts_with("event: error\n"), "{tail}");
+    assert_eq!(tail.matches("event: error").count(), 1);
+    assert!(
+        !tail.contains("127.0.0.1") && !tail.contains("http://"),
+        "{tail}"
+    );
+    let stop = "data: {\"type\":\"message_stop\"}\r\r";
+    assert_eq!(native_messages_reset_after(stop, "completed").await, stop);
+}
+
+async fn native_messages_reset_after(last: &'static str, expected_status: &str) -> String {
+    let prefix =
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n";
+    let release = Arc::new(tokio::sync::Notify::new());
+    let signal = release.clone();
+    let upstream = Router::new().route(
+        "/v1/messages",
+        post(move |_body: bytes::Bytes| {
+            let signal = signal.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(format!("{prefix}{last}"));
+                    signal.notified().await;
+                    yield Err(std::io::Error::other("synthetic reset"));
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let mut config = test_config(spawn_router(upstream).await);
+    let provider = format!("relay-{}", uuid::Uuid::new_v4().simple());
+    config.providers[0].id = provider.clone();
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut response =
+        request_native_stream(&gateway, &format!("DeepSeek-V4-Flash-{provider}")).await;
+    let mut received = Vec::new();
+    while received.len() < prefix.len() {
+        received.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+    }
+    release.notify_one();
+    assert_eq!(received, prefix.as_bytes());
+    let tail = response.text().await.unwrap();
+    let client = reqwest::Client::new();
+    let turns = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let turns = client
+                .get(format!("{gateway}/v1/usage/turns?provider={provider}"))
+                .bearer_auth("gateway-key")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap();
+            if !turns.is_empty() {
+                break turns;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["status"], expected_status);
+    assert_eq!(turns[0]["input_tokens"], 7);
+    tail
+}
+
+#[tokio::test]
 async fn native_messages_preserves_streaming_thinking_and_usage() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::Thinking).await;
     let mut config = test_config(upstream_url);

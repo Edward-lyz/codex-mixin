@@ -228,9 +228,14 @@ pub(super) async fn messages_body(
         &client,
         shape,
     );
-    let upstream = crate::gateway::observe_upstream_cache_usage(upstream, observation).boxed();
-    let stream = relay_anthropic_stream(upstream);
-    let body = Body::from_stream(stream);
+    let body = if stream_requested {
+        Body::from_stream(relay_anthropic_stream(upstream, observation))
+    } else {
+        Body::from_stream(crate::gateway::observe_upstream_cache_usage(
+            upstream,
+            observation,
+        ))
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -575,28 +580,95 @@ fn record_native_failure(
     }
 }
 
+fn observe_native_event(
+    event: crate::protocol::sse::SseEvent,
+    observer: &mut Option<crate::gateway::UpstreamCacheObserver>,
+) -> Result<bool, &'static str> {
+    if event.data.is_empty() && !matches!(event.event.as_deref(), Some("error" | "message_stop")) {
+        return Ok(false);
+    }
+    let mut payload: Value =
+        serde_json::from_str(&event.data).map_err(|_| "invalid upstream Messages event")?;
+    if !payload.is_object() {
+        return Err("invalid upstream Messages event");
+    }
+    // Some native streams carry the kind in the SSE field alone. Normalize
+    // the observation only; forward the provider's original frame verbatim.
+    if let Some(kind) = event.event.as_deref()
+        && (kind == "error" || payload["type"].is_null())
+    {
+        payload["type"] = json!(kind);
+    }
+    if let Some(observer) = observer {
+        observer.observe_value(&payload);
+    }
+    Ok(matches!(
+        payload["type"].as_str(),
+        Some("message_stop" | "error")
+    ))
+}
+
 fn relay_anthropic_stream(
     upstream: AnthropicByteStream,
+    observation: Option<crate::gateway::PrefixObservation>,
 ) -> BoxStream<'static, Result<Bytes, Infallible>> {
     stream! {
+        // Bound the unfinished frame, not the length of a streamed reply.
+        const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
         let mut upstream = upstream;
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(bytes) => yield Ok(bytes),
-                Err(error) => {
-                    let error = json!({
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": error.to_string()
-                        }
-                    });
-                    if let Ok(event) = encode_event("error", &error) {
-                        yield Ok(event);
-                    }
+        let mut decoder = crate::protocol::sse::SseDecoder::default();
+        let mut observer = observation.map(crate::gateway::UpstreamCacheObserver::new);
+        let message = loop {
+            // Either end of transport resolves a pending standalone CR.
+            // Accept a complete terminal frame before reporting a reset.
+            let (bytes, ended) = match upstream.next().await {
+                Some(Ok(bytes)) if bytes.is_empty() => continue,
+                Some(Ok(bytes)) => (bytes, None),
+                Some(Err(error)) if error.is_timeout() => (Bytes::new(), Some("upstream Messages stream timed out")),
+                Some(Err(_)) => (Bytes::new(), Some("upstream Messages stream interrupted")),
+                None => (Bytes::new(), Some("upstream Messages stream ended before message_stop")),
+            };
+            let mut accepted = Vec::new();
+            let mut terminal = false;
+            let mut failure = None;
+            decoder.push_framed(&bytes, |raw, event| {
+                if terminal || failure.is_some() {
                     return;
                 }
+                if raw.len() > MAX_FRAME_BYTES {
+                    failure = Some("upstream Messages event is too large");
+                    return;
+                }
+                if let Some(event) = event {
+                    match observe_native_event(event, &mut observer) {
+                        Ok(done) => terminal = done,
+                        Err(message) => {
+                            failure = Some(message);
+                            return;
+                        }
+                    }
+                }
+                accepted.extend_from_slice(raw);
+            });
+            if !accepted.is_empty() {
+                yield Ok(Bytes::from(accepted));
             }
+            if terminal {
+                return;
+            }
+            if let Some(message) = failure.or(ended) {
+                break message;
+            }
+            if decoder.remaining().len() > MAX_FRAME_BYTES {
+                break "upstream Messages event is too large";
+            }
+        };
+        if let Some(observer) = observer.as_mut() {
+            observer.record_stream_failure(message);
+        }
+        let error = json!({"type":"error","error":{"type":"api_error","message":message}});
+        if let Ok(event) = encode_event("error", &error) {
+            yield Ok(event);
         }
     }
     .boxed()
