@@ -185,6 +185,61 @@ fn an_older_configuration_retires_pi_providers_and_upgrades_on_first_write() {
 }
 
 #[test]
+fn importing_over_a_legacy_file_requires_a_recoverable_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let config = root.join("config.json");
+    let snapshot = root.join("config.json.v1.backup");
+    let mut original = json!({
+        "provider_preset": "custom",
+        "upstream_base_url": "https://legacy.invalid",
+        "gateway_bind": "127.0.0.1:4567",
+        "local_note": "original"
+    });
+    fs::write(&config, original.to_string()).unwrap();
+    let import = ["--no-tui", "config", "import", backup];
+    let expect_conflict = |document: &str, previous: &[u8]| {
+        let blocked = common::cli(root).args(import).output().unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("migration snapshot"));
+        assert!(fs::read_to_string(&config).unwrap() == document);
+        assert!(fs::read(&snapshot).unwrap() == previous);
+    };
+
+    // A failed earlier write left an incomplete file under the final name.
+    fs::write(&snapshot, b"partial").unwrap();
+    expect_conflict(&original.to_string(), b"partial");
+    fs::rename(&snapshot, root.join("previous-partial")).unwrap();
+    run_ok(root, &config, &import);
+    let saved = fs::read(&snapshot).unwrap();
+    let envelope: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(envelope["encryption"], "aes-256-gcm");
+    let show = ["--no-tui", "config", "--scope", "stored", "--json"];
+    assert_eq!(provider_ids(&run_json(root, &config, &show)), ["mymodels"]);
+
+    // Restoring the private snapshot must recover the old settings. A retry
+    // can reuse it, but an unrecognized user edit makes it a different file.
+    fs::copy(&snapshot, &config).unwrap();
+    let restored = run_json(root, &config, &show);
+    assert_eq!(restored["gateway_bind"], "127.0.0.1:4567");
+    assert_eq!(
+        restored["providers"][0]["base_url"],
+        "https://legacy.invalid"
+    );
+    run_ok(root, &config, &import);
+    assert!(fs::read(&snapshot).unwrap() == saved);
+    original["local_note"] = json!("edited");
+    fs::write(&config, original.to_string()).unwrap();
+    expect_conflict(&original.to_string(), &saved);
+}
+
+#[test]
 fn a_version_two_configuration_still_upgrades() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
