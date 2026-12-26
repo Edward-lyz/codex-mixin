@@ -1,11 +1,6 @@
 use super::state::{AssistantMessagePhase, MapperState};
 use super::*;
 
-// After a truncated answer only an optional usage frame is outstanding.
-// Allow a separate network packet, not a full inference timeout. Heartbeats
-// never renew this single half-second window.
-const USAGE_TRAILER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
-
 pub(crate) fn map_openai_chat_sse<S, E>(
     upstream: S,
     original_request: Value,
@@ -41,17 +36,7 @@ where
         let mut pending = Vec::new();
         let mut finished = false;
         let mut incomplete = None;
-        'read: loop {
-            let next = match incomplete {
-                Some((_, deadline)) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    tokio::time::timeout_at(deadline, upstream.next()).await.unwrap_or(None)
-                }
-                None => upstream.next().await,
-            };
-            let Some(chunk) = next else { break };
+        'read: while let Some(chunk) = upstream.next().await {
             let bytes = match chunk {
                 Ok(bytes) => bytes,
                 Err(_) if incomplete.is_some() => break,
@@ -187,12 +172,14 @@ where
                     }
                     Some(reason @ ("length" | "content_filter")) => {
                         // include_usage may send counters in a final choices:[]
-                        // frame. Do not admit any more content after the finish.
+                        // frame. The transport's request deadline still bounds
+                        // this read. Never admit more content after the finish.
                         let reason = if reason == "length" { "max_output_tokens" } else { "content_filter" };
-                        incomplete = Some((reason, tokio::time::Instant::now() + USAGE_TRAILER_GRACE));
+                        incomplete = Some(reason);
                         if !data["usage"].is_null() {
                             break 'read;
                         }
+                        state.note_incomplete();
                     }
                     _ => {}
                 }
@@ -201,7 +188,7 @@ where
                 yield Ok(combined);
             }
         }
-        if let Some((reason, _)) = incomplete {
+        if let Some(reason) = incomplete {
             pending.extend(state.finalize_chat_incomplete(reason));
         } else if !decoder.remaining().is_empty() || !finished {
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }

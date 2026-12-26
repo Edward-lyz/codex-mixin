@@ -409,23 +409,18 @@ pub(super) fn public_stream_message(message: &str) -> &str {
 pub(crate) async fn collect_response_stream(
     stream: ResponseStream,
 ) -> Result<CollectedResponse, GatewayError> {
-    let response = collect_responses_json(stream).await?;
-    // A filtered document is meaningful to Responses clients. Other adapters
-    // and Fusion must not treat partial filtered text as a completed answer.
-    if response
-        .pointer("/incomplete_details/reason")
-        .and_then(Value::as_str)
-        == Some("content_filter")
-    {
-        return Err(GatewayError::Upstream(
-            "upstream response did not complete".to_owned(),
-        ));
-    }
+    // Other adapters and Fusion can represent only token-limit truncation.
+    let response = collect_terminal_response(stream, false).await?;
     Ok(CollectedResponse { response })
 }
 
-pub(crate) async fn collect_responses_json(
+pub(crate) async fn collect_responses_json(stream: ResponseStream) -> Result<Value, GatewayError> {
+    collect_terminal_response(stream, true).await
+}
+
+async fn collect_terminal_response(
     mut stream: ResponseStream,
+    preserve_incomplete: bool,
 ) -> Result<Value, GatewayError> {
     let mut decoder = SseDecoder::default();
     let mut completed = None;
@@ -471,23 +466,20 @@ pub(crate) async fn collect_responses_json(
                 .or(event_name)
                 .unwrap_or_default();
             match kind {
-                "response.completed" => {
-                    completed = payload.get_mut("response").map(Value::take);
-                }
                 "response.output_item.done" => {
                     observed_output.observe(&payload, event.data.len());
                 }
-                "response.incomplete"
-                    if matches!(
-                        payload
-                            .pointer("/response/incomplete_details/reason")
-                            .and_then(Value::as_str),
-                        Some("max_output_tokens" | "content_filter")
-                    ) =>
+                "response.completed" | "response.incomplete"
+                    if payload["error"].is_null()
+                        && collectable_document(
+                            kind,
+                            &payload["response"],
+                            preserve_incomplete,
+                        ) =>
                 {
                     completed = payload.get_mut("response").map(Value::take);
                 }
-                "response.incomplete" | "response.failed" | "error" => {
+                "response.completed" | "response.incomplete" | "response.failed" | "error" => {
                     terminal_error = Some(
                         payload
                             .pointer("/error/message")
@@ -516,6 +508,23 @@ pub(crate) async fn collect_responses_json(
     }
     observed_output.fill(&mut response)?;
     Ok(response)
+}
+
+fn collectable_document(kind: &str, response: &Value, preserve_incomplete: bool) -> bool {
+    if !response["error"].is_null() || response["status"] == "failed" {
+        return false;
+    }
+    // Some providers use a completed event even for a filtered document.
+    // Adapters must never promote its partial answer to a normal completion.
+    let reason = &response["incomplete_details"]["reason"];
+    if kind == "response.incomplete"
+        || response["status"] == "incomplete"
+        || reason == "content_filter"
+    {
+        return reason == "max_output_tokens"
+            || (preserve_incomplete && response["status"] == "incomplete");
+    }
+    true
 }
 
 #[cfg(test)]
