@@ -200,7 +200,7 @@ pub(in crate::cli) async fn doctor(
                 println!("auto-fix: nothing safe to repair");
             }
         } else {
-            repairs = apply_doctor_fixes(&applicable).await;
+            repairs = apply_doctor_fixes(&applicable, json_output).await;
         }
     }
     let mut report = run_doctor_checks(options).await?;
