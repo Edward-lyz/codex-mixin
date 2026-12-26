@@ -157,10 +157,11 @@ pub(super) async fn stream_provider_attempt(
     let body = title_body.as_mut().unwrap_or(body);
     apply_sampling_policy(provider, upstream_model_id, body);
     let downstream_model = downstream_model.unwrap_or(catalog_slug);
-    let web_search_enabled =
-        !is_thread_title && executor.web_search_enabled_for_custom_request(body);
     let endpoint = provider.endpoint_for_model(upstream_model_id);
     let protocol = endpoint.protocol;
+    let web_search_enabled = !is_thread_title
+        && protocol == ProviderProtocol::AnthropicMessages
+        && executor.web_search_enabled_for_target(provider_id, upstream_model_id);
     let wire_policy = endpoint.policy;
     let advertised_thinking = provider.model_supports_thinking(upstream_model_id);
     let track_warmup = !authorized_control_plane

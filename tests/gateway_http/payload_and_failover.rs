@@ -341,6 +341,74 @@ async fn fails_over_to_the_next_model_after_an_upstream_server_error() {
 }
 
 #[tokio::test]
+async fn hosted_search_follows_each_target_behind_named_and_flat_model_ids() {
+    let (upstream, requests) = spawn_failover_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
+    let mut config = failover_config(upstream);
+    config.enable_web_search_tool = true;
+    config.failover_routes[0].id = Some("books".into());
+    let provider = &mut config.providers[0];
+    provider.cached_models[0].supports_web_search = Some(true);
+    provider.cached_models.push(ProviderModel {
+        id: "lab/shelf".into(),
+        supports_web_search: Some(true),
+        ..Default::default()
+    });
+    provider.selected_models.push("lab/shelf".into());
+    let gateway = spawn_gateway_with_config(config).await;
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("lab/shelf-custom")
+    );
+    let client = reqwest::Client::new();
+    for (model, external) in [
+        ("auto/books", true),
+        (alias.as_str(), true),
+        (alias.as_str(), false),
+    ] {
+        let mut request = responses_request();
+        request["model"] = json!(model);
+        request["tools"] = json!([
+            {"type":"function","name":"lookup","parameters":{"type":"object"}},
+            {"type":"web_search","external_web_access":external,
+             "filters":{"allowed_domains":["books.example"]}}
+        ]);
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("response.completed") && body.contains(model),
+            "{body}"
+        );
+    }
+
+    let wires = requests.lock().unwrap();
+    assert_eq!(wires.len(), 4);
+    assert_eq!(wires[0]["model"], "DeepSeek-V4-Flash");
+    assert_eq!(wires[1]["model"], "panel-a");
+    assert_eq!(wires[2]["model"], "lab/shelf");
+    for request in [&wires[0], &wires[2]] {
+        assert_eq!(request["tools"][1]["type"], "web_search_20250305");
+        assert_eq!(
+            request["tools"][1]["allowed_domains"],
+            json!(["books.example"])
+        );
+    }
+    // A backup with unknown search support must not inherit the primary's
+    // capability. The client can also exclude live access on a capable route.
+    for request in [&wires[1], &wires[3]] {
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["name"], "lookup");
+    }
+}
+
+#[tokio::test]
 async fn fails_over_on_upstream_model_not_found_before_catalog_refresh() {
     assert_fallback_after_upstream_error(StatusCode::NOT_FOUND).await;
 }

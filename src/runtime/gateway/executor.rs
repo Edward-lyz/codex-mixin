@@ -491,12 +491,20 @@ impl GatewayExecutor {
         })
     }
 
-    pub(crate) fn web_search_enabled_for_custom_request(&self, body: &serde_json::Value) -> bool {
-        let model = body
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        self.config.enable_web_search_tool && self.web_search_capabilities.supports_model(model)
+    pub(super) fn web_search_enabled_for_target(
+        &self,
+        provider_id: &str,
+        upstream_model_id: &str,
+    ) -> bool {
+        // Both request and catalog IDs can be aliases. Search evidence belongs
+        // to the concrete provider and model selected for this attempt.
+        self.config.enable_web_search_tool
+            && self
+                .web_search_capabilities
+                .supports_model(&crate::provider::catalog_model_slug(
+                    upstream_model_id,
+                    provider_id,
+                ))
     }
 
     pub(crate) fn custom_image_routes(
