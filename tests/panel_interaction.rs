@@ -311,8 +311,32 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
     // answers the two CLI reads, with no replies in the selected window.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind = listener.local_addr().unwrap();
+    // The window narrows turns only. The two periods still need the daily
+    // samples from the gateway_startup fixture: 100 unreported input tokens,
+    // 80 hits, 10 ordinary misses and 10 writes. A hidden sample contributes
+    // nothing, while the previous period really measured zero hits.
+    let today = chrono::Utc::now().timestamp().div_euclid(86_400);
+    let expected_daily = json!([
+        {
+            "day": today, "provider_id": "fixture", "model_id": "mixed", "request_count": 2,
+            "input_tokens": 110, "cache_read_tokens": 80, "cache_creation_tokens": 10,
+            "observed_cache_read_tokens": 80, "observed_uncached_input_tokens": 20,
+            "cache_hit_percent": 80.0
+        },
+        {
+            "day": today, "provider_id": "fixture", "model_id": "unknown", "request_count": 1,
+            "input_tokens": 100, "observed_cache_read_tokens": 0,
+            "observed_uncached_input_tokens": 0, "cache_hit_percent": null
+        },
+        {
+            "day": today - 7, "provider_id": "fixture", "model_id": "miss", "request_count": 1,
+            "input_tokens": 100, "observed_cache_read_tokens": 0,
+            "observed_uncached_input_tokens": 100, "cache_hit_percent": 0.0
+        }
+    ]);
+    let daily = expected_daily.clone();
     let app = Router::new()
-        .route("/v1/usage/daily", get(|| async { Json(json!([])) }))
+        .route("/v1/usage/daily", get(move || async move { Json(daily) }))
         .route(
             "/v1/usage/turns",
             get(|Query(query): Query<HashMap<String, u64>>| async move {
@@ -329,7 +353,9 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
     .unwrap();
     let retry = read().await.unwrap();
     assert_eq!(retry.status(), 200);
-    assert_eq!(retry.json::<Value>().await.unwrap()["turns"], json!([]));
+    let report: Value = retry.json().await.unwrap();
+    assert_eq!(report["turns"], json!([]));
+    assert_eq!(report["daily"], expected_daily);
     server.abort();
 }
 

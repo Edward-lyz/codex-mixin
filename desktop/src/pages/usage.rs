@@ -125,11 +125,23 @@ impl CacheSamples {
             _ => None,
         }
     }
+
+    fn detail(self) -> SharedString {
+        match self {
+            Self::Observed { hits, misses } if hits + misses > 0 => {
+                let total = hits + misses;
+                tr!("usage.cache_sample", hits = hits, total = total)
+            }
+            Self::Unweighted(Some(_)) => tr!("usage.cache_reported"),
+            Self::Unweighted(None) => tr!("usage.cache_missing_counts"),
+            _ => tr!("usage.cache_no_sample"),
+        }
+    }
 }
 
 enum Comparison {
     Relative(f64, f64),
-    Rate(Option<f64>, Option<f64>),
+    Rate(CacheSamples, CacheSamples),
 }
 
 #[derive(Clone, Default)]
@@ -921,7 +933,10 @@ impl UsagePage {
             Comparison::Relative(current, previous) => {
                 (previous > 0.0).then(|| (current - previous) / previous * 100.0)
             }
-            Comparison::Rate(current, previous) => current.zip(previous).map(|(a, b)| a - b),
+            Comparison::Rate(current, previous) => current
+                .percent()
+                .zip(previous.percent())
+                .map(|(a, b)| a - b),
         };
         let delta = match change {
             Some(change) => {
@@ -983,7 +998,14 @@ impl UsagePage {
                             .bg(colors.muted)
                             .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground)),
                     )
-                    .child(title),
+                    .child(title)
+                    .when_some(
+                        match comparison {
+                            Comparison::Rate(sample, _) => Some(sample.detail()),
+                            Comparison::Relative(..) => None,
+                        },
+                        |header, detail| header.child(help_tip("usage-cache-sample", detail, cx)),
+                    ),
             )
             .child(div().text_2xl().font_semibold().child(value))
             .child(delta)
@@ -1628,8 +1650,10 @@ impl UsagePage {
                     .child(head(tr!("usage.column.cost"))),
             )
             .children(rows_view);
-        let hit_rate = current.cache.percent();
-        let cache_hit = hit_rate.map_or_else(|| NO_VALUE.to_owned(), |hit| format!("{hit:.1}%"));
+        let cache_hit = current
+            .cache
+            .percent()
+            .map_or_else(|| NO_VALUE.to_owned(), |hit| format!("\u{2248}{hit:.1}%"));
         let latency = current
             .latency()
             .map_or_else(|| NO_VALUE.to_owned(), super::models::format_latency);
@@ -1667,7 +1691,7 @@ impl UsagePage {
                 IconName::Zap,
                 tr!("usage.cache_hit"),
                 cache_hit,
-                Comparison::Rate(hit_rate, previous.cache.percent()),
+                Comparison::Rate(current.cache, previous.cache),
                 false,
                 cx,
             ))

@@ -1208,8 +1208,7 @@ function addStats(total, part) {
   return total;
 }
 
-// `requests` are replies that reported usage, `errors` failed attempts; every
-// rate below shares their sum so the four cards stay comparable.
+// `requests` are replies that reported usage, `errors` failed attempts.
 // `costed` replies have a list price; a CLI without estimates prices none.
 function rowStats(row, failed = false, single = false) {
   const cached = row.cache_read_tokens || 0;
@@ -1331,7 +1330,7 @@ function deltaText(current, previous, points) {
 
 function kpiCard(label, value, sub, delta, spark, extra) {
   return h("div", { class: "card card-tight metric kpi" },
-    h("span", { class: "metric-label", text: label }),
+    h("span", { class: "metric-label" }, label),
     h("span", { class: "metric-value", text: value }),
     extra,
     h("div", { class: "kpi-foot" }, h("span", { class: "metric-sub", text: [sub, delta].filter(Boolean).join(" · ") }), spark));
@@ -1342,6 +1341,26 @@ function tokenShare(stats) {
   if (!total) return null;
   return h("div", { class: "share", role: "img", "aria-label": TOKEN_PARTS.map(([key, text]) => `${text} ${Math.round((stats[key] / total) * 100)}%`).join("，") },
     TOKEN_PARTS.map(([key, text, color]) => h("span", { class: `share-seg ${color}`, title: `${text} ${compact(stats[key])}`, style: { flexGrow: String(stats[key]) } })));
+}
+
+function cacheCard(current, previous, slots) {
+  const sample = current.cache;
+  const rate = hitPercent(current);
+  let sub = t("缺少缓存观测数据");
+  let detail = t("本期没有可统计的缓存样本。如果有样本且全部未命中，会显示 0%。");
+  if (sample && sample.hits == null) {
+    sub = rate == null ? t("缺少样本数") : t("网关上报");
+    detail = rate == null
+      ? t("网关未提供计算合计命中率所需的样本数。总输入量可能包含未上报缓存数据的请求。")
+      : t("此比例来自网关上报的单条记录，缺少样本数。历史命中率为估算值。");
+  } else if (rate != null) {
+    const total = sample.hits + sample.misses;
+    sub = t("命中 {0} / {1}", compact(sample.hits), compact(total));
+    detail = t("上报缓存数据的 {0} 个输入 Token 中，{1} 个命中。写入计作未命中。旧版网关可能把未上报的请求计作未命中，核对时请选取网关升级后开始的 UTC 日期。",
+      numberFormat.format(total), numberFormat.format(sample.hits));
+  }
+  return kpiCard([t("缓存命中率"), helpTip(detail)], rate == null ? "\u2014" : `\u2248${fixed(rate, 1, "%")}`, sub,
+    deltaText(rate, hitPercent(previous), true), sparkline(slots.map((slot) => hitPercent(slot.total))));
 }
 
 function usageCards(current, previous, slots) {
@@ -1359,9 +1378,7 @@ function usageCards(current, previous, slots) {
       deltaText(attempts(current), attempts(previous)), sparkline(slots.map((slot) => attempts(slot.total)))),
     kpiCard("Tokens", compact(total), t("输出 {0}", compact(current.output)),
       deltaText(total, tokensOf(previous)), sparkline(slots.map((slot) => tokensOf(slot.total))), tokenShare(current)),
-    kpiCard(t("缓存命中率"), fixed(hitPercent(current), 1, "%"),
-      hitPercent(current) == null ? t("缺少缓存观测数据") : current.cache.hits == null ? null : t("命中 {0}", compact(current.cache.hits)),
-      deltaText(hitPercent(current), hitPercent(previous), true), sparkline(slots.map((slot) => hitPercent(slot.total)))),
+    cacheCard(current, previous, slots),
     kpiCard(t("错误率"), fixed(errorPercent(current), 1, "%"), t("{0} / {1} 次", compact(current.errors), compact(attempts(current))),
       deltaText(errorPercent(current), errorPercent(previous), true), sparkline(slots.map((slot) => errorPercent(slot.total)))));
 }
