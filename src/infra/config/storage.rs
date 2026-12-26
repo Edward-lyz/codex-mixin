@@ -612,18 +612,25 @@ pub fn export_stored_config(path: &std::path::Path) -> anyhow::Result<()> {
 /// Resolve the containing directory even for names not created yet. Exporting
 /// a plaintext config must not turn its future key or snapshot into a backup.
 fn backup_path_identity(path: &std::path::Path) -> anyhow::Result<PathBuf> {
-    match path.canonicalize() {
-        Ok(resolved) => Ok(resolved),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path
-            .parent()
-            .context("missing configuration backup parent")?
-            .canonicalize()?
-            .join(
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .context("missing configuration backup parent")?;
+            parent.canonicalize()?.join(
                 path.file_name()
                     .context("missing configuration backup filename")?,
-            )),
-        Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
-    }
+            )
+        }
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", path.display())),
+    };
+    // A missing leaf has no on-disk spelling to resolve on a case-insensitive
+    // volume. Reserve ASCII case variants in this directory only.
+    let leaf = resolved
+        .file_name()
+        .context("missing configuration backup filename")?;
+    Ok(resolved.with_file_name(leaf.to_ascii_lowercase()))
 }
 
 fn export_stored_config_from_path(
