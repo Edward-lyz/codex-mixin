@@ -218,6 +218,72 @@ async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lo
     );
 }
 
+/// The routing page can keep a draft while the user changes the selection
+/// in Providers. Reopening its picker must not require restarting the panel.
+#[tokio::test]
+async fn route_options_follow_provider_selection_in_the_same_panel() {
+    use codex_mixin::provider::{ProviderModel, ProviderModelSource};
+
+    async fn assert_only_option(panel: &Panel, id: &str) {
+        let data: Value = panel
+            .client
+            .get(format!("{}/api/routes", panel.url))
+            .bearer_auth(&panel.token)
+            .timeout(ACTION_TIMEOUT)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let options = data["models"].as_array().unwrap();
+        assert_eq!(options.len(), 1, "{data}");
+        assert_eq!(options[0]["provider_id"], "fixture");
+        assert_eq!(options[0]["display_name"], "Shared label");
+        assert_eq!(options[0]["id"], id);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderPreset::Custom.create("fixture", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    provider.model_source = ProviderModelSource::Static;
+    provider.cached_models = ["retired", "added"]
+        .into_iter()
+        .map(|id| ProviderModel {
+            id: id.to_owned(),
+            display_name: Some("Shared label".to_owned()),
+            ..Default::default()
+        })
+        .collect();
+    provider.selected_models = vec!["retired".to_owned()];
+    save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let panel = Panel::start(root.path()).await;
+    assert_only_option(&panel, "retired-fixture").await;
+
+    let output = panel
+        .stream_action(json!({
+            "action": "provider_select", "params": {"id": "fixture", "models": ["added"]}
+        }))
+        .await
+        .text()
+        .await
+        .unwrap();
+    let terminal = assert_stream_contract(&output).pop().unwrap();
+    assert_eq!(terminal["type"], "result", "{output}");
+    assert_eq!(terminal["ok"], true);
+
+    assert_only_option(&panel, "added-fixture").await;
+}
+
 /// A normalized PNG already cached by a desktop shell is served unchanged,
 /// without DNS or an upstream request. Keep the historical v3 name literal
 /// so changing both implementations cannot silently invalidate existing icons.
