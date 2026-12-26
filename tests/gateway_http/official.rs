@@ -206,6 +206,78 @@ async fn proxies_codex_image_edits_to_official_backend() {
 }
 
 #[tokio::test]
+async fn keeps_webp_transparency_when_preparing_vision_history() {
+    // An all-white overlay is visible only through its alpha channel. A white
+    // JPEG would be much smaller while erasing the whole diagram.
+    let mut seed = 31_u32;
+    let overlay = image::RgbaImage::from_fn(64, 48, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba([255, 255, 255, seed.to_be_bytes()[0]])
+    });
+    let mut webp = std::io::Cursor::new(Vec::new());
+    overlay
+        .write_to(&mut webp, image::ImageFormat::WebP)
+        .unwrap();
+    let webp = webp.into_inner();
+    let data = base64::engine::general_purpose::STANDARD.encode(&webp);
+    let (gateway, requests, _, _home) = spawn_gateway_with_mock_official(
+        OfficialWebSocketBehavior::Persistent,
+        Duration::from_secs(10),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let body = json!({
+        "model":"gpt-5.5","stream":true,
+        "input":[{"type":"message","role":"user","content":[
+            {"type":"input_image","image_url":format!("data:image/webp;base64,{data}")}
+        ]}]
+    });
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+    }
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["input"], sent[1]["input"]);
+    let url = sent[0]["input"][0]["content"][0]["image_url"]
+        .as_str()
+        .unwrap();
+    let (prefix, encoded) = url.split_once(";base64,").unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert!(bytes.len() <= webp.len());
+    assert_eq!(
+        prefix,
+        format!(
+            "data:{}",
+            image::guess_format(&bytes).unwrap().to_mime_type()
+        )
+    );
+    let received = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    assert_eq!(received.dimensions(), overlay.dimensions());
+    assert!(
+        received
+            .pixels()
+            .zip(overlay.pixels())
+            .all(|(a, b)| a[3] == b[3])
+    );
+}
+
+#[tokio::test]
 async fn routes_auto_review_to_official_http_backend() {
     let (gateway_url, official_requests, _, _codex_home) = spawn_gateway_with_mock_official(
         OfficialWebSocketBehavior::Persistent,
