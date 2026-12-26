@@ -6,6 +6,7 @@ use super::responses_http::responses;
 use super::responses_ws::responses_ws;
 use super::*;
 use axum::extract::Query;
+use axum::extract::rejection::QueryRejection;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -580,26 +581,42 @@ async fn start_model_benchmarks(
 async fn token_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<TokenUsageQuery>,
+    query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<ProviderTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let usage = match query.days {
-        Some(days) if (1..=3_650).contains(&days) => {
-            state.cache_shapes.usage_snapshot_for_days(days)?
-        }
-        Some(_) => {
-            return Err(GatewayError::BadRequest(
-                "usage days must be between 1 and 3650".to_owned(),
-            ));
-        }
+    let usage = match usage_days(query)? {
+        Some(days) => state.cache_shapes.usage_snapshot_for_days(days)?,
         None => state.cache_shapes.usage_snapshot(),
     };
     Ok(Json(usage))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TokenUsageQuery {
     days: Option<u64>,
+}
+
+// Check the query after authentication. A misspelled filter must never
+// silently produce an unfiltered report or echo raw query values in logs.
+fn usage_days(
+    query: Result<Query<TokenUsageQuery>, QueryRejection>,
+) -> Result<Option<u64>, GatewayError> {
+    let Query(query) = query.map_err(|_| {
+        GatewayError::BadRequest(
+            "invalid usage query (expected only days from 1 to 3650)".to_owned(),
+        )
+    })?;
+    validate_usage_days(query.days)
+}
+
+fn validate_usage_days(days: Option<u64>) -> Result<Option<u64>, GatewayError> {
+    if days.is_some_and(|days| !(1..=3_650).contains(&days)) {
+        return Err(GatewayError::BadRequest(
+            "usage days must be between 1 and 3650".to_owned(),
+        ));
+    }
+    Ok(days)
 }
 
 /// Days charted when the caller does not pick a range.
@@ -608,19 +625,15 @@ const DEFAULT_DAILY_DAYS: u64 = 30;
 async fn token_usage_daily(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<TokenUsageQuery>,
+    query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::gateway::DailyTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let days = query.days.unwrap_or(DEFAULT_DAILY_DAYS);
-    if !(1..=3_650).contains(&days) {
-        return Err(GatewayError::BadRequest(
-            "usage days must be between 1 and 3650".to_owned(),
-        ));
-    }
+    let days = usage_days(query)?.unwrap_or(DEFAULT_DAILY_DAYS);
     Ok(Json(state.cache_shapes.usage_daily(days)?))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TurnUsageQuery {
     days: Option<u64>,
     since_ms: Option<u64>,
@@ -632,9 +645,15 @@ struct TurnUsageQuery {
 async fn token_usage_turns(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<TurnUsageQuery>,
+    query: Result<Query<TurnUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::usage::TurnUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
+    let Query(query) = query.map_err(|_| {
+        GatewayError::BadRequest(
+            "invalid usage turns query (expected days, since_ms, until_ms, provider or limit)"
+                .to_owned(),
+        )
+    })?;
     let limit = query.limit.unwrap_or(crate::usage::DEFAULT_TURN_LIMIT);
     if limit == 0 || limit > crate::usage::MAX_TURN_PAGE {
         return Err(GatewayError::BadRequest(format!(
@@ -642,19 +661,11 @@ async fn token_usage_turns(
             crate::usage::MAX_TURN_PAGE
         )));
     }
-    let since_ms = match query.days {
-        // An explicit window, such as one chart bar, wins over the day range.
-        _ if query.since_ms.is_some() => query.since_ms,
-        // Start at the first UTC day the daily series includes, so the reply
-        // table and the daily totals on one page cover the same interval.
-        Some(days) if (1..=3_650).contains(&days) => Some(crate::usage::first_day_start_ms(days)),
-        Some(_) => {
-            return Err(GatewayError::BadRequest(
-                "usage days must be between 1 and 3650".to_owned(),
-            ));
-        }
-        None => None,
-    };
+    // A chart selection overrides the start of a valid UTC day range.
+    let days = validate_usage_days(query.days)?;
+    let since_ms = query
+        .since_ms
+        .or_else(|| days.map(crate::usage::first_day_start_ms));
     let turns = tokio::task::spawn_blocking(move || {
         state.cache_shapes.usage_turns(&crate::usage::TurnQuery {
             since_ms,
@@ -670,6 +681,7 @@ async fn token_usage_turns(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SeriesUsageQuery {
     window: Option<String>,
     provider: Option<String>,
@@ -680,14 +692,19 @@ struct SeriesUsageQuery {
 async fn token_usage_series(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<SeriesUsageQuery>,
+    query: Result<Query<SeriesUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::usage::UsageSeriesBucket>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
+    let Query(query) = query.map_err(|_| {
+        GatewayError::BadRequest(
+            "invalid usage series query (expected window, provider or by_provider)".to_owned(),
+        )
+    })?;
     let window_raw = query.window.as_deref().unwrap_or("1h");
     let window = crate::usage::UsageSeriesWindow::parse(window_raw).ok_or_else(|| {
-        GatewayError::BadRequest(format!(
-            "unsupported usage series window `{window_raw}` (expected 10m, 1h, 24h, 7d, 30d, or 90d)"
-        ))
+        GatewayError::BadRequest(
+            "unsupported usage series window (expected 10m, 1h, 24h, 7d, 30d, or 90d)".to_owned(),
+        )
     })?;
     let provider = query.provider;
     let by_provider = query.by_provider;
