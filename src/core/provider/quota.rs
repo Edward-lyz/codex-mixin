@@ -38,10 +38,11 @@ enum StatusProbeOutcome {
 }
 
 /// Server-reported display metadata from a New-API / One-API `/api/status`
-/// endpoint (`quota_per_unit`, `display_in_currency`, `quota_display_type`).
+/// endpoint, including the optional USD-to-CNY exchange rate.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct NewApiStatusMetadata {
     quota_per_unit: Option<f64>,
+    usd_exchange_rate: Option<f64>,
     display_in_currency: bool,
     display_type: Option<String>,
 }
@@ -65,14 +66,27 @@ impl NewApiStatusMetadata {
     fn is_tokens_display(&self) -> bool {
         self.display_type.as_deref() == Some("TOKENS") || !self.display_in_currency
     }
+
+    // Token counters are raw units per USD. The billing endpoints already
+    // apply the site's exchange rate and must not use this conversion.
+    fn token_conversion(&self) -> Option<(f64, String)> {
+        let currency = self.currency()?;
+        let mut scale = self.quota_per_unit?;
+        if currency == "CNY" {
+            scale /= self.usd_exchange_rate?;
+        }
+        (scale.is_finite() && scale > 0.0).then_some((scale, currency))
+    }
 }
 
 fn parse_new_api_status(value: &serde_json::Value) -> Option<NewApiStatusMetadata> {
     let data = value.get("data").filter(|data| data.is_object())?;
-    let quota_per_unit = data
-        .get("quota_per_unit")
-        .and_then(json_f64)
-        .filter(|rate| rate.is_finite() && *rate > 0.0);
+    let positive_rate = |field: &str| {
+        data.get(field)
+            .and_then(json_f64)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+    };
+    let quota_per_unit = positive_rate("quota_per_unit");
     let display_in_currency = data
         .get("display_in_currency")
         .and_then(serde_json::Value::as_bool)
@@ -87,6 +101,7 @@ fn parse_new_api_status(value: &serde_json::Value) -> Option<NewApiStatusMetadat
     }
     Some(NewApiStatusMetadata {
         quota_per_unit,
+        usd_exchange_rate: positive_rate("usd_exchange_rate"),
         display_in_currency,
         display_type,
     })
@@ -575,7 +590,8 @@ fn new_api_token_usage(
             .and_then(json_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
     };
-    let raw_used = amount(quota.unwrap_or(data), "total_used");
+    let reported_used = quota.and_then(|q| amount(q, "total_used"));
+    let reported_limit = quota.and_then(|q| amount(q, "total_granted"));
     let wallet = quota.and_then(|q| amount(q, "total_available"));
     let plan = quota
         .filter(|_| unlimited)
@@ -584,27 +600,29 @@ fn new_api_token_usage(
         (Some(wallet), Some(plan)) => Some(wallet + plan),
         _ => wallet.or(plan),
     };
+    // Some relays return an empty account object when only the key's own
+    // spending is visible. Never pair that spending with account counters.
+    let raw_used = match (reported_used, reported_limit, raw_remaining) {
+        (None, None, None) if unlimited => amount(data, "total_used"),
+        _ => reported_used,
+    };
     anyhow::ensure!(
         raw_used.is_some() || raw_remaining.is_some(),
         "token usage response contains no valid usage or balance"
     );
     // A renewing plan and wallet combined do not define a spending limit.
-    let raw_limit = quota.and_then(|q| amount(q, "total_granted")).or_else(|| {
+    let raw_limit = reported_limit.or_else(|| {
         raw_used
             .zip(wallet)
             .filter(|_| plan.is_none())
             .map(|(used, balance)| used + balance)
     });
 
-    // Convert from server quota units to currency only when `/api/status`
-    // confirms both `display_in_currency` and the live `quota_per_unit` rate.
-    let (scale, currency) = match status_meta {
-        Some(meta) => match (meta.quota_per_unit, meta.currency()) {
-            (Some(rate), Some(code)) if rate > 0.0 => (rate, Some(code)),
-            _ => (1.0, None),
-        },
-        None => (1.0, None),
-    };
+    // Keep the effective divisor so a change in either rate invalidates a
+    // benchmark delta. Unknown conversion metadata leaves all counters raw.
+    let (scale, currency) = status_meta
+        .and_then(NewApiStatusMetadata::token_conversion)
+        .map_or((1.0, None), |(scale, code)| (scale, Some(code)));
 
     let raw_unit = currency.is_none();
     let used = raw_used.map(|v| v / scale);
