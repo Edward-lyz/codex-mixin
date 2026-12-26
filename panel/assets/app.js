@@ -3461,6 +3461,23 @@ function agentStatus(agent) {
   }
 }
 
+function chooseCodexMode() {
+  const dialog = $("#sheet");
+  // A reused dialog keeps its last submit value when dismissed with Escape.
+  dialog.returnValue = "";
+  const choice = (mode, label, detail) => h("div", { class: "field" },
+    h("button", { class: "btn btn-block", type: "submit", value: mode, text: label, "aria-describedby": `codex-${mode}` }),
+    h("p", { id: `codex-${mode}`, text: detail }));
+  const form = h("form", { method: "dialog", class: "form" },
+    choice("official_account", t("官方账号 + 自定义模型"), t("保留 OpenAI 登录和账号功能，同时使用官方和自定义模型。")),
+    choice("custom_only", t("仅自定义模型"), t("只显示自定义模型。官方插件、云端任务和账号功能将不可用。")),
+    h("div", { class: "form-actions" }, h("button", { class: "btn btn-ghost", type: "submit", value: "", text: t("取消") })));
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+    openSheet(t("接入 Codex"), form);
+  });
+}
+
 function agentRow(agent, templates) {
   const status = agentStatus(agent);
   const cli = { ...(agent.cli || {}), ...(agentView.versions[agent.id] || {}) };
@@ -3473,7 +3490,10 @@ function agentRow(agent, templates) {
     const connecting = toggle.checked;
     toggle.checked = !connecting; // reflect real state until the CLI confirms
     const params = { id: agent.id };
-    if (connecting && agent.id === "codex") params.mode = "official_account";
+    if (connecting && agent.id === "codex") {
+      params.mode = await chooseCodexMode();
+      if (!params.mode) return;
+    }
     if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
     else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: [t("断开 {0}？", agent.name), agent.integration?.detail || t("将恢复该 Agent 的原始配置。"), t("断开")] });
   });
