@@ -142,6 +142,91 @@ async fn source_and_revision_bound_plan_survives_only_approved_upgrades() {
 }
 
 #[tokio::test]
+async fn replacing_a_plugin_from_another_directory_requires_a_current_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let original = root.join("private-original");
+    let other = root.join("private-candidate");
+    for (dir, version) in [(&original, "1.0.0"), (&other, "2.0.0")] {
+        fs::create_dir(dir).unwrap();
+        let manifest = json!({
+            "schema_version":1, "id":ID, "name":"Same ID", "version":version,
+            "description":"Source fixture", "kinds":["middleware"],
+            "runtime":{"kind":"declarative"},
+            "settings_schema":[{"key":"label","label":"Label","kind":"text","default":"fresh"}]
+        });
+        fs::write(dir.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+    }
+    let install = ["plugin", "install", original.to_str().unwrap(), "--json"];
+    run_cli_json(root, &install, &[]).await;
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            ID,
+            "--values-json",
+            r#"{"label":"private-label"}"#,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let other = other.to_str().unwrap();
+    let review = ["plugin", "plan", other, "--json"];
+    let stale = run_cli_json(root, &review, &[]).await;
+    run_cli_json(root, &["plugin", "disable", ID, "--json"], &[]).await;
+    let registry = root.join("native-plugins/state.json");
+    let state = fs::read(&registry).unwrap();
+    let denied = run_cli_output(
+        root,
+        &["--json-errors", "plugin", "install", other, "--json"],
+        &[],
+    )
+    .await;
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8(denied.stderr).unwrap();
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "permission_denied");
+    assert_eq!(error["error"]["stage"], "approval");
+    assert_eq!(error["error"]["committed"], false);
+    assert!(stderr.contains(&format!("plugin source {ID}")));
+    assert!(stderr.contains("plugin plan SOURCE") && stderr.contains("--approve-plan"));
+    assert!(!stderr.contains("private-"));
+    let mut replace = [
+        "plugin",
+        "install",
+        other,
+        "--approve-plan",
+        stale["plan_digest"].as_str().unwrap(),
+        "--json",
+    ];
+    reject(root, &replace, "stale_plan").await;
+    assert_eq!(fs::read(&registry).unwrap(), state);
+    let source = run_cli_json(root, &["plugin", "source", ID, "--json"], &[]).await;
+    assert_eq!(source["version"], "1.0.0");
+
+    // Reinstalling from the original directory still preserves the user's choices.
+    assert_eq!(run_cli_json(root, &install, &[]).await["enabled"], false);
+    let config = ["plugin", "config", "get", ID, "--json"];
+    assert_eq!(
+        run_cli_json(root, &config, &[]).await["values"]["label"],
+        "private-label"
+    );
+    let plan = run_cli_json(root, &review, &[]).await;
+    replace[4] = plan["plan_digest"].as_str().unwrap();
+    let replaced = run_cli_json(root, &replace, &[]).await;
+    assert_eq!(replaced["version"], "2.0.0");
+    assert_eq!(replaced["enabled"], false);
+    assert_eq!(
+        run_cli_json(root, &config, &[]).await["values"]["label"],
+        "fresh"
+    );
+}
+
+#[tokio::test]
 async fn update_restores_only_the_missing_approved_bundle() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -306,6 +391,14 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     let state: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
     let legacy_namespace = &state["plugins"][ID]["plan"]["namespace"];
     assert!(legacy_namespace.is_string());
+    // Identical ID, version and bytes from a different index still replace the source.
+    let switched = run_cli_output(root, &["plugin", "install", ID], &[(env, &mirror)]).await;
+    assert!(!switched.status.success());
+    assert!(String::from_utf8_lossy(&switched.stderr).contains("--approve-plan"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&registry).unwrap()).unwrap(),
+        state
+    );
     let args = ["plugin", "plan", ID, "--json"];
     let plan = run_cli_json(root, &args, &[(env, &original)]).await;
     assert_eq!(plan["schema_version"], 2);

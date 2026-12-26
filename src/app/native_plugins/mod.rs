@@ -407,6 +407,17 @@ async fn install_impl(
             "remove the previous installation before changing a credential-bearing source".into()
         )
     );
+    // A plain install can otherwise replace a namesake and silently reset its settings.
+    // Any supplied digest has already been checked against the candidate and prior record.
+    ensure!(
+        same_source || approval.approve_plan.is_some(),
+        PlanDenial::Permission(format!(
+            "kept plugin `{id}` unchanged because the source differs or cannot be verified. \
+             Replacement resets settings and grants. Compare `plugin source {id} --json` with \
+             `plugin plan SOURCE --json`. Use --approve-plan to confirm replacement",
+            id = manifest.id
+        ))
+    );
     let settings = previous
         .as_ref()
         .filter(|_| same_source)
