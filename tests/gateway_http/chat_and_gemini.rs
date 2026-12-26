@@ -1883,6 +1883,88 @@ async fn gemini_recovers_from_corrupted_thought_signature() {
 }
 
 #[tokio::test]
+async fn gemini_keeps_nullable_tool_schema_fields_from_both_http_inputs() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let mut config = test_config(upstream);
+    let provider = &mut config.providers[0];
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway}/v1beta/models/gemini-2.5-pro-custom:streamGenerateContent?alt=sse"))
+        .header("x-goog-api-key","gateway-key")
+        .json(&json!({
+            "contents":[{"role":"user","parts":[{"text":"format the list"}]}],
+            "tools":[{"functionDeclarations":[{"name":"format_list","parameters":{
+                "type":"OBJECT","required":["type"],"properties":{
+                    "type":{"type":"STRING","format":"enum","nullable":true,"description":"Layout","enum":["short","long"]},
+                    "nullable":{"type":"ARRAY","nullable":true,"items":{
+                        "type":"OBJECT","required":["id"],"properties":{"id":{"type":"INTEGER","nullable":true}}
+                    }},
+                    "plain":{"type":"BOOLEAN"}
+                }
+            }}]}]
+        })).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("\"finishReason\":\"STOP\"")
+    );
+
+    let response = client.post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({
+            "model":"gemini-2.5-pro-custom","stream":true,"input":"caption the list",
+            "tools":[{"type":"function","name":"caption","parameters":{
+                "type":"object","properties":{
+                    "caption":{"anyOf":[{"type":"null"},{"type":"string"}],"description":"Caption","default":null},
+                    "title":{"type":"string","anyOf":[{"type":"string"},{"type":"null"}]}
+                }
+            }}]
+        })).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let parameters = &sent[0]["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert_eq!(parameters["required"], json!(["type"]));
+    let fields = &parameters["properties"];
+    assert_eq!(
+        fields["type"],
+        json!({"type":"string","format":"enum","nullable":true,"description":"Layout","enum":["short","long"]})
+    );
+    assert_eq!(
+        fields["nullable"],
+        json!({"type":"array","nullable":true,"items":{
+            "type":"object","required":["id"],"properties":{"id":{"type":"integer","nullable":true}}
+        }})
+    );
+    assert_eq!(fields["plain"], json!({"type":"boolean"}));
+    let other = &sent[1]["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert_eq!(other["properties"]["title"], json!({"type":"string"}));
+    assert_eq!(
+        other["properties"]["caption"],
+        json!({"type":"string","nullable":true,"description":"Caption"})
+    );
+}
+
+#[tokio::test]
 async fn gemini_keeps_mid_history_developer_messages_out_of_the_system_block() {
     // Only the leading run of developer messages is a system prompt. A client
     // that appends one mid-history every turn (Codex's `<workspace_context>`)
