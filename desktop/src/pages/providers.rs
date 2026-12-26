@@ -258,6 +258,17 @@ impl ProvidersPage {
                     ),
             )
             .child(
+                div().px_2().pb_2().child(
+                    Button::new("open-gateway-catalog")
+                        .w_full()
+                        .ghost()
+                        .small()
+                        .icon(IconName::Search)
+                        .label(t!("catalog.title"))
+                        .on_click(|_, window, cx| super::catalog::open(window, cx)),
+                ),
+            )
+            .child(
                 v_flex()
                     .id("provider-list")
                     .flex_1()

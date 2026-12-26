@@ -446,6 +446,42 @@ providers.empty_detail:
 providers.custom:
   en: "Custom endpoint"
   zh-CN: "自定义接入"
+catalog.title:
+  en: "Gateway Models"
+  zh-CN: "网关模型"
+catalog.hint:
+  en: "Copy an ID for the model field in your client. This list uses saved settings."
+  zh-CN: "复制模型 ID，填入客户端的 model 字段。这里显示已保存配置中的模型。"
+catalog.search:
+  en: "Search by name, ID or provider"
+  zh-CN: "搜索名称、模型 ID 或服务商"
+catalog.context:
+  en: "%{size} context"
+  zh-CN: "%{size} 上下文"
+catalog.web_search:
+  en: "Web search"
+  zh-CN: "联网搜索"
+catalog.copy:
+  en: "Copy model ID %{id}"
+  zh-CN: "复制模型 ID %{id}"
+catalog.copied:
+  en: "Model ID copied"
+  zh-CN: "已复制模型 ID"
+catalog.refresh:
+  en: "Reload gateway models"
+  zh-CN: "重新读取网关模型"
+catalog.loading:
+  en: "Reading gateway models…"
+  zh-CN: "正在读取网关模型…"
+catalog.failed:
+  en: "Could not read gateway models"
+  zh-CN: "读取网关模型失败"
+catalog.empty:
+  en: "No gateway models yet"
+  zh-CN: "网关暂无模型"
+catalog.empty_detail:
+  en: "Select models from an enabled provider and apply your changes."
+  zh-CN: "在已启用的服务商下选择模型并应用更改。"
 models.search:
   en: "Search this provider's models"
   zh-CN: "搜索当前服务商的模型"
