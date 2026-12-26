@@ -349,7 +349,10 @@ pub(crate) fn responses_to_chat_stream(
                     Ok(value) => value,
                     Err(error) => { tracing::error!(%error,"invalid Responses event for Chat client"); yield Ok(data(json!({"error":{"type":"server_error","message":"invalid upstream event"}}))); return; }
                 };
-                let event_type = event.event.as_deref().or_else(|| payload["type"].as_str()).unwrap_or("");
+                // The SSE default name carries no Responses event type.
+                let event_type = event.event.as_deref()
+                    .filter(|name| !matches!(*name, "" | "message"))
+                    .or_else(|| payload["type"].as_str()).unwrap_or("");
                 let item_id = payload["item_id"].as_str().unwrap_or("").to_owned();
                 match event_type {
                     "response.output_text.delta" => {
