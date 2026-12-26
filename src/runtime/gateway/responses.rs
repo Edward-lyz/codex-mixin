@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::error::GatewayError;
 use crate::protocol::openai_events::UpstreamAttemptMetadata;
 use crate::protocol::sse::{
-    SseDecoder, encode_raw_event, event_contains_response_metadata, response_failed_payload,
+    SseDecoder, encode_raw_event, event_contains_response_metadata, public_stream_message,
+    response_failed_payload,
 };
 
 use crate::protocol::{CollectedResponse, ResponseStream};
@@ -422,32 +423,6 @@ impl StreamedResponseOutput {
         }
         Ok(())
     }
-}
-
-/// Provider diagnostics can contain the request URL or authentication
-/// headers. Do not copy those into a downstream error or the usage ledger.
-pub(super) fn public_stream_message(message: &str) -> &str {
-    let lower = message.to_ascii_lowercase();
-    // A header can be printed as text, a query parameter, or JSON.
-    if [
-        "://",
-        "authorization",
-        "bearer ",
-        "api-key",
-        "api_key",
-        "api key",
-        "apikey",
-        "cookie",
-        "access_token",
-        "session_token",
-        "password",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
-        return "upstream stream error";
-    }
-    message
 }
 
 pub(crate) async fn collect_response_stream(

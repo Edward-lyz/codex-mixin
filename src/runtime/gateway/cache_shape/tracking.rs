@@ -677,7 +677,7 @@ pub(crate) fn stream_failure(value: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .or_else(|| error.as_str())
             .filter(|message| !message.is_empty())
-            .map(super::super::responses::public_stream_message)
+            .map(crate::protocol::sse::public_stream_message)
             .unwrap_or("upstream stream error")
             .to_owned()
     };
