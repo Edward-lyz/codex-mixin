@@ -1181,11 +1181,30 @@ function tokenTotal(row) {
 }
 
 function emptyStats() {
-  return { requests: 0, errors: 0, cached: 0, uncached: 0, output: 0, hitRead: 0, hitPrompt: 0, cost: 0, costed: 0, unpriced: 0 };
+  return { requests: 0, errors: 0, cached: 0, uncached: 0, output: 0, cache: null, cost: 0, costed: 0, unpriced: 0 };
+}
+
+// Billed input can include replies without cache observations. The CLI's
+// observed misses already include cache writes. A legacy rate stands alone.
+function cacheSample(row) {
+  const hits = row.observed_cache_read_tokens;
+  const misses = row.observed_uncached_input_tokens;
+  if (Number.isInteger(hits) && hits >= 0 && Number.isInteger(misses) && misses >= 0) return { hits, misses };
+  const rate = row.cache_hit_percent;
+  return { rate: hits == null && misses == null && Number.isFinite(rate) && rate >= 0 && rate <= 100 ? rate : null };
+}
+
+function combineCache(a, b) {
+  if (!a || !b) return a || b;
+  if (a.hits == null || b.hits == null) return { rate: null };
+  return { hits: a.hits + b.hits, misses: a.misses + b.misses };
 }
 
 function addStats(total, part) {
-  for (const key of Object.keys(total)) total[key] += part[key];
+  for (const key of Object.keys(total)) {
+    if (key === "cache") total.cache = combineCache(total.cache, part.cache);
+    else total[key] += part[key];
+  }
   return total;
 }
 
@@ -1195,7 +1214,6 @@ function addStats(total, part) {
 function rowStats(row, failed = false, single = false) {
   const cached = row.cache_read_tokens || 0;
   const uncached = (row.input_tokens || 0) + (row.cache_creation_tokens || 0);
-  const reports = typeof row.cache_hit_percent === "number";
   const requests = single ? (failed ? 0 : 1) : row.request_count || 0;
   const priced = typeof row.estimated_cost_usd === "number" && !(single && failed);
   const counted = ["input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"].some((key) => typeof row[key] === "number");
@@ -1205,7 +1223,7 @@ function rowStats(row, failed = false, single = false) {
     requests,
     errors: single ? (failed ? 1 : 0) : row.error_count || 0,
     cached, uncached, output: row.output_tokens || 0,
-    hitRead: reports ? cached : 0, hitPrompt: reports ? cached + uncached : 0,
+    cache: cacheSample(row),
     cost: priced ? row.estimated_cost_usd : 0,
     costed: priced ? (single ? 1 : Math.max(1, requests - unpriced)) : 0,
     unpriced,
@@ -1217,7 +1235,12 @@ const turnFailed = (turn) => turn.status === "failed";
 const turnSubstituted = (turn) => turn.model_matches === false && Boolean(turn.returned_model);
 const attempts = (stats) => stats.requests + stats.errors;
 const tokensOf = (stats) => stats.cached + stats.uncached + stats.output;
-const hitPercent = (stats) => (stats.hitPrompt ? (stats.hitRead / stats.hitPrompt) * 100 : null);
+function hitPercent({ cache }) {
+  if (!cache) return null;
+  if (cache.hits == null) return cache.rate;
+  const observed = cache.hits + cache.misses;
+  return observed > 0 ? (cache.hits / observed) * 100 : null;
+}
 const errorPercent = (stats) => (attempts(stats) ? (stats.errors / attempts(stats)) * 100 : null);
 const costOf = (stats) => (stats.costed ? stats.cost : null);
 // Trend point: a quiet period costs nothing; one with only unpriced replies is unknown.
@@ -1336,7 +1359,8 @@ function usageCards(current, previous, slots) {
       deltaText(attempts(current), attempts(previous)), sparkline(slots.map((slot) => attempts(slot.total)))),
     kpiCard("Tokens", compact(total), t("输出 {0}", compact(current.output)),
       deltaText(total, tokensOf(previous)), sparkline(slots.map((slot) => tokensOf(slot.total))), tokenShare(current)),
-    kpiCard(t("缓存命中率"), fixed(hitPercent(current), 1, "%"), t("命中 {0}", compact(current.hitRead)),
+    kpiCard(t("缓存命中率"), fixed(hitPercent(current), 1, "%"),
+      hitPercent(current) == null ? t("缺少缓存观测数据") : current.cache.hits == null ? null : t("命中 {0}", compact(current.cache.hits)),
       deltaText(hitPercent(current), hitPercent(previous), true), sparkline(slots.map((slot) => hitPercent(slot.total)))),
     kpiCard(t("错误率"), fixed(errorPercent(current), 1, "%"), t("{0} / {1} 次", compact(current.errors), compact(attempts(current))),
       deltaText(errorPercent(current), errorPercent(previous), true), sparkline(slots.map((slot) => errorPercent(slot.total)))));
