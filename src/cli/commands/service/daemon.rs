@@ -123,7 +123,8 @@ pub(crate) fn start_daemon(
         stop_with_output(false, quiet)?;
     }
     delete_daemon_metadata()?;
-    delete_runtime_metadata()?;
+    // Only the child holding the runtime lock may discard stale metadata.
+    // A concurrent foreground start may already have published its endpoint.
     let log_file = log_file.unwrap_or_else(default_log_file_path);
     if let Some(parent) = log_file.parent() {
         fs::create_dir_all(parent)?;
@@ -144,13 +145,13 @@ pub(crate) fn start_daemon(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     codex_mixin::platform::prepare_daemon_command(&mut command)?;
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     let pid = child.id();
     let mut actual_bind = None;
     for _ in 0..50 {
-        if !pid_is_running(pid)? {
+        if let Some(status) = child.try_wait()? {
             anyhow::bail!(
-                "gateway daemon exited immediately; inspect log: {}",
+                "gateway daemon exited immediately ({status}); inspect log: {}",
                 log_file.display()
             );
         }

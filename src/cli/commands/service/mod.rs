@@ -27,8 +27,8 @@ use crate::cli::commands::connect::codex::{
 };
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
-    RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, delete_runtime_metadata,
-    load_runtime_metadata, pid_is_running, save_runtime_metadata,
+    RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint, load_runtime_metadata,
+    pid_is_running, save_runtime_metadata,
 };
 
 mod daemon;
@@ -923,6 +923,13 @@ pub(in crate::cli) async fn start(
     log_file: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut config = GatewayConfig::from_stored_config()?;
+    // The daemon supervisor spawns a foreground child. Only the process that
+    // actually owns the listener reserves the runtime.
+    let _runtime_guard = if daemon {
+        None
+    } else {
+        Some(blocking(RuntimeMetadataGuard::acquire).await?)
+    };
     let config_path = resolve_codex_config_path(None)?;
     let auxiliary_provider_enabled = config
         .providers
@@ -953,17 +960,6 @@ pub(in crate::cli) async fn start(
     log_gateway_configuration(&config);
     if daemon {
         return start_daemon(bind, log_file, &config, false);
-    }
-    if let Some(runtime) = load_runtime_metadata()? {
-        if pid_is_running(runtime.pid)? {
-            anyhow::bail!(
-                "gateway already running: pid {}, bind {}",
-                runtime.pid,
-                runtime.bind
-            );
-        }
-        tracing::warn!(pid = runtime.pid, "removing stale gateway runtime metadata");
-        delete_runtime_metadata()?;
     }
     let listener = bind_gateway_listener(config.bind, automatic_bind).await?;
     let actual_bind = listener.local_addr()?;
@@ -1112,7 +1108,6 @@ pub(in crate::cli) async fn start(
         config_fingerprint: config_fingerprint()?,
     };
     save_runtime_metadata(&runtime)?;
-    let _runtime_guard = RuntimeMetadataGuard { pid };
     let startup_config_path = config_path.clone();
     // Catalog sync reads configuration repeatedly. On Windows each protected
     // read can launch an ACL process; keep this off the readiness path.

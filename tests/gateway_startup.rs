@@ -67,6 +67,7 @@ impl Drop for DaemonGuard<'_> {
 
 #[derive(Deserialize)]
 struct RuntimeMetadata {
+    pid: u32,
     bind: String,
 }
 
@@ -106,6 +107,7 @@ async fn wait_for_runtime(
         loop {
             if let Ok(raw) = fs::read(path)
                 && let Ok(runtime) = serde_json::from_slice::<RuntimeMetadata>(&raw)
+                && Some(runtime.pid) == child.id()
             {
                 break runtime;
             }
@@ -522,10 +524,7 @@ async fn daemon_upgrade_keeps_bind_mode() {
     }
 }
 
-#[tokio::test]
-async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
+fn write_local_gateway_config(root: &std::path::Path) {
     let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
     provider.base_url = "http://127.0.0.1:9".to_owned();
     provider.model_source = ProviderModelSource::Static;
@@ -543,6 +542,86 @@ async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
         },
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_foreground_starts_leave_one_recoverable_gateway() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    fs::create_dir_all(root.join("codex")).unwrap();
+    fs::write(root.join("codex/auth.json"), "{}").unwrap();
+    let runtime_path = root.join("runtime.json");
+    let args = [
+        "--no-tui",
+        "--json-errors",
+        "service",
+        "start",
+        "--foreground",
+        "--bind",
+        "127.0.0.1:0",
+    ];
+    let start = || {
+        common::Gateway(
+            common::tokio_cli(root)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    // Both listeners can bind successfully. Only one may publish an endpoint
+    // or run background work for this instance.
+    let mut first = start();
+    let mut second = start();
+    let (owner, rejected) = tokio::select! {
+        exit = first.0.wait() => (&mut second.0, exit.unwrap()),
+        exit = second.0.wait() => (&mut first.0, exit.unwrap()),
+        () = tokio::time::sleep(STARTUP_TIMEOUT) => panic!("two foreground gateways stayed alive"),
+    };
+    assert!(!rejected.success());
+    let runtime = wait_for_runtime(&runtime_path, owner).await;
+    let stored = load_stored_config_from_path(&root.join("config.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.gateway_bind.as_deref(), Some(runtime.bind.as_str()));
+
+    // Losing a status file must not let a second process take over the live gateway.
+    fs::remove_file(&runtime_path).unwrap();
+    let duplicate = daemon_control(root, &args).await;
+    assert!(!duplicate.status.success());
+    let stderr = String::from_utf8(duplicate.stderr).unwrap();
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gateway already")
+    );
+    let health = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{}/healthz", runtime.bind))
+        .timeout(STARTUP_TIMEOUT)
+        .send()
+        .await
+        .unwrap();
+    assert!(health.status().is_success());
+
+    // An abrupt exit must release ownership without manual lock-file cleanup.
+    owner.kill().await.unwrap();
+    let mut replacement = start();
+    wait_for_runtime(&runtime_path, &mut replacement.0).await;
+}
+
+#[tokio::test]
+async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
     let _cleanup = DaemonGuard(root);
     let started = daemon_control(root, &["start", "--daemon", "--bind", "127.0.0.1:0"]).await;
     assert!(

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use codex_mixin::config::stored_config_path;
@@ -31,7 +32,58 @@ pub(super) struct RuntimeMetadata {
 }
 
 pub(super) struct RuntimeMetadataGuard {
-    pub(super) pid: u32,
+    pid: u32,
+    _lock: fs::File,
+}
+
+impl RuntimeMetadataGuard {
+    /// Reserve this instance before binding or publishing a port. The metadata
+    /// itself is atomically replaced on reload, so lock a stable sibling and
+    /// keep it open through the final metadata cleanup.
+    pub(super) fn acquire() -> anyhow::Result<Self> {
+        let path = runtime_metadata_path().with_added_extension("lock");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open gateway runtime lock {}", path.display()))?;
+        let acquired = match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                false
+            }
+            Err(error) => return Err(error).context("lock gateway runtime"),
+        };
+        // Older gateways only publish a PID. Preserve their ownership and
+        // report the live endpoint whenever it is already available.
+        let previous = load_runtime_metadata()?;
+        if let Some(runtime) = &previous
+            && pid_is_running(runtime.pid)?
+        {
+            anyhow::bail!(
+                "gateway already running: pid {}, bind {}",
+                runtime.pid,
+                runtime.bind
+            );
+        }
+        anyhow::ensure!(
+            acquired,
+            "gateway already starting or running for this runtime file"
+        );
+        if let Some(runtime) = previous {
+            tracing::warn!(pid = runtime.pid, "removing stale gateway runtime metadata");
+            delete_runtime_metadata()?;
+        }
+        Ok(Self {
+            pid: std::process::id(),
+            _lock: lock,
+        })
+    }
 }
 
 impl Drop for RuntimeMetadataGuard {
