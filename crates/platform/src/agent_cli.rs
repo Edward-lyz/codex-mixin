@@ -227,6 +227,43 @@ fn matches_editor_launcher(name: &str, candidate: &Path) -> bool {
 /// Only consult the product in a known editor layout. A manifest higher up
 /// in a checkout or the user's home says nothing about a local executable.
 fn editor_identity(executable: &Path) -> Option<String> {
+    const PRODUCT: &str = "resources/app/product.json";
+    let mut bin = executable.parent()?;
+    let copilot_shim = bin.file_name()?.eq_ignore_ascii_case("copilot-shim");
+    if copilot_shim {
+        bin = bin.parent()?;
+    }
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let root = bin.parent()?;
+    if root.ends_with("Resources/app") || root.ends_with("resources/app") {
+        return editor_product(&root.join("product.json"));
+    }
+    let product = editor_product(&root.join(PRODUCT));
+    if product.is_some() || !copilot_shim {
+        return product;
+    }
+    // VS Code's Windows updater places the payload beside bin in a
+    // directory named by the first ten lowercase hex digits of a build.
+    // Inspect only this level and never follow a sibling directory link.
+    std::fs::read_dir(root).ok()?.find_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.len() != 10
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !entry.file_type().ok()?.is_dir()
+        {
+            return None;
+        }
+        editor_product(&entry.path().join(PRODUCT))
+    })
+}
+
+fn editor_product(path: &Path) -> Option<String> {
     const PRODUCT_LIMIT: u64 = 4 * 1024 * 1024;
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -234,20 +271,7 @@ fn editor_identity(executable: &Path) -> Option<String> {
         application_name: Option<String>,
         name_short: Option<String>,
     }
-    let mut bin = executable.parent()?;
-    if bin.file_name()?.eq_ignore_ascii_case("copilot-shim") {
-        bin = bin.parent()?;
-    }
-    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
-        return None;
-    }
-    let root = bin.parent()?;
-    let path = if root.ends_with("Resources/app") || root.ends_with("resources/app") {
-        root.join("product.json")
-    } else {
-        root.join("resources/app/product.json")
-    };
-    let metadata = std::fs::metadata(&path).ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > PRODUCT_LIMIT {
         return None;
     }
