@@ -38,6 +38,12 @@ pub fn isolate(command: &mut Command, root: &Path) {
         // A developer's exported setup token would add a discovered provider.
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env("CODEX_GATEWAY_CONFIG", root.join("config.json"))
+        // Structured diagnostics events belong to this root too: without it a
+        // gateway started by a test would write into the developer's state.
+        .env(
+            "CODEX_MIXIN_DIAGNOSTIC_EVENTS_FILE",
+            root.join("gateway-events.jsonl"),
+        )
         .env("CODEX_GATEWAY_RUNTIME_FILE", root.join("runtime.json"))
         .env("CODEX_GATEWAY_DAEMON_FILE", root.join("daemon.json"))
         .env("CODEX_GATEWAY_SERVICE_ID", service_id)

@@ -40,6 +40,18 @@ const GATEWAY_READINESS_DELAY: Duration = Duration::from_secs(1);
 const GATEWAY_STOP_ATTEMPTS: usize = 20;
 const GATEWAY_STOP_DELAY: Duration = Duration::from_millis(250);
 
+/// Marks the beginning of this gateway's run in the structured event file.
+///
+/// Written only once the runtime identity is held, so diagnostics attribute a
+/// certificate failure to the run that observed it instead of a previous one.
+fn record_gateway_run_started() {
+    codex_mixin::error::record_diagnostic_event(&codex_mixin::error::DiagnosticEvent {
+        event: codex_mixin::error::GATEWAY_RUN_STARTED_EVENT,
+        module: "codex_mixin::cli::commands::service",
+        message: "gateway run started",
+    });
+}
+
 /// Run blocking OS-tool and process-control work off the async runtime.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -1123,6 +1135,7 @@ pub(in crate::cli) async fn start(
     // abort a start that already succeeded, nor disturb a running daemon's
     // own record and stop ability.
     remember_log_file(log_file.as_deref());
+    record_gateway_run_started();
     let startup_config_path = config_path.clone();
     // Catalog sync reads configuration repeatedly. On Windows each protected
     // read can launch an ACL process; keep this off the readiness path.

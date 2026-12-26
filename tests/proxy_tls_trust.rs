@@ -461,13 +461,39 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
         ],
     )
     .await;
-    if !discover.status.success() {
-        let envelope: Value = serde_json::from_str(last_line(&discover.stderr)).unwrap();
-        assert!(
-            envelope["error"]["hint"].is_null(),
-            "a business error must not carry the TLS remediation hint: {envelope}"
-        );
-    }
+    assert!(
+        !discover.status.success(),
+        "the fixture must make model discovery fail, or the CLI error surface \
+         is not exercised at all: {}{}",
+        String::from_utf8_lossy(&discover.stdout),
+        String::from_utf8_lossy(&discover.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&discover.stderr);
+    assert!(
+        stderr.contains("invalid peer certificate"),
+        "discovery must actually surface the misleading upstream body: {stderr}"
+    );
+    let envelope: Value = serde_json::from_str(last_line(&discover.stderr)).unwrap();
+    assert!(
+        envelope["error"]["hint"].is_null(),
+        "a business error must not carry the TLS remediation hint: {envelope}"
+    );
+
+    // The human-readable surface of the same failure.
+    let human = run_cli(
+        root,
+        None,
+        &["--no-tui", "providers", "discover", PROVIDER_ID],
+    )
+    .await;
+    assert!(!human.status.success(), "discovery must fail");
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human_stderr.contains("invalid peer certificate")
+            && !human_stderr.contains("Charles")
+            && !human_stderr.contains("SSL Proxying"),
+        "the human error surface must not suggest a proxy fix: {human_stderr}"
+    );
 
     // Control: the very same gateway path with an untrusted certificate.
     let untrusted = spawn_untrusted_upstream().await;
@@ -493,6 +519,155 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
             .unwrap()
             .contains("upstream_tls_certificate_untrusted"),
         "the control must emit the certificate event"
+    );
+    let events = std::fs::read_to_string(root.join("gateway-events.jsonl")).unwrap();
+    assert!(
+        events.contains("\"event\":\"upstream_tls_certificate_untrusted\""),
+        "the control must record the structured certificate event: {events}"
+    );
+}
+
+/// Ordinary log text is not evidence, and neither is a look-alike record.
+///
+/// The isolation the certificate diagnosis relies on is structural: doctor
+/// parses whole JSON event records and matches their `event` *and* `module`
+/// fields. So a log file full of the certificate summary, and an event file
+/// containing the same words in a different shape, must both read as no
+/// certificate failure, while the genuine record still reads as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_structured_certificate_event_counts_as_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(root, &config("http://127.0.0.1:9".to_owned(), None));
+
+    let events = root.join("gateway-events.jsonl");
+    std::fs::write(
+        &events,
+        concat!(
+            "{\"event\":\"gateway_run_started\",\"module\":\"test\",\"message\":\"run\"}\n",
+            // A record that quotes the summary but is not the certificate event.
+            "{\"event\":\"gateway upstream request failed\",\"module\":\"codex_mixin::runtime::server::error_response\",\"message\":\"upstream_tls_certificate_untrusted: an upstream TLS certificate was not trusted\"}\n",
+            // The right event name from the wrong module is not evidence either.
+            "{\"event\":\"upstream_tls_certificate_untrusted\",\"module\":\"test\",\"message\":\"an upstream TLS certificate was not trusted\"}\n",
+            // Free-form text and a truncated line are not records at all.
+            "upstream_tls_certificate_untrusted: an upstream TLS certificate was not trusted\n",
+            "{\"event\":\"upstream_tls_certificate_untrusted\"\n",
+        ),
+    )
+    .unwrap();
+    // The gateway's own log says the same words out loud; it must not matter.
+    let log = root.join("gateway.log");
+    std::fs::write(
+        &log,
+        "2026-01-01T00:00:00Z  WARN codex_mixin: upstream_tls_certificate_untrusted: an upstream TLS certificate was not trusted\n",
+    )
+    .unwrap();
+
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "ok",
+        "look-alike text and look-alike records are not a certificate event: {report}"
+    );
+
+    // Appending the genuine record for this run flips exactly that check.
+    let genuine = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&events)
+        .unwrap();
+    use std::io::Write as _;
+    writeln!(
+        &genuine,
+        "{{\"event\":\"upstream_tls_certificate_untrusted\",\"module\":\"codex_mixin::runtime::server::error_response\",\"message\":\"an upstream TLS certificate was not trusted\"}}"
+    )
+    .unwrap();
+    drop(genuine);
+    let doctor = run_cli(root, None, &["--no-tui", "doctor", "--quick", "--json"]).await;
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(
+        check(&report, "upstream_tls_trust")["status"],
+        "error",
+        "the genuine structured event must still be detected: {report}"
+    );
+}
+
+/// An unwritable diagnostics file must not break starting, running, or
+/// stopping a gateway. The record is an optional diagnostic pointer, so the
+/// daemon metadata has to be committed regardless of whether it can be
+/// written; otherwise a gateway would be left running with nothing to stop
+/// it by.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwritable_diagnostics_record_still_starts_and_stops_the_gateway() {
+    let upstream = spawn_models_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    save_config(root, &config(format!("http://{upstream}"), None));
+    let log = root.join("logs").join("gateway.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+
+    // A directory where the record file belongs makes every write fail, on
+    // every platform, without relying on permission bits.
+    std::fs::create_dir_all(root.join("gateway-log.json")).unwrap();
+    std::fs::create_dir_all(root.join("gateway-events.jsonl")).unwrap();
+    let _daemon = Daemon(root);
+
+    let started = daemon_control(
+        root,
+        None,
+        None,
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--log-file",
+            log.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "an unwritable diagnostic record must not fail the start: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let bind = wait_for_bind(&root.join("runtime.json")).await;
+    wait_for_log(&log, "codex-mixin listening").await;
+
+    let daemon: Value =
+        serde_json::from_slice(&std::fs::read(root.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(
+        daemon["log_file"].as_str(),
+        log.to_str(),
+        "the daemon record must be committed even when the optional diagnostic \
+         pointer cannot be written: {daemon}"
+    );
+
+    let models = reqwest::get(format!("http://{bind}/v1/models"))
+        .await
+        .unwrap();
+    assert!(models.status().is_success(), "the gateway must serve");
+
+    let stopped = daemon_control(
+        root,
+        None,
+        None,
+        &["--no-tui", "stop", "--allow-codex-disconnect"],
+    )
+    .await;
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}{}",
+        String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(
+        reqwest::get(format!("http://{bind}/v1/models"))
+            .await
+            .is_err(),
+        "the gateway must actually have stopped"
     );
 }
 
@@ -974,18 +1149,16 @@ async fn spawn_certificate_quoting_http_error_upstream() -> SocketAddr {
     let body = "upstream connect error: self-signed certificate in certificate chain; \
         invalid peer certificate: UnknownIssuer; unable to get local issuer certificate; \
         certificate verify failed";
-    let app = axum::Router::new()
-        .route(
-            "/v1/models",
-            get(|| async { Json(json!({"object": "list", "data": [{"id": MODEL_ID}]})) }),
+    // Every route fails with the same body, including `/v1/models`. Model
+    // discovery has to fail too, otherwise the CLI's HTTP error surface is
+    // never exercised and its missing TLS hint would prove nothing.
+    let app = axum::Router::new().fallback(move || async move {
+        (
+            axum::http::StatusCode::BAD_GATEWAY,
+            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            body,
         )
-        .fallback(move || async move {
-            (
-                axum::http::StatusCode::BAD_GATEWAY,
-                [(axum::http::header::CONTENT_TYPE, "text/plain")],
-                body,
-            )
-        });
+    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
