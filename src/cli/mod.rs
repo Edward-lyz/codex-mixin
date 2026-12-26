@@ -215,8 +215,10 @@ fn restore_managed_clients() -> anyhow::Result<Vec<&'static str>> {
     if codex::restore_codex_for_quit()? {
         restored.push("Codex");
     }
-    let clients: [(&str, &'static str, InstalledCheck); 5] = [
-        ("claude", "Claude Code", claude::claude_is_installed),
+    if claude::restore_claude_for_quit()? {
+        restored.push("Claude Code");
+    }
+    let clients: [(&str, &'static str, InstalledCheck); 4] = [
         (
             "claude-desktop",
             "Claude Desktop",
@@ -623,7 +625,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 json,
             } => {
                 if restore_clients {
-                    for client in restore_managed_clients()? {
+                    for client in tokio::task::spawn_blocking(restore_managed_clients)
+                        .await
+                        .context("join client restoration")??
+                    {
                         progress_step(&format!("Restored {client} configuration"));
                     }
                 }

@@ -224,68 +224,115 @@ fn read_backup(managed: &Value, settings_path: &Path) -> anyhow::Result<Settings
 }
 
 pub fn is_managed(settings_path: &Path) -> anyhow::Result<bool> {
-    Ok(managed_settings(settings_path)?.is_some())
+    Ok(managed_settings(settings_path, false)?.is_some())
 }
 
-pub(crate) fn uses_client_key(settings_path: &Path, key: &str) -> anyhow::Result<bool> {
-    Ok(managed_settings(settings_path)?.is_some_and(|settings| {
-        settings
-            .get("env")
-            .and_then(|env| env.get(AUTH_TOKEN))
-            .and_then(Value::as_str)
-            == Some(key)
-    }))
-}
-
-fn managed_settings(settings_path: &Path) -> anyhow::Result<Option<Value>> {
+fn managed_settings(settings_path: &Path, registered: bool) -> anyhow::Result<Option<Value>> {
     let raw = match std::fs::read(settings_path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if !String::from_utf8_lossy(&raw).contains(MANAGED_MARKER) {
+    // Registered settings must be readable even if damage removed the marker.
+    if !registered && !String::from_utf8_lossy(&raw).contains(MANAGED_MARKER) {
         return Ok(None);
     }
-    let settings: Value = serde_json::from_slice(&raw)?;
-    let object = settings
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Claude Code settings must be a JSON object"))?;
-    let managed = object
-        .get("codex_mixin_managed")
-        .and_then(|managed| managed.get("marker"))
+    let settings: Value = serde_json::from_slice(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid Claude Code settings {}: {error}",
+            settings_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        settings.is_object(),
+        "Claude Code settings must be a JSON object"
+    );
+    let managed = settings
+        .pointer("/codex_mixin_managed/marker")
         .and_then(Value::as_str)
         == Some(MANAGED_MARKER);
     Ok(managed.then_some(settings))
 }
 
+pub(crate) fn profile_key(
+    settings_path: &Path,
+    registered: bool,
+) -> anyhow::Result<Option<String>> {
+    let Some(settings) = managed_settings(settings_path, registered)? else {
+        return Ok(None);
+    };
+    let key = settings
+        .get("env")
+        .and_then(|env| env.get(AUTH_TOKEN))
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "managed Claude Code token is missing: {}",
+                settings_path.display()
+            )
+        })?;
+    Ok(Some(key.to_owned()))
+}
+
+pub(crate) struct PreparedRestore {
+    original: String,
+    restored: Vec<u8>,
+}
+
+impl PreparedRestore {
+    pub(crate) fn apply(self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::fs::read(path)? == self.original.as_bytes(),
+            "Claude Code settings changed during restore: {}",
+            path.display()
+        );
+        write_atomic_if_changed(path, &self.restored)?;
+        Ok(())
+    }
+}
+
 pub fn sync_client_key(settings_path: &Path, client_key: &str) -> anyhow::Result<()> {
-    let mut settings: Value = serde_json::from_slice(&std::fs::read(settings_path)?)?;
-    let object = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Claude Code settings must be a JSON object"))?;
-    anyhow::ensure!(
-        object
-            .get("codex_mixin_managed")
-            .and_then(|managed| managed.get("marker"))
-            .and_then(Value::as_str)
-            == Some(MANAGED_MARKER),
-        "Claude Code settings are not managed by codex-mixin"
-    );
-    object
+    sync_connection(settings_path, client_key, None).map(|_| ())
+}
+
+pub(crate) fn sync_connection(
+    settings_path: &Path,
+    client_key: &str,
+    base_url: Option<&str>,
+) -> anyhow::Result<bool> {
+    let mut settings = managed_settings(settings_path, true)?
+        .ok_or_else(|| anyhow::anyhow!("Claude Code settings are not managed by codex-mixin"))?;
+    if let Some(base_url) = base_url {
+        anyhow::ensure!(
+            settings["env"]["ANTHROPIC_BASE_URL"] == settings["codex_mixin_managed"]["base_url"],
+            "Claude Code gateway address was edited: {}",
+            settings_path.display()
+        );
+        settings["codex_mixin_managed"]["base_url"] = Value::String(base_url.to_owned());
+    }
+    let env = settings
         .get_mut("env")
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| anyhow::anyhow!("managed Claude Code env is missing"))?
-        .insert(AUTH_TOKEN.to_owned(), Value::String(client_key.to_owned()));
-    write_atomic_if_changed(settings_path, &serde_json::to_vec_pretty(&settings)?)?;
-    Ok(())
+        .ok_or_else(|| anyhow::anyhow!("managed Claude Code env is missing"))?;
+    if let Some(base_url) = base_url {
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            Value::String(base_url.to_owned()),
+        );
+    }
+    env.insert(AUTH_TOKEN.to_owned(), Value::String(client_key.to_owned()));
+    write_atomic_if_changed(settings_path, &serde_json::to_vec_pretty(&settings)?)
 }
 
 pub fn uninstall(settings_path: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        settings_path.exists(),
-        "Claude Code settings are not managed by codex-mixin: {}",
-        settings_path.display()
-    );
+    prepare_restore(settings_path, None)?.apply(settings_path)
+}
+
+pub(crate) fn prepare_restore(
+    settings_path: &Path,
+    expected_key: Option<&str>,
+) -> anyhow::Result<PreparedRestore> {
     let raw = std::fs::read_to_string(settings_path)?;
     let mut settings: Value = serde_json::from_str(&raw).map_err(|error| {
         anyhow::anyhow!(
@@ -293,55 +340,44 @@ pub fn uninstall(settings_path: &Path) -> anyhow::Result<()> {
             settings_path.display()
         )
     })?;
+    if let Some(key) = expected_key {
+        anyhow::ensure!(
+            settings["env"][AUTH_TOKEN].as_str() == Some(key)
+                && settings["env"]["ANTHROPIC_BASE_URL"]
+                    == settings["codex_mixin_managed"]["base_url"],
+            "Claude Code gateway settings changed: {}",
+            settings_path.display()
+        );
+        anyhow::ensure!(
+            settings.get("hooks").is_none_or(Value::is_object),
+            "invalid Claude Code hooks: {}",
+            settings_path.display()
+        );
+    }
     let object = settings.as_object_mut().ok_or_else(|| {
         anyhow::anyhow!(
             "Claude Code settings must be a JSON object: {}",
             settings_path.display()
         )
     })?;
-    let managed = object.remove("codex_mixin_managed");
-    anyhow::ensure!(
-        managed
-            .as_ref()
-            .and_then(|value| value.get("marker"))
-            .and_then(Value::as_str)
-            == Some(MANAGED_MARKER),
-        "Claude Code settings are not managed by codex-mixin: {}",
-        settings_path.display()
-    );
-    let managed = managed
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Claude Code managed settings are missing"))?;
-    let previous_env = managed
-        .get("previous_env")
-        .and_then(Value::as_object)
-        .cloned()
+    let managed = object
+        .remove("codex_mixin_managed")
+        .filter(|managed| managed.get("marker").and_then(Value::as_str) == Some(MANAGED_MARKER))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Claude Code managed settings have no previous env backup: {}",
+                "Claude Code settings are not managed by codex-mixin: {}",
                 settings_path.display()
             )
         })?;
-    let previous_model = managed
-        .get("previous_model")
-        .filter(|value| !value.is_null())
-        .cloned();
-    let manages_model_picker =
-        managed.get("model_picker_managed").and_then(Value::as_bool) == Some(true);
-    let previous_model_picker = managed
-        .get("previous_model_picker")
-        .filter(|value| !value.is_null())
-        .cloned();
-    let previous_model_overrides = match managed.get("previous_model_overrides") {
-        None => Map::new(),
-        Some(Value::Object(overrides)) => overrides.clone(),
-        Some(_) => anyhow::bail!(
-            "Claude Code managed previous model overrides must be an object: {}",
-            settings_path.display()
-        ),
-    };
-    let model_override_keys = managed_keys(managed, "model_override_keys", &[], settings_path)?;
-    let env_keys = managed_keys(managed, "env_keys", LEGACY_ENV_KEYS, settings_path)?;
+    let SettingsBackup {
+        previous_env,
+        previous_model,
+        managed_env_keys: env_keys,
+        previous_model_overrides,
+        managed_model_override_keys: model_override_keys,
+        previous_model_picker,
+        manages_model_picker,
+    } = read_backup(&managed, settings_path)?;
     if let Some(env_value) = object.get_mut("env") {
         let env = env_value.as_object_mut().ok_or_else(|| {
             anyhow::anyhow!(
@@ -401,8 +437,10 @@ pub fn uninstall(settings_path: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    write_atomic_if_changed(settings_path, &serde_json::to_vec_pretty(&settings)?)?;
-    Ok(())
+    Ok(PreparedRestore {
+        original: raw,
+        restored: serde_json::to_vec_pretty(&settings)?,
+    })
 }
 
 fn managed_keys(
