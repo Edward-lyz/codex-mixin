@@ -22,7 +22,10 @@
         "type": "string"
       },
       "limit": {
-        "type": "number"
+        "type": [
+          "null",
+          "number"
+        ]
       },
       "provider_display_name": {
         "type": "string"
@@ -34,7 +37,10 @@
         "type": "string"
       },
       "remaining": {
-        "type": "number"
+        "type": [
+          "null",
+          "number"
+        ]
       },
       "reset_at": {
         "type": [
@@ -61,10 +67,16 @@
         "type": "string"
       },
       "used": {
-        "type": "number"
+        "type": [
+          "null",
+          "number"
+        ]
       },
       "value": {
-        "type": "number"
+        "type": [
+          "null",
+          "number"
+        ]
       },
       "raw": {
         "type": "object",
