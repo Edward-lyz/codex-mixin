@@ -400,7 +400,30 @@ async fn native_messages_keeps_declared_tool_references_through_context_and_repl
         assert!(stream.contains("message_stop"), "{stream}");
         let captured = requests.lock().unwrap();
         let sent = captured.last().unwrap();
-        assert_eq!(sent["messages"][2], body["messages"][2]);
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages[2]["role"], "user");
+        let results = messages[2]["content"].as_array().unwrap();
+        for (index, call_id) in ["search-a", "search-b"].into_iter().enumerate() {
+            assert_eq!(results[index]["tool_use_id"], call_id);
+            assert_eq!(results[index], body["messages"][2]["content"][index]);
+        }
+        // The context note joins the last user turn. On replay, that is
+        // the follow-up question, not the historical tool results.
+        let state = if replay {
+            assert_eq!(results.len(), 2);
+            let follow_up = messages.last().unwrap();
+            assert_eq!(follow_up["role"], "user");
+            let parts = follow_up["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0]["text"], body["messages"][4]["content"]);
+            &parts[1]
+        } else {
+            assert_eq!(results.len(), 3);
+            &results[2]
+        };
+        assert_eq!(state["type"], "text");
+        let note = state["text"].as_str().unwrap();
+        assert!(note.starts_with("<context_state>\n") && note.ends_with("</context_state>"));
         assert_eq!(sent["tools"][1], body["tools"][1]);
         assert!(!sent.to_string().contains("__mixin_native_block"));
     }
