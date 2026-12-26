@@ -3661,14 +3661,15 @@ function agentRow(agent, templates) {
   const iconId = typeof agent.icon === "string" && /^[a-z0-9_-]{1,64}$/.test(agent.icon) ? agent.icon : agent.id;
   const icon = h("img", { class: `agent-icon ${templates.has(iconId) ? "is-template" : ""}`.trim(), src: `/agent-icons/${encodeURIComponent(iconId)}`, alt: "", width: "32", height: "32", loading: "lazy" });
   icon.addEventListener("error", () => icon.replaceWith(h("span", { class: "agent-icon agent-icon-fallback", "aria-hidden": "true", text: agent.name.slice(0, 1) })), { once: true });
-  const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
+  const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy || confirmingMode, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
   toggle.addEventListener("change", async () => {
     const connecting = toggle.checked;
-    toggle.checked = !connecting; // reflect real state until the CLI confirms
+    toggle.checked = status.on; // reflect real state until the CLI confirms
+    if (agent.id === "codex" && (agentView.confirmingCodexMode || !toggle.isConnected)) return;
     const params = { id: agent.id };
     if (connecting && agent.id === "codex") {
       params.mode = await chooseCodexMode();
-      if (!params.mode) return;
+      if (!params.mode || agentView.confirmingCodexMode) return;
     }
     if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
     else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: agentDisconnectConfirmation(agent) });
