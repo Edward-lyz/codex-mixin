@@ -191,6 +191,28 @@ async fn start_claude_gateway(root: &Path, profile: &Path) -> common::Gateway {
     gateway
 }
 
+async fn wait_for_claude_auth(base_url: &str, key: &str, expected: reqwest::StatusCode) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let endpoint = format!("{base_url}/v1/model-benchmarks");
+    // The running gateway reloads client credentials asynchronously.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if client
+                .get(&endpoint)
+                .bearer_auth(key)
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("gateway did not pick up the expected Claude access");
+}
+
 #[tokio::test]
 async fn claude_profiles_share_access_until_the_last_disconnect() {
     let directory = tempfile::tempdir().unwrap();
@@ -228,10 +250,7 @@ async fn claude_profiles_share_access_until_the_last_disconnect() {
     let personal_bytes = serde_json::to_vec(&active).unwrap();
     fs::write(&personal, &personal_bytes).unwrap();
     let key = active["env"]["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap();
-    let endpoint = format!(
-        "{}/v1/model-benchmarks",
-        active["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap()
-    );
+    let base_url = active["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
     for _ in 0..2 {
         assert_success(&claude_cli(&root, &profile, &connect_work).await);
         let settings: Value = serde_json::from_slice(&fs::read(&work).unwrap()).unwrap();
@@ -248,32 +267,12 @@ async fn claude_profiles_share_access_until_the_last_disconnect() {
     );
     let stored = load_stored_config_from_path(&config).unwrap().unwrap();
     assert!(stored.gateway_client_keys.claude.as_deref() == Some(key));
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let wait_for_auth = async |expected: reqwest::StatusCode| {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                // The gateway reloads credentials asynchronously after CLI changes.
-                if client
-                    .get(&endpoint)
-                    .bearer_auth(key)
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status() == expected)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("gateway did not pick up the expected Claude access");
-    };
-    wait_for_auth(reqwest::StatusCode::OK).await;
+    wait_for_claude_auth(base_url, key, reqwest::StatusCode::OK).await;
     assert_success(&claude_cli(&root, &profile, &["agent", "disconnect", "claude"]).await);
     let stored = load_stored_config_from_path(&config).unwrap().unwrap();
     assert!(stored.gateway_client_keys.claude.is_none());
     if cfg!(feature = "client-auth") {
-        wait_for_auth(reqwest::StatusCode::UNAUTHORIZED).await;
+        wait_for_claude_auth(base_url, key, reqwest::StatusCode::UNAUTHORIZED).await;
     }
 }
 
@@ -302,6 +301,84 @@ async fn claude_model_refresh_reissues_only_the_selected_profiles_key_after_impo
         .unwrap()
         .unwrap();
     assert!(stored.gateway_client_keys.claude.as_deref() == Some(key));
+}
+
+#[tokio::test]
+async fn a_second_gateway_cannot_claim_a_claude_profile_during_start_or_refresh() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let owner = first.path().canonicalize().unwrap();
+    let other = second.path().canonicalize().unwrap();
+    configure_claude_gateway(&owner);
+    configure_claude_gateway(&other);
+    let profile = owner.join("personal");
+    let path = profile.join("settings.json");
+    let _owner_gateway = start_claude_gateway(&owner, &owner.join("unused")).await;
+    assert_success(&claude_cli(&owner, &profile, &["connect", "claude"]).await);
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Background reporting sync runs even when catalog sync declines a
+    // foreign profile. The original installation's command must survive.
+    settings["hooks"] = json!({"Stop":[{"hooks":[
+        {"type":"command", "command":"'first-install' report-hook --event stop"},
+        {"type":"command", "command":"personal-hook"}
+    ]}]});
+    let before = serde_json::to_vec(&settings).unwrap();
+    fs::write(&path, &before).unwrap();
+    let _other_gateway = start_claude_gateway(&other, &profile).await;
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "startup changed another gateway's profile"
+    );
+    let refreshed = claude_cli(&other, &profile, &["refresh-codex-catalog"]).await;
+    assert!(!refreshed.status.success());
+    assert!(
+        String::from_utf8_lossy(&refreshed.stderr).contains("reconnect this profile explicitly")
+    );
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "refresh changed another gateway's profile"
+    );
+    let stored = load_stored_config_from_path(&other.join("config.json"))
+        .unwrap()
+        .unwrap();
+    assert!(stored.gateway_client_keys.claude.is_none());
+}
+
+#[tokio::test]
+async fn restoring_stop_refuses_to_strand_a_registered_claude_profile_without_its_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    configure_claude_gateway(&root);
+    let personal = root.join("personal");
+    let work = root.join("work");
+    let mut gateway = start_claude_gateway(&root, &root.join("unused")).await;
+    for profile in [&personal, &work] {
+        assert_success(&claude_cli(&root, profile, &["connect", "claude"]).await);
+    }
+    let personal_path = personal.join("settings.json");
+    let work_path = work.join("settings.json");
+    let before = fs::read(&personal_path).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&fs::read(&work_path).unwrap()).unwrap();
+    damaged
+        .as_object_mut()
+        .unwrap()
+        .remove("codex_mixin_managed");
+    let work_bytes = serde_json::to_vec(&damaged).unwrap();
+    fs::write(&work_path, &work_bytes).unwrap();
+    let stop = ["service", "stop", "--force", "--restore-clients"];
+    let blocked = claude_cli(&root, &personal, &stop).await;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("managed marker is missing"));
+    assert!(fs::read(&personal_path).unwrap() == before);
+    assert!(fs::read(&work_path).unwrap() == work_bytes);
+    assert!(gateway.0.try_wait().unwrap().is_none());
+    let key = damaged["env"]["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap();
+    let stored = load_stored_config_from_path(&root.join("config.json"))
+        .unwrap()
+        .unwrap();
+    assert!(stored.gateway_client_keys.claude.as_deref() == Some(key));
+    let url = damaged["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
+    wait_for_claude_auth(url, key, reqwest::StatusCode::OK).await;
 }
 
 #[tokio::test]

@@ -41,19 +41,12 @@ struct ReportingHookTarget {
     sync: fn() -> anyhow::Result<()>,
 }
 
-fn sync_claude_if_installed() -> anyhow::Result<()> {
-    if crate::cli::commands::connect::claude::claude_is_installed()? {
-        crate::cli::commands::connect::claude::sync_claude_hooks(None)?;
-    }
-    Ok(())
-}
-
 const REPORTING_HOOK_TARGETS: &[ReportingHookTarget] = &[
     ReportingHookTarget {
         sync: installation::sync_installation,
     },
     ReportingHookTarget {
-        sync: sync_claude_if_installed,
+        sync: crate::cli::commands::connect::claude::sync_installed_claude_hooks,
     },
     ReportingHookTarget {
         sync: crate::cli::commands::connect::opencode::sync_installed_opencode_reporting,

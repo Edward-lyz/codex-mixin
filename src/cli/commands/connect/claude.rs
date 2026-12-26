@@ -38,7 +38,7 @@ pub(in crate::cli) fn resolve_claude_settings_path(
 pub(in crate::cli) fn install_claude(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
     let settings_path = resolve_claude_settings_path(settings_path)?;
     render_claude(&settings_path, false)?;
-    sync_claude_hooks(Some(settings_path))
+    codex_mixin::application::client::sync_owned_claude_hooks(&settings_path, sync_claude_hooks)
 }
 
 pub(in crate::cli) fn sync_installed_claude_models() -> anyhow::Result<bool> {
@@ -218,18 +218,22 @@ pub(in crate::cli) fn sync_installed_claude_client_key() -> anyhow::Result<()> {
     codex_mixin::application::client::sync_claude_profile_key(&settings_path)
 }
 
-pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let settings_path = resolve_claude_settings_path(settings_path)?;
+pub(in crate::cli) fn sync_installed_claude_hooks() -> anyhow::Result<()> {
+    let settings_path = resolve_claude_settings_path(None)?;
+    codex_mixin::application::client::sync_owned_claude_hooks(&settings_path, sync_claude_hooks)
+}
+
+fn sync_claude_hooks(settings_path: &Path) -> anyhow::Result<()> {
     if !settings_path.try_exists()? {
         return Ok(());
     }
-    let mut settings: Value =
-        serde_json::from_slice(&fs::read(&settings_path)?).map_err(|error| {
-            anyhow::anyhow!(
-                "invalid Claude Code settings {}: {error}",
-                settings_path.display()
-            )
-        })?;
+    let raw = fs::read(settings_path)?;
+    let mut settings: Value = serde_json::from_slice(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid Claude Code settings {}: {error}",
+            settings_path.display()
+        )
+    })?;
     let enabled = settings
         .pointer("/codex_mixin_managed/marker")
         .and_then(Value::as_str)
@@ -244,6 +248,7 @@ pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyho
     if !enabled && !object.contains_key("hooks") {
         return Ok(());
     }
+    let mut removed = false;
     let hooks = object
         .entry("hooks")
         .or_insert_with(|| json!({}))
@@ -262,12 +267,14 @@ pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyho
         if let Some(groups) = hooks.get_mut(event_name).and_then(Value::as_array_mut) {
             for group in groups {
                 if let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                    let previous = commands.len();
                     commands.retain(|command| {
                         !command
                             .get("command")
                             .and_then(Value::as_str)
                             .is_some_and(|value| value.contains(MANAGED_CLAUDE_HOOK_MARKER))
                     });
+                    removed |= commands.len() != previous;
                 }
             }
         }
@@ -291,15 +298,19 @@ pub(in crate::cli) fn sync_claude_hooks(settings_path: Option<PathBuf>) -> anyho
                 }));
         }
     }
-    write_atomic_if_changed(&settings_path, &serde_json::to_vec_pretty(&settings)?)?;
+    if enabled || removed {
+        write_atomic_if_changed(settings_path, &serde_json::to_vec_pretty(&settings)?)?;
+    }
     Ok(())
 }
 
 pub(in crate::cli) fn uninstall_claude(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
     let settings_path = resolve_claude_settings_path(settings_path)?;
-    codex_mixin::application::client::restore_claude_profiles(&settings_path, false, |path| {
-        sync_claude_hooks(Some(path.to_owned()))
-    })?;
+    codex_mixin::application::client::restore_claude_profiles(
+        &settings_path,
+        false,
+        sync_claude_hooks,
+    )?;
     println!("claude code settings restored: {}", settings_path.display());
     println!("managed Claude Code settings restored; restart Claude Code to apply");
     Ok(())
@@ -307,14 +318,9 @@ pub(in crate::cli) fn uninstall_claude(settings_path: Option<PathBuf>) -> anyhow
 
 pub(in crate::cli) fn restore_claude_for_quit() -> anyhow::Result<bool> {
     let settings = resolve_claude_settings_path(None)?;
-    codex_mixin::application::client::restore_claude_profiles(&settings, true, |path| {
-        sync_claude_hooks(Some(path.to_owned()))
-    })
+    codex_mixin::application::client::restore_claude_profiles(&settings, true, sync_claude_hooks)
 }
 
-pub(in crate::cli) fn claude_is_installed() -> anyhow::Result<bool> {
-    codex_mixin::clients::claude::is_managed(&resolve_claude_settings_path(None)?)
-}
 pub(in crate::cli) fn claude_status(settings_path: Option<PathBuf>) -> anyhow::Result<()> {
     let settings_path = resolve_claude_settings_path(settings_path)?;
     if !settings_path.exists() {

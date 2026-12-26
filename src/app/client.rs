@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use crate::app::error::OperationError;
-use crate::clients::claude;
+use crate::clients::claude::{self, ProfileAccess};
 use crate::config::{
     ensure_gateway_client_key, ensure_gateway_client_key_at_path, gateway_client_key_exists,
     gateway_client_key_exists_at_path, revoke_gateway_client_key_at_path, stored_config_path,
@@ -45,8 +45,9 @@ impl ClaudeProfiles {
             .read(true)
             .write(true)
             .open(index.with_extension("lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .context("another Claude profile update is running")?;
+        // Startup refreshes catalogs in the background, so a CLI request
+        // may arrive while that process is still checking the same files.
+        crate::platform::lock_exclusive(&lock).context("lock Claude profile index")?;
         let key = crate::config::load_stored_config_read_only()?
             .and_then(|config| config.gateway_client_keys.claude);
         let mut paths = BTreeMap::new();
@@ -74,7 +75,9 @@ impl ClaudeProfiles {
         } else if let Some(key) = &key {
             // A default profile may predate profile tracking.
             let default = crate::platform::home_dir_required()?.join(".claude/settings.json");
-            if claude::profile_key(&default, false)?.as_deref() == Some(key.as_str()) {
+            if let ProfileAccess::Managed(token) = claude::profile_access(&default, false)?
+                && token == *key
+            {
                 paths.insert(default, claude_key_fingerprint(key));
             }
         }
@@ -95,21 +98,35 @@ impl ClaudeProfiles {
                 .is_some_and(|saved| *saved == claude_key_fingerprint(token))
     }
 
-    fn should_sync(&self, settings: &Path) -> anyhow::Result<bool> {
-        let registered = self.paths.contains_key(settings);
-        if !registered && self.key.is_none() {
-            // Older integrations can have just the marker at first startup.
-            return claude::is_managed(settings);
+    fn access(&self, settings: &Path) -> anyhow::Result<ProfileAccess> {
+        let access = claude::profile_access(settings, self.paths.contains_key(settings))?;
+        if let ProfileAccess::MissingMarker(token) = &access
+            && self.owns(settings, token)
+        {
+            anyhow::bail!(
+                "Claude Code still uses this gateway but its managed marker is missing; restore the settings backup: {}",
+                settings.display()
+            );
         }
-        let Some(token) = claude::profile_key(settings, registered)? else {
-            return Ok(false);
-        };
-        anyhow::ensure!(
-            self.owns(settings, &token),
-            "Claude Code credential changed; reconnect this profile explicitly: {}",
-            settings.display()
-        );
-        Ok(true)
+        Ok(access)
+    }
+
+    fn should_sync(&self, settings: &Path) -> anyhow::Result<bool> {
+        match self.access(settings)? {
+            ProfileAccess::Unmanaged | ProfileAccess::MissingMarker(_) => Ok(false),
+            // Only a tokenless legacy profile can be initialized without
+            // an existing key or local registration.
+            ProfileAccess::MarkerOnly
+                if self.key.is_none() && !self.paths.contains_key(settings) =>
+            {
+                Ok(true)
+            }
+            ProfileAccess::Managed(token) if self.owns(settings, &token) => Ok(true),
+            _ => anyhow::bail!(
+                "cannot verify Claude Code credential ownership; reconnect this profile explicitly with 'codex-mixin connect claude': {}",
+                settings.display()
+            ),
+        }
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -184,6 +201,24 @@ pub fn sync_claude_profile_key(settings: &Path) -> anyhow::Result<()> {
     .map(|_| ())
 }
 
+/// Reporting hooks run independently of model and key sync. Never let a
+/// background refresh edit another gateway's settings after sync declined it.
+pub fn sync_owned_claude_hooks(
+    settings: &Path,
+    sync: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if !settings.try_exists()? {
+        return Ok(());
+    }
+    let profiles = ClaudeProfiles::open()?;
+    if let ProfileAccess::Managed(token) = profiles.access(settings)?
+        && profiles.owns(settings, &token)
+    {
+        sync(settings)?;
+    }
+    Ok(())
+}
+
 /// Explicit disconnect restores only the selected file. Restoring quit checks
 /// all known profiles before it touches any of them or allows the service to stop.
 pub fn restore_claude_profiles(
@@ -202,10 +237,15 @@ pub fn restore_claude_profiles(
     let mut restore = BTreeMap::new();
     let mut key_in_use = false;
     for path in candidates {
-        let registered = profiles.paths.contains_key(&path);
-        let Some(token) = claude::profile_key(&path, registered)? else {
-            profiles.paths.remove(&path);
-            continue;
+        let token = match profiles.access(&path)? {
+            ProfileAccess::Managed(token) => token,
+            ProfileAccess::MarkerOnly => {
+                anyhow::bail!("managed Claude Code token is missing: {}", path.display())
+            }
+            ProfileAccess::Unmanaged | ProfileAccess::MissingMarker(_) => {
+                profiles.paths.remove(&path);
+                continue;
+            }
         };
         if !profiles.owns(&path, &token) {
             anyhow::ensure!(

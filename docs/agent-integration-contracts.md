@@ -23,7 +23,9 @@ Mixin uses `settings.json` in that directory. Use an absolute path for `CLAUDE_C
 
 You can connect personal and work profiles to the same Mixin gateway. Disconnecting one profile restores its settings and keeps the shared Claude key active for the other connected profiles. Disconnecting the last profile revokes the key. Mixin keeps the settings paths and key fingerprints in an owner-only file beside its configuration. This local record survives a portable backup import. Starting the gateway or refreshing the catalog repairs the selected managed profile if the backup predates its key.
 
-`codex-mixin service stop --restore-clients` checks all registered Claude profiles and restores those belonging to this gateway, including profiles outside the current shell's directory. If a registered profile cannot be read or restored, Mixin reports the error and leaves the gateway running. Repair the affected file and retry the command.
+A second Mixin installation cannot take over a profile with an existing token during startup, catalog refresh or reporting hook sync. To move a profile intentionally, select it with `CLAUDE_CONFIG_DIR` and run `codex-mixin connect claude` from the new installation.
+
+`codex-mixin service stop --restore-clients` checks all registered Claude profiles and restores those belonging to this gateway, including profiles outside the current shell's directory. If a registered profile cannot be read or restored, or it still uses the gateway key after losing its managed marker, Mixin reports the error and leaves the gateway running. Repair the affected file and retry the command.
 
 ## Native application discovery
 
