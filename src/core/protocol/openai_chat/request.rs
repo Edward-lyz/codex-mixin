@@ -36,9 +36,10 @@ pub(crate) fn responses_to_openai_chat(
         Some(Value::String(text)) => messages.push(json!({"role":"user","content":text})),
         Some(Value::Array(items)) => {
             let replay_model = body.get("model").and_then(Value::as_str);
-            // A decoded checkpoint also becomes a system message, but it
-            // separates histories and must never move through a tool batch.
-            for segment in items.split_inclusive(|item| item["type"] == "compaction") {
+            // Preserve raw turn boundaries even if a model step (for example
+            // opaque reasoning) emits no Chat message. A leading reasoning
+            // item can still share the next assistant's tool calls.
+            for segment in items.chunk_by(|_, next| continues_tool_exchange(next)) {
                 let start = messages.len();
                 for item in segment {
                     append_input_item(item, &mut messages, replay_model, compaction_secret)?;
@@ -162,6 +163,25 @@ pub(crate) fn responses_to_openai_chat(
         request,
         tool_names,
     })
+}
+
+// Only client tool calls, their results and developer/system notices can
+// continue an exchange. Treat other items as boundaries before conversion.
+fn continues_tool_exchange(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some(
+            "function_call"
+            | "custom_tool_call"
+            | "function_call_output"
+            | "custom_tool_call_output",
+        ) => true,
+        Some("tool_search_call" | "tool_search_output") => item["execution"] == "client",
+        Some("message") | None => {
+            item.get("content").is_some()
+                && matches!(item["role"].as_str(), Some("developer" | "system"))
+        }
+        _ => false,
+    }
 }
 
 // Codex can put a developer resize notice between two tool results. Chat

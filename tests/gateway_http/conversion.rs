@@ -240,6 +240,7 @@ async fn chat_keeps_parallel_results_together_across_resize_notices_and_replay()
         "model":"gpt-5.6-sol-custom","stream":true,
         "input":[
             {"role":"user","content":"compare"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"compare both"}]},
             {"type":"function_call","call_id":"notes","name":"read_file","arguments":"{}"},
             {"type":"function_call","call_id":"img","name":"view_image","arguments":"{}"},
             {"type":"function_call_output","call_id":"img","output":[
@@ -276,6 +277,7 @@ async fn chat_keeps_parallel_results_together_across_resize_notices_and_replay()
         let sent = requests.lock().unwrap();
         let messages = sent.last().unwrap()["messages"].as_array().unwrap();
         assert_eq!(messages[0]["content"], "compare");
+        assert_eq!(messages[1]["reasoning_content"], "compare both");
         assert_eq!(messages[1]["tool_calls"][0]["id"], "notes");
         assert_eq!(messages[1]["tool_calls"][1]["id"], "img");
         assert_eq!(messages[2]["role"], "tool");
@@ -317,13 +319,25 @@ async fn chat_keeps_notices_in_place_for_incomplete_or_mismatched_tool_results()
         ("b", Some(json!({"role":"assistant","content":"new reply"}))),
         (
             "b",
+            Some(json!({"type":"reasoning","id":"rs_1","summary":[]})),
+        ),
+        (
+            "b",
+            Some(json!({"type":"web_search_call","id":"ws_1","status":"completed"})),
+        ),
+        (
+            "b",
+            Some(json!({"type":"tool_search_output","execution":"server","tools":[]})),
+        ),
+        (
+            "b",
             Some(json!({"type":"compaction","encrypted_content":"opaque"})),
         ),
     ] {
         let mut input = vec![
             json!({"type":"function_call","call_id":"a","name":"read","arguments":"{}"}),
             json!({"type":"function_call","call_id":"b","name":"read","arguments":"{}"}),
-            json!({"role":"system","content":"keep here"}),
+            json!({"role":"developer","content":"keep here"}),
             json!({"type":"function_call_output","call_id":"a","output":"first"}),
         ];
         if let Some(boundary) = boundary {
