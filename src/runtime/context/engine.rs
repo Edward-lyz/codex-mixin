@@ -194,18 +194,24 @@ impl ContextEngine {
             return Ok(base.to_owned());
         };
         // Checkpoints are authenticated and expanded after session selection.
-        if items.is_empty() || items.iter().any(checkpoint::is_checkpoint_item) {
+        if items.iter().any(checkpoint::is_checkpoint_item) {
             return Ok(base.to_owned());
         }
         let persona = persona_fingerprint(instructions);
-        // A chained array can contain only the new turn. Comparing that delta
-        // with the opening would invent a fork after restart or an instruction
-        // change. Only reuse an owner within this client and thread.
+        // Both strings and arrays can carry just the new turn. Resolve the
+        // owner before treating a missing array as an empty conversation.
         if let Some(previous) = previous_response_id
             && let Some(owner) = self.lock()?.response_owner(previous)?
-            && (owner == base || owner == forked_session(base, &persona))
         {
-            return Ok(owner);
+            if owner == base || owner == forked_session(base, &persona) {
+                return Ok(owner);
+            }
+            // Let begin_chained_turn reject a foreign owner without changing
+            // the persona anchor for this thread.
+            return Ok(base.to_owned());
+        }
+        if items.is_empty() {
+            return Ok(base.to_owned());
         }
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
@@ -621,8 +627,9 @@ impl ContextEngine {
         incoming: &[Value],
     ) -> Result<Vec<Value>> {
         let store = self.lock()?;
+        let owner = store.response_owner(response_id)?;
         let Some(recorded) = store.response_output(session, response_id)? else {
-            if let Some(owner) = store.response_owner(response_id)? {
+            if let Some(owner) = owner {
                 bail!(
                     "response id {response_id} belongs to context session {}",
                     crate::context::types::session_display_name(&owner)
