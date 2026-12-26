@@ -291,98 +291,94 @@ fn try_normalize_provider_images_inline(
     Some(stats)
 }
 
-fn collect_anthropic_cached_hits(
-    value: &Value,
-    profile: ImageCompressionProfile,
-    hits: &mut Vec<Option<String>>,
-) -> bool {
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .all(|item| collect_anthropic_cached_hits(item, profile, hits)),
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get("source").and_then(Value::as_object)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-            {
-                let Some(media_type) = source.get("media_type").and_then(Value::as_str) else {
-                    return true;
-                };
-                let Some(data) = source.get("data").and_then(Value::as_str) else {
-                    return true;
-                };
-                let Some(cached) = lookup_cached_image(media_type, data, profile) else {
-                    return false;
-                };
-                hits.push(cached);
-                return true;
+// Only protocol content blocks hold attachments. In particular, an image-shaped
+// object in a tool's input or schema belongs to the caller and must stay exact.
+fn anthropic_image_sources(body: &mut Value) -> Vec<&mut Value> {
+    let mut sources = Vec::new();
+    for (key, field) in body.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "system" => collect_anthropic_images(field, &mut sources),
+            "messages" => {
+                for message in field.as_array_mut().into_iter().flatten() {
+                    if let Some(content) = message.get_mut("content") {
+                        collect_anthropic_images(content, &mut sources);
+                    }
+                }
             }
-            object
-                .values()
-                .all(|nested| collect_anthropic_cached_hits(nested, profile, hits))
+            _ => {}
         }
-        _ => true,
+    }
+    sources
+}
+
+fn collect_anthropic_images<'a>(content: &'a mut Value, sources: &mut Vec<&'a mut Value>) {
+    for block in content.as_array_mut().into_iter().flatten() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                if let Some(source) = block.get_mut("source")
+                    && source.get("type").and_then(Value::as_str) == Some("base64")
+                {
+                    sources.push(source);
+                }
+            }
+            Some("tool_result" | "mcp_tool_result" | "search_result") => {
+                if let Some(nested) = block.get_mut("content") {
+                    collect_anthropic_images(nested, sources);
+                }
+            }
+            Some("document") => {
+                if let Some(source) = block.get_mut("source")
+                    && source.get("type").and_then(Value::as_str) == Some("content")
+                    && let Some(nested) = source.get_mut("content")
+                {
+                    collect_anthropic_images(nested, sources);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
-fn apply_anthropic_cached_hits(
-    value: &mut Value,
-    hits: &mut std::vec::IntoIter<Option<String>>,
+fn anthropic_image_parts(source: &Value) -> Option<(&str, &str)> {
+    Some((
+        source.get("media_type")?.as_str()?,
+        source.get("data")?.as_str()?,
+    ))
+}
+
+fn replace_anthropic_image(
+    source: &mut Value,
+    normalized: &str,
     stats: &mut ImageNormalizationStats,
 ) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                apply_anthropic_cached_hits(item, hits, stats);
-            }
-        }
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-            {
-                let has_media_and_data = source.get("media_type").and_then(Value::as_str).is_some()
-                    && source.get("data").and_then(Value::as_str).is_some();
-                if has_media_and_data
-                    && let Some(Some(normalized)) = hits.next()
-                    && let Some((normalized_media_type, normalized_data)) =
-                        data_image_url_parts(&normalized)
-                {
-                    let original_len = source
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .map_or(0, str::len);
-                    stats.normalized_images += 1;
-                    stats.saved_bytes += original_len.saturating_sub(normalized_data.len());
-                    source.insert(
-                        "media_type".to_owned(),
-                        Value::String(normalized_media_type.to_owned()),
-                    );
-                    source.insert("data".to_owned(), Value::String(normalized_data.to_owned()));
-                }
-                return;
-            }
-            for nested in object.values_mut() {
-                apply_anthropic_cached_hits(nested, hits, stats);
-            }
-        }
-        _ => {}
-    }
+    let Some((media_type, data)) = data_image_url_parts(normalized) else {
+        return;
+    };
+    let original_len = source["data"].as_str().map_or(0, str::len);
+    stats.normalized_images += 1;
+    stats.saved_bytes += original_len.saturating_sub(data.len());
+    source["media_type"] = Value::String(media_type.to_owned());
+    source["data"] = Value::String(data.to_owned());
 }
 
-/// Attempts cache-only inline Anthropic image normalization without decoding
-/// on the async worker. Returns `None` if any image misses the cache.
+/// Stage hits until every attachment is cached. A miss sends the original
+/// request to the blocking pool, so no image gets recompressed twice.
 fn try_normalize_anthropic_images_inline(
-    value: &mut Value,
+    body: &mut Value,
     profile: ImageCompressionProfile,
 ) -> Option<ImageNormalizationStats> {
-    let mut hits = Vec::new();
-    if !collect_anthropic_cached_hits(value, profile, &mut hits) {
-        return None;
+    let mut replacements = Vec::new();
+    for source in anthropic_image_sources(body) {
+        let Some((media_type, data)) = anthropic_image_parts(source) else {
+            continue;
+        };
+        if let Some(normalized) = lookup_cached_image(media_type, data, profile)? {
+            replacements.push((source, normalized));
+        }
     }
     let mut stats = ImageNormalizationStats::default();
-    if hits.iter().any(Option::is_some) {
-        apply_anthropic_cached_hits(value, &mut hits.into_iter(), &mut stats);
+    for (source, normalized) in replacements {
+        replace_anthropic_image(source, &normalized, &mut stats);
     }
     Some(stats)
 }
@@ -762,54 +758,22 @@ fn normalize_image_part(
 }
 
 fn normalize_anthropic_images(
-    value: &mut Value,
+    body: &mut Value,
     profile: ImageCompressionProfile,
     stats: &mut ImageNormalizationStats,
 ) -> Result<(), GatewayError> {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                normalize_anthropic_images(item, profile, stats)?;
-            }
+    for source in anthropic_image_sources(body) {
+        let Some((media_type, data)) = anthropic_image_parts(source) else {
+            continue;
+        };
+        if let Some(normalized) = normalize_cached_data_image(
+            media_type,
+            data,
+            profile,
+            "Anthropic image is not valid base64; forwarding it unchanged",
+        )? {
+            replace_anthropic_image(source, &normalized, stats);
         }
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-            {
-                let media_type = source
-                    .get("media_type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let data = source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if let (Some(media_type), Some(data)) = (media_type, data)
-                    && let Some(normalized) = normalize_cached_data_image(
-                        &media_type,
-                        &data,
-                        profile,
-                        "Anthropic image is not valid base64; forwarding it unchanged",
-                    )?
-                    && let Some((normalized_media_type, normalized_data)) =
-                        data_image_url_parts(&normalized)
-                {
-                    stats.normalized_images += 1;
-                    stats.saved_bytes += data.len().saturating_sub(normalized_data.len());
-                    source.insert(
-                        "media_type".to_owned(),
-                        Value::String(normalized_media_type.to_owned()),
-                    );
-                    source.insert("data".to_owned(), Value::String(normalized_data.to_owned()));
-                }
-                return Ok(());
-            }
-            for nested in object.values_mut() {
-                normalize_anthropic_images(nested, profile, stats)?;
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
