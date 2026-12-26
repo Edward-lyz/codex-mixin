@@ -455,10 +455,15 @@ fn active_responses_upstream(delayed_headers: bool) -> Router {
     }))
 }
 
-fn collected_requests() -> [(&'static str, Value, &'static str); 3] {
+fn collected_requests() -> [(&'static str, Value, &'static str); 4] {
     let model = "DeepSeek-V4-Flash-custom";
     let messages = json!([{"role":"user","content":"hello"}]);
     [
+        (
+            "/v1/responses",
+            json!({"model":model,"input":"hello","stream":false}),
+            "/output/0/content/0/text",
+        ),
         (
             "/v1/chat/completions",
             json!({"model":model,"messages":messages,"stream":false}),
@@ -548,13 +553,6 @@ async fn responses_timeout_keeps_collected_adapters_on_the_total_deadline() {
             );
         }
     });
-    // Unlike the adapters, direct custom Responses still requires stream=true.
-    let direct = async {
-        let mut request = responses_request();
-        request["stream"] = json!(false);
-        let response = send_timeout_request(&client, &gateway, "/v1/responses", request).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    };
     // A simultaneous WebSocket turn uses the same provider and no explicit
     // stream field; the client's delivery mode must stay request-local.
     let ws = async {
@@ -581,7 +579,32 @@ async fn responses_timeout_keeps_collected_adapters_on_the_total_deadline() {
             "{frames:?}"
         );
     };
-    tokio::join!(join_all(checks), ws, direct);
+    tokio::join!(join_all(checks), ws);
+}
+
+#[tokio::test]
+async fn responses_defaults_to_json_with_mapped_output_and_usage() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(upstream).await;
+    let model = "DeepSeek-V4-Flash-custom";
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":model,"input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["model"], model);
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hello codex");
+    assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["stream"], true);
 }
 
 #[tokio::test]
@@ -707,17 +730,77 @@ async fn responses_timeout_stops_at_the_terminal_event_without_waiting_for_eof()
 }
 
 #[tokio::test]
+async fn responses_json_rejects_invalid_completion_objects() {
+    let client = reqwest::Client::new();
+    for data in [r#"{"response":null}"#, r#"{"response":"private"}"#, "{"] {
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("event: response.completed\ndata: {data}\n\n"),
+                )
+            }),
+        );
+        let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+        let mut body = responses_request();
+        body["stream"] = json!(false);
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{data}");
+        let body: Value = response.json().await.unwrap();
+        assert!(body["error"]["message"].is_string());
+        assert!(!body.to_string().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn responses_json_hides_other_protocol_urls_when_headers_time_out() {
+    let client = reqwest::Client::new();
+    for (protocol, api_path) in [
+        (ProviderProtocol::OpenAiChat, "/v1/chat/completions"),
+        (ProviderProtocol::AnthropicMessages, "/v1/messages"),
+    ] {
+        let upstream = Router::new().route(
+            api_path,
+            post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await }),
+        );
+        let mut config = timeout_config(upstream, false).await;
+        config.providers[0].protocol = protocol;
+        config.providers[0].api_path = api_path.to_owned();
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body["stream"] = json!(false);
+        let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let message = response.text().await.unwrap();
+        assert!(
+            !message.contains("127.0.0.1") && !message.contains(api_path),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn responses_timeout_still_bounds_waiting_for_headers() {
-    let upstream = Router::new().route(
-        "/v1/responses",
-        post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await }),
-    );
-    let gateway = spawn_gateway_with_config(timeout_config(upstream, false).await).await;
+    // Exercise both JSON transports, including the one that releases its body.
+    let slow = post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await });
+    let upstream = Router::new()
+        .route("/v1/responses", slow.clone())
+        .route("/v1/images/generations", slow);
+    let mut config = timeout_config(upstream, false).await;
+    config.providers[0].auxiliary_model_upstream = true;
+    let gateway = spawn_gateway_with_config(config).await;
     let client = reqwest::Client::new();
     let checks = collected_requests()
         .into_iter()
         .map(|(path, body, _)| (path, body))
-        .chain([("/v1/responses", responses_request())])
+        .chain([
+            ("/v1/responses", responses_request()),
+            (
+                "/v1/images/generations",
+                json!({"model":"gpt-image-2","prompt":"square"}),
+            ),
+        ])
         .map(|(path, body)| {
             let send = send_timeout_request(&client, &gateway, path, body);
             async move {
@@ -725,7 +808,7 @@ async fn responses_timeout_still_bounds_waiting_for_headers() {
                 assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
                 let message = response.text().await.unwrap();
                 assert!(
-                    !message.contains("127.0.0.1") && !message.contains("/v1/responses"),
+                    !message.contains("127.0.0.1") && !message.contains("/v1/"),
                     "{path}: {message}"
                 );
             }

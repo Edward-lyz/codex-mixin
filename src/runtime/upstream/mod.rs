@@ -354,10 +354,7 @@ impl UpstreamAccess {
         if !custom_sse {
             return sent;
         }
-        let (mut response, body) = sent.map_err(|error| match error {
-            GatewayError::Http(error) => GatewayError::Http(error.without_url()),
-            other => other,
-        })?;
+        let (mut response, body) = sent?;
         if response.status().is_success() {
             let timeout = if idle_client.is_some() {
                 CustomResponsesTimeout::ReadIdle(self.config.request_timeout)

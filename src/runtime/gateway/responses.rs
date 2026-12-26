@@ -414,7 +414,11 @@ pub(crate) async fn collect_response_stream(
             let mut payload: Value = match serde_json::from_str(&event.data) {
                 Ok(payload) => payload,
                 Err(_) if generic_event => continue,
-                Err(error) => return Err(error.into()),
+                Err(_) => {
+                    return Err(GatewayError::Upstream(
+                        "invalid upstream response event".to_owned(),
+                    ));
+                }
             };
             let kind = payload
                 .get("type")
@@ -466,6 +470,11 @@ pub(crate) async fn collect_response_stream(
     let mut response = completed.ok_or_else(|| {
         GatewayError::Upstream("upstream ended without response.completed".to_owned())
     })?;
+    if !response.is_object() {
+        return Err(GatewayError::Upstream(
+            "invalid upstream response object".to_owned(),
+        ));
+    }
     observed_output.fill(&mut response)?;
     Ok(CollectedResponse { response })
 }
