@@ -6,7 +6,7 @@
 //! the file its source names, so a vanished main credential can never silently
 //! fall back to an external Codex login (or the other way around).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,43 +92,42 @@ impl ProviderOAuthBinding {
     /// to another source. Control-plane use only: the inference path reads
     /// headers through the 30-second auth cache.
     pub fn state(&self, provider_id: &str) -> OAuthBindingState {
-        let path = self.path(provider_id);
-        let Some(expected) = self.account_id.as_deref() else {
-            // A workspace login can legitimately name no ChatGPT account. It is
-            // ready only while the credential still names none; a login that
-            // now names an account may belong to someone else.
-            return match (
-                super::auth::official::available_at(&path),
-                super::auth::official::account_id_at(&path),
-            ) {
-                (Ok(true), Ok(None)) => OAuthBindingState::Ready { account_id: None },
-                (Ok(true), Ok(Some(_))) => {
-                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::AccountUnverified { path })
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::Unreadable {
-                        path,
-                        message: format!("{error:#}"),
-                    })
-                }
-                (Ok(false), _) => {
-                    OAuthBindingState::ReauthRequired(OAuthBindingIssue::CredentialMissing { path })
-                }
-            };
-        };
-        match super::auth::official::account_id_at(&path) {
-            Ok(Some(found)) if found == expected => OAuthBindingState::Ready {
-                account_id: Some(found),
-            },
-            Ok(found) => OAuthBindingState::ReauthRequired(OAuthBindingIssue::AccountChanged {
-                expected: expected.to_owned(),
-                found,
-            }),
-            Err(error) => OAuthBindingState::ReauthRequired(OAuthBindingIssue::Unreadable {
-                path,
+        self.state_at(&self.path(provider_id))
+    }
+
+    /// The gateway pins a path at startup. Do not resolve it again from HOME.
+    pub(crate) fn state_at(&self, path: &Path) -> OAuthBindingState {
+        let issue = match super::auth::official::binding_login_at(path) {
+            Err(error) => OAuthBindingIssue::Unreadable {
+                path: path.to_owned(),
                 message: format!("{error:#}"),
-            }),
-        }
+            },
+            Ok(None) => OAuthBindingIssue::CredentialMissing {
+                path: path.to_owned(),
+            },
+            // A workspace without an ID must stay anonymous. A switched-away
+            // account must not inherit the new account's expiry or recovery.
+            Ok(Some(login)) if login.account_id != self.account_id => match &self.account_id {
+                Some(expected) => OAuthBindingIssue::AccountChanged {
+                    expected: expected.clone(),
+                    found: login.account_id,
+                },
+                None => OAuthBindingIssue::AccountUnverified {
+                    path: path.to_owned(),
+                },
+            },
+            Ok(Some(login))
+                if login.expired && (self.source.is_external() || !login.has_refresh_token) =>
+            {
+                OAuthBindingIssue::AccessTokenExpired
+            }
+            Ok(Some(login)) => {
+                return OAuthBindingState::Ready {
+                    account_id: login.account_id,
+                };
+            }
+        };
+        OAuthBindingState::ReauthRequired(issue)
     }
 }
 
@@ -150,9 +149,11 @@ impl OAuthBindingState {
 pub enum OAuthBindingIssue {
     /// The source holds no login at all (signed out, or never signed in).
     CredentialMissing { path: PathBuf },
+    /// The access token is past its expiry and Mixin cannot renew this login.
+    AccessTokenExpired,
     /// The file exists but cannot be parsed.
     Unreadable { path: PathBuf, message: String },
-    /// The login does not name an account, so it cannot match the binding.
+    /// A previously account-less login now names an unverified account.
     AccountUnverified { path: PathBuf },
     /// The source now holds a different account than the instance is bound to.
     AccountChanged {
@@ -165,6 +166,7 @@ impl OAuthBindingIssue {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::CredentialMissing { .. } => "credential_missing",
+            Self::AccessTokenExpired => "access_token_expired",
             Self::Unreadable { .. } => "unreadable",
             Self::AccountUnverified { .. } => "account_unverified",
             Self::AccountChanged { .. } => "account_changed",

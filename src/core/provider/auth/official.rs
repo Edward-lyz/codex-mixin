@@ -66,6 +66,35 @@ pub fn account_id(path: &Path) -> anyhow::Result<Option<String>> {
     account_id_at(&effective_path(path))
 }
 
+fn access_token(document: &Value) -> Option<&str> {
+    document
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+}
+
+/// A single read keeps a concurrent Codex switch from mixing the previous
+/// login's identity with the new login's token availability.
+pub(in super::super) struct BindingLogin {
+    pub(in super::super) account_id: Option<String>,
+    pub(in super::super) expired: bool,
+    pub(in super::super) has_refresh_token: bool,
+}
+
+pub(in super::super) fn binding_login_at(path: &Path) -> anyhow::Result<Option<BindingLogin>> {
+    let Some(document) = read_document(path)? else {
+        return Ok(None);
+    };
+    if access_token(&document).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(BindingLogin {
+        account_id: document_account(&document),
+        expired: expires_within(&document, 0),
+        has_refresh_token: refresh_token(&document).is_some(),
+    }))
+}
+
 /// Non-secret metadata observed from a local ChatGPT OAuth credential file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OfficialLoginMetadata {
@@ -81,11 +110,7 @@ pub(crate) fn login_fingerprint_at(path: &Path) -> anyhow::Result<Option<String>
     let Some(document) = read_document(path)? else {
         return Ok(None);
     };
-    let Some(access_token) = document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-    else {
+    let Some(access_token) = access_token(&document) else {
         return Ok(None);
     };
     let account_id = document_account(&document).unwrap_or_default();
@@ -109,11 +134,7 @@ pub(crate) fn login_metadata_at(path: &Path) -> anyhow::Result<Option<OfficialLo
     let Some(document) = read_document(path)? else {
         return Ok(None);
     };
-    let has_token = document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.is_empty());
-    if !has_token {
+    if access_token(&document).is_none() {
         return Ok(None);
     }
     let account_id = document_account(&document);
@@ -150,18 +171,11 @@ pub fn available_at(path: &Path) -> anyhow::Result<bool> {
     let Some(document) = read_document(path)? else {
         return Ok(false);
     };
-    Ok(document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.is_empty()))
+    Ok(access_token(&document).is_some())
 }
 
 fn auth_pair(document: &Value) -> anyhow::Result<OfficialAuthHeaders> {
-    let token = document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("official OAuth access_token is missing")?;
+    let token = access_token(document).context("official OAuth access_token is missing")?;
     let account = document_account(document)
         .as_deref()
         .map(HeaderValue::from_str)
@@ -366,9 +380,7 @@ pub(crate) async fn headers_for_account(
 }
 
 fn expires_within(document: &Value, seconds: i64) -> bool {
-    document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
+    access_token(document)
         .and_then(super::oauth::decode_jwt_payload)
         .and_then(|claims| claims["exp"].as_i64())
         .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + seconds)
@@ -429,7 +441,7 @@ fn refresh_token(document: &Value) -> Option<&str> {
     document
         .pointer("/tokens/refresh_token")
         .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
+        .filter(|token| !token.trim().is_empty())
 }
 
 async fn refresh_owned(

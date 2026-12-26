@@ -7,8 +7,8 @@ use codex_mixin::config::{
 };
 use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{
-    ModelSelectionMode, OAuthBindingState, ProviderDefinition, ProviderModel, ProviderProtocol,
-    spec_for,
+    ModelSelectionMode, OAuthBindingIssue, OAuthBindingState, ProviderDefinition, ProviderModel,
+    ProviderProtocol, spec_for,
 };
 use console::style;
 use serde_json::json;
@@ -107,8 +107,9 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             .iter()
             .map(|provider| {
                 let readiness = provider.readiness();
+                let login = provider.oauth_binding_state();
                 let auth_configured = if provider.preset_id.as_deref() == Some("openai") {
-                    if let Some(state) = provider.oauth_binding_state() {
+                    if let Some(state) = &login {
                         state.is_ready()
                     } else {
                         match provider.oauth_credential_path() {
@@ -213,19 +214,22 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                             "oauth_binding_source".to_owned(),
                             json!(binding.source.as_str()),
                         );
-                        let binding_state = match provider.oauth_binding_state() {
+                        let binding_state = match login {
                             Some(OAuthBindingState::Ready { .. }) => "ready",
                             Some(OAuthBindingState::ReauthRequired(issue)) => issue.as_str(),
                             None => "unavailable",
                         };
                         obj.insert("binding_state".to_owned(), json!(binding_state));
                     }
-                    let actions = [
+                    let mut actions = vec![
                         "test",
                         "refresh_catalog",
                         if provider.enabled { "disable" } else { "enable" },
                         "remove",
                     ];
+                    if provider.oauth.is_some() {
+                        actions.push("reauth");
+                    }
                     obj.insert("available_actions".to_owned(), json!(actions));
                 }
                 Ok(item)
@@ -256,11 +260,19 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         println!("no providers configured");
         return Ok(());
     }
+    let mut login_hints = Vec::new();
     let mut table_rows: Vec<_> = config
         .providers
         .iter()
         .map(|provider| {
             let readiness = provider.readiness();
+            if provider.enabled
+                && !readiness.issues.is_empty()
+                && let Some(OAuthBindingState::ReauthRequired(issue)) =
+                    provider.oauth_binding_state()
+            {
+                login_hints.push(login_recovery(provider, &issue));
+            }
             let display_name = if primary_openai_id.as_deref() == Some(provider.id.as_str()) {
                 format!("{} [codex]", provider.display_name)
             } else {
@@ -290,10 +302,10 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         // column now reflects the instance instead of always reading healthy.
         let status = if !provider.enabled {
             "disabled"
-        } else if provider
-            .oauth_binding_state()
-            .is_some_and(|state| !state.is_ready())
+        } else if let Some(OAuthBindingState::ReauthRequired(issue)) =
+            provider.oauth_binding_state()
         {
+            login_hints.push(login_recovery(provider, &issue));
             "degraded"
         } else {
             "healthy"
@@ -348,6 +360,9 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             name_width = name_width,
         );
     }
+    for hint in login_hints {
+        println!("{hint}");
+    }
     for issue in route_issues {
         let state = if config.disabled_routes.contains(&issue.model) {
             "disabled"
@@ -362,6 +377,32 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+fn login_recovery(provider: &ProviderDefinition, issue: &OAuthBindingIssue) -> String {
+    let reason = match issue {
+        OAuthBindingIssue::AccessTokenExpired => "access token expired",
+        OAuthBindingIssue::CredentialMissing { .. } => "login missing",
+        OAuthBindingIssue::Unreadable { .. } => {
+            return format!(
+                "{}: cannot read the saved login. Check access and retry `codex-mixin --no-tui providers list`.",
+                provider.id
+            );
+        }
+        OAuthBindingIssue::AccountChanged { .. } => "login no longer matches this account",
+        OAuthBindingIssue::AccountUnverified { .. } => "login now names an unverified account",
+    };
+    let action = if provider
+        .oauth
+        .as_ref()
+        .is_some_and(|binding| binding.source.is_external())
+    {
+        "Sign back into this account in Codex or run"
+    } else {
+        "Sign back into this account with"
+    };
+    let id = &provider.id;
+    format!("{id}: {reason}. {action} `codex-mixin --no-tui providers reauthorize {id}`.")
 }
 
 fn official_provider_view(
@@ -438,7 +479,7 @@ fn official_provider_view(
         "website_url": "https://chatgpt.com",
         "api_path": "/responses",
         "model_source": {"kind": "static"},
-        "api_key_configured": true,
+        "api_key_configured": binding_state == "ready",
         "quota_url": null,
         "quota_username": null,
         "quota_workspace_id": null,

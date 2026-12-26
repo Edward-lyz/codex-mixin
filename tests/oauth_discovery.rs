@@ -288,6 +288,114 @@ fn find_provider<'a>(list: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
+fn expired_codex_login_points_to_its_own_recovery_and_recovers_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    let path = root.join("codex/auth.json");
+    let expired = fake_jwt(json!({"exp": 1}));
+    // An external refresh token belongs to Codex, including on a workspace
+    // login without an account ID. Listing must never try to renew it.
+    let fixture = serde_json::to_vec(&json!({"tokens": {
+        "access_token": expired,
+        "refresh_token": "external-refresh-fixture"
+    }}))
+    .unwrap();
+    std::fs::write(&path, &fixture).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    let official = find_provider(&list, "official");
+    assert_eq!(official["instance_id"], "openai");
+    assert_eq!(official["oauth_binding_source"], "external_codex");
+    assert_eq!(official["binding_state"], "access_token_expired");
+    assert_eq!(official["readiness"], "degraded");
+    assert_eq!(official["api_key_configured"], false);
+    assert_eq!(
+        query(root, &["interface", "--json"])["default_account"]["binding_state"],
+        "access_token_expired"
+    );
+    assert_eq!(
+        query(root, &["config", "--json"])["default_openai_provider"]["readiness"],
+        "access_token_expired"
+    );
+    let next = "codex-mixin --no-tui providers reauthorize openai";
+    let text = run_cli_ok(root, &["providers", "list"]);
+    assert!(text.contains("Codex"));
+    assert!(text.contains(next));
+    let status = query(root, &["info", "--json"]);
+    assert_eq!(status["configured"], true);
+    assert_eq!(status["next_command"], next);
+    for output in [text, list.to_string()] {
+        assert!(!output.contains(&expired));
+        assert!(!output.contains("external-refresh-fixture"));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), fixture);
+    assert!(!root.join("mixin/config.json").exists());
+
+    std::fs::write(&path, r#"{"tokens":{"access_token":"renewed-fixture"}}"#).unwrap();
+    let restored = query(root, &["providers", "list", "--json"]);
+    assert_eq!(
+        find_provider(&restored, "official")["binding_state"],
+        "ready"
+    );
+    assert!(!run_cli_ok(root, &["providers", "list"]).contains(next));
+}
+
+#[test]
+fn named_openai_login_distinguishes_missing_expired_and_renewable_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_codex_auth(root, "acct-a", None, "token-a");
+    let provider = seed_gpt_pro_account(root, "acct-b");
+    let config = codex_mixin::config::StoredGatewayConfig {
+        providers: vec![provider],
+        ..Default::default()
+    };
+    let saved = serde_json::to_vec(&config).unwrap();
+    std::fs::write(root.join("mixin/config.json"), &saved).unwrap();
+    let path = root.join("mixin/oauth/accounts/gpt-pro.json");
+    let mut login = json!({"tokens":{"account_id":"acct-b","access_token":""}});
+    std::fs::write(&path, login.to_string()).unwrap();
+    let missing = query(root, &["providers", "list", "--json"]);
+    assert_eq!(
+        find_provider(&missing, "gpt-pro")["binding_state"],
+        "credential_missing"
+    );
+
+    login["tokens"]["access_token"] = json!(fake_jwt(json!({"exp": 1})));
+    std::fs::write(&path, login.to_string()).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    assert_eq!(find_provider(&list, "official")["binding_state"], "ready");
+    let named = find_provider(&list, "gpt-pro");
+    assert_eq!(named["binding_state"], "access_token_expired");
+    assert_eq!(named["api_key_configured"], false);
+    assert_eq!(named["readiness"], "degraded");
+    assert!(
+        named["available_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reauth"))
+    );
+    let text = run_cli_ok(root, &["providers", "list"]);
+    assert!(text.contains("codex-mixin --no-tui providers reauthorize gpt-pro"));
+    assert!(!text.contains("reauthorize official"));
+
+    login["tokens"]["refresh_token"] = json!("owned-refresh-fixture");
+    let renewable = login.to_string();
+    std::fs::write(&path, &renewable).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    let named = find_provider(&list, "gpt-pro");
+    assert_eq!(named["binding_state"], "ready");
+    assert_eq!(named["readiness"], "healthy");
+    assert_eq!(named["api_key_configured"], true);
+    assert!(!list.to_string().contains("owned-refresh-fixture"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), renewable);
+    assert_eq!(
+        std::fs::read(root.join("mixin/config.json")).unwrap(),
+        saved
+    );
+}
+
+#[test]
 fn codex_primary_switches_between_existing_account_and_auto_adopted_account() {
     use codex_mixin::config::StoredGatewayConfig;
     use codex_mixin::provider::{
@@ -345,6 +453,23 @@ fn codex_primary_switches_between_existing_account_and_auto_adopted_account() {
     assert_eq!(row_a["oauth_binding_source"], "external_codex");
     assert_eq!(row_a["binding_state"], "account_changed");
     assert_eq!(row_a["readiness"], "degraded");
+    let hints = run_cli_ok(root, &["providers", "list"]);
+    assert!(hints.contains("providers reauthorize openai"));
+    assert!(!hints.contains("providers reauthorize gpt-pro"));
+    assert!(!hints.contains("providers reauthorize official"));
+
+    // The external login expiring cannot invalidate B's independent login
+    // or make A look like it can be restored by renewing B's token.
+    write_codex_auth(root, "acct-b", Some("pro"), &fake_jwt(json!({"exp": 1})));
+    let switched = query(root, &["providers", "list", "--json"]);
+    assert_eq!(
+        find_provider(&switched, "gpt-pro")["binding_state"],
+        "ready"
+    );
+    assert_eq!(
+        find_provider(&switched, "openai")["binding_state"],
+        "account_changed"
+    );
 
     // 3) Codex switches to unseen account C (team plan): C is auto-adopted
     //    silently without prompting, while `gpt-pro` drops the primary badge

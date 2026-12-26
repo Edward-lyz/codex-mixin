@@ -9,6 +9,7 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const HEALTH_PROBE_RETRY_DELAY: Duration = Duration::from_millis(400);
 
+use codex_mixin::catalog::official_models::{DefaultAccountIssue, default_account_issue};
 use codex_mixin::config::{GatewayConfig, stored_config_path};
 use codex_mixin::provider::{ProviderDefinition, ProviderReadinessStatus};
 use codex_mixin::server::AppState;
@@ -32,20 +33,38 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
     // The inbound Codex login is not an outbound credential, so readiness is
     // judged on the pinned default instance only.
     if config.providers.is_empty()
-        && !codex_mixin::catalog::official_models::default_account_ready(&config)
+        && let Some(issue) = default_account_issue(&config)
     {
+        let account = config.default_openai_provider();
+        let next = match (account, issue) {
+            (None, _) => "codex-mixin provider add --preset <preset> --key <key>".to_owned(),
+            (Some(provider), DefaultAccountIssue::Disabled) => {
+                format!("codex-mixin --no-tui providers enable {}", provider.id)
+            }
+            (Some(_), DefaultAccountIssue::Unreadable | DefaultAccountIssue::Unavailable) => {
+                "codex-mixin --no-tui providers list".to_owned()
+            }
+            (Some(provider), _) => {
+                format!("codex-mixin --no-tui providers reauthorize {}", provider.id)
+            }
+        };
+        let message = match account {
+            Some(provider) => format!("ChatGPT account {}: {}", provider.id, issue.as_str()),
+            None => "Codex Mixin is not configured yet.".to_owned(),
+        };
         if json_output {
             println!(
                 "{}",
                 serde_json::json!({
-                    "configured": false,
+                    "configured": account.is_some(),
                     "config_path": stored_config_path(),
-                    "next_command": "codex-mixin provider add --preset <preset> --key <key>"
+                    "error": message,
+                    "next_command": next
                 })
             );
         } else {
-            println!("Codex Mixin is not configured yet.");
-            println!("Next: codex-mixin provider add --preset <preset> --key <key>");
+            println!("{message}");
+            println!("Next: {next}");
             println!("Then: codex-mixin doctor");
         }
         return Ok(());
