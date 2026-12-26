@@ -126,6 +126,12 @@ async fn native_messages_implicit_review_uses_the_only_selected_provider_in_eith
             config.providers.reverse();
         }
         let gateway = spawn_gateway_with_config(config).await;
+        for model in ["codex-auto-review", "deepseek-v4-flash"] {
+            let body = json!({"model":model,"messages":[{"role":"user","content":"abcd"}]});
+            assert_eq!(estimated_message_tokens(&gateway, &body).await, 5);
+        }
+        assert!(cached.lock().unwrap().is_empty());
+        assert!(selected.lock().unwrap().is_empty());
         let response = request_messages_model(&gateway, "codex-auto-review").await;
         assert_eq!(response.status(), StatusCode::OK, "reverse={reverse}");
         assert!(response.text().await.unwrap().contains("message_stop"));
@@ -1400,10 +1406,38 @@ async fn messages_preflight_checks_the_official_binding_without_opening_a_login(
     let mut config = test_config(upstream.clone());
     config.official_responses_url = format!("{upstream}/v1/responses");
     config.codex_auth_path = auth_path.clone();
+    config.official_selected_models = Some(vec!["gpt-5.5".to_owned()]);
     configure_default_official_fixture(&mut config, auth_path.clone());
+    // The default catalog knows this unselected ID. A custom provider
+    // selecting the same bare name must not override that rejection.
+    config
+        .default_openai_provider
+        .as_mut()
+        .unwrap()
+        .cached_models
+        .push(ProviderModel {
+            id: "panel-a".to_owned(),
+            ..Default::default()
+        });
     let gateway = spawn_gateway_with_config(config).await;
     let body = json!({"model":"codex-auto-review","messages":[{"role":"user","content":"abcd"}]});
     assert_eq!(estimated_message_tokens(&gateway, &body).await, 5);
+    let client = reqwest::Client::new();
+    for path in ["messages/count_tokens", "messages"] {
+        let response = client
+            .post(format!("{gateway}/v1/{path}"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":"panel-a","max_tokens":64,"messages":[{"role":"user","content":"abcd"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("official model is not selected")
+        );
+    }
     assert!(!auth_path.exists());
     assert!(requests.lock().unwrap().is_empty());
 }
