@@ -138,17 +138,25 @@ pub fn diagnostic_events_path() -> Option<&'static std::path::Path> {
         .map(std::path::PathBuf::as_path)
 }
 
-/// Appends one structured event. Best-effort by contract: diagnostics must
-/// never change the outcome of a request or of a start, so a write failure is
-/// reported on the log and otherwise ignored, and the write itself never runs
-/// on the caller's thread.
+/// Enqueues one structured event. Best-effort by contract: diagnostics never
+/// change the outcome of a request or of a start.
 ///
-/// Serializing here and handing owned bytes to a plain thread keeps file I/O
-/// out of the async request and start paths: opening a FIFO or a device can
-/// block indefinitely, and a blocked runtime worker would stall unrelated
-/// requests even though this record is only a diagnostic. A detached thread
-/// may be cut off by process exit, which is acceptable for a best-effort
-/// record and is why the caller logs the event as well.
+/// One bounded queue and one writer thread, rather than a thread per event.
+/// That is what keeps the two properties this record needs:
+///
+/// * **Ordering.** The run marker and a later certificate event are written
+///   in the order they were recorded. Separate threads could append them in
+///   either order, and the reader clears an earlier rejection when it sees a
+///   run marker, so a marker landing after its own run's event would make
+///   doctor miss a real failure.
+/// * **Bounded blocking.** A target that blocks on open, such as a FIFO,
+///   parks at most the single writer thread instead of accumulating one
+///   blocked thread per failed request.
+///
+/// A full queue or a failed write drops the record and logs that diagnostics
+/// are unavailable; neither is allowed to affect startup or an HTTP outcome.
+/// The channel is bounded so a wedged writer cannot grow memory either, and
+/// `try_send` means the request path never waits for it.
 pub fn record_diagnostic_event(event: &DiagnosticEvent<'_>) {
     let Some(path) = diagnostic_events_path().map(std::path::Path::to_path_buf) else {
         return;
@@ -157,14 +165,62 @@ pub fn record_diagnostic_event(event: &DiagnosticEvent<'_>) {
         return;
     };
     line.push(b'\n');
-    std::thread::spawn(move || {
+    let Some(writer) = diagnostic_event_writer(path) else {
+        return;
+    };
+    if writer.try_send(line).is_err() {
+        tracing::warn!("diagnostics events are unavailable; dropping an event");
+    }
+}
+
+/// How many events may wait for the writer before new ones are dropped.
+///
+/// A certificate failure is reported once per process, so a healthy gateway
+/// uses two slots at most. The bound only matters when the target is wedged.
+const DIAGNOSTIC_EVENT_QUEUE_CAPACITY: usize = 64;
+
+enum DiagnosticEventWriter {
+    Ready(std::sync::mpsc::SyncSender<Vec<u8>>),
+    Unavailable,
+}
+
+static DIAGNOSTIC_EVENT_WRITER: std::sync::OnceLock<DiagnosticEventWriter> =
+    std::sync::OnceLock::new();
+
+fn diagnostic_event_writer(
+    path: std::path::PathBuf,
+) -> Option<&'static std::sync::mpsc::SyncSender<Vec<u8>>> {
+    match DIAGNOSTIC_EVENT_WRITER.get_or_init(|| {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<Vec<u8>>(DIAGNOSTIC_EVENT_QUEUE_CAPACITY);
+        match std::thread::Builder::new()
+            .name("diagnostic-event-writer".to_owned())
+            .spawn(move || run_diagnostic_event_writer(path, receiver))
+        {
+            Ok(_) => DiagnosticEventWriter::Ready(sender),
+            Err(error) => {
+                tracing::warn!(%error, "the diagnostics event writer could not start");
+                DiagnosticEventWriter::Unavailable
+            }
+        }
+    }) {
+        DiagnosticEventWriter::Ready(sender) => Some(sender),
+        DiagnosticEventWriter::Unavailable => None,
+    }
+}
+
+fn run_diagnostic_event_writer(
+    path: std::path::PathBuf,
+    receiver: std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    while let Ok(line) = receiver.recv() {
         if let Err(error) = append_diagnostic_event(&path, &line) {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "a diagnostics event could not be recorded"
             );
         }
-    });
+    }
 }
 
 fn append_diagnostic_event(path: &std::path::Path, line: &[u8]) -> anyhow::Result<()> {
@@ -176,13 +232,24 @@ fn append_diagnostic_event(path: &std::path::Path, line: &[u8]) -> anyhow::Resul
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create diagnostics event directory {}", parent.display()))?;
     }
-
+    // Refuse a non-regular target *before* opening it, exactly as the bounded
+    // reader does: a FIFO blocks on open until a reader appears, and a device
+    // is not a diagnostics record. The path is CLI-resolved state, so an
+    // unexpected file type is refused rather than written to.
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.file_type().is_file()
+    {
+        anyhow::bail!("diagnostics event target is not a regular file");
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open diagnostics event file {}", path.display()))?;
-
+    // The target could have been replaced between the check and the open.
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("diagnostics event target is not a regular file");
+    }
     file.write_all(line)
         .with_context(|| format!("append to diagnostics event file {}", path.display()))?;
     Ok(())
