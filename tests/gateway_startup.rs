@@ -124,6 +124,81 @@ async fn wait_for_runtime(
     }
 }
 
+#[tokio::test]
+async fn recent_usage_excludes_future_days_without_dropping_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut provider = ProviderPreset::Custom.create("relay", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["sample".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "sample".into(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Three calls for the same model. A clock correction left one two days ahead.
+    rusqlite::Connection::open(root.join("usage.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE token_usage_daily AS
+             WITH offsets(delta) AS (VALUES(-10), (0), (2))
+             SELECT unixepoch() / 86400 + delta AS day, 'relay' AS provider_id,
+                    'sample' AS model_id, 1 AS request_count, 5 AS input_tokens,
+                    3 AS cache_read_tokens, 0 AS cache_creation_tokens, 2 AS output_tokens,
+                    3 AS observed_cache_read_tokens, 5 AS observed_uncached_input_tokens,
+                    0.25 AS estimated_cost_usd FROM offsets;
+             CREATE TABLE token_usage AS
+             SELECT 'relay' AS provider_id, 'sample' AS model_id, 3 AS request_count,
+                    15 AS input_tokens, 9 AS cache_read_tokens, 0 AS cache_creation_tokens,
+                    6 AS output_tokens, 9 AS observed_cache_read_tokens,
+                    15 AS observed_uncached_input_tokens, 0.75 AS estimated_cost_usd;",
+        )
+        .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    let usage = async |args: &[&str]| {
+        let output = common::tokio_cli(root)
+            .args(["--no-tui", "usage", "--json"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+    };
+    // Leave room for the test to cross one UTC midnight.
+    for view in [&["--days", "2"][..], &["--daily", "--days", "2"]] {
+        let rows = usage(view).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["request_count"], 1);
+        assert_eq!(rows[0]["input_tokens"], 5);
+        assert_eq!(rows[0]["estimated_cost_usd"], 0.25);
+    }
+    let buckets = usage(&["--series", "--window", "7d"]).await;
+    assert_eq!(buckets.len(), 7, "{buckets:?}");
+    let grouped = usage(&["--series", "--window", "7d", "--by-provider"]).await;
+    assert_eq!(grouped.len(), 1, "{grouped:?}");
+    assert_eq!(grouped[0]["provider_id"], "relay");
+    assert_eq!(grouped[0]["requests"], 1);
+    assert_eq!(usage(&[]).await[0]["request_count"], 3);
+}
+
 /// The foreground service runs the periodic discovery routine on its first tick.
 /// A changed upstream catalog must become visible after a real gateway reload
 /// on the same listener before an existing Messages stream is allowed to end.

@@ -1,6 +1,7 @@
 //! Provider usage accounting and persistence for prompt-cache diagnostics.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -212,11 +213,32 @@ pub(crate) struct ProviderTokenUsage {
     pub(crate) tps_sample_count: u64,
 }
 
+type DailyKey = (u64, String, String);
+
 #[derive(Debug, Default)]
 struct TokenUsageState {
     entries: HashMap<(String, String), ProviderTokenUsage>,
     // Iterate just the requested days, in the wire order used for cost sums.
-    daily_entries: BTreeMap<(u64, String, String), ProviderTokenUsage>,
+    daily_entries: BTreeMap<DailyKey, ProviderTokenUsage>,
+}
+
+impl TokenUsageState {
+    fn daily_rows(
+        &self,
+        days: Range<u64>,
+    ) -> impl Iterator<Item = (&DailyKey, &ProviderTokenUsage)> {
+        // The empty provider and model sort before every other key for the day.
+        let first_key = |day| (day, String::new(), String::new());
+        self.daily_entries
+            .range(first_key(days.start)..first_key(days.end))
+    }
+}
+
+fn recent_days(days: u64) -> anyhow::Result<Range<u64>> {
+    anyhow::ensure!(days > 0, "usage range must contain at least one day");
+    // A clock correction can leave future rows in the persisted ledger.
+    let tomorrow = current_unix_day()? + 1;
+    Ok(tomorrow.saturating_sub(days)..tomorrow)
 }
 
 fn current_unix_day() -> anyhow::Result<u64> {
@@ -773,14 +795,10 @@ impl TokenUsageAggregator {
     }
 
     pub(crate) fn snapshot_for_days(&self, days: u64) -> anyhow::Result<Vec<ProviderTokenUsage>> {
-        anyhow::ensure!(days > 0, "usage range must contain at least one day");
-        let first_day = current_unix_day()?.saturating_sub(days - 1);
+        let days = recent_days(days)?;
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut aggregated = HashMap::<(&str, &str), ProviderTokenUsage>::new();
-        for ((_, provider_id, model_id), usage) in state
-            .daily_entries
-            .range((first_day, String::new(), String::new())..)
-        {
+        for ((_, provider_id, model_id), usage) in state.daily_rows(days) {
             let entry = aggregated
                 .entry((provider_id, model_id))
                 .or_insert_with(|| ProviderTokenUsage {
@@ -842,12 +860,10 @@ pub(crate) struct DailyTokenUsage {
 impl TokenUsageAggregator {
     /// Per-day rows for the last `days` days, oldest first.
     pub(crate) fn daily_series(&self, days: u64) -> anyhow::Result<Vec<DailyTokenUsage>> {
-        anyhow::ensure!(days > 0, "usage range must contain at least one day");
-        let first_day = current_unix_day()?.saturating_sub(days - 1);
+        let days = recent_days(days)?;
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rows = state
-            .daily_entries
-            .range((first_day, String::new(), String::new())..)
+            .daily_rows(days)
             .filter(|((_, provider, _), _)| {
                 self.configured_providers
                     .as_ref()
@@ -873,13 +889,11 @@ impl TokenUsageAggregator {
         by_provider: bool,
     ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
         if let Some(days) = window.days() {
-            anyhow::ensure!(days > 0, "usage range must contain at least one day");
-            let today = current_unix_day()?;
-            let first_day = today.saturating_sub(days - 1);
+            let days = recent_days(days)?;
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut merged = BTreeMap::<(u64, Option<&str>), UsageSeriesBucket>::new();
             if !by_provider {
-                for day in first_day..=today {
+                for day in days.clone() {
                     let bucket_start_ms = day.saturating_mul(86_400_000);
                     merged.insert(
                         (bucket_start_ms, None),
@@ -892,10 +906,7 @@ impl TokenUsageAggregator {
             }
             // Only additive counters are needed here, not the derived per-model
             // percentages, latencies or copies of every daily row.
-            for ((day, provider, _), usage) in state
-                .daily_entries
-                .range((first_day, String::new(), String::new())..)
-            {
+            for ((day, provider, _), usage) in state.daily_rows(days) {
                 if provider_id.is_some_and(|filter| provider != filter)
                     || self
                         .configured_providers
