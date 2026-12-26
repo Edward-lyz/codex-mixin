@@ -1091,6 +1091,7 @@ details[open] > .agent-list { animation: rise var(--dur-spring) var(--spring) bo
 .kpi-foot .metric-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spark { flex: none; width: 72px; height: 22px; overflow: visible; }
 .spark polyline { fill: none; stroke: var(--accent-text); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.spark circle { fill: var(--accent-text); }
 .share { display: flex; gap: 2px; height: 6px; overflow: hidden; border-radius: 999px; }
 .share-seg { min-width: 2px; background: var(--ring-color); }
 .chip-btn {

@@ -311,8 +311,8 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
     // answers the two CLI reads, with no replies in the selected window.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind = listener.local_addr().unwrap();
-    // The window narrows turns only. The two periods still need the daily
-    // samples from the gateway_startup fixture: 100 unreported input tokens,
+    // The window narrows turns only. Both reports still need daily
+    // samples like the gateway_startup fixture: 100 unreported input tokens,
     // 80 hits, 10 ordinary misses and 10 writes. A hidden sample contributes
     // nothing, while the previous period really measured zero hits.
     let today = chrono::Utc::now().timestamp().div_euclid(86_400);
@@ -325,25 +325,59 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
         },
         {
             "day": today, "provider_id": "fixture", "model_id": "unknown", "request_count": 1,
-            "input_tokens": 100, "observed_cache_read_tokens": 0,
+            "input_tokens": 20, "cache_read_tokens": 80, "observed_cache_read_tokens": 0,
             "observed_uncached_input_tokens": 0, "cache_hit_percent": null
         },
         {
-            "day": today - 7, "provider_id": "fixture", "model_id": "miss", "request_count": 1,
+            "day": today, "provider_id": "other", "model_id": "miss", "request_count": 2,
+            "input_tokens": 200, "observed_cache_read_tokens": 0,
+            "observed_uncached_input_tokens": 200, "cache_hit_percent": 0.0
+        },
+        {
+            "day": today - 1, "provider_id": "fixture", "model_id": "miss", "request_count": 1,
             "input_tokens": 100, "observed_cache_read_tokens": 0,
             "observed_uncached_input_tokens": 100, "cache_hit_percent": 0.0
         }
     ]);
-    let daily = expected_daily.clone();
+    // The day chart uses individual turns, which carry no daily weights.
+    // Hour 0 has 80/200 across providers and 80/100 for fixture alone.
+    // The hidden read contributes nothing. Hour 1 has a measured zero.
+    let start = today * 86_400_000;
+    let turn = |offset: i64,
+                provider: &str,
+                model: &str,
+                input: u64,
+                reads: Option<u64>,
+                writes: Option<u64>,
+                rate: Option<f64>| {
+        json!({
+            "at_ms": start + offset, "provider_id": provider, "upstream_model_id": model,
+            "input_tokens": input, "cache_read_tokens": reads, "cache_creation_tokens": writes,
+            "cache_hit_percent": rate, "status": "completed", "estimated_cost_usd": null
+        })
+    };
+    let expected_turns = json!([
+        turn(3_600_001, "fixture", "mixed", 100, None, None, None),
+        turn(3_600_000, "other", "miss", 100, Some(0), None, Some(0.0)),
+        turn(3, "fixture", "unknown", 20, Some(80), None, None),
+        turn(2, "other", "miss", 100, Some(0), Some(0), Some(0.0)),
+        turn(1, "fixture", "mixed", 10, Some(80), Some(10), Some(80.0))
+    ]);
+    let (daily, turns) = (expected_daily.clone(), expected_turns.clone());
     let app = Router::new()
         .route("/v1/usage/daily", get(move || async move { Json(daily) }))
         .route(
             "/v1/usage/turns",
-            get(|Query(query): Query<HashMap<String, u64>>| async move {
-                assert_eq!(query.get("since_ms"), Some(&10));
-                assert_eq!(query.get("until_ms"), Some(&20));
-                Json(json!([]))
-            }),
+            get(
+                move |Query(query): Query<HashMap<String, u64>>| async move {
+                    if query.get("days") == Some(&1) {
+                        return Json(turns);
+                    }
+                    assert_eq!(query.get("since_ms"), Some(&10));
+                    assert_eq!(query.get("until_ms"), Some(&20));
+                    Json(json!([]))
+                },
+            ),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     std::fs::write(
@@ -356,6 +390,21 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
     let report: Value = retry.json().await.unwrap();
     assert_eq!(report["turns"], json!([]));
     assert_eq!(report["daily"], expected_daily);
+    let day: Value = panel
+        .client
+        .get(format!("{}/api/usage?days=1", panel.url))
+        .bearer_auth(&panel.token)
+        .timeout(ACTION_TIMEOUT)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(day["turns"], expected_turns);
+    assert_eq!(day["daily"], expected_daily);
     server.abort();
 }
 

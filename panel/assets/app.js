@@ -1184,14 +1184,28 @@ function emptyStats() {
   return { requests: 0, errors: 0, cached: 0, uncached: 0, output: 0, cache: null, cost: 0, costed: 0, unpriced: 0 };
 }
 
-// Billed input can include replies without cache observations. The CLI's
+const validCacheCount = (value) => Number.isInteger(value) && value >= 0;
+const validCacheRate = (value) => Number.isFinite(value) && value >= 0 && value <= 100;
+
+// One turn is a single prompt. The gateway can withhold its rate even when
+// it returns token counts, so only a reported rate admits the prompt.
+function turnCacheSample(row) {
+  const hits = row.cache_read_tokens;
+  const input = row.input_tokens;
+  const writes = row.cache_creation_tokens ?? 0;
+  if (!validCacheRate(row.cache_hit_percent) || !validCacheCount(hits)
+      || !validCacheCount(input) || !validCacheCount(writes)) return null;
+  return { hits, misses: input + writes };
+}
+
+// Daily input can include replies without cache observations. The CLI's
 // observed misses already include cache writes. A legacy rate stands alone.
-function cacheSample(row) {
+function dailyCacheSample(row) {
   const hits = row.observed_cache_read_tokens;
   const misses = row.observed_uncached_input_tokens;
-  if (Number.isInteger(hits) && hits >= 0 && Number.isInteger(misses) && misses >= 0) return { hits, misses };
+  if (validCacheCount(hits) && validCacheCount(misses)) return { hits, misses };
   const rate = row.cache_hit_percent;
-  return { rate: hits == null && misses == null && Number.isFinite(rate) && rate >= 0 && rate <= 100 ? rate : null };
+  return { rate: hits == null && misses == null && validCacheRate(rate) ? rate : null };
 }
 
 function combineCache(a, b) {
@@ -1222,7 +1236,7 @@ function rowStats(row, failed = false, single = false) {
     requests,
     errors: single ? (failed ? 1 : 0) : row.error_count || 0,
     cached, uncached, output: row.output_tokens || 0,
-    cache: cacheSample(row),
+    cache: single ? turnCacheSample(row) : dailyCacheSample(row),
     cost: priced ? row.estimated_cost_usd : 0,
     costed: priced ? (single ? 1 : Math.max(1, requests - unpriced)) : 0,
     unpriced,
@@ -1297,15 +1311,20 @@ function seriesClass(keys, key) {
 }
 
 // Unknown points (null) leave a gap instead of dropping to the baseline.
-function sparkline(values) {
+function sparkline(values, { percentage = false } = {}) {
   const known = values.filter((value) => typeof value === "number" && Number.isFinite(value));
-  if (values.length < 2 || known.every((value) => value === 0)) return null;
-  const max = Math.max(...known) || 1;
-  const step = 100 / (values.length - 1);
+  if (!known.length || (!percentage && (values.length < 2 || known.every((value) => value === 0)))) return null;
+  const max = percentage ? 100 : Math.max(...known) || 1;
+  const step = 100 / Math.max(1, values.length - 1);
   const svg = svgNode("svg", { class: "spark", viewBox: "0 0 100 24", preserveAspectRatio: "none", "aria-hidden": "true" });
   let run = [];
   const flush = () => {
     if (run.length > 1) svg.append(svgNode("polyline", { points: run.join(" ") }));
+    // A provider filter can leave one measured hour between two gaps.
+    if (percentage && run.length === 1) {
+      const [cx, cy] = run[0].split(",");
+      svg.append(svgNode("circle", { cx, cy, r: 2 }));
+    }
     run = [];
   };
   values.forEach((value, index) => {
@@ -1360,7 +1379,7 @@ function cacheCard(current, previous, slots) {
       numberFormat.format(total), numberFormat.format(sample.hits));
   }
   return kpiCard([t("缓存命中率"), helpTip(detail)], rate == null ? "\u2014" : `\u2248${fixed(rate, 1, "%")}`, sub,
-    deltaText(rate, hitPercent(previous), true), sparkline(slots.map((slot) => hitPercent(slot.total))));
+    deltaText(rate, hitPercent(previous), true), sparkline(slots.map((slot) => hitPercent(slot.total)), { percentage: true }));
 }
 
 function usageCards(current, previous, slots) {
