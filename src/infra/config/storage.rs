@@ -609,16 +609,29 @@ pub fn export_stored_config(path: &std::path::Path) -> anyhow::Result<()> {
     export_stored_config_from_path(&stored_config_path(), path)
 }
 
+/// Resolve the containing directory even for names not created yet. Exporting
+/// a plaintext config must not turn its future key or snapshot into a backup.
+fn backup_path_identity(path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path
+            .parent()
+            .context("missing configuration backup parent")?
+            .canonicalize()?
+            .join(
+                path.file_name()
+                    .context("missing configuration backup filename")?,
+            )),
+        Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
+    }
+}
+
 fn export_stored_config_from_path(
     stored_path: &std::path::Path,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
     let stored_path = std::path::absolute(stored_path)?;
     let path = std::path::absolute(path)?;
-    anyhow::ensure!(
-        path != stored_path && path != config_key_path(&stored_path)?,
-        "configuration backup cannot replace the encrypted config or its key"
-    );
     let mut config = load_stored_config_from_path(&stored_path)?
         .ok_or_else(|| anyhow!("provider configuration is missing"))?;
     // A persisted listener is machine-local runtime state. Let the target host
@@ -626,13 +639,32 @@ fn export_stored_config_from_path(
     config.gateway_bind = None;
     let content =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec_pretty(&config)?);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .context("missing configuration backup parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid backup filename: {}", path.display()))?;
+    // Publish in the same directory we checked, including when a directory
+    // link or '..' in the requested path points back to the active state.
+    let path = parent.canonicalize()?.join(file_name);
+    let destination = backup_path_identity(&path)?;
+    let protected = [
+        stored_path.clone(),
+        config_key_path(&stored_path)?,
+        stored_path.with_added_extension("lock"),
+        stored_path.with_added_extension("v1.backup"),
+    ];
+    let snapshots = (2..=CONFIG_VERSION)
+        .map(|version| stored_path.with_added_extension(format!("v{version}-migration.backup")));
+    for file in protected.into_iter().chain(snapshots) {
+        anyhow::ensure!(
+            destination != backup_path_identity(&file)?,
+            "configuration backup cannot replace the config, its key, lock or rollback snapshots; choose a different path"
+        );
+    }
     let temporary_path =
         path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
     let mut file = fs::OpenOptions::new()

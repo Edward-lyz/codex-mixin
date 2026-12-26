@@ -311,3 +311,63 @@ fn a_newer_configuration_than_this_binary_refuses_to_load() {
         "the failure must name the unsupported version"
     );
 }
+
+#[test]
+fn export_through_an_alias_cannot_replace_live_state_or_rollback_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    fs::write(&config, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(
+        root,
+        &config,
+        &["--no-tui", "provider", "disable", "mymodels"],
+    );
+    let snapshot = format!(
+        "config.json.v{}-migration.backup",
+        codex_mixin::provider::CONFIG_VERSION
+    );
+    let original = fs::read(root.join(&snapshot)).unwrap();
+    let folder = root.join("archives");
+    fs::create_dir(&folder).unwrap();
+    let aliases = [
+        folder.join(".."),
+        #[cfg(unix)]
+        {
+            let link = root.join("state-link");
+            std::os::unix::fs::symlink(root, &link).unwrap();
+            link
+        },
+    ];
+    for alias in aliases {
+        for name in [
+            "config.json",
+            "config.json.key",
+            "config.json.lock",
+            &snapshot,
+        ] {
+            let output = common::cli(root)
+                .args(["--no-tui", "--json-errors", "config", "export"])
+                .arg(alias.join(name))
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "export replaced {name}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("configuration backup"));
+        }
+    }
+    assert!(fs::read(root.join(&snapshot)).unwrap() == original);
+    let show = ["--no-tui", "config", "--scope", "stored", "--json"];
+    let stored = run_json(root, &config, &show);
+    assert_eq!(provider_ids(&stored), ["mymodels"]);
+
+    // An explicit export to the same filename in another directory still works.
+    let backup = folder.join("config.json");
+    let backup = backup.to_str().unwrap();
+    run_ok(root, &config, &["--no-tui", "config", "export", backup]);
+    let restored = root.join("restored/config.json");
+    run_ok(root, &restored, &["--no-tui", "config", "import", backup]);
+    assert_eq!(
+        provider_ids(&run_json(root, &restored, &show)),
+        ["mymodels"]
+    );
+}
