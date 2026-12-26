@@ -1724,6 +1724,9 @@ usage.cache_hit:
 usage.change:
   en: "%{arrow} %{percent}% vs previous"
   zh-CN: "%{arrow} %{percent}% 较上期"
+usage.change_points:
+  en: "%{arrow} %{points} pp vs previous"
+  zh-CN: "%{arrow} 较上期 %{points} 个百分点"
 usage.column.cost:
   en: "Cost"
   zh-CN: "费用"
@@ -1764,8 +1767,8 @@ usage.loading:
   en: "Reading usage…"
   zh-CN: "正在读取用量…"
 usage.no_previous:
-  en: "No earlier data"
-  zh-CN: "无上期数据"
+  en: "No comparison available"
+  zh-CN: "暂无可比数据"
 usage.range:
   en: "%{days} days"
   zh-CN: "%{days} 天"

@@ -67,7 +67,11 @@ struct DailyUsage {
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
-    cache_read_tokens: u64,
+    observed_cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    observed_uncached_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_hit_percent: Option<f64>,
     #[serde(default)]
     estimated_cost_usd: Option<f64>,
     #[serde(default)]
@@ -76,13 +80,65 @@ struct DailyUsage {
     output_tps: Option<f64>,
 }
 
+// Only the CLI knows which replies reported cache usage. Its observed misses
+// already include cache writes. A legacy percentage cannot weight another row.
+#[derive(Clone, Copy, Default)]
+enum CacheSamples {
+    #[default]
+    Empty,
+    Observed {
+        hits: u128,
+        misses: u128,
+    },
+    Unweighted(Option<f64>),
+}
+
+impl CacheSamples {
+    fn add(&mut self, row: &DailyUsage) {
+        *self = match (
+            *self,
+            row.observed_cache_read_tokens,
+            row.observed_uncached_input_tokens,
+        ) {
+            (Self::Empty, Some(hits), Some(misses)) => Self::Observed {
+                hits: hits.into(),
+                misses: misses.into(),
+            },
+            (Self::Observed { hits, misses }, Some(h), Some(m)) => Self::Observed {
+                hits: hits + u128::from(h),
+                misses: misses + u128::from(m),
+            },
+            (Self::Empty, None, None) => Self::Unweighted(
+                row.cache_hit_percent
+                    .filter(|rate| (0.0..=100.0).contains(rate)),
+            ),
+            _ => Self::Unweighted(None),
+        };
+    }
+
+    fn percent(self) -> Option<f64> {
+        match self {
+            Self::Observed { hits, misses } if hits + misses > 0 => {
+                Some(hits as f64 / (hits + misses) as f64 * 100.0)
+            }
+            Self::Unweighted(rate) => rate,
+            _ => None,
+        }
+    }
+}
+
+enum Comparison {
+    Relative(f64, f64),
+    Rate(Option<f64>, Option<f64>),
+}
+
 #[derive(Clone, Default)]
 struct Totals {
     requests: u64,
     errors: u64,
     input: u64,
     output: u64,
-    cache_read: u64,
+    cache: CacheSamples,
     cost: f64,
     /// Request-weighted latency sum, divided by `latency_requests`.
     latency_sum: f64,
@@ -95,7 +151,7 @@ impl Totals {
         self.errors += row.error_count;
         self.input += row.input_tokens;
         self.output += row.output_tokens;
-        self.cache_read += row.cache_read_tokens;
+        self.cache.add(row);
         self.cost += row.estimated_cost_usd.unwrap_or_default();
         if let Some(latency) = row.average_ttft_ms {
             self.latency_sum += latency * row.request_count as f64;
@@ -105,10 +161,6 @@ impl Totals {
 
     fn latency(&self) -> Option<f64> {
         (self.latency_requests > 0).then(|| self.latency_sum / self.latency_requests as f64)
-    }
-
-    fn cache_hit(&self) -> Option<f64> {
-        (self.input > 0).then(|| self.cache_read as f64 / self.input as f64 * 100.0)
     }
 }
 
@@ -860,13 +912,17 @@ impl UsagePage {
         icon: IconName,
         title: SharedString,
         value: String,
-        current: f64,
-        previous: f64,
+        comparison: Comparison,
         lower_is_better: bool,
         cx: &App,
     ) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let change = (previous > 0.0).then(|| (current - previous) / previous * 100.0);
+        let change = match comparison {
+            Comparison::Relative(current, previous) => {
+                (previous > 0.0).then(|| (current - previous) / previous * 100.0)
+            }
+            Comparison::Rate(current, previous) => current.zip(previous).map(|(a, b)| a - b),
+        };
         let delta = match change {
             Some(change) => {
                 let better = (change < 0.0) == lower_is_better;
@@ -882,11 +938,19 @@ impl UsagePage {
                 } else {
                     "\u{2193}"
                 };
-                div().text_xs().text_color(color).child(t!(
-                    "usage.change",
-                    arrow = arrow,
-                    percent = format!("{:.0}", change.abs())
-                ))
+                let label = match comparison {
+                    Comparison::Relative(..) => t!(
+                        "usage.change",
+                        arrow = arrow,
+                        percent = format!("{:.0}", change.abs())
+                    ),
+                    Comparison::Rate(..) => t!(
+                        "usage.change_points",
+                        arrow = arrow,
+                        points = format!("{:.1}", change.abs())
+                    ),
+                };
+                div().text_xs().text_color(color).child(label)
             }
             None => div()
                 .text_xs()
@@ -1564,9 +1628,8 @@ impl UsagePage {
                     .child(head(tr!("usage.column.cost"))),
             )
             .children(rows_view);
-        let cache_hit = current
-            .cache_hit()
-            .map_or_else(|| NO_VALUE.to_owned(), |hit| format!("{hit:.1}%"));
+        let hit_rate = current.cache.percent();
+        let cache_hit = hit_rate.map_or_else(|| NO_VALUE.to_owned(), |hit| format!("{hit:.1}%"));
         let latency = current
             .latency()
             .map_or_else(|| NO_VALUE.to_owned(), super::models::format_latency);
@@ -1577,8 +1640,7 @@ impl UsagePage {
                 IconName::Activity,
                 tr!("usage.requests"),
                 current.requests.to_string(),
-                current.requests as f64,
-                previous.requests as f64,
+                Comparison::Relative(current.requests as f64, previous.requests as f64),
                 false,
                 cx,
             ))
@@ -1586,8 +1648,10 @@ impl UsagePage {
                 IconName::Coins,
                 tr!("usage.tokens"),
                 compact_number((current.input + current.output) as f64),
-                (current.input + current.output) as f64,
-                (previous.input + previous.output) as f64,
+                Comparison::Relative(
+                    (current.input + current.output) as f64,
+                    (previous.input + previous.output) as f64,
+                ),
                 false,
                 cx,
             ))
@@ -1595,8 +1659,7 @@ impl UsagePage {
                 IconName::DollarSign,
                 tr!("usage.cost"),
                 format!("${:.2}", current.cost),
-                current.cost,
-                previous.cost,
+                Comparison::Relative(current.cost, previous.cost),
                 true,
                 cx,
             ))
@@ -1604,8 +1667,7 @@ impl UsagePage {
                 IconName::Zap,
                 tr!("usage.cache_hit"),
                 cache_hit,
-                current.cache_hit().unwrap_or_default(),
-                previous.cache_hit().unwrap_or_default(),
+                Comparison::Rate(hit_rate, previous.cache.percent()),
                 false,
                 cx,
             ))
@@ -1613,8 +1675,10 @@ impl UsagePage {
                 IconName::Timer,
                 tr!("usage.latency"),
                 latency,
-                current.latency().unwrap_or_default(),
-                previous.latency().unwrap_or_default(),
+                Comparison::Relative(
+                    current.latency().unwrap_or_default(),
+                    previous.latency().unwrap_or_default(),
+                ),
                 true,
                 cx,
             ));

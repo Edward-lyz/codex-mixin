@@ -222,6 +222,7 @@ const EN = {
  "含失败请求": "Includes failed requests",
  "输出 {0}": "Output {0}",
  "缓存命中率": "Cache hit rate",
+ "缺少缓存观测数据": "Insufficient cache data",
  "命中 {0}": "Hits {0}",
  "错误率": "Error rate",
  "{0} / {1} 次": "{0} / {1}",
