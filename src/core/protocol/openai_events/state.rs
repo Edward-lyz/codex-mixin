@@ -334,6 +334,12 @@ impl MapperState {
         }
     }
 
+    pub(super) fn note_incomplete(&self) {
+        if let Some(metadata) = &self.attempt_metadata {
+            metadata.note_incomplete();
+        }
+    }
+
     pub(super) fn failed_event(&self, message: impl Into<String>) -> Bytes {
         let message = message.into();
         tracing::warn!(error = %message, "upstream response stream failed");

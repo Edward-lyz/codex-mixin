@@ -950,6 +950,27 @@ panel.quota_remaining:
 panel.quota_used:
   en: "Used %{amount}"
   zh-CN: "已用 %{amount}"
+panel.quota_left:
+  en: "%{amount} left"
+  zh-CN: "剩余 %{amount}"
+panel.quota_balance:
+  en: "Balance %{amount}"
+  zh-CN: "余额 %{amount}"
+panel.quota_monthly_spend:
+  en: "%{amount} spent this month"
+  zh-CN: "本月支出 %{amount}"
+panel.quota_limit:
+  en: "Limit %{amount}"
+  zh-CN: "上限 %{amount}"
+panel.quota_sessions:
+  en: "Sessions %{used} / %{limit}"
+  zh-CN: "会话 %{used} / %{limit}"
+panel.quota_free:
+  en: "Free allowance"
+  zh-CN: "免费额度"
+panel.quota_credits:
+  en: "Credits available after the quota runs out"
+  zh-CN: "额度用完后还有可用积分"
 settings.copy_endpoint:
   en: "Copy Local Endpoint"
   zh-CN: "复制本地接口地址"

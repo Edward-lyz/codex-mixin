@@ -380,9 +380,48 @@ impl StreamedResponseOutput {
     }
 }
 
+/// Provider diagnostics can contain the request URL or authentication
+/// headers. Do not copy those into a downstream error or the usage ledger.
+pub(super) fn public_stream_message(message: &str) -> &str {
+    let lower = message.to_ascii_lowercase();
+    // A header can be printed as text, a query parameter, or JSON.
+    if [
+        "://",
+        "authorization",
+        "bearer ",
+        "api-key",
+        "api_key",
+        "api key",
+        "apikey",
+        "cookie",
+        "access_token",
+        "session_token",
+        "password",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return "upstream stream error";
+    }
+    message
+}
+
 pub(crate) async fn collect_response_stream(
-    mut stream: ResponseStream,
+    stream: ResponseStream,
 ) -> Result<CollectedResponse, GatewayError> {
+    // Other adapters and Fusion can represent only token-limit truncation.
+    let response = collect_terminal_response(stream, false).await?;
+    Ok(CollectedResponse { response })
+}
+
+pub(crate) async fn collect_responses_json(stream: ResponseStream) -> Result<Value, GatewayError> {
+    collect_terminal_response(stream, true).await
+}
+
+async fn collect_terminal_response(
+    mut stream: ResponseStream,
+    preserve_incomplete: bool,
+) -> Result<Value, GatewayError> {
     let mut decoder = SseDecoder::default();
     let mut completed = None;
     let mut terminal_error = None;
@@ -406,6 +445,7 @@ pub(crate) async fn collect_response_stream(
                             | "response.output_item.done"
                             | "response.incomplete"
                             | "response.failed"
+                            | "error"
                     )
                 )
             {
@@ -414,7 +454,11 @@ pub(crate) async fn collect_response_stream(
             let mut payload: Value = match serde_json::from_str(&event.data) {
                 Ok(payload) => payload,
                 Err(_) if generic_event => continue,
-                Err(error) => return Err(error.into()),
+                Err(_) => {
+                    return Err(GatewayError::Upstream(
+                        "invalid upstream response event".to_owned(),
+                    ));
+                }
             };
             let kind = payload
                 .get("type")
@@ -422,36 +466,27 @@ pub(crate) async fn collect_response_stream(
                 .or(event_name)
                 .unwrap_or_default();
             match kind {
-                "response.completed" => {
-                    completed = payload.get_mut("response").map(Value::take);
-                }
                 "response.output_item.done" => {
                     observed_output.observe(&payload, event.data.len());
                 }
-                "response.incomplete" => {
-                    if payload
-                        .pointer("/response/incomplete_details/reason")
-                        .and_then(Value::as_str)
-                        == Some("max_output_tokens")
-                    {
-                        completed = payload.get_mut("response").map(Value::take);
-                        continue;
-                    }
-                    terminal_error = Some(
-                        payload
-                            .pointer("/error/message")
-                            .or_else(|| payload.pointer("/response/error/message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("upstream response did not complete")
-                            .to_owned(),
-                    );
+                "response.completed" | "response.incomplete"
+                    if payload["error"].is_null()
+                        && collectable_document(
+                            kind,
+                            &payload["response"],
+                            preserve_incomplete,
+                        ) =>
+                {
+                    completed = payload.get_mut("response").map(Value::take);
                 }
-                "response.failed" => {
+                "response.completed" | "response.incomplete" | "response.failed" | "error" => {
                     terminal_error = Some(
                         payload
                             .pointer("/error/message")
                             .or_else(|| payload.pointer("/response/error/message"))
+                            .or_else(|| payload.get("message"))
                             .and_then(Value::as_str)
+                            .map(public_stream_message)
                             .unwrap_or("upstream response did not complete")
                             .to_owned(),
                     );
@@ -466,8 +501,30 @@ pub(crate) async fn collect_response_stream(
     let mut response = completed.ok_or_else(|| {
         GatewayError::Upstream("upstream ended without response.completed".to_owned())
     })?;
+    if !response.is_object() {
+        return Err(GatewayError::Upstream(
+            "invalid upstream response object".to_owned(),
+        ));
+    }
     observed_output.fill(&mut response)?;
-    Ok(CollectedResponse { response })
+    Ok(response)
+}
+
+fn collectable_document(kind: &str, response: &Value, preserve_incomplete: bool) -> bool {
+    if !response["error"].is_null() || response["status"] == "failed" {
+        return false;
+    }
+    // Some providers use a completed event even for a filtered document.
+    // Adapters must never promote its partial answer to a normal completion.
+    let reason = &response["incomplete_details"]["reason"];
+    if kind == "response.incomplete"
+        || response["status"] == "incomplete"
+        || reason == "content_filter"
+    {
+        return reason == "max_output_tokens"
+            || (preserve_incomplete && response["status"] == "incomplete");
+    }
+    true
 }
 
 #[cfg(test)]

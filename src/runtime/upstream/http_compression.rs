@@ -6,6 +6,15 @@ use super::body::{JsonBody, JsonFile, prepare_json_body};
 use crate::error::GatewayError;
 use crate::provider::AwsSigV4AuthConfig;
 
+// Both JSON send paths can surface transport errors to downstream clients.
+// Preserve reqwest's error classification for failover without the upstream URL.
+fn without_request_url(error: GatewayError) -> GatewayError {
+    match error {
+        GatewayError::Http(error) => GatewayError::Http(error.without_url()),
+        other => other,
+    }
+}
+
 impl UpstreamAccess {
     pub(crate) async fn send_json<T>(
         &self,
@@ -17,7 +26,7 @@ impl UpstreamAccess {
         T: Serialize + Send + 'static,
     {
         let (client, base) = request.build_split();
-        let base = base?;
+        let base = base.map_err(reqwest::Error::without_url)?;
         let mut endpoint = base.url().clone();
         endpoint.set_query(None);
         endpoint.set_fragment(None);
@@ -27,6 +36,7 @@ impl UpstreamAccess {
         drop(value);
         self.send_prepared_json(client, base, endpoint, support, prepared, aws)
             .await
+            .map_err(without_request_url)
     }
 
     pub(crate) async fn send_json_retaining<T>(
@@ -39,7 +49,7 @@ impl UpstreamAccess {
         T: Serialize + Send + 'static,
     {
         let (client, base) = request.build_split();
-        let base = base?;
+        let base = base.map_err(reqwest::Error::without_url)?;
         let mut endpoint = base.url().clone();
         endpoint.set_query(None);
         endpoint.set_fragment(None);
@@ -48,7 +58,8 @@ impl UpstreamAccess {
             prepare_json_body(value, support != Some(false), aws.is_some()).await?;
         let response = self
             .send_prepared_json(client, base, endpoint, support, prepared, aws)
-            .await?;
+            .await
+            .map_err(without_request_url)?;
         Ok((response, value))
     }
 
