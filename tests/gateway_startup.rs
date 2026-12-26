@@ -1278,6 +1278,121 @@ async fn spawn_blocking_quota_warmup_upstream(blocked_model: String) -> BlockedQ
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_drains_a_reply_but_a_stalled_upload_cannot_hold_the_gateway_open() {
+    use tokio::io::AsyncWriteExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir_all(root.join("codex")).unwrap();
+    fs::write(root.join("codex/auth.json"), "{}").unwrap();
+    let upstream = spawn_blocking_quota_warmup_upstream("finish".into()).await;
+    let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
+    provider.base_url = upstream.url;
+    provider.protocol = codex_mixin::provider::ProviderProtocol::OpenAiResponses;
+    provider.api_path = "/v1/responses".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["finish".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "finish".into(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args([
+                "--no-tui",
+                "service",
+                "start",
+                "--foreground",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = root.join("runtime.json");
+    let address = wait_for_runtime(&runtime, &mut gateway.0).await.bind;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let reply = tokio::spawn(
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model":"finish-local","input":"hello","stream":true}))
+            .send(),
+    );
+    tokio::time::timeout(STARTUP_TIMEOUT, upstream.blocked.notified())
+        .await
+        .expect("the first request did not reach the loopback upstream");
+    // A second client starts an ordinary POST but never finishes its upload.
+    let mut stalled = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let partial = concat!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n",
+        "Content-Type: application/json\r\nContent-Length: 32\r\n\r\n{"
+    );
+    stalled.write_all(partial.as_bytes()).await.unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let health: Value = client
+                .get(format!("http://{address}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if health["activity"]["active_requests"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both requests must be in flight before shutdown");
+
+    codex_mixin::platform::send_process_signal(gateway.0.id().unwrap(), "TERM").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::net::TcpStream::connect(&address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway kept accepting new connections during shutdown");
+    upstream.release.notify_one();
+    let body = reply
+        .await
+        .unwrap()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("response.completed"), "{body}");
+    let status = tokio::time::timeout(Duration::from_secs(8), gateway.0.wait())
+        .await
+        .expect("an unfinished request kept the foreground gateway alive")
+        .unwrap();
+    assert!(status.success());
+    assert!(!runtime.exists());
+    drop(stalled);
+}
+
 struct QuotaWarmupServer {
     address: std::net::SocketAddr,
     reload: Option<tokio::sync::watch::Sender<u64>>,
