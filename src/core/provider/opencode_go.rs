@@ -1,23 +1,40 @@
 //! Subscription windows for the key used by OpenCode Go inference.
 
+use std::time::Duration;
+
 use anyhow::{bail, ensure};
-use reqwest::{StatusCode, header::ACCEPT};
+use reqwest::{StatusCode, Url, header::ACCEPT};
 use serde_json::{Value, json};
 
 use super::quota::{read_quota_response, same_origin_quota_client};
-use super::{ProviderQuotaParser, ProviderRuntime, registry::endpoint_url};
+use super::{ProviderDefinition, ProviderRuntime, registry::endpoint_url};
+
+pub(super) fn usage_url(
+    provider: &ProviderDefinition,
+    configured: Option<Url>,
+) -> anyhow::Result<Option<Url>> {
+    // A saved workspace and cookie select the separate dashboard billing
+    // flow. Never combine a workspace balance with another key's windows.
+    if provider
+        .quota_workspace_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    match configured {
+        Some(url) => Ok(Some(url)),
+        None => endpoint_url(&provider.base_url, "/v1/usage").map(Some),
+    }
+}
 
 /// Read the independent plan windows for the CLI quota command. This endpoint
 /// reports percentages, with no wallet balance or dollar usage.
-pub async fn fetch_opencode_go_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec<Value>> {
-    ensure!(
-        provider.quota_parser() == ProviderQuotaParser::OpenCodeGo,
-        "OpenCode Go quota requires the OpenCode Go parser"
-    );
-    let url = match provider.quota_url() {
-        Some(url) => url,
-        None => endpoint_url(&provider.definition().base_url, "/v1/usage")?,
-    };
+pub(super) async fn fetch_windows(
+    provider: &ProviderRuntime,
+    url: &Url,
+    timeout: Option<Duration>,
+) -> anyhow::Result<Vec<Value>> {
     ensure!(
         url.origin() == provider.api_url().origin()
             && url.username().is_empty()
@@ -25,7 +42,11 @@ pub async fn fetch_opencode_go_quota(provider: &ProviderRuntime) -> anyhow::Resu
         "OpenCode Go usage must be on the same origin as the configured API"
     );
     let client = same_origin_quota_client()?;
-    let request = provider.apply_auth(client.get(url).header(ACCEPT, "application/json"));
+    let mut request =
+        provider.apply_auth(client.get(url.clone()).header(ACCEPT, "application/json"));
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
     let response = provider
         .apply_session_affinity(request, None)
         .send()

@@ -33,7 +33,10 @@ impl Drop for Panel {
 
 impl Panel {
     async fn start(root: &std::path::Path) -> Self {
-        let mut command = common::tokio_cli(root);
+        Self::start_with_cli(common::tokio_cli(root)).await
+    }
+
+    async fn start_with_cli(mut command: tokio::process::Command) -> Self {
         codex_mixin::platform::isolate_tokio_process_group(&mut command);
         let mut child = command
             .args(["panel", "--bind", "127.0.0.1:0"])
@@ -408,6 +411,91 @@ async fn headless_ducx_qr_is_streamed_and_login_completes() {
         serde_json::from_slice(&cli.stdout).expect("login must preserve JSON stdout");
     assert_eq!(result["executable"], executable.to_str().unwrap());
     assert!(String::from_utf8_lossy(&cli.stderr).contains("Scan this fixture QR"));
+}
+
+#[tokio::test]
+async fn go_panel_adds_a_key_and_returns_to_it_after_clearing_dashboard_credentials() {
+    use axum::{Json, Router, routing::get};
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/zen/go", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/zen/go/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"fixture-model"}]})) }),
+        )
+        .route(
+            "/zen/go/v1/usage",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer synthetic-go-key");
+                assert!(!headers.contains_key("cookie"));
+                Json(json!({"usage":{"weekly":{"status":"ok","percent":25}}}))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let metadata = root.path().join("models.json");
+    std::fs::write(&metadata, "{}").unwrap();
+    let mut command = common::tokio_cli(root.path());
+    command.env("CODEX_GATEWAY_MODEL_METADATA", metadata);
+    let panel = Panel::start_with_cli(command).await;
+    let config = root.path().join("config.json");
+    for (action, dashboard) in [
+        (
+            json!({"action":"provider_add","params":{"preset":"opencode-go","options":{
+                "key":"synthetic-go-key", "base_url":base
+            }}}),
+            false,
+        ),
+        (
+            json!({"action":"provider_update","params":{"id":"opencode-go","options":{
+                "quota_workspace_id":"wrk_synthetic", "quota_auth_cookie":"synthetic-go-cookie"
+            }}}),
+            true,
+        ),
+        (
+            json!({"action":"provider_update","params":{"id":"opencode-go","options":{
+                "clear_quota_workspace_id":true, "clear_quota_auth_cookie":true
+            }}}),
+            false,
+        ),
+    ] {
+        let output = tokio::time::timeout(ACTION_TIMEOUT, async {
+            panel.stream_action(action).await.text().await.unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!output.contains("synthetic-go-"));
+        let terminal = assert_stream_contract(&output).pop().unwrap();
+        assert_eq!(terminal["type"], "result", "{output}");
+        let stored = codex_mixin::config::load_stored_config_from_path(&config)
+            .unwrap()
+            .unwrap();
+        let provider = stored
+            .providers
+            .iter()
+            .find(|p| p.id == "opencode-go")
+            .unwrap();
+        assert_eq!(provider.quota_workspace_id.is_some(), dashboard);
+        assert_eq!(provider.quota_auth_cookie.is_some(), dashboard);
+        if dashboard {
+            // Never request a real dashboard, even with synthetic credentials.
+            continue;
+        }
+        let rows: Vec<Value> = panel
+            .client
+            .get(format!("{}/api/quota?provider=opencode-go", panel.url))
+            .bearer_auth(&panel.token)
+            .timeout(ACTION_TIMEOUT)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["remaining"], 75.0);
+    }
+    server.abort();
 }
 
 #[tokio::test]

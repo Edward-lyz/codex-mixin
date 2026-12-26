@@ -1,4 +1,6 @@
 mod common;
+#[path = "../desktop/src/quota_window.rs"]
+mod desktop_quota_window;
 
 use axum::{Json, Router, routing::get};
 use codex_mixin::{config::StoredGatewayConfig, provider::ProviderPreset};
@@ -96,6 +98,18 @@ async fn go_key_reports_fixed_resets_before_first_use_without_a_dashboard_login(
     assert_eq!(rows[2]["quota_id"], "monthly");
     assert_eq!(rows[2]["window_seconds"], Value::Null);
     assert_eq!(rows[2]["reset_at"], "2099-01-20T03:08:37.000Z");
+    // A reset countdown needs only the timestamp. The desktop pace marker
+    // must not infer a 30-day month from the CLI's label or quota ID.
+    let duration = |row: &Value| {
+        desktop_quota_window::infer_seconds(
+            row["window_seconds"].as_u64(),
+            row["quota_id"].as_str(),
+            row["label"].as_str().unwrap(),
+        )
+    };
+    assert_eq!(duration(&rows[0]), Some(18_000));
+    assert_eq!(duration(&rows[1]), Some(604_800));
+    assert_eq!(duration(&rows[2]), None);
     let plain = go_quota_output(axum::http::StatusCode::OK, usage, &[]).await;
     assert!(plain.contains("remaining 100.0%"), "{plain}");
     assert!(plain.contains("2099-01-05T00:00:00.000Z"), "{plain}");

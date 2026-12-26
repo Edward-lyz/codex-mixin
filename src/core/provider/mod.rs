@@ -18,8 +18,6 @@ pub use default_account::{
     reconcile_default_openai_account, validate_default_openai_account,
 };
 pub use kiro::fetch_kiro_quota;
-mod opencode_go;
-pub use opencode_go::fetch_opencode_go_quota;
 mod adapter;
 pub mod baidu;
 pub mod capabilities;
@@ -34,6 +32,7 @@ pub use oauth_binding::{
 };
 mod model_alias;
 mod model_order;
+mod opencode_go;
 mod pricing;
 pub(crate) use model_alias::{flat_model_id, unflatten_model_id};
 pub use model_order::{ModelOrder, compare_model_ids};

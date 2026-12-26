@@ -88,12 +88,15 @@ impl ProviderRuntime {
             .map(|path| endpoint_url(&definition.base_url, path))
             .transpose()
             .with_context(|| format!("provider {} image generation URL", definition.id))?;
-        let quota_url = definition
+        let mut quota_url = definition
             .quota_url
             .as_deref()
             .map(Url::parse)
             .transpose()
             .with_context(|| format!("provider {} quota URL", definition.id))?;
+        if definition.quota_parser == ProviderQuotaParser::OpenCodeGo {
+            quota_url = super::opencode_go::usage_url(&definition, quota_url)?;
+        }
         let custom_headers = if definition.enabled {
             resolve_custom_headers_from_env(
                 &definition.request_policy.custom_headers_from_env,

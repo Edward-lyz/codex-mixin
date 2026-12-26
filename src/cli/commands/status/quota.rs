@@ -148,11 +148,11 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                     }
                     return (index, provider_results);
                 }
-                if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo {
+                if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo && provider.quota_url().is_none() {
                     provider_results.extend(
                         fetch_opencode_go_quota_results(
                             &client,
-                            provider,
+                            provider.definition(),
                             OPENCODE_GO_DASHBOARD_BASE,
                         )
                         .await,
@@ -175,6 +175,9 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                 };
                 let result = fetch_provider_quota_usage(provider, &url, None).await;
                 match result {
+                    Ok((_, serde_json::Value::Array(rows))) if provider.quota_parser() == ProviderQuotaParser::OpenCodeGo => {
+                        provider_results.extend(rows);
+                    }
                     Ok((usage, raw)) => {
                         let currency = if usage.raw_unit {
                             None
