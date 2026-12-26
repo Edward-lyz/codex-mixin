@@ -677,9 +677,38 @@ fn select_api(m: &PluginManifest) -> anyhow::Result<Api> {
         })
 }
 
+// Each of these capabilities needs a grant for a key declared under this exact method.
+const CREDENTIAL_METHODS: &[(&str, &str)] = &[
+    ("auth.browser@1", "auth.complete"),
+    ("auth.refresh@1", "auth.refresh"),
+    ("auth.checkin@1", "auth.checkin"),
+    ("auth.calls@1", "auth.calls"),
+    ("auth.actions@1", "auth.action"),
+    ("host.reports.accounts@1", "host.reports.accounts"),
+    ("provider.account_pool@1", "provider.account_pool"),
+    ("auth.interactive@1", "auth.callback"),
+    ("auth.import@1", "auth.import"),
+];
+
+fn missing_credential_method(m: &PluginManifest, cap: &str) -> Option<&'static str> {
+    CREDENTIAL_METHODS.iter().find_map(|&(grant, method)| {
+        (cap == grant
+            && m.permissions
+                .credentials
+                .get(method)
+                .is_none_or(Vec::is_empty))
+        .then_some(method)
+    })
+}
+
+fn credential_hint(method: &str) -> String {
+    format!("declare at least one secret key in permissions.credentials[{method:?}]")
+}
+
 impl Api {
     pub(crate) fn supports(self, m: &PluginManifest, cap: &str) -> bool {
         SUPPORTED.contains(&cap)
+            && missing_credential_method(m, cap).is_none()
             && match cap {
                 "auth.browser@1" | "auth.refresh@1" => {
                     m.runtime.kind == PluginRuntimeKind::NodeStdio
@@ -709,7 +738,8 @@ impl Api {
                         && m.capabilities.agent.is_some()
                         && m.requires.iter().any(|c| c == "agent.patches@1")
                 }
-                "auth.interactive@1" | "auth.import@1" => {
+                "auth.interactive@1" | "auth.import@1" | "auth.checkin@1" | "auth.calls@1"
+                | "auth.actions@1" => {
                     self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
@@ -792,26 +822,10 @@ impl Api {
                         && m.permissions.read_body
                         && m.permissions.mutate_body
                 }
-                "auth.checkin@1" | "auth.calls@1" => {
-                    self.minor >= 1
-                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
-                        && m.capabilities.provider.is_some()
-                        && m.permissions.secrets == SecretAccess::OwnNamespace
-                        && m.permissions
-                            .credentials
-                            .contains_key(cap.trim_end_matches("@1"))
-                }
                 "auth.vendor_cli@1" => {
                     self.minor >= 1
                         && m.runtime.kind == PluginRuntimeKind::NodeStdio
                         && m.capabilities.provider.is_some()
-                }
-                "auth.actions@1" => {
-                    self.minor >= 1
-                        && m.runtime.kind == PluginRuntimeKind::NodeStdio
-                        && m.capabilities.provider.is_some()
-                        && m.permissions.secrets == SecretAccess::OwnNamespace
-                        && m.permissions.credentials.contains_key("auth.action")
                 }
                 "gateway.on_request@1" => {
                     self.minor >= 1
@@ -838,9 +852,6 @@ impl Api {
                             .as_ref()
                             .is_some_and(|p| p.credential_purpose.is_some())
                         && m.permissions.secrets == SecretAccess::OwnNamespace
-                        && m.permissions
-                            .credentials
-                            .contains_key("provider.account_pool")
                 }
                 "provider.fetch@1" => {
                     self.minor >= 1
@@ -893,6 +904,8 @@ pub(crate) fn check_host_requirements(m: &PluginManifest) -> anyhow::Result<()> 
         }
         let reason = if !SUPPORTED.contains(&cap.as_str()) {
             "unknown to this host".to_owned()
+        } else if let Some(method) = missing_credential_method(m, cap) {
+            credential_hint(method)
         } else if let Some(other) = SUPPORTED_APIS.iter().find(|v| v.supports(m, cap)) {
             format!("available on API {}.{}", other.major, other.minor)
         } else {
@@ -929,10 +942,16 @@ pub fn offer(
         {
             continue;
         }
-        ensure!(
-            negotiated.supports(m, cap) && m.requires.iter().chain(&m.optional).any(|c| c == cap),
-            "undeclared or unsupported grant: {cap}"
-        );
+        let required = m.requires.contains(cap);
+        let declared = required || m.optional.contains(cap);
+        if !declared || !negotiated.supports(m, cap) {
+            // Preview offers the required grants too. A missing declaration cannot be
+            // repaired by approving another grant.
+            if required && let Some(method) = missing_credential_method(m, cap) {
+                anyhow::bail!("missing_capability: {cap} ({})", credential_hint(method));
+            }
+            anyhow::bail!("undeclared or unsupported grant: {cap}");
+        }
         offered.insert(cap.clone());
     }
     ensure!(
@@ -1017,17 +1036,7 @@ pub fn offer(
             .or_default()
             .insert(key.into());
     }
-    for (cap, method) in [
-        ("auth.browser@1", "auth.complete"),
-        ("auth.refresh@1", "auth.refresh"),
-        ("auth.checkin@1", "auth.checkin"),
-        ("auth.calls@1", "auth.calls"),
-        ("auth.actions@1", "auth.action"),
-        ("host.reports.accounts@1", "host.reports.accounts"),
-        ("provider.account_pool@1", "provider.account_pool"),
-        ("auth.interactive@1", "auth.callback"),
-        ("auth.import@1", "auth.import"),
-    ] {
+    for &(cap, method) in CREDENTIAL_METHODS {
         if offered.contains(cap) {
             ensure!(
                 credentials.contains_key(method),
