@@ -1517,10 +1517,25 @@ async fn only_effective_same_bind_edits_publish_a_new_gateway() {
     .await
     .unwrap();
     assert!(models().await.contains(&"before-fixture".to_owned()));
+    assert!(save_stored_config_to_path(&path, &stored).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{");
     for id in ["second", "third"] {
         stored.providers[0].selected_models = vec![id.into()];
         stored.providers[0].cached_models[0].id = id.into();
-        save_stored_config_to_path(&path, &stored).unwrap();
+        if id == "second" {
+            // Publish an externally recovered, valid encrypted config atomically.
+            // The ordinary writer must not overwrite the unreadable original.
+            let recovered = root.join("recovered.json");
+            fs::copy(
+                root.join("config.json.key"),
+                root.join("recovered.json.key"),
+            )
+            .unwrap();
+            save_stored_config_to_path(&recovered, &stored).unwrap();
+            fs::rename(&recovered, &path).unwrap();
+        } else {
+            save_stored_config_to_path(&path, &stored).unwrap();
+        }
         applied().await;
         let ids = models().await;
         assert!(

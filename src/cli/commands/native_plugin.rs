@@ -553,22 +553,7 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             method,
             params_json,
             json: _,
-        } => {
-            let params_json = if params_json == "@env:CODEX_MIXIN_PAGE_SERVICE_PARAMS" {
-                std::env::var("CODEX_MIXIN_PAGE_SERVICE_PARAMS")
-                    .context("missing page service params")?
-            } else {
-                params_json
-            };
-            anyhow::ensure!(
-                params_json.len() <= 16 * 1024,
-                "page service params exceed 16 KiB"
-            );
-            let params: Value =
-                serde_json::from_str(&params_json).context("invalid page service JSON")?;
-            anyhow::ensure!(params.is_object(), "page service params must be an object");
-            print_json(&native_plugins::page_service(&id, &revision, &method, params).await?)
-        }
+        } => run_page_service(id, revision, method, params_json).await,
         NativePluginCommand::PageRead {
             id_positional,
             id,
@@ -605,6 +590,26 @@ pub(in crate::cli) async fn run(command: NativePluginCommand) -> anyhow::Result<
             )?)
         }
     }
+}
+
+async fn run_page_service(
+    id: String,
+    revision: String,
+    method: String,
+    params_json: String,
+) -> anyhow::Result<()> {
+    let params_json = if params_json == "@env:CODEX_MIXIN_PAGE_SERVICE_PARAMS" {
+        std::env::var("CODEX_MIXIN_PAGE_SERVICE_PARAMS").context("missing page service params")?
+    } else {
+        params_json
+    };
+    anyhow::ensure!(
+        params_json.len() <= 16 * 1024,
+        "page service params exceed 16 KiB"
+    );
+    let params: Value = serde_json::from_str(&params_json).context("invalid page service JSON")?;
+    anyhow::ensure!(params.is_object(), "page service params must be an object");
+    print_json(&native_plugins::page_service(&id, &revision, &method, params).await?)
 }
 
 async fn remove_plugin(arg: PluginIdArg) -> anyhow::Result<()> {
