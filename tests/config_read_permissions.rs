@@ -280,6 +280,46 @@ fn relocation_checks_custom_client_and_recovers_interrupted_references() {
     assert!(!journal.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_fix_reports_permission_repair_as_one_json_document() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    save_stored_config_to_path(&config, &StoredGatewayConfig::default()).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    // An unreadable runtime record leaves a separate issue for the final
+    // report and prevents doctor from trying to start a background process.
+    fs::write(root.join("runtime.json"), b"{").unwrap();
+
+    let repair = || {
+        let output = common::cli(root)
+            .args([
+                "--no-tui",
+                "--json-errors",
+                "doctor",
+                "--quick",
+                "--fix",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let report = repair();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["repairs"][0]["fix"], "fix_config_permissions");
+    assert_eq!(report["repairs"][0]["ok"], true);
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(repair().get("repairs").is_none());
+}
+
 #[test]
 fn provider_list_keeps_state_directory_permissions() {
     let directory = tempfile::tempdir().unwrap();
