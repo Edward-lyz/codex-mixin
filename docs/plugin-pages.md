@@ -44,6 +44,18 @@
 - `mixin.plugin.open("plugin-id")` 在当前页面上方打开已安装或市场插件的详情，返回 `{ opened: true }`。详情可以由用户进一步操作。可见页面每 1.5 秒可发起一次。现有 `mixin.openPlugin(id)` 仍返回布尔值。
 - `mixin.open(url)` 打开外部 HTTP(S) 页面。`mixin.copy(text)` 和 `mixin.text.copy(text)` 将文字写入剪贴板。`mixin.image.copy(png)` 写入 PNG，`mixin.image.save(png, name)` 通过浏览器下载 PNG。操作由当前可见页面上的用户交互发起，并在宿主面板中确认。图片为最多 16 MiB 的 PNG Blob。图片剪贴板需要支持 Clipboard API 的浏览器环境。浏览器下载返回 `{ path: "" }`。
 
+### 选择枚举项
+
+清单 2 的 `select` 设置在页面和 `plugin config set` 中都使用 `options[].value`，大小写必须一致。例如 `mode` 选项为 `{"label":"Slow","value":"slow"}` 时，提交 `"slow"`。传入未声明的值会拒绝整次修改，原设置和页面版本保持不变。短选项列表会直接出现在错误提示中。完整列表可在 `plugin status --json` 中查看对应插件的 `manifest.settings_schema`。
+
+已安装的插件若声明了上述 `mode` 选项，在任意目录将 `ID` 换成插件 ID 后运行下面的命令。最后一条清除覆盖值，恢复清单默认值。通过宿主更改设置后，需重新获取页面版本。
+
+```sh
+codex-mixin --no-tui plugin config get ID --json
+codex-mixin --no-tui --json-errors plugin config set --id ID --values-json '{"mode":"slow"}' --json
+codex-mixin --no-tui plugin config set --id ID --values-json '{"mode":null}' --json
+```
+
 ## 面板、替换和服务
 
 - `ui.panels` 最多声明八个插件面板。每项以 `id`、`slot`、`title`、`html` 声明，可沿用页面的 `styles`、`scripts`、`assets`。槽位为 `agents`（Agent）、`usage`（用量）、`settings`（高级）或 `provider`（供应商详情）。供应商面板的 `mixin.context.provider` 包含显示名称和 ID。页面桥按面板内容调整 iframe，高度不超过 2400 px。

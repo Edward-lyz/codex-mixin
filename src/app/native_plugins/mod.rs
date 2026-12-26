@@ -788,7 +788,8 @@ pub async fn set_config(
     let has_provider = {
         let _lock = lock_state(&plugin_root)?;
         let loaded = load_plugin(&plugin_root, id)?;
-        validate_settings_patch(&loaded.manifest, &values, &secret_updates)?;
+        validate_settings_patch(&loaded.manifest, &values, &secret_updates)
+            .map_err(|source| super::error::OperationError::BeforeCommit { source })?;
 
         let mut state = load_state(&plugin_root)?;
         let record = state
@@ -1993,6 +1994,9 @@ fn validate_settings_patch(
             continue;
         }
         match field.kind {
+            SettingFieldKind::Select if manifest.schema_version == 2 => {
+                field.validate_selection(value)?;
+            }
             SettingFieldKind::Text | SettingFieldKind::Select => {
                 ensure!(value.is_string(), "setting `{key}` must be a string");
             }
