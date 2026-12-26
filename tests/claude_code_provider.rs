@@ -515,71 +515,85 @@ async fn claude_code_login_serves_tool_turns_on_one_cli_process() {
     assert_eq!(output_text(&third), "process turn 2: again");
 }
 
-#[tokio::test]
-async fn partial_reply_keeps_the_active_week_with_its_original_capture_time() {
-    let root = tempfile::tempdir().unwrap();
-    let snapshot = root.path().join("oauth/claude-code-limits.json");
-    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-    let now = chrono::Utc::now();
-    let captured = now.timestamp_millis() - 3_600_000;
-    let week_reset = now.timestamp() + 86_400;
-    // Older snapshots timestamped the whole reply. On restart the first
-    // reply can report only the five-hour allowance (yetone/magpie 980a4b98).
-    fs::write(
-        &snapshot,
-        json!({
-            "captured_at_ms": captured,
-            "windows": {
-                "five_hour": {"utilization": 0.1, "reset": now.timestamp() - 60},
-                "seven_day": {"utilization": 0.25, "reset": week_reset}
+async fn quota_rows(root: &Path, path: &std::ffi::OsStr) -> Vec<Value> {
+    let output = common::tokio_cli(root)
+        .env("PATH", path)
+        .args(["--no-tui", "quota", "--provider", "claude-code", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+async fn allowance_turn(address: SocketAddr, text: &str) {
+    let input = [json!({
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": format!("Reply with exactly OK ({text})")}]
+    })];
+    assert_eq!(output_text(&turn(address, &input).await), "OK");
+}
+
+// The stream need not wait for the snapshot to reach disk.
+async fn next_snapshot(path: &Path, after: i64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(bytes) = fs::read(path) {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if value["captured_at_ms"].as_i64().unwrap() > after {
+                return value;
             }
-        })
-        .to_string(),
+        }
+        assert!(Instant::now() < deadline, "allowance was never saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn set_account(root: &Path, account: &str) {
+    let profile = root.join("home/.claude");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join(".claude.json"),
+        json!({"oauthAccount": {"accountUuid": account}}).to_string(),
     )
     .unwrap();
-    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
-    let mut input = Vec::new();
-    for attempt in 0..3 {
-        if attempt == 2 {
-            let mut previous: Value =
-                serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
-            previous["windows"]["seven_day"]["reset"] = json!(now.timestamp() - 30);
-            fs::write(&snapshot, previous.to_string()).unwrap();
-        }
-        input.push(json!({
-            "type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": format!("Reply with exactly OK (five-hour only, {attempt})")}]
-        }));
-        assert_eq!(output_text(&turn(address, &input).await), "OK");
-        input.push(json!({
-            "type": "message", "role": "assistant",
-            "content": [{"type": "output_text", "text": "OK"}]
-        }));
-        let output = common::tokio_cli(root.path())
-            .env("PATH", &path)
-            .args(["--no-tui", "quota", "--provider", "claude-code", "--json"])
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+}
+
+#[tokio::test]
+async fn partial_reply_keeps_only_this_accounts_active_week_with_its_capture_time() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("oauth/claude-code-limits.json");
+    set_account(root.path(), "synthetic-account-a");
+    let (gateway, address, _) = start_claude_gateway(root.path()).await;
+    allowance_turn(address, "both windows").await;
+    let initial = next_snapshot(&snapshot, 0).await;
+    assert!(!initial.to_string().contains("synthetic-account-a"));
+    let captured = initial["captured_at_ms"].as_i64().unwrap();
+    let week_reset = initial["windows"]["seven_day"]["reset"].as_f64().unwrap() as i64;
+    drop(gateway);
+
+    // On restart the first reply can report only the five-hour allowance
+    // (yetone/magpie 980a4b98). The week must not be dated as a new reading.
+    let (gateway, address, path) = start_claude_gateway(root.path()).await;
+    let mut latest = captured;
+    for _ in 0..2 {
+        allowance_turn(address, "five-hour only").await;
+        let current = next_snapshot(&snapshot, latest).await;
+        latest = current["captured_at_ms"].as_i64().unwrap();
+        let rows = quota_rows(root.path(), &path).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0]["quota_id"], "five_hour");
         assert_eq!(rows[0]["used"], 35.0);
         assert_eq!(rows[0]["window_seconds"], 18_000);
         let observed =
             chrono::DateTime::parse_from_rfc3339(rows[0]["stale_at"].as_str().unwrap()).unwrap();
-        assert!(observed.timestamp_millis() > captured);
-        if attempt == 2 {
-            assert_eq!(rows.len(), 1, "the expired week must stay gone");
-            continue;
-        }
-        assert_eq!(rows.len(), 2);
+        assert_eq!(observed.timestamp_millis(), latest);
         assert_eq!(rows[1]["quota_id"], "seven_day");
-        assert_eq!(rows[1]["remaining"], 75.0);
+        assert_eq!(rows[1]["remaining"], 95.0);
         assert_eq!(rows[1]["window_seconds"], 604_800);
         assert_eq!(
             rows[1]["reset_at"],
@@ -594,6 +608,60 @@ async fn partial_reply_keeps_the_active_week_with_its_original_capture_time() {
                 .to_rfc3339()
         );
     }
+    drop(gateway);
+
+    set_account(root.path(), "synthetic-account-b");
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
+    let cold = quota_rows(root.path(), &path).await;
+    assert_eq!(cold.len(), 1);
+    assert!(cold[0]["value"].is_null() && cold[0]["error"].is_string());
+    allowance_turn(address, "five-hour only").await;
+    let mut current = next_snapshot(&snapshot, latest).await;
+    assert!(current["windows"]["seven_day"].is_null());
+    let rows = quota_rows(root.path(), &path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["quota_id"], "five_hour");
+
+    // A matching owner is still insufficient if the old period has ended.
+    latest = current["captured_at_ms"].as_i64().unwrap();
+    current["windows"]["seven_day"] = json!({
+        "utilization": 0.25, "reset": chrono::Utc::now().timestamp() - 60
+    });
+    fs::write(&snapshot, current.to_string()).unwrap();
+    allowance_turn(address, "five-hour only").await;
+    let current = next_snapshot(&snapshot, latest).await;
+    assert!(current["windows"]["seven_day"].is_null());
+}
+
+#[tokio::test]
+async fn allowance_lock_contention_does_not_hold_up_the_stream_or_reuse_unbound_windows() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("oauth/claude-code-limits.json");
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
+    // A login without an account ID provides no evidence for carrying the
+    // previous week forward, even if the provider ID did not change.
+    allowance_turn(address, "both windows").await;
+    let initial = next_snapshot(&snapshot, 0).await;
+    allowance_turn(address, "five-hour only").await;
+    let current = next_snapshot(&snapshot, initial["captured_at_ms"].as_i64().unwrap()).await;
+    assert!(current["windows"]["seven_day"].is_null());
+    let rows = quota_rows(root.path(), &path).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["quota_id"], "five_hour");
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(snapshot.with_extension("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        allowance_turn(address, "both windows"),
+    )
+    .await
+    .expect("stream waited on a contended allowance lock");
+    drop(lock);
 }
 
 #[test]
@@ -638,6 +706,16 @@ fn claude_code_allowance_from_replies_reaches_quota() {
     assert_eq!(rows[0]["used"], 35.0);
     assert_eq!(rows[0]["remaining"], 65.0);
     assert_eq!(rows[1]["used"], 5.0);
+
+    // Before a new reply arrives there is no reading for the next week.
+    let mut expired: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    expired["windows"]["seven_day"]["reset"] = json!(chrono::Utc::now().timestamp() - 60);
+    fs::write(&snapshot, expired.to_string()).unwrap();
+    let output = quota.output().unwrap();
+    assert!(output.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["quota_id"], "five_hour");
 
     // A missing measurement cannot stand in for a reported zero.
     fs::write(
