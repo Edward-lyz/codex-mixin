@@ -43,6 +43,10 @@ codex-mixin --no-tui plugin update my-plugin --source 'npm:@example/mixin-plugin
 
 默认来源分别为 `https://registry.npmjs.org` 和 `https://codeload.github.com`。可信镜像可使用环境变量 `CODEX_MIXIN_PLUGIN_NPM_REGISTRY` 或 `CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN` 显式指定。镜像值只接受 HTTPS origin 或数值环回 HTTP origin。镜像是审批身份的一部分，切换镜像后已有审批和固定来源的更新授权不会沿用。
 
+如果下载失败，错误会指出失败的是 npm 版本信息、npm 包还是 GitHub 归档，并显示来源主机和对应的环境变量。连接中断或超时时，先核对网络、代理和镜像设置。遇到 HTTP 404 时，核对包名、版本或提交。已有安装可用 `plugin source ID --json` 核对来源与审批回执。
+
+查询 npm 版本或暂存外部包失败时，`--json-errors` 返回 `before_commit` 和 `committed: false`。原有安装和授权保持不变。服务恢复后可重试原命令，宿主仍会核验审批摘要。
+
 ## 恢复丢失的插件包
 
 如果 `plugin status` 提示安装目录丢失，且原安装记录和审批回执仍在，可在任意目录用插件 ID 恢复原包。将 `my-plugin` 换成提示中的 ID。

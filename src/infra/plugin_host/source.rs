@@ -14,6 +14,8 @@ use crate::plugin::PluginManifest;
 
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const GITHUB_ARCHIVE_ORIGIN: &str = "https://codeload.github.com";
+const NPM_REGISTRY_ENV: &str = "CODEX_MIXIN_PLUGIN_NPM_REGISTRY";
+const GITHUB_ARCHIVE_ENV: &str = "CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN";
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 // GitHub's public codeload service accepts full 40-digit Git commit IDs.
 const GIT_COMMIT_HEX_BYTES: usize = 40;
@@ -54,7 +56,7 @@ impl ExternalSource {
             ensure!(valid_npm_package(package), "invalid npm package name");
             let version = semver::Version::parse(pinned)
                 .context("npm source requires an exact SemVer version")?;
-            let origin = source_origin("CODEX_MIXIN_PLUGIN_NPM_REGISTRY", NPM_REGISTRY)?;
+            let origin = source_origin(NPM_REGISTRY_ENV, NPM_REGISTRY)?;
             return Ok(Some(Self::Npm {
                 package: package.into(),
                 version,
@@ -77,10 +79,7 @@ impl ExternalSource {
                     && pinned.bytes().all(|b| b.is_ascii_hexdigit()),
                 "GitHub source requires a full 40-digit commit ID"
             );
-            let origin = source_origin(
-                "CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN",
-                GITHUB_ARCHIVE_ORIGIN,
-            )?;
+            let origin = source_origin(GITHUB_ARCHIVE_ENV, GITHUB_ARCHIVE_ORIGIN)?;
             return Ok(Some(Self::Github {
                 repository: repository.to_ascii_lowercase(),
                 commit: pinned.to_ascii_lowercase(),
@@ -188,9 +187,11 @@ impl ExternalSource {
                 (url, None)
             }
         };
-        let response = fetch(&download).await?;
-        let bytes =
-            read_bounded_response(response, MAX_ARCHIVE_BYTES, "native plugin archive").await?;
+        let (label, setting) = match self {
+            Self::Npm { .. } => ("npm archive", NPM_REGISTRY_ENV),
+            Self::Github { .. } => ("GitHub archive", GITHUB_ARCHIVE_ENV),
+        };
+        let bytes = fetch(&download, MAX_ARCHIVE_BYTES, label, setting).await?;
         if let Some(integrity) = &integrity {
             verify_npm_integrity(integrity, &bytes)?;
         }
@@ -287,10 +288,11 @@ async fn metadata(origin: &Url, package: &str, version: &str) -> anyhow::Result<
         .pop_if_empty()
         .push(package)
         .push(version);
-    let bytes = read_bounded_response(
-        fetch(&endpoint).await?,
+    let bytes = fetch(
+        &endpoint,
         MAX_METADATA_BYTES,
         "npm version metadata",
+        NPM_REGISTRY_ENV,
     )
     .await?;
     let metadata: NpmMetadata =
@@ -323,7 +325,7 @@ fn verify_npm_integrity(integrity: &str, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn fetch(url: &Url) -> anyhow::Result<reqwest::Response> {
+async fn fetch(url: &Url, max_bytes: usize, label: &str, setting: &str) -> anyhow::Result<Vec<u8>> {
     static CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
         crate::platform::proxy::auto_proxy(Client::builder())
             .redirect(reqwest::redirect::Policy::none())
@@ -333,16 +335,42 @@ async fn fetch(url: &Url) -> anyhow::Result<reqwest::Response> {
     let client = CLIENT
         .as_ref()
         .map_err(|_| anyhow::anyhow!("could not create package download client"))?;
+    // A registry can choose the archive path. Only its validated origin belongs in errors.
+    let origin = url.origin().ascii_serialization();
+    let network_error = |error: reqwest::Error| {
+        let reason = if error.is_timeout() {
+            "timed out"
+        } else {
+            "failed"
+        };
+        anyhow::Error::new(error.without_url()).context(format!(
+            "{label} download from {origin} {reason}. Check the network and proxy. Verify {setting} if set"
+        ))
+    };
     let response = client
         .get(url.clone())
         .send()
         .await
-        .map_err(reqwest::Error::without_url)
-        .context("download native plugin source")?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "native plugin source returned HTTP {} (redirects are disabled)",
-        response.status()
-    );
-    Ok(response)
+        .map_err(network_error)?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let hint = match status {
+            status if status.is_redirection() => "HTTP redirects are disabled",
+            reqwest::StatusCode::NOT_FOUND => "Check that the requested package or revision exists",
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                "Check your access to this source"
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => "Wait before retrying",
+            _ => "Check service availability",
+        };
+        anyhow::bail!(
+            "{label} download from {origin} returned HTTP {status}. {hint}. Verify {setting} if set"
+        );
+    }
+    read_bounded_response(response, max_bytes, label)
+        .await
+        .map_err(|error| match error.downcast::<reqwest::Error>() {
+            Ok(cause) => network_error(cause),
+            Err(error) => error,
+        })
 }

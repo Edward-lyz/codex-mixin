@@ -682,9 +682,34 @@ async fn approved_aggregates_keep_paired_samples_and_private_resets() {
 }
 
 #[tokio::test]
+async fn interrupted_registry_request_names_the_origin_without_the_package_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let output = run_cli_output(
+        temp.path(),
+        &["plugin", "plan", "npm:private-fixture@1.0.0"],
+        &[("CODEX_MIXIN_PLUGIN_NPM_REGISTRY", &origin)],
+    )
+    .await;
+    task.abort();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("npm version metadata") && error.contains(&origin));
+    assert!(error.contains("proxy") && error.contains("CODEX_MIXIN_PLUGIN_NPM_REGISTRY"));
+    assert!(!error.contains("private-fixture"));
+    assert!(!temp.path().join("native-plugins/state.json").exists());
+}
+
+#[tokio::test]
 async fn external_plugin_sources_validate_artifacts_without_executing_install_hooks() {
     use base64::Engine;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const NPM_ENV: &str = "CODEX_MIXIN_PLUGIN_NPM_REGISTRY";
     const GITHUB_ENV: &str = "CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN";
@@ -740,9 +765,14 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
     let new = digest("/npm-new.tgz");
     let plain = digest("/plain.tgz");
     let redirects = Arc::clone(&hit_redirect);
+    let fail_next_archive = Arc::new(AtomicBool::new(false));
+    let unavailable = Arc::clone(&fail_next_archive);
     let origin = base.clone();
     let app = Router::new().fallback(get(move |uri: axum::extract::OriginalUri| {
         let response = match uri.0.path() {
+            "/npm-new.tgz" if unavailable.swap(false, Ordering::Relaxed) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "private-registry-response").into_response()
+            }
             "/fixture/1.0.0" => Json(json!({"name":"fixture","version":"1.0.0","dist":{
                 "tarball":format!("{origin}/npm-old.tgz"),"integrity":old
             }}))
@@ -836,6 +866,10 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
             .await
             .contains("exact SemVer")
     );
+    let missing = fail(&["plugin", "plan", "npm:fixture@9.0.0", "--json"]).await;
+    assert!(missing.contains("npm version metadata") && missing.contains("HTTP 404"));
+    assert!(missing.contains(&base) && missing.contains(NPM_ENV));
+    assert!(!missing.contains("/fixture/9.0.0"));
     assert!(
         fail(&["plugin", "plan", "npm:fixture@1.2.0", "--json"])
             .await
@@ -916,21 +950,35 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
         .await
         .contains("stale_plan")
     );
-    let updated = run_cli_json(
-        root,
-        &[
-            "plugin",
-            "update",
-            "npm-fixture",
-            "--source",
-            next,
-            "--approve-plan",
-            plan["plan_digest"].as_str().unwrap(),
-            "--json",
-        ],
-        &env,
-    )
-    .await;
+    let update = [
+        "plugin",
+        "update",
+        "npm-fixture",
+        "--source",
+        next,
+        "--approve-plan",
+        plan["plan_digest"].as_str().unwrap(),
+        "--json",
+    ];
+    // A failed download must leave the installed version and the pending approval usable.
+    let state = root.join("native-plugins/state.json");
+    let original_state = fs::read(&state).unwrap();
+    fail_next_archive.store(true, Ordering::Relaxed);
+    let failure = fail(&update).await;
+    let envelope: Value = serde_json::from_str(failure.lines().last().unwrap()).unwrap();
+    assert_eq!(envelope["error"]["code"], "before_commit");
+    assert_eq!(envelope["error"]["committed"], false);
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("plugin installation unchanged"));
+    assert!(message.contains("npm archive") && message.contains("HTTP 503"));
+    assert!(message.contains(&base) && message.contains(NPM_ENV));
+    assert!(!failure.contains("/npm-new.tgz") && !failure.contains("private-registry-response"));
+    assert_eq!(fs::read(&state).unwrap(), original_state);
+    assert_eq!(
+        run_cli_json(root, &["plugin", "source", "npm-fixture", "--json"], &env).await,
+        source
+    );
+    let updated = run_cli_json(root, &update, &env).await;
     assert_eq!(updated["source"], next);
 
     let github = format!("github:demo/repo@{COMMIT_ONE}");
@@ -977,11 +1025,10 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
             .contains("full 40-digit commit")
     );
     let redirect = format!("github:demo/redirect@{COMMIT_ONE}");
-    assert!(
-        fail(&["plugin", "plan", &redirect, "--json"])
-            .await
-            .contains("redirects are disabled")
-    );
+    let rejection = fail(&["plugin", "plan", &redirect, "--json"]).await;
+    assert!(rejection.contains("redirects are disabled"));
+    assert!(rejection.contains("GitHub archive") && rejection.contains(GITHUB_ENV));
+    assert!(rejection.contains(&base) && !rejection.contains("/destination"));
     assert_eq!(hit_redirect.load(Ordering::Relaxed), 0);
     let unsafe_path = format!("github:demo/unsafe@{COMMIT_ONE}");
     assert!(

@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
+use super::super::error::OperationError;
 use crate::plugin::{PluginManifest, PluginPermissions, negotiation, validate_plugin_id};
 use crate::plugin_host::source::ExternalSource;
 use crate::plugin_host::{
@@ -126,6 +127,13 @@ pub fn source_diagnostics(id: &str) -> anyhow::Result<Value> {
     )
 }
 
+// Both the version lookup and package staging finish before any installation changes.
+fn download_context() -> OperationError {
+    OperationError::BeforeCommit {
+        source: anyhow::anyhow!("plugin installation unchanged"),
+    }
+}
+
 pub async fn check_update(id: &str, candidate: Option<&str>) -> anyhow::Result<Value> {
     let previous = load_plugin(&root()?, id)?;
     let recorded = recorded_source(&previous.record);
@@ -140,7 +148,7 @@ pub async fn check_update(id: &str, candidate: Option<&str>) -> anyhow::Result<V
                     .is_some_and(|r| r.source_identity == external.identity()),
                 "current source origin differs from the installed pin"
             );
-            let Some(next) = external.latest_npm().await? else {
+            let Some(next) = external.latest_npm().await.with_context(download_context)? else {
                 let status = if matches!(external, ExternalSource::Npm { .. }) {
                     "current"
                 } else {
@@ -417,7 +425,8 @@ impl Candidate {
         if let Some(external) = ExternalSource::parse(source)? {
             let identity = external.identity();
             check_source(&identity)?;
-            let (manifest, artifact) = external.stage(stage).await?;
+            let (manifest, artifact) =
+                external.stage(stage).await.with_context(download_context)?;
             return Ok(Self {
                 manifest,
                 source: external.spec(),
