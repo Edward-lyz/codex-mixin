@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use crate::config::{GatewayConfig, load_stored_config_read_only, stored_config_path};
 use crate::provider::{
-    ModelSelectionMode, ProviderModel, compare_model_ids, official_models_from_catalog,
+    ModelSelectionMode, OAuthBindingIssue, OAuthBindingState, ProviderModel, compare_model_ids,
+    official_models_from_catalog,
 };
 
 use super::{apply_official_context_overrides, load_template_catalog};
@@ -73,6 +74,7 @@ pub enum DefaultAccountIssue {
     Unavailable,
     Disabled,
     CredentialMissing,
+    AccessTokenExpired,
     Unreadable,
     AccountUnverified,
     AccountChanged,
@@ -84,6 +86,7 @@ impl DefaultAccountIssue {
             Self::Unavailable => "unavailable",
             Self::Disabled => "disabled",
             Self::CredentialMissing => "credential_missing",
+            Self::AccessTokenExpired => "access_token_expired",
             Self::Unreadable => "unreadable",
             Self::AccountUnverified => "account_unverified",
             Self::AccountChanged => "account_changed",
@@ -112,24 +115,16 @@ pub fn default_account_issue(config: &GatewayConfig) -> Option<DefaultAccountIss
     let Some(path) = config.default_openai_auth_path.as_deref() else {
         return Some(DefaultAccountIssue::CredentialMissing);
     };
-    let Some(expected) = binding.account_id.as_deref() else {
-        // A workspace login can name no ChatGPT account; it stays ready only
-        // while the credential still names none.
-        return match (
-            crate::provider::official_auth_available_at(path),
-            crate::provider::official_account_id_at(path),
-        ) {
-            (Ok(true), Ok(None)) => None,
-            (Ok(true), Ok(Some(_))) => Some(DefaultAccountIssue::AccountUnverified),
-            (Ok(false), _) => Some(DefaultAccountIssue::CredentialMissing),
-            (Err(_), _) | (_, Err(_)) => Some(DefaultAccountIssue::Unreadable),
-        };
+    let OAuthBindingState::ReauthRequired(issue) = binding.state_at(path) else {
+        return None;
     };
-    match crate::provider::official_account_id_at(path) {
-        Ok(Some(found)) if found == expected => None,
-        Ok(_) => Some(DefaultAccountIssue::AccountChanged),
-        Err(_) => Some(DefaultAccountIssue::Unreadable),
-    }
+    Some(match issue {
+        OAuthBindingIssue::CredentialMissing { .. } => DefaultAccountIssue::CredentialMissing,
+        OAuthBindingIssue::AccessTokenExpired => DefaultAccountIssue::AccessTokenExpired,
+        OAuthBindingIssue::Unreadable { .. } => DefaultAccountIssue::Unreadable,
+        OAuthBindingIssue::AccountUnverified { .. } => DefaultAccountIssue::AccountUnverified,
+        OAuthBindingIssue::AccountChanged { .. } => DefaultAccountIssue::AccountChanged,
+    })
 }
 
 /// Whether the migrated default account can serve outbound traffic.

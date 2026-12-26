@@ -4,13 +4,15 @@ Core discovers a virtual `official` provider from valid ChatGPT OAuth
 credentials. No manual provider entry or managed Codex installation is needed.
 `providers list --json` is read-only and does not create Mixin or Codex
 configuration. API-key-only and managed placeholder auth files are not treated
-as ChatGPT OAuth sessions. Account metadata is discovered locally; this is not
-a network verification of entitlement or token freshness.
+as ChatGPT OAuth sessions. Account metadata and access-token expiry are
+checked locally. Listing makes no request to verify a subscription or renew
+a token.
 
-Credential precedence is an explicitly signed-in Mixin session, then the
-existing Codex `auth.json`, then the account-specific macOS Codex Keychain
-record when file storage is absent. Other platforms support file discovery and
-independent browser login; native credential-store import there is not yet
+The default follows the active Codex login in `auth.json`, or the account-specific
+macOS Codex Keychain record when file storage is absent. An existing Mixin
+account for that identity keeps its own credentials. With no active Codex
+login, Mixin can use its own main login. Other platforms support file discovery
+and independent browser login. Native credential-store import there is not yet
 implemented. Credential-store errors are explicit, and no store is enumerated.
 
 To add an independent ChatGPT account, choose OpenAI (ChatGPT OAuth) in
@@ -19,8 +21,8 @@ Add Provider and enter a name, or run
 If available, the generated ID is `work`; its models use the `-work` suffix,
 for example `gpt-5.5-work`. Use `--id` to specify the ID explicitly.
 Sign in to a different account or workspace; a private browser window can help select it.
-The virtual `official` entry remains the default account; named providers are
-independent routes selected by their model suffix.
+The `official` alias follows the default account. A named provider that matches
+the active Codex login keeps its model suffix and can also serve bare model IDs.
 To sign into an existing account again, use **Re-authorize** on that provider
 or run `codex-mixin --no-tui provider reauthorize work`. Use `official` to
 reauthorize the default provider, or `setup --preset openai` to set up the
@@ -38,6 +40,26 @@ Mixin uses their current access token but does not rotate their refresh token.
 If an imported token expires before the official app renews it, the request
 fails with instructions to refresh the official session or sign in independently
 through Mixin. This avoids invalidating another application's refresh token.
+
+## Checking a login
+
+Run `codex-mixin --no-tui providers list` to see the recovery command for an
+affected provider. Add `--json` to read `binding_state`, `oauth_binding_source`
+and `codex_primary_account`. On the `official` row, `instance_id` identifies the
+underlying provider. Use that ID when recovering a specific account after a switch.
+
+| `binding_state` | What to do |
+| --- | --- |
+| `ready` | The login matches. Mixin can attempt renewal for an expired Mixin-owned token with a refresh token. Opaque tokens have no locally known expiry. |
+| `access_token_expired` | Renew the external login in Codex, or sign in to the same account with `codex-mixin --no-tui providers reauthorize <instance-id>`. Mixin-owned accounts without a refresh token need the same command. |
+| `credential_missing` | Sign back into the account. A stored account ID alone cannot authorize requests. |
+| `account_changed` or `account_unverified` | Switch back to the original account in Codex for an external login, or reauthorize the affected provider. |
+| `unreadable` | Check access to the saved login and retry the list command. |
+
+The next listing reflects a renewed or restored login. Checking these states
+does not change the provider's model selection or save a new account.
+
+## Model discovery
 
 When authenticated, model refresh uses the account's native Codex models API.
 Account-bound caches are rejected after an account change. A local Codex model
