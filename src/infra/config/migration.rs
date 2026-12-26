@@ -484,7 +484,8 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
         disable_routes_for_dropped_providers(&mut config);
         return Ok(config);
     }
-    let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))?;
+    let preset = ProviderPreset::parse(legacy.provider_preset.as_deref().unwrap_or("custom"))
+        .map_err(|_| anyhow!("unsupported legacy provider preset"))?;
     if preset == ProviderPreset::OpenAi {
         // The default ChatGPT account is not an API-key provider. Its login is
         // projected as a normal `openai` instance on read, so the legacy file
@@ -515,7 +516,7 @@ fn migrate_legacy_config(legacy: LegacyStoredGatewayConfig) -> anyhow::Result<St
             "openai_chat" | "openai-chat" | "chat_completions" | "chat-completions" => {
                 ProviderProtocol::OpenAiChat
             }
-            other => anyhow::bail!("unsupported legacy upstream kind: {other}"),
+            _ => anyhow::bail!("unsupported legacy upstream kind"),
         };
     }
     if let Some(path) = legacy.upstream_messages_path {
