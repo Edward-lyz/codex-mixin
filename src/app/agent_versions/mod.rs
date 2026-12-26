@@ -368,7 +368,7 @@ fn spec_for(id: &str) -> Option<&'static AgentSpec> {
 enum LatestSource {
     Npm(String),
     Brew { package: String, cask: bool },
-    ManagedPi,
+    ManagedPi { root: PathBuf },
 }
 
 /// How an installed CLI is brought up to date.
@@ -387,6 +387,18 @@ struct Updater {
 }
 
 impl Updater {
+    fn is_newer(&self, candidate: &str, current: &str) -> bool {
+        if matches!(self.latest, LatestSource::ManagedPi { .. }) {
+            // Pi validates both sources as SemVer. Preserve build metadata
+            // for display and release paths, but exclude it from precedence.
+            return semver::Version::parse(candidate)
+                .ok()
+                .zip(semver::Version::parse(current).ok())
+                .is_some_and(|(a, b)| a.cmp_precedence(&b).is_gt());
+        }
+        newer(candidate, current)
+    }
+
     /// The update as a person would type it.
     fn display_command(&self) -> String {
         let program = self
@@ -409,7 +421,7 @@ impl Updater {
     fn latest_cache_key(&self) -> String {
         match &self.latest {
             LatestSource::Npm(package) => format!("latest:npm:{package}"),
-            LatestSource::ManagedPi => "latest:pi:managed".to_owned(),
+            LatestSource::ManagedPi { .. } => "latest:pi:managed".to_owned(),
             LatestSource::Brew { package, cask } => {
                 let kind = if *cask { "cask" } else { "formula" };
                 format!("latest:brew:{kind}:{package}")
@@ -515,23 +527,36 @@ pub async fn upgrade_agent(id: &str) -> anyhow::Result<AgentCliInfo> {
         // brew upgrade updates Homebrew itself first, which may know newer.
         cache().forget(&updater.latest_cache_key());
     }
-    let mut info = tokio::task::spawn_blocking(move || inspect_local(spec))
-        .await
-        .context("agent inspection worker failed")?
-        .info;
+    let (updater, mut info) = tokio::task::spawn_blocking(move || {
+        let info = match &updater.latest {
+            LatestSource::ManagedPi { root } => pi::after_upgrade(&updater.program, root)?,
+            _ => inspect_local(spec).info,
+        };
+        anyhow::Ok((updater, info))
+    })
+    .await
+    .context("agent inspection worker failed")??;
     let installed = info.version.as_deref().with_context(|| {
         let detail = info.error.as_deref().unwrap_or("CLI version not found");
         format!("could not verify the installed {id} version after upgrade: {detail}")
     })?;
+    if matches!(updater.latest, LatestSource::ManagedPi { .. })
+        && let Some(prior) = before.version.as_deref()
+    {
+        anyhow::ensure!(
+            !updater.is_newer(prior, installed),
+            "Pi reports an older version after upgrade: {prior} to {installed}"
+        );
+    }
     let latest = latest_version(&updater).await;
     let advanced = before
         .version
         .as_deref()
-        .is_some_and(|prior| newer(installed, prior));
+        .is_some_and(|prior| updater.is_newer(installed, prior));
     if !advanced {
         if let Some(target) = latest.value.as_deref() {
             anyhow::ensure!(
-                !newer(target, installed),
+                !updater.is_newer(target, installed),
                 "{id} reports {installed} after upgrade; expected {target} or newer"
             );
         } else {
@@ -888,7 +913,7 @@ fn apply_latest(info: &mut AgentCliInfo, updater: &Updater, answer: CachedAnswer
     if updater.blocked.is_none()
         && let (Some(version), Some(latest)) = (info.version.as_deref(), info.latest.as_deref())
     {
-        info.update = newer(latest, version);
+        info.update = updater.is_newer(latest, version);
     }
 }
 
@@ -1158,7 +1183,7 @@ async fn latest_version(updater: &Updater) -> CachedAnswer {
     }
     let fetched = match &updater.latest {
         LatestSource::Npm(package) => npm_latest(package).await,
-        LatestSource::ManagedPi => pi::latest().await,
+        LatestSource::ManagedPi { .. } => pi::latest().await,
         LatestSource::Brew { package, cask } => {
             brew_latest(updater.program.clone(), package.clone(), *cask).await
         }
