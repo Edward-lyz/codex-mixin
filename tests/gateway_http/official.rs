@@ -206,6 +206,60 @@ async fn proxies_codex_image_edits_to_official_backend() {
 }
 
 #[tokio::test]
+async fn official_http_failure_names_the_bound_provider_without_account_or_reply_data() {
+    // This test and the two loopback routers run on the same current-thread
+    // runtime. Scope the subscriber to this thread, never to the test process.
+    for context_enabled in [false, true] {
+        let (mut config, requests, _, _home) = mock_official_gateway_config(
+            OfficialWebSocketBehavior::RateLimitedHttp,
+            Duration::from_secs(30),
+        )
+        .await;
+        config.context.enabled = context_enabled;
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut request = responses_request();
+        request["model"] = json!("official:gpt-5.5-codex");
+        let response = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["message"],
+            "slow down"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let mut failures = text
+            .lines()
+            .filter(|line| line.contains("provider_attempt_failed"));
+        let line = failures
+            .next()
+            .expect("missing official attempt diagnostic");
+        assert!(failures.next().is_none());
+        assert!(line.contains("provider_id=\"openai\""), "{line}");
+        assert!(
+            line.contains("upstream_model_id=\"gpt-5.5-codex\""),
+            "{line}"
+        );
+        assert!(line.contains("http_status=429"), "{line}");
+        assert!(line.contains("error_kind=\"rate_limited\""), "{line}");
+        for marker in ["account-1", "codex-oauth-token", "gateway-key", "slow down"] {
+            assert!(!text.contains(marker), "private fixture in gateway log");
+        }
+    }
+}
+
+#[tokio::test]
 async fn routes_auto_review_to_official_http_backend() {
     let (gateway_url, official_requests, _, _codex_home) = spawn_gateway_with_mock_official(
         OfficialWebSocketBehavior::Persistent,

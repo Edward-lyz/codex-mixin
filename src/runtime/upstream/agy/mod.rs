@@ -25,6 +25,9 @@ pub(crate) use sessions::AgySessions;
 /// Concurrent model turns across all personal AGY sessions. The warmup
 /// reservation keeps one slot free for real requests.
 pub(super) const MAX_WORKERS: usize = 4;
+// This context is set only when the local pool rejects a turn. The 429
+// remains part of the client and failover contract, not an HTTP observation.
+pub(super) const WORKER_POOL_CONTEXT: &str = "personal Antigravity transport";
 /// Effort variants tried when a client asks for `off`/`none` and the model
 /// has no none variant; the first catalogue match wins.
 const EFFORT_FALLBACK_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -54,7 +57,7 @@ impl UpstreamAccess {
                 status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                 body: "All personal Antigravity workers are busy".to_owned(),
                 content_type: None,
-                context: "personal Antigravity transport".to_owned(),
+                context: WORKER_POOL_CONTEXT.to_owned(),
             }
         })?;
         self.send_resumed_gemini_reserved(provider, model, request, effort, thread, permit)
@@ -190,7 +193,6 @@ impl UpstreamAccess {
         &self,
         provider: &ProviderRuntime,
         upstream_model_id: &str,
-        catalog_slug: &str,
         hash_key: Option<&str>,
         mut payload: Value,
     ) -> Result<reqwest::Response, GatewayError> {
@@ -206,16 +208,7 @@ impl UpstreamAccess {
                 native.as_ref(),
                 payload,
             )
-            .await
-            .inspect_err(|error| {
-                tracing::error!(
-                    provider_id = provider.id(),
-                    catalog_slug = %catalog_slug,
-                    upstream_model_id = %upstream_model_id,
-                    error = %crate::error::format_error_chain(error),
-                    "provider gemini generate content request failed before receiving a response"
-                );
-            })?;
+            .await?;
         if upstream.status() == reqwest::StatusCode::UNAUTHORIZED
             && let Some(native) = native.as_ref()
         {

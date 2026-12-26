@@ -762,7 +762,13 @@ impl GatewayExecutor {
                         super::failover::record(entry, None, changed).await;
                         return Err(error);
                     };
-                    tracing::warn!(source = route.source, failed = model, fallback = name(next), error = %error, "model failover");
+                    tracing::warn!(
+                        source = route.source,
+                        failed = model,
+                        fallback = name(next),
+                        error_kind = crate::upstream::transport_log::safe_error_kind(&error),
+                        "model failover"
+                    );
                     last_error = Some(error);
                     slot = next;
                 }
@@ -972,7 +978,16 @@ impl GatewayExecutor {
                 );
                 let (stream, body) = self
                     .stream_official(endpoint, &target.upstream_model_id, headers, body)
-                    .await?;
+                    .await
+                    .inspect_err(|error| {
+                        crate::upstream::transport_log::log_provider_failure(
+                            &endpoint.provider_id,
+                            &target.catalog_slug,
+                            &target.upstream_model_id,
+                            crate::provider::ProviderProtocol::OpenAiResponses,
+                            error,
+                        );
+                    })?;
                 let stream = self.warmup.track_real_stream(stream, real_request);
                 Ok((stream, body))
             }
