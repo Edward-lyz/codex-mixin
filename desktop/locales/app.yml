@@ -1988,6 +1988,15 @@ usage.turn.all:
 usage.turn.failed_only:
   en: "Failed"
   zh-CN: "失败"
+usage.turn.unpriced:
+  en: "Unpriced"
+  zh-CN: "未计价"
+usage.turn.unpriced_count:
+  en: "%{visible} matching gateway replies with usage and no estimate · %{total} records loaded"
+  zh-CN: "有用量但未计价的网关回复 %{visible} 条 · 已载入 %{total} 条记录"
+usage.turn.unpriced_model:
+  en: "Provider %{provider} · Upstream model %{model}"
+  zh-CN: "服务商 %{provider} · 上游模型 %{model}"
 usage.turn.following:
   en: "Following live"
   zh-CN: "实时跟随"

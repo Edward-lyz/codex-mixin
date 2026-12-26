@@ -185,3 +185,55 @@ fn usage_report(output: std::process::Output) -> Value {
     assert!(!text.contains("test-codex-response"));
     serde_json::from_str(&text).unwrap()
 }
+
+#[test]
+fn gateway_turns_keep_namespaced_model_ids_and_distinguish_zero_from_missing_cost() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // A relay can serve two upstream models with the same short name, and
+    // an estimate can be missing for just one reply from the same model.
+    let ledger = Connection::open(root.join("usage.sqlite3")).unwrap();
+    ledger
+        .execute_batch(
+            "CREATE TABLE token_usage_turns (
+                id INTEGER PRIMARY KEY, at_ms INTEGER, session TEXT, provider_id TEXT,
+                catalog_slug TEXT, upstream_model_id TEXT, returned_model TEXT,
+                protocol TEXT, prefix_state TEXT, input_tokens INTEGER,
+                cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+                output_tokens INTEGER, reasoning_tokens INTEGER, reasoning_chars INTEGER,
+                ttft_ms REAL, output_tps REAL, status TEXT, error TEXT,
+                estimated_cost_usd REAL, client TEXT
+            );",
+        )
+        .unwrap();
+    for (id, model, status, cost) in [
+        (1, "north/chat", "completed", Some(0.0)),
+        (2, "north/chat", "completed", None),
+        (3, "south/chat", "completed", None),
+        (4, "south/chat", "failed", None),
+    ] {
+        ledger
+            .execute(
+                "INSERT INTO token_usage_turns VALUES
+                 (?1, ?1, 'session', 'relay', 'route', ?2, NULL,
+                  'responses', 'cold', 5, NULL, NULL, 1, NULL, 0, NULL, NULL,
+                  ?3, NULL, ?4, 'Codex')",
+                params![id, model, status, cost],
+            )
+            .unwrap();
+    }
+    drop(ledger);
+    let rows = usage(root, &["--agent", "codex", "--limit", "200"]);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["status"], "failed");
+    assert_eq!(rows[1]["upstream_model_id"], "south/chat");
+    assert_eq!(rows[2]["upstream_model_id"], "north/chat");
+    for row in &rows[1..3] {
+        assert_eq!(row["source"], "gateway");
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["provider_id"], "relay");
+        assert_eq!(row["input_tokens"], 5);
+        assert_eq!(row.get("estimated_cost_usd"), Some(&Value::Null));
+    }
+    assert_eq!(rows[3]["estimated_cost_usd"], 0.0);
+}
