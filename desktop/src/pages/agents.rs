@@ -109,6 +109,7 @@ impl Integration {
             "managed" if self.mode.as_deref() == Some("native_models") => {
                 t!("agents.state.native_managed")
             }
+            "managed" if agent_id == "codex" => t!("agents.codex_configured"),
             "managed" => t!("agents.state.managed"),
             "unmanaged" => t!("agents.state.unmanaged"),
             "drift" => t!("agents.state.drift"),
@@ -384,7 +385,7 @@ impl AgentsPage {
             let connect = |mode: &'static str| {
                 move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                     let args = ["agent", "connect", "codex", "--mode", mode];
-                    run_change(Change::new(t!("agents.connect_label"), args), cx);
+                    run_change(Change::new(t!("agents.codex_update_label"), args), cx);
                     window.close_dialog(cx);
                 }
             };
@@ -656,6 +657,16 @@ impl AgentsPage {
                                         div().truncate().child(agent.integration.label(&agent.id)),
                                     )
                                 })
+                                .when(
+                                    agent.id == "codex" && agent.integration.state == "managed",
+                                    |line| {
+                                        line.child(help_tip(
+                                            "agent-codex-mode",
+                                            tr!("agents.codex_mode_help"),
+                                            cx,
+                                        ))
+                                    },
+                                )
                                 .when_some(
                                     problem.as_ref().filter(|_| drift_detail),
                                     |line, detail| {

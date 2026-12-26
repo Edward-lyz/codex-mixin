@@ -24,6 +24,36 @@ async fn codex_integration(root: &std::path::Path) -> serde_json::Value {
     codex["integration"].clone()
 }
 
+#[test]
+fn codex_setup_help_explains_how_to_check_recorded_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    for command in [["agent", "connect"], ["connect", "codex"]] {
+        let output = common::cli(directory.path())
+            .arg("--no-tui")
+            .args(command)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for hint in [
+            "unverified",
+            "Restart the Codex app",
+            "new CLI session",
+            "fresh chat",
+            "usage --turns --json",
+            "provider_id",
+            "estimated_cost_usd",
+        ] {
+            assert!(help.contains(hint), "{command:?} help omitted {hint}");
+        }
+    }
+    assert!(!directory.path().join("codex/config.toml").exists());
+}
+
 #[tokio::test]
 async fn install_needs_only_config() {
     for (mode, recovery) in ["--custom-only", "--codex-oauth-proxy"]
