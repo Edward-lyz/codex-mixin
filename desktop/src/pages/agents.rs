@@ -104,6 +104,8 @@ impl Integration {
             other => t!("agents.state.unknown", state = other),
         };
         let mode = match self.mode.as_deref() {
+            Some("codex_oauth_proxy") => Some(t!("agents.codex_mode_official")),
+            Some("custom_only") => Some(t!("agents.codex_mode_custom")),
             Some("native_credentials") => Some(t!("agents.mode.native_credentials")),
             Some("native_runtime") => Some(t!("agents.mode.native_runtime")),
             Some("native_app") => Some(t!("agents.mode.native_app")),
@@ -314,11 +316,19 @@ impl AgentsPage {
         if !connect {
             window.open_alert_dialog(cx, move |dialog, _, _| {
                 let id = id.clone();
+                let dialog = if id == "codex" {
+                    dialog
+                        .description(tr!("agents.codex_disconnect_detail"))
+                        .ok_text(t!("agents.codex_disconnect"))
+                        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                } else {
+                    dialog
+                        .description(tr!("agents.disconnect_detail"))
+                        .ok_text(t!("agents.disconnect"))
+                };
                 dialog
                     .title(tr!("agents.disconnect_title", name = name))
-                    .description(tr!("agents.disconnect_detail"))
                     .confirm()
-                    .ok_text(t!("agents.disconnect"))
                     .cancel_text(t!("common.cancel"))
                     .on_ok(move |_, _, cx| {
                         run_change(
@@ -355,11 +365,12 @@ impl AgentsPage {
             };
             dialog
                 .title(tr!("agents.codex_mode_title"))
-                .w(gpui_kit::px(460.0))
+                .w(gpui_kit::px(540.0))
                 .child(div().text_sm().child(t!("agents.codex_mode_detail")))
                 .footer(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .justify_end()
                         .gap_2()
                         .child(

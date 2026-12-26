@@ -1023,8 +1023,8 @@ agents.codex_mode_title:
   en: "Connect Codex"
   zh-CN: "接入 Codex"
 agents.codex_mode_detail:
-  en: "Keep your official OpenAI account beside custom models, or use custom models only."
-  zh-CN: "保留官方账号并加入自定义模型，或仅使用自定义模型。"
+  en: "Keep your OpenAI sign-in to use official and custom models together. Custom Models Only disables official plugins, cloud tasks and account features."
+  zh-CN: "保留 OpenAI 登录，可同时使用官方和自定义模型。选择「仅自定义模型」后，官方插件、云端任务和账号功能将不可用。"
 agents.codex_mode_official:
   en: "Official Account + Custom Models"
   zh-CN: "官方账号 + 自定义模型"
@@ -1058,6 +1058,12 @@ agents.disconnect_title:
 agents.disconnect_detail:
   en: "The CLI restores or removes the configuration Mixin manages for this agent."
   zh-CN: "CLI 将恢复或移除此 Agent 的托管配置。"
+agents.codex_disconnect:
+  en: "Reset and Disconnect"
+  zh-CN: "重置并断开"
+agents.codex_disconnect_detail:
+  en: "Back up any settings you want to keep. Mixin resets config.toml to the official OpenAI provider, clears all other settings in that file and removes its key and model catalog. Local history is reassigned to the OpenAI provider. Restart Codex afterwards."
+  zh-CN: "请先备份要保留的设置。断开会将 config.toml 重置为官方 OpenAI 服务商，清除文件中的其他设置，移除 Mixin 密钥和模型目录，并将本地会话历史归到 OpenAI 服务商。断开后请重启 Codex。"
 agents.disconnect_label:
   en: "Disconnect agent"
   zh-CN: "断开 Agent"
