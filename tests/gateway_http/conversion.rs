@@ -546,6 +546,142 @@ async fn uses_provider_model_output_limit_before_sending() {
 }
 
 #[tokio::test]
+async fn responses_allowed_tools_limits_each_translated_provider_before_renaming() {
+    let client = reqwest::Client::new();
+    for (protocol, path) in [
+        (ProviderProtocol::AnthropicMessages, "/v1/messages"),
+        (ProviderProtocol::OpenAiChat, "/chat/completions"),
+        (
+            ProviderProtocol::GoogleGemini,
+            "/v1beta/models/{model}:streamGenerateContent",
+        ),
+    ] {
+        let (url, requests) = match protocol {
+            ProviderProtocol::AnthropicMessages => spawn_mock_upstream(MockMode::Text).await,
+            ProviderProtocol::OpenAiChat => spawn_mock_openai_chat().await,
+            ProviderProtocol::GoogleGemini => spawn_mock_gemini().await,
+            _ => unreachable!(),
+        };
+        let mut config = test_config(url);
+        config.providers[0].protocol = protocol;
+        config.providers[0].api_path = path.to_owned();
+        let gateway = spawn_gateway_with_config(config).await;
+        let mut body = responses_request();
+        body["parallel_tool_calls"] = json!(false);
+        body["tools"] = json!([
+            {"type":"function","name":"read"},
+            {"type":"namespace","name":"books","tools":[
+                {"type":"function","name":"read","description":"Read one book"},
+                {"type":"function","name":"write"}
+            ]},
+            {"type":"function","name":"list_books"},
+            {"type":"tool_search","execution":"client"}
+        ]);
+        for mode in ["auto", "required"] {
+            body["tool_choice"] = json!({"type":"allowed_tools","mode":mode,"tools":[
+                {"type":"function","name":"list_books"},
+                {"type":"function","namespace":"books","name":"read"}
+            ]});
+            let response = client
+                .post(format!("{gateway}/v1/responses"))
+                .bearer_auth("gateway-key")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let stream = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{protocol:?}: {stream}");
+            assert!(
+                stream.contains("response.completed"),
+                "{protocol:?}: {stream}"
+            );
+            let recorded = requests.lock().unwrap();
+            let sent = recorded.last().unwrap();
+            let declarations = match protocol {
+                ProviderProtocol::AnthropicMessages => {
+                    let choice = if mode == "required" { "any" } else { "auto" };
+                    assert_eq!(
+                        sent["tool_choice"],
+                        json!({"type":choice,"disable_parallel_tool_use":true})
+                    );
+                    &sent["tools"]
+                }
+                ProviderProtocol::OpenAiChat => {
+                    assert_eq!(sent["tool_choice"], mode);
+                    assert_eq!(sent["parallel_tool_calls"], false);
+                    &sent["tools"]
+                }
+                ProviderProtocol::GoogleGemini => {
+                    assert_eq!(sent["tools"].as_array().unwrap().len(), 1);
+                    if mode == "required" {
+                        assert_eq!(sent["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+                    } else {
+                        assert!(sent.get("toolConfig").is_none());
+                    }
+                    &sent["tools"][0]["functionDeclarations"]
+                }
+                _ => unreachable!(),
+            };
+            let names: Vec<_> = declarations
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| {
+                    tool.get("function").unwrap_or(tool)["name"]
+                        .as_str()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(names, ["books__read", "list_books"], "{protocol:?}: {sent}");
+        }
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn responses_rejects_unrepresentable_allowed_tools_before_forwarding() {
+    let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(url).await;
+    let client = reqwest::Client::new();
+    let mut body = responses_request();
+    body["tools"] = json!([
+        {"type":"function","name":"read"},
+        {"type":"function","name":"later","defer_loading":true},
+        {"type":"function","name":"web_search"}
+    ]);
+    for (mode, selectors) in [
+        ("auto", json!([])),
+        ("sometimes", json!([{"type":"function","name":"read"}])),
+        (
+            "auto",
+            json!([{"type":"function","name":"read","namespace":"books"}]),
+        ),
+        (
+            "required",
+            json!([{"type":"function","name":"read"},{"type":"function","name":"later"}]),
+        ),
+        (
+            "required",
+            json!([{"type":"function","name":"read","extension":true}]),
+        ),
+        ("auto", json!([{"type":"web_search"}])),
+        ("required", json!([{"type":"function","name":"web_search"}])),
+    ] {
+        body["tool_choice"] = json!({"type":"allowed_tools","mode":mode,"tools":selectors});
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{selectors}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn maps_stable_session_to_anthropic_metadata() {
     let upstream_url = spawn_session_required_upstream().await;
     let mut config = test_config(upstream_url);

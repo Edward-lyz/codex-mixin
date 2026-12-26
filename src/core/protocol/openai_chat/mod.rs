@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::error::GatewayError;
 use crate::protocol::convert::{
-    ToolNameMap, agent_message_text, collect_active_tools, custom_tool_description,
+    ToolNameMap, agent_message_text, collect_translated_tools, custom_tool_description,
     sanitize_tool_name,
 };
 

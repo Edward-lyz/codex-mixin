@@ -27,5 +27,5 @@ pub use tool_map::ToolNameMap;
 pub use tools::sanitize_tool_name;
 pub(crate) use tools::{
     WebSearchTool, client_search_arguments, collect_active_tools, collect_declared_tools,
-    current_tool_declarations, custom_tool_description,
+    collect_translated_tools, current_tool_declarations, custom_tool_description,
 };
