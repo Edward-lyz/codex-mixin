@@ -108,7 +108,7 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                     return (index, provider_results);
                 }
                 if provider.definition().preset_id.as_deref() == Some("claude-code") {
-                    match codex_mixin::provider::fetch_claude_code_quota(provider.id()) {
+                    match codex_mixin::provider::fetch_claude_code_quota(provider) {
                         Ok(rows) => for mut row in rows {
                             row["provider_id"] = serde_json::json!(provider.id());
                             row["provider_display_name"] = serde_json::json!(provider.display_name());

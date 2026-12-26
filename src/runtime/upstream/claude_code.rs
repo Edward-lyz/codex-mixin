@@ -671,36 +671,47 @@ async fn spawn_session(
         command.env(TOKEN_ENV, account_token);
     }
     crate::platform::prepare_background_tokio_command(&mut command);
-    let (child, stdin, mut source) = tokio::task::spawn_blocking(move || {
+    let account_token = account_token.to_owned();
+    let ((child, stdin, mut source), owner) = tokio::task::spawn_blocking(move || {
+        // Bind observations to the account used to launch this child, even if
+        // the user signs into another profile before a reply arrives.
+        let owner = crate::provider::local_oauth::claude_allowance_owner(
+            account_config_dir.as_deref(),
+            &account_token,
+        );
         crate::platform::claude_interactive::spawn(command.as_std(), &history)
+            .map(|worker| (worker, owner))
     })
     .await
     .context("start interactive Claude worker")??;
     let (sender, events) = mpsc::channel(EVENT_QUEUE);
     let tool_desk = desk.clone();
-    let provider_id = provider.id().to_owned();
+    let (record_limits, writer) =
+        crate::provider::claude_code::allowance_recorder(provider.id().to_owned(), owner);
     tokio::spawn(async move {
-        let mut blocks = HashMap::new();
-        while let Some(event) = source.recv().await {
-            if event["type"] == "rate_limits" {
-                let headers = event["headers"].clone();
-                let provider_id = provider_id.clone();
-                let saved = tokio::task::spawn_blocking(move || {
-                    crate::provider::claude_code::record_limits(&provider_id, &headers)
-                })
-                .await;
-                if let Err(error) = saved.map_err(anyhow::Error::from).and_then(|result| result) {
-                    tracing::warn!(error = %error, "could not record the Claude Code allowance");
+        let forward = async move {
+            let mut blocks = HashMap::new();
+            loop {
+                let event = tokio::select! {
+                    _ = sender.closed() => break,
+                    event = source.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
+                if event["type"] == "rate_limits" {
+                    record_limits(&event["headers"]);
+                    continue;
                 }
-                continue;
+                if event["type"] == "stream_event" {
+                    track_tool_block(&event["event"], &mut blocks, &tool_desk);
+                }
+                if sender.send(event).await.is_err() {
+                    break;
+                }
             }
-            if event["type"] == "stream_event" {
-                track_tool_block(&event["event"], &mut blocks, &tool_desk);
-            }
-            if sender.send(event).await.is_err() {
-                break;
-            }
-        }
+        };
+        tokio::join!(forward, writer);
     });
     bridge
         .desks

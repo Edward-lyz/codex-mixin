@@ -169,6 +169,32 @@ fn read_json_capped(path: &Path, limit: u64) -> Option<Value> {
     serde_json::from_slice(&raw).ok()
 }
 
+// Use only the identity selected for this CLI process. A usable login alone
+// is insufficient evidence that two replies belong to the same account.
+pub(crate) fn claude_allowance_owner(profile: Option<&Path>, token: &str) -> Option<String> {
+    if !token.trim().is_empty() {
+        return Some(fingerprint(&["claude-allowance-token", token.trim()]));
+    }
+    let state = if let Some(profile) = profile {
+        profile.join(".claude.json")
+    } else {
+        if let Ok(token) = std::env::var(super::claude_code::TOKEN_ENV)
+            && !token.trim().is_empty()
+        {
+            return Some(fingerprint(&["claude-allowance-token", token.trim()]));
+        }
+        let [_, state] = crate::platform::oauth::claude_code_login_paths();
+        state
+    };
+    let document = read_json_capped(&state, MAX_CLAUDE_STATE_BYTES)?;
+    let account = document.get("oauthAccount")?;
+    Some(fingerprint(&[
+        "claude-allowance-account",
+        text(account, "accountUuid")?,
+        text(account, "organizationUuid").unwrap_or_default(),
+    ]))
+}
+
 /// Mixin runs the official CLI, which keeps managing its own login; the
 /// login only needs to exist. A setup token lives in the environment, an
 /// interactive login in the credential file or the account state file.

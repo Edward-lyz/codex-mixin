@@ -9,6 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use super::local_oauth::claude_allowance_owner;
 use super::{ProviderModel, ProviderRuntime};
 
 /// The subscription CLI manages its own prompt cache, so Mixin never adds
@@ -197,8 +198,46 @@ fn parse_models(stdout: &str) -> anyhow::Result<Vec<ProviderModel>> {
     Ok(models)
 }
 
-/// Remember the allowance headers of one reply; replies without any are ignored.
-pub(crate) fn record_limits(provider_id: &str, headers: &Value) -> anyhow::Result<()> {
+/// One writer per CLI session. Coalesce pending measurements into at most
+/// two windows, without making token delivery wait for a lock or a disk sync.
+/// The writer drains the last update and exits when the forwarder drops.
+pub(crate) fn allowance_recorder(
+    provider_id: String,
+    owner: Option<String>,
+) -> (impl Fn(&Value), impl Future<Output = ()>) {
+    let path = limits_path(&provider_id);
+    let (updates, mut pending) = tokio::sync::watch::channel(Value::Null);
+    let record = move |headers: &Value| {
+        let now = Utc::now();
+        let windows = measured_windows(headers);
+        if windows.is_empty() {
+            return;
+        }
+        let mut snapshot = json!({
+            "owner": owner, "captured_at_ms": now.timestamp_millis(), "windows": windows
+        });
+        updates.send_modify(|last| {
+            keep_active_windows(&mut snapshot, last, now);
+            *last = snapshot;
+        });
+    };
+    let writer = async move {
+        while pending.changed().await.is_ok() {
+            let snapshot = pending.borrow_and_update().clone();
+            let path = path.clone();
+            let result = tokio::task::spawn_blocking(move || save_allowance(&path, snapshot)).await;
+            if let Err(error) = result
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+            {
+                tracing::warn!(%error, "could not record the Claude Code allowance");
+            }
+        }
+    };
+    (record, writer)
+}
+
+fn measured_windows(headers: &Value) -> serde_json::Map<String, Value> {
     let mut windows = serde_json::Map::new();
     for (prefix, key, _) in WINDOWS {
         let number = |suffix: &str| {
@@ -215,22 +254,57 @@ pub(crate) fn record_limits(provider_id: &str, headers: &Value) -> anyhow::Resul
             );
         }
     }
-    if windows.is_empty() {
-        return Ok(());
+    windows
+}
+
+fn allowance_lock(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::time::Instant;
+    crate::platform::ensure_owner_only_dir(path.parent().context("missing allowance directory")?)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    crate::platform::set_owner_only_mode_on(&file)?;
+    // A busy cache must not keep a cancelled session alive for an OAuth
+    // refresh timeout. Allow a short overlap with another session's rename.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error).context("lock Claude Code allowance"),
+        }
     }
-    let path = limits_path(provider_id);
-    // Parallel replies can report different windows. Serialize the read and
-    // atomic replacement for this provider only, inside the blocking worker.
-    let _lock = crate::platform::oauth::lock_oauth(&path).context("lock Claude Code allowance")?;
+}
+
+fn save_allowance(path: &std::path::Path, mut snapshot: Value) -> anyhow::Result<()> {
+    let _lock = allowance_lock(path)?;
     let now = Utc::now();
-    if windows.len() < WINDOWS.len()
-        && let Err(error) = keep_active_windows(&path, now, &mut windows)
-    {
-        // A damaged older snapshot must not prevent saving new observations.
-        tracing::warn!(%error, "could not retain earlier Claude Code allowance windows");
+    match std::fs::File::open(path) {
+        Ok(file) => match read_allowance(file) {
+            Ok(mut previous) => {
+                // A different worker can save a later reply first.
+                if previous["windows"].is_object()
+                    && previous["captured_at_ms"].as_i64().is_some_and(|time| {
+                        time <= now.timestamp_millis()
+                            && Some(time) > snapshot["captured_at_ms"].as_i64()
+                    })
+                {
+                    std::mem::swap(&mut previous, &mut snapshot);
+                }
+                keep_active_windows(&mut snapshot, &previous, now);
+            }
+            Err(error) => tracing::warn!(%error, "could not read earlier Claude Code allowance"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    let snapshot = json!({"captured_at_ms": now.timestamp_millis(), "windows": windows});
-    crate::platform::oauth::save_oauth(&path, &serde_json::to_vec(&snapshot)?)
+    crate::platform::oauth::save_oauth(path, &serde_json::to_vec(&snapshot)?)
         .context("save Claude Code allowance")
 }
 
@@ -256,43 +330,33 @@ fn reset_time(window: &Value) -> Option<DateTime<Utc>> {
         .and_then(|seconds| DateTime::from_timestamp(seconds as i64, 0))
 }
 
-fn keep_active_windows(
-    path: &std::path::Path,
-    now: DateTime<Utc>,
-    windows: &mut serde_json::Map<String, Value>,
-) -> anyhow::Result<()> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let previous = read_allowance(file)?;
+fn keep_active_windows(snapshot: &mut Value, previous: &Value, now: DateTime<Utc>) {
+    if snapshot["owner"].as_str().is_none() || snapshot["owner"] != previous["owner"] {
+        return;
+    }
     for (_, key, _) in WINDOWS {
-        if windows.contains_key(key) {
-            continue;
-        }
         let window = &previous["windows"][key];
         let Some(reset) = reset_time(window).filter(|reset| *reset > now) else {
             continue;
         };
-        let Some(captured) = capture_time(&previous, window).filter(|time| *time <= now) else {
+        let Some(captured) = capture_time(previous, window).filter(|time| *time <= now) else {
             continue;
         };
+        if let Some(current) = snapshot["windows"].get(key)
+            && capture_time(snapshot, current).is_some_and(|time| time >= captured)
+        {
+            continue;
+        }
         let Some(utilization) = window["utilization"].as_f64().filter(|v| *v >= 0.0) else {
             continue;
         };
-        // Older snapshots timestamp the whole reply. Freeze that timestamp
-        // before replacing it with the time of the partial reply.
-        windows.insert(
-            key.to_owned(),
-            json!({
-                "captured_at_ms": captured.timestamp_millis(),
-                "utilization": utilization,
-                "reset": reset.timestamp()
-            }),
-        );
+        // Keep the original observation time when a partial reply is newer.
+        snapshot["windows"][key] = json!({
+            "captured_at_ms": captured.timestamp_millis(),
+            "utilization": utilization,
+            "reset": reset.timestamp()
+        });
     }
-    Ok(())
 }
 
 /// Allowance snapshot of one Claude Code account; the default instance keeps
@@ -306,7 +370,8 @@ pub(crate) fn limits_path(provider_id: &str) -> std::path::PathBuf {
 }
 
 /// Rows in the shape `quota --json` prints for percentage windows.
-pub fn fetch_claude_code_quota(provider_id: &str) -> anyhow::Result<Vec<Value>> {
+pub fn fetch_claude_code_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec<Value>> {
+    let provider_id = provider.id();
     let path = limits_path(provider_id);
     let file = std::fs::File::open(&path).map_err(|error| {
         anyhow::anyhow!(
@@ -314,26 +379,31 @@ pub fn fetch_claude_code_quota(provider_id: &str) -> anyhow::Result<Vec<Value>> 
         )
     })?;
     let snapshot = read_allowance(file)?;
+    let profile = uses_isolated_profile(provider_id)
+        .then(|| crate::platform::oauth::claude_code_account_config_dir(provider_id));
+    let owner = claude_allowance_owner(profile.as_deref(), &provider.definition().auth.api_key);
+    anyhow::ensure!(
+        snapshot["owner"].as_str() == owner.as_deref(),
+        "no allowance recorded for the current Claude Code account yet"
+    );
     let now = Utc::now();
     let mut rows = Vec::new();
     for (_, key, label) in WINDOWS {
         let Some(window) = snapshot["windows"].get(key) else {
             continue;
         };
-        let Some(captured) = capture_time(&snapshot, window) else {
+        let Some(captured) = capture_time(&snapshot, window).filter(|time| *time <= now) else {
             continue;
         };
         let Some(utilization) = window["utilization"].as_f64().filter(|v| *v >= 0.0) else {
             continue;
         };
         let reset = reset_time(window);
-        // A window that reset after the capture has started over.
-        let expired = reset.is_some_and(|reset| reset <= now);
-        let used = if expired {
-            0.0
-        } else {
-            (utilization * 100.0).clamp(0.0, 100.0)
-        };
+        // The old period ended. No measurement exists for the next one yet.
+        if reset.is_some_and(|reset| reset <= now) {
+            continue;
+        }
+        let used = (utilization * 100.0).clamp(0.0, 100.0);
         let window_seconds: Option<u64> = match key {
             "five_hour" => Some(5 * 3_600),
             "seven_day" => Some(7 * 86_400),
@@ -343,7 +413,7 @@ pub fn fetch_claude_code_quota(provider_id: &str) -> anyhow::Result<Vec<Value>> 
             "quota_id": key, "label": label, "currency": null, "unit": "percent",
             "source": "claude_code_headers", "value": used, "used": used, "limit": 100.0,
             "remaining": 100.0 - used,
-            "reset_at": reset.filter(|_| !expired).map(|reset| reset.to_rfc3339()),
+            "reset_at": reset.map(|reset| reset.to_rfc3339()),
             "window_seconds": window_seconds,
             "error": null, "stale_at": captured.to_rfc3339(),
         }));

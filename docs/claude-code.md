@@ -44,6 +44,15 @@ Mixin can also discover an existing local Claude Code login. Interactive
 discovered from the gateway environment is stored on the discovered
 `claude-code` provider, which continues to use that default profile.
 
+## Plan allowance
+
+`codex-mixin --no-tui quota --provider claude-code --json` reports the
+five-hour and weekly measurements received with Claude replies. Each
+window keeps its own capture time. A partial reply retains an older window
+only when the account matches and the reset is still ahead. After a reset,
+the next measurement appears with a new reply. Changing accounts or setup
+tokens also requires a fresh reading. The quota command sends no prompt.
+
 ## Cache warmup
 
 Session keepalive is available per provider and is off by default. Once enabled,
