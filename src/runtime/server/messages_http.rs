@@ -12,28 +12,29 @@ pub(super) async fn messages(
 ) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
     let body = super::request_body::parse_json(body).await?;
-    messages_body(state, headers, body).await
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
+        .to_owned();
+    let route = state.gateway.resolve_messages_route(&model).await?;
+    messages_body(state, headers, body, &model, route).await
 }
 
 pub(super) async fn messages_body(
     state: AppState,
     headers: HeaderMap,
     body: Value,
+    requested_model: &str,
+    route: ResolvedModelRoute,
 ) -> Result<Response, GatewayError> {
     let (mut body, _) = crate::images::normalize_anthropic_images_blocking(
         body,
         crate::images::ImageCompressionProfile::Primary,
     )
     .await?;
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
-        .to_owned();
-    let requested_model = requested_model.as_str();
     let stream_requested = body_stream_requested(&body);
     let state = state.with_downstream(ClientProtocol::Anthropic, stream_requested);
-    let route = state.gateway.resolve_model_route(requested_model).await?;
     if route.native_responses().is_some() {
         let request = normalize_message_request(&body, requested_model, false)?;
         let responses_body = crate::protocol::anthropic_compat::message_request_to_responses(
@@ -55,18 +56,22 @@ pub(super) async fn messages_body(
         )
         .await;
     }
-    if matches!(route, ResolvedModelRoute::Fusion { .. })
-        || requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX)
-        || requested_model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX)
-        || matches!(
-            &route,
-            ResolvedModelRoute::Provider {
-                catalog_slug,
-                failover_entry: Some(entry),
-                ..
-            } if catalog_slug != entry
-        )
-    {
+    let direct = match &route {
+        ResolvedModelRoute::Provider {
+            catalog_slug,
+            failover_entry,
+            ..
+        } if failover_entry
+            .as_ref()
+            .is_none_or(|entry| entry == catalog_slug)
+            && !requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX)
+            && !requested_model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX) =>
+        {
+            Some(catalog_slug)
+        }
+        _ => None,
+    };
+    let Some(catalog_slug) = direct else {
         // Routes speak OpenAI Responses; translate Claude requests into them.
         let request = normalize_message_request(&body, requested_model, false)?;
         let responses_body = crate::protocol::anthropic_compat::message_request_to_responses(
@@ -78,10 +83,12 @@ pub(super) async fn messages_body(
                 .await?;
         return anthropic_message_response(upstream, requested_model, stream_requested, false)
             .await;
-    }
+    };
+    // Use the selected route once. A second lookup by the client's spelling
+    // could override an explicit review-model mapping.
     let resolved = state
         .gateway
-        .resolve_native_provider_model(requested_model)?;
+        .selected_messages_model(requested_model, catalog_slug)?;
     let provider = resolved.provider;
     let upstream_model_id = resolved.upstream_model_id;
     state
