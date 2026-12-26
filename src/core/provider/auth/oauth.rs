@@ -673,10 +673,8 @@ pub(super) fn login_document(provider: &str, mut tokens: Value) -> anyhow::Resul
     // Workspace (ChatGPT Business) logins can omit the account claim; the
     // upstream Codex CLI treats it as optional and then sends no
     // chatgpt-account-id header.
-    let account = account_id_from_tokens(&tokens);
-    if let Some(account) = account {
-        tokens["account_id"] = json!(account);
-    } else {
+    normalize_openai_workspace(&mut tokens)?;
+    if tokens["account_id"].as_str().is_none_or(str::is_empty) {
         tracing::warn!(
             "OpenAI OAuth response names no ChatGPT account; sending requests without chatgpt-account-id"
         );
@@ -686,27 +684,45 @@ pub(super) fn login_document(provider: &str, mut tokens: Value) -> anyhow::Resul
     )
 }
 
-fn account_id_from_tokens(tokens: &Value) -> Option<String> {
-    if let Some(account) = tokens
-        .get("account_id")
-        .and_then(Value::as_str)
-        .filter(|account| !account.is_empty())
+/// Resolve the account for a new login or an in-memory copy of a saved one.
+/// A workspace header cannot override a different workspace on the bearer.
+/// Claims can reject a conflict, never authenticate the request on their own.
+pub(super) fn normalize_openai_workspace(tokens: &mut Value) -> anyhow::Result<()> {
+    let id_claims = tokens["id_token"].as_str().and_then(decode_jwt_payload);
+    let access_claims = tokens["access_token"].as_str().and_then(decode_jwt_payload);
+    if let (Some(owner), Some(user)) = (
+        id_claims.as_ref().and_then(user_id_from_claims),
+        access_claims.as_ref().and_then(user_id_from_claims),
+    ) {
+        ensure!(
+            owner == user,
+            "ChatGPT tokens belong to different users. Sign back in to the selected account."
+        );
+    }
+    // Codex can switch workspaces by replacing the access token and
+    // account_id together while retaining the old ID token for the same user.
+    let explicit = tokens["account_id"].as_str().filter(|id| !id.is_empty());
+    let selected = explicit.or_else(|| id_claims.as_ref().and_then(account_id_from_claims));
+    let access = access_claims.as_ref().and_then(account_id_from_claims);
+    if let (Some(selected), Some(bearer)) = (selected, access) {
+        ensure!(
+            selected == bearer,
+            "ChatGPT access token belongs to another workspace. Sign back in to the selected workspace."
+        );
+    }
+    if explicit.is_none()
+        && let Some(id) = selected.or(access)
     {
-        return Some(account.to_owned());
+        tokens["account_id"] = json!(id);
     }
-    for token in ["id_token", "access_token"] {
-        let Some(claims) = tokens
-            .get(token)
-            .and_then(Value::as_str)
-            .and_then(decode_jwt_payload)
-        else {
-            continue;
-        };
-        if let Some(account) = account_id_from_claims(&claims) {
-            return Some(account.to_owned());
-        }
-    }
-    None
+    Ok(())
+}
+
+fn user_id_from_claims(claims: &Value) -> Option<&str> {
+    let auth = claims.get("https://api.openai.com/auth")?;
+    ["chatgpt_user_id", "user_id"]
+        .into_iter()
+        .find_map(|field| auth.get(field)?.as_str().filter(|value| !value.is_empty()))
 }
 
 pub(crate) fn account_id_from_claims(claims: &Value) -> Option<&str> {
