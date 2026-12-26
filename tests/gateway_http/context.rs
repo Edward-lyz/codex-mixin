@@ -144,6 +144,15 @@ async fn custom_tool_loop_marks_commentary_and_final_answer() {
 
 #[tokio::test]
 async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
+    check_repeated_question(false).await;
+}
+
+#[tokio::test]
+async fn context_replays_an_assistant_greeting_and_the_parent_answer_once() {
+    check_repeated_question(true).await;
+}
+
+async fn check_repeated_question(with_greeting: bool) {
     let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(upstream);
     config.context.enabled = true;
@@ -164,7 +173,15 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         "type":"message","role":"user",
         "content":[{"type":"input_text","text":"one more example"}]
     });
-    body["input"] = json!([question]);
+    let mut opening = Vec::new();
+    if with_greeting {
+        opening.push(json!({
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"welcome to the session"}]
+        }));
+    }
+    opening.push(question.clone());
+    body["input"] = json!(opening);
     let first = send(&body).await.unwrap().error_for_status().unwrap();
     let mut encoded = first.bytes().await.unwrap().to_vec();
     let completed = drain_events(&mut encoded)
@@ -174,6 +191,9 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         .expect("completed response");
     let response = &completed["response"];
     body["previous_response_id"] = response["id"].clone();
+    let mut replay = opening;
+    replay.extend(response["output"].as_array().unwrap().iter().cloned());
+    replay.push(question.clone());
     let detail = json!({"type":"message","role":"user","content":"show the tradeoffs"});
     let connection = rusqlite::Connection::open(path).unwrap();
     // Each turn names the same parent. Retrying a shorter delta must trim its
@@ -182,7 +202,7 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         (json!([question, detail]), true),
         (json!([question]), false),
         (json!("one more example"), false),
-        (json!([question, response["output"][0], question]), false),
+        (Value::Array(replay), false),
     ] {
         body["input"] = input;
         let reply = send(&body).await.unwrap().error_for_status().unwrap();
@@ -194,6 +214,11 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         let history = current["messages"].to_string();
         assert_eq!(history.matches("one more example").count(), 2, "{history}");
         assert_eq!(history.matches("hello codex").count(), 1, "{history}");
+        assert_eq!(
+            history.matches("welcome to the session").count(),
+            usize::from(with_greeting),
+            "{history}"
+        );
         assert_eq!(
             history.matches("show the tradeoffs").count(),
             usize::from(with_detail),
@@ -212,7 +237,8 @@ async fn context_repeated_question_keeps_the_answer_once_on_retry_and_replay() {
         } else {
             "user,assistant,user"
         };
-        assert_eq!(roles, expected);
+        let greeting = if with_greeting { "assistant," } else { "" };
+        assert_eq!(roles, format!("{greeting}{expected}"));
     }
     assert_eq!(requests.lock().unwrap().len(), 5);
 }
