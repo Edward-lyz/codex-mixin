@@ -641,17 +641,29 @@ impl TokenUsageAggregator {
         model_id: &str,
         usage: &UpstreamCacheUsage,
         completed: bool,
+        returned_model: Option<&str>,
     ) -> Option<f64> {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
-            self.prices
-                .lookup(model_id)
-                .or_else(|| {
+            let price_for = |id: &str| {
+                self.prices.lookup(id).or_else(|| {
                     if self.agy_providers.contains(provider_id) {
-                        ModelPrices::published_agy_price(model_id, SystemTime::now())
+                        ModelPrices::published_agy_price(id, SystemTime::now())
                     } else {
                         None
                     }
+                })
+            };
+            // A relay can serve several models behind one unpriced name.
+            // Use this reply's identity only for its estimate. Keep the
+            // original route as the aggregation key and honor its zero rate.
+            price_for(model_id)
+                .or_else(|| {
+                    returned_model
+                        .and_then(crate::protocol::openai_events::bounded_reported_model)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty() && *id != model_id)
+                        .and_then(price_for)
                 })
                 .map(|price| {
                     price.cost_usd(
