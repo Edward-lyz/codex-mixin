@@ -192,8 +192,7 @@ fn parse_event(raw: &[u8]) -> Option<SseEvent> {
     }
     // Chat-compatible providers may pad the single-line terminator.
     // Preserve whitespace in actual payloads, including empty data lines.
-    if data.starts_with([' ', '\t']) && data.trim_ascii_start() == "[DONE]" && !data.contains('\n')
-    {
+    if data != "[DONE]" && data.trim_ascii_start() == "[DONE]" && !data.contains('\n') {
         data = "[DONE]".to_owned();
     }
     Some(SseEvent { event, data })
