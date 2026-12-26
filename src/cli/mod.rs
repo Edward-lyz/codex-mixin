@@ -413,6 +413,12 @@ where
         &cli,
         io::stdin().is_terminal() && io::stdout().is_terminal(),
     );
+    // One initialization for every entrypoint, before any command runs: the
+    // foreground gateway is this process, and the daemon child inherits the
+    // same installed path, so both record the run marker and the certificate
+    // event in the file doctor reads. Installing the path writes nothing by
+    // itself, so report commands are unaffected.
+    codex_mixin::error::configure_diagnostic_events(runtime::diagnostic_events_path());
     let foreground_log_file = command_log(&cli.command);
     let quiet_parent_logs = foreground_log_file.is_none()
         && !matches!(

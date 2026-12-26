@@ -134,16 +134,7 @@ pub(crate) fn start_daemon(
         .append(true)
         .open(&log_file)?;
     let mut command = ProcessCommand::new(std::env::current_exe()?);
-    command
-        .arg("start")
-        .arg("--log-file")
-        .arg(&log_file)
-        // The server layer cannot resolve stored configuration, so the child
-        // is told where its structured diagnostics events belong.
-        .env(
-            crate::cli::runtime::DIAGNOSTIC_EVENTS_ENV,
-            crate::cli::runtime::diagnostic_events_path(),
-        );
+    command.arg("start").arg("--log-file").arg(&log_file);
     // A saved/runtime endpoint is not an explicit CLI override. Let the child
     // retain automatic allocation, persistence, and managed-client updates.
     if let Some(bind) = bind {
