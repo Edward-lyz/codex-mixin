@@ -256,19 +256,31 @@ function describeError(error) {
 
 // ---------- Dialogs ----------
 
+const pendingDialogCloses = new WeakMap();
+
 function closeDialog(dialog) {
-  if (!dialog.open) return;
+  if (!dialog.open || pendingDialogCloses.has(dialog)) return;
   if (reduceMotion.matches) {
     dialog.close();
     return;
   }
+  dialog.inert = true;
   dialog.classList.add("is-closing");
-  const done = () => {
+  const cleanup = () => {
+    clearTimeout(timer);
+    dialog.removeEventListener("animationend", done);
+    pendingDialogCloses.delete(dialog);
     dialog.classList.remove("is-closing");
+    dialog.inert = false;
+  };
+  const done = (event) => {
+    if (event && (event.target !== dialog || event.animationName !== "dialog-out")) return;
+    cleanup();
     dialog.close();
   };
-  dialog.addEventListener("animationend", done, { once: true });
-  setTimeout(() => dialog.open && done(), 260);
+  const timer = setTimeout(done, 260);
+  pendingDialogCloses.set(dialog, cleanup);
+  dialog.addEventListener("animationend", done);
 }
 
 function confirmAction(title, text, okLabel = t("确认")) {
@@ -286,6 +298,7 @@ function confirmAction(title, text, okLabel = t("确认")) {
 
 function openSheet(title, content) {
   const dialog = $("#sheet");
+  pendingDialogCloses.get(dialog)?.();
   $("#sheet-title").textContent = title;
   $("#sheet-content").replaceChildren(content);
   dialog.showModal();
@@ -3463,17 +3476,27 @@ function agentStatus(agent) {
 
 function chooseCodexMode() {
   const dialog = $("#sheet");
-  // A reused dialog keeps its last submit value when dismissed with Escape.
-  dialog.returnValue = "";
+  let selected = "";
   const choice = (mode, label, detail) => h("div", { class: "field" },
     h("button", { class: "btn btn-block", type: "submit", value: mode, text: label, "aria-describedby": `codex-${mode}` }),
     h("p", { id: `codex-${mode}`, text: detail }));
-  const form = h("form", { method: "dialog", class: "form" },
+  const form = h("form", { class: "form" },
     choice("official_account", t("官方账号 + 自定义模型"), t("保留 OpenAI 登录和账号功能，同时使用官方和自定义模型。")),
     choice("custom_only", t("仅自定义模型"), t("只显示自定义模型。官方插件、云端任务和账号功能将不可用。")),
     h("div", { class: "form-actions" }, h("button", { class: "btn btn-ghost", type: "submit", value: "", text: t("取消") })));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (dialog.inert || !dialog.open || !dialog.contains(form)) return;
+    selected = event.submitter?.value || "";
+    dialog.close();
+  });
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+    const onClose = () => {
+      if (dialog.open && dialog.contains(form)) return;
+      dialog.removeEventListener("close", onClose);
+      resolve(selected);
+    };
+    dialog.addEventListener("close", onClose);
     openSheet(t("接入 Codex"), form);
   });
 }
@@ -4842,7 +4865,7 @@ function showPluginPage(doc, action) {
   iframe.src = "/plugin-page.html";
 
   frame.replaceChildren(iframe);
-  dialog.classList.remove("is-closing");
+  pendingDialogCloses.get(dialog)?.();
   dialog.showModal();
   $("#plugin-page-close")?.focus({ preventScroll: true });
 }
