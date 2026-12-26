@@ -584,9 +584,6 @@ fn observe_native_event(
     event: crate::protocol::sse::SseEvent,
     observer: &mut Option<crate::gateway::UpstreamCacheObserver>,
 ) -> Result<bool, &'static str> {
-    if event.data.is_empty() && !matches!(event.event.as_deref(), Some("error" | "message_stop")) {
-        return Ok(false);
-    }
     let mut payload: Value =
         serde_json::from_str(&event.data).map_err(|_| "invalid upstream Messages event")?;
     if !payload.is_object() {
@@ -637,6 +634,13 @@ fn relay_anthropic_stream(
                 }
                 if raw.len() > MAX_FRAME_BYTES {
                     failure = Some("upstream Messages event is too large");
+                    return;
+                }
+                // The general SSE decoder tolerates non-UTF-8 fields. A
+                // native relay writes the original bytes, so validate them
+                // before either observing the event or accepting the frame.
+                if std::str::from_utf8(raw).is_err() {
+                    failure = Some("invalid upstream Messages event");
                     return;
                 }
                 if let Some(event) = event {
