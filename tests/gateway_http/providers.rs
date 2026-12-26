@@ -60,6 +60,100 @@ async fn signs_aws_bedrock_requests_with_aksk() {
 }
 
 #[tokio::test]
+async fn doctor_only_queries_models_after_a_valid_local_health_report() {
+    use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = test_config("http://127.0.0.1:9".to_owned());
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: config.providers,
+            gateway_api_key: config.gateway_api_key,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A stale runtime PID can belong to another live CLI process. Using a
+    // log follower also exercises the executable-name check on Windows.
+    let log = root.join("gateway.log");
+    std::fs::write(&log, "").unwrap();
+    let mut watcher = common::Gateway(
+        common::tokio_cli(root)
+            .env("CODEX_GATEWAY_LOG_FILE", &log)
+            .args(["--no-tui", "service", "logs", "--follow"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let healthy = Router::new().route("/healthz", get(|| async { Json(json!({"ok": true})) }));
+    let page = Router::new().route("/healthz", get(|| async { "<html>private page</html>" }));
+    let oversized = Router::new().route(
+        "/healthz",
+        get(|| async { Json(json!({"ok": true, "extra": "x".repeat(32 * 1024)})) }),
+    );
+    let unhealthy = Router::new().route("/healthz", get(|| async { Json(json!({"ok": false})) }));
+    let redirect = Router::new()
+        .route(
+            "/healthz",
+            get(|| async { axum::response::Redirect::temporary("/other") }),
+        )
+        .route("/other", get(|| async { Json(json!({"ok": true})) }));
+    let valid = r#"{"object":"list","data":[{"id":"one"}]}"#;
+    let malformed = r#"{"object":"list","data":[{"id":"one"},{"id":"  "}]}"#;
+    for (app, body, id, status) in [
+        (page, valid, "gateway", "error"),
+        (oversized, valid, "gateway", "error"),
+        (unhealthy, valid, "gateway", "error"),
+        (redirect, valid, "gateway", "error"),
+        (healthy.clone(), malformed, "gateway_models", "error"),
+        (healthy, valid, "gateway_models", "ok"),
+    ] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let url = spawn_router(app.route(
+            "/v1/models",
+            get(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move { body }
+            }),
+        ))
+        .await;
+        assert!(watcher.0.try_wait().unwrap().is_none());
+        std::fs::write(
+            root.join("runtime.json"),
+            json!({
+                "pid": watcher.0.id().unwrap(),
+                "bind": url.strip_prefix("http://").unwrap(),
+                "started_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = common::tokio_cli(root)
+            .env("CODEX_GATEWAY_LOG_FILE", &log)
+            .args(["--no-tui", "doctor", "--quick", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let check = checks.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(check["status"], status, "{check}");
+        assert!(!report.to_string().contains("private page"));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            usize::from(id == "gateway_models")
+        );
+        if id == "gateway" {
+            assert!(checks.iter().all(|row| row["id"] != "gateway_models"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn proxies_models_and_generates_catalog() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::Text).await;
     let gateway_url = spawn_gateway(upstream_url).await;

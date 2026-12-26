@@ -7,6 +7,28 @@ pub(super) struct LiveGateway {
     pub(super) bind: SocketAddr,
 }
 
+// A reused port can serve a login page or an unrelated API with HTTP 200.
+// Even older Mixin versions return an explicit ok flag in a small document.
+async fn verify_health_report(mut response: reqwest::Response) -> Result<(), &'static str> {
+    const MAX_HEALTH_BYTES: usize = 16 * 1024;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "could not read healthz report")?
+    {
+        if chunk.len() > MAX_HEALTH_BYTES - body.len() {
+            return Err("healthz report exceeds 16 KiB");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(report) if report["ok"] == true => Ok(()),
+        Ok(report) if report["ok"] == false => Err("healthz reported an unhealthy gateway"),
+        _ => Err("healthz did not return a valid gateway health report"),
+    }
+}
+
 pub(super) async fn check_gateway_runtime() -> (DoctorCheck, Option<LiveGateway>) {
     let runtime = match crate::cli::runtime::load_runtime_metadata() {
         Ok(Some(runtime)) => runtime,
@@ -69,6 +91,7 @@ pub(super) async fn check_gateway_runtime() -> (DoctorCheck, Option<LiveGateway>
             );
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
                 .build();
             let client = match client {
                 Ok(client) => client,
@@ -87,6 +110,19 @@ pub(super) async fn check_gateway_runtime() -> (DoctorCheck, Option<LiveGateway>
             };
             match client.get(&url).send().await {
                 Ok(response) if response.status().is_success() => {
+                    if let Err(message) = verify_health_report(response).await {
+                        return (
+                            DoctorCheck::new(
+                                "gateway",
+                                "Local gateway",
+                                DoctorStatus::Error,
+                                message,
+                            )
+                            .detail(url)
+                            .hint("check the gateway port and run codex-mixin service logs -n 200"),
+                            None,
+                        );
+                    }
                     let current_version = env!("CARGO_PKG_VERSION");
                     let live = Some(LiveGateway { bind: runtime.bind });
                     match runtime.version.as_deref() {
@@ -155,6 +191,7 @@ pub(super) async fn check_gateway_models(
     );
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(client) => client,
@@ -186,18 +223,25 @@ pub(super) async fn check_gateway_models(
                     .detail(format!("{error:#}"));
                 }
             };
-            let ids: Vec<String> = body
+            let Some(models) = body
                 .get("data")
                 .and_then(serde_json::Value::as_array)
-                .map(|models| {
+                .filter(|models| {
                     models
                         .iter()
-                        .filter_map(|model| model.get("id").and_then(serde_json::Value::as_str))
-                        .map(str::to_owned)
-                        .collect()
+                        .all(|model| model["id"].as_str().is_some_and(|id| !id.trim().is_empty()))
                 })
-                .unwrap_or_default();
-            if ids.is_empty() {
+            else {
+                return DoctorCheck::new(
+                    "gateway_models",
+                    "Gateway models",
+                    DoctorStatus::Error,
+                    "gateway /v1/models expected a data array of models with nonempty IDs",
+                )
+                .detail(url)
+                .hint("check the gateway port and run codex-mixin service logs -n 200");
+            };
+            if models.is_empty() {
                 DoctorCheck::new(
                     "gateway_models",
                     "Gateway models",
@@ -210,7 +254,7 @@ pub(super) async fn check_gateway_models(
                     "gateway_models",
                     "Gateway models",
                     DoctorStatus::Ok,
-                    format!("gateway /v1/models returned {} model(s)", ids.len()),
+                    format!("gateway /v1/models returned {} model(s)", models.len()),
                 )
                 .detail(url)
             }
