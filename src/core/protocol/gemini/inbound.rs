@@ -296,6 +296,8 @@ fn generation_options(body: &Value, converted: &mut Value) -> Result<(), Gateway
                 "maxOutputTokens",
                 "candidateCount",
                 "thinkingConfig",
+                "responseMimeType",
+                "responseJsonSchema",
             ],
             "generationConfig",
         )?;
@@ -322,10 +324,37 @@ fn generation_options(body: &Value, converted: &mut Value) -> Result<(), Gateway
             }
             converted["top_k"] = value.clone();
         }
+        output_options(config, converted)?;
         thinking_options(config, converted)?;
         converted["__mixin_gemini_generation_config"] = config.clone();
     }
     Ok(())
+}
+
+fn output_options(config: &Value, converted: &mut Value) -> Result<(), GatewayError> {
+    let mime = config.get("responseMimeType");
+    let schema = config.get("responseJsonSchema");
+    if mime.is_none() && schema.is_none() {
+        return Ok(());
+    }
+    match (mime.and_then(Value::as_str), schema) {
+        (Some("text/plain"), None) => Ok(()),
+        (Some("application/json"), Some(schema)) if schema.is_object() => {
+            // Gemini permits optional properties. Keep the schema verbatim
+            // and avoid imposing OpenAI's stricter required-property rules.
+            converted["text"] = json!({"format":{
+                "type":"json_schema", "name":"structured_output", "strict":false, "schema":schema
+            }});
+            Ok(())
+        }
+        (Some("application/json"), _) => Err(bad(
+            "this gateway requires a responseJsonSchema object for application/json output",
+        )),
+        (_, Some(_)) => Err(bad(
+            "responseJsonSchema requires responseMimeType application/json",
+        )),
+        _ => Err(bad("unsupported responseMimeType")),
+    }
 }
 
 fn thinking_options(config: &Value, converted: &mut Value) -> Result<(), GatewayError> {

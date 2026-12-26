@@ -1419,6 +1419,158 @@ async fn gemini_any_restricts_chat_and_messages_to_the_selected_functions() {
 }
 
 #[tokio::test]
+async fn gemini_json_schema_preserves_property_names_across_protocols() {
+    let schema = json!({
+        "type":"object",
+        "properties":{
+            "example":{"$ref":"#/$defs/type"},
+            "nullable":{"type":"boolean"},
+            "propertyOrdering":{"type":"string"}
+        },
+        "$defs":{"type":{"type":"string"}},
+        "required":["example"]
+    });
+    let generation = json!({
+        "responseMimeType":"application/json", "responseJsonSchema":schema,
+        "maxOutputTokens":128
+    });
+    let body = json!({
+        "contents":[{"role":"user","parts":[{"text":"Say yes."}]}],
+        "generationConfig":generation
+    });
+    let answer = r#"{"example":"yes"}"#;
+    let chat =
+        json!({"choices":[{"index":0,"delta":{"content":"{\"example\":"},"finish_reason":null}]});
+    let chat_stop =
+        json!({"choices":[{"index":0,"delta":{"content":"\"yes\"}"},"finish_reason":"stop"}]});
+    let gemini = json!({"candidates":[{"content":{"role":"model","parts":[{"text":answer}]},"finishReason":"STOP"}]});
+    let done = json!({"type":"response.completed","response":{
+        "id":"resp_format","status":"completed","output":[{"id":"msg_format","type":"message",
+        "role":"assistant","content":[{"type":"output_text","text":answer}]}]
+    }});
+    for (protocol, path, wire) in [
+        (
+            ProviderProtocol::OpenAiChat,
+            "/chat/completions",
+            format!("data: {chat}\n\ndata: {chat_stop}\n\ndata: [DONE]\n\n"),
+        ),
+        (
+            ProviderProtocol::OpenAiResponses,
+            "/v1/responses",
+            format!("event: response.completed\ndata: {done}\n\n"),
+        ),
+        (
+            ProviderProtocol::AnthropicMessages,
+            "/v1/messages",
+            text_sse_with(answer),
+        ),
+        (
+            ProviderProtocol::GoogleGemini,
+            "/v1beta/models/{model}:streamGenerateContent",
+            format!("data: {gemini}\n\n"),
+        ),
+    ] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let upstream = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            recorded.lock().unwrap().push(body);
+            let wire = wire.clone();
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], wire) }
+        }));
+        let mut config = test_config(spawn_router(upstream).await);
+        config.providers[0].protocol = protocol;
+        config.providers[0].api_path = path.to_owned();
+        let gateway = spawn_gateway_with_config(config).await;
+        let client = reqwest::Client::new();
+        for action in ["generateContent", "streamGenerateContent?alt=sse"] {
+            let response = client
+                .post(format!(
+                    "{gateway}/v1beta/models/DeepSeek-V4-Flash-custom:{action}"
+                ))
+                .header("x-goog-api-key", "gateway-key")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{protocol:?} {action}");
+            let frames: Vec<Value> = if action == "generateContent" {
+                vec![response.json().await.unwrap()]
+            } else {
+                let mut bytes = response.bytes().await.unwrap().to_vec();
+                let events = drain_events(&mut bytes);
+                assert!(bytes.is_empty());
+                events
+                    .into_iter()
+                    .map(|event| serde_json::from_str(&event.data).unwrap())
+                    .collect()
+            };
+            let text: String = frames
+                .iter()
+                .flat_map(|frame| {
+                    frame["candidates"][0]["content"]["parts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .filter_map(|part| part["text"].as_str())
+                .collect();
+            assert_eq!(text, answer, "{protocol:?} {action}: {frames:?}");
+            assert!(frames.iter().all(|frame| frame.get("error").is_none()));
+            assert_eq!(
+                frames.last().unwrap()["candidates"][0]["finishReason"],
+                "STOP"
+            );
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for sent in requests.iter() {
+            assert!(sent.get("__mixin_gemini_generation_config").is_none());
+            match protocol {
+                ProviderProtocol::GoogleGemini => assert_eq!(sent["generationConfig"], generation),
+                ProviderProtocol::OpenAiChat => {
+                    assert_eq!(sent["response_format"]["type"], "json_schema");
+                    let format = &sent["response_format"]["json_schema"];
+                    assert_eq!(format["schema"], schema);
+                    assert_eq!(format["strict"], false);
+                }
+                ProviderProtocol::OpenAiResponses => {
+                    let format = &sent["text"]["format"];
+                    assert_eq!(format["type"], "json_schema");
+                    assert_eq!(format["schema"], schema);
+                    assert_eq!(format["strict"], false);
+                }
+                ProviderProtocol::AnthropicMessages => {
+                    assert_eq!(sent["output_config"]["format"]["schema"], schema)
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_rejects_incompatible_json_output_before_sending() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(upstream).await;
+    let client = reqwest::Client::new();
+    for config in [
+        json!({"responseMimeType":"application/json"}),
+        json!({"responseJsonSchema":{"type":"object"}}),
+        json!({"responseMimeType":"text/plain","responseJsonSchema":{}}),
+        json!({"responseMimeType":"application/json","responseJsonSchema":[]}),
+        json!({"responseMimeType":"application/json","responseSchema":{},"responseJsonSchema":{}}),
+        json!({"responseMimeType":"text/x.enum"}),
+    ] {
+        let response = client
+            .post(format!("{gateway}/v1beta/models/DeepSeek-V4-Flash-custom:generateContent"))
+            .header("x-goog-api-key", "gateway-key")
+            .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":config}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{config}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn routes_gemini_models_through_responses_provider() {
     let (upstream_url, requests) = spawn_mock_gemini().await;
     let mut provider =
