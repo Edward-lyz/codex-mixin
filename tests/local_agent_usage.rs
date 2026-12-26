@@ -212,6 +212,70 @@ fn codex_cache_writes_split_on_only_one_side_keep_the_gateway_reply() {
     assert_eq!(page[1]["output_tokens"], 43);
 }
 
+#[test]
+fn folded_codex_writes_preserve_model_ids_and_yield_to_exact_splits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let now = Utc::now();
+    let at = |seconds| now - TimeDelta::seconds(seconds);
+    let samples = [
+        (70, "gpt-4o-2024-05-13", "same", 40, None),
+        (50, "vendor-a/shared", "same", 41, None),
+        (30, "shared", "same", 42, None),
+        // The older call is closer, but this one matches the exact split
+        // in the existing short-window pass for different session tags.
+        (28, "shared", "other", 42, Some(9)),
+    ];
+    let mut total = 0;
+    write_log(
+        root,
+        "codex/sessions/2026/01/01/rollout-models.jsonl",
+        samples
+            .into_iter()
+            .map(|(seconds, model, session, output, write)| {
+                total += 130 + output;
+                json!({"type":"token_usage_record","timestamp":at(seconds).to_rfc3339(),"payload":{
+                    "session_id":session,"response_id":format!("response-{seconds}"),"model":model,
+                    "thread_token_usage":{"total_tokens":total},
+                    "usage":{"input_tokens":130,"cached_input_tokens":110,
+                             "cache_write_input_tokens":write,"output_tokens":output}
+                }})
+            }),
+    );
+    let args = ["--include-local", "--agent", "codex"];
+    let local = usage(root, &args);
+    assert_eq!(local.len(), 4);
+    let session = local[1]["session"].as_str().unwrap();
+    let ledger = gateway_ledger(root);
+    for (seconds, model, output) in [
+        (71, "gpt-4o-2024-11-20", 40),
+        (51, "vendor-b/shared", 41),
+        (31, "shared", 42),
+    ] {
+        ledger
+            .execute(
+                "INSERT INTO token_usage_turns VALUES
+                 (NULL, ?1, ?2, 'relay', ?3, ?3, NULL,
+                  'responses', 'cold', 11, 110, 9, ?4, NULL, 0, NULL, NULL, 'Codex')",
+                params![at(seconds).timestamp_millis(), session, model, output],
+            )
+            .unwrap();
+    }
+    drop(ledger);
+    let rows = usage(root, &args);
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    let remaining: Vec<_> = rows
+        .iter()
+        .filter(|row| row["source"] == "local_session")
+        .map(|row| row["local_call_id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = local[1..]
+        .iter()
+        .map(|row| row["local_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, expected);
+}
+
 fn gateway_ledger(root: &Path) -> Connection {
     let ledger = Connection::open(root.join("usage.sqlite3")).unwrap();
     ledger
