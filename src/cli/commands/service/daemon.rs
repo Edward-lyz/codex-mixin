@@ -11,9 +11,10 @@ use codex_mixin::config::GatewayConfig;
 
 use crate::cli::commands::service::start;
 use crate::cli::runtime::{
-    DaemonMetadata, RuntimeMetadata, config_fingerprint, default_log_file_path,
+    DaemonMetadata, GatewayLogRecord, RuntimeMetadata, config_fingerprint, default_log_file_path,
     delete_daemon_metadata, delete_runtime_metadata, load_daemon_metadata, load_runtime_metadata,
-    pid_is_running, replacement_bind_for_outdated_runtime, save_daemon_metadata, send_signal,
+    pid_is_running, replacement_bind_for_outdated_runtime, resolve_gateway_log_path,
+    save_daemon_metadata, save_gateway_log_record, send_signal,
 };
 
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -168,6 +169,10 @@ pub(crate) fn start_daemon(
             log_file.display()
         )
     })?;
+    // Survives `stop`, which deletes the live-process metadata below.
+    save_gateway_log_record(&GatewayLogRecord {
+        log_file: log_file.clone(),
+    })?;
     let config_fingerprint = config_fingerprint()?;
     save_daemon_metadata(&DaemonMetadata {
         pid,
@@ -311,9 +316,8 @@ pub(crate) async fn restart(
 }
 
 pub(crate) fn logs(lines: usize, follow: bool) -> anyhow::Result<()> {
-    let log_file = load_daemon_metadata()?
-        .map(|metadata| metadata.log_file)
-        .unwrap_or_else(default_log_file_path);
+    let log_file =
+        resolve_gateway_log_path(load_daemon_metadata)?.unwrap_or_else(default_log_file_path);
     if !log_file.exists() {
         anyhow::bail!("log file does not exist: {}", log_file.display());
     }

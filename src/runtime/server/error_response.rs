@@ -77,12 +77,13 @@ fn log_gateway_error(error: &GatewayError) {
     }
 }
 
-/// Names the interception in the log; the raw error only blames the
-/// certificate, which leaves the proxy invisible.
+/// Reports the certificate failure without claiming its cause. The raw error
+/// chain names the certificate but not whether a proxy re-signed it, so the
+/// hint lists what to check instead of asserting an interception.
 fn report_tls_trust_failure() {
     tracing::warn!(
         hint = TLS_TRUST_HINT,
-        "upstream certificate is not trusted; a TLS-terminating proxy may be intercepting upstream requests"
+        "upstream TLS certificate is not trusted; check the proxy policy and the upstream certificate"
     );
     notify_tls_trust_failure_once();
 }

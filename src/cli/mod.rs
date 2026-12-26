@@ -402,6 +402,9 @@ where
         }
         _ => None,
     };
+    // A foreground gateway writes no daemon metadata, so remember where its
+    // log is for `service logs` and `doctor` after it exits.
+    runtime::remember_log_file_from_env(foreground_log_file.as_deref());
     let quiet_parent_logs = foreground_log_file.is_none()
         && !matches!(
             &cli.command,

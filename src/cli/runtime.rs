@@ -19,6 +19,71 @@ pub(super) struct DaemonMetadata {
     pub(super) config_fingerprint: Option<u64>,
 }
 
+/// Where the most recent daemonized gateway wrote its log.
+///
+/// `daemon.json` is deleted on stop, because it names a live process. That
+/// also erased the only record of a custom `service start --log-file`, so
+/// after stopping, `service logs` and `doctor` silently fell back to the
+/// default path and could not read the run that just failed. This record
+/// carries no pid: it answers "which file holds the latest run", never
+/// "is a gateway running".
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct GatewayLogRecord {
+    pub(super) log_file: PathBuf,
+}
+
+/// A foreground `start --log-file` writes no daemon metadata, so the log
+/// location is a fallback used only when nothing recorded one.
+pub(super) fn remember_log_file_from_env(log_file: Option<&std::path::Path>) {
+    let Some(log_file) = log_file.filter(|path| path.is_absolute()) else {
+        return;
+    };
+    let _ = save_gateway_log_record(&GatewayLogRecord {
+        log_file: log_file.to_path_buf(),
+    });
+}
+
+fn gateway_log_record_path() -> PathBuf {
+    state_dir().join("gateway-log.json")
+}
+
+pub(super) fn save_gateway_log_record(record: &GatewayLogRecord) -> anyhow::Result<()> {
+    let path = gateway_log_record_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic_if_changed(&path, &serde_json::to_vec_pretty(record)?)?;
+    Ok(())
+}
+
+/// Which log file `service logs` and `doctor` read: the live daemon's record
+/// first, then the last recorded log location (which survives `stop`), then
+/// the default. A relative recorded path has no startup directory and is not
+/// safe to open from an arbitrary working directory, hence `None`.
+pub(super) fn resolve_gateway_log_path(
+    load_daemon: impl FnOnce() -> anyhow::Result<Option<DaemonMetadata>>,
+) -> anyhow::Result<Option<PathBuf>> {
+    match load_daemon()? {
+        Some(daemon) if daemon.log_file.is_relative() => Ok(None),
+        Some(daemon) => Ok(Some(daemon.log_file)),
+        None => {
+            let path = load_gateway_log_record()?
+                .map(|record| record.log_file)
+                .unwrap_or_else(default_log_file_path);
+            Ok(path.is_absolute().then_some(path))
+        }
+    }
+}
+
+pub(super) fn load_gateway_log_record() -> anyhow::Result<Option<GatewayLogRecord>> {
+    let path = gateway_log_record_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)?;
+    Ok(Some(serde_json::from_str(&raw)?))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct RuntimeMetadata {
     pub(super) pid: u32,
