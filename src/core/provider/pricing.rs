@@ -328,39 +328,46 @@ impl ModelPrices {
         let mut bare = HashMap::<Box<str>, Vec<Listing>>::new();
         let mut qualified = HashMap::<Box<str>, Vec<Listing>>::new();
         let mut by_canonical = HashMap::new();
+        let mut unquoted = Vec::new();
         let mut vendors = HashSet::new();
         // Many listings repeat one rate card; keep a single allocation for it.
         let mut interned = HashMap::<PriceKey, Arc<ModelPrice>>::new();
         for (provider_id, provider) in &catalog {
             for (model_id, model) in &provider.models {
+                let canonical = model
+                    .canonical_model_id
+                    .as_deref()
+                    .and_then(|canonical| canonical.split_once('/'));
+                // A reseller can point at the same release without speaking
+                // for its maker. Only the maker can claim a canonical name.
+                let claimed = canonical
+                    .filter(|(maker, name)| {
+                        *maker == provider_id.as_str() && !maker.is_empty() && !name.contains('/')
+                    })
+                    .and_then(|(maker, name)| {
+                        let name = normalize(name);
+                        (!name.is_empty()).then(|| {
+                            let full = format!("{}/{name}", normalize(maker));
+                            (full.into_boxed_str(), name)
+                        })
+                    });
                 let Some(price) = model.cost.as_ref().and_then(RawCost::price) else {
+                    if let Some((full, _)) = claimed {
+                        unquoted.push(full);
+                    }
                     continue;
                 };
                 let price = interned
                     .entry(price_key(&price))
                     .or_insert_with(|| Arc::new(price))
                     .clone();
-                let canonical = model
-                    .canonical_model_id
-                    .as_deref()
-                    .and_then(|canonical| canonical.split_once('/'));
                 let vendor = canonical.map(|(vendor, _)| vendor);
                 vendors.extend(vendor.map(|vendor| Box::<str>::from(normalize(vendor))));
                 let id = normalize(model_id);
-                // A reseller's discounted or accelerated variant can point
-                // at the same release without quoting the maker's price.
-                if let Some((maker, name)) = canonical
-                    && maker == provider_id.as_str()
-                    && !maker.is_empty()
-                    && !name.contains('/')
-                {
-                    let name = normalize(name);
-                    if !name.is_empty() {
-                        let full = format!("{}/{name}", normalize(maker));
-                        note_price(&mut by_canonical, full.into_boxed_str(), &price);
-                        if name != id {
-                            note_price(&mut by_canonical, name.into_boxed_str(), &price);
-                        }
+                if let Some((full, name)) = claimed {
+                    note_price(&mut by_canonical, full, &price);
+                    if name != id {
+                        note_price(&mut by_canonical, name.into_boxed_str(), &price);
                     }
                 }
                 let listing = (provider_id.as_str(), model_id.as_str(), vendor, price);
@@ -372,6 +379,11 @@ impl ModelPrices {
                 }
                 bare.entry(id.into_boxed_str()).or_default().push(listing);
             }
+        }
+        // Reserve unquoted names after collecting prices. A missing price
+        // cannot contradict a valid quote for the same release.
+        for full in unquoted {
+            by_canonical.entry(full).or_default();
         }
         let pick = |listings: HashMap<Box<str>, Vec<Listing>>| {
             listings
@@ -463,7 +475,7 @@ impl ModelPrices {
         let qualified = model.contains('/').then(|| normalize_qualified(model));
         let canonical = self.by_canonical.get(qualified.as_deref().unwrap_or(&id));
         // Once a maker claims this exact name, a different vendor's bare
-        // price must never fill it, even when the maker's aliases disagree.
+        // price must never fill it, even if quotes are missing or disagree.
         let bare = match model.rsplit_once('/') {
             Some((namespace, _)) => {
                 canonical.is_none() && self.vendors.contains(normalize(namespace).as_str())

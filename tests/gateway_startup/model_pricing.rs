@@ -26,6 +26,8 @@ fn catalog() -> Value {
             "own":{"canonical_model_id":"forge/own","cost":{"input":0,"output":0}},
             "promo":{"canonical_model_id":"forge/promo-target","cost":{"input":0,"output":0}},
             "launch":{"canonical_model_id":"forge/shared","cost":{"input":1,"output":2}},
+            "partial":{"canonical_model_id":"forge/shared","cost":{"input":1}},
+            "preview":{"canonical_model_id":"forge/unquoted"},
             "basic":{"canonical_model_id":"forge/contested","cost":{"input":1,"output":2}},
             "read":{"canonical_model_id":"forge/read-only","cost":{"input":0,"output":0,"cache_read":0.25}},
             "write":{"canonical_model_id":"forge/write-only","cost":{"input":0,"output":0,"cache_write":6}},
@@ -40,6 +42,7 @@ fn catalog() -> Value {
             "fast":{"canonical_model_id":"forge/series-3.1-lite","cost":{"input":8,"output":16}},
             "deal":{"canonical_model_id":"forge/relay-only","cost":{"input":1,"output":3}},
             "shared":{"canonical_model_id":"relay/shared","cost":{"input":5,"output":8}},
+            "unquoted":{"canonical_model_id":"relay/unquoted","cost":{"input":5,"output":8}},
             "own":{"canonical_model_id":"relay/own","cost":{"input":5,"output":8}},
             "ambiguous":{"canonical_model_id":"relay/ambiguous","cost":{"input":5,"output":8}},
             "forge/exact":{"cost":{"input":0,"output":0}},
@@ -53,6 +56,7 @@ async fn messages(Json(request): Json<Value>) -> impl axum::response::IntoRespon
     // request price, including a maker's explicit zero.
     let model = match request["model"].as_str().unwrap() {
         "forge/shared" | "forge/listed" => "relay/shared",
+        "unknown-route" => "forge/unquoted",
         requested => requested,
     };
     let events = [
@@ -101,6 +105,12 @@ async fn canonical_model_estimates_use_only_an_unambiguous_maker_price() {
         ("shared", Some(640)),
         ("forge/shared", Some(130)),
         ("relay/shared", Some(640)),
+        // The maker claims this id without a price. The relay price
+        // belongs only to the bare listing and the relay's own namespace.
+        ("forge/unquoted", None),
+        ("unknown-route", None),
+        ("unquoted", Some(640)),
+        ("relay/unquoted", Some(640)),
         ("ambiguous", Some(640)),
         ("forge/ambiguous", None),
         // With only aliases, a shared bare id requires agreement.
