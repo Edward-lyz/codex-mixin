@@ -158,10 +158,13 @@ codex-mixin context export --session <id> --out context-export.json
 压缩视图。因此压缩/恢复之后的续轮始终从完整视图重新开始，不会命中过期的
 response id。
 
-映射按会话隔离并只在轮次成功后提交：跨会话的 id 返回
-`response id ... belongs to context session ...`，未知 id 且没有任何历史时返回
-`unknown response id ...`（HTTP 400）；未知 id 但客户端已带完整历史时按客户端历史
-继续，避免丢掉客户端自己的对话。
+映射按会话隔离并只在轮次成功后提交。跨会话的 id 返回
+`response id ... belongs to context session ...`。若 id 未知且客户端仅发来新问题、
+提示或工具结果，普通请求和 compact 都会在改写归档或调用模型前返回
+`unknown response id ...`（HTTP 400）。此时请重发完整对话历史。
+客户端重放的历史需要包含最初的用户提问和后续的助手消息或工具调用。如果已有
+归档，网关会比对从开头到首次提问的记录，包括开场的助手欢迎词。仅重放末尾的
+回答和新问题，或仅重放工具调用与结果时，网关保留原有归档并提示补全历史。
 
 ## 压缩接管（compaction）
 

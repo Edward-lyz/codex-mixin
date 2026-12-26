@@ -757,6 +757,167 @@ async fn context_expands_a_chained_request_from_the_archive() {
 }
 
 #[tokio::test]
+async fn context_missing_response_rejects_deltas_but_accepts_client_history() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let session = "context-missing-response";
+    let checkpoint = request_context_checkpoint(&gateway, session).await;
+    let client = reqwest::Client::new();
+    let send = |endpoint: &str, input: Value| {
+        client
+            .post(format!("{gateway}/v1/{endpoint}"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&json!({
+                "model": "DeepSeek-V4-Flash-custom", "stream": endpoint == "responses",
+                "previous_response_id": "resp_missing", "input": input
+            }))
+            .send()
+    };
+    let opening = json!({
+        "type":"message","role":"user",
+        "content":[{"type":"input_text","text":"distinctive opening request"}]
+    });
+    let next = json!({"type":"message","role":"user","content":"follow up"});
+    let answer = json!({"type":"message","role":"assistant","content":"the first answer"});
+    let result = json!({"type":"function_call_output","call_id":"call_1","output":"ok"});
+    for endpoint in ["responses", "responses/compact"] {
+        for input in [
+            json!("follow up"),
+            json!([next]),
+            json!([result]),
+            json!([opening, next]),
+            json!([answer, next]),
+            json!([
+                {"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},
+                result
+            ]),
+            // A later exchange is still a suffix even when it starts with a user.
+            json!([{"role":"user","content":"second question"}, answer, next]),
+        ] {
+            let response = send(endpoint, input).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+            let error = response.text().await.unwrap();
+            assert!(error.contains("unknown response id"), "{error}");
+        }
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let counts: (usize, usize, usize) = connection
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM history), (SELECT COUNT(*) FROM responses),
+                    (SELECT COUNT(*) FROM messages)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        counts,
+        (3, 1, 3),
+        "a rejected delta must not change the archive"
+    );
+    let replay = replay_context_checkpoint(&gateway, session, &checkpoint).await;
+    replay.error_for_status().unwrap().bytes().await.unwrap();
+    assert!(
+        requests.lock().unwrap()[0]["messages"]
+            .to_string()
+            .contains("the first answer")
+    );
+
+    let history = json!([
+        {"role":"user","content":"distinctive opening request"},
+        {"role":"assistant","content":"client answer"},
+        next
+    ]);
+    let response = send("responses", history).await.unwrap();
+    response.error_for_status().unwrap().bytes().await.unwrap();
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    let history = recorded[1]["messages"].to_string();
+    for text in ["distinctive opening request", "client answer", "follow up"] {
+        assert_eq!(history.matches(text).count(), 1, "{history}");
+    }
+    assert!(!history.contains("the first answer"), "{history}");
+}
+
+#[tokio::test]
+async fn context_missing_response_accepts_a_verified_assistant_greeting() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let client = reqwest::Client::new();
+    let send = |endpoint: &str, input: Value, chained: bool| {
+        let mut body = json!({
+            "model":"DeepSeek-V4-Flash-custom", "stream":endpoint == "responses", "input":input
+        });
+        if chained {
+            body["previous_response_id"] = json!("resp_missing");
+        }
+        client
+            .post(format!("{gateway}/v1/{endpoint}"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "context-greeting")
+            .json(&body)
+            .send()
+    };
+    let greeting = json!({"type":"message","role":"assistant","content":"welcome back"});
+    let opening = json!({"type":"message","role":"user","content":"first question"});
+    let answer = json!({"type":"message","role":"assistant","content":"first answer"});
+    let next = json!({"type":"message","role":"user","content":"next question"});
+    let initial = send("responses/compact", json!([greeting, opening]), false)
+        .await
+        .unwrap();
+    initial.error_for_status().unwrap().bytes().await.unwrap();
+    for endpoint in ["responses/compact", "responses"] {
+        for input in [
+            json!([answer, next]),
+            json!([answer, opening, answer, next]),
+            json!([greeting, opening, next]),
+        ] {
+            let rejected = send(endpoint, input, true).await.unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        }
+        let replay = send(endpoint, json!([greeting, opening, answer, next]), true)
+            .await
+            .unwrap();
+        let status = replay.status();
+        let body = replay.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
+        assert!(
+            body.contains(if endpoint == "responses" {
+                "response.completed"
+            } else {
+                "encrypted_content"
+            }),
+            "{body}"
+        );
+    }
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let view = recorded[0]["messages"].to_string();
+    for text in [
+        "welcome back",
+        "first question",
+        "first answer",
+        "next question",
+    ] {
+        assert_eq!(view.matches(text).count(), 1, "{view}");
+    }
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let count: usize = connection
+        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
 async fn context_chained_request_continues_after_expired_compressed_bodies() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ContextCompressThenText).await;
     let mut config = test_config(upstream_url);
