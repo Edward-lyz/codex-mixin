@@ -256,16 +256,14 @@ pub(in crate::cli) fn write_generated_managed_codex_catalog(
 pub(in crate::cli) fn refresh_managed_codex_catalog_with_capabilities(
     config_path: &Path,
     supported_web_search_models: Option<&HashSet<String>>,
-    auto_review_slug: Option<&str>,
-    default_openai_provider_id: Option<&str>,
+    gateway_config: &GatewayConfig,
 ) -> anyhow::Result<bool> {
     refresh_managed_codex_catalog_with_source(
         config_path,
         None,
         supported_web_search_models,
-        auto_review_slug,
         None,
-        default_openai_provider_id,
+        gateway_config,
     )
 }
 
@@ -273,9 +271,8 @@ fn refresh_managed_codex_catalog_with_source(
     config_path: &Path,
     official_source: Option<(&Value, Option<&[String]>)>,
     supported_web_search_models: Option<&HashSet<String>>,
-    auto_review_slug: Option<&str>,
     official_contexts: Option<&BTreeMap<String, u64>>,
-    default_openai_provider_id: Option<&str>,
+    gateway_config: &GatewayConfig,
 ) -> anyhow::Result<bool> {
     let config_path = absolute_path(config_path.to_path_buf())?;
     if !config_path.exists() {
@@ -309,7 +306,7 @@ fn refresh_managed_codex_catalog_with_source(
     }
     let catalog_path = managed_catalog_path(&doc, &config_path)?;
     let mut managed_catalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    migrate_managed_model_metadata(&mut managed_catalog)?;
+    migrate_managed_model_metadata(&mut managed_catalog, gateway_config)?;
     let mut refreshed = if oauth_proxy && let Some((official_catalog, selection)) = official_source
     {
         let mut catalog = refresh_managed_oauth_catalog(official_catalog, &managed_catalog)?;
@@ -319,12 +316,18 @@ fn refresh_managed_codex_catalog_with_source(
         managed_catalog
     };
     if oauth_proxy {
-        apply_default_account_model_visibility(&mut refreshed, default_openai_provider_id)?;
+        apply_default_account_model_visibility(
+            &mut refreshed,
+            gateway_config
+                .default_openai_provider()
+                .map(|provider| provider.id.as_str()),
+        )?;
     }
     if let Some(supported_web_search_models) = supported_web_search_models {
         apply_web_search_capabilities(&mut refreshed, supported_web_search_models)?;
     }
-    apply_auto_review_override(&mut refreshed, auto_review_slug)?;
+    let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
+    apply_auto_review_override(&mut refreshed, auto_review_slug.as_deref())?;
     if let Some(official_contexts) = official_contexts {
         apply_official_context_overrides(&mut refreshed, official_contexts)?;
     }
@@ -403,7 +406,6 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
         apply_account_model_metadata(&mut official_catalog, &account_catalog)?;
     }
     let gateway_config = GatewayConfig::from_stored_config()?;
-    let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
     let stored_config = load_stored_config()?
         .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
     refresh_managed_codex_catalog_with_source(
@@ -413,11 +415,8 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
             default_official_selection(&gateway_config).as_deref(),
         )),
         supported_web_search_models,
-        auto_review_slug.as_deref(),
         Some(&stored_config.official_model_contexts),
-        gateway_config
-            .default_openai_provider()
-            .map(|provider| provider.id.as_str()),
+        &gateway_config,
     )
 }
 

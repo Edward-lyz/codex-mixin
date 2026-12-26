@@ -739,6 +739,175 @@ async fn context_save_restarts_once_and_unchanged_save_keeps_the_gateway() {
 }
 
 #[tokio::test]
+async fn startup_corrects_legacy_route_discovery_without_a_provider_refresh() {
+    use codex_mixin::config::FailoverRoute;
+    use codex_mixin::provider::ProviderProtocol;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let upstream = Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::NOT_FOUND }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = ProviderPreset::Custom.create("static", "fixture-key");
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    provider.protocol = ProviderProtocol::OpenAiResponses;
+    provider.api_path = "/v1/responses".into();
+    provider.model_source = ProviderModelSource::Static;
+    for (name, native) in [
+        ("primary", Some(false)),
+        ("backup", Some(true)),
+        ("unknown", None),
+    ] {
+        provider.selected_models.push(name.into());
+        provider.cached_models.push(ProviderModel {
+            id: name.into(),
+            supports_function_tools: Some(true),
+            supports_tool_search: native,
+            ..Default::default()
+        });
+    }
+    let route = |id: &str, fallback: &str| FailoverRoute {
+        id: Some(id.into()),
+        source: "primary-static".into(),
+        fallbacks: vec![fallback.into()],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            failover_routes: vec![
+                route("books", "backup-static"),
+                route("gemini-backup", "unknown-static"),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let home = root.join("codex");
+    fs::create_dir_all(&home).unwrap();
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        concat!(
+            "model_provider = 'codex-mixin-custom'\nmodel_catalog_json = 'catalog.json'\n",
+            "model = 'auto/books'\napproval_policy = 'on-request'\n",
+            "[model_providers.codex-mixin-custom]\n",
+            "base_url = 'http://127.0.0.1:8317/v1'\nwire_api = 'responses'\n",
+            "[model_providers.personal]\nname = 'Personal'\nbase_url = 'https://user.example/v1'\n",
+        ),
+    )
+    .unwrap();
+    let catalog = home.join("catalog.json");
+    let legacy = |slug: &str, flag: bool| {
+        json!({
+            "slug":slug, "codex_mixin_managed":true, "codex_mixin_upstream_model":slug,
+            "supports_search_tool":flag
+        })
+    };
+    let personal = json!({"slug":"auto/personal","supports_search_tool":true,"notes":"keep"});
+    fs::write(
+        &catalog,
+        serde_json::to_vec(&json!({"models":[
+            legacy("auto/gemini-backup", true), legacy("auto/books", false), personal
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut first = None;
+    for pass in 0..2 {
+        let live = start_and_read_route_catalog(root, pass).await;
+        let bytes = fs::read(&catalog).unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        for (slug, expected) in [("auto/gemini-backup", false), ("auto/books", true)] {
+            for doc in [&live, &saved] {
+                let entry = doc["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["slug"] == slug)
+                    .unwrap();
+                assert_eq!(
+                    entry["supports_search_tool"], expected,
+                    "{slug} on pass {pass}"
+                );
+            }
+        }
+        assert_eq!(saved["models"][2], personal);
+        let user = fs::read_to_string(&config)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(user["approval_policy"].as_str(), Some("on-request"));
+        assert_eq!(user["model"].as_str(), Some("auto/books"));
+        assert_eq!(
+            user["model_providers"]["personal"]["base_url"].as_str(),
+            Some("https://user.example/v1")
+        );
+        if let Some(previous) = &first {
+            assert_eq!(previous, &bytes, "repeated refresh changed the catalog");
+        }
+        first = Some(bytes);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn start_and_read_route_catalog(root: &std::path::Path, pass: u8) -> Value {
+    let log = root.join(format!("catalog-{pass}.log"));
+    let runtime = root.join(format!("runtime-{pass}.json"));
+    let mut child = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0", "--log-file"])
+            .arg(&log)
+            .env("CODEX_GATEWAY_RUNTIME_FILE", &runtime)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let bind = wait_for_runtime(&runtime, &mut child.0).await.bind;
+    // The managed refresh runs after readiness. Wait for this pass even when
+    // the first migration already left exactly the expected bytes on disk.
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if fs::read_to_string(&log).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    line.contains("capability_cache")
+                        && line.contains("Codex model catalog refresh completed")
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("managed startup refresh did not finish");
+    let live = reqwest::Client::new()
+        .get(format!("http://{bind}/v1/codex-model-catalog"))
+        .bearer_auth("fixture-gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    child.0.kill().await.unwrap();
+    live
+}
+
+#[tokio::test]
 async fn startup_does_not_wait_for_official_catalog_network() {
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy_listener.local_addr().unwrap();

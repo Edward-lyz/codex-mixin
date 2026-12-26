@@ -582,17 +582,10 @@ async fn watch_runtime_config(
                     }
                     let supported = WebSearchCapabilities::from_default_path(&refresh_config)?
                         .supported_model_ids();
-                    let auto_review = codex_mixin::provider::auxiliary_auto_review_slug(
-                        &refresh_config.providers,
-                    );
-                    let primary_id = refresh_config
-                        .default_openai_provider()
-                        .map(|provider| provider.id.as_str());
                     let _ = refresh_managed_codex_catalog_with_capabilities(
                         &codex_config,
                         Some(&supported),
-                        auto_review.as_deref(),
-                        primary_id,
+                        &refresh_config,
                     )?;
                     Ok(())
                 })
@@ -993,10 +986,6 @@ pub(in crate::cli) async fn start(
     // listener's actual address selected above.
     config = codex_mixin::application::lifecycle::reload_for_listener(actual_bind)?;
     let supported_models = WebSearchCapabilities::from_default_path(&config)?.supported_model_ids();
-    let auto_review_slug = codex_mixin::provider::auxiliary_auto_review_slug(&config.providers);
-    let default_openai_provider_id = config
-        .default_openai_provider()
-        .map(|provider| provider.id.clone());
     let stop_provider_model_refresh = Arc::new(AtomicBool::new(false));
     let refresh_stop = Arc::clone(&stop_provider_model_refresh);
     let (reload_sender, reload_receiver) = tokio::sync::watch::channel(0_u64);
@@ -1046,15 +1035,10 @@ pub(in crate::cli) async fn start(
             let refresh_result = tokio::task::spawn_blocking(move || {
                 let current = GatewayConfig::from_stored_config()?;
                 let capabilities = WebSearchCapabilities::from_default_path(&current)?;
-                let auto_review_slug =
-                    codex_mixin::provider::auxiliary_auto_review_slug(&current.providers);
                 refresh_managed_codex_catalog_with_capabilities(
                     &catalog_path,
                     Some(&capabilities.supported_model_ids()),
-                    auto_review_slug.as_deref(),
-                    current
-                        .default_openai_provider()
-                        .map(|provider| provider.id.as_str()),
+                    &current,
                 )
             })
             .await
@@ -1081,7 +1065,8 @@ pub(in crate::cli) async fn start(
             }
         }
     });
-    let official_refresh_config = config.clone();
+    let startup_config = Arc::new(config.clone());
+    let official_refresh_config = Arc::clone(&startup_config);
     let official_refresh_config_path = config_path.clone();
     let official_refresh_task = tokio::spawn(async move {
         refresh_official_codex_catalog(
@@ -1126,8 +1111,7 @@ pub(in crate::cli) async fn start(
             match refresh_managed_codex_catalog_with_capabilities(
                 &startup_config_path,
                 Some(&supported_models),
-                auto_review_slug.as_deref(),
-                default_openai_provider_id.as_deref(),
+                &startup_config,
             ) {
                 Ok(changed) => log_codex_catalog_refresh(
                     &startup_config_path,

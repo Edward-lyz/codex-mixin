@@ -33,11 +33,6 @@ struct CatalogSources {
     metadata: MetadataResolver,
 }
 
-struct MemberSearchSupport {
-    web: Option<bool>,
-    client: bool,
-}
-
 struct CachedCatalogSources {
     loaded_at: Instant,
     /// Weak so the parsed catalog and template are released as soon as the
@@ -384,18 +379,19 @@ impl CatalogService {
     }
 
     fn enrich_route_models(&self, models: &mut [ModelInfo], sources: &CatalogSources) {
-        let search_by_id: HashMap<_, _> = models
+        let mut web_search_by_id = HashMap::new();
+        let mut discovery = super::client_search::ClientSearchMembers::default();
+        for model in models
             .iter()
             .filter(|model| model.owned_by.as_deref() != Some("codex-mixin"))
-            .map(|model| {
-                let support = MemberSearchSupport {
-                    web: model.supports_web_search,
-                    client: model.supports_tool_search == Some(true)
-                        || model.gateway_client_search_bridge,
-                };
-                (model.id.clone(), support)
-            })
-            .collect();
+        {
+            web_search_by_id.insert(model.id.clone(), model.supports_web_search);
+            if let Some(provider) = &model.owned_by
+                && (model.supports_tool_search == Some(true) || model.gateway_client_search_bridge)
+            {
+                discovery.insert(&self.config, &model.id, provider);
+            }
+        }
         for model in models
             .iter_mut()
             .filter(|model| model.owned_by.as_deref() == Some("codex-mixin"))
@@ -404,19 +400,10 @@ impl CatalogService {
                 continue;
             };
             let fusion = self.config.route_fusion_profile(&model.id);
-            let time_rotation =
+            let require_all =
                 fusion.is_some_and(|profile| profile.mode == FusionMode::TimeRotation);
-            // Codex chooses deferred tools before the gateway selects a member.
-            // Only advertise discovery when every possible single-model turn
-            // has native support or an existing bridge in the active catalog.
-            model.gateway_client_search_bridge = (fusion.is_none() || time_rotation)
-                && !members.is_empty()
-                && members.iter().all(|member| {
-                    self.resolve_member(member)
-                        .1
-                        .and_then(|resolved| search_by_id.get(resolved.catalog_slug))
-                        .is_some_and(|support| support.client)
-                });
+            model.gateway_client_search_bridge =
+                discovery.supports_members(fusion.map(|profile| profile.mode), &members);
             if let Some(window) = members
                 .iter()
                 .filter_map(|member| self.member_metadata_window(member, sources))
@@ -464,11 +451,11 @@ impl CatalogService {
                         .map(|member| self.member_metadata_supports_thinking(member, sources)),
                 );
             }
-            if model.supports_web_search.is_none() && time_rotation {
+            if model.supports_web_search.is_none() && require_all {
                 model.supports_web_search = aggregate_all_member_options(
                     members
                         .iter()
-                        .map(|member| self.member_supports_web_search(member, &search_by_id)),
+                        .map(|member| self.member_supports_web_search(member, &web_search_by_id)),
                 );
             }
         }
@@ -610,13 +597,14 @@ impl CatalogService {
     fn member_supports_web_search(
         &self,
         member: &str,
-        search_by_id: &HashMap<String, MemberSearchSupport>,
+        web_search_by_id: &HashMap<String, Option<bool>>,
     ) -> Option<bool> {
         let (_, resolved) = self.resolve_member(member);
         if let Some(resolved) = resolved {
-            if let Some(flag) = search_by_id
+            if let Some(flag) = web_search_by_id
                 .get(resolved.catalog_slug)
-                .and_then(|support| support.web)
+                .copied()
+                .flatten()
             {
                 return Some(flag);
             }
@@ -624,7 +612,7 @@ impl CatalogService {
                 return Some(flag);
             }
         }
-        search_by_id.get(member).and_then(|support| support.web)
+        web_search_by_id.get(member).copied().flatten()
     }
 
     async fn catalog_sources(&self) -> Result<Arc<CatalogSources>, GatewayError> {
