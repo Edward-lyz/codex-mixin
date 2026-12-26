@@ -10,23 +10,27 @@ pub(super) fn infer_seconds(
     }
     let id = quota_id.unwrap_or_default().to_ascii_lowercase();
     let label = label.to_ascii_lowercase();
-    // IDs include names such as "gemini-5h" and "Other Models/15h".
-    // A suffix of a larger number must not select a shorter pace window.
+    // Older labels can have a provider prefix separated by a middle dot.
+    // Descriptive text ending in "Weekly" alone does not establish a period.
+    let label = label.rsplit('\u{b7}').next().unwrap_or_default().trim();
+    // Match complete ID components, including the old compound IDs. A
+    // numeric suffix or part of a name like "biweekly" is ambiguous.
     let has_id = |name: &str| {
-        id.split(|ch: char| !ch.is_alphanumeric())
-            .any(|part| part == name)
+        id.match_indices(name).any(|(start, found)| {
+            !id[..start].ends_with(char::is_alphanumeric)
+                && !id[start + found.len()..].starts_with(char::is_alphanumeric)
+        })
     };
-    if id.contains("five_hour") || has_id("5h") || label == "5h" || label.ends_with(" 5h") {
+    if has_id("five_hour") || has_id("5h") || label == "5h" || label.ends_with(" 5h") {
         Some(5 * 3_600)
-    } else if id.contains("seven_day")
-        || id.contains("weekly")
+    } else if has_id("seven_day")
+        || has_id("weekly")
         || has_id("7d")
-        || label.contains("week")
-        || label == "7d"
+        || matches!(label, "week" | "weekly" | "7d")
         || label.ends_with(" 7d")
     {
         Some(7 * 86_400)
-    } else if id.contains("monthly") || label.contains("month") {
+    } else if has_id("monthly") || matches!(label, "month" | "monthly") {
         Some(30 * 86_400)
     } else {
         None
