@@ -396,7 +396,9 @@ fn private_inference_product(path: &Path, rebranded_install: bool) -> bool {
         })
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// Apply the same file and Unix execute-bit checks to a resolved release
+/// entry as to a PATH candidate. Missing or inaccessible files fail closed.
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };

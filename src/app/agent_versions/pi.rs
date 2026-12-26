@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 
 use super::{AgentCliInfo, LatestSource, LocalState, RELEASE_TIMEOUT, Updater, read_small_text};
+use crate::platform::agent_cli::{find_command, is_executable_file, real_executable};
 
 const MARKER_LIMIT: u64 = 16 * 1024;
 const VERSION_LIMIT: u64 = 256;
@@ -29,15 +30,19 @@ pub(super) fn inspect(bin: &Path, real: &Path) -> Option<LocalState> {
         // A broken release still has a known launcher. Never run it to
         // replace a missing version or reuse a cached version of the script.
         info.path = Some(bin.to_string_lossy().into_owned());
-        active_version(&install, real)
+        let root = install
+            .canonicalize()
+            .context("cannot resolve Pi install root")?;
+        let version = active_version(&root, real)?;
+        Ok((root, version))
     });
     let updater = match release {
-        Ok(version) => {
+        Ok((root, version)) => {
             let updater = Updater {
                 via: "self",
                 program: bin.to_path_buf(),
                 args: vec!["update".to_owned()],
-                latest: LatestSource::ManagedPi,
+                latest: LatestSource::ManagedPi { root },
                 blocked: None,
             };
             info.version = Some(version);
@@ -51,6 +56,34 @@ pub(super) fn inspect(bin: &Path, real: &Path) -> Option<LocalState> {
         }
     };
     Some(LocalState { info, updater })
+}
+
+/// The updater can remove a launcher or replace a link. Never run a
+/// different CLI found later on PATH to verify this installation.
+pub(super) fn after_upgrade(bin: &Path, expected_root: &Path) -> anyhow::Result<AgentCliInfo> {
+    ensure!(
+        find_command("pi").as_deref() == Some(bin),
+        "Pi installation changed or became unavailable after upgrade"
+    );
+    let state =
+        inspect(bin, &real_executable(bin)).context("Pi installation changed after upgrade")?;
+    let Some(Updater {
+        latest: LatestSource::ManagedPi { root },
+        ..
+    }) = state.updater
+    else {
+        let reason = state
+            .info
+            .error
+            .as_deref()
+            .unwrap_or("unknown installation");
+        anyhow::bail!("could not verify Pi after upgrade: {reason}");
+    };
+    ensure!(
+        root == expected_root,
+        "Pi installation changed after upgrade"
+    );
+    Ok(state.info)
 }
 
 fn verify_marker(marker: &Path, bin: &Path, real: &Path) -> anyhow::Result<()> {
@@ -82,12 +115,23 @@ fn active_version(install: &Path, real: &Path) -> anyhow::Result<String> {
         .context("cannot read current-version")?;
     let version = current.trim();
     semver::Version::parse(version).context("invalid current-version")?;
-    let entry = install
-        .join("releases")
-        .join(version)
-        .join("node_modules/.bin")
-        .join(real.file_name().context("missing Pi launcher name")?);
-    ensure!(entry.is_file(), "release {version} is missing its launcher");
+    // Resolve the npm link, but keep the version directory literal so a
+    // link to an older release cannot certify the selected version.
+    let release = install.join("releases").join(version);
+    let entry = release
+        .join("node_modules")
+        .join(".bin")
+        .join(real.file_name().context("missing Pi launcher name")?)
+        .canonicalize()
+        .with_context(|| format!("release {version} is missing its launcher"))?;
+    ensure!(
+        entry.starts_with(&release),
+        "launcher points outside release {version}"
+    );
+    ensure!(
+        is_executable_file(&entry),
+        "release {version} has no executable launcher"
+    );
     Ok(version.to_owned())
 }
 

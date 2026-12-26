@@ -38,6 +38,33 @@ fn activate(install: &Path, version: &str) {
     fs::write(install.join("current-version"), format!("{version}\r\n")).unwrap();
 }
 
+#[cfg(unix)]
+fn check_release_links(install: &Path) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let modules = install.join("releases/1.11.0/node_modules");
+    let entry = modules.join(".bin/pi");
+    let package = modules.join("@earendil-works/pi-coding-agent");
+    fs::create_dir_all(&package).unwrap();
+    let target = package.join("cli.js");
+    fs::rename(&entry, &target).unwrap();
+    symlink("../@earendil-works/pi-coding-agent/cli.js", &entry).unwrap();
+    let linked = discover_agent("pi").unwrap();
+    assert_eq!(linked.version.as_deref(), Some("1.11.0"), "{linked:?}");
+    assert_eq!(linked.via.as_deref(), Some("self"));
+
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let disabled = discover_agent("pi").unwrap();
+    assert!(disabled.version.is_none() && disabled.command.is_none());
+    assert!(disabled.error.unwrap().contains("executable"));
+
+    fs::remove_file(&entry).unwrap();
+    symlink(install.join("releases/1.10.0/node_modules/.bin/pi"), &entry).unwrap();
+    let stale = discover_agent("pi").unwrap();
+    assert!(stale.version.is_none() && stale.command.is_none());
+    assert!(stale.error.unwrap().contains("outside release 1.11.0"));
+}
+
 fn check_versions(selected: &Path, install: &Path) {
     assert_eq!(find_command("pi").as_deref(), Some(selected));
     let cli = discover_agent("pi").unwrap();
@@ -53,6 +80,8 @@ fn check_versions(selected: &Path, install: &Path) {
         discover_agent("pi").unwrap().version.as_deref(),
         Some("1.11.0")
     );
+    #[cfg(unix)]
+    check_release_links(install);
     for (active, reason) in [("../1.10.0", "current-version"), ("1.12.0", "1.12.0")] {
         fs::write(install.join("current-version"), active).unwrap();
         let broken = discover_agent("pi").unwrap();
@@ -188,47 +217,130 @@ fn managed_pi_follows_its_active_release() {
 }
 
 #[cfg(unix)]
-#[test]
-fn explicit_upgrade_uses_the_selected_pi_and_rechecks_the_active_release() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
-    let agent = root.join("home/managed pi");
+fn installation(agent: &Path, version: &str) -> PathBuf {
     let install = agent.join("install");
-    let bin = agent.join("bin");
-    let script = launcher(&bin);
-    activate(&install, "1.11.0");
-    activate(&install, "1.10.0");
+    let script = launcher(&agent.join("bin"));
+    activate(&install, version);
     fs::write(
         install.join("managed-install.json"),
         r#"{"kind":"pi-managed-install","schemaVersion":1,"layout":"releases-v1"}"#,
     )
     .unwrap();
-    fs::write(
-        script,
-        "#!/bin/sh\n[ \"$*\" = update ] || exit 41\necho 1.11.0 >\"$CURRENT\"\n",
-    )
-    .unwrap();
-    let result = common::cli(root)
-        .env("PATH", bin)
+    script
+}
+
+#[cfg(unix)]
+fn upgrade(root: &Path, agent: &Path, path: &std::ffi::OsStr) -> std::process::Output {
+    common::cli(root)
+        .env("PATH", path)
         .env("PI_CODING_AGENT_DIR", agent)
         .env("PI_OFFLINE", "1")
-        .env("CURRENT", install.join("current-version"))
-        .args(["--no-tui", "agent", "upgrade", "pi", "--json"])
+        .env("PI_LOG", root.join("started"))
+        .env("CURRENT", agent.join("install/current-version"))
+        .args([
+            "--no-tui",
+            "--json-errors",
+            "agent",
+            "upgrade",
+            "pi",
+            "--json",
+        ])
         .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_upgrade_rejects_another_installation_taking_over_path() {
+    for retarget in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let first = root.join("home/managed pi");
+        let second = root.join("another pi");
+        let script = installation(&first, "1.10.0");
+        installation(&second, "2.0.0");
+        let (path, change) = if retarget {
+            // Keep the same PATH name but replace the underlying install.
+            let alias = root.join("path");
+            fs::create_dir(&alias).unwrap();
+            std::os::unix::fs::symlink(&script, alias.join("pi")).unwrap();
+            (
+                alias.into_os_string(),
+                "/bin/ln -sf '../another pi/bin/pi' \"$0\"",
+            )
+        } else {
+            // A non-executable first launcher leaves the second on PATH.
+            (
+                std::env::join_paths([first.join("bin"), second.join("bin")]).unwrap(),
+                "/bin/chmod 600 \"$0\"",
+            )
+        };
+        fs::write(
+            script,
+            format!("#!/bin/sh\n[ \"$*\" = update ] || exit 41\n{change}\n"),
+        )
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(response["cli"]["via"], "self");
-    assert_eq!(response["cli"]["version"], "1.11.0");
-    assert!(response["cli"]["latest"].is_null());
-    assert!(
-        response["cli"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("PI_OFFLINE")
-    );
+        let result = upgrade(root, &first, &path);
+        assert!(!result.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("installation changed"),
+            "{error}"
+        );
+        assert!(!root.join("started").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_upgrade_rechecks_the_active_release_by_semver_precedence() {
+    for (before, after, advanced) in [
+        ("1.10.0", "1.11.0", true),
+        ("1.2.3+build", "1.2.2", false),
+        ("1.2.3+build", "1.2.3", false),
+        ("1.2.3+build", "1.2.4+other", true),
+        ("1.2.3-rc.10+build", "1.2.3-rc.2+other", false),
+        ("1.2.3-rc.10", "1.2.3+build", true),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let agent = root.join("home/managed pi");
+        activate(&agent.join("install"), after);
+        let script = installation(&agent, before);
+        fs::write(
+            script,
+            format!("#!/bin/sh\n[ \"$*\" = update ] || exit 41\necho '{after}' >\"$CURRENT\"\n"),
+        )
+        .unwrap();
+        let result = upgrade(root, &agent, agent.join("bin").as_os_str());
+        assert_eq!(
+            result.status.success(),
+            advanced,
+            "{before} to {after}: {result:?}"
+        );
+        if advanced {
+            let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(response["cli"]["via"], "self");
+            assert_eq!(response["cli"]["version"], after);
+            assert!(response["cli"]["latest"].is_null());
+            assert!(
+                response["cli"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("PI_OFFLINE")
+            );
+        } else {
+            let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("after upgrade"),
+                "{error}"
+            );
+        }
+    }
 }
