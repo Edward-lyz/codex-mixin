@@ -82,6 +82,13 @@ fn record_provider_stream_failure(
         sanitized,
     );
     if let Some(reason) = upstream_failure_reason(error) {
+        crate::upstream::transport_log::log_provider_failure(
+            provider.id(),
+            catalog_slug,
+            upstream_model_id,
+            protocol,
+            error,
+        );
         executor.cache_shapes.record_failed_turn(super::FailedTurn {
             provider_id: provider.id(),
             catalog_slug,
@@ -712,16 +719,7 @@ async fn stream_openai_chat(
             managed_native.as_ref(),
             converted.request,
         )
-        .await
-        .inspect_err(|error| {
-            tracing::error!(
-                provider_id = provider.id(),
-                catalog_slug = %catalog_slug,
-                upstream_model_id = %upstream_model_id,
-                error = %crate::error::format_error_chain(error),
-                "provider chat completions request failed before receiving a response"
-            );
-        })?;
+        .await?;
     let status = upstream.status();
     if !status.is_success() {
         return Err(crate::upstream::body::response_error(
@@ -840,17 +838,7 @@ async fn stream_openai_responses(
             official_native.as_ref().or(managed_native.as_ref()),
             wire_body,
         )
-        .await
-        .inspect_err(|error| {
-            tracing::error!(
-                provider_id = provider.id(),
-                catalog_slug = %catalog_slug,
-                upstream_model_id = %upstream_model_id,
-                is_timeout = matches!(error, GatewayError::Http(error) if error.is_timeout()),
-                error = %crate::error::format_error_chain(error),
-                "provider responses request failed before receiving a response"
-            );
-        })?;
+        .await?;
     let mut wire_body = returned_wire_body;
     let upstream = if upstream.status() == reqwest::StatusCode::BAD_REQUEST
         && (wire_policy.retry_without_opaque_history || official_native.is_some())
@@ -1251,7 +1239,6 @@ async fn stream_gemini(ctx: ProviderRequestContext<'_>) -> Result<ResponseStream
             .send_gemini_http(
                 provider,
                 upstream_model_id,
-                catalog_slug,
                 routing.map(|routing| routing.hash_key.as_str()),
                 request,
             )

@@ -554,6 +554,13 @@ fn record_native_failure(
     error: &GatewayError,
 ) {
     if let Some(reason) = crate::gateway::upstream_failure_reason(error) {
+        crate::upstream::transport_log::log_provider_failure(
+            provider_id,
+            catalog_slug,
+            upstream_model_id,
+            ProviderProtocol::AnthropicMessages,
+            error,
+        );
         state
             .cache_shapes
             .record_failed_turn(crate::gateway::FailedTurn {

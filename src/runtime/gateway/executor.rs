@@ -928,7 +928,16 @@ impl GatewayExecutor {
                 );
                 let (stream, body) = self
                     .stream_official(endpoint, &target.upstream_model_id, headers, body)
-                    .await?;
+                    .await
+                    .inspect_err(|error| {
+                        crate::upstream::transport_log::log_provider_failure(
+                            &endpoint.provider_id,
+                            &target.catalog_slug,
+                            &target.upstream_model_id,
+                            crate::provider::ProviderProtocol::OpenAiResponses,
+                            error,
+                        );
+                    })?;
                 let stream = self.warmup.track_real_stream(stream, real_request);
                 Ok((stream, body))
             }
