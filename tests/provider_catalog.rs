@@ -1,6 +1,10 @@
 mod common;
 
-use axum::{Router, http::header, routing::get};
+use axum::{
+    Json, Router,
+    http::{StatusCode, header},
+    routing::{get, post},
+};
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
 use codex_mixin::provider::{ProviderModel, ProviderModelSource, ProviderPreset};
 use serde_json::Value;
@@ -61,14 +65,35 @@ async fn discovery_keeps_relay_token_limits_in_the_client_catalog() {
                  "max_output_tokens":-1,"max_output_length":4096},
                 {"id":"hawk","context_window":18446744073709551615,"context_length":6e5,
                  "max_output_tokens":9223372036854775808,"max_tokens":65536.0},
-                {"id":"tern","context_window":8.0000000000000001,"max_input_tokens":600000.0,
-                 "max_output_tokens":1e99,"max_completion_tokens":81920e-1},
+                {"id":"tern","context_window":8.0000000000000001,"context_length":1e400,"max_input_tokens":600000.0,
+                 "max_output_tokens":1e400,"max_tokens":1e99,"max_completion_tokens":81920e-1},
                 {"id":"kite","context_window":9223372036854775807}
             ]}"#)
+        }),
+    )
+    .route(
+        "/v1/responses",
+        post(|Json(request): Json<Value>| async move {
+            assert_eq!(request["model"], "heron");
+            assert!(request.get("input").is_none());
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":{"message":"missing input"}})),
+            )
+        }),
+    )
+    .route(
+        "/denied/v1/models",
+        get(|| async {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":{"code":"catalog_denied"},"data":[{"id":"tern","context_window":1e400}]}"#,
+            )
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let denied_url = format!("{base_url}/denied");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let directory = tempfile::tempdir().unwrap();
@@ -117,6 +142,31 @@ async fn discovery_keeps_relay_token_limits_in_the_client_catalog() {
         );
         output.stdout
     };
+    // An HTTP 200 error envelope still takes precedence over model data.
+    let rejected = common::tokio_cli(root)
+        .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+        .args([
+            "--no-tui",
+            "providers",
+            "test",
+            "relay",
+            "--base-url",
+            &denied_url,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("catalog_denied"), "{stderr}");
+
+    // Both automatic protocol detection and a configured refresh must accept
+    // a catalog containing a limit outside the range of f64.
+    let probe: Value =
+        serde_json::from_slice(&run(&["providers", "test", "relay", "--json"]).await).unwrap();
+    assert_eq!(probe["mode"], "models_endpoint");
+    assert_eq!(probe["model_count"], 7);
+    assert_eq!(probe["paid_inference_performed"], false);
     run(&["providers", "discover", "relay"]).await;
     server.abort();
     let listed = run(&["models", "--json"]).await;
