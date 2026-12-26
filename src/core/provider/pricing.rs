@@ -518,23 +518,38 @@ fn vendor_alias(id: &str) -> Option<&str> {
 
 /// Prices that follow the models.dev cache in a long-running gateway.
 ///
-/// Only the small set of models actually looked up by the running gateway is
-/// kept in `hot_cache` (bounded by `PRICE_MEMO_CAP`); the full multi-megabyte
-/// models.dev table is loaded transiently on startup prewarm or a cache miss
-/// and immediately dropped afterwards.
+/// Fully priced routes need only their own rate cards. An unpriced route
+/// can report any model at stream completion, so keep the already resolved
+/// price index for that catalog generation. Raw metadata is never retained.
 #[derive(Debug, Default)]
 pub(crate) struct LivePrices {
     state: Arc<Mutex<LiveState>>,
-    /// Serializes transient catalog loads so concurrent first-time misses do
+    /// Serializes catalog loads so concurrent first-time misses do
     /// not parse `models_dev_api.json` simultaneously.
     load_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Default)]
 struct LiveState {
-    hot_cache: HashMap<Box<str>, Option<Arc<ModelPrice>>>,
+    routes: HashMap<Box<str>, Arc<ModelPrice>>,
+    catalog: Option<Arc<ModelPrices>>,
     stamp: Option<(u64, SystemTime)>,
     checked_at: Option<Instant>,
+}
+
+enum PriceSource {
+    Route(Arc<ModelPrice>),
+    Catalog(Arc<ModelPrices>),
+}
+
+impl LiveState {
+    fn cached(&self, model: &str) -> Option<PriceSource> {
+        self.routes
+            .get(model)
+            .cloned()
+            .map(PriceSource::Route)
+            .or_else(|| self.catalog.clone().map(PriceSource::Catalog))
+    }
 }
 
 /// Size and modification time; None when the cache is absent.
@@ -558,18 +573,17 @@ impl LivePrices {
         let path = super::models_dev::metadata_catalog_path();
         Self {
             state: Arc::new(Mutex::new(LiveState {
-                hot_cache: HashMap::new(),
                 stamp: cache_stamp(&path),
                 checked_at: Some(Instant::now()),
+                ..LiveState::default()
             })),
             load_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Loads a transient full table for batch operations (such as pricing
-    /// legacy rows and prewarming configured models at startup) without
-    /// pinning it in memory afterwards.
-    pub(crate) fn current(&self) -> Arc<ModelPrices> {
+    /// Publish a consistent snapshot for active routes and return the same
+    /// index to the caller for pricing legacy rows.
+    pub(crate) fn prewarm(&self, models: &[String]) -> Arc<ModelPrices> {
         let _guard = self
             .load_lock
             .lock()
@@ -577,42 +591,44 @@ impl LivePrices {
         let path = super::models_dev::metadata_catalog_path();
         let stamp = cache_stamp(&path);
         let prices = Arc::new(load_default_prices_blocking(&path));
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.stamp != stamp {
-            state.hot_cache.clear();
-            state.stamp = stamp;
+        let mut next = LiveState {
+            stamp,
+            checked_at: Some(Instant::now()),
+            ..LiveState::default()
+        };
+        for model in models {
+            if next.routes.contains_key(model.as_str()) {
+                continue;
+            }
+            if next.routes.len() < PRICE_MEMO_CAP
+                && let Some(price) = prices.lookup(model)
+            {
+                next.routes.insert(model.as_str().into(), price);
+            } else {
+                next.routes = HashMap::new();
+                next.catalog = Some(Arc::clone(&prices));
+                break;
+            }
         }
-        state.checked_at = Some(Instant::now());
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = next;
         prices
     }
 
-    /// Seeds `hot_cache` from an already-loaded `ModelPrices` table so active
-    /// configured models never trigger a disk parse on the request path.
-    pub(crate) fn prewarm<I, S>(&self, prices: &ModelPrices, models: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for model in models {
-            let model = model.as_ref();
-            if state.hot_cache.len() >= PRICE_MEMO_CAP {
-                break;
-            }
-            if state.hot_cache.contains_key(model) {
-                continue;
-            }
-            let found = prices.lookup(model);
-            state
-                .hot_cache
-                .insert(model.to_owned().into_boxed_str(), found);
+    /// An unpriced route can consult another name in exactly the same
+    /// snapshot, even if the catalog is refreshed while recording a reply.
+    pub(crate) fn lookup_or_else(
+        &self,
+        model: &str,
+        fallback: impl FnOnce(&ModelPrices) -> Option<Arc<ModelPrice>>,
+    ) -> Option<Arc<ModelPrice>> {
+        match self.source(model) {
+            PriceSource::Route(price) => Some(price),
+            PriceSource::Catalog(prices) => prices.lookup(model).or_else(|| fallback(&prices)),
         }
     }
 
-    /// Looks up one model's price using the bounded hot cache, loading the
-    /// catalog transiently (under a single-flight lock and off async workers)
-    /// only on a cache miss or file change.
-    pub(crate) fn lookup(&self, model: &str) -> Option<Arc<ModelPrice>> {
+    /// Only a changed file or a route outside the configured set needs a load.
+    fn source(&self, model: &str) -> PriceSource {
         let now = Instant::now();
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -624,12 +640,13 @@ impl LivePrices {
                 let path = super::models_dev::metadata_catalog_path();
                 let stamp = cache_stamp(&path);
                 if stamp != state.stamp {
-                    state.hot_cache.clear();
+                    state.routes.clear();
+                    state.catalog = None;
                     state.stamp = stamp;
                 }
             }
-            if let Some(found) = state.hot_cache.get(model) {
-                return found.clone();
+            if let Some(found) = state.cached(model) {
+                return found;
             }
         }
         let _guard = self
@@ -638,25 +655,19 @@ impl LivePrices {
             .unwrap_or_else(PoisonError::into_inner);
         {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(found) = state.hot_cache.get(model) {
-                return found.clone();
+            if let Some(found) = state.cached(model) {
+                return found;
             }
         }
         let path = super::models_dev::metadata_catalog_path();
         let stamp = cache_stamp(&path);
-        let found = load_default_prices_blocking(&path).lookup(model);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.stamp != stamp {
-            state.hot_cache.clear();
-            state.stamp = stamp;
-        }
-        state.checked_at = Some(Instant::now());
-        if state.hot_cache.len() >= PRICE_MEMO_CAP {
-            state.hot_cache.clear();
-        }
-        state
-            .hot_cache
-            .insert(model.to_owned().into_boxed_str(), found.clone());
-        found
+        let prices = Arc::new(load_default_prices_blocking(&path));
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = LiveState {
+            catalog: Some(Arc::clone(&prices)),
+            stamp,
+            checked_at: Some(Instant::now()),
+            ..LiveState::default()
+        };
+        PriceSource::Catalog(prices)
     }
 }
