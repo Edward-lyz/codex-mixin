@@ -844,6 +844,143 @@ async fn mock_gemini_generate_content(
 }
 
 #[tokio::test]
+async fn gemini_any_limits_declarations_and_preserves_the_required_choice() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let mut config = test_config(upstream);
+    let provider = &mut config.providers[0];
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let url =
+        format!("{gateway}/v1beta/models/gemini-2.5-pro-custom:streamGenerateContent?alt=sse");
+    let client = reqwest::Client::new();
+    // Gemini names can be longer than the shared upstream name limit.
+    let long = format!("read_{}", "document_version_".repeat(4));
+    let mut body = json!({
+        "contents":[{"role":"user","parts":[{"text":"check the document"}]}],
+        "tools":[
+            {"functionDeclarations":[{"name":"read_title"},{"name":"write_file"}]},
+            {"functionDeclarations":[{"name":long}]}
+        ],
+        "toolConfig":{"functionCallingConfig":{"mode":"ANY"}}
+    });
+    for names in [json!([long]), json!([long, "read_title"])] {
+        body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] = names;
+        let response = client
+            .post(&url)
+            .header("x-goog-api-key", "gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("\"finishReason\":\"STOP\"")
+        );
+    }
+    {
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let single = sent[0]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        let name = single[0]["name"].as_str().unwrap();
+        assert!(name.starts_with("read_document_version_"));
+        assert_ne!(name, long);
+        assert_eq!(
+            sent[0]["toolConfig"]["functionCallingConfig"],
+            json!({"mode":"ANY","allowedFunctionNames":[name]})
+        );
+        let subset = sent[1]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(subset.len(), 2);
+        assert_eq!(subset[0]["name"], "read_title");
+        assert_eq!(subset[1]["name"], name);
+        assert_eq!(
+            sent[1]["toolConfig"]["functionCallingConfig"],
+            json!({"mode":"ANY"})
+        );
+    }
+    for invalid in [
+        json!([]),
+        json!(["missing"]),
+        json!(["read_title", "missing"]),
+        json!([42]),
+    ] {
+        body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] = invalid;
+        let response = client
+            .post(&url)
+            .header("x-goog-api-key", "gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    body["tools"] = json!([]);
+    body["toolConfig"]["functionCallingConfig"] = json!({"mode":"ANY"});
+    let response = client
+        .post(&url)
+        .header("x-goog-api-key", "gateway-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn gemini_any_subsets_reach_chat_without_other_functions() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{gateway}/v1beta/models/gpt-5.6-sol-custom:streamGenerateContent?alt=sse"
+        ))
+        .header("x-goog-api-key", "gateway-key")
+        .json(&json!({
+            "contents":[{"role":"user","parts":[{"text":"read the chapter"}]}],
+            "tools":[{"functionDeclarations":[
+                {"name":"title"},{"name":"edit"},{"name":"summary"}
+            ]}],
+            "toolConfig":{"functionCallingConfig":{
+                "mode":"ANY","allowedFunctionNames":["summary","title"]
+            }}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("\"finishReason\":\"STOP\"")
+    );
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["tool_choice"], "required");
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(sent[0]["tools"][0]["function"]["name"], "title");
+    assert_eq!(sent[0]["tools"][1]["function"]["name"], "summary");
+}
+
+#[tokio::test]
 async fn routes_gemini_models_through_responses_provider() {
     let (upstream_url, requests) = spawn_mock_gemini().await;
     let mut provider =

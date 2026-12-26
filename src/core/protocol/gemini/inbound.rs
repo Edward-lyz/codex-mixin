@@ -436,28 +436,47 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
         converted["tool_choice"] = match mode {
             "AUTO" => json!("auto"),
             "NONE" => json!("none"),
-            "ANY" => json!("required"),
+            "ANY" => {
+                if converted["tools"].as_array().is_none_or(Vec::is_empty) {
+                    return Err(bad("ANY requires a declared function"));
+                }
+                json!("required")
+            }
             _ => return Err(bad("unsupported function calling mode")),
         };
         if let Some(names) = config.get("allowedFunctionNames") {
             let names = names
                 .as_array()
                 .ok_or_else(|| bad("allowedFunctionNames must be an array"))?;
-            if mode != "ANY" || names.len() != 1 {
+            if mode != "ANY" || names.is_empty() {
                 return Err(bad(
-                    "allowedFunctionNames requires ANY and exactly one name",
+                    "allowedFunctionNames requires ANY and at least one name",
                 ));
             }
-            let name = names[0]
-                .as_str()
-                .ok_or_else(|| bad("invalid allowedFunctionNames"))?;
-            if !converted["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
-            {
+            let allowed = names
+                .iter()
+                .map(|name| {
+                    name.as_str()
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| bad("invalid allowedFunctionNames"))
+                })
+                .collect::<Result<HashSet<_>, _>>()?;
+            // A required choice alone cannot express a subset on every wire.
+            // Filter in declaration order before any provider renames tools.
+            let tools = converted["tools"]
+                .as_array_mut()
+                .ok_or_else(|| bad("ANY requires a declared function"))?;
+            tools.retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| allowed.contains(name))
+            });
+            if tools.len() != allowed.len() {
                 return Err(bad("allowed function is not declared"));
             }
-            converted["tool_choice"] = json!({"type":"function", "name":name});
+            if let [tool] = tools.as_slice() {
+                converted["tool_choice"] = json!({"type":"function", "name":tool["name"]});
+            }
         }
     }
     Ok(())
