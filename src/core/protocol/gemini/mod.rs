@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::error::GatewayError;
 use crate::protocol::convert::{
-    ToolNameMap, collect_active_tools, collect_declared_tools, sanitize_tool_name,
+    ToolNameMap, collect_declared_tools, collect_translated_tools, sanitize_tool_name,
 };
 use crate::protocol::openai_chat::convert_tools;
 
@@ -377,7 +377,7 @@ pub(crate) fn convert_to_gemini(
         ));
     }
 
-    let all_active_tools = collect_active_tools(body)?;
+    let (all_active_tools, allowed_mode) = collect_translated_tools(body)?;
     let dispatches_loaded_tools = declares_client_tool_search(&all_active_tools);
     let active_tools = if dispatches_loaded_tools {
         collect_declared_tools(body)?
@@ -440,6 +440,9 @@ pub(crate) fn convert_to_gemini(
     let has_function_tools = !function_declarations.is_empty();
     if has_function_tools {
         tools.push(json!({"functionDeclarations":function_declarations}));
+        if allowed_mode.is_some_and(|mode| mode == "required") {
+            request["toolConfig"] = json!({"functionCallingConfig":{"mode":"ANY"}});
+        }
     }
     if !tools.is_empty()
         && body

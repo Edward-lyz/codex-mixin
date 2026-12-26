@@ -47,6 +47,86 @@ pub(crate) fn collect_active_tools(body: &Value) -> Result<Value, GatewayError> 
     collect_tools(body, true)
 }
 
+/// Other protocols cannot forward a Responses allowed_tools object verbatim.
+/// Narrow the current turn's active declarations before flattening namespaces
+/// or sanitizing names. Native Responses keeps its original declaration list.
+pub(crate) fn collect_translated_tools(
+    body: &Value,
+) -> Result<(Value, Option<&Value>), GatewayError> {
+    let mut active = collect_active_tools(body)?;
+    let choice = &body["tool_choice"];
+    if choice["type"] != "allowed_tools" {
+        return Ok((active, None));
+    }
+    if !matches!(choice["mode"].as_str(), Some("auto" | "required"))
+        || choice.as_object().is_none_or(|fields| fields.len() != 3)
+    {
+        return Err(GatewayError::BadRequest(
+            "allowed_tools requires type, tools and mode auto or required".into(),
+        ));
+    }
+    let selectors = choice["tools"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            GatewayError::BadRequest("allowed_tools requires a nonempty tools array".into())
+        })?;
+    let mut allowed = HashMap::new();
+    for selector in selectors {
+        let namespace = selector["namespace"].as_str();
+        if selector["type"] != "function"
+            || selector["name"]
+                .as_str()
+                .is_none_or(|name| name.trim().is_empty())
+            || namespace.is_some_and(|name| name.trim().is_empty())
+            || selector
+                .as_object()
+                .is_none_or(|fields| fields.len() != 2 + usize::from(namespace.is_some()))
+        {
+            return Err(GatewayError::BadRequest(
+                "allowed_tools translation supports only function names with an optional namespace"
+                    .into(),
+            ));
+        }
+        allowed.insert(qualified_tool_key(namespace, selector), false);
+    }
+    let mut keep = |namespace: Option<&str>, tool: &Value| {
+        if tool["type"] != "function" || tool.get("namespace").is_some() {
+            return false;
+        }
+        let Some(found) = allowed.get_mut(&qualified_tool_key(namespace, tool)) else {
+            return false;
+        };
+        *found = true;
+        true
+    };
+    if let Some(tools) = active.as_array_mut() {
+        tools.retain_mut(|tool| {
+            if tool["type"] != "namespace" {
+                return keep(None, tool);
+            }
+            let Some(name) = tool["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                return false;
+            };
+            let Some(children) = tool.get_mut("tools").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            children.retain(|child| keep(Some(&name), child));
+            !children.is_empty()
+        });
+    }
+    if allowed.values().any(|found| !found) {
+        return Err(GatewayError::BadRequest(
+            "allowed_tools must reference active function declarations".into(),
+        ));
+    }
+    Ok((active, Some(&choice["mode"])))
+}
+
 /// The client's declared tools without the results of its client-side
 /// tool_search. Gemini needs a declaration for every callable function, but
 /// adding a search result to the declaration list would change the cached

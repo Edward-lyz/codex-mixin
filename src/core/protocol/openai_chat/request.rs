@@ -51,7 +51,7 @@ pub(crate) fn responses_to_openai_chat(
         ));
     }
     relocate_tool_message_images(&mut messages);
-    let active_tools = collect_active_tools(body)?;
+    let (active_tools, allowed_mode) = collect_translated_tools(body)?;
     let (mut tools, tool_names) = convert_tools(Some(&active_tools))?;
     if crate::protocol::gemini::is_gemini_model(&model) {
         let function_declaration_count = tools
@@ -141,7 +141,7 @@ pub(crate) fn responses_to_openai_chat(
                     })?;
                 json!({"type":"function","function":{"name":name}})
             } else {
-                tool_choice.clone()
+                allowed_mode.unwrap_or(tool_choice).clone()
             };
         }
         if let Some(parallel_tool_calls) = body.get("parallel_tool_calls").and_then(Value::as_bool)

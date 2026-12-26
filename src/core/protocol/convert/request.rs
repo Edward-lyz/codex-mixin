@@ -223,7 +223,18 @@ pub(crate) fn responses_to_anthropic(
     }
     merge_consecutive_messages(&mut messages);
 
-    let active_tools = collect_active_tools(body)?;
+    let (active_tools, allowed_mode) = collect_translated_tools(body)?;
+    if allowed_mode.is_some()
+        && active_tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(is_codex_web_search_function)
+    {
+        return Err(GatewayError::BadRequest(
+            "allowed_tools cannot map a client function to hosted web search".into(),
+        ));
+    }
     let (mut tools, tool_names) =
         convert_tools(Some(&active_tools), web_search, use_mcp_bridge_names)?;
     if crate::protocol::gemini::is_gemini_model(&model) {
@@ -255,7 +266,7 @@ pub(crate) fn responses_to_anthropic(
         None
     } else {
         convert_tool_choice(
-            body.get("tool_choice"),
+            allowed_mode.or_else(|| body.get("tool_choice")),
             body.get("parallel_tool_calls").and_then(Value::as_bool),
         )
     };
