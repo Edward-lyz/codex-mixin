@@ -208,6 +208,50 @@ fn a_version_two_configuration_still_upgrades() {
 }
 
 #[test]
+fn export_keeps_the_last_usable_backup_when_import_limits_would_reject_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = root.join("source.json");
+    let file = root.join("portable.b64");
+    let backup = file.to_str().unwrap();
+    let export = ["--no-tui", "config", "export", backup];
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &export);
+    let previous = fs::read(&file).unwrap();
+
+    let config = root.join("config.json");
+    let expect_refusal = |reason: &str| {
+        let output = common::cli(root).args(export).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(fs::read(&file).unwrap() == previous);
+    };
+    // Local settings can be saved before the first provider is configured.
+    run_ok(
+        root,
+        &config,
+        &["--no-tui", "config", "cors", "set", "--disable"],
+    );
+    expect_refusal("no providers");
+
+    // The portable limit applies to the Base64 file, not the JSON payload.
+    let mut large = legacy_config(3);
+    large["plugin_market_url"] = Value::String("x".repeat(12 * 1024 * 1024));
+    fs::write(&config, serde_json::to_vec(&large).unwrap()).unwrap();
+    drop(large);
+    expect_refusal("configuration backup exceeds");
+
+    let restored = root.join("restored.json");
+    run_ok(root, &restored, &["--no-tui", "config", "import", backup]);
+    let stored = run_json(
+        root,
+        &restored,
+        &["--no-tui", "config", "--scope", "stored", "--json"],
+    );
+    assert_eq!(provider_ids(&stored), ["mymodels"]);
+}
+
+#[test]
 fn a_provider_at_the_placeholder_url_without_pi_markers_survives() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

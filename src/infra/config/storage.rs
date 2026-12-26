@@ -624,8 +624,20 @@ fn export_stored_config_from_path(
     // A persisted listener is machine-local runtime state. Let the target host
     // ask the OS for an available port instead of importing a likely collision.
     config.gateway_bind = None;
-    let content =
-        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec_pretty(&config)?);
+    // Apply the import limits before replacing someone's last usable backup.
+    anyhow::ensure!(
+        !config.providers.is_empty(),
+        "configuration backup has no providers; add a provider before exporting"
+    );
+    let json = serde_json::to_vec_pretty(&config)?;
+    let encoded_len =
+        base64::encoded_len(json.len(), true).context("configuration backup length overflow")?;
+    // The importer counts the trailing newline as part of the file.
+    anyhow::ensure!(
+        (encoded_len as u64) < MAX_CONFIG_BACKUP_BYTES,
+        "configuration backup exceeds {MAX_CONFIG_BACKUP_BYTES} bytes"
+    );
+    let content = base64::engine::general_purpose::STANDARD.encode(json);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
