@@ -36,22 +36,43 @@ pub(super) struct RuntimeMetadataGuard {
     _locks: Vec<fs::File>,
 }
 
+fn open_metadata_lock(path: PathBuf) -> anyhow::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open gateway metadata lock {}", path.display()))
+}
+
+fn open_publication_lock() -> anyhow::Result<fs::File> {
+    open_metadata_lock(daemon_metadata_path().with_added_extension("publish-lock"))
+}
+
+/// A supervisor must distinguish a genuinely missing runtime record from
+/// the gap between the two atomic writes. Release the read lock before any
+/// PID probes, signals or waits for the listener to exit.
+pub(super) fn read_records() -> anyhow::Result<(Option<DaemonMetadata>, Option<RuntimeMetadata>)> {
+    let publication = open_publication_lock()?;
+    match fs2::FileExt::try_lock_shared(&publication) {
+        Ok(()) => Ok((load_daemon_metadata()?, load_runtime_metadata()?)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            anyhow::bail!("gateway is publishing its endpoint. Retry the command shortly.")
+        }
+        Err(error) => Err(error).context("read gateway metadata under publication lock"),
+    }
+}
+
 // Both records are atomically replaced and their paths can be overridden
 // independently. Never remove the stable siblings or wait for a live owner.
 fn try_lock_records() -> anyhow::Result<Option<Vec<fs::File>>> {
     let mut locks = Vec::new();
     for record in [runtime_metadata_path(), daemon_metadata_path()] {
-        let path = record.with_added_extension("lock");
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open gateway metadata lock {}", path.display()))?;
+        let lock = open_metadata_lock(record.with_added_extension("lock"))?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => locks.push(lock),
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
@@ -101,7 +122,12 @@ impl RuntimeMetadataGuard {
         runtime: &RuntimeMetadata,
         log_file: Option<PathBuf>,
     ) -> anyhow::Result<()> {
+        // Keep this guard through the runtime write. Foreground listeners
+        // and reloads publish just one atomic record.
+        let publication;
         if let Some(log_file) = log_file {
+            publication = open_publication_lock()?;
+            fs2::FileExt::lock_exclusive(&publication).context("publish gateway metadata")?;
             let daemon = DaemonMetadata {
                 pid: self.pid,
                 bind: runtime.bind,

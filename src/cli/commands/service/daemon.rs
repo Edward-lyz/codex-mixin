@@ -11,7 +11,7 @@ use codex_mixin::config::GatewayConfig;
 
 use crate::cli::runtime::{
     DaemonMetadata, RuntimeMetadata, clean_stale_gateway_metadata, default_log_file_path,
-    load_daemon_metadata, load_runtime_metadata, pid_is_running,
+    load_daemon_metadata, load_runtime_metadata, pid_is_running, read_records,
     replacement_bind_for_outdated_runtime, send_signal,
 };
 
@@ -23,8 +23,7 @@ const GRACEFUL_STOP_ATTEMPTS: usize = 50;
 const FORCED_STOP_ATTEMPTS: usize = 10;
 
 fn live_records() -> anyhow::Result<(Option<DaemonMetadata>, Option<RuntimeMetadata>)> {
-    let mut daemon = load_daemon_metadata()?;
-    let mut runtime = load_runtime_metadata()?;
+    let (mut daemon, mut runtime) = read_records()?;
     if let Some(record) = &daemon
         && !pid_is_running(record.pid)?
     {

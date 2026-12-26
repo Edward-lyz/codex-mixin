@@ -657,6 +657,110 @@ async fn foreground_respects_a_live_daemon_without_a_runtime_record() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn daemon_start_does_not_replace_a_listener_publishing_its_endpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    let _cleanup = DaemonGuard(root);
+    let runtime_path = root.join("runtime.json");
+    let daemon_path = root.join("daemon.json");
+    // Launch the same child as the supervisor, keeping its handle so the
+    // test can reap it even if a competing start removes both records.
+    let gate = fs::File::create(daemon_path.with_added_extension("publish-lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&gate).unwrap();
+    let mut listener = common::Gateway(
+        common::tokio_cli(root)
+            .env("CODEX_MIXIN_INTERNAL_DAEMON_CHILD", "1")
+            .args(["start", "--bind", "127.0.0.1:0", "--log-file"])
+            .arg(root.join("original.log"))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    // The persisted port proves the child finished checking for stale
+    // records. Hold it before publication while installing the FIFO.
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while load_stored_config_from_path(&root.join("config.json"))
+            .unwrap()
+            .unwrap()
+            .gateway_bind
+            .is_none()
+        {
+            assert!(listener.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&runtime_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(gate);
+
+    // The atomic writer first compares the old contents. Once it opens
+    // the FIFO, unlink the name so other commands see a missing runtime
+    // file, but withhold EOF so the child cannot finish the second write.
+    let hold = tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if daemon_path.exists()
+                && let Ok(sender) =
+                    tokio::net::unix::pipe::OpenOptions::new().open_sender(&runtime_path)
+            {
+                break sender;
+            }
+            assert!(listener.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(&runtime_path).unwrap();
+    let daemon = fs::read(&daemon_path).unwrap();
+    let original: RuntimeMetadata = serde_json::from_slice(&daemon).unwrap();
+    assert_eq!(Some(original.pid), listener.0.id());
+    let competing = daemon_control(
+        root,
+        &[
+            "--no-tui",
+            "--json-errors",
+            "service",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+        ],
+    )
+    .await;
+    assert!(!competing.status.success());
+    let stderr = String::from_utf8(competing.stderr).unwrap();
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("publishing its endpoint")
+    );
+    assert!(listener.0.try_wait().unwrap().is_none());
+    assert_eq!(fs::read(&daemon_path).unwrap(), daemon);
+    assert!(!runtime_path.exists());
+
+    drop(hold);
+    let runtime = wait_for_runtime(&runtime_path, &mut listener.0).await;
+    assert_eq!(runtime.pid, original.pid);
+    assert_eq!(runtime.bind, original.bind);
+    let status = daemon_control(root, &["--no-tui", "service", "status", "--json"]).await;
+    assert!(status.status.success());
+    let report: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["gateway"], "running");
+    assert_eq!(report["pid"], original.pid);
+    assert_eq!(report["bind"], original.bind);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn paused_service_commands_preserve_a_new_daemons_endpoint_and_log() {
     use std::os::unix::fs::PermissionsExt;
 
