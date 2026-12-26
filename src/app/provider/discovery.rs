@@ -571,6 +571,16 @@ async fn protocol_endpoint_available(
     Ok(())
 }
 
+// Check for API errors without converting the catalog's token limits to f64.
+// ModelsResponse must receive the original JSON, including out-of-range numbers.
+#[derive(serde::Deserialize)]
+struct ModelsProbeEnvelope {
+    #[serde(default, rename = "data")]
+    _data: serde::de::IgnoredAny,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
 async fn probe_custom_models_endpoint(
     client: &reqwest::Client,
     runtime: &crate::provider::ProviderRuntime,
@@ -594,32 +604,18 @@ async fn probe_custom_models_endpoint(
         .text()
         .await
         .with_context(|| format!("reading {path} models response"))?;
-    if !status.is_success() {
-        anyhow::bail!(
-            "HTTP {} ({})",
-            status.as_u16(),
-            response_summary(&content_type, &body)
-        );
+    let envelope = serde_json::from_str::<ModelsProbeEnvelope>(&body)
+        .map(|envelope| Value::Object(envelope.fields));
+    if !status.is_success() || envelope.as_ref().is_ok_and(is_json_api_error_value) {
+        let summary = match &envelope {
+            Ok(value) if !is_html_response(&content_type, &body) => json_response_summary(value),
+            _ => response_summary(&content_type, &body),
+        };
+        anyhow::bail!("HTTP {} ({summary})", status.as_u16());
     }
-    let value: Value = match serde_json::from_str(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            anyhow::bail!("HTTP {} (invalid models JSON response)", status.as_u16());
-        }
-    };
-    if is_json_api_error_value(&value) {
-        anyhow::bail!(
-            "HTTP {} ({})",
-            status.as_u16(),
-            response_summary(&content_type, &body)
-        );
-    }
-    let models: ModelsResponse = match serde_json::from_value(value) {
-        Ok(models) => models,
-        Err(_) => {
-            anyhow::bail!("HTTP {} (invalid models JSON response)", status.as_u16());
-        }
-    };
+    let models: ModelsResponse = envelope
+        .and_then(|_| serde_json::from_str(&body))
+        .map_err(|_| anyhow::anyhow!("HTTP {} (invalid models JSON response)", status.as_u16()))?;
     if models.data.iter().any(|model| model.id.trim().is_empty()) {
         anyhow::bail!(
             "HTTP {} (models list contains an empty model ID)",
@@ -719,7 +715,11 @@ fn response_summary(content_type: &str, body: &str) -> String {
             "invalid JSON response".to_owned()
         };
     };
-    structured_response_summary(&value).unwrap_or_else(|| {
+    json_response_summary(&value)
+}
+
+fn json_response_summary(value: &Value) -> String {
+    structured_response_summary(value).unwrap_or_else(|| {
         if value.is_object() {
             "unrecognized JSON response".to_owned()
         } else {
