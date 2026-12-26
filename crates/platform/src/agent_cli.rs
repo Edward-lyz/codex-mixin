@@ -140,6 +140,7 @@ pub struct CommandOutcome {
 /// Where a command name is on `PATH`, native launcher names included. Desktop
 /// apps inherit a smaller PATH than terminal sessions, so also check the
 /// platform's standard user/system CLI installation directories afterwards.
+/// A known launcher belonging to a different editor is skipped in place.
 pub fn find_command(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         return None;
@@ -192,10 +193,83 @@ pub fn find_command(name: &str) -> Option<PathBuf> {
                     continue;
                 }
             }
-            return Some(candidate);
+            if matches_editor_launcher(name, &candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
+}
+
+/// Several editors ship an executable named "code". VS Code also puts its
+/// own Copilot installer shim on PATH, even without a standalone Copilot CLI.
+fn matches_editor_launcher(name: &str, candidate: &Path) -> bool {
+    if !matches!(name, "code" | "code-insiders" | "codium" | "copilot") {
+        return true;
+    }
+    let Some(product) = editor_identity(&real_executable(candidate)) else {
+        // Keep ordinary user wrappers and installations without metadata.
+        return true;
+    };
+    // A bundled Copilot launcher never identifies an independent CLI.
+    matches!(
+        (name, product.as_str()),
+        (
+            "code",
+            "code" | "code-oss" | "code - oss" | "visual studio code"
+        ) | (
+            "code-insiders",
+            "code-insiders" | "code - insiders" | "visual studio code - insiders"
+        ) | ("codium", "codium" | "vscodium")
+    )
+}
+
+/// Only consult the product in a known editor layout. A manifest higher up
+/// in a checkout or the user's home says nothing about a local executable.
+fn editor_identity(executable: &Path) -> Option<String> {
+    const PRODUCT_LIMIT: u64 = 4 * 1024 * 1024;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Product {
+        application_name: Option<String>,
+        name_short: Option<String>,
+    }
+    let mut bin = executable.parent()?;
+    if bin.file_name()?.eq_ignore_ascii_case("copilot-shim") {
+        bin = bin.parent()?;
+    }
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let root = bin.parent()?;
+    let path = if root.ends_with("Resources/app") || root.ends_with("resources/app") {
+        root.join("product.json")
+    } else {
+        root.join("resources/app/product.json")
+    };
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > PRODUCT_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(PRODUCT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > PRODUCT_LIMIT {
+        return None;
+    }
+    let product: Product = serde_json::from_slice(&bytes).ok()?;
+    [
+        product.application_name.as_deref(),
+        product.name_short.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+    .map(str::to_ascii_lowercase)
 }
 
 /// The file a launcher really runs, with symbolic links and Windows
