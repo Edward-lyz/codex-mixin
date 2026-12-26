@@ -164,12 +164,22 @@ pub async fn check_update(id: &str, candidate: Option<&str>) -> anyhow::Result<V
         (None, None) => recorded.to_owned(),
     };
     let mut staged = preview(&candidate, Some(id)).await?;
-    let changed = previous
-        .record
-        .plan
-        .as_ref()
-        .is_none_or(|r| staged["bundle_digest"].as_str() != Some(r.bundle_digest.as_str()))
-        || staged["source"] != previous.record.source;
+    let changed = staged["source"] != previous.record.source
+        || match &previous.record.plan {
+            Some(receipt) => staged["bundle_digest"] != receipt.bundle_digest,
+            // Plain v1 directory and URL installs have no receipt, even after updating.
+            None if previous.manifest.schema_version == 1
+                && matches!(staged["artifact"]["kind"].as_str(), Some("local" | "url")) =>
+            {
+                let dir = previous.dir;
+                let installed = tokio::task::spawn_blocking(move || bundle_digest(&dir))
+                    .await?
+                    .context("compare installed plugin contents")?;
+                staged["bundle_digest"] != installed
+            }
+            // A legacy market ID alone does not identify its original index.
+            None => true,
+        };
     for pointer in [
         "/source",
         "/source_identity",
