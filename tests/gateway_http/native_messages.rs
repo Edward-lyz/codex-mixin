@@ -105,6 +105,38 @@ async fn native_messages_never_reinterprets_a_desktop_catalog_id() {
 }
 
 #[tokio::test]
+async fn native_messages_implicit_review_uses_the_only_selected_provider_in_either_order() {
+    for reverse in [false, true] {
+        let (cached_url, cached) = spawn_mock_upstream(MockMode::Text).await;
+        let (all_url, selected) = spawn_mock_upstream(MockMode::Text).await;
+        let mut config = test_config(cached_url);
+        config.providers[0].cached_models.push(ProviderModel {
+            id: "codex-auto-review".to_owned(),
+            ..Default::default()
+        });
+        config.providers[0].model_selection = ModelSelectionMode::Selected;
+        config.providers[0].selected_models = vec!["panel-a".to_owned()];
+        let mut all = config.providers[0].clone();
+        all.id = "all".to_owned();
+        all.base_url = all_url;
+        all.model_selection = ModelSelectionMode::All;
+        all.selected_models.clear();
+        config.providers.push(all);
+        if reverse {
+            config.providers.reverse();
+        }
+        let gateway = spawn_gateway_with_config(config).await;
+        let response = request_messages_model(&gateway, "codex-auto-review").await;
+        assert_eq!(response.status(), StatusCode::OK, "reverse={reverse}");
+        assert!(response.text().await.unwrap().contains("message_stop"));
+        assert!(cached.lock().unwrap().is_empty());
+        let requests = selected.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "codex-auto-review");
+    }
+}
+
+#[tokio::test]
 async fn native_messages_rejects_ambiguous_implicit_review_models() {
     let (url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let mut config = test_config(url);
@@ -120,6 +152,39 @@ async fn native_messages_rejects_ambiguous_implicit_review_models() {
     let response = request_messages_model(&gateway, "codex-auto-review").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_messages_rejects_a_delisted_review_mapping_without_a_fallback() {
+    let (url, pinned) = spawn_mock_upstream(MockMode::Text).await;
+    let (other_url, other_requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(url);
+    let mut other = config.providers[0].clone();
+    config.providers[0].auto_review_model = Some("review-x".to_owned());
+    config.providers[0]
+        .selected_models
+        .push("review-x".to_owned());
+    other.id = "other".to_owned();
+    other.base_url = other_url;
+    other.cached_models.push(ProviderModel {
+        id: "codex-auto-review".to_owned(),
+        ..Default::default()
+    });
+    other.model_selection = ModelSelectionMode::All;
+    other.selected_models.clear();
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    let response = request_messages_model(&gateway, "codex-auto-review").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("configured Codex review model is unavailable")
+    );
+    assert!(pinned.lock().unwrap().is_empty());
+    assert!(other_requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
