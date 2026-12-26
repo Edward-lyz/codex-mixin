@@ -626,6 +626,12 @@ async fn native_messages_opaque_history_and_server_tools_remain_passthrough() {
         if with_tool {
             body["tools"] = json!([{"type":"code_execution_20250522","name":"code_execution"}]);
         }
+        let initial = estimated_message_tokens(&gateway, &body).await;
+        let mut history = body.clone();
+        history["messages"][0]["content"][0]["input"]["code"] = json!("a".repeat(400));
+        history["messages"][0]["content"][1]["content"]["stdout"] = json!("b".repeat(400));
+        assert!(estimated_message_tokens(&gateway, &history).await >= initial + 190);
+        assert!(requests.lock().unwrap().is_empty());
         let response = reqwest::Client::new()
             .post(format!("{gateway}/v1/messages"))
             .bearer_auth("gateway-key")
@@ -1342,6 +1348,95 @@ async fn native_messages_preserves_client_metadata_user_id_across_hosted_web_sea
     assert_ne!(calls[0].0, calls[1].0);
     assert_eq!(calls[0].1["metadata"], client_metadata);
     assert_eq!(calls[1].1["metadata"], client_metadata);
+}
+
+async fn estimated_message_tokens(gateway: &str, body: &Value) -> u64 {
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/messages/count_tokens"))
+        .header("x-api-key", "gateway-key")
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-codex-mixin-token-count"], "estimated");
+    response.json::<Value>().await.unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn messages_preflight_counts_visible_search_history_and_skips_opaque_payloads() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let gateway = spawn_gateway(upstream).await;
+    let mut body = json!({
+        "model":"deepseek-v4-flash",
+        "messages":[
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","name":"web_search","id":"s","input":{"query":"weather"}},
+                {"type":"web_search_tool_result","tool_use_id":"s","content":[
+                    {"type":"web_search_result","url":"https://example.invalid/","title":"weather"}
+                ]}
+            ]},
+            {"role":"user","content":"continue"}
+        ]
+    });
+    let initial = estimated_message_tokens(&gateway, &body).await;
+    body["messages"][0]["content"][1]["content"][0]["title"] = json!("x".repeat(400));
+    let visible = estimated_message_tokens(&gateway, &body).await;
+    assert!(visible >= initial + 90);
+    body["messages"][0]["content"][1]["content"][0]["encrypted_content"] = json!("z".repeat(8000));
+    body["messages"][0]["content"][1]["content"][0]["content"] =
+        json!([{"type":"image","source":{"type":"base64","data":"z".repeat(8000)}}]);
+    assert_eq!(estimated_message_tokens(&gateway, &body).await, visible);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_preflight_checks_the_official_binding_without_opening_a_login() {
+    let home = tempfile::tempdir().unwrap();
+    let auth_path = home.path().join("no-login.json");
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream.clone());
+    config.official_responses_url = format!("{upstream}/v1/responses");
+    config.codex_auth_path = auth_path.clone();
+    configure_default_official_fixture(&mut config, auth_path.clone());
+    let gateway = spawn_gateway_with_config(config).await;
+    let body = json!({"model":"codex-auto-review","messages":[{"role":"user","content":"abcd"}]});
+    assert_eq!(estimated_message_tokens(&gateway, &body).await, 5);
+    assert!(!auth_path.exists());
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_preflight_rejects_colliding_names_and_delisted_review_overrides() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    let mut other = config.providers[0].clone();
+    config.providers[0].auto_review_model = Some("unlisted-review".to_owned());
+    config.providers[0]
+        .selected_models
+        .push("unlisted-review".to_owned());
+    other.id = "second".to_owned();
+    other.cached_models.push(ProviderModel {
+        id: "codex-auto-review".to_owned(),
+        ..Default::default()
+    });
+    other.selected_models.push("codex-auto-review".to_owned());
+    config.providers.push(other);
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    for model in ["DeepSeek-V4-Flash", "codex-auto-review", "gpt-5.5"] {
+        let response = client
+            .post(format!("{gateway}/v1/messages/count_tokens"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":model,"messages":[{"role":"user","content":"hello"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{model}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
