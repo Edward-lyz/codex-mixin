@@ -279,13 +279,24 @@ async fn usage_window_retry_distinguishes_a_failed_read_from_an_empty_window() {
     )
     .unwrap();
     let panel = Panel::start(root.path()).await;
+    let window_url = format!("{}/api/usage?days=7&since_ms=10&until_ms=20", panel.url);
+    for suffix in [
+        "/api/usage?days=7",
+        "/api/usage?days=7&since_ms=10&until_ms=20",
+    ] {
+        let expired = panel
+            .client
+            .get(format!("{}{suffix}", panel.url))
+            .bearer_auth("expired-panel-fixture")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), 401);
+    }
     let read = || {
         panel
             .client
-            .get(format!(
-                "{}/api/usage?days=7&since_ms=10&until_ms=20",
-                panel.url
-            ))
+            .get(&window_url)
             .bearer_auth(&panel.token)
             .timeout(ACTION_TIMEOUT)
             .send()

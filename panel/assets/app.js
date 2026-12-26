@@ -189,6 +189,8 @@ function str(value, fallback = "\u2014") {
 
 // ---------- API ----------
 
+let panelSession = 0;
+
 class ApiError extends Error {
   constructor(status, body) {
     const error = (body && body.error) || {};
@@ -201,6 +203,7 @@ class ApiError extends Error {
 }
 
 async function api(path, options = {}) {
+  const session = panelSession;
   const response = await fetch(path, {
     method: options.method || "GET",
     headers: {
@@ -220,7 +223,7 @@ async function api(path, options = {}) {
     body = { error: { message: text.trim() || `HTTP ${response.status}` } };
   }
   if (response.status === 401) {
-    showGate(t("令牌无效或已过期，请重新粘贴终端中的访问令牌。"));
+    if (session === panelSession) showGate(t("令牌无效或已过期，请重新粘贴终端中的访问令牌。"));
     throw new ApiError(401, body);
   }
   if (!response.ok) throw new ApiError(response.status, body);
@@ -591,9 +594,19 @@ function readHash() {
   return { page, token: params.get("token"), pluginPage: params.get("plugin-page") };
 }
 
+function setPanelToken(token) {
+  if (token === state.token) return;
+  state.token = token;
+  ++panelSession;
+  ++state.refreshSequence;
+  state.snapshot = null;
+  state.loadError = null;
+  resetUsageSession();
+}
+
 function showGate(message) {
   sessionStorage.removeItem(TOKEN_KEY);
-  state.token = "";
+  setPanelToken("");
   clearFaviconCache();
   clearTimeout(state.timer);
   if (pluginView.detail) $("#sheet").close();
@@ -608,7 +621,7 @@ function showGate(message) {
 }
 
 function enterPanel(token, pluginPage) {
-  state.token = token;
+  setPanelToken(token);
   sessionStorage.setItem(TOKEN_KEY, token);
   $("#gate").hidden = true;
   $("#shell").hidden = false;
@@ -1073,6 +1086,19 @@ const COST_PARTS = [["cost", t("预估费用"), "ring-1"]];
 let usageRequest = 0;
 let slotRequest = 0;
 
+function resetUsageSession() {
+  // A new panel process can be opened in this tab with just a hash change.
+  // Invalidate both reads before a late result can populate the new session.
+  ++usageRequest;
+  resetUsageSlot();
+  Object.assign(usagePage, {
+    data: null, loading: false, error: null, session: "", provider: "", model: "", client: "",
+    status: "all", substitutions: false,
+  });
+  usagePage.expanded.clear();
+  if (document.body.dataset.page === "usage" && $("#sheet").open) $("#sheet").close();
+}
+
 async function loadUsageDetails() {
   const request = ++usageRequest;
   const days = usagePage.days;
@@ -1083,10 +1109,7 @@ async function loadUsageDetails() {
     if (!Array.isArray(data?.daily) || !Array.isArray(data.turns)) throw new Error(t("用量数据不完整，请重试。"));
     if (request === usageRequest) usagePage.data = data;
   } catch (error) {
-    if (request === usageRequest) {
-      if (error.status === 401) usagePage.data = null;
-      usagePage.error = error.message;
-    }
+    if (request === usageRequest) usagePage.error = error.message;
   } finally {
     if (request === usageRequest) {
       usagePage.loading = false;
@@ -1470,7 +1493,7 @@ function usageFilters(turns, substitutions) {
 
 RENDERERS.usage = () => {
   if (!gatewayRunning()) return card(null, null, emptyState(t("网关未运行"), t("启动网关后即可查看用量明细。")));
-  if (!usagePage.data && !usagePage.loading && !usagePage.error) queueMicrotask(loadUsageDetails);
+  if (!usagePage.data && !usagePage.loading && !usagePage.error) void loadUsageDetails();
   const reload = (patch) => {
     resetUsageSlot();
     if (patch.days && patch.days !== usagePage.days) usagePage.data = null;
