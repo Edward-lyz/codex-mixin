@@ -38,6 +38,7 @@ mod cors;
 mod error_response;
 mod gemini;
 mod images;
+mod messages_count;
 mod messages_http;
 mod plugin_mcp;
 mod realtime;

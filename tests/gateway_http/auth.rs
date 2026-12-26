@@ -94,6 +94,14 @@ async fn public_peers_need_the_gateway_key() {
         })
         .unwrap();
         let app = router(state);
+        let mut count = request(None);
+        *count.uri_mut() = "/v1/messages/count_tokens".parse().unwrap();
+        *count.body_mut() = Body::from("not valid JSON");
+        assert_eq!(
+            app.clone().oneshot(count).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "public count preflight must authenticate before parsing the prompt"
+        );
         for key in [None, Some("copied-key"), Some("gateway-key")] {
             let response = app.clone().oneshot(request(key)).await.unwrap();
             let expected = if configured_key.is_some() && key == configured_key {
