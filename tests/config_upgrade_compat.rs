@@ -330,6 +330,8 @@ fn export_through_an_alias_cannot_replace_live_state_or_rollback_files() {
     let original = fs::read(root.join(&snapshot)).unwrap();
     let folder = root.join("archives");
     fs::create_dir(&folder).unwrap();
+    let reserved = "CONFIG.JSON.V1.BACKUP";
+    assert!(!root.join(reserved).exists());
     let aliases = [
         folder.join(".."),
         #[cfg(unix)]
@@ -344,6 +346,7 @@ fn export_through_an_alias_cannot_replace_live_state_or_rollback_files() {
             "config.json",
             "config.json.key",
             "config.json.lock",
+            reserved,
             &snapshot,
         ] {
             let output = common::cli(root)
@@ -355,13 +358,14 @@ fn export_through_an_alias_cannot_replace_live_state_or_rollback_files() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("configuration backup"));
         }
     }
+    assert!(!root.join(reserved).exists());
     assert!(fs::read(root.join(&snapshot)).unwrap() == original);
     let show = ["--no-tui", "config", "--scope", "stored", "--json"];
     let stored = run_json(root, &config, &show);
     assert_eq!(provider_ids(&stored), ["mymodels"]);
 
     // An explicit export to the same filename in another directory still works.
-    let backup = folder.join("config.json");
+    let backup = folder.join(reserved);
     let backup = backup.to_str().unwrap();
     run_ok(root, &config, &["--no-tui", "config", "export", backup]);
     let restored = root.join("restored/config.json");
