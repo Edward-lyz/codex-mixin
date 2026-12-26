@@ -9,6 +9,7 @@ use codex_mixin::catalog::{
     apply_auto_review_override, codex_catalog_from_models_with_metadata, load_template_catalog,
 };
 use codex_mixin::config::GatewayConfig;
+use codex_mixin::error::{TLS_TRUST_HINT, tls_trust_failure};
 use codex_mixin::server::AppState;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -28,6 +29,7 @@ const COUNT_UNITS: [(u64, &str); 6] = [
 pub(crate) mod commands;
 mod interface;
 mod metadata;
+mod proxy_trust;
 mod runtime;
 
 use commands::{
@@ -71,6 +73,36 @@ use status::{
     export_config, import_config, models, probe_web_search, quota, show_config, status, usage,
     usage_daily, usage_offline_turns, usage_series, usage_turns,
 };
+
+/// The file this command writes its own log to, if any.
+///
+/// Reporting commands log to their own reporting file rather than the
+/// gateway's. Only choosing the sink happens here: publishing a path as the
+/// gateway's log location belongs to the start flow, once the gateway
+/// actually holds its running identity, so neither a report command nor a
+/// rejected start can repoint `service logs` and `doctor`.
+fn command_log(command: &Option<Command>) -> Option<PathBuf> {
+    match command {
+        Some(Command::Start {
+            daemon: false,
+            log_file: Some(path),
+            ..
+        })
+        | Some(Command::Service {
+            command:
+                ServiceCommand::Start {
+                    foreground: true,
+                    log_file: Some(path),
+                    ..
+                },
+            ..
+        }) => Some(path.clone()),
+        Some(Command::ReportHook { .. } | Command::ReportReplay { .. }) => {
+            Some(runtime::default_report_hook_log_path())
+        }
+        _ => None,
+    }
+}
 
 fn progress_is_interactive() -> bool {
     io::stdout().is_terminal()
@@ -381,25 +413,13 @@ where
         &cli,
         io::stdin().is_terminal() && io::stdout().is_terminal(),
     );
-    let foreground_log_file = match &cli.command {
-        Some(Command::Start {
-            daemon: false,
-            log_file: Some(path),
-            ..
-        }) => Some(path.clone()),
-        Some(Command::Service {
-            command:
-                ServiceCommand::Start {
-                    foreground: true,
-                    log_file: Some(path),
-                    ..
-                },
-        }) => Some(path.clone()),
-        Some(Command::ReportHook { .. } | Command::ReportReplay { .. }) => {
-            Some(runtime::default_report_hook_log_path())
-        }
-        _ => None,
-    };
+    // One initialization for every entrypoint, before any command runs: the
+    // foreground gateway is this process, and the daemon child inherits the
+    // same installed path, so both record the run marker and the certificate
+    // event in the file doctor reads. Installing the path writes nothing by
+    // itself, so report commands are unaffected.
+    codex_mixin::error::configure_diagnostic_events(runtime::diagnostic_events_path());
+    let foreground_log_file = command_log(&cli.command);
     let quiet_parent_logs = foreground_log_file.is_none()
         && !matches!(
             &cli.command,
@@ -484,13 +504,20 @@ fn exit_with_command_error(
     print_to_stderr: bool,
     json_errors: bool,
 ) -> ! {
+    let rendered = format!("{error:#}");
     if has_foreground_log {
-        tracing::error!(error = %format!("{error:#}"), "command failed");
+        tracing::error!(error = %rendered, "command failed");
     }
     if json_errors {
         eprintln!("{}", interface::command_error(&error));
     } else if !has_foreground_log || print_to_stderr {
-        eprintln!("Error: {error:#}");
+        eprintln!("Error: {rendered}");
+        // Only the typed certificate rejection counts: an ordinary HTTP
+        // error or a rejected request whose text happens to mention
+        // certificates is not a TLS handshake failure.
+        if tls_trust_failure(error.as_ref()) {
+            eprintln!("hint: {TLS_TRUST_HINT}");
+        }
     }
     std::process::exit(1);
 }

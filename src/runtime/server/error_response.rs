@@ -1,10 +1,20 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::error::{GatewayError, format_error_chain};
+use crate::error::{
+    GatewayError, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT, format_error_chain,
+    record_diagnostic_event, tls_certificate_event, tls_trust_failure,
+};
+use crate::platform::{DesktopNotification, show_notification};
+
+/// A broken interception proxy fails every upstream request, so the user is
+/// told once per gateway process instead of once per request.
+static TLS_TRUST_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
@@ -50,6 +60,19 @@ impl IntoResponse for GatewayError {
 
 fn log_gateway_error(error: &GatewayError) {
     let error_chain = format_error_chain(error);
+    // Typed, never a substring match on free-form error text. Only an error
+    // chain that still carries the rustls certificate rejection counts as a
+    // handshake failure. `UpstreamStatus` is an ordinary HTTP response with a
+    // status and a body, and `Upstream` carries rendered business messages
+    // (a CLI that is not running, an account that is not signed in, a plugin
+    // failure); neither can be a TLS failure, however their text reads.
+    if matches!(
+        error,
+        GatewayError::Http(_) | GatewayError::Io(_) | GatewayError::Other(_)
+    ) && tls_trust_failure(error)
+    {
+        report_tls_trust_failure();
+    }
     match error {
         GatewayError::Unauthorized => {}
         GatewayError::BadRequest(_)
@@ -65,4 +88,41 @@ fn log_gateway_error(error: &GatewayError) {
             tracing::error!(error = %error_chain, "gateway request failed");
         }
     }
+}
+
+/// Reports the certificate failure without claiming its cause. The raw error
+/// chain names the certificate but not whether a proxy re-signed it, so the
+/// hint lists what to check instead of asserting an interception.
+fn report_tls_trust_failure() {
+    tracing::warn!(
+        hint = TLS_TRUST_HINT,
+        "upstream TLS certificate is not trusted; check the proxy policy and the upstream certificate"
+    );
+    // For people reading the log. Diagnostics do not parse this line.
+    tracing::warn!(event = TLS_CERTIFICATE_EVENT_MESSAGE);
+    // What doctor consumes: a structured record, so free-form log text that
+    // quotes the same words can never be mistaken for this event.
+    record_diagnostic_event(&tls_certificate_event());
+    notify_tls_trust_failure_once();
+}
+
+/// Delivers the desktop notification off the request path: the helper blocks
+/// on OS tooling, and the response must not wait for it.
+fn notify_tls_trust_failure_once() {
+    if TLS_TRUST_NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let notification = DesktopNotification {
+            title: "Codex Mixin".to_owned(),
+            subtitle: "Upstream TLS certificate is not trusted".to_owned(),
+            body: TLS_TRUST_HINT.to_owned(),
+        };
+        if let Err(error) = show_notification(&notification) {
+            tracing::debug!(
+                error = %format!("{error:#}"),
+                "upstream TLS trust notification could not be delivered"
+            );
+        }
+    });
 }

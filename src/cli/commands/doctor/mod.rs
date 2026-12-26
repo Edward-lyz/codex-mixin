@@ -13,12 +13,14 @@ mod log;
 mod providers;
 mod repair;
 mod report;
+mod upstream_tls;
 
 use gateway::{check_gateway_models, check_gateway_runtime};
 use log::check_gateway_log;
 use providers::check_doctor_providers;
 use repair::apply_doctor_fixes;
 use report::print_doctor_report;
+use upstream_tls::check_upstream_tls_trust;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -333,7 +335,16 @@ async fn run_doctor_checks(options: DoctorCheckOptions) -> anyhow::Result<Doctor
         .hint("Run plugin status and verify the installed manifests."),
     });
     checks.push(check_connected_clients());
+    // Both checks read the gateway log and the OS proxy settings, which
+    // blocks on file and platform I/O; keep that off the async doctor path.
     checks.push(tokio::task::spawn_blocking(check_gateway_log).await?);
+    let upstream_providers = stored
+        .as_ref()
+        .map(|config| config.providers.clone())
+        .unwrap_or_default();
+    checks.push(
+        tokio::task::spawn_blocking(move || check_upstream_tls_trust(&upstream_providers)).await?,
+    );
     let providers = match provider_task {
         Some(task) => task.await??,
         None => Vec::new(),

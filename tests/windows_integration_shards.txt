@@ -39,3 +39,4 @@ integration-c|ducx_carrier.rs
 integration-c|crommacode_agent.rs
 integration-c|alma_agent.rs
 integration-c|native_plugins.rs
+integration-c|proxy_tls_trust.rs

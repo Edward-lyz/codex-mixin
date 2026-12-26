@@ -11,9 +11,10 @@ use codex_mixin::config::GatewayConfig;
 
 use crate::cli::commands::service::start;
 use crate::cli::runtime::{
-    DaemonMetadata, RuntimeMetadata, config_fingerprint, default_log_file_path,
+    DaemonMetadata, GatewayLogRecord, RuntimeMetadata, config_fingerprint, default_log_file_path,
     delete_daemon_metadata, delete_runtime_metadata, load_daemon_metadata, load_runtime_metadata,
-    pid_is_running, replacement_bind_for_outdated_runtime, save_daemon_metadata, send_signal,
+    pid_is_running, replacement_bind_for_outdated_runtime, resolve_gateway_log_path,
+    save_daemon_metadata, save_gateway_log_record, send_signal,
 };
 
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -168,6 +169,9 @@ pub(crate) fn start_daemon(
             log_file.display()
         )
     })?;
+    // The live-process record is committed first: the child already runs, so
+    // an optional diagnostic pointer must never be able to abort this command
+    // and leave a gateway running with no daemon metadata to stop it by.
     let config_fingerprint = config_fingerprint()?;
     save_daemon_metadata(&DaemonMetadata {
         pid,
@@ -176,6 +180,18 @@ pub(crate) fn start_daemon(
         started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         config_fingerprint,
     })?;
+    // Survives `stop`, which deletes the live-process metadata above.
+    // Best-effort, exactly like the foreground path: the daemon record above
+    // already names this log file, so a failure here only loses the
+    // post-stop fallback, never the ability to diagnose or stop the daemon.
+    if let Err(error) = save_gateway_log_record(&GatewayLogRecord {
+        log_file: log_file.clone(),
+    }) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the gateway log location could not be recorded for diagnostics"
+        );
+    }
     if !quiet {
         println!("gateway daemon started in background; terminal can be closed safely");
         println!("pid: {pid}");
@@ -311,9 +327,16 @@ pub(crate) async fn restart(
 }
 
 pub(crate) fn logs(lines: usize, follow: bool) -> anyhow::Result<()> {
-    let log_file = load_daemon_metadata()?
-        .map(|metadata| metadata.log_file)
-        .unwrap_or_else(default_log_file_path);
+    // A relative daemon log predates `--log-file` being made absolute, and
+    // `service logs` has always read it from the current directory. Only
+    // doctor must refuse it, because a report runs from an arbitrary working
+    // directory and would attribute an unrelated file to the gateway.
+    let log_file = match load_daemon_metadata()? {
+        Some(daemon) => daemon.log_file,
+        None => {
+            resolve_gateway_log_path(load_daemon_metadata)?.unwrap_or_else(default_log_file_path)
+        }
+    };
     if !log_file.exists() {
         anyhow::bail!("log file does not exist: {}", log_file.display());
     }

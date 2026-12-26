@@ -21,6 +21,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "codex_models_cache": std::path::absolute(paths.models_cache)?,
             "context_db": std::path::absolute(codex_mixin::context::database_path()?)?,
         },
+        "proxy": proxy_view(),
         "capabilities": {
             "config_relocation": true,
             "structured_errors": true,
@@ -62,6 +63,32 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
+}
+
+/// The proxy policy gateway clients apply to the configured upstreams, so a
+/// shell can show the route a request takes. Reported independently of any
+/// certificate failure: a configured proxy is not evidence of interception,
+/// and an untrusted certificate is not evidence of a proxy.
+fn proxy_view() -> Value {
+    let providers = codex_mixin::config::load_stored_config()
+        .ok()
+        .flatten()
+        .map(|config| config.providers)
+        .unwrap_or_default();
+    let report = crate::cli::proxy_trust::report(&providers);
+    json!({
+        "in_effect": report.in_effect,
+        "source": report.source.as_str(),
+        "targets": report
+            .targets
+            .iter()
+            .map(|target| json!({"host": target.host, "proxy": target.proxy}))
+            .collect::<Vec<_>>(),
+        "hint": report.in_effect.then_some(
+            "a proxy is configured for these upstreams; if requests fail with certificate errors, \
+             check whether it intercepts TLS. `codex-mixin doctor` separates the two facts.",
+        ),
+    })
 }
 
 /// Where the published `official` provider row comes from.
@@ -186,11 +213,18 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             None => ("operation_failed", None, None),
         }
     };
+    let message = format!("{error:#}");
     json!({
         "protocol_version": PROTOCOL_VERSION,
         "error": {
             "code": code,
-            "message": format!("{error:#}"),
+            "message": message,
+            // Present only when the failure is an untrusted upstream
+            // certificate; shells render it as a remediation hint. Typed
+            // only, so an HTTP error or a configuration problem whose text
+            // mentions a certificate is not mistaken for a handshake failure.
+            "hint": codex_mixin::error::tls_trust_failure(error.as_ref())
+                .then_some(codex_mixin::error::TLS_TRUST_HINT),
             "committed": committed,
             "stage": stage,
         },
