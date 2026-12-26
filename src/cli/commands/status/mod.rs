@@ -8,6 +8,7 @@ const HEALTH_PROBE_ATTEMPTS: usize = 3;
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const HEALTH_PROBE_RETRY_DELAY: Duration = Duration::from_millis(400);
+const MAX_HEALTH_REPORT_BYTES: usize = 4096;
 
 use codex_mixin::config::{GatewayConfig, stored_config_path};
 use codex_mixin::provider::{ProviderDefinition, ProviderReadinessStatus};
@@ -214,6 +215,31 @@ pub(in crate::cli) async fn gateway_snapshot(
     })
 }
 
+/// Another service can inherit a stopped gateway's port. Check the fields
+/// shared by current and pre-activity Mixin gateways before trusting it.
+async fn gateway_health_activity(
+    mut response: reqwest::Response,
+) -> anyhow::Result<serde_json::Value> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            body.len().saturating_add(chunk.len()) <= MAX_HEALTH_REPORT_BYTES,
+            "gateway health report is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let report: serde_json::Value = serde_json::from_slice(&body)?;
+    anyhow::ensure!(
+        report["ok"].as_bool() == Some(true)
+            && matches!(
+                report["provider_readiness"].as_str(),
+                Some("healthy" | "degraded" | "disabled")
+            ),
+        "unexpected gateway health report"
+    );
+    Ok(report["activity"].clone())
+}
+
 /// Probe `/healthz`, retrying a transport failure. A busy gateway can miss one
 /// short timeout without having exited.
 async fn probe_gateway_health(
@@ -222,6 +248,7 @@ async fn probe_gateway_health(
 ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(if process_alive {
             HEALTH_PROBE_TIMEOUT
         } else {
@@ -232,15 +259,19 @@ async fn probe_gateway_health(
     let mut last_error = None;
     for attempt in 0..HEALTH_PROBE_ATTEMPTS {
         match client.get(healthz).send().await {
-            Ok(response) if response.status().is_success() => {
-                let activity = match response.json::<serde_json::Value>().await {
-                    Ok(report) => report["activity"].clone(),
+            Ok(response) if response.status() == reqwest::StatusCode::OK => {
+                return Ok(match gateway_health_activity(response).await {
+                    Ok(activity) => (activity, None),
                     Err(error) => {
                         tracing::warn!(%error, "invalid gateway health report");
-                        serde_json::Value::Null
+                        (
+                            serde_json::Value::Null,
+                            Some(format!(
+                                "invalid Codex Mixin health report at {healthz}. Check which service is using this port."
+                            )),
+                        )
                     }
-                };
-                return Ok((activity, None));
+                });
             }
             Ok(response) => {
                 return Ok((
