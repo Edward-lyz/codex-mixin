@@ -105,8 +105,10 @@ Older binaries can parse the configuration but retain their older behavior.
 `quota --provider <id> --json` directly calls
 `v1internal:retrieveUserQuotaSummary`. It returns one row per measured
 bucket, including upstream bucket ID, label, `unit: percent`, remaining
-percentage and optional reset time. Names and windows come from the response.
-Missing or invalid measurements produce an error rather than zero/full quota.
+percentage and optional reset time. Disabled buckets are skipped. A bucket
+without a display name uses its window or ID. The `5h` and `weekly` windows
+provide a duration. Unrecognized windows keep an unknown duration.
+Missing or invalid measurements in active buckets produce an error.
 Explicit provider keys use their own credentials for quota as well as models.
 Custom quota URLs continue through the existing parser.
 

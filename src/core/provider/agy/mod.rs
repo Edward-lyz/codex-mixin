@@ -535,33 +535,34 @@ struct QuotaBucket {
     #[serde(default, rename = "bucketId")]
     id: Option<String>,
     #[serde(alias = "displayName")]
-    name: String,
+    name: Option<String>,
+    window: Option<String>,
     #[serde(alias = "remainingFraction")]
     remaining_fraction: Option<f64>,
     #[serde(alias = "resetTime")]
     reset_time: Option<String>,
     enabled: Option<bool>,
+    disabled: Option<bool>,
 }
 
-// AGY names windows like "Claude and GPT models" / "Weekly Limit Remaining".
-// Menus and rings only have room for "Claude 7d"; unknown names pass through
-// with the redundant suffixes removed, so new upstream windows stay readable.
-fn compact_quota_label(group: &str, bucket: &str) -> String {
+// AGY can omit displayName or include the family in it. Prefer the structured
+// window and keep legacy labels like "Weekly Limit Remaining" readable.
+fn quota_label_and_span(group: &str, bucket: &str, period: Option<&str>) -> (String, Option<u64>) {
     let family = strip_suffix_ignore_case(group.trim(), "models");
     let family = family.split(" and ").next().unwrap_or(family).trim();
-    let mut window = bucket.trim();
+    let mut window = bucket;
     for suffix in ["remaining", "limit"] {
         window = strip_suffix_ignore_case(window, suffix);
     }
-    let window = match window.to_ascii_lowercase().as_str() {
-        "five hour" | "5 hour" | "5h" => "5h",
-        "weekly" | "week" | "7 day" => "7d",
-        _ => window,
+    let (label, span) = match period.unwrap_or(window).to_ascii_lowercase().as_str() {
+        "five hour" | "five hours" | "5 hour" | "5 hours" | "5h" => ("5h", Some(5 * 3_600)),
+        "weekly" | "week" | "7 day" | "7 days" | "7d" => ("7d", Some(7 * 86_400)),
+        _ => (window, None),
     };
-    if window.is_empty() {
-        return family.to_owned();
+    if label.is_empty() {
+        return (family.to_owned(), span);
     }
-    format!("{family} {window}")
+    (format!("{family} {label}"), span)
 }
 
 fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> &'a str {
@@ -570,6 +571,10 @@ fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> &'a str {
         (Some(head), Some(tail)) if tail.eq_ignore_ascii_case(suffix) => head.trim_end(),
         _ => text,
     }
+}
+
+fn quota_field(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn parse_quota(value: &Value) -> anyhow::Result<Vec<AgyQuotaWindow>> {
@@ -586,13 +591,15 @@ fn parse_quota(value: &Value) -> anyhow::Result<Vec<AgyQuotaWindow>> {
             "AGY quota group has an empty name"
         );
         for bucket in group.buckets {
-            if bucket.enabled == Some(false) {
+            if bucket.disabled == Some(true) || bucket.enabled == Some(false) {
                 continue;
             }
-            ensure!(
-                !bucket.name.trim().is_empty(),
-                "AGY quota bucket has an empty name"
-            );
+            let period = quota_field(bucket.window.as_deref());
+            let upstream_id = quota_field(bucket.id.as_deref());
+            let name = quota_field(bucket.name.as_deref())
+                .or(period)
+                .or(upstream_id)
+                .context("AGY quota bucket has no name, window or ID")?;
             let fraction = bucket
                 .remaining_fraction
                 .context("AGY quota bucket has no measured remaining fraction")?;
@@ -604,22 +611,10 @@ fn parse_quota(value: &Value) -> anyhow::Result<Vec<AgyQuotaWindow>> {
                 chrono::DateTime::parse_from_rfc3339(reset)
                     .context("invalid AGY quota reset time")?;
             }
-            let id = bucket
-                .id
-                .unwrap_or_else(|| format!("{}/{}", group.name, bucket.name));
-            let label = compact_quota_label(&group.name, &bucket.name);
-            let lower = bucket.name.to_ascii_lowercase();
-            let window_seconds = if lower.contains("five hour")
-                || lower.contains("5 hour")
-                || lower.contains("5h")
-            {
-                Some(5 * 3_600)
-            } else if lower.contains("weekly") || lower.contains("week") || lower.contains("7 day")
-            {
-                Some(7 * 86_400)
-            } else {
-                None
-            };
+            let id = upstream_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}/{name}", group.name));
+            let (label, window_seconds) = quota_label_and_span(&group.name, name, period);
             let window = AgyQuotaWindow {
                 id: id.clone(),
                 label,
