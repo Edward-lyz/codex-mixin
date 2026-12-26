@@ -613,10 +613,58 @@ fn build_generation_config(body: &Value, model: &str) -> Result<Option<Value>, G
     Ok((!generation_config.is_empty()).then_some(Value::Object(generation_config)))
 }
 
+// Gemini ingress represents a nullable field as a JSON Schema union. Recover
+// its concrete schema before the Gemini keyword filter removes anyOf. Only
+// annotations may sit beside the union: sibling constraints can exclude null.
+fn restore_nullable_parameter(obj: &mut serde_json::Map<String, Value>) {
+    if !obj.contains_key("anyOf")
+        || obj.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "anyOf" | "description" | "title" | "default" | "examples" | "$comment"
+            )
+        })
+    {
+        return;
+    }
+    let Some([first, second]) = obj
+        .get_mut("anyOf")
+        .and_then(Value::as_array_mut)
+        .map(Vec::as_mut_slice)
+    else {
+        return;
+    };
+    let null_only = |branch: &Value| {
+        branch["type"] == "null" && branch.as_object().is_some_and(|fields| fields.len() == 1)
+    };
+    let typed = if null_only(first) {
+        second
+    } else if null_only(second) {
+        first
+    } else {
+        return;
+    };
+    if !matches!(
+        typed["type"].as_str(),
+        Some("string" | "integer" | "number" | "boolean" | "object" | "array")
+    ) {
+        return;
+    }
+    if let Some(fields) = typed.as_object_mut() {
+        let mut restored = std::mem::take(fields);
+        restored.insert("nullable".to_owned(), Value::Bool(true));
+        if let Some(description) = obj.remove("description") {
+            restored.insert("description".to_owned(), description);
+        }
+        *obj = restored;
+    }
+}
+
 pub(crate) fn sanitize_gemini_schema(schema: &mut Value) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
+    restore_nullable_parameter(obj);
     const ALLOWED_KEYS: &[&str] = &[
         "type",
         "format",
