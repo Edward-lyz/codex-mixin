@@ -175,23 +175,35 @@ pub(crate) fn claude_allowance_owner(profile: Option<&Path>, token: &str) -> Opt
     if !token.trim().is_empty() {
         return Some(fingerprint(&["claude-allowance-token", token.trim()]));
     }
-    let state = if let Some(profile) = profile {
-        profile.join(".claude.json")
+    let [credentials, state] = if let Some(profile) = profile {
+        [
+            profile.join(".credentials.json"),
+            profile.join(".claude.json"),
+        ]
     } else {
         if let Ok(token) = std::env::var(super::claude_code::TOKEN_ENV)
             && !token.trim().is_empty()
         {
             return Some(fingerprint(&["claude-allowance-token", token.trim()]));
         }
-        let [_, state] = crate::platform::oauth::claude_code_login_paths();
-        state
+        crate::platform::oauth::claude_code_login_paths()
     };
-    let document = read_json_capped(&state, MAX_CLAUDE_STATE_BYTES)?;
-    let account = document.get("oauthAccount")?;
+    if let Some(document) = read_json_capped(&state, MAX_CLAUDE_STATE_BYTES)
+        && let Some(account) = document.get("oauthAccount")
+        && let Some(id) = text(account, "accountUuid")
+    {
+        return Some(fingerprint(&[
+            "claude-allowance-account",
+            id,
+            text(account, "organizationUuid").unwrap_or_default(),
+        ]));
+    }
+    // Some native CLI logins have no account UUID. A refresh token rotation
+    // then invalidates the snapshot, even if it was a same-account refresh.
+    let document = read_json(&credentials)?;
     Some(fingerprint(&[
-        "claude-allowance-account",
-        text(account, "accountUuid")?,
-        text(account, "organizationUuid").unwrap_or_default(),
+        "claude-allowance-refresh",
+        text(document.get("claudeAiOauth")?, "refreshToken")?,
     ]))
 }
 

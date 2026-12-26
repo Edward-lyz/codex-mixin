@@ -51,7 +51,10 @@ five-hour and weekly measurements received with Claude replies. Each
 window keeps its own capture time. A partial reply retains an older window
 only when the account matches and the reset is still ahead. After a reset,
 the next measurement appears with a new reply. Changing accounts or setup
-tokens also requires a fresh reading. The quota command sends no prompt.
+tokens also requires a fresh reading. Without an account ID, rotating the
+login's refresh token invalidates the prior snapshot. Mixin stores only an
+identity fingerprint with the measurements. An unidentifiable login cannot
+reuse an allowance snapshot. The quota command sends no prompt.
 
 ## Cache warmup
 
