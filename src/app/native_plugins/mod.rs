@@ -401,12 +401,7 @@ async fn install_impl(
     let same_source = previous
         .as_ref()
         .is_none_or(|old| candidate.matches_source(old));
-    ensure!(
-        same_source || load_plugin_secrets(&plugin_root, &manifest.id)?.is_empty(),
-        PlanDenial::Permission(
-            "remove the previous installation before changing a credential-bearing source".into()
-        )
-    );
+    check_source_credentials(&plugin_root, &manifest.id, same_source)?;
     // A plain install can otherwise replace a namesake and silently reset its settings.
     // Any supplied digest has already been checked against the candidate and prior record.
     ensure!(
@@ -506,6 +501,16 @@ async fn install_impl(
     Ok(summary_of(loaded))
 }
 
+fn check_source_credentials(plugin_root: &Path, id: &str, same_source: bool) -> anyhow::Result<()> {
+    ensure!(
+        same_source || load_plugin_secrets(plugin_root, id)?.is_empty(),
+        PlanDenial::Permission(
+            "remove the previous installation before changing a credential-bearing source".into()
+        )
+    );
+    Ok(())
+}
+
 fn commit_staged_plugin_install(
     plugin_root: &Path,
     staging: tempfile::TempDir,
@@ -521,6 +526,9 @@ fn commit_staged_plugin_install(
         state.plugins.get(&manifest.id) == previous,
         PlanDenial::Stale("installation or authorization changed")
     );
+    // A v1 config write may have saved credentials without changing this record.
+    // Recheck while holding the writer's lock, before replacing any files.
+    check_source_credentials(plugin_root, &manifest.id, same_source)?;
     validate_agent_install_conflicts(
         plugin_root,
         &state,
