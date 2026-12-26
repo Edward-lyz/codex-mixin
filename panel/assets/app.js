@@ -549,7 +549,15 @@ async function runAction(button, action, params, messages = {}) {
     // A successful mutation must not wait for unrelated snapshot/network I/O.
     void refresh(true);
     // Agent state comes from a separate CLI query; re-read it after changes.
-    if (state.page === "apps") void loadAgents({ afterChange: true });
+    if (state.page === "apps") {
+      if (action === "agent_connect" && params?.id === "codex") {
+        // Closing the result dialog can precede the post-write inventory.
+        // Leave other actions usable while Codex's selected mode is uncertain.
+        agentView.confirmingCodexMode = true;
+        renderAgentInventory();
+      }
+      void loadAgents({ afterChange: true });
+    }
     if (state.page === "plugins") reloadPlugins();
     if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   }
@@ -811,7 +819,7 @@ function errorCard(error) {
   );
 }
 
-function segmented(options, current, onSelect, label, { deferSelection = false } = {}) {
+function segmented(options, current, onSelect, label, { deferSelection = false, disabled = false } = {}) {
   const thumb = h("span", { class: "segmented-thumb", "aria-hidden": "true" });
   const group = h("div", { class: "segmented", role: "group", "aria-label": label }, thumb);
   for (const [value, text] of options) {
@@ -820,11 +828,11 @@ function segmented(options, current, onSelect, label, { deferSelection = false }
         type: "button",
         "aria-pressed": String(value === current),
         "data-action": deferSelection ? "" : null,
-        "data-action-waiting": deferSelection && state.busy ? "" : null,
-        disabled: deferSelection && state.busy,
+        "data-action-waiting": deferSelection && !disabled && state.busy ? "" : null,
+        disabled: disabled || (deferSelection && state.busy),
         text,
         onclick: (event) => {
-          if (deferSelection && value === current) return;
+          if (disabled || (deferSelection && value === current)) return;
           if (!deferSelection) moveThumb(group, event.currentTarget);
           onSelect(value);
         },
@@ -3507,7 +3515,7 @@ RENDERERS.routing = () => {
 
 // ---------- Agents ----------
 
-const agentView = { query: "", loading: null, reloadPending: false, showUndetected: false, versions: {} };
+const agentView = { query: "", loading: null, reloadPending: false, confirmingCodexMode: false, showUndetected: false, versions: {} };
 
 function loadAgents({ afterChange = false } = {}) {
   if (agentView.loading) {
@@ -3527,6 +3535,7 @@ async function readAgents() {
       try {
         const inventory = await api("/api/agents");
         if (agentView.reloadPending) continue;
+        agentView.confirmingCodexMode = false;
         state.agents = inventory;
         state.agentsError = null;
       } catch (error) {
@@ -3642,6 +3651,11 @@ function chooseCodexMode() {
 
 function agentRow(agent, templates) {
   const status = agentStatus(agent);
+  const confirmingMode = agent.id === "codex" && agentView.confirmingCodexMode;
+  if (confirmingMode) {
+    status.text = state.agentsError ? t("无法确认接入模式，请重新检测") : t("正在确认接入模式…");
+    status.tone = state.agentsError ? "is-bad" : "";
+  }
   const cli = { ...(agent.cli || {}), ...(agentView.versions[agent.id] || {}) };
   const versions = [cli.version ? (cli.app_version ? `CLI ${cli.version}` : cli.version) : null, cli.app_version ? `App ${cli.app_version}` : null].filter(Boolean).join("  ");
   const iconId = typeof agent.icon === "string" && /^[a-z0-9_-]{1,64}$/.test(agent.icon) ? agent.icon : agent.id;
@@ -3676,8 +3690,9 @@ function agentRow(agent, templates) {
     ),
     ["custom_only", "official_account"].includes(codexMode)
       ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], codexMode, async (mode) => {
+          if (agentView.confirmingCodexMode) return;
           await runAction(null, "agent_connect", { id: "codex", mode }, { ok: t("Codex 接入模式已切换") });
-        }, t("Codex 接入模式"), { deferSelection: true })
+        }, t("Codex 接入模式"), { deferSelection: true, disabled: confirmingMode })
       : null,
     cli.update && cli.latest
       ? actionButton(t("更新到 {0}", cli.latest), "agent_upgrade", { id: agent.id }, { ok: t("{0} 已更新", agent.name) }, "btn-sm")
@@ -3759,7 +3774,7 @@ RENDERERS.apps = () => {
     h("div", null,
       h("strong", { text: state.agents ? t("重新检测失败，显示上一次的 Agent 列表") : t("无法读取 Agent 列表") }),
       h("div", { class: "card-note", text: state.agentsError.message }),
-      state.agents ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
+      state.agents && !agentView.confirmingCodexMode ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
   ) : null;
   if (!state.agents) return [failure];
   const agents = state.agents.agents || [];

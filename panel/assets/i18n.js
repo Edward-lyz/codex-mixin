@@ -684,6 +684,8 @@ const EN = {
  "版本检查失败：{0}": "Version check failed: {0}",
  "官方账号": "Official account",
  "Codex 接入模式已切换": "Codex integration mode switched",
+ "正在确认接入模式…": "Checking the connection mode…",
+ "无法确认接入模式，请重新检测": "Could not confirm the connection mode. Detect again.",
  "Codex 接入模式": "Codex integration mode",
  "更新到 {0}": "Update to {0}",
  "{0} 已更新": "{0} updated",
