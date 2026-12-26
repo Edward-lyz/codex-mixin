@@ -77,7 +77,7 @@ fn message_request_to_responses_inner(
                         ));
                     }
                     let image_url = anthropic_image_url(source)?;
-                    parts.push(json!({"type":"input_image","image_url":image_url}));
+                    parts.push(json!({"type":"input_image","image_url":image_url,"detail":"auto"}));
                 }
                 ContentBlock::ToolUse {
                     id,
