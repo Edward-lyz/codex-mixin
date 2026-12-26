@@ -28,10 +28,19 @@ pub(in crate::cli) async fn warmup_status(json_output: bool) -> anyhow::Result<(
     Ok(())
 }
 
-pub(crate) async fn usage(json_output: bool, days: Option<u64>) -> anyhow::Result<()> {
+pub(crate) async fn usage(
+    json_output: bool,
+    days: Option<u64>,
+    provider: Option<&str>,
+) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
-    let rows: Vec<ProviderTokenUsageRow> =
+    let mut rows: Vec<ProviderTokenUsageRow> =
         serde_json::from_slice(&gateway_get("/v1/usage", &query).await?)?;
+    // Totals already have one row per provider and model. Select those rows
+    // here so this CLI also works with gateways that predate the filter.
+    if let Some(provider) = provider {
+        rows.retain(|row| row.provider_id == provider);
+    }
     if json_output {
         let mut out = BufWriter::new(std::io::stdout().lock());
         serde_json::to_writer_pretty(&mut out, &rows)?;
@@ -113,14 +122,21 @@ async fn gateway_get(path: &str, query: &str) -> anyhow::Result<bytes::Bytes> {
     Ok(body)
 }
 
-pub(crate) async fn usage_daily(json_output: bool, days: Option<u64>) -> anyhow::Result<()> {
+pub(crate) async fn usage_daily(
+    json_output: bool,
+    days: Option<u64>,
+    provider: Option<&str>,
+) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
     let body = gateway_get("/v1/usage/daily", &query).await?;
     if json_output {
-        return print_usage_json(&body);
+        return print_usage_json(&body, provider);
     }
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     drop(body);
+    if let Some(provider) = provider {
+        rows.retain(|row| row["provider_id"] == provider);
+    }
     if rows.is_empty() {
         println!("no provider token usage recorded");
         return Ok(());
@@ -205,7 +221,7 @@ pub(crate) async fn usage_turns(
     }
     let body = gateway_get("/v1/usage/turns", query.query().unwrap_or("")).await?;
     if json_output {
-        return print_usage_json(&body);
+        return print_usage_json(&body, None);
     }
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     drop(body);
@@ -251,8 +267,11 @@ pub(crate) async fn usage_offline_turns(
     Ok(())
 }
 
-fn print_usage_json(body: &[u8]) -> anyhow::Result<()> {
-    struct UsageRows<'a>(&'a mut Vec<u8>);
+fn print_usage_json(body: &[u8], provider: Option<&str>) -> anyhow::Result<()> {
+    struct UsageRows<'a> {
+        output: &'a mut Vec<u8>,
+        provider: Option<&'a str>,
+    }
 
     impl<'de> Visitor<'de> for UsageRows<'_> {
         type Value = ();
@@ -263,9 +282,12 @@ fn print_usage_json(body: &[u8]) -> anyhow::Result<()> {
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<(), A::Error> {
             // Keep the same key ordering and indentation with only one parsed row live.
-            let mut serializer = serde_json::Serializer::pretty(self.0);
+            let mut serializer = serde_json::Serializer::pretty(self.output);
             let mut sequence = serializer.serialize_seq(None).map_err(A::Error::custom)?;
             while let Some(row) = rows.next_element::<serde_json::Value>()? {
+                if self.provider.is_some_and(|id| row["provider_id"] != id) {
+                    continue;
+                }
                 sequence.serialize_element(&row).map_err(A::Error::custom)?;
             }
             sequence.end().map_err(A::Error::custom)
@@ -275,7 +297,10 @@ fn print_usage_json(body: &[u8]) -> anyhow::Result<()> {
     // Don't emit a partial document if the gateway response is invalid or truncated.
     let mut output = Vec::with_capacity(body.len());
     let mut decoder = serde_json::Deserializer::from_slice(body);
-    decoder.deserialize_seq(UsageRows(&mut output))?;
+    decoder.deserialize_seq(UsageRows {
+        output: &mut output,
+        provider,
+    })?;
     decoder.end()?;
     output.push(b'\n');
     std::io::stdout().lock().write_all(&output)?;
@@ -303,7 +328,7 @@ pub(crate) async fn usage_series(
     }
     let body = gateway_get("/v1/usage/series", query.query().unwrap_or("")).await?;
     if json_output {
-        return print_usage_json(&body);
+        return print_usage_json(&body, None);
     }
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     drop(body);
