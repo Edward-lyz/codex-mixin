@@ -186,7 +186,7 @@ async fn send_quota_get(
     if let Some(timeout) = timeout {
         req = req.timeout(timeout);
     }
-    let response = req.send().await?;
+    let response = req.send().await.map_err(reqwest::Error::without_url)?;
     if matches!(
         response.status(),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
@@ -203,7 +203,7 @@ async fn send_quota_get(
         if let Some(timeout) = timeout {
             retry = retry.timeout(timeout);
         }
-        return Ok(retry.send().await?);
+        return Ok(retry.send().await.map_err(reqwest::Error::without_url)?);
     }
     Ok(response)
 }
@@ -236,6 +236,32 @@ async fn read_bounded_bytes(mut response: reqwest::Response, limit: usize) -> Bo
     }
 }
 
+// Some relays reject a balance query in a successful HTTP envelope. They
+// may echo headers or other request details. Return only fixed guidance.
+fn quota_refused(value: &serde_json::Value) -> bool {
+    value.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+}
+
+fn quota_failure(
+    status: Option<reqwest::StatusCode>,
+    value: Option<&serde_json::Value>,
+) -> anyhow::Error {
+    let reason = status.map_or_else(
+        || "quota endpoint reported failure".to_owned(),
+        |status| format!("quota endpoint returned {status}"),
+    );
+    if value
+        .and_then(|value| value.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| message.to_ascii_lowercase().contains("new-api-user"))
+    {
+        return anyhow::anyhow!(
+            "{reason}. Check the account's New-Api-User header or use /api/usage/token/ for an API key"
+        );
+    }
+    anyhow::anyhow!(reason)
+}
+
 async fn fetch_optional_json(
     client: &reqwest::Client,
     provider: Option<&ProviderRuntime>,
@@ -264,7 +290,9 @@ async fn fetch_optional_json(
     else {
         return None;
     };
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&bytes)
+        .ok()
+        .filter(|value| !quota_refused(value))
 }
 
 async fn fetch_new_api_status_outcome(
@@ -301,6 +329,9 @@ async fn fetch_new_api_status_outcome(
     let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return StatusProbeOutcome::NotNewApi;
     };
+    if quota_refused(&raw) {
+        return StatusProbeOutcome::Unavailable;
+    }
     match parse_new_api_status(&raw) {
         Some(meta) => StatusProbeOutcome::Found(meta),
         None => StatusProbeOutcome::NotNewApi,
@@ -344,13 +375,16 @@ pub(crate) async fn fetch_provider_quota_usage_with_parser(
             BoundedRead::TooLarge => {
                 anyhow::bail!("quota endpoint response exceeded size limit")
             }
-            BoundedRead::IoError(error) => return Err(error.into()),
+            BoundedRead::IoError(error) => return Err(error.without_url().into()),
         };
-        let body = String::from_utf8_lossy(&bytes);
+        let parsed = serde_json::from_slice(&bytes);
         if !status.is_success() {
-            anyhow::bail!("quota endpoint returned {status}: {body}");
+            return Err(quota_failure(Some(status), parsed.as_ref().ok()));
         }
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let value = parsed?;
+        if quota_refused(&value) {
+            return Err(quota_failure(None, Some(&value)));
+        }
         Ok::<_, anyhow::Error>(value)
     };
     let sub_fut = async {
@@ -492,6 +526,9 @@ pub fn quota_usage(
     parser: ProviderQuotaParser,
     value: &serde_json::Value,
 ) -> anyhow::Result<QuotaUsageSummary> {
+    if quota_refused(value) {
+        return Err(quota_failure(None, Some(value)));
+    }
     quota_usage_with_status(parser, value, None)
 }
 
