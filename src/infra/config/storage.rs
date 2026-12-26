@@ -733,7 +733,38 @@ fn import_stored_config_to_path(
         !config.providers.is_empty(),
         "configuration backup has no providers"
     );
-    save_stored_config_to_path(&stored_path, &config)
+    let _lock = lock_stored_config(&stored_path, LockPurpose::Write)?;
+    check_import_target(&stored_path).with_context(|| {
+        format!(
+            "existing configuration {} was left unchanged; check it with a compatible Mixin or move it aside before retrying the import",
+            stored_path.display()
+        )
+    })?;
+    save_stored_config_to_path_unlocked(&stored_path, &config)
+}
+
+// Check the actual document under the writer lock. Local account discovery
+// and login projection are unrelated to whether it is safe to replace.
+fn check_import_target(path: &std::path::Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "the import destination must be a regular file"
+        ),
+    }
+    let raw = fs::read(path)?;
+    let (plaintext, _) = decrypt_config_if_needed(path, &raw)?;
+    let text = std::str::from_utf8(&plaintext).context("decode existing configuration as UTF-8")?;
+    if let Err(error) = parse_stored_config(text) {
+        // Serde's type diagnostics can quote the rejected private value.
+        if error.is::<serde_json::Error>() {
+            anyhow::bail!("invalid configuration JSON or field type");
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn config_key_path(path: &std::path::Path) -> anyhow::Result<PathBuf> {

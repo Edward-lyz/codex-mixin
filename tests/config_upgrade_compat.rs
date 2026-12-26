@@ -95,6 +95,68 @@ fn provider_ids(value: &Value) -> Vec<String> {
 }
 
 #[test]
+fn importing_a_backup_preserves_unreadable_and_newer_configurations() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = root.join("source.json");
+    let backup = root.join("portable.b64");
+    let backup = backup.to_str().unwrap();
+    fs::write(&source, serde_json::to_vec(&legacy_config(3)).unwrap()).unwrap();
+    run_ok(root, &source, &["--no-tui", "config", "export", backup]);
+
+    let config = root.join("config.json");
+    let version = u64::from(codex_mixin::provider::CONFIG_VERSION);
+    let import = ["--no-tui", "--json-errors", "config", "import", backup];
+    for original in [
+        String::new(),
+        r#"{"config_version":3,"providers":["#.to_owned(),
+        json!({"config_version": version, "providers": "private-local-value"}).to_string(),
+        json!({"config_version": version + 1, "providers": [], "future": true}).to_string(),
+    ] {
+        fs::write(&config, &original).unwrap();
+        let output = common::cli(root).args(import).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("left unchanged"));
+        assert!(!message.contains("private-local-value"));
+        assert!(fs::read_to_string(&config).unwrap() == original);
+        assert!(!root.join("config.json.key").exists());
+    }
+
+    // A first restore and a confirmed replacement of readable state still work.
+    fs::rename(&config, root.join("saved-original.json")).unwrap();
+    #[cfg(unix)]
+    {
+        let link = root.join("linked.json");
+        std::os::unix::fs::symlink(&config, &link).unwrap();
+        let rejected = common::cli(root)
+            .env("CODEX_GATEWAY_CONFIG", &link)
+            .args(import)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(link.is_symlink());
+    }
+    run_ok(root, &config, &import);
+    run_ok(
+        root,
+        &config,
+        &["--no-tui", "provider", "disable", "mymodels"],
+    );
+    run_ok(root, &config, &import);
+    let restored = run_json(
+        root,
+        &config,
+        &["--no-tui", "config", "--scope", "stored", "--json"],
+    );
+    assert_eq!(provider_ids(&restored), ["mymodels"]);
+    assert_eq!(restored["providers"][0]["enabled"], true);
+}
+
+#[test]
 fn an_older_configuration_retires_pi_providers_and_upgrades_on_first_write() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
