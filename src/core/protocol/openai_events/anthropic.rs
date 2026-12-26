@@ -56,12 +56,18 @@ where
                 }
             };
             for event in decoder.push(&bytes) {
-                if event.data == "[DONE]" {
-                    continue;
-                }
-                let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
-                    pending.push(encode_raw_event("response.warning", &json!({"type":"response.warning","warning":"invalid upstream SSE JSON"}).to_string()));
-                    continue;
+                let parsed = if state.native_messages {
+                    serde_json::from_str::<Value>(&event.data)
+                } else {
+                    anthropic_event_data(&event)
+                };
+                let data = match parsed {
+                    Ok(data) => data,
+                    Err(_) if event.data == "[DONE]" => continue,
+                    Err(_) => {
+                        pending.push(encode_raw_event("response.warning", &json!({"type":"response.warning","warning":"invalid upstream SSE JSON"}).to_string()));
+                        continue;
+                    }
                 };
                 finished |= data["type"] == "message_delta" && data.pointer("/delta/stop_reason").is_some_and(Value::is_string);
                 match handle_anthropic_event(
@@ -110,6 +116,40 @@ where
             yield Ok(combined);
         }
     }
+}
+
+pub(crate) fn anthropic_error_name(event: &crate::protocol::sse::SseEvent) -> bool {
+    matches!(event.event.as_deref(), Some("error" | "response.failed"))
+}
+
+/// A relay may signal failure only by SSE name or use a Responses error
+/// envelope on a Messages endpoint. Never turn it into success at a later
+/// message_stop. Keep the diagnostic for standard errors, but do not expose
+/// arbitrary text or headers from an unrecognized envelope.
+pub(crate) fn anthropic_event_data(
+    event: &crate::protocol::sse::SseEvent,
+) -> Result<Value, serde_json::Error> {
+    let parsed = serde_json::from_str::<Value>(&event.data);
+    let value = parsed.as_ref().ok();
+    let kind = value.and_then(|v| v["type"].as_str());
+    if kind != Some("error")
+        && (anthropic_error_name(event)
+            || kind == Some("response.failed")
+            || (kind.is_none()
+                && value
+                    .is_some_and(|v| matches!(&v["error"], Value::Object(_) | Value::String(_)))))
+    {
+        // The failure itself may carry the final model and counters. Keep
+        // those fields for metering, but suppress the foreign diagnostic.
+        let mut failure = parsed
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        failure["type"] = json!("error");
+        failure["error"] = Value::Null;
+        return Ok(failure);
+    }
+    parsed
 }
 
 /// A translated reply may exhaust its context window before the output limit.

@@ -19,7 +19,10 @@ mod openai_chat;
 mod state;
 
 pub use anthropic::map_anthropic_sse;
-pub(crate) use anthropic::{anthropic_output_truncated, map_anthropic_sse_with_image_routes};
+pub(crate) use anthropic::{
+    anthropic_error_name, anthropic_event_data, anthropic_output_truncated,
+    map_anthropic_sse_with_image_routes,
+};
 pub use gemini::map_gemini_sse;
 pub(crate) use gemini::map_gemini_sse_with_image_routes;
 pub(crate) use openai_chat::{map_openai_chat_sse, map_openai_chat_sse_with_usage};
