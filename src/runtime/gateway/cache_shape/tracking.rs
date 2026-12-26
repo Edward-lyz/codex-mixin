@@ -595,10 +595,7 @@ impl UpstreamCacheObserver {
                 self.returned_model = Some(model.to_owned());
             }
             if let Some(metadata) = path.get("usageMetadata") {
-                self.usage.absorb_gemini(metadata);
-                if let Some(thoughts) = metadata.get("thoughtsTokenCount").and_then(Value::as_u64) {
-                    self.reasoning_tokens = Some(thoughts);
-                }
+                self.reasoning_tokens = self.usage.absorb_gemini(metadata);
             }
             if let Some(model) = path
                 .get("modelVersion")

@@ -121,8 +121,6 @@ async fn canonical_model_estimates_use_only_an_unambiguous_maker_price() {
     ];
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let metadata = root.join("metadata.json");
-    std::fs::write(&metadata, serde_json::to_vec(&catalog()).unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
     provider.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -138,33 +136,7 @@ async fn canonical_model_estimates_use_only_an_unambiguous_maker_price() {
             ..Default::default()
         });
     }
-    save_stored_config_to_path(
-        &root.join("config.json"),
-        &StoredGatewayConfig {
-            providers: vec![provider],
-            official_selected_models: Some(Vec::new()),
-            gateway_api_key: Some("fixture-gateway-key".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut gateway = common::Gateway(
-        common::tokio_cli(root)
-            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
-            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap(),
-    );
-    let address = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0)
-        .await
-        .bind;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(STARTUP_TIMEOUT)
-        .build()
-        .unwrap();
+    let (_gateway, address, client) = pricing_gateway(root, provider, catalog()).await;
     for (model, _) in cases {
         let stream = client
             .post(format!("http://{address}/v1/messages"))
@@ -214,4 +186,145 @@ async fn canonical_model_estimates_use_only_an_unambiguous_maker_price() {
             assert_eq!(row.get("estimated_cost_usd"), Some(&Value::Null), "{model}");
         }
     }
+}
+
+async fn pricing_gateway(
+    root: &std::path::Path,
+    provider: codex_mixin::provider::ProviderDefinition,
+    prices: Value,
+) -> (common::Gateway, String, reqwest::Client) {
+    let metadata = root.join("metadata.json");
+    std::fs::write(&metadata, serde_json::to_vec(&prices).unwrap()).unwrap();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            official_selected_models: Some(Vec::new()),
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let address = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0)
+        .await
+        .bind;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    (gateway, address, client)
+}
+
+#[tokio::test]
+async fn gemini_thinking_is_priced_even_when_no_candidate_tokens_are_reported() {
+    // A token limit can be reached entirely in hidden reasoning. The second
+    // reply splits cumulative counts across frames and repeats the last one.
+    let upstream = Router::new().fallback(post(|Json(body): Json<Value>| async move {
+        let events = if body.to_string().contains("limit-only") {
+            vec![json!({
+                "candidates":[{"finishReason":"MAX_TOKENS"}],
+                "usageMetadata":{"promptTokenCount":1,"thoughtsTokenCount":12,"totalTokenCount":13}
+            })]
+        } else {
+            let counts = json!({"promptTokenCount":1,"thoughtsTokenCount":4});
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}],
+                    "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":3}}),
+                json!({"usageMetadata":counts}),
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":counts}),
+            ]
+        };
+        let stream: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        ([(header::CONTENT_TYPE, "text/event-stream")], stream)
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = ProviderPreset::Custom.create("local", "fixture-key");
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".into();
+    provider.model_source = ProviderModelSource::Static;
+    provider.selected_models = vec!["gemini-meter".into()];
+    provider.cached_models = vec![ProviderModel {
+        id: "gemini-meter".into(),
+        ..Default::default()
+    }];
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let prices = json!({"fixture":{"models":{"gemini-meter":{"cost":{"input":2,"output":9}}}}});
+    let (_gateway, address, client) = pricing_gateway(root, provider, prices).await;
+
+    for (input, terminal, output, thoughts) in [
+        ("limit-only", "response.incomplete", 12, 12),
+        ("split", "response.completed", 7, 4),
+    ] {
+        let stream = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth("fixture-gateway-key")
+            .json(&json!({"model":"gemini-meter-local","input":input,"stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let event = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|event| event["type"] == terminal)
+            .unwrap_or_else(|| panic!("{stream}"));
+        let usage = &event["response"]["usage"];
+        assert_eq!(usage["output_tokens"], output);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], thoughts);
+        if terminal == "response.incomplete" {
+            assert_eq!(
+                event["response"]["incomplete_details"]["reason"],
+                "max_output_tokens"
+            );
+        }
+    }
+    let usage = async |args: &[&str]| {
+        let result = common::tokio_cli(root)
+            .args(["--no-tui", "usage", "--json"])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Vec<Value>>(&result.stdout).unwrap()
+    };
+    let turns = usage(&["--turns"]).await;
+    assert_eq!(turns.len(), 2);
+    for (thoughts, output, millionths) in [(12, 12, 110.0), (4, 7, 65.0)] {
+        let row = turns
+            .iter()
+            .find(|row| row["reasoning_tokens"] == thoughts)
+            .unwrap();
+        assert_eq!(row["upstream_model_id"], "gemini-meter");
+        assert_eq!(row["input_tokens"], 1);
+        assert_eq!(row["output_tokens"], output);
+        assert!((row["estimated_cost_usd"].as_f64().unwrap() * 1e6 - millionths).abs() < 1e-8);
+    }
+    let totals = usage(&[]).await;
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0]["request_count"], 2);
+    assert_eq!(totals[0]["output_tokens"], 19);
+    assert_eq!(totals[0]["unpriced_request_count"], 0);
+    assert!((totals[0]["estimated_cost_usd"].as_f64().unwrap() * 1e6 - 175.0).abs() < 1e-8);
 }

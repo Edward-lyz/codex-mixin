@@ -12,6 +12,28 @@ pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_valid
 pub const MAX_GEMINI_FUNCTION_DECLARATIONS: usize = 128;
 const JSON_SCHEMA_FUNCTIONS: &str = "__mixin_json_schema_functions";
 
+/// Gemini can exhaust the output limit on thoughts alone. Both counts
+/// are cumulative and can arrive on separate frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OutputTokens {
+    candidates: Option<u64>,
+    thoughts: Option<u64>,
+}
+
+impl OutputTokens {
+    /// Total output and the reasoning portion already included in it.
+    pub(crate) fn observe(&mut self, metadata: &Value) -> (Option<u64>, Option<u64>) {
+        let count = |key: &str| metadata.get(key).and_then(Value::as_u64);
+        self.candidates = count("candidatesTokenCount").or(self.candidates);
+        self.thoughts = count("thoughtsTokenCount").or(self.thoughts);
+        let output = self
+            .candidates
+            .map(|tokens| tokens.saturating_add(self.thoughts.unwrap_or(0)))
+            .or(self.thoughts);
+        (output, self.thoughts)
+    }
+}
+
 /// Stable function Gemini calls to invoke a tool a client tool_search returned.
 /// Gemini only calls declared functions, but every declaration is part of the
 /// cached prompt prefix: adding search results to the declaration list would

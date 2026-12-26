@@ -49,6 +49,7 @@ where
         let mut next_tool_index: u64 = 0;
         let mut emitted_tool_ids = HashSet::new();
         let mut grounding = GroundingState::default();
+        let mut output_tokens = crate::protocol::gemini::OutputTokens::default();
 
         let finish_stream = |state: &mut MapperState,
                              pending: &mut Vec<Bytes>,
@@ -167,11 +168,7 @@ where
                     state.usage.input_tokens = usage.get("promptTokenCount").and_then(Value::as_u64);
                     state.usage.input_reported = state.usage.input_tokens.is_some();
                     state.usage.cached_tokens = usage.get("cachedContentTokenCount").and_then(Value::as_u64);
-                    let reasoning = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
-                    state.usage.reasoning_tokens = reasoning;
-                    state.usage.output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_u64)
-                        .map(|tokens| tokens.saturating_add(reasoning.unwrap_or(0)))
-                        .or(reasoning);
+                    (state.usage.output_tokens, state.usage.reasoning_tokens) = output_tokens.observe(usage);
                 }
                 if let Some(sig) = data
                     .get("thoughtSignature")
