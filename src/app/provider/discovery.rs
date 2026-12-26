@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::anthropic::ModelsResponse;
+use crate::anthropic::{ModelsResponse, is_json_api_error_value, models_response_envelope};
 use crate::config::GatewayConfig;
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
@@ -571,16 +571,6 @@ async fn protocol_endpoint_available(
     Ok(())
 }
 
-// Check for API errors without converting the catalog's token limits to f64.
-// ModelsResponse must receive the original JSON, including out-of-range numbers.
-#[derive(serde::Deserialize)]
-struct ModelsProbeEnvelope {
-    #[serde(default, rename = "data")]
-    _data: serde::de::IgnoredAny,
-    #[serde(flatten)]
-    fields: serde_json::Map<String, Value>,
-}
-
 async fn probe_custom_models_endpoint(
     client: &reqwest::Client,
     runtime: &crate::provider::ProviderRuntime,
@@ -604,8 +594,7 @@ async fn probe_custom_models_endpoint(
         .text()
         .await
         .with_context(|| format!("reading {path} models response"))?;
-    let envelope = serde_json::from_str::<ModelsProbeEnvelope>(&body)
-        .map(|envelope| Value::Object(envelope.fields));
+    let envelope = models_response_envelope(&body);
     if !status.is_success() || envelope.as_ref().is_ok_and(is_json_api_error_value) {
         let summary = match &envelope {
             Ok(value) if !is_html_response(&content_type, &body) => json_response_summary(value),
@@ -826,12 +815,6 @@ fn protocol_probe_value_matches(protocol: ProviderProtocol, value: &Value) -> bo
             object.contains_key("candidates") || object.contains_key("usageMetadata")
         }
     }
-}
-
-fn is_json_api_error_value(value: &Value) -> bool {
-    value.get("error").is_some()
-        || (value.get("type").and_then(Value::as_str) == Some("error")
-            && value.get("message").is_some())
 }
 
 pub fn endpoint_join(base_url: &str, path: &str) -> anyhow::Result<reqwest::Url> {

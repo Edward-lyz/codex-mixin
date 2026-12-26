@@ -72,6 +72,25 @@ pub struct ModelsResponse {
     pub data: Vec<ModelInfo>,
 }
 
+// A relay may return an API error alongside plausible model data, even on
+// HTTP 200. Inspect only the envelope so token limits never pass through f64.
+pub(crate) fn models_response_envelope(body: &str) -> serde_json::Result<Value> {
+    let fields: BTreeMap<String, &RawValue> = serde_json::from_str(body)?;
+    let mut envelope = serde_json::Map::new();
+    for (key, raw) in fields {
+        if matches!(key.as_str(), "error" | "type" | "message" | "detail") {
+            envelope.insert(key, serde_json::from_str(raw.get())?);
+        }
+    }
+    Ok(Value::Object(envelope))
+}
+
+pub(crate) fn is_json_api_error_value(value: &Value) -> bool {
+    value.get("error").is_some()
+        || (value.get("type").and_then(Value::as_str) == Some("error")
+            && value.get("message").is_some())
+}
+
 fn deserialize_catalog_models<'de, D>(deserializer: D) -> Result<Vec<ModelInfo>, D::Error>
 where
     D: serde::Deserializer<'de>,
