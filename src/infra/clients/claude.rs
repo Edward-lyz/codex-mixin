@@ -224,22 +224,38 @@ fn read_backup(managed: &Value, settings_path: &Path) -> anyhow::Result<Settings
 }
 
 pub fn is_managed(settings_path: &Path) -> anyhow::Result<bool> {
-    if !settings_path.exists() {
-        return Ok(false);
-    }
-    let raw = std::fs::read(settings_path)?;
+    Ok(managed_settings(settings_path)?.is_some())
+}
+
+pub(crate) fn uses_client_key(settings_path: &Path, key: &str) -> anyhow::Result<bool> {
+    Ok(managed_settings(settings_path)?.is_some_and(|settings| {
+        settings
+            .get("env")
+            .and_then(|env| env.get(AUTH_TOKEN))
+            .and_then(Value::as_str)
+            == Some(key)
+    }))
+}
+
+fn managed_settings(settings_path: &Path) -> anyhow::Result<Option<Value>> {
+    let raw = match std::fs::read(settings_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     if !String::from_utf8_lossy(&raw).contains(MANAGED_MARKER) {
-        return Ok(false);
+        return Ok(None);
     }
     let settings: Value = serde_json::from_slice(&raw)?;
     let object = settings
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Claude Code settings must be a JSON object"))?;
-    Ok(object
+    let managed = object
         .get("codex_mixin_managed")
         .and_then(|managed| managed.get("marker"))
         .and_then(Value::as_str)
-        == Some(MANAGED_MARKER))
+        == Some(MANAGED_MARKER);
+    Ok(managed.then_some(settings))
 }
 
 pub fn sync_client_key(settings_path: &Path, client_key: &str) -> anyhow::Result<()> {

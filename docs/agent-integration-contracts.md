@@ -19,7 +19,9 @@ The same connect/disconnect commands accept the IDs below. Restart the Agent aft
 
 Run Mixin with the same [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) as Claude Code. For example, in a shell with a separate work profile, run `export CLAUDE_CONFIG_DIR="$HOME/.claude-work"` before `codex-mixin agent connect claude`. Keep that variable set for status, sync and `codex-mixin agent disconnect claude`. Each command resolves the directory from its own environment.
 
-Mixin uses `settings.json` in that directory. An unset or empty variable selects `~/.claude/settings.json`. An explicit `--settings-path` takes precedence for `connect claude`, `connect status` and `connect remove claude`.
+Mixin uses `settings.json` in that directory. Use an absolute path for `CLAUDE_CONFIG_DIR`. A relative value stops the command before it can write to the current project. An unset or empty variable selects `~/.claude/settings.json`. An explicit `--settings-path` takes precedence for `connect claude`, `connect status` and `connect remove claude`.
+
+You can connect personal and work profiles to the same Mixin gateway. Disconnecting one profile restores its settings and keeps the shared Claude key active for the other connected profiles. Disconnecting the last profile revokes the key. Mixin records connected settings paths in an owner-only file beside its configuration and checks the managed marker and current key before counting another profile.
 
 ## Native application discovery
 

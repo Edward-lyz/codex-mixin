@@ -1,11 +1,132 @@
+use std::collections::BTreeSet;
+use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
+use crate::app::error::OperationError;
+use crate::clients::claude;
 use crate::config::{
     ensure_gateway_client_key, ensure_gateway_client_key_at_path, gateway_client_key_exists,
     gateway_client_key_exists_at_path, revoke_gateway_client_key_at_path, stored_config_path,
 };
 use crate::gateway_access::GatewayClient;
+
+// Claude profiles share a single gateway credential. Keep only candidate
+// paths beside this Mixin config, never credentials or copies of settings.
+struct ClaudeProfiles {
+    _lock: fs::File,
+    index: PathBuf,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl ClaudeProfiles {
+    fn open() -> anyhow::Result<Self> {
+        let index = stored_config_path().with_added_extension("claude-profiles.json");
+        if let Some(parent) = index.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(index.with_extension("lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("another Claude profile update is running")?;
+        let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+        anyhow::ensure!(!index.is_symlink(), "invalid Claude profile index");
+        if index.try_exists()? {
+            paths =
+                serde_json::from_slice(&fs::read(&index)?).context("read Claude profile index")?;
+            anyhow::ensure!(
+                paths.iter().all(|path| path.is_absolute()),
+                "invalid Claude profile path"
+            );
+        } else if gateway_client_key_exists(GatewayClient::Claude)? {
+            // The default profile can predate profile tracking. Check its
+            // marker and credential just like any other candidate on removal.
+            paths.insert(crate::platform::home_dir_required()?.join(".claude/settings.json"));
+        }
+        Ok(Self {
+            _lock: lock,
+            index,
+            paths,
+        })
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        crate::platform::write_owner_only(&self.index, &serde_json::to_vec(&self.paths)?)
+    }
+}
+
+/// Run the CLI's Claude renderer with a registered profile and gateway key.
+pub fn install_claude_profile(
+    settings: &Path,
+    install: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let _state = crate::config::lock_state_for_write()?;
+    let mut profiles = ClaudeProfiles::open()?;
+    // Publish the candidate first so an interrupted connect cannot leave a
+    // working profile unaccounted for when a different one disconnects.
+    let added = profiles.paths.insert(settings.to_owned());
+    if added {
+        profiles.save()?;
+    }
+    if let Err(error) = install_with_client_key(GatewayClient::Claude, install) {
+        if added {
+            profiles.paths.remove(settings);
+            if let Err(rollback) = profiles.save() {
+                anyhow::bail!(
+                    "{error:#}; Claude profile registration rollback also failed: {rollback:#}"
+                );
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Restore just the selected profile and revoke access after the final user.
+pub fn uninstall_claude_profile(settings: &Path) -> anyhow::Result<()> {
+    let _state = crate::config::lock_state_for_write()?;
+    let mut profiles = ClaudeProfiles::open()?;
+    let key = crate::config::load_stored_config_read_only()?
+        .and_then(|config| config.gateway_client_keys.claude);
+    let mut remaining = BTreeSet::new();
+    if let Some(key) = &key {
+        for other in &profiles.paths {
+            if other != settings
+                && claude::uses_client_key(other, key)?
+                && other.canonicalize()? != settings.canonicalize()?
+            {
+                remaining.insert(other.clone());
+            }
+        }
+    }
+    claude::uninstall(settings)?;
+    if remaining.is_empty() && key.is_some() {
+        crate::config::mutate_stored_config(|config| {
+            if config.gateway_client_keys.claude == key {
+                config.gateway_client_keys.revoke(GatewayClient::Claude);
+            }
+            Ok(())
+        })
+        .map_err(|source| OperationError::AfterCommit {
+            stage: "Claude gateway key revocation",
+            source,
+        })?;
+    }
+    profiles.paths = remaining;
+    profiles
+        .save()
+        .map_err(|source| OperationError::AfterCommit {
+            stage: "Claude profile registration cleanup",
+            source,
+        })?;
+    Ok(())
+}
 
 pub fn install_with_client_key<T>(
     client: GatewayClient,

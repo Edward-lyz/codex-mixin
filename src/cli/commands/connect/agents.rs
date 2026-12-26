@@ -537,7 +537,8 @@ fn connect_command(id: &str, mode: Option<AgentConnectMode>) -> anyhow::Result<C
             })
         }
         "claude" => ConnectCommand::Claude {
-            settings_path: None,
+            // Validate the active profile before starting a gateway or issuing a key.
+            settings_path: Some(super::claude::resolve_claude_settings_path(None)?),
         },
         "claude-desktop" => ConnectCommand::ClaudeDesktop {
             config_root: None,
