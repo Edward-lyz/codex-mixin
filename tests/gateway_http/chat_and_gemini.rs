@@ -741,9 +741,7 @@ async fn mock_gemini_generate_content(
         .unwrap()
 }
 
-#[tokio::test]
-async fn gemini_any_limits_declarations_and_preserves_the_required_choice() {
-    let (upstream, requests) = spawn_mock_gemini().await;
+fn gemini_choice_config(upstream: String) -> GatewayConfig {
     let mut config = test_config(upstream);
     let provider = &mut config.providers[0];
     provider.protocol = ProviderProtocol::GoogleGemini;
@@ -753,7 +751,48 @@ async fn gemini_any_limits_declarations_and_preserves_the_required_choice() {
         ..Default::default()
     }];
     provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
-    let gateway = spawn_gateway_with_config(config).await;
+    config
+}
+
+#[tokio::test]
+async fn responses_hosted_search_keeps_its_own_gemini_choice_rules() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let gateway = spawn_gateway_with_config(gemini_choice_config(upstream)).await;
+    let client = reqwest::Client::new();
+    let mut body = json!({
+        "model":"gemini-2.5-pro-custom","stream":true,"input":"news",
+        "tools":[{"type":"web_search"}],"tool_choice":"auto"
+    });
+    let send = |body: &Value| {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(body)
+            .send()
+    };
+    let response = send(&body).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    // Google Search has always rejected forced tool selection here.
+    body["tool_choice"] = json!("required");
+    let response = send(&body).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["tools"], json!([{"googleSearch":{}}]));
+    assert!(sent[0].get("toolConfig").is_none());
+}
+
+#[tokio::test]
+async fn gemini_any_limits_declarations_and_preserves_the_required_choice() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let gateway = spawn_gateway_with_config(gemini_choice_config(upstream)).await;
     let url =
         format!("{gateway}/v1beta/models/gemini-2.5-pro-custom:streamGenerateContent?alt=sse");
     let client = reqwest::Client::new();
@@ -840,42 +879,62 @@ async fn gemini_any_limits_declarations_and_preserves_the_required_choice() {
 }
 
 #[tokio::test]
-async fn gemini_any_subsets_reach_chat_without_other_functions() {
-    let (upstream, requests) = spawn_mock_openai_chat().await;
-    let mut config = test_config(upstream);
-    configure_openai_chat(&mut config, "/chat/completions");
-    let gateway = spawn_gateway_with_config(config).await;
-    let response = reqwest::Client::new()
-        .post(format!(
-            "{gateway}/v1beta/models/gpt-5.6-sol-custom:streamGenerateContent?alt=sse"
-        ))
-        .header("x-goog-api-key", "gateway-key")
-        .json(&json!({
-            "contents":[{"role":"user","parts":[{"text":"read the chapter"}]}],
-            "tools":[{"functionDeclarations":[
-                {"name":"title"},{"name":"edit"},{"name":"summary"}
-            ]}],
-            "toolConfig":{"functionCallingConfig":{
-                "mode":"ANY","allowedFunctionNames":["summary","title"]
-            }}
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response
-            .text()
-            .await
-            .unwrap()
-            .contains("\"finishReason\":\"STOP\"")
-    );
-    let sent = requests.lock().unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["tool_choice"], "required");
-    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 2);
-    assert_eq!(sent[0]["tools"][0]["function"]["name"], "title");
-    assert_eq!(sent[0]["tools"][1]["function"]["name"], "summary");
+async fn gemini_any_restricts_chat_and_messages_to_the_selected_functions() {
+    let client = reqwest::Client::new();
+    let long = format!("read_{}", "document_version_".repeat(4));
+    for chat in [true, false] {
+        let (upstream, requests) = if chat {
+            spawn_mock_openai_chat().await
+        } else {
+            spawn_mock_upstream(MockMode::Text).await
+        };
+        let mut config = test_config(upstream);
+        if chat {
+            configure_openai_chat(&mut config, "/chat/completions");
+        }
+        let gateway = spawn_gateway_with_config(config).await;
+        for names in [json!([long]), json!(["summary", "title"])] {
+            let response = client
+                .post(format!("{gateway}/v1beta/models/DeepSeek-V4-Flash-custom:streamGenerateContent?alt=sse"))
+                .header("x-goog-api-key", "gateway-key")
+                .json(&json!({
+                    "contents":[{"role":"user","parts":[{"text":"read the chapter"}]}],
+                    "tools":[{"functionDeclarations":[
+                        {"name":"title"},{"name":"edit"},{"name":"summary"},{"name":long}
+                    ]}],
+                    "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":names}}
+                }))
+                .send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("\"finishReason\":\"STOP\"")
+            );
+        }
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let path = if chat { "/function/name" } else { "/name" };
+        let single = sent[0]["tools"].as_array().unwrap();
+        assert_eq!(single.len(), 1);
+        let wire_name = single[0].pointer(path).unwrap().as_str().unwrap();
+        assert!(wire_name.starts_with("read_document_version_"));
+        assert_ne!(wire_name, long);
+        let choice = &sent[0]["tool_choice"];
+        assert_eq!(choice["type"], if chat { "function" } else { "tool" });
+        assert_eq!(choice.pointer(path).unwrap(), wire_name);
+        let subset = sent[1]["tools"].as_array().unwrap();
+        assert_eq!(subset.len(), 2);
+        assert_eq!(subset[0].pointer(path).unwrap(), "title");
+        assert_eq!(subset[1].pointer(path).unwrap(), "summary");
+        if chat {
+            assert_eq!(sent[1]["tool_choice"], "required");
+        } else {
+            assert_eq!(sent[1]["tool_choice"]["type"], "any");
+        }
+    }
 }
 
 #[tokio::test]

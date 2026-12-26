@@ -388,8 +388,17 @@ pub(crate) fn convert_to_gemini(
     let (tools_chat, mut tool_names) = convert_tools(Some(&active_tools))?;
     // Resolve named choices against direct declarations only. A tool found
     // later via the dispatcher is not itself a declared Gemini function.
-    let function_config =
-        function_calling_config(&body["tool_choice"], &tool_names, !tools_chat.is_empty())?;
+    let choice = &body["tool_choice"];
+    let function_config = if hosted_search {
+        // extract_hosted_search owns the native Google Search contract.
+        None
+    } else if let Some(name) = tool_names.selected_function(choice)? {
+        Some(json!({"mode":"ANY","allowedFunctionNames":[name]}))
+    } else if !tools_chat.is_empty() && matches!(choice.as_str(), Some("required" | "any")) {
+        Some(json!({"mode":"ANY"}))
+    } else {
+        None
+    };
 
     let mut function_declarations = Vec::new();
     for tool in tools_chat {
@@ -463,33 +472,6 @@ pub(crate) fn convert_to_gemini(
         request,
         tool_names,
     })
-}
-
-fn function_calling_config(
-    choice: &Value,
-    names: &ToolNameMap,
-    has_functions: bool,
-) -> Result<Option<Value>, GatewayError> {
-    if choice == "required" || choice == "any" {
-        if !has_functions {
-            return Err(GatewayError::BadRequest(
-                "required tool_choice needs a declared Gemini function".to_owned(),
-            ));
-        }
-        return Ok(Some(json!({"mode":"ANY"})));
-    }
-    if choice["type"] != "function" {
-        return Ok(None);
-    }
-    let name = choice["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .and_then(|name| names.upstream_name_for_codex(None, name))
-        .filter(|name| !names.is_custom(name) && names.tool_search_execution(name).is_none())
-        .ok_or_else(|| {
-            GatewayError::BadRequest("tool_choice must name a declared Gemini function".to_owned())
-        })?;
-    Ok(Some(json!({"mode":"ANY","allowedFunctionNames":[name]})))
 }
 
 fn extract_hosted_search(

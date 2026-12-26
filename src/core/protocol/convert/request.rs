@@ -251,12 +251,14 @@ pub(crate) fn responses_to_anthropic(
         .and_then(Value::as_str)
         .filter(|tier| matches!(*tier, "fast" | "priority"))
         .map(|_| "fast".to_owned());
+    let selected_function = tool_names.selected_function(&body["tool_choice"])?;
     let tool_choice = if tools.is_empty() {
         None
     } else {
         convert_tool_choice(
             body.get("tool_choice"),
             body.get("parallel_tool_calls").and_then(Value::as_bool),
+            selected_function,
         )
     };
     Ok(ConvertedRequest {
