@@ -397,19 +397,7 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
                 if !names.insert(name) {
                     return Err(bad("duplicate function declaration"));
                 }
-                if declaration.get("parameters").is_some()
-                    && declaration.get("parametersJsonSchema").is_some()
-                {
-                    return Err(bad(
-                        "parameters and parametersJsonSchema are mutually exclusive",
-                    ));
-                }
-                let mut schema = declaration
-                    .get("parameters")
-                    .or_else(|| declaration.get("parametersJsonSchema"))
-                    .cloned()
-                    .unwrap_or(json!({"type":"object","properties":{}}));
-                normalize_schema(&mut schema)?;
+                let schema = function_parameters(declaration)?;
                 let mut function = json!({"type":"function", "name":name,"parameters":schema});
                 if let Some(description) = declaration.get("description") {
                     if !description.is_string() {
@@ -463,25 +451,78 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
     Ok(())
 }
 
-// Gemini Schema uses uppercase type enums; JSON Schema uses lowercase.
-fn normalize_schema(schema: &mut Value) -> Result<(), GatewayError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaDialect {
+    Gemini,
+    Json,
+}
+
+fn function_parameters(declaration: &Value) -> Result<Value, GatewayError> {
+    let (mut schema, dialect) = match (
+        declaration.get("parameters"),
+        declaration.get("parametersJsonSchema"),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(bad(
+                "parameters and parametersJsonSchema are mutually exclusive",
+            ));
+        }
+        (Some(parameters), None) => (parameters.clone(), SchemaDialect::Gemini),
+        (None, Some(schema)) => {
+            if !schema.is_object() || schema.get("type").is_some_and(|kind| kind != "object") {
+                return Err(bad("parametersJsonSchema must describe an object"));
+            }
+            (schema.clone(), SchemaDialect::Json)
+        }
+        (None, None) => return Ok(json!({"type":"object","properties":{}})),
+    };
+    normalize_schema(&mut schema, dialect)?;
+    Ok(schema)
+}
+
+fn valid_schema_type(name: &str) -> bool {
+    matches!(
+        name,
+        "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
+    )
+}
+
+// FunctionDeclaration.parameters uses Gemini type enums and nullable.
+// parametersJsonSchema already carries JSON Schema, including type unions.
+fn normalize_schema(schema: &mut Value, dialect: SchemaDialect) -> Result<(), GatewayError> {
+    if dialect == SchemaDialect::Json && schema.is_boolean() {
+        return Ok(());
+    }
     if !schema.is_object() {
         return Err(bad("function parameters must be a schema object"));
     }
     if let Some(kind) = schema.get_mut("type") {
-        let name = kind
-            .as_str()
-            .ok_or_else(|| bad("schema type must be a string"))?
-            .to_ascii_lowercase();
-        if !matches!(
-            name.as_str(),
-            "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
-        ) {
-            return Err(bad("unsupported schema type"));
+        match kind {
+            Value::String(name) => {
+                if dialect == SchemaDialect::Gemini {
+                    name.make_ascii_lowercase();
+                }
+                if !valid_schema_type(name) {
+                    return Err(bad("unsupported schema type"));
+                }
+            }
+            Value::Array(types) if dialect == SchemaDialect::Json && !types.is_empty() => {
+                let mut seen = HashSet::new();
+                for value in types.iter() {
+                    let name = value
+                        .as_str()
+                        .ok_or_else(|| bad("invalid JSON Schema type"))?;
+                    if !valid_schema_type(name) || !seen.insert(name) {
+                        return Err(bad("invalid or duplicate JSON Schema type"));
+                    }
+                }
+            }
+            _ => return Err(bad("invalid schema type")),
         }
-        *kind = json!(name);
     }
-    if let Some(nullable) = schema.as_object_mut().and_then(|o| o.remove("nullable")) {
+    if dialect == SchemaDialect::Gemini
+        && let Some(nullable) = schema.as_object_mut().and_then(|o| o.remove("nullable"))
+    {
         if !nullable.is_boolean() {
             return Err(bad("schema nullable must be boolean"));
         }
@@ -496,11 +537,11 @@ fn normalize_schema(schema: &mut Value) -> Result<(), GatewayError> {
             .ok_or_else(|| bad("schema properties must be an object"))?
             .values_mut()
         {
-            normalize_schema(value)?;
+            normalize_schema(value, dialect)?;
         }
     }
     if let Some(items) = schema.get_mut("items") {
-        normalize_schema(items)?;
+        normalize_schema(items, dialect)?;
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(branches) = schema.get_mut(key) {
@@ -508,7 +549,7 @@ fn normalize_schema(schema: &mut Value) -> Result<(), GatewayError> {
                 .as_array_mut()
                 .ok_or_else(|| bad("schema alternatives must be arrays"))?
             {
-                normalize_schema(branch)?;
+                normalize_schema(branch, dialect)?;
             }
         }
     }
