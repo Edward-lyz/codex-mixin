@@ -50,11 +50,15 @@ fn read_document(path: &Path) -> anyhow::Result<Option<Value>> {
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let document: Value =
+    let mut document: Value =
         serde_json::from_slice(&bytes).context("invalid official OAuth credentials JSON")?;
-    if document.get("tokens").is_none_or(Value::is_null) {
+    let Some(tokens) = document
+        .get_mut("tokens")
+        .filter(|tokens| !tokens.is_null())
+    else {
         return Ok(None);
-    }
+    };
+    super::oauth::normalize_openai_workspace(tokens)?;
     Ok(Some(document))
 }
 
@@ -264,12 +268,6 @@ fn document_account(document: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            let tokens = &document["tokens"];
-            ["id_token", "access_token"]
-                .into_iter()
-                .find_map(|key| token_account(&tokens[key]))
-        })
 }
 
 fn token_account(token: &Value) -> Option<String> {
@@ -472,6 +470,8 @@ async fn refresh_owned(
         if let Some(account) = expected {
             document["tokens"]["account_id"] = json!(account);
         }
+        // Refresh may only replace the bearer, leaving the previous ID token.
+        super::oauth::normalize_openai_workspace(&mut document["tokens"])?;
         document["last_refresh"] = json!(chrono::Utc::now().to_rfc3339());
         tokio::task::spawn_blocking(move || {
             let _lock = lock;

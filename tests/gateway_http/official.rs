@@ -727,6 +727,77 @@ async fn official_route_never_sends_context_bookkeeping_fields() {
 }
 
 #[tokio::test]
+async fn official_workspace_conflict_blocks_dispatch_until_the_right_login_returns() {
+    let (upstream_url, custom) = spawn_mock_upstream(MockMode::Text).await;
+    let (official_url, requests, authorization, accounts, _, _) =
+        spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("auth.json");
+    let token = |workspace: &str| {
+        let claims = json!({
+            "exp": 4_102_444_800i64,
+            "https://api.openai.com/auth": { "chatgpt_account_id": workspace }
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("fixture.{payload}.sig")
+    };
+    let wrong = token("other-workspace");
+    let right = token("account-1");
+    let mut login = json!({"tokens": {
+        "account_id": "account-1",
+        "id_token": right,
+        "access_token": wrong,
+    }});
+    let original = login.to_string();
+    std::fs::write(&path, &original).unwrap();
+    let mut config = test_config(upstream_url);
+    config.official_responses_url = format!("{official_url}/v1/responses");
+    config.codex_auth_path = path.clone();
+    super::configure_default_official_fixture(&mut config, path.clone());
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let mut request = responses_request();
+    request["model"] = json!("official:gpt-5.5");
+    let send = || {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+    };
+    let rejected = send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let error = rejected.text().await.unwrap();
+    for private in [
+        wrong.as_str(),
+        right.as_str(),
+        "other-workspace",
+        "account-1",
+    ] {
+        assert!(!error.contains(private));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(authorization.lock().unwrap().is_empty());
+    assert!(custom.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // Keep the same gateway and binding. A corrected login can immediately
+    // serve the original model without adopting the other workspace.
+    login["tokens"]["access_token"] = json!(right);
+    let corrected = login.to_string();
+    std::fs::write(&path, &corrected).unwrap();
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(accounts.lock().unwrap()[0].as_deref(), Some("account-1"));
+    assert_eq!(
+        authorization.lock().unwrap()[0],
+        Some(format!("Bearer {right}"))
+    );
+    assert!(custom.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), corrected);
+}
+
+#[tokio::test]
 async fn inbound_codex_auth_tracks_token_rotation_and_bare_model_requires_primary() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::Text).await;
     let (official_url, _, auth_headers, account_headers, _, _) =

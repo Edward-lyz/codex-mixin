@@ -477,3 +477,74 @@ fn codex_signout_detaches_primary_while_preserving_independent_account() {
     assert_eq!(rows[0]["codex_primary_account"], false);
     assert_eq!(rows[0]["readiness"], "healthy");
 }
+
+#[test]
+fn named_login_with_conflicting_workspace_claims_does_not_borrow_the_active_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_codex_auth(root, "team-fixture", None, "token");
+    let owned = seed_gpt_pro_account(root, "personal-fixture");
+    let config = codex_mixin::config::StoredGatewayConfig {
+        providers: vec![owned],
+        ..Default::default()
+    };
+    let saved = serde_json::to_vec(&config).unwrap();
+    std::fs::write(root.join("mixin/config.json"), &saved).unwrap();
+    let path = root.join("mixin/oauth/accounts/gpt-pro.json");
+    let workspace = |id: &str, user: &str| {
+        fake_jwt(json!({
+            "exp": 4_102_444_800i64,
+            "https://api.openai.com/auth": { "chatgpt_account_id": id, "chatgpt_user_id": user }
+        }))
+    };
+    let personal = workspace("personal-fixture", "first-user");
+    let team = workspace("team-fixture", "first-user");
+    // With no explicit ID, the ID token still binds the original workspace.
+    let mixed = json!({"tokens":{"id_token":personal,"access_token":team}}).to_string();
+    std::fs::write(&path, &mixed).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    assert_eq!(find_provider(&list, "official")["binding_state"], "ready");
+    let row = find_provider(&list, "gpt-pro");
+    assert_eq!(row["codex_primary_account"], false);
+    assert_eq!(row["binding_state"], "unreadable");
+    assert_eq!(row["readiness"], "degraded");
+    assert_eq!(row["api_key_configured"], false);
+    assert!(!list.to_string().contains(&personal));
+    assert!(!list.to_string().contains(&team));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
+
+    // A shared workspace does not make two users' tokens interchangeable.
+    let different_user = json!({"tokens":{
+        "account_id":"personal-fixture", "id_token":personal,
+        "access_token":workspace("personal-fixture", "second-user")
+    }})
+    .to_string();
+    std::fs::write(&path, &different_user).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    assert_eq!(
+        find_provider(&list, "gpt-pro")["binding_state"],
+        "unreadable"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), different_user);
+
+    // A valid explicit workspace can have an old ID token after a switch.
+    // The actual access token must agree with the selected workspace.
+    let current = json!({"tokens":{
+        "account_id":"personal-fixture", "id_token":team, "access_token":personal
+    }})
+    .to_string();
+    std::fs::write(&path, &current).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    assert_eq!(find_provider(&list, "gpt-pro")["binding_state"], "ready");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+
+    let restored = json!({"tokens":{"access_token":personal}}).to_string();
+    std::fs::write(&path, &restored).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    assert_eq!(find_provider(&list, "gpt-pro")["binding_state"], "ready");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), restored);
+    assert_eq!(
+        std::fs::read(root.join("mixin/config.json")).unwrap(),
+        saved
+    );
+}
