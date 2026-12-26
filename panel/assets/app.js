@@ -1487,50 +1487,66 @@ function finiteAmount(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+// Keep rounded readings distinct from zero, full and over-limit quotas.
+function quotaPercent(value, step) {
+  if (value > 0 && value < step) return `<${step}`;
+  if (value > 100 - step && value < 100) return `>${100 - step}`;
+  if (value > 100 && value < 100 + step) return ">100";
+  return amountFormat.format(step === 1 ? Math.round(value) : value);
+}
+
+function quotaAmount(value) {
+  return value > 0 && value < 0.01 ? "<0.01" : amountFormat.format(value);
+}
+
 // Wallet balances and monthly spending caps are independent CLI amounts.
 function quotaEntry(row) {
   const percent = row.unit === "percent";
   const monthly = Object.hasOwn(row, "monthly_usage");
   const wallet = monthly || row.kind === "balance" || row.quota_id === "balance";
-  const used = finiteAmount(monthly ? row.monthly_usage : row.used ?? row.value);
+  const used = finiteAmount(row.monthly_usage ?? row.used ?? row.value);
   const limit = finiteAmount(row.limit ?? (percent ? 100 : null));
-  const balance = finiteAmount(row.balance ?? (wallet ? row.remaining : null));
-  const remaining = wallet ? null : finiteAmount(row.remaining);
+  const reportedRemaining = finiteAmount(row.remaining);
+  const balance = finiteAmount(row.balance) ?? (wallet ? reportedRemaining : null);
+  // The CLI also copies a plugin balance into a missing remaining field.
+  const remaining = reportedRemaining === balance ? null : reportedRemaining;
   const percentLeft = remaining ?? (used !== null && limit ? Math.max(limit - used, 0) : null);
   let ratio = null;
   if (limit && !row.error) {
     if (used !== null) ratio = used / limit;
     else if (remaining !== null) ratio = (limit - remaining) / limit;
   }
-  const id = monthly ? "monthly_usage" : row.quota_id || "quota";
+  const id = monthly && (used !== null || limit !== null) ? "monthly_usage" : row.quota_id || "quota";
   const label = QUOTA_LABELS[id] || row.label || row.display_name || id;
   const currency = percent ? "" : str(row.currency ?? row.unit, "");
   let value = t("额度未知");
   if (row.error) value = t("查询失败");
-  else if (percent && percentLeft !== null) value = t("剩余 {0}%", amountFormat.format(percentLeft));
-  else if (balance !== null) value = t("余额 {0} {1}", amountFormat.format(balance), currency).trim();
-  else if (used !== null && limit) value = `${amountFormat.format(used)} / ${amountFormat.format(limit)} ${currency}`.trim();
-  else if (remaining !== null) value = t("余额 {0} {1}", amountFormat.format(remaining), currency).trim();
-  else if (used !== null) value = t("已用 {0} {1}", amountFormat.format(used), currency).trim();
+  else if (percent && percentLeft !== null) value = t("剩余 {0}%", quotaPercent(percentLeft, 0.01));
+  else if (balance !== null) value = t("余额 {0} {1}", quotaAmount(balance), currency).trim();
+  else if (used !== null && limit) value = `${quotaAmount(used)} / ${quotaAmount(limit)} ${currency}`.trim();
+  else if (remaining !== null) value = t("余额 {0} {1}", quotaAmount(remaining), currency).trim();
+  else if (used !== null) value = t("已用 {0} {1}", quotaAmount(used), currency).trim();
   const detail = [];
   if (monthly && balance !== null) {
-    if (used !== null) detail.push(t("本月已用 {0} {1}", amountFormat.format(used), currency).trim());
-    if (limit !== null) detail.push(t("月上限 {0} {1}", amountFormat.format(limit), currency).trim());
+    if (used !== null) detail.push(t("本月已用 {0} {1}", quotaAmount(used), currency).trim());
+    if (limit !== null) detail.push(t("月上限 {0} {1}", quotaAmount(limit), currency).trim());
   } else if (balance !== null && used !== null && !percent) {
-    const amount = limit ? `${amountFormat.format(used)} / ${amountFormat.format(limit)}` : amountFormat.format(used);
+    const amount = limit ? `${quotaAmount(used)} / ${quotaAmount(limit)}` : quotaAmount(used);
     detail.push(t("已用 {0} {1}", amount, currency).trim());
   }
-  if (!percent && remaining !== null && limit && used !== null) detail.push(t("剩余 {0} {1}", amountFormat.format(remaining), currency).trim());
+  if (!percent && remaining !== null && (balance !== null || (limit && used !== null))) {
+    detail.push(t("剩余 {0} {1}", quotaAmount(remaining), currency).trim());
+  }
   if (row.credits === true) detail.push(t("额度用完后继续使用积分"));
   if (row.free === true) detail.push(t("免费额度"));
-  if (finiteAmount(row.outlasts) !== null && row.outlasts > 0) detail.push(t("重置后保留 {0} {1}", amountFormat.format(row.outlasts), currency).trim());
+  if (finiteAmount(row.outlasts) !== null && row.outlasts > 0) detail.push(t("重置后保留 {0} {1}", quotaAmount(row.outlasts), currency).trim());
   if (row.sessions && finiteAmount(row.sessions.used) !== null && finiteAmount(row.sessions.limit) !== null) {
-    detail.push(t("会话 {0} / {1}", amountFormat.format(row.sessions.used), amountFormat.format(row.sessions.limit)));
+    detail.push(t("会话 {0} / {1}", quotaAmount(row.sessions.used), quotaAmount(row.sessions.limit)));
   }
   const reset = row.reset_at ? new Date(row.reset_at) : null;
   const expires = row.runs_out_at ? new Date(row.runs_out_at) : null;
   if (expires && !Number.isNaN(expires.getTime()) && finiteAmount(row.runs_out) !== null) {
-    detail.push(t("{0} {1} 于 {2} 到期", amountFormat.format(row.runs_out), currency,
+    detail.push(t("{0} {1} 于 {2} 到期", quotaAmount(row.runs_out), currency,
       expires.toLocaleString(document.documentElement.lang || undefined)));
   }
   return {
@@ -1561,9 +1577,7 @@ function svgNode(tag, attrs) {
 }
 
 function percentText(ratio) {
-  if (ratio > 0 && ratio < 0.01) return "<1%";
-  if (ratio > 0.99 && ratio < 1) return ">99%";
-  return `${Math.round(ratio * 100)}%`;
+  return `${quotaPercent(ratio * 100, 1)}%`;
 }
 
 function quotaRings(shown, animate) {
