@@ -188,18 +188,25 @@ impl ContextEngine {
         base: &str,
         instructions: Option<&str>,
         items: &[Value],
+        previous_response_id: Option<&str>,
     ) -> Result<String> {
         let Some(instructions) = instructions.filter(|text| !text.is_empty()) else {
             return Ok(base.to_owned());
         };
-        // A chained request carries no item array; it continues the session by
-        // definition, so it can neither fork nor re-anchor. A checkpoint item
-        // is the same promise: the token is bound to this session, and the
-        // items it expands to cannot be compared against the archive here.
+        // Checkpoints are authenticated and expanded after session selection.
         if items.is_empty() || items.iter().any(checkpoint::is_checkpoint_item) {
             return Ok(base.to_owned());
         }
         let persona = persona_fingerprint(instructions);
+        // A chained array can contain only the new turn. Comparing that delta
+        // with the opening would invent a fork after restart or an instruction
+        // change. Only reuse an owner within this client and thread.
+        if let Some(previous) = previous_response_id
+            && let Some(owner) = self.lock()?.response_owner(previous)?
+            && (owner == base || owner == forked_session(base, &persona))
+        {
+            return Ok(owner);
+        }
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
         let continues = history_len > 0 && divergence == history_len;
