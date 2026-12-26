@@ -1,9 +1,9 @@
 mod common;
 
-use axum::{Json, Router, routing::get};
+use axum::{Router, http::header, routing::get};
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
 use codex_mixin::provider::{ProviderModel, ProviderModelSource, ProviderPreset};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[test]
 fn interface_exposes_provider_catalog() {
@@ -49,15 +49,22 @@ async fn discovery_keeps_relay_token_limits_in_the_client_catalog() {
     let app = Router::new().route(
         "/v1/models",
         get(|| async {
-            Json(json!({"data":[
+            // Preserve the relay's exact numeric lexemes, including exponents
+            // and a fraction that would round to an integer in f64.
+            ([(header::CONTENT_TYPE, "application/json")], r#"{"data":[
                 {"id":"heron","max_input_tokens":600000,"max_output_tokens":65536,"supports_image":false},
                 {"id":"swift","context_window":0,"context_length":65536,"max_input_tokens":32000,
                  "max_output_tokens":1.5,"max_tokens":0,"max_completion_tokens":2048},
-                {"id":"finch","context_window":128000,"context_length":64000,"max_input_tokens":32000,
+                {"id":"finch","context_window":null,"context_window":128000,"context_length":64000,"max_input_tokens":32000,
                  "max_output_tokens":8192,"max_tokens":4096},
-                {"id":"rook","context_length":"unknown","max_input_tokens":-1,
-                 "max_output_tokens":-1,"max_output_length":4096}
-            ]}))
+                {"id":"rook","context_length":"64000","max_input_tokens":18446744073709551615,
+                 "max_output_tokens":-1,"max_output_length":4096},
+                {"id":"hawk","context_window":18446744073709551615,"context_length":6e5,
+                 "max_output_tokens":9223372036854775808,"max_tokens":65536.0},
+                {"id":"tern","context_window":8.0000000000000001,"max_input_tokens":600000.0,
+                 "max_output_tokens":1e99,"max_completion_tokens":81920e-1},
+                {"id":"kite","context_window":9223372036854775807}
+            ]}"#)
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -128,14 +135,34 @@ async fn discovery_keeps_relay_token_limits_in_the_client_catalog() {
     assert!(model("rook-relay").get("context_window").is_none());
     assert!(model("rook-relay").get("max_output_tokens").is_none());
     assert!(model("rook-relay").get("supports_image").is_none());
+    assert_eq!(model("hawk-relay")["context_window"], 600000);
+    assert_eq!(model("hawk-relay")["max_output_tokens"], 65536);
+    assert_eq!(model("tern-relay")["context_window"], 600000);
+    assert_eq!(model("tern-relay")["max_output_tokens"], 8192);
+    assert_eq!(model("kite-relay")["context_window"], i64::MAX);
 
-    let catalog: Value = serde_json::from_slice(&run(&["catalog"]).await).unwrap();
-    let heron = catalog["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|model| model["slug"] == "heron-relay")
-        .unwrap();
-    assert_eq!(heron["context_window"], 600000);
-    assert_eq!(heron["max_context_window"], 600000);
+    // One oversized window would prevent Codex from reading the entire list.
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        models: Vec<CodexModel>,
+    }
+    #[derive(serde::Deserialize)]
+    struct CodexModel {
+        slug: String,
+        context_window: Option<i64>,
+        max_context_window: Option<i64>,
+    }
+    let catalog: Catalog = serde_json::from_slice(&run(&["catalog"]).await).unwrap();
+    assert_eq!(catalog.models.len(), models.len());
+    for (slug, window) in [
+        ("heron-relay", 600000),
+        ("heron-other", 32000),
+        ("hawk-relay", 600000),
+        ("tern-relay", 600000),
+        ("kite-relay", i64::MAX),
+    ] {
+        let entry = catalog.models.iter().find(|m| m.slug == slug).unwrap();
+        assert_eq!(entry.context_window, Some(window), "{slug}");
+        assert_eq!(entry.max_context_window, Some(window), "{slug}");
+    }
 }
