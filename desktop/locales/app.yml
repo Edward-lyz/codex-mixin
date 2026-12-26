@@ -1062,8 +1062,8 @@ agents.codex_disconnect:
   en: "Reset and Disconnect"
   zh-CN: "重置并断开"
 agents.codex_disconnect_detail:
-  en: "Back up any settings you want to keep. Mixin resets config.toml to the official OpenAI provider, clears all other settings in that file and removes its key and model catalog. Local history is reassigned to the OpenAI provider. Restart Codex afterwards."
-  zh-CN: "请先备份要保留的设置。断开会将 config.toml 重置为官方 OpenAI 服务商，清除文件中的其他设置，移除 Mixin 密钥和模型目录，并将本地会话历史归到 OpenAI 服务商。断开后请重启 Codex。"
+  en: "Back up any settings you want to keep. Mixin resets config.toml to the official OpenAI provider, clears all other settings in that file, removes its key and model catalog, and tries to reassign local history to OpenAI. Restart Codex and sign in to OpenAI again if prompted."
+  zh-CN: "请先备份要保留的设置。断开会将 config.toml 重置为官方 OpenAI 服务商，清除文件中的其他设置，移除 Mixin 密钥和模型目录，并尝试将本地历史归回 OpenAI。断开后请重启 Codex。如有提示，请重新登录 OpenAI。"
 agents.disconnect_label:
   en: "Disconnect agent"
   zh-CN: "断开 Agent"
