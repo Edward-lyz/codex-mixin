@@ -361,12 +361,29 @@ fn named_openai_login_distinguishes_missing_expired_and_renewable_credentials() 
         "credential_missing"
     );
 
+    // Inside the proactive renewal window, a login without a refresh token
+    // must remain usable until the bearer actually expires.
+    login["tokens"]["access_token"] = json!(fake_jwt(json!({
+        "exp": chrono::Utc::now().timestamp() + 120
+    })));
+    let live = login.to_string();
+    std::fs::write(&path, &live).unwrap();
+    let list = query(root, &["providers", "list", "--json"]);
+    let named = find_provider(&list, "gpt-pro");
+    assert_eq!(named["binding_state"], "ready");
+    assert_eq!(named["readiness"], "healthy");
+    assert_eq!(named["readiness_issues"], json!([]));
+    assert_eq!(named["api_key_configured"], true);
+    assert!(!run_cli_ok(root, &["providers", "list"]).contains("reauthorize gpt-pro"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), live);
+
     login["tokens"]["access_token"] = json!(fake_jwt(json!({"exp": 1})));
     std::fs::write(&path, login.to_string()).unwrap();
     let list = query(root, &["providers", "list", "--json"]);
     assert_eq!(find_provider(&list, "official")["binding_state"], "ready");
     let named = find_provider(&list, "gpt-pro");
     assert_eq!(named["binding_state"], "access_token_expired");
+    assert_eq!(named["readiness_issues"], json!(["access_token_expired"]));
     assert_eq!(named["api_key_configured"], false);
     assert_eq!(named["readiness"], "degraded");
     assert!(

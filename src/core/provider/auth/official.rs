@@ -19,6 +19,7 @@ pub(crate) struct CachedOfficialAuth {
     path: PathBuf,
     modified: (SystemTime, u64),
     expires: Instant,
+    access_expires_at: Option<i64>,
     authorization: HeaderValue,
     account: Option<HeaderValue>,
 }
@@ -94,7 +95,7 @@ pub(in super::super) fn binding_login_at(path: &Path) -> anyhow::Result<Option<B
     }
     Ok(Some(BindingLogin {
         account_id: document_account(&document),
-        expired: expires_within(&document, 0),
+        expired: expires_within(access_expiry(&document), 0),
         has_refresh_token: refresh_token(&document).is_some(),
     }))
 }
@@ -316,6 +317,7 @@ async fn headers_checked(
             cached.path == path
                 && cached.modified == file_modified
                 && cached.expires > Instant::now()
+                && !expires_within(cached.access_expires_at, 0)
         })
     {
         ensure_expected_account(
@@ -331,12 +333,14 @@ async fn headers_checked(
         .await?
         .context("OpenAI OAuth login is missing; run providers reauthorize <provider-id>")?;
     ensure_expected_account(document_account(&document).as_deref(), expectation)?;
-    if path == crate::platform::oauth::codex_auth_path() {
-        ensure!(
-            !expires_within(&document, 0),
-            "local Codex OAuth access token expired; refresh the official session or run providers reauthorize official"
-        );
-    } else if expires_within(&document, REFRESH_WINDOW_SECONDS) {
+    // The renewal window must not shorten the lifetime of an access-only
+    // login. External Codex credentials stay read-only even if renewable.
+    let mut access_expires_at = access_expiry(&document);
+    let external = path == crate::platform::oauth::codex_auth_path();
+    if !external
+        && refresh_token(&document).is_some()
+        && expires_within(access_expires_at, REFRESH_WINDOW_SECONDS)
+    {
         document = refresh_owned(
             document,
             &path,
@@ -345,12 +349,24 @@ async fn headers_checked(
         )
         .await?;
         ensure_expected_account(document_account(&document).as_deref(), expectation)?;
+        access_expires_at = access_expiry(&document);
+    }
+    if expires_within(access_expires_at, 0) {
+        if external {
+            anyhow::bail!(
+                "Local Codex OAuth access token expired. Sign back into this account in Codex or run `codex-mixin --no-tui providers list` for its reauthorization command."
+            );
+        }
+        anyhow::bail!(
+            "OpenAI OAuth access token expired. Run `codex-mixin --no-tui providers list` for the command to reauthorize this account."
+        );
     }
     let (authorization, account) = auth_pair(&document)?;
     *cache = modified.map(|file_modified| CachedOfficialAuth {
         path,
         modified: file_modified,
         expires: Instant::now() + OFFICIAL_AUTH_CACHE_TTL,
+        access_expires_at,
         authorization: authorization.clone(),
         account: account.clone(),
     });
@@ -377,11 +393,14 @@ pub(crate) async fn headers_for_account(
     .map(|(headers, _)| headers)
 }
 
-fn expires_within(document: &Value, seconds: i64) -> bool {
+fn access_expiry(document: &Value) -> Option<i64> {
     access_token(document)
         .and_then(super::oauth::decode_jwt_payload)
         .and_then(|claims| claims["exp"].as_i64())
-        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + seconds)
+}
+
+fn expires_within(expiry: Option<i64>, seconds: i64) -> bool {
+    expiry.is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + seconds)
 }
 
 #[derive(Clone, Copy)]

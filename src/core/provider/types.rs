@@ -807,6 +807,12 @@ impl ProviderDefinition {
     }
 
     pub fn readiness(&self) -> ProviderReadiness {
+        self.readiness_with_binding().0
+    }
+
+    /// Give provider lists the exact login observation used for readiness.
+    /// A second lookup could see a different account after a concurrent switch.
+    pub fn readiness_with_binding(&self) -> (ProviderReadiness, Option<OAuthBindingState>) {
         let available_models = self
             .cached_models
             .iter()
@@ -821,11 +827,10 @@ impl ProviderDefinition {
             .len()
             .saturating_sub(unavailable_selected_model_count);
         let mut issues = Vec::new();
+        let binding = self.oauth_binding_state();
         if !self.has_configured_credentials() {
             issues.push("credentials_missing".to_owned());
-        } else if let Some(super::OAuthBindingState::ReauthRequired(issue)) =
-            self.oauth_binding_state()
-        {
+        } else if let Some(OAuthBindingState::ReauthRequired(issue)) = &binding {
             issues.push(issue.as_str().to_owned());
         }
         if routable_model_count == 0 {
@@ -844,7 +849,7 @@ impl ProviderDefinition {
         } else {
             ProviderReadinessStatus::Degraded
         };
-        ProviderReadiness {
+        let readiness = ProviderReadiness {
             status,
             routable_model_count,
             selected_model_count: selected_models.len(),
@@ -853,7 +858,8 @@ impl ProviderDefinition {
             models_refreshed_at_ms: self.models_refreshed_at_ms,
             last_model_refresh_error: self.models_refresh_error.clone(),
             issues,
-        }
+        };
+        (readiness, binding)
     }
 }
 

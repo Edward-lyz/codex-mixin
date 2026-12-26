@@ -664,6 +664,65 @@ async fn routes_official_gpt_and_custom_gpt_aliases_separately() {
     );
 }
 
+#[tokio::test]
+async fn owned_access_only_login_can_send_until_expiry_without_renewing() {
+    let (upstream_url, custom) = spawn_mock_upstream(MockMode::Text).await;
+    let (official_url, requests, authorization, accounts, _, _) =
+        spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("owned.json");
+    let token = |exp: i64| {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({"exp": exp}).to_string());
+        format!("fixture.{payload}.sig")
+    };
+    let live = token(chrono::Utc::now().timestamp() + 120);
+    let mut login = json!({"tokens":{"account_id":"account-1", "access_token":live}});
+    let original = login.to_string();
+    std::fs::write(&path, &original).unwrap();
+    let mut config = test_config(upstream_url);
+    config.official_responses_url = format!("{official_url}/v1/responses");
+    config.codex_auth_path = home.path().join("external.json");
+    super::configure_default_official_fixture(&mut config, path.clone());
+    config.default_openai_provider.as_mut().unwrap().oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::Account,
+        Some("account-1".to_owned()),
+    ));
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let mut request = responses_request();
+    request["model"] = json!("official:gpt-5.5");
+    let send = || {
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+    };
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        authorization.lock().unwrap()[0],
+        Some(format!("Bearer {live}"))
+    );
+    assert_eq!(accounts.lock().unwrap()[0].as_deref(), Some("account-1"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // Replace the fixture with a shorter, expired token so cache invalidation
+    // is deterministic even on filesystems with coarse timestamps.
+    login["tokens"]["access_token"] = json!(token(1));
+    let expired = login.to_string();
+    std::fs::write(&path, &expired).unwrap();
+    let rejected = send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"]["message"],
+        "internal server error"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(custom.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expired);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handles_one_hundred_parallel_streams() {
     let (upstream_url, _) = spawn_mock_upstream(MockMode::Text).await;

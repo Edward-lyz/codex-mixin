@@ -35,7 +35,11 @@ Login requires a browser able to reach the machine's loopback callback.
 
 Mixin saves independent login credentials privately in its own OAuth directory,
 not in Codex's login file. Owned sessions renew tokens under a bounded
-cross-process credential lock. Imported official sessions remain read-only:
+cross-process credential lock. A Mixin login without a refresh token can use
+its access token until it expires, including the final five minutes. Cached
+request headers expire with the token.
+
+Imported official sessions remain read-only:
 Mixin uses their current access token but does not rotate their refresh token.
 If an imported token expires before the official app renews it, the request
 fails with instructions to refresh the official session or sign in independently
