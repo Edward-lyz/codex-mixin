@@ -811,7 +811,7 @@ function errorCard(error) {
   );
 }
 
-function segmented(options, current, onSelect, label) {
+function segmented(options, current, onSelect, label, { deferSelection = false } = {}) {
   const thumb = h("span", { class: "segmented-thumb", "aria-hidden": "true" });
   const group = h("div", { class: "segmented", role: "group", "aria-label": label }, thumb);
   for (const [value, text] of options) {
@@ -819,9 +819,13 @@ function segmented(options, current, onSelect, label) {
       h("button", {
         type: "button",
         "aria-pressed": String(value === current),
+        "data-action": deferSelection ? "" : null,
+        "data-action-waiting": deferSelection && state.busy ? "" : null,
+        disabled: deferSelection && state.busy,
         text,
         onclick: (event) => {
-          moveThumb(group, event.currentTarget);
+          if (deferSelection && value === current) return;
+          if (!deferSelection) moveThumb(group, event.currentTarget);
           onSelect(value);
         },
       }),
@@ -3571,7 +3575,8 @@ async function checkAgentVersions(button) {
 
 function agentStatus(agent) {
   const integration = agent.integration || {};
-  const mode = ({
+  // A recovery record can carry the last mode even when the files are gone.
+  const mode = agent.id === "codex" && integration.state !== "managed" ? null : ({
     custom_only: t("仅自定义模式"), codex_oauth_proxy: t("官方账号模式"), official_account: t("官方账号模式"),
     native_models: t("厂商原生模型管理"), native_credentials: t("原生凭据存储"),
     native_runtime: t("原生运行时"), native_app: t("原生应用 API"), confirmed_import: t("应用内确认导入"),
@@ -3586,12 +3591,26 @@ function agentStatus(agent) {
     case "pending_removal":
       return { tone: "", text: t("等待原生应用移除"), on: true, hint: integration.detail };
     case "drift":
+      if (agent.id === "codex" && !integration.error) {
+        return { tone: "is-bad", text: t("Codex 配置已更改或缺失，Mixin 保留了恢复记录。"), on: true };
+      }
       return { tone: "is-bad", text: t("配置已改变：") + (integration.error || integration.detail), on: true };
     case "unsupported":
       return { tone: "", text: t("暂不支持"), on: false, locked: true, hint: integration.detail };
     default:
       return { tone: "is-bad", text: t("状态异常：{0}", integration.error || t("未知错误")), on: false };
   }
+}
+
+function agentDisconnectConfirmation(agent) {
+  if (agent.id === "codex") {
+    return [
+      t("断开 Codex 并重置配置？"),
+      t("请先备份要保留的设置。断开会将 config.toml 重置为官方 OpenAI 服务商，清除文件中的其他设置，移除 Mixin 密钥和模型目录，并尝试将本地历史归回 OpenAI。断开后请重启 Codex。如有提示，请重新登录 OpenAI。"),
+      t("断开并重置"),
+    ];
+  }
+  return [t("断开 {0}？", agent.name), agent.integration?.detail || t("将恢复该 Agent 的原始配置。"), t("断开")];
 }
 
 function chooseCodexMode() {
@@ -3638,11 +3657,13 @@ function agentRow(agent, templates) {
       if (!params.mode) return;
     }
     if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
-    else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: [t("断开 {0}？", agent.name), agent.integration?.detail || t("将恢复该 Agent 的原始配置。"), t("断开")] });
+    else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: agentDisconnectConfirmation(agent) });
   });
   const detailParts = [status.text];
   if (cli.error && agent.detected) detailParts.push(t("版本检查失败：{0}", cli.error));
-  const codexOverrides = agent.id === "codex" ? codexOverridesSubpanel(status.on) : null;
+  const codexConnected = agent.id === "codex" && agent.integration?.state === "managed";
+  const codexMode = codexConnected && (agent.integration.mode === "codex_oauth_proxy" ? "official_account" : agent.integration.mode);
+  const codexOverrides = agent.id === "codex" ? codexOverridesSubpanel(codexConnected) : null;
   const mainLine = h(
     "div",
     { class: "agent-row-main" },
@@ -3653,10 +3674,10 @@ function agentRow(agent, templates) {
       h("div", { class: "agent-title" }, h("span", { class: "agent-name", text: agent.name }), versions ? h("span", { class: "agent-version mono", text: versions }) : null),
       status.locked ? null : h("div", { class: "agent-status", title: detailParts.join(" · ") }, h("span", { class: `dot ${status.tone}`, "aria-hidden": "true" }), h("span", { class: "agent-status-text", text: status.text })),
     ),
-    agent.id === "codex" && status.on
-      ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], agent.integration.mode === "custom_only" ? "custom_only" : "official_account", async (mode) => {
+    ["custom_only", "official_account"].includes(codexMode)
+      ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], codexMode, async (mode) => {
           await runAction(null, "agent_connect", { id: "codex", mode }, { ok: t("Codex 接入模式已切换") });
-        }, t("Codex 接入模式"))
+        }, t("Codex 接入模式"), { deferSelection: true })
       : null,
     cli.update && cli.latest
       ? actionButton(t("更新到 {0}", cli.latest), "agent_upgrade", { id: agent.id }, { ok: t("{0} 已更新", agent.name) }, "btn-sm")

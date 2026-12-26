@@ -225,6 +225,24 @@ async fn install_needs_only_config() {
         let installed_config = fs::read(&config).unwrap();
         if recovery == "missing-config" {
             fs::remove_file(&config).unwrap();
+            // The panel reads this status before offering a reset. A saved
+            // recovery mode alone must not make the integration look active.
+            let listed = common::tokio_cli(root)
+                .args(["--no-tui", "--json-errors", "agent", "list", "--json"])
+                .env("CODEX_CLI_PATH", &unavailable_cli)
+                .output()
+                .await
+                .unwrap();
+            assert!(listed.status.success(), "{mode}: agent list failed");
+            let report: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+            let codex = report["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == "codex")
+                .unwrap();
+            assert_eq!(codex["integration"]["state"], "drift", "{mode}");
+            assert!(!config.exists(), "listing agents recreated the config");
         } else if recovery == "missing-home" {
             fs::remove_dir_all(&home).unwrap();
         } else if recovery == "auth-conflict" {
