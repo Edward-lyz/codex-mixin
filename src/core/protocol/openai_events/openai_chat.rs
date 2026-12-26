@@ -170,7 +170,9 @@ where
                             return;
                         }
                     }
-                    Some(reason @ ("length" | "content_filter")) => {
+                    // MiMo relays spell the filter stop with a hyphen. Zhipu
+                    // uses "sensitive". Neither permits finalizing tools at [DONE].
+                    Some(reason @ ("length" | "content_filter" | "content-filter" | "sensitive")) => {
                         // include_usage may send counters in a final choices:[]
                         // frame. The transport's request deadline still bounds
                         // this read. Never admit more content after the finish.
