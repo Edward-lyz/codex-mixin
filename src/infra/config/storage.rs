@@ -11,7 +11,7 @@ use base64::Engine;
 use fs2::FileExt;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 const CONFIG_ENCRYPTION: &str = "aes-256-gcm";
@@ -406,18 +406,20 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
     } else {
         path.with_added_extension(format!("v{CONFIG_VERSION}-migration.backup"))
     };
-    // A previous attempt may have published the name but failed to sync it.
-    let sync_snapshot = || {
-        crate::platform::sync_published_file(&snapshot_path).with_context(|| {
+    let sync_snapshot = |reused: Option<&fs::File>| {
+        crate::platform::sync_published_file(&snapshot_path, reused).with_context(|| {
             format!(
                 "sync published migration snapshot {}",
                 snapshot_path.display()
             )
         })
     };
+    let reuse_snapshot = || {
+        let verified = verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
+        sync_snapshot(Some(&verified))
+    };
     if snapshot_path.try_exists()? || snapshot_path.is_symlink() {
-        verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
-        return sync_snapshot();
+        return reuse_snapshot();
     }
     let content = if encrypted {
         raw
@@ -440,30 +442,28 @@ fn write_migration_snapshot_if_needed(path: &std::path::Path) -> anyhow::Result<
         .context("sync migration snapshot")?;
     // `persist_noclobber` never replaces a snapshot that already exists.
     match temporary.persist_noclobber(&snapshot_path) {
-        Ok(_) => {}
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_migration_snapshot(&snapshot_path, path, &plaintext)?;
-        }
-        Err(error) => {
-            return Err(error.error)
-                .with_context(|| format!("create migration snapshot {}", snapshot_path.display()));
-        }
+        Ok(_) => sync_snapshot(None),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => reuse_snapshot(),
+        Err(error) => Err(error.error)
+            .with_context(|| format!("create migration snapshot {}", snapshot_path.display())),
     }
-    sync_snapshot()
 }
 
-/// Refuse to treat an unrelated file as the migration snapshot.
+/// Keep the verified file open so the sync targets the same contents.
 fn verify_migration_snapshot(
     snapshot_path: &std::path::Path,
     config_path: &std::path::Path,
     expected_plaintext: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<fs::File> {
     anyhow::ensure!(
         fs::symlink_metadata(snapshot_path)?.is_file(),
         "migration snapshot {} must be a regular file; move it aside before upgrading",
         snapshot_path.display()
     );
-    let raw = fs::read(snapshot_path)
+    let mut file = fs::File::open(snapshot_path)
+        .with_context(|| format!("open migration snapshot {}", snapshot_path.display()))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
         .with_context(|| format!("read migration snapshot {}", snapshot_path.display()))?;
     let (plaintext, encrypted) = decrypt_config_if_needed(config_path, &raw).map_err(|_| {
         anyhow!(
@@ -484,7 +484,7 @@ fn verify_migration_snapshot(
             snapshot_path.display()
         );
     }
-    Ok(())
+    Ok(file)
 }
 
 pub fn save_stored_config_to_path(

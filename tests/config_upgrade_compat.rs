@@ -271,6 +271,7 @@ fn migration_errors_do_not_print_values_from_the_old_file_or_snapshot() {
         let original = fs::read(&config).unwrap();
         for json_errors in [false, true] {
             let mut cmd = common::cli(root);
+            cmd.env("RUST_LOG", "warn");
             if json_errors {
                 cmd.arg("--json-errors");
             }
@@ -293,7 +294,15 @@ fn migration_errors_do_not_print_values_from_the_old_file_or_snapshot() {
             assert!(fs::read(&config).unwrap() == original);
         }
     };
+    // Legacy retirement can log both a provider and the route referencing it
+    // before the old document fails its final CORS validation.
+    let mut retired = legacy_config(3);
+    retired["providers"][1]["preset_id"] = json!("agy-business");
+    retired["providers"][1]["id"] = json!(marker);
+    retired["failover_routes"][0]["source"] = json!(format!("{marker}/model-a"));
+    retired["cors_allowed_origins"] = json!(["https://example.invalid/path"]);
     for damaged in [
+        retired,
         json!({"provider_preset": marker}),
         json!({"upstream_kind": marker}),
         json!({"encryption": marker, "nonce": "", "ciphertext": ""}),
