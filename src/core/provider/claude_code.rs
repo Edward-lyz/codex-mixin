@@ -2,9 +2,11 @@
 //! call the usage endpoint, so the allowance is the one Anthropic attaches to
 //! each reply the official client receives; the latest values are kept for
 //! `quota`. The model list comes from the signed-in CLI itself.
+use std::io::{BufReader, Read};
 use std::time::Duration;
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::{ProviderModel, ProviderRuntime};
@@ -216,10 +218,81 @@ pub(crate) fn record_limits(provider_id: &str, headers: &Value) -> anyhow::Resul
     if windows.is_empty() {
         return Ok(());
     }
-    let snapshot =
-        json!({"captured_at_ms": chrono::Utc::now().timestamp_millis(), "windows": windows});
-    crate::platform::oauth::save_oauth(&limits_path(provider_id), &serde_json::to_vec(&snapshot)?)
+    let path = limits_path(provider_id);
+    // Parallel replies can report different windows. Serialize the read and
+    // atomic replacement for this provider only, inside the blocking worker.
+    let _lock = crate::platform::oauth::lock_oauth(&path).context("lock Claude Code allowance")?;
+    let now = Utc::now();
+    if windows.len() < WINDOWS.len()
+        && let Err(error) = keep_active_windows(&path, now, &mut windows)
+    {
+        // A damaged older snapshot must not prevent saving new observations.
+        tracing::warn!(%error, "could not retain earlier Claude Code allowance windows");
+    }
+    let snapshot = json!({"captured_at_ms": now.timestamp_millis(), "windows": windows});
+    crate::platform::oauth::save_oauth(&path, &serde_json::to_vec(&snapshot)?)
         .context("save Claude Code allowance")
+}
+
+fn read_allowance(file: std::fs::File) -> anyhow::Result<Value> {
+    // This file contains only two small allowance windows. Bound the read on
+    // the reply path even if an unrelated file occupies the snapshot path.
+    serde_json::from_reader(BufReader::new(file.take(16 * 1024)))
+        .context("read Claude Code allowance")
+}
+
+fn capture_time(snapshot: &Value, window: &Value) -> Option<DateTime<Utc>> {
+    window
+        .get("captured_at_ms")
+        .unwrap_or(&snapshot["captured_at_ms"])
+        .as_i64()
+        .and_then(DateTime::from_timestamp_millis)
+}
+
+fn reset_time(window: &Value) -> Option<DateTime<Utc>> {
+    window["reset"]
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| DateTime::from_timestamp(seconds as i64, 0))
+}
+
+fn keep_active_windows(
+    path: &std::path::Path,
+    now: DateTime<Utc>,
+    windows: &mut serde_json::Map<String, Value>,
+) -> anyhow::Result<()> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let previous = read_allowance(file)?;
+    for (_, key, _) in WINDOWS {
+        if windows.contains_key(key) {
+            continue;
+        }
+        let window = &previous["windows"][key];
+        let Some(reset) = reset_time(window).filter(|reset| *reset > now) else {
+            continue;
+        };
+        let Some(captured) = capture_time(&previous, window).filter(|time| *time <= now) else {
+            continue;
+        };
+        let Some(utilization) = window["utilization"].as_f64().filter(|v| *v >= 0.0) else {
+            continue;
+        };
+        // Older snapshots timestamp the whole reply. Freeze that timestamp
+        // before replacing it with the time of the partial reply.
+        windows.insert(
+            key.to_owned(),
+            json!({
+                "captured_at_ms": captured.timestamp_millis(),
+                "utilization": utilization,
+                "reset": reset.timestamp()
+            }),
+        );
+    }
+    Ok(())
 }
 
 /// Allowance snapshot of one Claude Code account; the default instance keeps
@@ -235,31 +308,31 @@ pub(crate) fn limits_path(provider_id: &str) -> std::path::PathBuf {
 /// Rows in the shape `quota --json` prints for percentage windows.
 pub fn fetch_claude_code_quota(provider_id: &str) -> anyhow::Result<Vec<Value>> {
     let path = limits_path(provider_id);
-    let raw = std::fs::read(&path).map_err(|error| {
+    let file = std::fs::File::open(&path).map_err(|error| {
         anyhow::anyhow!(
             "no Claude allowance recorded yet; it appears after the first request through Mixin ({error})"
         )
     })?;
-    let snapshot: Value = serde_json::from_slice(&raw).context("read Claude Code allowance")?;
-    let captured = snapshot["captured_at_ms"]
-        .as_i64()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .context("Claude Code allowance has no capture time")?;
-    let now = chrono::Utc::now();
+    let snapshot = read_allowance(file)?;
+    let now = Utc::now();
     let mut rows = Vec::new();
     for (_, key, label) in WINDOWS {
         let Some(window) = snapshot["windows"].get(key) else {
             continue;
         };
-        let reset = window["reset"]
-            .as_f64()
-            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds as i64, 0));
+        let Some(captured) = capture_time(&snapshot, window) else {
+            continue;
+        };
+        let Some(utilization) = window["utilization"].as_f64().filter(|v| *v >= 0.0) else {
+            continue;
+        };
+        let reset = reset_time(window);
         // A window that reset after the capture has started over.
         let expired = reset.is_some_and(|reset| reset <= now);
         let used = if expired {
             0.0
         } else {
-            (window["utilization"].as_f64().unwrap_or_default() * 100.0).clamp(0.0, 100.0)
+            (utilization * 100.0).clamp(0.0, 100.0)
         };
         let window_seconds: Option<u64> = match key {
             "five_hour" => Some(5 * 3_600),
@@ -277,7 +350,7 @@ pub fn fetch_claude_code_quota(provider_id: &str) -> anyhow::Result<Vec<Value>> 
     }
     anyhow::ensure!(
         !rows.is_empty(),
-        "Claude Code allowance snapshot has no windows"
+        "Claude Code allowance snapshot has no measured windows with capture times"
     );
     Ok(rows)
 }
