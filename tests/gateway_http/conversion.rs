@@ -29,6 +29,57 @@ async fn maps_fast_service_tier_to_anthropic_request_and_beta() {
 }
 
 #[tokio::test]
+async fn responses_normalizes_images_with_or_without_the_message_type() {
+    let (upstream, requests) = spawn_mock_openai_chat().await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let image = png_data_url(2000, 1000);
+    let mut request = json!({
+        "model":"gpt-5.6-sol-custom","stream":true,
+        "input":[{"role":"user","content":[
+            {"type":"input_text","text":"Read the heading."},
+            {"type":"input_image","image_url":image,"detail":"high"}
+        ]}]
+    });
+    // Exercise the short form first, then replay it with a warm cache.
+    // Both envelopes must send the same normalized bytes.
+    for explicit in [false, true, false] {
+        if explicit {
+            request["input"][0]["type"] = json!("message");
+        } else {
+            request["input"][0].as_object_mut().unwrap().remove("type");
+        }
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+    }
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    let expected = &sent[1]["messages"][0]["content"];
+    assert_eq!(expected[0]["text"], "Read the heading.");
+    let url = expected[1]["image_url"]["url"].as_str().unwrap();
+    assert_eq!(data_url_dimensions(url), (1568, 784));
+    for body in sent.iter() {
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(body["messages"][0].get("content") == Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn responses_parallel_tool_results_keep_media_after_all_results() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::Text).await;
     let config = test_config(upstream_url);
