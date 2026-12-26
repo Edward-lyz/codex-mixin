@@ -135,19 +135,10 @@ pub(crate) fn responses_to_openai_chat(
             service_tier
         });
     }
+    let selected_function = tool_names.selected_function(&body["tool_choice"])?;
     if !tools.is_empty() {
         if let Some(tool_choice) = body.get("tool_choice") {
-            request["tool_choice"] = if tool_choice.get("type").and_then(Value::as_str)
-                == Some("function")
-            {
-                let name = tool_choice
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        GatewayError::BadRequest(
-                            "Responses function tool_choice missing name".to_owned(),
-                        )
-                    })?;
+            request["tool_choice"] = if let Some(name) = selected_function {
                 json!({"type":"function","function":{"name":name}})
             } else {
                 tool_choice.clone()

@@ -123,6 +123,32 @@ impl ToolNameMap {
         self.loaded_tool_dispatcher
     }
 
+    /// Resolve a forced function against this request's declarations. Never
+    /// sanitize a choice in isolation: it could alias a different declaration.
+    pub(crate) fn selected_function(&self, choice: &Value) -> Result<Option<&str>, GatewayError> {
+        if choice["type"] != "function" {
+            return Ok(None);
+        }
+        let namespace = match choice.get("namespace") {
+            None => None,
+            Some(Value::String(name)) if !name.is_empty() => Some(name.as_str()),
+            Some(_) => {
+                return Err(GatewayError::BadRequest(
+                    "invalid function tool_choice namespace".to_owned(),
+                ));
+            }
+        };
+        let name = choice["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .and_then(|name| self.upstream_name_for_codex(namespace, name))
+            .filter(|name| !self.is_custom(name) && self.tool_search_execution(name).is_none())
+            .ok_or_else(|| {
+                GatewayError::BadRequest("tool_choice must name an active function".to_owned())
+            })?;
+        Ok(Some(name))
+    }
+
     /// Upstream name for a codex tool name (and optional namespace) returned
     /// by tool_search, the identity a dispatcher call carries.
     pub fn upstream_name_for_codex(&self, namespace: Option<&str>, name: &str) -> Option<&str> {

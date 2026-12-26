@@ -762,6 +762,7 @@ pub(super) fn upstream_client_tool_name(name: &str, use_mcp_bridge_names: bool) 
 pub(super) fn convert_tool_choice(
     value: Option<&Value>,
     parallel_tool_calls: Option<bool>,
+    selected_function: Option<&str>,
 ) -> Option<Value> {
     let mut choice = match value {
         Some(Value::String(choice)) if choice == "auto" => Some(json!({"type": "auto"})),
@@ -769,7 +770,7 @@ pub(super) fn convert_tool_choice(
             Some(json!({"type": "any"}))
         }
         Some(Value::String(choice)) if choice == "none" => Some(json!({"type": "none"})),
-        _ => None,
+        _ => selected_function.map(|name| json!({"type":"tool", "name":name})),
     };
     if parallel_tool_calls == Some(false)
         && !matches!(
