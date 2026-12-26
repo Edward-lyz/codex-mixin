@@ -8,6 +8,18 @@ use crate::cli::runtime::{daemon_metadata_path, default_log_file_path, load_daem
 pub(super) fn check_gateway_log() -> DoctorCheck {
     // Follow the same choice as `service logs`, including `start --log-file`.
     let path = match load_daemon_metadata() {
+        Ok(Some(daemon)) if daemon.log_file.is_relative() => {
+            // Legacy records have no startup directory. A same-named file in
+            // the current directory could belong to an unrelated application.
+            return DoctorCheck::new(
+                "gateway_log",
+                "Runtime log",
+                DoctorStatus::Warning,
+                "the recorded log path is relative and its startup directory is unknown",
+            )
+            .detail(daemon.log_file.display().to_string())
+            .hint("run codex-mixin service logs from the gateway's startup directory");
+        }
         Ok(Some(daemon)) => daemon.log_file,
         Ok(None) => default_log_file_path(),
         Err(_) => {
