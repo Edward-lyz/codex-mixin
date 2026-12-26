@@ -1511,6 +1511,7 @@ async fn assert_schedule_terminal(gateway: &str, alias: &str, event_name: &str) 
     assert_eq!(terminal.event.as_deref(), Some(event_name));
     let payload: Value = serde_json::from_str(&terminal.data).unwrap();
     assert_eq!(payload["response"]["model"], alias);
+    assert!(!terminal.data.contains("private upstream body"));
 }
 
 #[tokio::test]
@@ -1561,9 +1562,230 @@ async fn fusion_time_rotation_routes_directly_to_the_active_model() {
 }
 
 #[tokio::test]
+async fn schedule_keeps_the_client_model_when_responses_reports_a_snapshot() {
+    let flat = |model| {
+        format!(
+            "mixin-flat-v1-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(model)
+        )
+    };
+    let alias = flat("auto/default");
+    let direct = flat("org/model-custom");
+    let official = flat("auto/official");
+    let cases = [
+        (
+            true,
+            "completed",
+            "panel-a-v2",
+            alias.as_str(),
+            alias.as_str(),
+        ),
+        (false, "completed", "panel-a", &alias, &alias),
+        (true, "failed", "panel-a-v2", &alias, &alias),
+        (false, "failed", "panel-a-v2", &alias, &alias),
+        (true, "incomplete", "panel-a-v2", &alias, &alias),
+        (false, "incomplete", "panel-a-v2", &alias, &alias),
+        (
+            false,
+            "completed",
+            "panel-a-v2",
+            "auto/default",
+            "auto/default",
+        ),
+        (
+            true,
+            "completed",
+            "panel-a-v2",
+            "panel-a-custom",
+            "panel-a-v2",
+        ),
+        (false, "completed", "org/model-v2", &direct, "org/model-v2"),
+        (false, "completed", "gpt-5.6-sol-v2", &official, &official),
+    ];
+    let replies = cases.map(|(named, status, reported, _, _)| (named, status, reported));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let index = {
+                let mut requests = seen.lock().unwrap();
+                requests.push(body["model"].clone());
+                requests.len() - 1
+            };
+            async move {
+                let (named, terminal, reported) = replies[index];
+                let mut wire = String::new();
+                for phase in ["created", "in_progress", terminal] {
+                    let kind = format!("response.{phase}");
+                    if named {
+                        wire.push_str(&format!("event: {kind}\n"));
+                    }
+                    let mut event = json!({"type":kind,"response":{
+                        "id":"resp_1","model":reported,"status":phase,"output":[],
+                        "usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
+                    }});
+                    if terminal == "incomplete" && phase == "in_progress" {
+                        event["response"].as_object_mut().unwrap().remove("model");
+                    }
+                    wire.push_str(&format!("data: {event}\n\n"));
+                }
+                ([(header::CONTENT_TYPE, "text/event-stream")], wire)
+            }
+        }),
+    ))
+    .await;
+    let (mut config, _, _, _home) = mock_official_gateway_config(
+        OfficialWebSocketBehavior::PersistentWithoutTerminalOutput,
+        Duration::from_secs(5),
+    )
+    .await;
+    config.official_responses_url = format!("{upstream}/v1/responses");
+    config.providers[0].base_url = upstream;
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    config.providers[0].cached_models.push(ProviderModel {
+        id: "org/model".to_owned(),
+        ..Default::default()
+    });
+    config.providers[0]
+        .selected_models
+        .push("org/model".to_owned());
+    let mut official_schedule = panel_a_schedule();
+    official_schedule.id = "official".to_owned();
+    for route in &mut official_schedule.time_routes {
+        route.model = "official:gpt-5.6-sol".to_owned();
+    }
+    config.fusion_profiles = vec![panel_a_schedule(), official_schedule];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let send = |id: &str| {
+        let mut request = fusion_request();
+        request["model"] = json!(id);
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+    };
+    for (named, terminal, _, id, expected) in cases {
+        let response = send(id).await.unwrap().error_for_status().unwrap();
+        let mut bytes = response.bytes().await.unwrap().to_vec();
+        let events = drain_events(&mut bytes);
+        assert_eq!(events.len(), 3);
+        for (event, phase) in events.iter().zip(["created", "in_progress", terminal]) {
+            let body: Value = serde_json::from_str(&event.data).unwrap();
+            assert_eq!(body["type"], format!("response.{phase}"));
+            assert_eq!(
+                body["response"]["model"], expected,
+                "{id} named={named}: {body}"
+            );
+            assert_eq!(body["response"]["usage"]["total_tokens"], 5);
+        }
+    }
+    let unknown = send(&flat("auto/missing")).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    let sent = calls.lock().unwrap();
+    assert_eq!(sent.len(), cases.len());
+    assert!(sent[..sent.len() - 2].iter().all(|m| m == "panel-a"));
+    assert_eq!(&sent[sent.len() - 2..], ["org/model", "gpt-5.6-sol"]);
+}
+
+#[tokio::test]
+async fn flat_schedule_ws_distinguishes_upstream_failure_from_cross_profile_replay() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body["model"].clone());
+            async move {
+                if body["input"].as_array().unwrap().last().unwrap()["type"]
+                    == "function_call_output"
+                {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "private failure").into_response();
+                }
+                let event = json!({"type":"response.completed","response":{
+                    "id":"resp_tool","model":"panel-a-v2","status":"completed","output":[{
+                        "type":"function_call","id":"fc_1","call_id":"call_1",
+                        "name":"read_file","arguments":"{}","status":"completed"
+                    }]
+                }});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {event}\n\n"),
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let mut config = test_config(upstream);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    let mut other = panel_a_schedule();
+    other.id = "other".to_owned();
+    config.fusion_profiles = vec![panel_a_schedule(), other];
+    let gateway = spawn_gateway_with_config(config).await;
+    let ws = gateway.replacen("http://", "ws://", 1);
+    let mut request = format!("{ws}/v1/responses").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("auto/default")
+    );
+    let output = json!({"type":"function_call_output","call_id":"call_1","output":"ok"});
+    let first =
+        json!({"type":"response.create","model":alias,"input":[{"role":"user","content":"read"}]});
+    for next in ["auto/other", alias.as_str()] {
+        socket
+            .send(WsMessage::Text(first.to_string().into()))
+            .await
+            .unwrap();
+        let frames = websocket_response_frames(&mut socket).await;
+        let completed: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        assert_eq!(completed["response"]["output"][0]["call_id"], "call_1");
+        let second = json!({"type":"response.create","model":next,
+            "previous_response_id":completed["response"]["id"],"input":[output]});
+        socket
+            .send(WsMessage::Text(second.to_string().into()))
+            .await
+            .unwrap();
+        let frames = websocket_response_frames(&mut socket).await;
+        let failed: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        assert_eq!(failed["type"], "response.failed");
+        if next != alias {
+            assert_eq!(failed["error"]["type"], "invalid_request_error");
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            continue;
+        }
+        assert_eq!(failed["response"]["model"], alias, "{failed}");
+        assert_eq!(failed["error"]["type"], "server_error");
+        assert!(!failed.to_string().contains("private failure"));
+        let response = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&json!({"model":alias,"stream":true,"input":[
+                first["input"][0],completed["response"]["output"][0],output
+            ]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(*calls.lock().unwrap(), ["panel-a"; 4]);
+}
+
+#[tokio::test]
 async fn flat_schedule_keeps_its_own_routing_on_failure() {
     let (upstream, requests) = spawn_scripted_fusion_upstream(|_, _, _| {
-        (StatusCode::SERVICE_UNAVAILABLE, "busy".to_owned())
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "private upstream body".to_owned(),
+        )
     })
     .await;
     let mut config = test_config(upstream);

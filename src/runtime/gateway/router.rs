@@ -7,6 +7,16 @@ use crate::upstream::BoundResponsesEndpoint;
 
 pub(crate) const AUTO_REVIEW_MODEL_SLUG: &str = AUTO_REVIEW_MODEL_ID;
 
+/// Only route identity is decoded. Clients keep the exact ID they selected.
+pub(super) fn virtual_route_id(model: &str) -> Option<String> {
+    let decoded = crate::provider::unflatten_model_id(model);
+    let entry = decoded.as_deref().unwrap_or(model);
+    entry
+        .strip_prefix(FUSION_MODEL_PREFIX)
+        .or_else(|| entry.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
+        .map(str::to_owned)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedModelRoute {
     Fusion {
@@ -62,20 +72,13 @@ impl<'a> ModelRouter<'a> {
     }
 
     pub(crate) fn resolve(self, model: &str) -> Result<ResolvedModelRoute, GatewayError> {
-        // Slash-free clients also receive virtual route IDs in flat form.
-        // Decode for profile lookup only, keeping the original client ID.
-        let decoded = crate::provider::unflatten_model_id(model);
-        let entry = decoded.as_deref().unwrap_or(model);
-        if let Some(profile_id) = entry
-            .strip_prefix(FUSION_MODEL_PREFIX)
-            .or_else(|| entry.strip_prefix(LEGACY_FUSION_MODEL_PREFIX))
-        {
+        if let Some(profile_id) = virtual_route_id(model) {
             // Resolve the primary target here; the request plan retains the
             // named entry so execution selects its own fallback chain.
             if let Some(route) = self
                 .failover_routes
                 .iter()
-                .find(|route| route.id.as_deref() == Some(profile_id))
+                .find(|route| route.id.as_ref() == Some(&profile_id))
             {
                 return self.resolve(&route.source);
             }
@@ -84,9 +87,7 @@ impl<'a> ModelRouter<'a> {
                 .iter()
                 .any(|profile| profile.id == profile_id)
             {
-                return Ok(ResolvedModelRoute::Fusion {
-                    profile_id: profile_id.to_owned(),
-                });
+                return Ok(ResolvedModelRoute::Fusion { profile_id });
             }
             return Err(GatewayError::BadRequest(format!(
                 "unknown model route: {model}"
