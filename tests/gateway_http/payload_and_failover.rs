@@ -1230,6 +1230,71 @@ async fn responses_chat_finish_preserves_trailing_usage_and_partial_output() {
 }
 
 #[tokio::test]
+async fn responses_never_finishes_a_tool_on_a_chat_filter_stop() {
+    for finish in ["content_filter", "content-filter", "sensitive"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(_body): Json<Value>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    // Valid arguments alone must not authorize completing the call.
+                    let tool = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                        "index":0,"id":"call_filtered","type":"function",
+                        "function":{"name":"exec_command","arguments":"{}"}
+                    }]},"finish_reason":null}]});
+                    let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                    let usage =
+                        json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {tool}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+                    )
+                }
+            }),
+        );
+        let mut config = failover_config(spawn_router(upstream).await);
+        configure_openai_chat(&mut config, "/v1/chat/completions");
+        let gateway = spawn_gateway_with_config(config).await;
+        let client = reqwest::Client::new();
+        for stream in [false, true] {
+            let mut body = responses_request();
+            body["stream"] = json!(stream);
+            let response = send_timeout_request(&client, &gateway, "/v1/responses", body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{finish}");
+            let reply: Value = if stream {
+                let mut bytes = response.bytes().await.unwrap().to_vec();
+                let events = drain_events(&mut bytes);
+                assert!(
+                    !events.iter().any(|e| matches!(
+                        e.event.as_deref(),
+                        Some(
+                            "response.output_item.done"
+                                | "response.function_call_arguments.done"
+                                | "response.completed"
+                                | "response.failed"
+                        )
+                    )),
+                    "{finish}"
+                );
+                let end: Value = serde_json::from_str(&events.last().unwrap().data).unwrap();
+                assert_eq!(end["type"], "response.incomplete");
+                end["response"].clone()
+            } else {
+                response.json().await.unwrap()
+            };
+            assert_eq!(reply["status"], "incomplete", "{finish}");
+            assert_eq!(reply["incomplete_details"]["reason"], "content_filter");
+            assert_eq!(reply["output"][0]["call_id"], "call_filtered");
+            assert_eq!(reply["output"][0]["status"], "incomplete");
+            assert_eq!(reply["usage"]["total_tokens"], 12);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{finish}");
+    }
+}
+
+#[tokio::test]
 async fn responses_empty_filtered_chat_commits_before_waiting_for_late_usage() {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
