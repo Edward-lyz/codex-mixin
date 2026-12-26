@@ -560,56 +560,36 @@ fn validate_permissions(m: &PluginManifest) -> anyhow::Result<()> {
         }
     }
     for (method, keys) in &m.permissions.credentials {
+        let capability = CREDENTIAL_METHODS
+            .iter()
+            .find_map(|&(cap, name)| (method == name).then_some(cap));
         ensure!(
-            (matches!(
-                method.as_str(),
-                "provider.prepare_request"
-                    | "provider.fetch_quota"
-                    | "provider.list_models"
-                    | "search.query"
-                    | "search.read"
-                    | "provider.fetch"
-                    | "auth.complete"
-                    | "auth.refresh"
-                    | "auth.checkin"
-                    | "auth.calls"
-                    | "auth.callback"
-                    | "auth.import"
-                    | "auth.action"
-                    | "host.reports.accounts"
-                    | "provider.account_pool"
-            ) || method.strip_prefix("action.run/").is_some_and(|id| m
-                .ui
-                .actions
-                .iter()
-                .any(|action| action.id == id && action.binding.is_none())))
+            (capability.is_some()
+                || matches!(
+                    method.as_str(),
+                    "provider.prepare_request"
+                        | "provider.fetch_quota"
+                        | "provider.list_models"
+                        | "search.query"
+                        | "search.read"
+                        | "provider.fetch"
+                )
+                || method.strip_prefix("action.run/").is_some_and(|id| m
+                    .ui
+                    .actions
+                    .iter()
+                    .any(|action| action.id == id && action.binding.is_none())))
                 && m.permissions.secrets == SecretAccess::OwnNamespace
                 && keys.iter().all(|key| credential_candidates(m, key).is_ok()),
             "v2 credentials must be declared secret settings scoped to a provider method"
         );
-        if matches!(method.as_str(), "auth.checkin" | "auth.calls") {
-            let capability = format!("{method}@1");
+        // An empty list makes the capability unavailable. Keep validating the method,
+        // its provider and each supplied key even when the capability is optional.
+        if let Some(grant) = capability
+            && !matches!(grant, "auth.browser@1" | "auth.refresh@1")
+        {
             ensure!(
                 m.capabilities.provider.is_some()
-                    && !keys.is_empty()
-                    && m.requires
-                        .iter()
-                        .chain(&m.optional)
-                        .any(|cap| cap == &capability),
-                "{method} credentials require a provider and declared {capability}"
-            );
-        }
-        if let Some(grant) = match method.as_str() {
-            "auth.callback" => Some("auth.interactive@1"),
-            "auth.import" => Some("auth.import@1"),
-            "auth.action" => Some("auth.actions@1"),
-            "host.reports.accounts" => Some("host.reports.accounts@1"),
-            "provider.account_pool" => Some("provider.account_pool@1"),
-            _ => None,
-        } {
-            ensure!(
-                m.capabilities.provider.is_some()
-                    && !keys.is_empty()
                     && m.requires.iter().chain(&m.optional).any(|cap| cap == grant),
                 "{method} credentials require a provider and declared {grant}"
             );
@@ -690,25 +670,61 @@ const CREDENTIAL_METHODS: &[(&str, &str)] = &[
     ("auth.import@1", "auth.import"),
 ];
 
-fn missing_credential_method(m: &PluginManifest, cap: &str) -> Option<&'static str> {
-    CREDENTIAL_METHODS.iter().find_map(|&(grant, method)| {
-        (cap == grant
+const AUTH_ORIGIN_CAPABILITIES: [&str; 2] = ["auth.browser@1", "auth.interactive@1"];
+
+enum MissingDeclaration {
+    Credential(&'static str),
+    AuthOrigin,
+    ReportingCapability,
+}
+
+impl MissingDeclaration {
+    fn hint(self) -> String {
+        match self {
+            Self::Credential(method) => {
+                format!("declare at least one secret key in permissions.credentials[{method:?}]")
+            }
+            Self::AuthOrigin => "declare an HTTPS origin in permissions.auth_origins".to_owned(),
+            Self::ReportingCapability => format!(
+                "declare at least one of {} in requires or optional",
+                REPORT_CAPABILITIES.join(", ")
+            ),
+        }
+    }
+}
+
+// Check whether any valid grant is possible. The user still chooses the actual
+// origin, credential keys and reporting grants at installation.
+fn missing_declaration(m: &PluginManifest, cap: &str) -> Option<MissingDeclaration> {
+    for &(grant, method) in CREDENTIAL_METHODS {
+        if cap == grant
             && m.permissions
                 .credentials
                 .get(method)
-                .is_none_or(Vec::is_empty))
-        .then_some(method)
-    })
-}
-
-fn credential_hint(method: &str) -> String {
-    format!("declare at least one secret key in permissions.credentials[{method:?}]")
+                .is_none_or(Vec::is_empty)
+        {
+            return Some(MissingDeclaration::Credential(method));
+        }
+    }
+    if AUTH_ORIGIN_CAPABILITIES.contains(&cap) && m.permissions.auth_origins.is_empty() {
+        return Some(MissingDeclaration::AuthOrigin);
+    }
+    if cap == "host.reports.accounts@1"
+        && !m
+            .requires
+            .iter()
+            .chain(&m.optional)
+            .any(|c| REPORT_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Some(MissingDeclaration::ReportingCapability);
+    }
+    None
 }
 
 impl Api {
     pub(crate) fn supports(self, m: &PluginManifest, cap: &str) -> bool {
         SUPPORTED.contains(&cap)
-            && missing_credential_method(m, cap).is_none()
+            && missing_declaration(m, cap).is_none()
             && match cap {
                 "auth.browser@1" | "auth.refresh@1" => {
                     m.runtime.kind == PluginRuntimeKind::NodeStdio
@@ -904,8 +920,8 @@ pub(crate) fn check_host_requirements(m: &PluginManifest) -> anyhow::Result<()> 
         }
         let reason = if !SUPPORTED.contains(&cap.as_str()) {
             "unknown to this host".to_owned()
-        } else if let Some(method) = missing_credential_method(m, cap) {
-            credential_hint(method)
+        } else if let Some(missing) = missing_declaration(m, cap) {
+            missing.hint()
         } else if let Some(other) = SUPPORTED_APIS.iter().find(|v| v.supports(m, cap)) {
             format!("available on API {}.{}", other.major, other.minor)
         } else {
@@ -947,8 +963,8 @@ pub fn offer(
         if !declared || !negotiated.supports(m, cap) {
             // Preview offers the required grants too. A missing declaration cannot be
             // repaired by approving another grant.
-            if required && let Some(method) = missing_credential_method(m, cap) {
-                anyhow::bail!("missing_capability: {cap} ({})", credential_hint(method));
+            if required && let Some(missing) = missing_declaration(m, cap) {
+                anyhow::bail!("missing_capability: {cap} ({})", missing.hint());
             }
             anyhow::bail!("undeclared or unsupported grant: {cap}");
         }
@@ -1013,7 +1029,10 @@ pub fn offer(
         auth_origins.is_subset(&declared),
         "permission_denied: auth origin not declared"
     );
-    if offered.contains("auth.browser@1") || offered.contains("auth.interactive@1") {
+    if AUTH_ORIGIN_CAPABILITIES
+        .iter()
+        .any(|cap| offered.contains(*cap))
+    {
         ensure!(
             !auth_origins.is_empty(),
             "permission_denied: browser auth requires --grant-auth-origin"

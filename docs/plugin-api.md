@@ -89,7 +89,9 @@ codex-mixin --no-tui --json-errors plugin validate ./example --json
 - `unsupported_version` 会列出插件要求的 API 范围和宿主支持的版本。选择兼容的插件版本，或在实际运行插件的机器上升级宿主。
 - `missing_capability` 一次列出不兼容的必需能力。例如仅声明 API 1.0 的 Node 插件要求 `host.log@1` 时，会提示该能力可用于 1.1。用 `codex-mixin --no-tui interface --json` 对照 `plugin_platform`。只有实现了对应版本的握手和回调，才调整清单中的 API 范围。
 - 如果错误指向 `permissions.credentials`，请给对应方法列出至少一个已在 `settings_schema` 中声明的密钥字段。例如 `auth.refresh@1` 读取 `permissions.credentials["auth.refresh"]`，`auth.browser@1` 读取 `permissions.credentials["auth.complete"]`。清单中只填字段名，安装时再用 `--grant-credential` 授权。
-- 宿主不支持的 `optional` 项不会阻止校验。安装后用 `codex-mixin --no-tui plugin status --json` 查看 `unavailable_optional`。`unsupported` 表示当前 API 或清单条件不支持，包括对应方法缺少凭据键或列表为空。`not_granted` 表示具备所需声明但尚未授权，`declined` 表示插件在握手时未接受。
+- `auth.browser@1` 和 `auth.interactive@1` 还需要在 `permissions.auth_origins` 中列出至少一个 HTTPS 来源，例如 `https://login.example.com`。安装时用 `--grant-auth-origin` 选择已声明的来源。
+- `host.reports.accounts@1` 需要在 `requires` 或 `optional` 中同时声明至少一项报告能力，可选 `host.models.load@1`、`host.models.tag@1` 或 `host.usage.report@1`。启用账户报告时须同时授权至少一项，插件也须在握手时接受。
+- `optional` 项缺少上述声明或凭据列表为空时仍可校验并安装其他能力。清单中已填写的来源和凭据键仍须合法。安装后用 `codex-mixin --no-tui plugin status --json` 查看 `unavailable_optional`。`unsupported` 表示当前 API 或清单条件不支持，`not_granted` 表示具备所需声明但尚未授权，`declined` 表示插件在握手时未接受。
 
 补齐入口文件后，用 `codex-mixin --no-tui plugin plan ./example --json` 检查包内容和授权范围。信任代码并核对权限后，用 `codex-mixin --no-tui plugin install ./example --grant ui.view@1` 安装并验证握手。**Node 插件拥有当前用户的系统权限**，授权只限制它调用的宿主能力。声明式插件由宿主编译规则，不启动进程。
 

@@ -224,6 +224,172 @@ async fn optional_auth_status_checks_the_key_for_each_method() {
     }
 }
 
+const PROVIDER_SCOPES: [&str; 8] = [
+    "auth.browser@1",
+    "auth.interactive@1",
+    "auth.checkin@1",
+    "auth.calls@1",
+    "auth.actions@1",
+    "auth.import@1",
+    "provider.account_pool@1",
+    "host.reports.accounts@1",
+];
+
+fn provider_scopes(complete: bool) -> Value {
+    // Browser login and account reporting already have a key. Their missing
+    // prerequisites are the HTTPS origin and a reporting capability respectively.
+    let keys = if complete {
+        json!(["session"])
+    } else {
+        json!([])
+    };
+    let mut m = json!({
+        "schema_version":2, "plugin_api":{"major":1,"min_minor":1,"max_minor":1},
+        "id":"scope-check", "name":"Scope check", "version":"1.0.0",
+        "description":"Local provider fixture", "kinds":["provider"],
+        "runtime":{"kind":"node_stdio","entry":"main.mjs"},
+        "requires":["provider.http@1"], "optional":PROVIDER_SCOPES,
+        "capabilities":{"provider":{
+            "provider_id":"fixture", "display_name":"Fixture", "credential_purpose":"session",
+            "base_url":"https://api.example.invalid/v1"
+        }},
+        "settings_schema":[{"key":"session","label":"Session","kind":"secret"}],
+        "permissions":{
+            "secrets":"own_namespace", "upstream_origins":["https://api.example.invalid"],
+            "credentials":{
+                "auth.refresh":["session"], "auth.complete":["session"], "auth.callback":["session"],
+                "auth.checkin":keys, "auth.calls":keys, "auth.action":keys, "auth.import":keys,
+                "provider.account_pool":keys, "host.reports.accounts":["session"]
+            }
+        }
+    });
+    if complete {
+        m["permissions"]["auth_origins"] = json!(["https://login.example.invalid"]);
+        m["optional"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("host.models.tag@1"));
+    }
+    m
+}
+
+#[tokio::test]
+async fn required_provider_scopes_report_missing_declarations_before_grants() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let validate = ["--json-errors", "plugin", "validate", path, "--json"];
+    let mut required = vec!["provider.http@1"];
+    required.extend(PROVIDER_SCOPES);
+    let mut m = provider_scopes(false);
+    m["requires"] = json!(required);
+    m["optional"] = json!([]);
+    write(&dir, "mixin-plugin.json", &m);
+    let out = run_cli_output(root, &validate, &[]).await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let envelope: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("missing_capability:"), "{message}");
+    for cap in PROVIDER_SCOPES {
+        assert!(message.contains(cap), "{message}");
+    }
+    assert!(message.contains("permissions.auth_origins"), "{message}");
+    assert!(
+        message.contains(r#"permissions.credentials["auth.checkin"]"#),
+        "{message}"
+    );
+    assert!(message.contains("host.models.tag@1"), "{message}");
+
+    let mut m = provider_scopes(true);
+    m["requires"] = json!(required);
+    m["optional"] = json!(["host.models.tag@1"]);
+    write(&dir, "mixin-plugin.json", &m);
+    assert_eq!(run_cli_json(root, &validate, &[]).await["executed"], false);
+    fs::write(dir.join("main.mjs"), REV_FIXTURE).unwrap();
+    // The optional report can be granted, but the minimum plan has not granted it.
+    rejected(
+        root,
+        &["plugin", "plan", path, "--json"],
+        "account-scoped reporting requires a reporting grant",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn optional_provider_scopes_still_validate_supplied_origins_and_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let validate = ["plugin", "validate", dir.to_str().unwrap()];
+    let mut m = provider_scopes(false);
+    m["permissions"]["auth_origins"] = json!(["http://login.example.invalid"]);
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(root, &validate, "browser auth requires HTTPS").await;
+
+    m["permissions"]["auth_origins"] = json!([]);
+    m["permissions"]["credentials"]["auth.checkin"] = json!(["unknown"]);
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(
+        root,
+        &validate,
+        "credentials must be declared secret settings",
+    )
+    .await;
+
+    m["permissions"]["credentials"]["auth.checkin"] = json!([]);
+    m["optional"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|cap| cap != "auth.checkin@1");
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(
+        root,
+        &validate,
+        "credentials require a provider and declared auth.checkin@1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn optional_provider_scopes_distinguish_missing_declarations_from_missing_grants() {
+    for (complete, expected) in [(false, "unsupported"), (true, "not_granted")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("src");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        let m = provider_scopes(complete);
+        write(&dir, "mixin-plugin.json", &m);
+        fs::write(dir.join("main.mjs"), REV_FIXTURE).unwrap();
+        let valid = run_cli_json(root, &["plugin", "validate", path, "--json"], &[]).await;
+        assert_eq!(valid["optional"], m["optional"]);
+        run_cli_json(
+            root,
+            &[
+                "plugin",
+                "install",
+                path,
+                "--grant",
+                "provider.http@1",
+                "--grant-origin",
+                "https://api.example.invalid",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+        let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+        let unavailable = &status["plugins"][0]["unavailable_optional"];
+        for cap in PROVIDER_SCOPES {
+            assert_eq!(unavailable[cap], expected, "{cap}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     let temp = tempfile::tempdir().unwrap();
