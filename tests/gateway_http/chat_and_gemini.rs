@@ -536,6 +536,101 @@ async fn chat_endpoint_returns_json_or_sse_and_real_usage() {
 }
 
 #[tokio::test]
+async fn responses_forward_multiline_data_without_dropping_empty_or_indented_lines() {
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            let wire = concat!(
+                "event: response.output_text.delta\r\n",
+                "data:{\"type\":\"response.output_text.delta\",\r\n",
+                ": keepalive\r\n",
+                "data\r\n",
+                "data:   \"delta\":\"\u{82b1}\"}\r\n",
+                "data:\r\n\r\n",
+                "data: {\"type\":\"response.output_text.delta\",\n",
+                "data:\t\"delta\":\" world\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+            );
+            let split = wire.find('\u{82b1}').unwrap() + 1;
+            let wire = async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>(&wire.as_bytes()[..split]);
+                tokio::task::yield_now().await;
+                yield Ok(&wire.as_bytes()[split..]);
+            };
+            ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(wire))
+        }),
+    )).await;
+    let mut config = test_config(upstream);
+    config.providers[0].protocol = ProviderProtocol::OpenAiResponses;
+    config.providers[0].api_path = "/v1/responses".to_owned();
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&responses_request())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let frames = drain_events(&mut response);
+    assert!(response.is_empty());
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        frames[0].event.as_deref(),
+        Some("response.output_text.delta")
+    );
+    assert_eq!(
+        frames[0].data,
+        "{\"type\":\"response.output_text.delta\",\n\n  \"delta\":\"\u{82b1}\"}\n"
+    );
+    assert_eq!(
+        frames[1].data,
+        "{\"type\":\"response.output_text.delta\",\n\t\"delta\":\" world\"}"
+    );
+    assert_eq!(frames[2].event.as_deref(), Some("response.completed"));
+}
+
+#[tokio::test]
+async fn chat_upstream_accepts_a_done_marker_with_extra_leading_whitespace() {
+    for marker in ["data:  [DONE]", "data:\t[DONE]"] {
+        let upstream = spawn_router(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                let stop = json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]});
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {stop}\n\n{marker}\n\n"))
+            }),
+        )).await;
+        let mut config = test_config(upstream);
+        configure_openai_chat(&mut config, "/v1/chat/completions");
+        let gateway = spawn_gateway_with_config(config).await;
+        let wire = reqwest::Client::new()
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&responses_request())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(wire.contains("hello"), "{wire}");
+        assert_eq!(
+            wire.matches("event: response.completed").count(),
+            1,
+            "{wire}"
+        );
+        assert!(!wire.contains("response.failed"), "{wire}");
+    }
+}
+
+#[tokio::test]
 async fn chat_and_gemini_stream_responses_with_data_only_events() {
     let upstream = spawn_router(Router::new().route(
         "/v1/responses",
@@ -543,7 +638,8 @@ async fn chat_and_gemini_stream_responses_with_data_only_events() {
             // Some Responses providers use the default SSE event name.
             ([(header::CONTENT_TYPE, "text/event-stream")], concat!(
                 "data: ", r#"{"type":"response.output_text.delta","item_id":"answer","delta":"hello"}"#, "\r\n\r\n",
-                "event: message\ndata: ", r#"{"type":"response.output_text.delta","item_id":"answer","delta":" world"}"#, "\n\n",
+                "event: message\ndata: ", r#"{"type":"response.output_text.delta","item_id":"answer","#, "\n",
+                "data: ", r#""delta":" world"}"#, "\n\n",
                 "data: ", r#"{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#, "\n\n"
             ))
         }),
