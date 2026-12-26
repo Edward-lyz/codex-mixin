@@ -323,6 +323,25 @@ fn take_tool_message_images(message: &mut Value, images: &mut Vec<Value>) {
     images.append(&mut extracted);
 }
 
+fn chat_image(part: &Value) -> Result<Value, GatewayError> {
+    let url = part
+        .get("image_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| GatewayError::BadRequest("input_image missing image_url".to_owned()))?;
+    let mut image = json!({"type":"image_url","image_url":{"url":url}});
+    // Chat nests detail under image_url. Omission must stay distinct from
+    // explicit auto, including when a tool image moves into a user message.
+    if let Some(detail) = part.get("detail").filter(|value| !value.is_null()) {
+        if !matches!(detail.as_str(), Some("auto" | "low" | "high" | "original")) {
+            return Err(GatewayError::BadRequest(
+                "invalid input_image detail".to_owned(),
+            ));
+        }
+        image["image_url"]["detail"] = detail.clone();
+    }
+    Ok(image)
+}
+
 pub(super) fn convert_content(content: Option<&Value>) -> Result<Value, GatewayError> {
     match content {
         Some(Value::String(text)) => Ok(json!(text)),
@@ -339,17 +358,7 @@ pub(super) fn convert_content(content: Option<&Value>) -> Result<Value, GatewayE
                         })?;
                         converted.push(json!({"type":"text","text":text}));
                     }
-                    "input_image" => {
-                        let image_url =
-                            part.get("image_url")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    GatewayError::BadRequest(
-                                        "input_image missing image_url".to_owned(),
-                                    )
-                                })?;
-                        converted.push(json!({"type":"image_url","image_url":{"url":image_url}}));
-                    }
+                    "input_image" => converted.push(chat_image(part)?),
                     other => {
                         return Err(GatewayError::BadRequest(format!(
                             "unsupported content part type: {other}"
@@ -387,16 +396,8 @@ pub(super) fn tool_output_for_openai_chat(output: Option<&Value>) -> Result<Valu
                         content.push(json!({"type":"text","text":value}));
                     }
                     Some("input_image") => {
-                        let image_url =
-                            item.get("image_url")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    GatewayError::BadRequest(
-                                        "tool output input_image missing image_url".to_owned(),
-                                    )
-                                })?;
                         has_image = true;
-                        content.push(json!({"type":"image_url","image_url":{"url":image_url}}));
+                        content.push(chat_image(item)?);
                     }
                     Some("encrypted_content") => {
                         return Err(GatewayError::BadRequest(
