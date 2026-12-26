@@ -14,7 +14,7 @@ mod workbuddy_login;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, ensure};
 use serde_json::{Value, json};
@@ -202,14 +202,103 @@ pub async fn update_with_source(
     source: Option<&str>,
     approval: &PluginApproval,
 ) -> anyhow::Result<InstalledPluginSummary> {
-    let p = load_plugin(&root()?, id)?;
-    let external = crate::plugin_host::source::ExternalSource::parse(plan::recorded_source(&p))?;
+    let plugin_root = root()?;
+    let dir = installed_dir(&plugin_root, id)?;
+    if source.is_none()
+        && approval == &PluginApproval::default()
+        && tokio::fs::symlink_metadata(&dir)
+            .await
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return restore_missing_plugin(plugin_root, dir, id).await;
+    }
+    let p = load_plugin(&plugin_root, id)?;
+    let external =
+        crate::plugin_host::source::ExternalSource::parse(plan::recorded_source(&p.record))?;
     ensure!(
         source.is_some() || external.is_none(),
         "this plugin is pinned; select an exact --source using plugin update-check and plugin plan --update"
     );
     let source = plan::update_source(&p, source)?;
     install_impl(&source, approval, false, Some(&p)).await
+}
+
+// Restore the exact approved files. A normal install would renegotiate grants,
+// run plugin code and replace the user's installation record.
+async fn restore_missing_plugin(
+    plugin_root: PathBuf,
+    dir: PathBuf,
+    id: &str,
+) -> anyhow::Result<InstalledPluginSummary> {
+    let (plugin_root, record, staging) = tokio::task::spawn_blocking({
+        let id = id.to_owned();
+        move || -> anyhow::Result<_> {
+            let record = load_state(&plugin_root)?
+                .plugins
+                .remove(&id)
+                .with_context(|| format!("native plugin `{id}` is not installed"))?;
+            let staging = tempfile::tempdir_in(&plugin_root).context("stage missing plugin")?;
+            Ok((plugin_root, record, staging))
+        }
+    })
+    .await??;
+    let receipt = record.plan.as_ref().context(
+        "missing plugin has no approval receipt. Review the source with plugin plan and reinstall",
+    )?;
+    ensure!(
+        receipt.source == record.source,
+        PlanDenial::Stale("the recorded plugin source has changed")
+    );
+    let candidate = plan::Candidate::stage(
+        plan::recorded_source(&record),
+        staging.path(),
+        record.activation.is_some(),
+        Some(&receipt.source_identity),
+    )
+    .await?;
+    ensure!(
+        candidate.manifest.id == id && candidate.source == record.source,
+        PlanDenial::Stale("the original plugin identity has changed")
+    );
+    tokio::task::spawn_blocking(move || {
+        let manifest = candidate.manifest;
+        let id = &manifest.id;
+        plugin_host::store::validate_plan_receipt(staging.path(), &manifest, &record).context(
+            PlanDenial::Stale(
+                "cannot verify the original plugin bundle. Review the source with plugin plan",
+            ),
+        )?;
+        let data_dir = plugin_host::store::installation_data_dir(&plugin_root, &manifest, &record)?;
+        // A concurrent install or removal wins. Never replace an existing directory.
+        let lock = lock_state(&plugin_root)?;
+        ensure!(
+            load_state(&plugin_root)?.plugins.get(id) == Some(&record)
+                && dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            PlanDenial::Stale("installation changed during recovery")
+        );
+        let parent = dir
+            .parent()
+            .context("installed plugin path has no parent")?;
+        match parent.symlink_metadata() {
+            Ok(metadata) => ensure!(metadata.is_dir(), "invalid installed plugins directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_owner_only_dir(parent)?,
+            Err(e) => return Err(e).context("inspect installed plugins directory"),
+        }
+        fs::rename(staging.path(), &dir).context("restore missing plugin directory")?;
+        let _ = staging.keep();
+        notify_plugin_reload(&plugin_root)?;
+        drop(lock);
+        let _ = plugin_host::store::record_lifecycle(&plugin_root, id, "restored");
+        Ok(summary_of(LoadedPlugin {
+            manifest,
+            record,
+            dir,
+            data_dir,
+        }))
+    })
+    .await?
 }
 
 async fn install_impl(
@@ -228,6 +317,7 @@ async fn install_impl(
             && (approval.approve_plan.is_some()
                 || !approval.grant.is_empty()
                 || expected.is_some_and(|p| p.manifest.schema_version == 2)),
+        None,
     )
     .await?;
     let manifest = &candidate.manifest;
@@ -487,6 +577,10 @@ fn commit_staged_plugin_install(
         }
         commit
     })?;
+    notify_plugin_reload(plugin_root)
+}
+
+fn notify_plugin_reload(plugin_root: &Path) -> anyhow::Result<()> {
     plugin_host::touch_pipeline_generation(plugin_root).map_err(|source| {
         super::error::OperationError::AfterCommit {
             stage: "plugin_reload",

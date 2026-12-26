@@ -142,6 +142,100 @@ async fn source_and_revision_bound_plan_survives_only_approved_upgrades() {
 }
 
 #[tokio::test]
+async fn update_restores_only_the_missing_approved_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("bundle");
+    fs::create_dir(&source).unwrap();
+    let mut manifest = manifest();
+    manifest["settings_schema"] = json!([{"key":"label","label":"Label","kind":"text"}]);
+    fs::write(source.join("mixin-plugin.json"), manifest.to_string()).unwrap();
+    let source_arg = source.to_str().unwrap();
+    let plan = run_cli_json(root, &["plugin", "plan", source_arg, "--json"], &[]).await;
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "install",
+            source_arg,
+            "--approve-plan",
+            plan["plan_digest"].as_str().unwrap(),
+            "--grant",
+            "extensions.plan@1",
+            "--grant",
+            "observe.attempt@1",
+            "--grant-scope",
+            "sample",
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    run_cli_json(
+        root,
+        &[
+            "plugin",
+            "config",
+            "set",
+            "--id",
+            ID,
+            "--values-json",
+            r#"{"label":"custom"}"#,
+            "--json",
+        ],
+        &[],
+    )
+    .await;
+    let registry = root.join("native-plugins");
+    let installed = registry.join("installed").join(ID);
+    let update = ["plugin", "update", ID, "--json"];
+    let state = fs::read(registry.join("state.json")).unwrap();
+    let generation = fs::read(registry.join("generation")).unwrap();
+    fs::rename(&installed, root.join("lost")).unwrap();
+    reject(
+        root,
+        &["plugin", "status", "--json"],
+        &format!("plugin update {ID}"),
+    )
+    .await;
+
+    let restored = run_cli_json(root, &update, &[]).await;
+    assert_eq!(restored["enabled"], true);
+    assert_eq!(restored["manifest"]["id"], ID);
+    let events = run_cli_json(root, &["plugin", "logs", ID, "--json"], &[]).await;
+    assert_eq!(
+        events.as_array().unwrap().last().unwrap()["stage"],
+        "restored"
+    );
+    assert_eq!(fs::read(registry.join("state.json")).unwrap(), state);
+    assert_ne!(fs::read(registry.join("generation")).unwrap(), generation);
+    let config = run_cli_json(root, &["plugin", "config", "get", ID, "--json"], &[]).await;
+    assert_eq!(config["values"]["label"], "custom");
+
+    let disabled = run_cli_json(root, &["plugin", "disable", ID, "--json"], &[]).await;
+    let state = fs::read(registry.join("state.json")).unwrap();
+    let generation = fs::read(registry.join("generation")).unwrap();
+    fs::rename(&installed, root.join("lost-disabled")).unwrap();
+    fs::write(source.join("extra.txt"), "changed package").unwrap();
+    reject(root, &update, "stale_plan").await;
+    assert!(!installed.exists());
+    assert_eq!(fs::read(registry.join("state.json")).unwrap(), state);
+    assert_eq!(fs::read(registry.join("generation")).unwrap(), generation);
+    fs::remove_file(source.join("extra.txt")).unwrap();
+    assert_eq!(run_cli_json(root, &update, &[]).await, disabled);
+    let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+    assert_eq!(status["plugins"], json!([disabled]));
+
+    // An existing package with changed files still fails closed.
+    fs::write(installed.join("extra.txt"), "changed locally").unwrap();
+    reject(root, &update, "plan receipt is stale").await;
+    assert_eq!(
+        fs::read_to_string(installed.join("extra.txt")).unwrap(),
+        "changed locally"
+    );
+}
+
+#[tokio::test]
 async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -238,7 +332,7 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     let output = common::tokio_cli(root)
         .args(["--no-tui", "--json-errors"])
         .args(install)
-        .env(env, mirror)
+        .env(env, &mirror)
         .output()
         .await
         .unwrap();
@@ -250,6 +344,19 @@ async fn market_preview_selects_and_binds_negotiated_artifact_and_index() {
     assert_eq!(error["error"]["committed"], false);
     let installed = run_cli_json(root, &install, &[(env, &original)]).await;
     assert_eq!(installed["manifest"]["schema_version"], 2);
+    // A different market offers the same artifact. Only the original index
+    // may restore it, and recovery must keep the negotiated variant.
+    let dir = root.join("native-plugins/installed").join(ID);
+    fs::rename(&dir, root.join("lost-market")).unwrap();
+    let restore = ["plugin", "update", ID, "--json"];
+    let denied = run_cli_output(root, &restore, &[(env, &mirror)]).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("stale_plan"));
+    assert!(!dir.exists());
+    assert_eq!(
+        run_cli_json(root, &restore, &[(env, &original)]).await,
+        installed
+    );
     let state: Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
     assert_eq!(legacy_namespace, &state["plugins"][ID]["plan"]["namespace"]);
     let denied = common::tokio_cli(root)
@@ -690,6 +797,18 @@ async fn external_plugin_sources_validate_artifacts_without_executing_install_ho
     )
     .await;
     assert_eq!(receipt["source"], npm);
+    // A newer version exists, but a recovery must use the exact original pin.
+    let installed = root.join("native-plugins/installed/npm-fixture");
+    fs::rename(&installed, root.join("lost-npm")).unwrap();
+    let restore = ["--json-errors", "plugin", "update", "npm-fixture", "--json"];
+    let denied = run_cli_output(root, &restore, &[(NPM_ENV, "http://127.0.0.1:9")]).await;
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "stale_plan");
+    assert_eq!(error["error"]["committed"], false);
+    assert!(!installed.exists());
+    assert_eq!(run_cli_json(root, &restore, &env).await, receipt);
     let source = run_cli_json(root, &["plugin", "source", "npm-fixture", "--json"], &env).await;
     assert_eq!(source["details"]["origin_matches_receipt"], true);
     let check = run_cli_json(

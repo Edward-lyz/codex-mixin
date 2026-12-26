@@ -609,16 +609,36 @@ pub fn export_stored_config(path: &std::path::Path) -> anyhow::Result<()> {
     export_stored_config_from_path(&stored_config_path(), path)
 }
 
+/// Resolve the containing directory even for names not created yet. Exporting
+/// a plaintext config must not turn its future key or snapshot into a backup.
+fn backup_path_identity(path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .context("missing configuration backup parent")?;
+            parent.canonicalize()?.join(
+                path.file_name()
+                    .context("missing configuration backup filename")?,
+            )
+        }
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", path.display())),
+    };
+    // A missing leaf has no on-disk spelling to resolve on a case-insensitive
+    // volume. Reserve ASCII case variants in this directory only.
+    let leaf = resolved
+        .file_name()
+        .context("missing configuration backup filename")?;
+    Ok(resolved.with_file_name(leaf.to_ascii_lowercase()))
+}
+
 fn export_stored_config_from_path(
     stored_path: &std::path::Path,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
     let stored_path = std::path::absolute(stored_path)?;
     let path = std::path::absolute(path)?;
-    anyhow::ensure!(
-        path != stored_path && path != config_key_path(&stored_path)?,
-        "configuration backup cannot replace the encrypted config or its key"
-    );
     let mut config = load_stored_config_from_path(&stored_path)?
         .ok_or_else(|| anyhow!("provider configuration is missing"))?;
     // A persisted listener is machine-local runtime state. Let the target host
@@ -626,13 +646,32 @@ fn export_stored_config_from_path(
     config.gateway_bind = None;
     let content =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec_pretty(&config)?);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
+    let parent = path
+        .parent()
+        .context("missing configuration backup parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid backup filename: {}", path.display()))?;
+    // Publish in the same directory we checked, including when a directory
+    // link or '..' in the requested path points back to the active state.
+    let path = parent.canonicalize()?.join(file_name);
+    let destination = backup_path_identity(&path)?;
+    let protected = [
+        stored_path.clone(),
+        config_key_path(&stored_path)?,
+        stored_path.with_added_extension("lock"),
+        stored_path.with_added_extension("v1.backup"),
+    ];
+    let snapshots = (2..=CONFIG_VERSION)
+        .map(|version| stored_path.with_added_extension(format!("v{version}-migration.backup")));
+    for file in protected.into_iter().chain(snapshots) {
+        anyhow::ensure!(
+            destination != backup_path_identity(&file)?,
+            "configuration backup cannot replace the config, its key, lock or rollback snapshots; choose a different path"
+        );
+    }
     let temporary_path =
         path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4().simple()));
     let mut file = fs::OpenOptions::new()
@@ -694,7 +733,36 @@ fn import_stored_config_to_path(
         !config.providers.is_empty(),
         "configuration backup has no providers"
     );
-    save_stored_config_to_path(&stored_path, &config)
+    let _lock = lock_stored_config(&stored_path, LockPurpose::Write)?;
+    check_import_target(&stored_path).with_context(|| {
+        format!(
+            "existing configuration {} was left unchanged; check it with a compatible Mixin or move it aside before retrying the import",
+            stored_path.display()
+        )
+    })?;
+    save_stored_config_to_path_unlocked(&stored_path, &config)
+}
+
+// Check the actual document under the writer lock. Local account discovery
+// and login projection are unrelated to whether it is safe to replace.
+fn check_import_target(path: &std::path::Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "the import destination must be a regular file"
+        ),
+    }
+    let raw = fs::read(path)?;
+    // The envelope, legacy enum validators and serde can all quote private
+    // document values. Only report the failing stage to either CLI renderer.
+    let (plaintext, _) = decrypt_config_if_needed(path, &raw)
+        .map_err(|_| anyhow!("cannot decrypt existing configuration; check its matching key"))?;
+    let text = std::str::from_utf8(&plaintext).context("decode existing configuration as UTF-8")?;
+    parse_stored_config(text)
+        .map_err(|_| anyhow!("invalid or unsupported existing configuration"))?;
+    Ok(())
 }
 
 fn config_key_path(path: &std::path::Path) -> anyhow::Result<PathBuf> {

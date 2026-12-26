@@ -10,6 +10,7 @@ use crate::gateway::UpstreamRouting;
 use crate::protocol::sse::SseDecoder;
 
 use super::super::cache_usage::{ProviderTokenUsage, TokenUsageAggregator, UpstreamCacheUsage};
+use super::super::responses::MISSING_TERMINAL_RESPONSE;
 use super::shape::{CacheShape, PrefixChanges, PrefixReport, PrefixState};
 use crate::provider::ProviderProtocol;
 use crate::usage::{ANONYMOUS_SESSION, TurnQuery, TurnStatus, TurnUsage, session_tag, unix_millis};
@@ -526,6 +527,20 @@ impl UpstreamCacheObserver {
         self.awaiting_terminal_delivery = false;
     }
 
+    pub(crate) fn needs_event(&self, data: &[u8]) -> bool {
+        event_needs_observation(
+            data,
+            self.first_token_at.is_none(),
+            self.returned_model.is_none(),
+        )
+    }
+
+    pub(crate) fn record_stream_failure(&mut self, message: &str) {
+        if self.failure.is_none() {
+            self.failure = Some(message.to_owned());
+        }
+    }
+
     pub(crate) fn observe_value(&mut self, value: &Value) {
         // AGY envelopes Gemini content in `response`; inspect the same payload
         // for timing, reasoning and usage rather than only unwrapping counters.
@@ -944,11 +959,7 @@ where
                         report.terminal = true;
                         continue;
                     }
-                    if !event_needs_observation(
-                        event.data.as_bytes(),
-                        report.first_token_at.is_none(),
-                        report.returned_model.is_none(),
-                    ) {
+                    if !report.needs_event(event.data.as_bytes()) {
                         continue;
                     }
                     let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
@@ -963,7 +974,7 @@ where
             && !report.terminal
             && report.failure.is_none()
         {
-            report.failure = Some("upstream stream ended before a terminal response".to_owned());
+            report.failure = Some(MISSING_TERMINAL_RESPONSE.to_owned());
         }
     }
 }

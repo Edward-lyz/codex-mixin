@@ -231,6 +231,21 @@ impl GatewayExecutor {
         &self,
         model: &str,
     ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        self.resolve_route(model, false).await
+    }
+
+    pub(crate) async fn resolve_messages_route(
+        &self,
+        model: &str,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
+        self.resolve_route(model, true).await
+    }
+
+    async fn resolve_route(
+        &self,
+        model: &str,
+        accept_native_id: bool,
+    ) -> Result<super::ResolvedModelRoute, GatewayError> {
         if let Some(route) = super::failover::route_by_entry(&self.config.failover_routes, model) {
             let target = self
                 .resolve_model_reference(&route.source)
@@ -246,16 +261,20 @@ impl GatewayExecutor {
         if let Some(upstream_model) = model.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
             return self.default_model_route(model, upstream_model);
         }
-        let custom_result = super::ModelRouter::new(
+        let router = super::ModelRouter::new(
             &self.config.fusion_profiles,
             &self.config.failover_routes,
             &self.providers,
-        )
-        .resolve(model);
+        );
+        let custom_result = router.resolve(model);
         if let Ok(route) = custom_result {
             return self.bind_model_route(route);
         }
-        if self.providers.resolve_known(model).is_some() {
+        // A configured but delisted review target must not silently send a
+        // Messages prompt to a different account or provider.
+        if self.providers.resolve_known(model).is_some()
+            || (accept_native_id && router.has_review_mapping(model))
+        {
             return custom_result;
         }
         let auto_review = model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG);
@@ -281,6 +300,7 @@ impl GatewayExecutor {
             return Ok(route);
         }
         if auto_review
+            && !accept_native_id
             && let Some(resolved) = self
                 .providers
                 .resolve_available_model(super::AUTO_REVIEW_MODEL_SLUG)
@@ -292,6 +312,15 @@ impl GatewayExecutor {
                 native_responses: None,
                 failover_entry: None,
             });
+        }
+        // An implicit Messages review target must also be a unique selected
+        // model. The generic review fallback can prefer a cached, unselected
+        // provider over one with all models enabled. Keep GPT names reserved.
+        if accept_native_id
+            && (auto_review || !crate::provider::is_official_model_slug(model))
+            && let Some(resolved) = self.providers.resolve_native_model(model)
+        {
+            return self.resolve_model_reference(resolved.catalog_slug);
         }
         custom_result
     }
@@ -464,13 +493,28 @@ impl GatewayExecutor {
             })
     }
 
-    pub(crate) fn resolve_native_provider_model(
+    pub(crate) fn selected_messages_model(
         &self,
-        model: &str,
+        requested_model: &str,
+        catalog_slug: &str,
     ) -> Result<crate::provider::ResolvedProviderModel<'_>, GatewayError> {
-        self.providers
-            .resolve_native_model(model)
-            .ok_or_else(|| GatewayError::BadRequest(format!("model is not routable: {model}")))
+        // The general review fallback can select the first available target.
+        // Messages requires a unique selection unless a mapping chose it.
+        let implicit_review = requested_model.eq_ignore_ascii_case(super::AUTO_REVIEW_MODEL_SLUG)
+            && self
+                .providers
+                .resolve_auxiliary_model(super::AUTO_REVIEW_MODEL_SLUG)
+                .is_none();
+        let selected = if implicit_review {
+            self.providers
+                .resolve_native_model(requested_model)
+                .filter(|model| model.catalog_slug == catalog_slug)
+        } else {
+            self.providers.resolve(catalog_slug)
+        };
+        selected.ok_or_else(|| {
+            GatewayError::BadRequest(format!("model is not routable: {catalog_slug}"))
+        })
     }
 
     pub(crate) fn web_search_enabled_for_custom_request(&self, body: &serde_json::Value) -> bool {

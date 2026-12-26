@@ -6,6 +6,24 @@ use codex_mixin::provider::{ProviderModel, ProviderModelSource, ProviderPreset};
 
 mod common;
 
+async fn codex_integration(root: &std::path::Path) -> serde_json::Value {
+    let listed = common::tokio_cli(root)
+        .args(["--no-tui", "--json-errors", "agent", "list", "--json"])
+        .env("CODEX_CLI_PATH", root.join("not-a-codex-cli"))
+        .output()
+        .await
+        .unwrap();
+    assert!(listed.status.success(), "agent list failed");
+    let report: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let codex = report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "codex")
+        .unwrap();
+    codex["integration"].clone()
+}
+
 #[tokio::test]
 async fn install_needs_only_config() {
     for (mode, recovery) in ["--custom-only", "--codex-oauth-proxy"]
@@ -121,6 +139,13 @@ async fn install_needs_only_config() {
             assert_eq!(fs::read_to_string(&config).unwrap(), current);
             fs::write(&snapshot, saved).unwrap();
         }
+        if recovery == "missing-config" {
+            assert_eq!(
+                codex_integration(root).await["state"],
+                "unmanaged",
+                "{mode}"
+            );
+        }
         let output = tokio::time::timeout(
             Duration::from_secs(30),
             common::tokio_cli(root)
@@ -224,7 +249,20 @@ async fn install_needs_only_config() {
         );
         let installed_config = fs::read(&config).unwrap();
         if recovery == "missing-config" {
+            // The panel must wait for this post-install read before offering
+            // another change. Reading the new mode must leave the file alone.
+            let active = codex_integration(root).await;
+            assert_eq!(active["state"], "managed", "{mode}");
+            let expected = if mode == "--custom-only" {
+                "custom_only"
+            } else {
+                "codex_oauth_proxy"
+            };
+            assert_eq!(active["mode"], expected);
+            assert_eq!(fs::read(&config).unwrap(), installed_config);
             fs::remove_file(&config).unwrap();
+            assert_eq!(codex_integration(root).await["state"], "drift", "{mode}");
+            assert!(!config.exists(), "listing agents recreated the config");
         } else if recovery == "missing-home" {
             fs::remove_dir_all(&home).unwrap();
         } else if recovery == "auth-conflict" {

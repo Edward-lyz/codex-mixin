@@ -204,6 +204,42 @@ fn assert_observed_usage(turn: &Value) {
 }
 
 #[tokio::test]
+async fn official_http_usage_then_done_keeps_the_passthrough_turn_completed() {
+    let event = json!({"type":"response.in_progress","response":{"id":"resp_official","usage":{"input_tokens":11}}});
+    let wire = format!("data: {event}\n\ndata: [DONE]\n\n");
+    let sent = wire.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |_body: bytes::Bytes| {
+            let sent = sent.clone();
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], sent) }
+        }),
+    );
+    let (gateway, _auth) = spawn_official_lifecycle_gateway(spawn_router(upstream).await).await;
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut body = responses_request();
+    body["model"] = json!("gpt-5.5");
+    let text = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("session-id", &session)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(text, wire);
+    let turns = wait_for_usage(&gateway, &session, 1).await;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["status"], "completed", "{turns:?}");
+    assert_eq!(turns[0]["input_tokens"], 11);
+}
+
+#[tokio::test]
 async fn official_websocket_disconnect_during_handshake_cancels_transport() {
     for graceful in [true, false] {
         assert_handshake_cancelled(graceful).await;

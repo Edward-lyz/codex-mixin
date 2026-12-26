@@ -549,7 +549,15 @@ async function runAction(button, action, params, messages = {}) {
     // A successful mutation must not wait for unrelated snapshot/network I/O.
     void refresh(true);
     // Agent state comes from a separate CLI query; re-read it after changes.
-    if (state.page === "apps") void loadAgents({ afterChange: true });
+    if (state.page === "apps") {
+      if (action === "agent_connect" && params?.id === "codex") {
+        // Closing the result dialog can precede the post-write inventory.
+        // Leave other actions usable while Codex's selected mode is uncertain.
+        agentView.confirmingCodexMode = true;
+        renderAgentInventory();
+      }
+      void loadAgents({ afterChange: true });
+    }
     if (state.page === "plugins") reloadPlugins();
     if (state.page === "providers" && svc.tab === "plugin") void loadNativePluginStatus();
   }
@@ -811,7 +819,7 @@ function errorCard(error) {
   );
 }
 
-function segmented(options, current, onSelect, label) {
+function segmented(options, current, onSelect, label, { deferSelection = false, disabled = false } = {}) {
   const thumb = h("span", { class: "segmented-thumb", "aria-hidden": "true" });
   const group = h("div", { class: "segmented", role: "group", "aria-label": label }, thumb);
   for (const [value, text] of options) {
@@ -819,9 +827,13 @@ function segmented(options, current, onSelect, label) {
       h("button", {
         type: "button",
         "aria-pressed": String(value === current),
+        "data-action": deferSelection ? "" : null,
+        "data-action-waiting": deferSelection && !disabled && state.busy ? "" : null,
+        disabled: disabled || (deferSelection && state.busy),
         text,
         onclick: (event) => {
-          moveThumb(group, event.currentTarget);
+          if (disabled || (deferSelection && value === current)) return;
+          if (!deferSelection) moveThumb(group, event.currentTarget);
           onSelect(value);
         },
       }),
@@ -1312,6 +1324,53 @@ function turnTime(ms) {
   return new Date(ms).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
+// Show the recorded estimate. Today's catalog prices cannot reconstruct a
+// historical reply's rate or context tier.
+function turnCostButton(turn) {
+  const cost = turn.estimated_cost_usd;
+  const priced = !turnFailed(turn) && Number.isFinite(cost) && cost >= 0;
+  const label = priced ? usd(cost) : t("未估算");
+  return h("button", {
+    class: "chip-btn mono", type: "button", text: label, title: t("查看费用与用量"),
+    "aria-haspopup": "dialog", "aria-label": t("查看 {0} 的费用与用量，{1}", turn.upstream_model_id, label),
+    onclick: () => {
+      const counters = [
+        [t("未缓存输入"), turn.input_tokens],
+        [t("缓存读取"), turn.cache_read_tokens],
+        [t("缓存写入"), turn.cache_creation_tokens],
+        [t("输出"), turn.output_tokens],
+      ];
+      const knownUsage = counters.some(([, value]) => Number.isFinite(value));
+      const note = turnFailed(turn) ? t("请求失败，未计入预估费用。")
+        : priced ? t("按上游模型的 API 标价估算，实际扣费以服务商账单为准。")
+        : !knownUsage ? t("这条回复没有可用于估算的 Token 计数。")
+        : cost === null ? t("已记录用量，缺少可用的模型标价。")
+        : t("这条记录未提供费用估算。");
+      const amount = !priced ? label : cost > 0 && cost < 0.000001 ? "<$0.000001"
+        : `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+      const rows = [
+        [t("服务商 ID"), str(turn.provider_id)],
+        [t("目录模型"), str(turn.catalog_slug)],
+        [t("上游请求模型"), str(turn.upstream_model_id)],
+        [t("上游返回模型"), str(turn.returned_model)],
+      ];
+      const facts = (items) => h("dl", { class: "kv" }, items.flatMap(([key, value]) => [
+        h("dt", { text: key }), h("dd", { class: "mono", text: value }),
+      ]));
+      openSheet(t("费用与用量"), h("div", { class: "form" },
+        h("div", { class: "metric" },
+          h("span", { class: "metric-label", text: `${t("预估费用")} · ${turnTime(turn.at_ms)}` }),
+          h("strong", { class: "metric-value", text: amount }),
+          h("span", { class: "metric-sub", text: note })),
+        facts(rows),
+        h("strong", { text: t("Token 明细") }),
+        facts([...counters, [t("思考 Token"), turn.reasoning_tokens]].map(([key, value]) =>
+          [key, Number.isFinite(value) ? numberFormat.format(value) : "\u2014"])),
+        h("p", { class: "card-note", text: t("未单列缓存价格时采用输入价。思考 Token 不单独累加。破折号表示未报告。") })));
+    },
+  });
+}
+
 function turnRow(turn) {
   const failed = turnFailed(turn);
   const substituted = turnSubstituted(turn);
@@ -1337,7 +1396,7 @@ function turnRow(turn) {
     h("td", { class: `r ${cacheIsLow(turn) ? "is-low" : ""}`.trim(), title: cacheIsLow(turn) ? t("长提示的缓存命中低于 50%") : null },
       compact(turn.cache_read_tokens), h("span", { class: "row-sub", text: ` ${fixed(turn.cache_hit_percent, 0, "%")}` })),
     h("td", { class: "r", text: compact(turn.output_tokens) }),
-    h("td", { class: "r", text: usd(failed ? null : turn.estimated_cost_usd) }),
+    h("td", { class: "r" }, turnCostButton(turn)),
     h("td", { class: "r", text: reasoning, title: turn.reasoning_chars ? t("思考文本 {0} 字", compact(turn.reasoning_chars)) : null }),
     h("td", { class: "r", text: fixed(turn.ttft_ms, 0, " ms") }),
     h("td", { class: "r", text: fixed(turn.output_tps, 1, " t/s") }));
@@ -3456,7 +3515,7 @@ RENDERERS.routing = () => {
 
 // ---------- Agents ----------
 
-const agentView = { query: "", loading: null, reloadPending: false, showUndetected: false, versions: {} };
+const agentView = { query: "", loading: null, reloadPending: false, confirmingCodexMode: false, showUndetected: false, versions: {} };
 
 function loadAgents({ afterChange = false } = {}) {
   if (agentView.loading) {
@@ -3476,6 +3535,7 @@ async function readAgents() {
       try {
         const inventory = await api("/api/agents");
         if (agentView.reloadPending) continue;
+        agentView.confirmingCodexMode = false;
         state.agents = inventory;
         state.agentsError = null;
       } catch (error) {
@@ -3524,7 +3584,8 @@ async function checkAgentVersions(button) {
 
 function agentStatus(agent) {
   const integration = agent.integration || {};
-  const mode = ({
+  // A recovery record can carry the last mode even when the files are gone.
+  const mode = agent.id === "codex" && integration.state !== "managed" ? null : ({
     custom_only: t("仅自定义模式"), codex_oauth_proxy: t("官方账号模式"), official_account: t("官方账号模式"),
     native_models: t("厂商原生模型管理"), native_credentials: t("原生凭据存储"),
     native_runtime: t("原生运行时"), native_app: t("原生应用 API"), confirmed_import: t("应用内确认导入"),
@@ -3539,12 +3600,26 @@ function agentStatus(agent) {
     case "pending_removal":
       return { tone: "", text: t("等待原生应用移除"), on: true, hint: integration.detail };
     case "drift":
+      if (agent.id === "codex" && !integration.error) {
+        return { tone: "is-bad", text: t("Codex 配置已更改或缺失，Mixin 保留了恢复记录。"), on: true };
+      }
       return { tone: "is-bad", text: t("配置已改变：") + (integration.error || integration.detail), on: true };
     case "unsupported":
       return { tone: "", text: t("暂不支持"), on: false, locked: true, hint: integration.detail };
     default:
       return { tone: "is-bad", text: t("状态异常：{0}", integration.error || t("未知错误")), on: false };
   }
+}
+
+function agentDisconnectConfirmation(agent) {
+  if (agent.id === "codex") {
+    return [
+      t("断开 Codex 并重置配置？"),
+      t("请先备份要保留的设置。断开会将 config.toml 重置为官方 OpenAI 服务商，清除文件中的其他设置，移除 Mixin 密钥和模型目录，并尝试将本地历史归回 OpenAI。断开后请重启 Codex。如有提示，请重新登录 OpenAI。"),
+      t("断开并重置"),
+    ];
+  }
+  return [t("断开 {0}？", agent.name), agent.integration?.detail || t("将恢复该 Agent 的原始配置。"), t("断开")];
 }
 
 function chooseCodexMode() {
@@ -3576,26 +3651,34 @@ function chooseCodexMode() {
 
 function agentRow(agent, templates) {
   const status = agentStatus(agent);
+  const confirmingMode = agent.id === "codex" && agentView.confirmingCodexMode;
+  if (confirmingMode) {
+    status.text = state.agentsError ? t("无法确认接入模式，请重新检测") : t("正在确认接入模式…");
+    status.tone = state.agentsError ? "is-bad" : "";
+  }
   const cli = { ...(agent.cli || {}), ...(agentView.versions[agent.id] || {}) };
   const versions = [cli.version ? (cli.app_version ? `CLI ${cli.version}` : cli.version) : null, cli.app_version ? `App ${cli.app_version}` : null].filter(Boolean).join("  ");
   const iconId = typeof agent.icon === "string" && /^[a-z0-9_-]{1,64}$/.test(agent.icon) ? agent.icon : agent.id;
   const icon = h("img", { class: `agent-icon ${templates.has(iconId) ? "is-template" : ""}`.trim(), src: `/agent-icons/${encodeURIComponent(iconId)}`, alt: "", width: "32", height: "32", loading: "lazy" });
   icon.addEventListener("error", () => icon.replaceWith(h("span", { class: "agent-icon agent-icon-fallback", "aria-hidden": "true", text: agent.name.slice(0, 1) })), { once: true });
-  const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
+  const toggle = h("input", { class: "switch", type: "checkbox", role: "switch", checked: status.on, disabled: status.locked || state.busy || confirmingMode, "aria-label": `${status.on ? t("断开") : t("接入")} ${agent.name}`, "data-action": "", title: status.hint || null });
   toggle.addEventListener("change", async () => {
     const connecting = toggle.checked;
-    toggle.checked = !connecting; // reflect real state until the CLI confirms
+    toggle.checked = status.on; // reflect real state until the CLI confirms
+    if (agent.id === "codex" && (agentView.confirmingCodexMode || !toggle.isConnected)) return;
     const params = { id: agent.id };
     if (connecting && agent.id === "codex") {
       params.mode = await chooseCodexMode();
-      if (!params.mode) return;
+      if (!params.mode || agentView.confirmingCodexMode) return;
     }
     if (connecting) await runAction(null, "agent_connect", params, { ok: t("{0} 已接入", agent.name) });
-    else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: [t("断开 {0}？", agent.name), agent.integration?.detail || t("将恢复该 Agent 的原始配置。"), t("断开")] });
+    else await runAction(null, "agent_disconnect", params, { ok: t("{0} 已断开", agent.name), confirm: agentDisconnectConfirmation(agent) });
   });
   const detailParts = [status.text];
   if (cli.error && agent.detected) detailParts.push(t("版本检查失败：{0}", cli.error));
-  const codexOverrides = agent.id === "codex" ? codexOverridesSubpanel(status.on) : null;
+  const codexConnected = agent.id === "codex" && agent.integration?.state === "managed";
+  const codexMode = codexConnected && (agent.integration.mode === "codex_oauth_proxy" ? "official_account" : agent.integration.mode);
+  const codexOverrides = agent.id === "codex" ? codexOverridesSubpanel(codexConnected) : null;
   const mainLine = h(
     "div",
     { class: "agent-row-main" },
@@ -3606,10 +3689,11 @@ function agentRow(agent, templates) {
       h("div", { class: "agent-title" }, h("span", { class: "agent-name", text: agent.name }), versions ? h("span", { class: "agent-version mono", text: versions }) : null),
       status.locked ? null : h("div", { class: "agent-status", title: detailParts.join(" · ") }, h("span", { class: `dot ${status.tone}`, "aria-hidden": "true" }), h("span", { class: "agent-status-text", text: status.text })),
     ),
-    agent.id === "codex" && status.on
-      ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], agent.integration.mode === "custom_only" ? "custom_only" : "official_account", async (mode) => {
+    ["custom_only", "official_account"].includes(codexMode)
+      ? segmented([["official_account", t("官方账号")], ["custom_only", t("仅自定义")]], codexMode, async (mode) => {
+          if (agentView.confirmingCodexMode) return;
           await runAction(null, "agent_connect", { id: "codex", mode }, { ok: t("Codex 接入模式已切换") });
-        }, t("Codex 接入模式"))
+        }, t("Codex 接入模式"), { deferSelection: true, disabled: confirmingMode })
       : null,
     cli.update && cli.latest
       ? actionButton(t("更新到 {0}", cli.latest), "agent_upgrade", { id: agent.id }, { ok: t("{0} 已更新", agent.name) }, "btn-sm")
@@ -3691,7 +3775,7 @@ RENDERERS.apps = () => {
     h("div", null,
       h("strong", { text: state.agents ? t("重新检测失败，显示上一次的 Agent 列表") : t("无法读取 Agent 列表") }),
       h("div", { class: "card-note", text: state.agentsError.message }),
-      state.agents ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
+      state.agents && !agentView.confirmingCodexMode ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
   ) : null;
   if (!state.agents) return [failure];
   const agents = state.agents.agents || [];

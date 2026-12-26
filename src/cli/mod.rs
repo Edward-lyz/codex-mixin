@@ -835,9 +835,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else if series {
                 usage_series(json, window.as_deref(), provider.as_deref(), by_provider).await
             } else if daily {
-                usage_daily(json, days).await
+                usage_daily(json, days, provider.as_deref()).await
             } else {
-                usage(json, days).await
+                usage(json, days, provider.as_deref()).await
             }
         }
         Command::Config {

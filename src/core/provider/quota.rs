@@ -38,10 +38,11 @@ enum StatusProbeOutcome {
 }
 
 /// Server-reported display metadata from a New-API / One-API `/api/status`
-/// endpoint (`quota_per_unit`, `display_in_currency`, `quota_display_type`).
+/// endpoint, including the optional USD-to-CNY exchange rate.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct NewApiStatusMetadata {
     quota_per_unit: Option<f64>,
+    usd_exchange_rate: Option<f64>,
     display_in_currency: bool,
     display_type: Option<String>,
 }
@@ -65,14 +66,27 @@ impl NewApiStatusMetadata {
     fn is_tokens_display(&self) -> bool {
         self.display_type.as_deref() == Some("TOKENS") || !self.display_in_currency
     }
+
+    // Token counters are raw units per USD. The billing endpoints already
+    // apply the site's exchange rate and must not use this conversion.
+    fn token_conversion(&self) -> Option<(f64, String)> {
+        let currency = self.currency()?;
+        let mut scale = self.quota_per_unit?;
+        if currency == "CNY" {
+            scale /= self.usd_exchange_rate?;
+        }
+        (scale.is_finite() && scale > 0.0).then_some((scale, currency))
+    }
 }
 
 fn parse_new_api_status(value: &serde_json::Value) -> Option<NewApiStatusMetadata> {
     let data = value.get("data").filter(|data| data.is_object())?;
-    let quota_per_unit = data
-        .get("quota_per_unit")
-        .and_then(json_f64)
-        .filter(|rate| rate.is_finite() && *rate > 0.0);
+    let positive_rate = |field: &str| {
+        data.get(field)
+            .and_then(json_f64)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+    };
+    let quota_per_unit = positive_rate("quota_per_unit");
     let display_in_currency = data
         .get("display_in_currency")
         .and_then(serde_json::Value::as_bool)
@@ -87,6 +101,7 @@ fn parse_new_api_status(value: &serde_json::Value) -> Option<NewApiStatusMetadat
     }
     Some(NewApiStatusMetadata {
         quota_per_unit,
+        usd_exchange_rate: positive_rate("usd_exchange_rate"),
         display_in_currency,
         display_type,
     })
@@ -492,9 +507,10 @@ fn quota_usage_with_status(
         anyhow::bail!("OpenCode Go quota is fetched from the dashboard HTML");
     }
     if parser == ProviderQuotaParser::Generic
-        && let Some(summary) = new_api_token_usage(value, status_meta)
+        && let Some(data) = value.get("data")
+        && data.get("object").and_then(serde_json::Value::as_str) == Some("token_usage")
     {
-        return Ok(summary);
+        return new_api_token_usage(data, status_meta);
     }
     let (used_fields, limit_fields, remaining_fields): (&[&str], &[&str], &[&str]) = match parser {
         ProviderQuotaParser::BaiduOneApi => super::baidu::quota::quota_fields(),
@@ -554,72 +570,75 @@ fn quota_usage_with_status(
 }
 
 fn new_api_token_usage(
-    value: &serde_json::Value,
+    data: &serde_json::Value,
     status_meta: Option<&NewApiStatusMetadata>,
-) -> Option<QuotaUsageSummary> {
-    let data = value.get("data").filter(|data| data.is_object())?;
-    if data.get("object").and_then(serde_json::Value::as_str) != Some("token_usage") {
-        return None;
-    }
+) -> anyhow::Result<QuotaUsageSummary> {
     let unlimited = data
         .get("unlimited_quota")
         .and_then(serde_json::Value::as_bool)
         == Some(true);
-    let top_used = data.get("total_used").and_then(json_f64);
-    let top_granted = data.get("total_granted").and_then(json_f64);
-    let top_available = data.get("total_available").and_then(json_f64);
-
-    // Only substitute the backing account balance when the token explicitly
-    // declares `unlimited_quota: true`. A capped token with 0 quota keeps 0.
-    let use_user_quota = unlimited
-        && data
-            .get("user_quota")
-            .is_some_and(serde_json::Value::is_object);
-
-    let (raw_used, raw_limit, raw_remaining) = if use_user_quota {
-        let user_quota = data.get("user_quota")?;
-        let used = user_quota
-            .get("total_used")
-            .and_then(json_f64)
-            .or(top_used)
-            .filter(|v| v.is_finite() && *v >= 0.0)?;
-        let available = user_quota
-            .get("total_available")
-            .and_then(json_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let granted = user_quota
-            .get("total_granted")
-            .and_then(json_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .or_else(|| available.map(|avail| used + avail));
-        (used, granted, available)
+    // An unlimited key's own counter can run below zero. Only its account
+    // reports spendable funds. A capped key keeps its own balance, even at zero.
+    let quota = if unlimited {
+        data.get("user_quota").filter(|value| value.is_object())
     } else {
-        let used = top_used.filter(|v| v.is_finite() && *v >= 0.0)?;
-        let available = top_available.filter(|v| v.is_finite() && *v >= 0.0);
-        let granted = top_granted
+        Some(data)
+    };
+    let amount = |value: &serde_json::Value, field: &str| {
+        value
+            .get(field)
+            .and_then(json_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .or_else(|| available.map(|avail| used + avail));
-        (used, granted, available)
     };
+    let reported_used = quota.and_then(|q| amount(q, "total_used"));
+    let reported_limit = quota.and_then(|q| amount(q, "total_granted"));
+    let wallet = quota.and_then(|q| amount(q, "total_available"));
+    let plan = quota
+        .filter(|_| unlimited)
+        .and_then(|q| amount(q, "subscription_available"));
+    let raw_remaining = match (wallet, plan) {
+        (Some(wallet), Some(plan)) => Some(wallet + plan),
+        _ => wallet.or(plan),
+    };
+    // Some relays return an empty account object when only the key's own
+    // spending is visible. Never pair that spending with account counters.
+    let raw_used = match (reported_used, reported_limit, raw_remaining) {
+        (None, None, None) if unlimited => amount(data, "total_used"),
+        _ => reported_used,
+    };
+    anyhow::ensure!(
+        raw_used.is_some() || raw_remaining.is_some(),
+        "token usage response contains no valid usage or balance"
+    );
+    // A renewing plan and wallet combined do not define a spending limit.
+    let raw_limit = reported_limit.or_else(|| {
+        raw_used
+            .zip(wallet)
+            .filter(|_| plan.is_none())
+            .map(|(used, balance)| used + balance)
+    });
 
-    // Convert from server quota units to currency only when `/api/status`
-    // confirms both `display_in_currency` and the live `quota_per_unit` rate.
-    let (scale, currency) = match status_meta {
-        Some(meta) => match (meta.quota_per_unit, meta.currency()) {
-            (Some(rate), Some(code)) if rate > 0.0 => (rate, Some(code)),
-            _ => (1.0, None),
-        },
-        None => (1.0, None),
-    };
+    // Keep the effective divisor so a change in either rate invalidates a
+    // benchmark delta. Unknown conversion metadata leaves all counters raw.
+    let (scale, currency) = status_meta
+        .and_then(NewApiStatusMetadata::token_conversion)
+        .map_or((1.0, None), |(scale, code)| (scale, Some(code)));
 
     let raw_unit = currency.is_none();
-    let used = raw_used / scale;
+    let used = raw_used.map(|v| v / scale);
     let limit = raw_limit.map(|v| v / scale);
     let remaining = raw_remaining
         .map(|v| v / scale)
-        .or_else(|| limit.map(|l| (l - used).max(0.0)));
-    Some(QuotaUsageSummary {
-        used: Some(used),
+        .or_else(|| limit.zip(used).map(|(l, u)| (l - u).max(0.0)));
+    anyhow::ensure!(
+        [used, limit, remaining]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite),
+        "token usage amount exceeds the supported range"
+    );
+    Ok(QuotaUsageSummary {
+        used,
         limit,
         remaining,
         currency,

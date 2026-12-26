@@ -14,7 +14,7 @@ use crate::plugin_host::{
     store::{InstalledPlanReceipt, bundle_digest},
 };
 
-#[derive(Default)]
+#[derive(Default, Eq, PartialEq)]
 pub struct PluginApproval {
     pub approve_plan: Option<String>,
     pub grant_scope: Vec<String>,
@@ -43,8 +43,8 @@ pub(super) struct Candidate {
     artifact: Value,
 }
 
-pub(super) fn recorded_source(plugin: &LoadedPlugin) -> &str {
-    let stored = &plugin.record.source;
+pub(super) fn recorded_source(record: &InstalledPluginRecord) -> &str {
+    let stored = &record.source;
     stored
         .strip_prefix("market:")
         .or_else(|| stored.strip_prefix("local:"))
@@ -69,7 +69,7 @@ pub(super) fn update_source(
     previous: &LoadedPlugin,
     source: Option<&str>,
 ) -> anyhow::Result<String> {
-    let recorded = recorded_source(previous);
+    let recorded = recorded_source(&previous.record);
     let external = ExternalSource::parse(recorded)?;
     if let Some(external) = &external {
         ensure!(
@@ -97,7 +97,7 @@ pub(super) fn update_source(
 
 pub fn source_diagnostics(id: &str) -> anyhow::Result<Value> {
     let previous = load_plugin(&root()?, id)?;
-    let source = recorded_source(&previous);
+    let source = recorded_source(&previous.record);
     let receipt = &previous.record.plan;
     let external = ExternalSource::parse(source)?;
     let details = if let Some(external) = external {
@@ -128,7 +128,7 @@ pub fn source_diagnostics(id: &str) -> anyhow::Result<Value> {
 
 pub async fn check_update(id: &str, candidate: Option<&str>) -> anyhow::Result<Value> {
     let previous = load_plugin(&root()?, id)?;
-    let recorded = recorded_source(&previous);
+    let recorded = recorded_source(&previous.record);
     let candidate = match (candidate, ExternalSource::parse(recorded)?) {
         (Some(source), _) => update_source(&previous, Some(source))?,
         (None, Some(external)) => {
@@ -200,7 +200,7 @@ fn diagnostic_source(source: &str) -> String {
 
 async fn preview(source: &str, expected_id: Option<&str>) -> anyhow::Result<Value> {
     let staging = tempfile::tempdir().context("create plugin preview directory")?;
-    let candidate = Candidate::stage(source, staging.path(), true).await?;
+    let candidate = Candidate::stage(source, staging.path(), true, None).await?;
     let manifest = &candidate.manifest;
     ensure!(
         expected_id.is_none_or(|id| id == manifest.id),
@@ -401,24 +401,42 @@ impl Candidate {
         source: &str,
         stage: &Path,
         prefer_negotiated: bool,
+        expected_identity: Option<&str>,
     ) -> anyhow::Result<Self> {
         let source = source.trim();
         ensure!(!source.is_empty(), "plugin source must not be empty");
+        // Recovery must not contact a different registry or copy a redirected
+        // local directory, even when it happens to serve identical bytes.
+        let check_source = |identity: &str| -> anyhow::Result<()> {
+            ensure!(
+                expected_identity.is_none_or(|expected| expected == identity),
+                PlanDenial::Stale("the original plugin source has changed")
+            );
+            Ok(())
+        };
         if let Some(external) = ExternalSource::parse(source)? {
+            let identity = external.identity();
+            check_source(&identity)?;
             let (manifest, artifact) = external.stage(stage).await?;
             return Ok(Self {
                 manifest,
                 source: external.spec(),
-                identity: external.identity(),
+                identity,
                 artifact,
             });
         }
-        if Path::new(source).is_dir() {
-            let src = std::fs::canonicalize(source).context("resolve local plugin source")?;
+        // A working directory named after a market ID must not shadow its receipt.
+        let local = expected_identity
+            .map_or_else(|| Path::new(source).is_dir(), |s| s.starts_with("local:"));
+        if local {
+            let src = tokio::fs::canonicalize(source)
+                .await
+                .context("resolve local plugin source")?;
             let source = format!(
                 "local:{}",
                 src.to_str().context("plugin source is not UTF-8")?
             );
+            check_source(&source)?;
             let dst = stage.to_path_buf();
             let manifest =
                 tokio::task::spawn_blocking(move || copy_local_plugin_dir(&src, &dst)).await??;
@@ -430,6 +448,7 @@ impl Candidate {
             });
         }
         if source.starts_with("http://") || source.starts_with("https://") {
+            check_source(source)?;
             let manifest = download_and_extract_bundle(source, None, stage).await?;
             return Ok(Self {
                 manifest,
@@ -440,6 +459,8 @@ impl Candidate {
         }
         validate_plugin_id(source)?;
         let index_url = market_url()?;
+        let identity = format!("market:{index_url}#{source}");
+        check_source(&identity)?;
         let index = fetch_market_index(&index_url).await?;
         let entry = index
             .plugins
@@ -469,7 +490,7 @@ impl Candidate {
         Ok(Self {
             manifest,
             source: format!("market:{}", entry.id),
-            identity: format!("market:{index_url}#{}", entry.id),
+            identity,
             artifact: json!({
                 "kind": "market", "index": index_url, "url": url,
                 "sha256": digest.to_ascii_lowercase(), "negotiated": negotiated.is_some(),

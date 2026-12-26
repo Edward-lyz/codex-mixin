@@ -150,7 +150,7 @@ pub(crate) fn bundle_digest(dir: &Path) -> anyhow::Result<String> {
         .collect())
 }
 
-fn validate_plan_receipt(
+pub(crate) fn validate_plan_receipt(
     dir: &Path,
     manifest: &PluginManifest,
     record: &InstalledPluginRecord,
@@ -593,6 +593,16 @@ pub fn load_installed_plugins(root: &Path) -> anyhow::Result<Vec<LoadedPlugin>> 
                         || a.accepted.contains("privacy.detect@1")
                 }));
         if !dir.join(MANIFEST_FILE_NAME).is_file() {
+            if required
+                && record.plan.is_some()
+                && dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                anyhow::bail!(
+                    "mandatory plugin policy {id} is missing. Restore the approved package with `plugin update {id}`"
+                );
+            }
             ensure!(!required, "mandatory plugin policy {id} is missing");
             continue;
         }

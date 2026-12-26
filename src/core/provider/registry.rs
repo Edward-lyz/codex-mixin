@@ -701,30 +701,27 @@ impl ProviderRegistry {
         if let Some(resolved) = self.resolve(model) {
             return Some(resolved);
         }
-        let mut matched: Option<(&ProviderRuntime, &ProviderModel)> = None;
-        for provider in &self.providers {
-            if !provider.definition.enabled {
-                continue;
-            }
-            for candidate in &provider.definition.cached_models {
-                if !provider
-                    .definition
-                    .selected_models
-                    .iter()
-                    .any(|selected| selected == &candidate.id)
-                    || !candidate.id.eq_ignore_ascii_case(model)
-                {
-                    continue;
-                }
-                if matched.is_some() {
-                    return None;
-                }
-                matched = Some((provider, candidate));
-            }
+        // An explicit but hidden/disabled slug must never become an alias for
+        // a different provider. Reserved IDs belong to the gateway router.
+        if validate_catalog_slug(model).is_err()
+            || self
+                .known_routes
+                .keys()
+                .any(|slug| slug.eq_ignore_ascii_case(model))
+        {
+            return None;
         }
-        let (provider, candidate) = matched?;
-        let catalog_slug = catalog_model_slug(&candidate.id, provider.id());
-        self.resolve(&catalog_slug)
+        // The route table already includes the effective selection (including
+        // All) and excludes unavailable or disabled entries.
+        let mut matches = self
+            .routes
+            .iter()
+            .filter(|(_, target)| target.upstream_model_id.eq_ignore_ascii_case(model));
+        let (slug, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.resolve(slug)
     }
 
     pub fn routable_models(&self) -> impl Iterator<Item = ResolvedProviderModel<'_>> {

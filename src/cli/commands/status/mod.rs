@@ -418,6 +418,12 @@ pub(in crate::cli) async fn models(json_output: bool) -> anyhow::Result<()> {
     let models = state.fetch_models().await?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&models)?);
+    } else if models.is_empty() {
+        eprintln!("No models are available in the current gateway configuration.");
+        eprintln!(
+            "Run `codex-mixin provider list` to check enabled providers and model selections."
+        );
+        eprintln!("Run `codex-mixin doctor --quick` to diagnose missing models.");
     } else {
         for model in models {
             println!("{}", model.id);

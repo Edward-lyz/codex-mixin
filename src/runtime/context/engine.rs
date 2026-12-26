@@ -188,18 +188,31 @@ impl ContextEngine {
         base: &str,
         instructions: Option<&str>,
         items: &[Value],
+        previous_response_id: Option<&str>,
     ) -> Result<String> {
         let Some(instructions) = instructions.filter(|text| !text.is_empty()) else {
             return Ok(base.to_owned());
         };
-        // A chained request carries no item array; it continues the session by
-        // definition, so it can neither fork nor re-anchor. A checkpoint item
-        // is the same promise: the token is bound to this session, and the
-        // items it expands to cannot be compared against the archive here.
-        if items.is_empty() || items.iter().any(checkpoint::is_checkpoint_item) {
+        // Checkpoints are authenticated and expanded after session selection.
+        if items.iter().any(checkpoint::is_checkpoint_item) {
             return Ok(base.to_owned());
         }
         let persona = persona_fingerprint(instructions);
+        // Both strings and arrays can carry just the new turn. Resolve the
+        // owner before treating a missing array as an empty conversation.
+        if let Some(previous) = previous_response_id
+            && let Some(owner) = self.lock()?.response_owner(previous)?
+        {
+            if owner == base || owner == forked_session(base, &persona) {
+                return Ok(owner);
+            }
+            // Let begin_chained_turn reject a foreign owner without changing
+            // the persona anchor for this thread.
+            return Ok(base.to_owned());
+        }
+        if items.is_empty() {
+            return Ok(base.to_owned());
+        }
         let (history_len, divergence, drops_summary) = self.history_shape(base, items)?;
         let mut anchors = self.lock_anchors()?;
         let continues = history_len > 0 && divergence == history_len;
@@ -614,8 +627,9 @@ impl ContextEngine {
         incoming: &[Value],
     ) -> Result<Vec<Value>> {
         let store = self.lock()?;
+        let owner = store.response_owner(response_id)?;
         let Some(recorded) = store.response_output(session, response_id)? else {
-            if let Some(owner) = store.response_owner(response_id)? {
+            if let Some(owner) = owner {
                 bail!(
                     "response id {response_id} belongs to context session {}",
                     crate::context::types::session_display_name(&owner)
