@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use codex_mixin::error::{TLS_CERTIFICATE_EVENT, is_tls_trust_failure};
+use codex_mixin::error::TLS_CERTIFICATE_EVENT;
 
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::runtime::{daemon_metadata_path, load_daemon_metadata};
@@ -135,16 +135,39 @@ fn resolved_gateway_log_path() -> anyhow::Result<Option<PathBuf>> {
     crate::cli::runtime::resolve_gateway_log_path(load_daemon_metadata)
 }
 
-/// Whether the latest recorded gateway run rejected an upstream certificate.
-/// Returns the fixed event summary, never the log line: a shared report must
-/// not carry upstream URLs, headers or free-form upstream error text.
-/// `None` covers both "no such event" and "the log cannot be inspected", and
-/// the sibling `gateway_log` check reports which of the two it is.
-pub(super) fn latest_upstream_certificate_failure() -> Option<&'static str> {
-    let path = gateway_log_path()?;
-    let tail = read_current_run(&path).ok()?;
-    tail.current_run
-        .lines()
-        .any(is_tls_trust_failure)
-        .then_some(TLS_CERTIFICATE_EVENT)
+/// What the latest recorded gateway run shows about upstream certificates.
+pub(super) enum CertificateEvidence {
+    /// The fixed event the gateway writes when it observes a typed
+    /// certificate rejection. Free-form error text is not evidence.
+    Rejected,
+    /// The log was inspected and the latest run has no such event.
+    Clear,
+    /// No log could be inspected: no verifiable path, unreadable file, or no
+    /// run recorded yet. This is unknown, not a clean bill of health.
+    Unknown,
+}
+
+/// Reads the standalone certificate event, never free-form error text: a
+/// plain HTTP error or a rejected request that mentions certificates must not
+/// be diagnosed as a TLS handshake failure. The gateway writes this event
+/// only when it observes the typed certificate rejection.
+pub(super) fn latest_upstream_certificate_failure() -> CertificateEvidence {
+    let Some(path) = gateway_log_path() else {
+        return CertificateEvidence::Unknown;
+    };
+    match read_current_run(&path) {
+        Ok(tail) if tail.current_run.trim().is_empty() => CertificateEvidence::Unknown,
+        Ok(tail) => {
+            let rejected = tail
+                .current_run
+                .lines()
+                .any(|line| line.contains(TLS_CERTIFICATE_EVENT));
+            if rejected {
+                CertificateEvidence::Rejected
+            } else {
+                CertificateEvidence::Clear
+            }
+        }
+        Err(_) => CertificateEvidence::Unknown,
+    }
 }

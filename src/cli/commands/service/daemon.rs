@@ -316,8 +316,16 @@ pub(crate) async fn restart(
 }
 
 pub(crate) fn logs(lines: usize, follow: bool) -> anyhow::Result<()> {
-    let log_file =
-        resolve_gateway_log_path(load_daemon_metadata)?.unwrap_or_else(default_log_file_path);
+    // A relative daemon log predates `--log-file` being made absolute, and
+    // `service logs` has always read it from the current directory. Only
+    // doctor must refuse it, because a report runs from an arbitrary working
+    // directory and would attribute an unrelated file to the gateway.
+    let log_file = match load_daemon_metadata()? {
+        Some(daemon) => daemon.log_file,
+        None => {
+            resolve_gateway_log_path(load_daemon_metadata)?.unwrap_or_else(default_log_file_path)
+        }
+    };
     if !log_file.exists() {
         anyhow::bail!("log file does not exist: {}", log_file.display());
     }

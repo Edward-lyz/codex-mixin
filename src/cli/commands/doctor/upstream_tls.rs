@@ -1,6 +1,7 @@
+use codex_mixin::error::TLS_CERTIFICATE_EVENT;
 use codex_mixin::provider::ProviderDefinition;
 
-use crate::cli::commands::doctor::log::latest_upstream_certificate_failure;
+use crate::cli::commands::doctor::log::{CertificateEvidence, latest_upstream_certificate_failure};
 use crate::cli::commands::doctor::{DoctorCheck, DoctorStatus};
 use crate::cli::proxy_trust;
 
@@ -20,32 +21,32 @@ pub(super) fn check_upstream_tls_trust(providers: &[ProviderDefinition]) -> Doct
     const ID: &str = "upstream_tls_trust";
     const NAME: &str = "Upstream TLS trust";
     let report = proxy_trust::report(providers);
-    let certificate_failure = latest_upstream_certificate_failure();
-    match (certificate_failure, report.in_effect) {
-        (Some(summary), true) => DoctorCheck::new(
+    let evidence = latest_upstream_certificate_failure();
+    match (evidence, report.in_effect) {
+        (CertificateEvidence::Rejected, true) => DoctorCheck::new(
             ID,
             NAME,
             DoctorStatus::Error,
-            format!("{summary} in the latest gateway run, and a proxy is configured"),
+            format!("{TLS_CERTIFICATE_EVENT} in the latest gateway run, and a proxy is configured"),
         )
-        .detail(format!("event: {summary}"))
+        .detail(format!("event: {TLS_CERTIFICATE_EVENT}"))
         .hint(format!(
             "confirm whether the proxy intercepts TLS for these hosts: {}",
             proxy_targets(&report)
         )),
-        (Some(summary), false) => DoctorCheck::new(
+        (CertificateEvidence::Rejected, false) => DoctorCheck::new(
             ID,
             NAME,
             DoctorStatus::Error,
-            format!("{summary} in the latest gateway run with no proxy configured"),
+            format!("{TLS_CERTIFICATE_EVENT} in the latest gateway run with no proxy configured"),
         )
-        .detail(format!("event: {summary}"))
+        .detail(format!("event: {TLS_CERTIFICATE_EVENT}"))
         .hint(
             "no proxy is configured for these upstreams. Check the upstream certificate itself: \
              validity dates, the chain it presents, and whether an enterprise or self-signed CA \
              must be trusted. `codex-mixin service logs -n 200` has the underlying error.",
         ),
-        (None, true) => DoctorCheck::new(
+        (CertificateEvidence::Clear, true) => DoctorCheck::new(
             ID,
             NAME,
             DoctorStatus::Ok,
@@ -56,12 +57,31 @@ pub(super) fn check_upstream_tls_trust(providers: &[ProviderDefinition]) -> Doct
             "a configured proxy is not a failure by itself. If upstream requests start failing \
              with certificate errors, check whether the proxy intercepts TLS for these hosts.",
         ),
-        (None, false) => DoctorCheck::new(
+        (CertificateEvidence::Clear, false) => DoctorCheck::new(
             ID,
             NAME,
             DoctorStatus::Ok,
             "no upstream certificate failure in the latest gateway run and no proxy configured",
         ),
+        (CertificateEvidence::Unknown, true) => DoctorCheck::new(
+            ID,
+            NAME,
+            DoctorStatus::Warning,
+            "no gateway run log to inspect; a proxy is configured, but upstream certificate \
+             failures cannot be confirmed or ruled out",
+        )
+        .detail(proxy_targets(&report))
+        .hint(
+            "run the gateway once and re-run doctor. If upstream requests fail with certificate \
+             errors, check whether the proxy intercepts TLS for these hosts.",
+        ),
+        (CertificateEvidence::Unknown, false) => DoctorCheck::new(
+            ID,
+            NAME,
+            DoctorStatus::Warning,
+            "no gateway run log to inspect, so upstream certificate trust is unknown",
+        )
+        .hint("run the gateway once and re-run doctor; the gateway_log check says why no log was read"),
     }
 }
 

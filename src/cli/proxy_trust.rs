@@ -10,7 +10,7 @@
 //! does not parse as a supported proxy endpoint is reported as a fixed
 //! placeholder instead of the original text.
 
-use codex_mixin::platform::proxy::ProxySelection;
+use codex_mixin::platform::proxy::{ProxyOrigin, ProxySelection};
 use codex_mixin::provider::ProviderDefinition;
 
 /// Which layer of the proxy policy answered for the upstream hosts.
@@ -36,8 +36,8 @@ impl ProxySource {
 pub(super) struct ProxiedHost {
     pub(super) host: String,
     pub(super) proxy: String,
-    /// Whether the environment supplied this exact proxy URL. Compared before
-    /// redaction: a credential in `HTTPS_PROXY` must not be mistaken for a
+    /// Recorded when the policy resolves, not inferred by comparing proxy
+    /// strings: a credential in `HTTPS_PROXY` must not be mistaken for a
     /// different, system-configured proxy.
     pub(super) from_environment: bool,
 }
@@ -52,7 +52,6 @@ pub(super) struct ProxyReport {
 /// Resolves the proxy policy for every enabled provider's base URL.
 pub(super) fn report(providers: &[ProviderDefinition]) -> ProxyReport {
     let selection = ProxySelection::from_process();
-    let environment = environment_proxies();
     let mut targets: Vec<ProxiedHost> = Vec::new();
     for provider in providers.iter().filter(|provider| provider.enabled) {
         let Ok(url) = reqwest::Url::parse(&provider.base_url) else {
@@ -61,13 +60,13 @@ pub(super) fn report(providers: &[ProviderDefinition]) -> ProxyReport {
         let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
             continue;
         };
-        let Some(proxy) = selection.select(url.scheme(), host, port) else {
+        let Some((proxy, origin)) = selection.select_with_origin(url.scheme(), host, port) else {
             continue;
         };
         let target = ProxiedHost {
             host: host.to_owned(),
             proxy: proxy_endpoint(&proxy),
-            from_environment: environment.contains(&proxy),
+            from_environment: origin == ProxyOrigin::Environment,
         };
         if !targets.contains(&target) {
             targets.push(target);
@@ -116,23 +115,4 @@ fn proxy_endpoint(proxy: &str) -> String {
         .map(|port| format!(":{port}"))
         .unwrap_or_default();
     format!("{}://{host}{port}", url.scheme())
-}
-
-/// The proxy endpoints the environment can answer with, already redacted.
-/// Used only to label a proxy the policy already resolved, never to resolve
-/// one.
-fn environment_proxies() -> Vec<String> {
-    [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .filter_map(|name| std::env::var(name).ok())
-    .filter(|value| !value.trim().is_empty())
-    .map(|value| proxy_endpoint(&value))
-    .collect()
 }

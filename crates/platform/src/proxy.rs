@@ -32,6 +32,15 @@ fn first_env(env_lookup: &dyn Fn(&str) -> Option<String>, names: &[&str]) -> Opt
         .filter(|value| !value.trim().is_empty())
 }
 
+/// Where a resolved proxy came from. Diagnostics need this as structured
+/// metadata: comparing the selected proxy string against the environment
+/// mislabels a credential-bearing environment proxy as a system one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProxyOrigin {
+    Environment,
+    System,
+}
+
 /// Static proxy settings configured in the operating system.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SystemProxy {
@@ -70,6 +79,21 @@ impl ProxySelection {
     /// Returns the proxy URL to use, or `None` for a direct connection.
     /// `scheme` is the target scheme (`http`, `https`, `ws`, `wss`).
     pub fn select(&self, scheme: &str, host: &str, port: u16) -> Option<String> {
+        self.select_with_origin(scheme, host, port)
+            .map(|(proxy, _)| proxy)
+    }
+
+    /// The resolved proxy plus the layer that answered for it.
+    ///
+    /// Diagnostics need the layer as structured metadata: comparing the
+    /// selected proxy string against the environment mislabels a
+    /// credential-bearing environment proxy as a system one.
+    pub fn select_with_origin(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<(String, ProxyOrigin)> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let secure = matches!(scheme, "https" | "wss");
         if let Some(no_proxy) = self.env.no_proxy.as_deref()
@@ -87,7 +111,7 @@ impl ProxySelection {
         }
         .or(self.env.all_proxy.as_deref());
         if let Some(proxy) = from_env {
-            return Some(proxy.to_owned());
+            return Some((proxy.to_owned(), ProxyOrigin::Environment));
         }
         // Loopback never follows the OS proxy; explicit environment settings
         // keep their historical behavior and are limited by `NO_PROXY`.
@@ -98,11 +122,12 @@ impl ProxySelection {
         if matches_bypass_list(system.bypass.iter().map(String::as_str), host, port) {
             return None;
         }
-        if secure {
+        let proxy = if secure {
             system.https.clone().or_else(|| system.http.clone())
         } else {
             system.http.clone()
-        }
+        }?;
+        Some((proxy, ProxyOrigin::System))
     }
 
     /// Routes a `reqwest` client through this policy. The closure answers

@@ -6,7 +6,10 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::error::{GatewayError, TLS_TRUST_HINT, format_error_chain, is_tls_trust_failure};
+use crate::error::{
+    GatewayError, TLS_CERTIFICATE_EVENT, TLS_TRUST_HINT, format_error_chain, is_tls_trust_failure,
+    tls_trust_failure,
+};
 use crate::platform::{DesktopNotification, show_notification};
 
 /// A broken interception proxy fails every upstream request, so the user is
@@ -57,7 +60,24 @@ impl IntoResponse for GatewayError {
 
 fn log_gateway_error(error: &GatewayError) {
     let error_chain = format_error_chain(error);
-    if is_tls_trust_failure(&error_chain) {
+    // Typed, not a substring match on free-form error text: an ordinary HTTP
+    // error or a rejected request must not be reported as a TLS failure.
+    // `Upstream`/`UpstreamStatus` carry a rendered message, so the string
+    // form is the fallback only for those variants.
+    let tls_failure = match error {
+        GatewayError::Http(_) | GatewayError::Io(_) | GatewayError::Other(_) => {
+            tls_trust_failure(error)
+        }
+        GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } => {
+            is_tls_trust_failure(&error_chain)
+        }
+        GatewayError::BadRequest(_)
+        | GatewayError::Unauthorized
+        | GatewayError::Forbidden(_)
+        | GatewayError::PayloadTooLarge
+        | GatewayError::Json(_) => false,
+    };
+    if tls_failure {
         report_tls_trust_failure();
     }
     match error {
@@ -85,6 +105,10 @@ fn report_tls_trust_failure() {
         hint = TLS_TRUST_HINT,
         "upstream TLS certificate is not trusted; check the proxy policy and the upstream certificate"
     );
+    // A standalone, fixed event that doctor consumes. Free-form error text is
+    // not evidence of a handshake failure: only this line, written when the
+    // typed certificate rejection above was observed, counts as one.
+    tracing::warn!(event = TLS_CERTIFICATE_EVENT, "{TLS_CERTIFICATE_EVENT}");
     notify_tls_trust_failure_once();
 }
 
