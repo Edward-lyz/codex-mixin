@@ -267,6 +267,11 @@ async fn gemini_inbound_keeps_json_schema_unions_separate_from_native_parameters
     {
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded[0]["tools"][0]["function"]["parameters"], schema);
+        assert!(
+            !recorded[0]
+                .to_string()
+                .contains("__mixin_json_schema_functions")
+        );
         assert_eq!(
             recorded[0]["tools"][1]["function"]["parameters"],
             json!({"type":"object","properties":{"id":{"anyOf":[{"type":"string"},{"type":"null"}]}}})
@@ -286,6 +291,78 @@ async fn gemini_inbound_keeps_json_schema_unions_separate_from_native_parameters
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
     }
     assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn gemini_native_json_schema_keeps_unions_and_null_enum_values_on_the_wire() {
+    let (upstream, requests) = spawn_mock_gemini().await;
+    let mut config = test_config(upstream);
+    let provider = &mut config.providers[0];
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".to_owned();
+    provider.cached_models = vec![ProviderModel {
+        id: "gemini-2.5-pro".to_owned(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gemini-2.5-pro".to_owned()];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let schema = json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "rating":{"type":["integer","number","null"]},
+            "kind":{"type":["string","null"],"enum":["book","null",null]},
+            "nested":{"type":"array","items":true}
+        },
+        "required":["kind"]
+    });
+    let mut body = json!({
+        "contents":[{"role":"user","parts":[{"text":"Find books."}]}],
+        "tools":[{"functionDeclarations":[
+            {"name":"lookup.books","description":"Find books","parametersJsonSchema":schema},
+            {"name":"read","parameters":{"type":"OBJECT","properties":{"id":{"type":"STRING"}}}}
+        ]}]
+    });
+    for generation in [
+        None,
+        Some(json!({})),
+        Some(json!({"temperature":0.4,"maxOutputTokens":128})),
+    ] {
+        if let Some(value) = generation.as_ref() {
+            body["generationConfig"] = value.clone();
+        }
+        let response = client
+            .post(format!(
+                "{gateway}/v1beta/models/gemini-2.5-pro-custom:generateContent"
+            ))
+            .header("x-goog-api-key", "gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let reply: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["candidates"][0]["finishReason"], "STOP");
+        let captured = requests.lock().unwrap();
+        let sent = captured.last().unwrap();
+        let declarations = &sent["tools"][0]["functionDeclarations"];
+        assert_eq!(declarations[0]["name"], "lookup_books");
+        assert_eq!(declarations[0]["parametersJsonSchema"], schema);
+        assert!(declarations[0].get("parameters").is_none());
+        assert_eq!(
+            declarations[1]["parameters"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert!(declarations[1].get("parametersJsonSchema").is_none());
+        assert!(!sent.to_string().contains("__mixin_json_schema_functions"));
+        if let Some(generation) = generation {
+            assert_eq!(sent["generationConfig"], generation);
+        } else {
+            assert!(sent["generationConfig"]["maxOutputTokens"].is_u64());
+        }
+    }
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

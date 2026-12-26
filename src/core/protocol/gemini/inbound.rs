@@ -381,6 +381,7 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
             .ok_or_else(|| bad("tools must be an array"))?;
         let mut mapped = Vec::new();
         let mut names = HashSet::new();
+        let mut json_schema_names = serde_json::Map::new();
         for tool in tools {
             fields(tool, &["functionDeclarations"], "tool")?;
             let declarations = tool
@@ -398,6 +399,9 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
                     return Err(bad("duplicate function declaration"));
                 }
                 let schema = function_parameters(declaration)?;
+                if declaration.get("parametersJsonSchema").is_some() {
+                    json_schema_names.insert(name.to_owned(), Value::Bool(true));
+                }
                 let mut function = json!({"type":"function", "name":name,"parameters":schema});
                 if let Some(description) = declaration.get("description") {
                     if !description.is_string() {
@@ -409,6 +413,15 @@ fn options(body: &Value, converted: &mut Value) -> Result<(), GatewayError> {
             }
         }
         converted["tools"] = json!(mapped);
+        if !json_schema_names.is_empty() {
+            // Keep dialect information in the existing Gemini-only sidecar.
+            // A canonical Responses function must not carry private fields.
+            let config = &mut converted["__mixin_gemini_generation_config"];
+            let explicit = config.is_object();
+            config[super::JSON_SCHEMA_FUNCTIONS] = json!({
+                "names":json_schema_names, "explicitConfig":explicit
+            });
+        }
     }
     if let Some(config) = body.get("toolConfig") {
         fields(config, &["functionCallingConfig"], "toolConfig")?;

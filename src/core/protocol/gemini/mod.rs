@@ -10,6 +10,7 @@ use crate::protocol::openai_chat::convert_tools;
 
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
 pub const MAX_GEMINI_FUNCTION_DECLARATIONS: usize = 128;
+const JSON_SCHEMA_FUNCTIONS: &str = "__mixin_json_schema_functions";
 
 /// Stable function Gemini calls to invoke a tool a client tool_search returned.
 /// Gemini only calls declared functions, but every declaration is part of the
@@ -387,11 +388,33 @@ pub(crate) fn convert_to_gemini(
     let hosted_search = extract_hosted_search(&active_tools, body, &model, is_gemini)?;
     let (tools_chat, mut tool_names) = convert_tools(Some(&active_tools))?;
 
+    // Read schemas from the active tool set, never from the sidecar. This
+    // preserves filtering and changes made by the request pipeline.
+    let mut json_schemas = std::collections::HashMap::new();
+    if let Some(names) =
+        body["__mixin_gemini_generation_config"][JSON_SCHEMA_FUNCTIONS]["names"].as_object()
+    {
+        for tool in active_tools.as_array().into_iter().flatten() {
+            if tool["type"] == "function"
+                && let Some(name) = tool["name"].as_str()
+                && names.contains_key(name)
+                && let Some(schema) = tool.get("parameters").filter(|s| s.is_object())
+            {
+                json_schemas.insert(sanitize_tool_name(name), schema);
+            }
+        }
+    }
     let mut function_declarations = Vec::new();
     for tool in tools_chat {
         if let Some(function) = tool.get("function") {
             let name = function.get("name").cloned().unwrap_or(json!(""));
             let description = function.get("description").cloned().unwrap_or(json!(""));
+            if let Some(schema) = name.as_str().and_then(|s| json_schemas.get(s)) {
+                function_declarations.push(json!({
+                    "name":name, "description":description, "parametersJsonSchema":schema
+                }));
+                continue;
+            }
             let mut parameters = function.get("parameters").cloned().unwrap_or(json!({
                 "type": "object",
                 "properties": {}
@@ -503,9 +526,13 @@ fn extract_hosted_search(
 fn build_generation_config(body: &Value, model: &str) -> Result<Option<Value>, GatewayError> {
     if let Some(config) = body
         .get("__mixin_gemini_generation_config")
-        .filter(|v| v.is_object())
+        .and_then(Value::as_object)
     {
-        return Ok(Some(config.clone()));
+        let mut config = config.clone();
+        let metadata = config.remove(JSON_SCHEMA_FUNCTIONS);
+        if !config.is_empty() || metadata.is_none_or(|m| m["explicitConfig"] != false) {
+            return Ok(Some(Value::Object(config)));
+        }
     }
     let mut generation_config = serde_json::Map::new();
     let mut max_tokens = body
