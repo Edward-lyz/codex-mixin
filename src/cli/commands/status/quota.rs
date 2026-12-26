@@ -253,6 +253,10 @@ pub(crate) async fn quota(json_output: bool, provider_filter: Option<&str>) -> a
                 println!(
                     "{provider_label}: used {used} / {limit} {currency}, remaining {remaining}"
                 );
+            } else if !used.is_null() && !remaining.is_null() {
+                println!(
+                    "{provider_label}: used {used} {currency}, remaining {remaining} {currency}"
+                );
             } else if !used.is_null() {
                 println!("{provider_label}: used {used} {currency}");
             } else {

@@ -8,6 +8,7 @@ integration-b|grok_reasoning_effort.rs
 integration-b|official_client_contexts.rs
 integration-b|opencode_report_plugin.rs
 integration-b|provider_probe_cache.rs
+integration-b|provider_quota.rs
 integration-b|report_hook.rs
 integration-c|agy_dynamic.rs
 integration-c|agy_resume.rs
