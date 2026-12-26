@@ -8,7 +8,7 @@ pub(super) fn infer_seconds(
     if let Some(seconds) = window_seconds.filter(|seconds| *seconds > 0) {
         return Some(seconds);
     }
-    let id = quota_id.unwrap_or_default().to_ascii_lowercase();
+    let id = quota_id.unwrap_or_default().trim().to_ascii_lowercase();
     let label = label.to_ascii_lowercase();
     // Older labels can have a provider prefix separated by a middle dot.
     // Descriptive text ending in "Weekly" alone does not establish a period.
@@ -16,10 +16,16 @@ pub(super) fn infer_seconds(
     // Match complete ID components, including the old compound IDs. A
     // numeric suffix or part of a name like "biweekly" is ambiguous.
     let has_id = |name: &str| {
-        id.match_indices(name).any(|(start, found)| {
-            !id[..start].ends_with(char::is_alphanumeric)
-                && !id[start + found.len()..].starts_with(char::is_alphanumeric)
-        })
+        // Without a bucket ID the CLI joins the group and its caption with
+        // a slash. Only a complete period name in that caption is evidence.
+        if let Some((_, caption)) = id.split_once('/') {
+            return caption.trim() == name;
+        }
+        !id.contains(char::is_whitespace)
+            && id.match_indices(name).any(|(start, found)| {
+                !id[..start].ends_with(char::is_alphanumeric)
+                    && !id[start + found.len()..].starts_with(char::is_alphanumeric)
+            })
     };
     if has_id("five_hour") || has_id("5h") || label == "5h" || label.ends_with(" 5h") {
         Some(5 * 3_600)
