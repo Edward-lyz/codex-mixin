@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
+use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MessageRequest {
@@ -72,40 +76,71 @@ fn deserialize_catalog_models<'de, D>(deserializer: D) -> Result<Vec<ModelInfo>,
 where
     D: serde::Deserializer<'de>,
 {
-    // Catalogs may repeat keys or emit both canonical names and their aliases.
-    // Value keeps the last duplicate. Prefer each usable canonical value.
-    let models = Vec::<Value>::deserialize(deserializer)?;
+    // Keep the last duplicate key and the original spelling of each number.
+    // A float could round an invalid limit to a plausible whole token count.
+    let models = Vec::<BTreeMap<String, Box<RawValue>>>::deserialize(deserializer)?;
     models
         .into_iter()
-        .map(|mut model| {
-            if let Some(fields) = model.as_object_mut() {
-                if let Some(name) = fields.remove("name")
-                    && fields.get("display_name").is_none_or(Value::is_null)
-                {
-                    fields.insert("display_name".to_owned(), name);
-                }
-                // LiteLLM may only advertise an input limit. An unusable optional
-                // budget must not hide another limit or invalidate the whole list.
-                for keys in [
-                    ["context_window", "context_length", "max_input_tokens"],
-                    ["max_output_tokens", "max_tokens", "max_completion_tokens"],
-                ] {
-                    // Remove all aliases before serde checks for duplicate fields.
-                    let limits = keys.map(|key| {
-                        let value = fields.remove(key)?;
-                        if !value.is_null() && !value.is_u64() {
-                            tracing::debug!(field = key, "ignoring malformed catalog token limit");
-                        }
-                        value.as_u64().filter(|&tokens| tokens > 0)
-                    });
-                    if let Some(limit) = limits.into_iter().flatten().next() {
-                        fields.insert(keys[0].to_owned(), Value::from(limit));
-                    }
-                }
+        .map(|mut fields| {
+            if let Some(name) = fields.remove("name")
+                && fields.get("display_name").is_none_or(|v| v.get() == "null")
+            {
+                fields.insert("display_name".to_owned(), name);
             }
-            serde_json::from_value(model).map_err(serde::de::Error::custom)
+            // LiteLLM may only advertise an input limit. Remove all aliases
+            // before serde checks for duplicate fields, even after a match.
+            let [context_window, max_output_tokens] = [
+                ["context_window", "context_length", "max_input_tokens"],
+                ["max_output_tokens", "max_tokens", "max_completion_tokens"],
+            ]
+            .map(|keys| {
+                let limits = keys.map(|key| {
+                    let value = fields.remove(key)?;
+                    let limit = catalog_token_limit(&value);
+                    if limit.is_none() && !matches!(value.get(), "null" | "0") {
+                        tracing::debug!(field = key, "ignoring malformed catalog token limit");
+                    }
+                    limit
+                });
+                limits.into_iter().flatten().next()
+            });
+            let fields = fields.iter().map(|(k, v)| (k.as_str(), v.as_ref()));
+            let mut model =
+                ModelInfo::deserialize(MapDeserializer::<_, serde_json::Error>::new(fields))
+                    .map_err(<D::Error as serde::de::Error>::custom)?;
+            model.context_window = context_window;
+            model.max_output_tokens = max_output_tokens;
+            Ok(model)
         })
         .collect()
+}
+
+// Codex reads windows as signed 64-bit integers. Compare the decimal point
+// with the last nonzero digit to accept 6e5 or 600000.0 without rounding.
+fn catalog_token_limit(value: &RawValue) -> Option<u64> {
+    let raw = value.get();
+    if !raw.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    if let Ok(tokens) = raw.parse::<i64>() {
+        return (tokens > 0).then_some(tokens as u64);
+    }
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<isize>().ok()?),
+        None => (raw, 0),
+    };
+    let point = mantissa
+        .find('.')
+        .unwrap_or(mantissa.len())
+        .checked_add_signed(exponent)?;
+    let digits = mantissa.replace('.', "");
+    let significant = digits.trim_end_matches('0');
+    let zeros = u32::try_from(point.checked_sub(significant.len())?).ok()?;
+    let tokens = significant
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(10_i64.checked_pow(zeros)?)?;
+    u64::try_from(tokens).ok()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
