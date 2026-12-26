@@ -550,7 +550,16 @@ struct QuotaBucket {
 fn quota_label_and_span(group: &str, bucket: &str, period: Option<&str>) -> (String, Option<u64>) {
     let family = strip_suffix_ignore_case(group.trim(), "models");
     let family = family.split(" and ").next().unwrap_or(family).trim();
-    let mut window = bucket;
+    // Older summaries may supply only "Gemini 4 Argon Weekly Limit".
+    // Strip a complete family name, never a partial word.
+    let mut window = [group.trim(), family]
+        .into_iter()
+        .find_map(|prefix| {
+            let (head, tail) = bucket.split_at_checked(prefix.len())?;
+            (head.eq_ignore_ascii_case(prefix) && tail.starts_with(char::is_whitespace))
+                .then(|| tail.trim_start())
+        })
+        .unwrap_or(bucket);
     for suffix in ["remaining", "limit"] {
         window = strip_suffix_ignore_case(window, suffix);
     }
