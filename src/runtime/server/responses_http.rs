@@ -47,12 +47,7 @@ pub(super) async fn responses(
         body["stream"] = Value::Bool(true);
         let state = state.with_downstream(ClientProtocol::Responses, false);
         let stream = stream_custom_responses(&state, headers, body, route).await?;
-        return Ok(Json(
-            crate::gateway::collect_response_stream(stream)
-                .await?
-                .response,
-        )
-        .into_response());
+        return Ok(Json(crate::gateway::collect_responses_json(stream).await?).into_response());
     }
     let stream = stream_custom_responses(&state, headers, body, route).await?;
     sse_response(stream)
@@ -82,12 +77,7 @@ async fn stream_system_web(
     if streaming {
         return sse_response(stream);
     }
-    Ok(Json(
-        crate::gateway::collect_response_stream(stream)
-            .await?
-            .response,
-    )
-    .into_response())
+    Ok(Json(crate::gateway::collect_responses_json(stream).await?).into_response())
 }
 
 fn log_responses_route(requested_model: &str, route: &ResolvedModelRoute) {

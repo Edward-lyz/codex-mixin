@@ -1,6 +1,11 @@
 use super::state::{AssistantMessagePhase, MapperState};
 use super::*;
 
+// After a truncated answer only an optional usage frame is outstanding.
+// Allow a separate network packet, not a full inference timeout. Heartbeats
+// never renew this single half-second window.
+const USAGE_TRAILER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub(crate) fn map_openai_chat_sse<S, E>(
     upstream: S,
     original_request: Value,
@@ -35,9 +40,21 @@ where
         tokio::pin!(upstream);
         let mut pending = Vec::new();
         let mut finished = false;
-        while let Some(chunk) = upstream.next().await {
+        let mut incomplete = None;
+        'read: loop {
+            let next = match incomplete {
+                Some((_, deadline)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::timeout_at(deadline, upstream.next()).await.unwrap_or(None)
+                }
+                None => upstream.next().await,
+            };
+            let Some(chunk) = next else { break };
             let bytes = match chunk {
                 Ok(bytes) => bytes,
+                Err(_) if incomplete.is_some() => break,
                 Err(err) => {
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
@@ -50,6 +67,9 @@ where
             };
             for event in decoder.push(&bytes) {
                 if event.data == "[DONE]" {
+                    if incomplete.is_some() {
+                        break 'read;
+                    }
                     pending.extend(state.finalize_chat_completed(image_routes.as_ref()));
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
@@ -58,6 +78,7 @@ where
                 }
                 let data = match serde_json::from_str::<Value>(&event.data) {
                     Ok(data) => data,
+                    Err(_) if incomplete.is_some() => break 'read,
                     Err(error) => {
                         if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
                         if let Some(failed) = state.emit_failed(format!("invalid upstream SSE JSON: {error}")) {
@@ -66,6 +87,9 @@ where
                         return;
                     }
                 };
+                if incomplete.is_some() && !data["choices"].as_array().is_some_and(Vec::is_empty) {
+                    break 'read;
+                }
                 state.note_reported_model(data["model"].as_str());
                 if let Some(error) = data.get("error") {
                     if let Some(combined) = coalesce_events(&mut pending) {
@@ -96,6 +120,9 @@ where
                     }
                     if let Some(cached) = crate::protocol::extract_cached_read_tokens(usage) {
                         state.usage.cached_tokens = Some(cached);
+                    }
+                    if incomplete.is_some() {
+                        break 'read;
                     }
                 }
                 let Some(choice) = data.get("choices").and_then(Value::as_array).and_then(|choices| choices.first()) else {
@@ -159,10 +186,13 @@ where
                         }
                     }
                     Some(reason @ ("length" | "content_filter")) => {
+                        // include_usage may send counters in a final choices:[]
+                        // frame. Do not admit any more content after the finish.
                         let reason = if reason == "length" { "max_output_tokens" } else { "content_filter" };
-                        pending.extend(state.finalize_chat_incomplete(reason));
-                        if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
-                        return;
+                        incomplete = Some((reason, tokio::time::Instant::now() + USAGE_TRAILER_GRACE));
+                        if !data["usage"].is_null() {
+                            break 'read;
+                        }
                     }
                     _ => {}
                 }
@@ -171,14 +201,17 @@ where
                 yield Ok(combined);
             }
         }
-        if !decoder.remaining().is_empty() || !finished {
+        if let Some((reason, _)) = incomplete {
+            pending.extend(state.finalize_chat_incomplete(reason));
+        } else if !decoder.remaining().is_empty() || !finished {
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
             if let Some(failed) = state.emit_failed("Chat stream ended before a finish reason or [DONE]") {
                 yield Ok(failed);
             }
             return;
+        } else {
+            pending.extend(state.finalize_chat_completed(image_routes.as_ref()));
         }
-        pending.extend(state.finalize_chat_completed(image_routes.as_ref()));
         if let Some(combined) = coalesce_events(&mut pending) {
             yield Ok(combined);
         }
