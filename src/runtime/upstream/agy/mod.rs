@@ -190,7 +190,6 @@ impl UpstreamAccess {
         &self,
         provider: &ProviderRuntime,
         upstream_model_id: &str,
-        catalog_slug: &str,
         hash_key: Option<&str>,
         mut payload: Value,
     ) -> Result<reqwest::Response, GatewayError> {
@@ -206,16 +205,7 @@ impl UpstreamAccess {
                 native.as_ref(),
                 payload,
             )
-            .await
-            .inspect_err(|error| {
-                tracing::error!(
-                    provider_id = provider.id(),
-                    catalog_slug = %catalog_slug,
-                    upstream_model_id = %upstream_model_id,
-                    error = %crate::error::format_error_chain(error),
-                    "provider gemini generate content request failed before receiving a response"
-                );
-            })?;
+            .await?;
         if upstream.status() == reqwest::StatusCode::UNAUTHORIZED
             && let Some(native) = native.as_ref()
         {

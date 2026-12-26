@@ -13,7 +13,9 @@ pub enum GatewayError {
     PayloadTooLarge,
     #[error("upstream error: {0}")]
     Upstream(String),
-    #[error("{context} returned {status}: {body}")]
+    // A relay may echo credentials or the entire prompt in an error. Only the
+    // HTTP passthrough adapter should copy that body, never Display or a log.
+    #[error("{context} returned {status}")]
     UpstreamStatus {
         status: StatusCode,
         body: String,

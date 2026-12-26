@@ -37,7 +37,16 @@ pub(super) async fn responses(
     {
         let (body, _) = crate::images::normalize_provider_images_blocking(body).await?;
         return forward_official_responses(&state, endpoint, upstream_model_id, headers, body)
-            .await;
+            .await
+            .inspect_err(|error| {
+                crate::upstream::transport_log::log_provider_failure(
+                    &endpoint.provider_id,
+                    &requested_model,
+                    upstream_model_id,
+                    crate::provider::ProviderProtocol::OpenAiResponses,
+                    error,
+                );
+            });
     }
     // Custom routes and response hooks consume a canonical stream internally.
     // Collect for JSON clients with the same total deadline as Chat/Messages.
