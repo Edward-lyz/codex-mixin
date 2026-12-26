@@ -140,6 +140,91 @@ async fn validate_checks_the_local_host_before_installing_or_running_a_plugin() 
 }
 
 #[tokio::test]
+async fn required_refresh_needs_a_declared_key_before_it_can_be_granted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("src");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let validate = ["plugin", "validate", path, "--json"];
+    let mut m = manifest("refresh-check");
+    m["requires"] = json!(["auth.refresh@1"]);
+    m["permissions"] = json!({"secrets":"own_namespace"});
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(root, &validate, "missing_capability: auth.refresh@1").await;
+
+    m["permissions"]["credentials"] = json!({"auth.refresh":[]});
+    write(&dir, "mixin-plugin.json", &m);
+    rejected(
+        root,
+        &validate,
+        r#"permissions.credentials["auth.refresh"]"#,
+    )
+    .await;
+    fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
+    rejected(
+        root,
+        &["plugin", "plan", path, "--json"],
+        "missing_capability: auth.refresh@1",
+    )
+    .await;
+
+    m["settings_schema"] = json!([{"key":"session","label":"Session","kind":"secret"}]);
+    m["permissions"]["credentials"]["auth.refresh"] = json!(["session"]);
+    write(&dir, "mixin-plugin.json", &m);
+    assert_eq!(run_cli_json(root, &validate, &[]).await["executed"], false);
+    rejected(
+        root,
+        &["plugin", "install", path, "--grant", "auth.refresh@1"],
+        "requires an explicit --grant-credential auth.refresh:KEY",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn optional_auth_status_checks_the_key_for_each_method() {
+    for (credentials, refresh, browser) in [
+        (
+            json!({"auth.complete":["session"]}),
+            "unsupported",
+            "not_granted",
+        ),
+        (
+            json!({"auth.refresh":["session"],"auth.complete":[]}),
+            "not_granted",
+            "unsupported",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("src");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        let mut m = manifest("optional-auth");
+        m["optional"] = json!(["auth.refresh@1", "auth.browser@1"]);
+        m["settings_schema"] = json!([{"key":"session","label":"Session","kind":"secret"}]);
+        m["permissions"] = json!({
+            "secrets":"own_namespace", "auth_origins":["https://login.example.invalid"],
+            "credentials":credentials
+        });
+        write(&dir, "mixin-plugin.json", &m);
+        fs::write(dir.join("main.mjs"), FIXTURE).unwrap();
+        let valid = run_cli_json(root, &["plugin", "validate", path, "--json"], &[]).await;
+        assert_eq!(valid["optional"], m["optional"]);
+        run_cli_json(
+            root,
+            &["plugin", "install", path, "--grant", "ui.view@1", "--json"],
+            &[],
+        )
+        .await;
+        let status = run_cli_json(root, &["plugin", "status", "--json"], &[]).await;
+        let unavailable = &status["plugins"][0]["unavailable_optional"];
+        assert_eq!(unavailable["auth.refresh@1"], refresh);
+        assert_eq!(unavailable["auth.browser@1"], browser);
+    }
+}
+
+#[tokio::test]
 async fn staged_negotiation_optional_grants_and_legacy_first_frame() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
