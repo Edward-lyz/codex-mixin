@@ -63,7 +63,10 @@ out({ type: 'system', subtype: 'init' });
 const onInput = async text => {
   text = text.trim();
   turns += 1;
-  out({ rate: limits });
+  const rate = text.includes('five-hour only')
+    ? Object.fromEntries(Object.entries(limits).filter(([name]) => name.includes('-5h-')))
+    : limits;
+  out({ rate });
   if (text.includes('Reply with exactly OK')) {
     message([{ type: 'text', text: 'OK' }], 'end_turn');
     return;
@@ -437,29 +440,34 @@ async fn claude_code_cache_warmup_repeats_and_records_its_turn() {
     }
 }
 
-#[tokio::test]
-async fn claude_code_login_serves_tool_turns_on_one_cli_process() {
-    let root = tempfile::tempdir().unwrap();
-    let bin = install_fake_cli(root.path());
+async fn start_claude_gateway(root: &Path) -> (Gateway, SocketAddr, std::ffi::OsString) {
+    let bin = install_fake_cli(root);
     let path = std::env::join_paths(
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let address: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut command = common::tokio_cli(root.path());
+    let mut command = common::tokio_cli(root);
     command
-        .env("PATH", path)
+        .env("PATH", &path)
         .args(["serve", "--bind", &address.to_string(), "--no-client-sync"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let _gateway = Gateway(command.spawn().unwrap());
+    let gateway = Gateway(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(15);
     while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
         assert!(Instant::now() < deadline, "gateway did not listen");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    (gateway, address, path)
+}
+
+#[tokio::test]
+async fn claude_code_login_serves_tool_turns_on_one_cli_process() {
+    let root = tempfile::tempdir().unwrap();
+    let (_gateway, address, _) = start_claude_gateway(root.path()).await;
     let mut input = vec![json!({
         "type": "message",
         "role": "user",
@@ -507,6 +515,87 @@ async fn claude_code_login_serves_tool_turns_on_one_cli_process() {
     assert_eq!(output_text(&third), "process turn 2: again");
 }
 
+#[tokio::test]
+async fn partial_reply_keeps_the_active_week_with_its_original_capture_time() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("oauth/claude-code-limits.json");
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    let now = chrono::Utc::now();
+    let captured = now.timestamp_millis() - 3_600_000;
+    let week_reset = now.timestamp() + 86_400;
+    // Older snapshots timestamped the whole reply. On restart the first
+    // reply can report only the five-hour allowance (yetone/magpie 980a4b98).
+    fs::write(
+        &snapshot,
+        json!({
+            "captured_at_ms": captured,
+            "windows": {
+                "five_hour": {"utilization": 0.1, "reset": now.timestamp() - 60},
+                "seven_day": {"utilization": 0.25, "reset": week_reset}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
+    let mut input = Vec::new();
+    for attempt in 0..3 {
+        if attempt == 2 {
+            let mut previous: Value =
+                serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+            previous["windows"]["seven_day"]["reset"] = json!(now.timestamp() - 30);
+            fs::write(&snapshot, previous.to_string()).unwrap();
+        }
+        input.push(json!({
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": format!("Reply with exactly OK (five-hour only, {attempt})")}]
+        }));
+        assert_eq!(output_text(&turn(address, &input).await), "OK");
+        input.push(json!({
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK"}]
+        }));
+        let output = common::tokio_cli(root.path())
+            .env("PATH", &path)
+            .args(["--no-tui", "quota", "--provider", "claude-code", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows[0]["quota_id"], "five_hour");
+        assert_eq!(rows[0]["used"], 35.0);
+        assert_eq!(rows[0]["window_seconds"], 18_000);
+        let observed =
+            chrono::DateTime::parse_from_rfc3339(rows[0]["stale_at"].as_str().unwrap()).unwrap();
+        assert!(observed.timestamp_millis() > captured);
+        if attempt == 2 {
+            assert_eq!(rows.len(), 1, "the expired week must stay gone");
+            continue;
+        }
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["quota_id"], "seven_day");
+        assert_eq!(rows[1]["remaining"], 75.0);
+        assert_eq!(rows[1]["window_seconds"], 604_800);
+        assert_eq!(
+            rows[1]["reset_at"],
+            chrono::DateTime::from_timestamp(week_reset, 0)
+                .unwrap()
+                .to_rfc3339()
+        );
+        assert_eq!(
+            rows[1]["stale_at"],
+            chrono::DateTime::from_timestamp_millis(captured)
+                .unwrap()
+                .to_rfc3339()
+        );
+    }
+}
+
 #[test]
 fn claude_code_allowance_from_replies_reaches_quota() {
     // Reuses the gateway test's login layout; the allowance arrives with replies.
@@ -526,7 +615,8 @@ fn claude_code_allowance_from_replies_reaches_quota() {
     std::fs::create_dir_all(login.parent().unwrap()).unwrap();
     std::fs::write(&login, r#"{"claudeAiOauth":{"refreshToken":"refresh"}}"#).unwrap();
     let bin = install_fake_cli(root.path());
-    let output = common::cli(root.path())
+    let mut quota = common::cli(root.path());
+    quota
         .env(
             "PATH",
             std::env::join_paths(
@@ -535,9 +625,8 @@ fn claude_code_allowance_from_replies_reaches_quota() {
             )
             .unwrap(),
         )
-        .args(["--no-tui", "quota", "--provider", "claude-code", "--json"])
-        .output()
-        .unwrap();
+        .args(["--no-tui", "quota", "--provider", "claude-code", "--json"]);
+    let output = quota.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -549,4 +638,25 @@ fn claude_code_allowance_from_replies_reaches_quota() {
     assert_eq!(rows[0]["used"], 35.0);
     assert_eq!(rows[0]["remaining"], 65.0);
     assert_eq!(rows[1]["used"], 5.0);
+
+    // A missing measurement cannot stand in for a reported zero.
+    fs::write(
+        &snapshot,
+        json!({
+            "captured_at_ms": chrono::Utc::now().timestamp_millis(),
+            "windows": {
+                "five_hour": {"reset": reset},
+                "seven_day": {"utilization": 0.0, "reset": 0}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = quota.output().unwrap();
+    assert!(output.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["quota_id"], "seven_day");
+    assert_eq!(rows[0]["used"], 0.0);
+    assert_eq!(rows[0]["reset_at"], Value::Null);
 }
