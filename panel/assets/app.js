@@ -615,12 +615,15 @@ function setPanelToken(token) {
   state.agents = null;
   state.agentsError = null;
   agentView = newAgentView();
+  resetRouteCatalog();
+  routing.selected = null;
+  routing.draft = null;
   // The previous operation can still finish on its own panel. Its dialog
   // and callbacks must no longer own the controls of this session.
   state.busy = false;
   if ($("#operation").open) $("#operation").close();
   if ($("#confirm").open) $("#confirm").close("cancel");
-  if (["apps", "usage"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
+  if (["apps", "usage", "routing"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
   resetUsageSession();
 }
 
@@ -720,10 +723,11 @@ function navigate(pageId, options = {}) {
     contextArchive.loading = false;
   }
   if (changed && state.page === "plugins" && pluginView.detail) closeSheet();
-  // Re-read routes on entry unless an unsaved draft would be lost.
-  if (changed && page.id === "routing" && !routing.draft?.dirty) {
-    routing.data = null;
-    routing.draft = null;
+  if (changed && state.page === "routing" && $("#sheet").open) closeSheet();
+  // A trip to Providers can change the picker even while editing a route.
+  if (changed && page.id === "routing") {
+    resetRouteCatalog();
+    if (!routing.draft?.dirty) routing.draft = null;
   }
   state.page = page.id;
   const url = `#${page.id}`;
@@ -2952,13 +2956,22 @@ const fusionPreviewForEffort = (effortId) => (effortId === "standard" ? "single"
 const routing = { data: null, loading: false, error: null, selected: null, draft: null, enter: true, fusionPreview: "single", failoverSim: false };
 let routingRequest = 0;
 
+function resetRouteCatalog() {
+  ++routingRequest;
+  routing.data = null;
+  routing.loading = false;
+  routing.error = null;
+}
+
 async function loadRoutes() {
   const request = ++routingRequest;
   routing.loading = true;
   routing.error = null;
   try {
     const data = await api("/api/routes");
-    if (request === routingRequest) routing.data = data;
+    if (request !== routingRequest) return;
+    routing.data = data;
+    return data;
   } catch (error) {
     if (request === routingRequest) routing.error = error.message;
   } finally {
@@ -3540,8 +3553,9 @@ async function saveRoute(button) {
   if (!result) return;
   routing.selected = route.id ? ROUTE_PREFIX + route.id : route.source;
   routing.draft = null;
-  await loadRoutes();
-  const saved = (routing.data?.routes || []).find((row) => row.model === routing.selected);
+  const data = await loadRoutes();
+  if (!data) return;
+  const saved = (data.routes || []).find((row) => row.model === routing.selected);
   if (saved) routing.draft = { kind: saved.kind, route: structuredClone(saved), oldModel: saved.model, dirty: false };
   render({ animate: false });
 }
@@ -3550,9 +3564,10 @@ async function routeAction(action, model, messages) {
   const result = await runAction(null, action, { model }, messages);
   if (!result) return;
   if (action === "route_delete") { routing.selected = null; routing.draft = null; }
-  await loadRoutes();
+  const data = await loadRoutes();
+  if (!data) return;
   if (routing.draft?.oldModel) {
-    const saved = (routing.data?.routes || []).find((row) => row.model === routing.draft.oldModel);
+    const saved = (data.routes || []).find((row) => row.model === routing.draft.oldModel);
     if (saved) routing.draft = { kind: saved.kind, route: structuredClone(saved), oldModel: saved.model, dirty: false };
   }
   render({ animate: false });
@@ -3603,8 +3618,14 @@ function routeEditor(draft) {
 }
 
 RENDERERS.routing = () => {
-  if (!routing.data && !routing.loading && !routing.error) queueMicrotask(loadRoutes);
-  if (routing.error) return card(null, null, h("p", { class: "issue", text: routing.error }));
+  if (!routing.data && !routing.loading && !routing.error) void loadRoutes();
+  if (routing.error) {
+    const retry = h("button", {
+      class: "btn btn-sm", type: "button", text: t("重试"),
+      onclick: () => { resetRouteCatalog(); render({ animate: false }); },
+    });
+    return card(null, null, emptyState(t("模型路由"), routing.error, retry));
+  }
   if (!routing.data) return h("div", { class: "skeleton" });
   const options = routeModelOptions();
   const ids = options.map((model) => model.id);
