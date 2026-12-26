@@ -19,6 +19,115 @@ const MODEL_ID: &str = "probe-cache-regression-model";
 const PROVIDER_IDS: [&str; 2] = ["first", "second"];
 const REFRESH_ROUNDS: usize = 3;
 
+// Sub2API's wallet always reports a balance. Dashboard usage is optional.
+// Synthetic examples follow GatewayHandler.usageUnrestricted and Magpie #881.
+#[tokio::test]
+async fn discover_wallet_without_spend_then_read_actual_charges_without_a_fake_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.json");
+    let metadata = root.path().join("models.json");
+    std::fs::write(&metadata, "{}").unwrap();
+    let stage = Arc::new(AtomicUsize::new(0));
+    let current = stage.clone();
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data": [{"id": MODEL_ID}]})) }),
+        )
+        .route(
+            "/v1/usage",
+            get(move |headers: axum::http::HeaderMap| {
+                let stage = current.load(Ordering::SeqCst);
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer local-test-key");
+                    Json(match stage {
+                        0 => json!({
+                            "mode": "unrestricted", "isValid": true, "unit": "USD",
+                            "remaining": 7.25, "balance": 7.25
+                        }),
+                        1 => json!({
+                            "mode": "unrestricted", "isValid": true, "unit": "USD",
+                            "remaining": 0.0, "balance": 0.0,
+                            "usage": {"total": {"cost": 16.0, "actual_cost": 4.0}}
+                        }),
+                        _ => json!({
+                            "mode": "quota_limited", "isValid": true, "unit": "USD",
+                            "remaining": 6.0,
+                            "quota": {"used": 2.0, "limit": 8.0, "remaining": 6.0}
+                        }),
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = ProviderPreset::Custom.create("wallet", "local-test-key");
+    provider.base_url = format!("http://{address}");
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..StoredGatewayConfig::default()
+        },
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = common::tokio_cli(root.path());
+        cmd.env("PATH", "")
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .arg("--no-tui");
+        cmd
+    };
+    let output = command()
+        .args(["providers", "discover", "wallet"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = codex_mixin::config::load_stored_config_from_path(&config_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.providers[0].quota_url,
+        Some(format!("http://{address}/v1/usage"))
+    );
+    assert_eq!(saved.providers[0].quota_currency.as_deref(), Some("USD"));
+    for (index, (used, limit, remaining)) in [
+        (None, None, 7.25),
+        (Some(4.0), None, 0.0),
+        (Some(2.0), Some(8.0), 6.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        stage.store(index, Ordering::SeqCst);
+        let output = command()
+            .args(["quota", "--provider", "wallet", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0]["error"].is_null(), "{rows:?}");
+        assert_eq!(rows[0]["currency"], "USD");
+        assert_eq!(rows[0]["used"], json!(used));
+        assert_eq!(rows[0]["value"], json!(used));
+        assert_eq!(rows[0]["limit"], json!(limit));
+        assert_eq!(rows[0]["remaining"], remaining);
+    }
+    server.abort();
+}
+
 #[test]
 fn refresh_reuses_probe_results() {
     if let Ok(case) = std::env::var(CHILD_CASE_ENV) {
