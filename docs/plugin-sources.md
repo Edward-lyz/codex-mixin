@@ -33,3 +33,16 @@ codex-mixin --no-tui plugin update my-plugin --source 'npm:@example/mixin-plugin
 `source` 只读安装记录和签发时绑定的来源。npm 的 `update-check` 查询 `latest` 标签，只有更新的版本才会下载并生成候选计划。GitHub 的 `update-check` 默认显示 `pinned`；传入新的固定提交才检查候选。检查不会执行插件或改动安装。实际更新必须显式指定固定版本或提交，并提交该候选的审批摘要。包名或仓库和注册表来源须与原安装同一身份。旧市场、目录和直链沿用原更新方式。
 
 默认来源分别为 `https://registry.npmjs.org` 和 `https://codeload.github.com`。可信镜像可使用环境变量 `CODEX_MIXIN_PLUGIN_NPM_REGISTRY` 或 `CODEX_MIXIN_PLUGIN_GITHUB_ARCHIVE_ORIGIN` 显式指定。镜像值只接受 HTTPS origin 或数值环回 HTTP origin。镜像是审批身份的一部分，切换镜像后已有审批和固定来源的更新授权不会沿用。
+
+## 恢复丢失的插件包
+
+如果 `plugin status` 提示安装目录丢失，且原安装记录和审批回执仍在，可在任意目录用插件 ID 恢复原包。将 `my-plugin` 换成提示中的 ID。
+
+```sh
+codex-mixin --no-tui --json-errors plugin update my-plugin --json
+codex-mixin --no-tui plugin status --json
+```
+
+恢复时省略 `--source` 和所有审批参数。宿主从原来源取回包，核验来源身份、完整包摘要和授权记录后恢复文件。原有设置、授权、启停状态和固定版本保持不变。恢复过程不执行插件代码。可通过 `plugin logs my-plugin --json` 查看 `restored` 事件。
+
+如果来源或包内容变化，命令会拒绝恢复。请核对原来源，或用 `plugin plan SOURCE --json` 重新审查候选包。已有目录中的文件损坏仍会报告校验错误。正常安装的插件继续按上面的更新流程处理。

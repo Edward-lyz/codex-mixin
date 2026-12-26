@@ -81,7 +81,10 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Update from the recorded source; expanding a plan requires fresh approval.
+    /// Update from the recorded source. Expanding a plan requires fresh approval.
+    ///
+    /// If the installed directory is missing, use only the ID to restore the exact
+    /// approved package and keep the existing settings, grants and enabled state.
     Update {
         #[command(flatten)]
         plugin: PluginIdArg,
