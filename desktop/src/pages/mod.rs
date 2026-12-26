@@ -1,4 +1,5 @@
 pub mod agents;
+mod catalog;
 pub mod connection;
 pub mod context;
 pub mod models;
