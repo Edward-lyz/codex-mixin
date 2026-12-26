@@ -564,18 +564,15 @@ impl TokenUsageAggregator {
             })
             .map(|provider| provider.id.clone())
             .collect();
-        let active_models: Vec<String> = {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            providers
-                .iter()
-                .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
-                .chain(state.entries.keys().map(|(_, model_id)| model_id.clone()))
-                .collect()
-        };
+        // Only live routes can need a reported-model lookup. Historical
+        // aliases use the same startup index without keeping it resident.
+        let active_models: Vec<String> = providers
+            .iter()
+            .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
+            .collect();
         let has_persisted = self.persist_path.as_deref().is_some_and(Path::exists);
         if has_persisted || !active_models.is_empty() {
-            let prices = self.prices.current();
-            self.prices.prewarm(&prices, &active_models);
+            let prices = self.prices.prewarm(&active_models);
             if let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) {
                 let connection = Connection::open(path)?;
                 connection.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
@@ -647,8 +644,7 @@ impl TokenUsageAggregator {
         model_id: &str,
     ) -> Option<f64> {
         self.prices
-            .lookup(model_id)
-            .or_else(|| {
+            .lookup_or_else(model_id, |_| {
                 self.agy_providers
                     .contains(provider_id)
                     .then(|| ModelPrices::published_agy_price(model_id, SystemTime::now()))
@@ -669,25 +665,24 @@ impl TokenUsageAggregator {
     ) -> Option<f64> {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
-            let price_for = |id: &str| {
-                self.prices.lookup(id).or_else(|| {
-                    if self.agy_providers.contains(provider_id) {
-                        ModelPrices::published_agy_price(id, SystemTime::now())
-                    } else {
-                        None
-                    }
-                })
-            };
             // A relay can serve several models behind one unpriced name.
-            // Use this reply's identity only for its estimate. Keep the
-            // original route as the aggregation key and honor its zero rate.
-            price_for(model_id)
-                .or_else(|| {
-                    returned_model
-                        .and_then(crate::protocol::openai_events::bounded_reported_model)
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty() && *id != model_id)
-                        .and_then(price_for)
+            // Keep the request's price (including zero) and aggregation key.
+            self.prices
+                .lookup_or_else(model_id, |prices| {
+                    let published = |id: &str| {
+                        if self.agy_providers.contains(provider_id) {
+                            ModelPrices::published_agy_price(id, SystemTime::now())
+                        } else {
+                            None
+                        }
+                    };
+                    published(model_id).or_else(|| {
+                        let id = returned_model
+                            .and_then(crate::protocol::openai_events::bounded_reported_model)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty() && *id != model_id)?;
+                        prices.lookup(id).or_else(|| published(id))
+                    })
                 })
                 .map(|price| {
                     price.cost_usd(

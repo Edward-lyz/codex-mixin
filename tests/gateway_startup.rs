@@ -506,9 +506,9 @@ async fn unpriced_relay_alias_uses_the_reported_model_per_reply() {
     // 100 prompt tokens, 80 cached, 2 output. Alpha selects the long
     // context tier, costing 20 * 4 + 80 * 0.25 + 2 * 8 millionths.
     let cases = [
+        ("alias", "unlisted", None),
         ("alias", "alpha", Some(116)),
         ("alias", "beta", Some(320)),
-        ("alias", "unlisted", None),
         ("sold", "alpha", Some(550)),
         ("free", "beta", Some(0)),
         ("gift", "free", Some(0)),
@@ -570,6 +570,17 @@ async fn unpriced_relay_alias_uses_the_reported_model_per_reply() {
     let address = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0)
         .await
         .bind;
+    // The first three reported names aren't configured routes. During the
+    // catalog recheck interval they must use the same snapshot as "alias".
+    // A cold read here would price "unlisted" and lose alpha and beta.
+    fs::write(
+        &metadata,
+        serde_json::to_vec(&json!({"fixture":{"models":{
+            "unlisted":{"cost":{"input":9,"output":9}}
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(STARTUP_TIMEOUT)
