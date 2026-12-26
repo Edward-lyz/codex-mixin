@@ -89,6 +89,81 @@ async fn proxies_models_and_generates_catalog() {
 }
 
 #[tokio::test]
+async fn model_lookup_returns_only_visible_catalog_entries() {
+    // Count discovery GETs as well as inference POSTs.
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let upstream = spawn_router(Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::BAD_GATEWAY }
+    }))
+    .await;
+    let mut config = test_config(upstream);
+    config.accept_codex_oauth = false;
+    config.providers[0]
+        .selected_models
+        .retain(|id| id != "Kimi-K2.7-Code");
+    config.fusion_profiles.push(fusion_profile());
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let url = format!("{gateway}/v1/models");
+    let list: Value = client
+        .get(&url)
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alias = format!(
+        "mixin-flat-v1-{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("auto/default")
+    );
+    for (path, id) in [
+        ("Claude%20Sonnet%205-custom", "Claude Sonnet 5-custom"),
+        ("auto/default", "auto/default"),
+        ("auto%2Fdefault", "auto/default"),
+        (&alias, "auto/default"),
+    ] {
+        let expected = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        let response = client
+            .get(format!("{url}/{path}"))
+            .bearer_auth("gateway-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(&response.json::<Value>().await.unwrap(), expected, "{path}");
+    }
+    for id in ["Kimi-K2.7-Code-custom", "auto/missing"] {
+        let response = client
+            .get(format!("{url}/{id}"))
+            .bearer_auth("gateway-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "model_not_found");
+    }
+    if cfg!(feature = "client-auth") {
+        for id in ["auto/default", "auto/missing"] {
+            let denied = client.get(format!("{url}/{id}")).send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn uses_baidu_available_models_as_authoritative_catalog_source() {
     let upstream_url = spawn_baidu_metadata_upstream().await;
     let mut config = test_config(upstream_url);

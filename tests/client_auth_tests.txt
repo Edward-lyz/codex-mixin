@@ -3,6 +3,7 @@
 cors|tests/cors.rs|cors_covers_success_and_errors
 gateway_http|tests/gateway_http/auth.rs|auth::claude_desktop_auth_obeys_build_feature
 gateway_http|tests/gateway_http/auth.rs|auth::responses_auth_obeys_build_feature
+gateway_http|tests/gateway_http/providers.rs|providers::model_lookup_returns_only_visible_catalog_entries
 gateway_startup|tests/gateway_startup.rs|running_gateway_serves_a_rotated_client_key
 crommacode|tests/crommacode_agent.rs|authenticated_crommacode_account_passes_gateway_auth
 crommacode|tests/crommacode_agent.rs|client_auth_reconnect_upgrades_a_legacy_keyless_record
