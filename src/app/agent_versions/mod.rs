@@ -629,7 +629,13 @@ fn inspect_cli(spec: &AgentSpec, bin: PathBuf, app_version: Option<String>) -> L
     } else {
         read_small_text(&bin, SHIM_MAX_BYTES).map(|text| text.replace('\\', "/"))
     };
-    let updater = detect_updater(spec, &bin, &real, shim.as_deref());
+    let target = shim.as_deref().and_then(npm_shim_target);
+    let adjacent = target.and_then(adjacent_npm_entry);
+    let version = adjacent.and_then(|entry| npm_shim_version(spec, &bin, entry));
+    // A conflicting local manifest also rules out an updater based on that
+    // shim. A package manager with a separate store still has its own lookup.
+    let target = target.filter(|_| adjacent.is_none() || version.is_some());
+    let updater = detect_updater(spec, &bin, &real, target);
     if let Some(updater) = &updater {
         info.via = Some(updater.via.to_owned());
         info.command = Some(updater.display_command());
@@ -645,7 +651,7 @@ fn inspect_cli(spec: &AgentSpec, bin: PathBuf, app_version: Option<String>) -> L
             ),
         );
     }
-    let probe = installed_version(spec, &bin, &real, shim.as_deref());
+    let probe = installed_version(&bin, &real, version);
     info.version = probe.value;
     if let Some(error) = probe.error {
         push_error(&mut info, error);
@@ -683,7 +689,7 @@ fn detect_updater(
     spec: &AgentSpec,
     bin: &Path,
     real: &Path,
-    shim: Option<&str>,
+    target: Option<&str>,
 ) -> Option<Updater> {
     if let Some(updater) = self_updater(spec, bin, real) {
         return Some(updater);
@@ -692,7 +698,7 @@ fn detect_updater(
         return Some(updater);
     }
     for package in spec.npm {
-        if let Some(updater) = node_updater(package, bin, real, shim) {
+        if let Some(updater) = node_updater(package, bin, real, target) {
             return Some(updater);
         }
     }
@@ -763,13 +769,13 @@ fn brew_install(real: &Path) -> Option<(PathBuf, String, bool)> {
 /// The updater of a CLI a Node package manager installed globally: its
 /// binary leads into a global `node_modules`, or is a launcher script that
 /// names one.
-fn node_updater(package: &str, bin: &Path, real: &Path, shim: Option<&str>) -> Option<Updater> {
+fn node_updater(package: &str, bin: &Path, real: &Path, target: Option<&str>) -> Option<Updater> {
     let real_text = slash_text(real);
     let mark = format!("node_modules/{package}/");
     let package_at = real_text.find(&format!("/{mark}"));
     // A manager's path alone is not proof that this is the requested package.
     // pnpm shims can name a store elsewhere, so identity and location differ.
-    if package_at.is_none() && shim.is_none_or(|text| !text.contains(&mark)) {
+    if package_at.is_none() && target.is_none_or(|path| !path.contains(&mark)) {
         return None;
     }
     let modules = package_at
@@ -979,17 +985,10 @@ fn cache() -> &'static Cache {
 
 /// What the CLI at `bin` says its version is, asked again only once the
 /// binary it runs changes.
-fn installed_version(
-    spec: &AgentSpec,
-    bin: &Path,
-    real: &Path,
-    shim: Option<&str>,
-) -> CachedAnswer {
+fn installed_version(bin: &Path, real: &Path, shim_version: Option<String>) -> CachedAnswer {
     // An in-place package update need not change the launcher. Re-read its
     // metadata before consulting the cache or starting a version probe.
-    if let Some(version) =
-        npm_installed_version(real).or_else(|| npm_shim_version(spec, bin, shim?))
-    {
+    if let Some(version) = shim_version.or_else(|| npm_installed_version(real)) {
         return CachedAnswer {
             value: Some(version),
             error: None,
@@ -1015,24 +1014,69 @@ fn npm_manifest(directory: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&content).ok()
 }
 
+/// Read npm's Node invocations, ignoring comments, assignments and printed
+/// examples. Both branches of a generated wrapper must name the same script.
+fn npm_shim_target(shim: &str) -> Option<&str> {
+    let mut entries = shim.lines().filter_map(|line| {
+        let line = line.trim();
+        let invocation = if line.starts_with("endLocal & ") {
+            // cmd-shim ends its environment setup on the invocation line.
+            line.rsplit_once(" & ")?.1
+        } else {
+            line.strip_prefix("exec ")
+                .or_else(|| line.strip_prefix("$input | & "))
+                .or_else(|| line.strip_prefix("& "))
+                .or_else(|| line.strip_prefix('@'))
+                .unwrap_or(line)
+        };
+        let (host, arguments) = invocation.trim_start().split_once(char::is_whitespace)?;
+        if !matches!(
+            host.trim_matches('"'),
+            "node" | "$basedir/node" | "$PROG_EXE" | "node$exe" | "$basedir/node$exe" | "%_prog%"
+        ) {
+            return None;
+        }
+        let (target, tail) = arguments.trim_start().strip_prefix('"')?.split_once('"')?;
+        matches!(tail.trim(), "\"$@\"" | "%*" | "$args").then_some(target)
+    });
+    let first = entries.next()?;
+    entries.all(|entry| entry == first).then_some(first)
+}
+
+fn adjacent_npm_entry(target: &str) -> Option<&str> {
+    [
+        "$basedir/",
+        "$basedir_win/",
+        "%dp0%/",
+        "%~dp0",
+        "$PSScriptRoot/",
+    ]
+    .into_iter()
+    .find_map(|base| target.strip_prefix(base))?
+    .strip_prefix("node_modules/")
+}
+
 /// A script alone is not proof that a nearby package owns the command.
 /// Require the agent's package, its declared entry point and npm's quoted
 /// launcher-relative argument. Never use a path extracted from the script.
-fn npm_shim_version(spec: &AgentSpec, bin: &Path, shim: &str) -> Option<String> {
+fn npm_shim_version(spec: &AgentSpec, bin: &Path, relative: &str) -> Option<String> {
     let package = spec
         .npm
         .iter()
         .copied()
-        .find(|name| shim.contains(&format!("node_modules/{name}/")))?;
+        .find(|name| relative.starts_with(&format!("{name}/")))?;
     let directory = bin.parent()?.join("node_modules").join(package);
     let manifest = npm_manifest(&directory)?;
     if manifest["name"].as_str()? != package {
         return None;
     }
-    let entries = &manifest["bin"];
-    let entry = entries
-        .as_str()
-        .or_else(|| entries.get(spec.command?)?.as_str())?;
+    let command = spec.command?;
+    // npm's string shorthand exports exactly the package's unscoped name.
+    let entry = match &manifest["bin"] {
+        serde_json::Value::String(path) if package.rsplit('/').next()? == command => path.as_str(),
+        serde_json::Value::Object(entries) => entries.get(command)?.as_str()?,
+        _ => return None,
+    };
     let entry = entry.strip_prefix("./").unwrap_or(entry);
     if !Path::new(entry)
         .components()
@@ -1040,10 +1084,7 @@ fn npm_shim_version(spec: &AgentSpec, bin: &Path, shim: &str) -> Option<String> 
     {
         return None;
     }
-    let referenced = ["$basedir/", "%dp0%/", "%~dp0", "$PSScriptRoot/"]
-        .iter()
-        .any(|base| shim.contains(&format!("\"{base}node_modules/{package}/{entry}\"")));
-    if !referenced || !directory.join(entry).is_file() {
+    if relative != format!("{package}/{entry}") || !directory.join(entry).is_file() {
         return None;
     }
     let version = manifest["version"].as_str()?;
