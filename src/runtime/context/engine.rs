@@ -373,9 +373,12 @@ impl ContextEngine {
         window_tokens: u64,
     ) -> Result<TurnView> {
         let mut store = self.lock()?;
-        if let Some(owner) = store.response_owner(response_id)?
-            && owner != session
-        {
+        let Some(owner) = store.response_owner(response_id)? else {
+            require_client_history(response_id, &incoming)?;
+            drop(store);
+            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
+        };
+        if owner != session {
             bail!(
                 "response id {response_id} belongs to context session {}",
                 session_display_name(&owner)
@@ -388,14 +391,9 @@ impl ContextEngine {
             drop(store);
             return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
         }
-        let anchor = store.response_anchor(session, response_id)?;
-        let Some((mut output, prefix_len, tip)) = anchor else {
-            if incoming.is_empty() {
-                bail!("unknown response id {response_id}");
-            }
-            drop(store);
-            return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
-        };
+        let (mut output, prefix_len, tip) = store
+            .response_anchor(session, response_id)?
+            .with_context(|| format!("unknown response id {response_id}"))?;
         if output.iter().any(checkpoint::is_checkpoint_item) {
             // A compaction response carries a checkpoint instead of assistant
             // output. Replaying it as history would expose the opaque item, so
@@ -621,13 +619,7 @@ impl ContextEngine {
                     crate::context::types::session_display_name(&owner)
                 );
             }
-            if incoming.is_empty() {
-                bail!("unknown response id {response_id}");
-            }
-            tracing::warn!(
-                response_id,
-                "context engine rebuilds an unknown response id from the client history"
-            );
+            require_client_history(response_id, incoming)?;
             return Ok(incoming.to_vec());
         };
         let mut full = store.history_items(session)?;
@@ -1114,6 +1106,24 @@ fn session_aliases(id: &str) -> [String; 4] {
         )
         .to_string(),
     ]
+}
+
+/// An opening prompt can match an archived prefix even when the client sent
+/// only a delta. Require evidence of a previous reply before replacing history.
+fn require_client_history(response_id: &str, incoming: &[Value]) -> Result<()> {
+    let includes_reply = incoming.len() > 1
+        && incoming.iter().any(|item| {
+            item["role"] == "assistant"
+                || matches!(
+                    item["type"].as_str(),
+                    Some("function_call" | "custom_tool_call" | "tool_search_call")
+                )
+        });
+    if !includes_reply {
+        bail!("unknown response id {response_id}. Resend the full conversation history");
+    }
+    tracing::warn!("context engine rebuilds an unknown response id from the client history");
+    Ok(())
 }
 
 fn common_prefix_length(left: &[Value], right: &[Value]) -> Result<usize> {

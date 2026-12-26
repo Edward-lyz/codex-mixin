@@ -757,6 +757,86 @@ async fn context_expands_a_chained_request_from_the_archive() {
 }
 
 #[tokio::test]
+async fn context_missing_response_rejects_deltas_but_accepts_client_history() {
+    let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(upstream);
+    config.context.enabled = true;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("context.db");
+    let gateway = spawn_gateway_with_context(config, &path).await;
+    let session = "context-missing-response";
+    let checkpoint = request_context_checkpoint(&gateway, session).await;
+    let client = reqwest::Client::new();
+    let send = |endpoint: &str, input: Value| {
+        client
+            .post(format!("{gateway}/v1/{endpoint}"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", session)
+            .json(&json!({
+                "model": "DeepSeek-V4-Flash-custom", "stream": endpoint == "responses",
+                "previous_response_id": "resp_missing", "input": input
+            }))
+            .send()
+    };
+    let opening = json!({
+        "type":"message","role":"user",
+        "content":[{"type":"input_text","text":"distinctive opening request"}]
+    });
+    let next = json!({"type":"message","role":"user","content":"follow up"});
+    for (endpoint, input) in [
+        ("responses", json!("follow up")),
+        ("responses", json!([next])),
+        (
+            "responses",
+            json!([{"type":"function_call_output","call_id":"call_1","output":"ok"}]),
+        ),
+        // A shared opening is insufficient evidence of a previous answer.
+        ("responses/compact", json!([opening, next])),
+    ] {
+        let response = send(endpoint, input).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+        let error = response.text().await.unwrap();
+        assert!(error.contains("unknown response id"), "{error}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let counts: (usize, usize) = connection
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM history), (SELECT COUNT(*) FROM responses)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        counts,
+        (3, 1),
+        "a rejected delta must not change the archive"
+    );
+    let replay = replay_context_checkpoint(&gateway, session, &checkpoint).await;
+    replay.error_for_status().unwrap().bytes().await.unwrap();
+    assert!(
+        requests.lock().unwrap()[0]["messages"]
+            .to_string()
+            .contains("the first answer")
+    );
+
+    let history = json!([
+        {"role":"user","content":"distinctive opening request"},
+        {"role":"assistant","content":"client answer"},
+        next
+    ]);
+    let response = send("responses", history).await.unwrap();
+    response.error_for_status().unwrap().bytes().await.unwrap();
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    let history = recorded[1]["messages"].to_string();
+    for text in ["distinctive opening request", "client answer", "follow up"] {
+        assert_eq!(history.matches(text).count(), 1, "{history}");
+    }
+    assert!(!history.contains("the first answer"), "{history}");
+}
+
+#[tokio::test]
 async fn context_chained_request_continues_after_expired_compressed_bodies() {
     let (upstream_url, requests) = spawn_mock_upstream(MockMode::ContextCompressThenText).await;
     let mut config = test_config(upstream_url);
