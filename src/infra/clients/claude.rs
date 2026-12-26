@@ -224,16 +224,25 @@ fn read_backup(managed: &Value, settings_path: &Path) -> anyhow::Result<Settings
 }
 
 pub fn is_managed(settings_path: &Path) -> anyhow::Result<bool> {
-    Ok(managed_settings(settings_path, false)?.is_some())
+    Ok(read_settings(settings_path, false)?
+        .as_ref()
+        .is_some_and(has_marker))
 }
 
-fn managed_settings(settings_path: &Path, registered: bool) -> anyhow::Result<Option<Value>> {
+fn has_marker(settings: &Value) -> bool {
+    settings
+        .pointer("/codex_mixin_managed/marker")
+        .and_then(Value::as_str)
+        == Some(MANAGED_MARKER)
+}
+
+fn read_settings(settings_path: &Path, registered: bool) -> anyhow::Result<Option<Value>> {
     let raw = match std::fs::read(settings_path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    // Registered settings must be readable even if damage removed the marker.
+    // A registered file may still depend on the gateway after losing its marker.
     if !registered && !String::from_utf8_lossy(&raw).contains(MANAGED_MARKER) {
         return Ok(None);
     }
@@ -247,32 +256,38 @@ fn managed_settings(settings_path: &Path, registered: bool) -> anyhow::Result<Op
         settings.is_object(),
         "Claude Code settings must be a JSON object"
     );
-    let managed = settings
-        .pointer("/codex_mixin_managed/marker")
-        .and_then(Value::as_str)
-        == Some(MANAGED_MARKER);
-    Ok(managed.then_some(settings))
+    Ok(Some(settings))
 }
 
-pub(crate) fn profile_key(
+pub(crate) enum ProfileAccess {
+    Unmanaged,
+    MarkerOnly,
+    Managed(String),
+    MissingMarker(String),
+}
+
+pub(crate) fn profile_access(
     settings_path: &Path,
     registered: bool,
-) -> anyhow::Result<Option<String>> {
-    let Some(settings) = managed_settings(settings_path, registered)? else {
-        return Ok(None);
+) -> anyhow::Result<ProfileAccess> {
+    let Some(settings) = read_settings(settings_path, registered)? else {
+        return Ok(ProfileAccess::Unmanaged);
     };
-    let key = settings
-        .get("env")
-        .and_then(|env| env.get(AUTH_TOKEN))
-        .and_then(Value::as_str)
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "managed Claude Code token is missing: {}",
-                settings_path.display()
-            )
-        })?;
-    Ok(Some(key.to_owned()))
+    let token = settings.get("env").and_then(|env| env.get(AUTH_TOKEN));
+    match (has_marker(&settings), token) {
+        (false, Some(Value::String(key))) if registered => {
+            Ok(ProfileAccess::MissingMarker(key.clone()))
+        }
+        (false, _) => Ok(ProfileAccess::Unmanaged),
+        (true, None) => Ok(ProfileAccess::MarkerOnly),
+        (true, Some(Value::String(key))) if !key.is_empty() => {
+            Ok(ProfileAccess::Managed(key.clone()))
+        }
+        (true, _) => anyhow::bail!(
+            "invalid managed Claude Code credential: {}",
+            settings_path.display()
+        ),
+    }
 }
 
 pub(crate) struct PreparedRestore {
@@ -301,7 +316,8 @@ pub(crate) fn sync_connection(
     client_key: &str,
     base_url: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let mut settings = managed_settings(settings_path, true)?
+    let mut settings = read_settings(settings_path, true)?
+        .filter(has_marker)
         .ok_or_else(|| anyhow::anyhow!("Claude Code settings are not managed by codex-mixin"))?;
     if let Some(base_url) = base_url {
         anyhow::ensure!(
