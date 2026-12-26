@@ -6,6 +6,8 @@ use codex_mixin::config::{
 use codex_mixin::provider::{CacheWarmupPolicy, ProviderModel, ProviderPreset, QuotaWarmupPolicy};
 
 mod common;
+#[path = "../desktop/src/pages/connection/draft.rs"]
+mod connection_draft;
 
 fn list_providers(root: &std::path::Path, config_path: &std::path::Path) -> serde_json::Value {
     let output = common::cli(root)
@@ -28,6 +30,100 @@ fn listed_provider<'a>(listing: &'a serde_json::Value, id: &str) -> &'a serde_js
         .iter()
         .find(|provider| provider["id"] == id)
         .unwrap_or_else(|| panic!("provider {id} missing from listing"))
+}
+
+#[test]
+fn retained_go_connection_never_replays_a_cleared_cookie() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    let mut go = ProviderPreset::OpenCodeGo.create("go", "synthetic-key");
+    go.base_url = "http://127.0.0.1:9/zen/go".to_owned();
+    save_stored_config_to_path(
+        &config,
+        &StoredGatewayConfig {
+            providers: vec![go],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Retain one desktop draft across CLI saves and provider snapshots.
+    let mut edits = connection_draft::Edits::default();
+    let mut cookie = String::new();
+    let mut saved_workspace = false;
+    for (workspace, name, typed, expect_ok) in [
+        ("wrk_1", "First", Some("synthetic-cookie-1"), true),
+        ("", "First", None, true),
+        ("", "Renamed", None, true),
+        ("wrk_2", "Renamed", None, false),
+        // A failed save keeps a newly typed cookie for the corrected retry.
+        ("", "Renamed", Some("synthetic-cookie-2"), false),
+        ("wrk_2", "Renamed", None, true),
+    ] {
+        edits.changed();
+        if let Some(value) = typed {
+            cookie = value.to_owned();
+            edits.cookie_changed();
+        }
+        let mut args = vec!["--display-name".to_owned(), name.to_owned()];
+        connection_draft::billing_args(&mut args, saved_workspace, workspace.to_owned(), |args| {
+            if !cookie.is_empty() {
+                args.extend([
+                    "--quota-auth-cookie".to_owned(),
+                    "@env:CM_QUOTA_COOKIE".to_owned(),
+                ]);
+            }
+        });
+        let submitted = edits.revision();
+        let output = common::cli(root)
+            .args(["--no-tui", "--json-errors", "provider", "update", "go"])
+            .args(args)
+            .env("CM_QUOTA_COOKIE", &cookie)
+            .output()
+            .unwrap();
+        let ok = output.status.success();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-cookie"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("synthetic-cookie"));
+        assert_eq!(ok, expect_ok, "{workspace} / {name}");
+
+        // A retained editor can receive more input before it processes the
+        // CLI reply. Clearing W1 must not keep C1. Typing C3 must keep C3.
+        let changed_workspace = workspace == "wrk_1";
+        let changed_cookie = ok && workspace == "wrk_2";
+        if changed_workspace {
+            edits.changed();
+        }
+        if changed_cookie {
+            cookie = "synthetic-cookie-3".to_owned();
+            edits.cookie_changed();
+        }
+        edits.finish_save(submitted, ok, || cookie.clear());
+        assert_eq!(edits.is_dirty(), !ok || changed_workspace || changed_cookie);
+        if !ok {
+            let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(envelope["error"]["committed"], false);
+            assert_eq!(cookie, typed.unwrap_or_default());
+        } else if changed_cookie {
+            assert_eq!(cookie, "synthetic-cookie-3");
+        } else {
+            assert!(cookie.is_empty());
+        }
+        let listing = list_providers(root, &config);
+        let saved = listed_provider(&listing, "go");
+        assert_eq!(saved["display_name"], name);
+        saved_workspace = saved["quota_workspace_id"].is_string();
+        assert_eq!(saved_workspace, ok && !workspace.is_empty());
+        assert_eq!(saved["quota_auth_cookie_configured"], saved_workspace);
+        if saved_workspace {
+            assert_eq!(saved["quota_workspace_id"], workspace);
+        }
+    }
+    let stored = load_stored_config_from_path(&config).unwrap().unwrap();
+    assert_eq!(
+        stored.providers[0].quota_auth_cookie.as_deref(),
+        Some("synthetic-cookie-2")
+    );
 }
 
 #[test]
