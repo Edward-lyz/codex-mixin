@@ -570,6 +570,24 @@ async fn unpriced_relay_alias_uses_the_reported_model_per_reply() {
     let address = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0)
         .await
         .bind;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    // Runtime metadata is published before AppState builds the price index.
+    // An actual health response proves that startup has prewarmed it.
+    let ready: Value = client
+        .get(format!("http://{address}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["ok"], true);
     // The first three reported names aren't configured routes. During the
     // catalog recheck interval they must use the same snapshot as "alias".
     // A cold read here would price "unlisted" and lose alpha and beta.
@@ -581,11 +599,6 @@ async fn unpriced_relay_alias_uses_the_reported_model_per_reply() {
         .unwrap(),
     )
     .unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(STARTUP_TIMEOUT)
-        .build()
-        .unwrap();
     for (requested, _, _) in cases {
         let stream = client
             .post(format!("http://{address}/v1/chat/completions"))
