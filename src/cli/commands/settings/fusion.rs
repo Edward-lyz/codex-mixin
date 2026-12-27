@@ -37,10 +37,16 @@ pub(in crate::cli) fn delete_fusion_profile(id: Option<&str>) -> anyhow::Result<
 }
 
 pub(in crate::cli) fn model_options(json_output: bool) -> anyhow::Result<()> {
-    let config = codex_mixin::config::GatewayConfig::from_stored_config()?;
-    let official =
-        crate::cli::commands::providers::official_models::selected_official_models(&config)?;
-    let models = fusion::model_options(&config.providers, &official)?;
+    let models = match crate::cli::commands::gateway_config_for_inspection()? {
+        Some(config) => {
+            let official =
+                crate::cli::commands::providers::official_models::selected_official_models(
+                    &config,
+                )?;
+            fusion::model_options(&config.providers, &official)?
+        }
+        None => Vec::new(),
+    };
     if json_output {
         println!(
             "{}",

@@ -29,8 +29,32 @@ pub(in crate::cli) use usage::{
     usage, usage_daily, usage_offline_turns, usage_series, usage_turns, warmup_status,
 };
 
+const ADD_PROVIDER_COMMAND: &str = "codex-mixin provider add --preset <preset> --key <key>";
+const NOT_CONFIGURED: &str = "Codex Mixin is not configured yet.";
+
+fn print_configuration_status(json_output: bool, configured: bool, message: &str, next: &str) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "configured": configured,
+                "config_path": stored_config_path(),
+                "error": message,
+                "next_command": next
+            })
+        );
+    } else {
+        println!("{message}");
+        println!("Next: {next}");
+        println!("Then: codex-mixin doctor");
+    }
+}
+
 pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
-    let config = GatewayConfig::from_stored_config()?;
+    let Some(config) = super::gateway_config_for_inspection()? else {
+        print_configuration_status(json_output, false, NOT_CONFIGURED, ADD_PROVIDER_COMMAND);
+        return Ok(());
+    };
     // The inbound Codex login is not an outbound credential, so readiness is
     // judged on the pinned default instance only.
     if config.providers.is_empty()
@@ -38,7 +62,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
     {
         let account = config.default_openai_provider();
         let next = match (account, issue) {
-            (None, _) => "codex-mixin provider add --preset <preset> --key <key>".to_owned(),
+            (None, _) => ADD_PROVIDER_COMMAND.to_owned(),
             (Some(provider), DefaultAccountIssue::Disabled) => {
                 format!("codex-mixin --no-tui providers enable {}", provider.id)
             }
@@ -51,23 +75,9 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
         };
         let message = match account {
             Some(provider) => format!("ChatGPT account {}: {}", provider.id, issue.as_str()),
-            None => "Codex Mixin is not configured yet.".to_owned(),
+            None => NOT_CONFIGURED.to_owned(),
         };
-        if json_output {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "configured": account.is_some(),
-                    "config_path": stored_config_path(),
-                    "error": message,
-                    "next_command": next
-                })
-            );
-        } else {
-            println!("{message}");
-            println!("Next: {next}");
-            println!("Then: codex-mixin doctor");
-        }
+        print_configuration_status(json_output, account.is_some(), &message, &next);
         return Ok(());
     }
     let snapshot = gateway_snapshot(&config).await?;

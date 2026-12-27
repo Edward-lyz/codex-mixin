@@ -221,6 +221,224 @@ async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lo
     );
 }
 
+#[tokio::test]
+async fn fresh_panel_adds_first_provider_before_gateway_start() {
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.json");
+    let runtime_path = root.path().join("runtime.json");
+    let metadata = root.path().join("metadata.json");
+    std::fs::write(&metadata, "{}").unwrap();
+    let mut command = common::tokio_cli(root.path());
+    command.env("CODEX_GATEWAY_MODEL_METADATA", &metadata);
+    let panel = Panel::start_with_cli(command).await;
+    let url = format!("{}/api/snapshot", panel.url);
+    assert_eq!(panel.client.get(&url).send().await.unwrap().status(), 401);
+    let snapshot = async || {
+        let response = panel
+            .client
+            .get(&url)
+            .bearer_auth(&panel.token)
+            .timeout(ACTION_TIMEOUT)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let routes = async || {
+        panel
+            .client
+            .get(format!("{}/api/routes", panel.url))
+            .bearer_auth(&panel.token)
+            .timeout(ACTION_TIMEOUT)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    // The first visit must expose setup without creating configuration or
+    // starting a gateway. The Docker supervisor still gets a startup error.
+    let data = snapshot().await;
+    assert_eq!(data["status"]["configured"], false);
+    assert_ne!(data["status"]["gateway"], "running");
+    assert_eq!(data["providers"], json!([]));
+    assert_eq!(data["models"], json!([]));
+    assert_eq!(data["usage"], json!([]));
+    assert!(
+        data["provider_catalog"]["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|preset| preset["id"] == "custom")
+    );
+    assert_eq!(routes().await, json!({"routes": [], "models": []}));
+    let startup = tokio::time::timeout(
+        ACTION_TIMEOUT,
+        common::tokio_cli(root.path())
+            .args([
+                "--no-tui",
+                "service",
+                "start",
+                "--foreground",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!startup.status.success());
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("provider configuration is missing"));
+    assert!(!config_path.exists());
+    assert!(!runtime_path.exists());
+
+    let output = tokio::time::timeout(ACTION_TIMEOUT, async {
+        panel
+            .stream_action(json!({"action":"provider_add","params":{
+                "preset":"custom",
+                "options":{
+                    "id":"first", "key":"synthetic-first-key",
+                    "base_url":"http://127.0.0.1:9", "protocol":"openai_chat",
+                    "model":["fixture-model"]
+                }
+            }}))
+            .await
+            .text()
+            .await
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!output.contains("synthetic-first-key"));
+    let terminal = assert_stream_contract(&output).pop().unwrap();
+    assert_eq!(terminal["type"], "result", "{output}");
+    let stored = codex_mixin::config::load_stored_config_from_path(&config_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.providers[0].id, "first");
+    assert_eq!(stored.providers[0].selected_models, ["fixture-model"]);
+    let configured = snapshot().await;
+    assert_eq!(configured["status"]["configured"], true);
+    assert_eq!(configured["status"]["gateway"], "stopped");
+    assert_eq!(configured["providers"][0]["id"], "first");
+    assert_eq!(routes().await["models"][0]["provider_id"], "first");
+
+    // The Docker supervisor retries this startup after the first provider
+    // commit. Use a random local port and a foreground child we can reap.
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root.path())
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)
+            .args([
+                "--no-tui",
+                "service",
+                "start",
+                "--foreground",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(ACTION_TIMEOUT, async {
+        loop {
+            if let Ok(raw) = std::fs::read(&runtime_path)
+                && let Ok(data) = serde_json::from_slice::<Value>(&raw)
+                && data["pid"].as_u64() == gateway.0.id().map(u64::from)
+                && let Some(bind) = data["bind"].as_str()
+                && panel
+                    .client
+                    .get(format!("http://{bind}/healthz"))
+                    .timeout(Duration::from_secs(1))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status() == 200)
+            {
+                break;
+            }
+            assert!(
+                gateway.0.try_wait().unwrap().is_none(),
+                "gateway exited before startup"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway must start after the first provider is committed");
+    let ready = snapshot().await;
+    assert_eq!(ready["status"]["gateway"], "running");
+    assert_eq!(ready["providers"][0]["id"], "first");
+    assert_eq!(ready["usage"], json!([]));
+}
+
+#[tokio::test]
+async fn panel_distinguishes_empty_from_invalid_provider_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.json");
+    let panel = Panel::start(root.path()).await;
+    let url = format!("{}/api/snapshot", panel.url);
+    save_stored_config_to_path(&path, &StoredGatewayConfig::default()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let empty: Value = panel
+        .client
+        .get(&url)
+        .bearer_auth(&panel.token)
+        .timeout(ACTION_TIMEOUT)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty["status"]["configured"], false);
+    assert_eq!(empty["providers"], json!([]));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut provider = ProviderPreset::Custom.create("duplicate", "fixture-key");
+    provider.base_url = "http://127.0.0.1:9".to_owned();
+    let invalid = serde_json::to_vec(&StoredGatewayConfig {
+        providers: vec![provider.clone(), provider],
+        ..Default::default()
+    })
+    .unwrap();
+    for (contents, diagnostic) in [
+        (b"{".as_slice(), "parse "),
+        (invalid.as_slice(), "duplicate provider id: duplicate"),
+    ] {
+        std::fs::write(&path, contents).unwrap();
+        for endpoint in ["snapshot", "routes"] {
+            let response = panel
+                .client
+                .get(format!("{}/api/{endpoint}", panel.url))
+                .bearer_auth(&panel.token)
+                .timeout(ACTION_TIMEOUT)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 502);
+            let body: Value = response.json().await.unwrap();
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(diagnostic),
+                "{body}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+}
+
 /// The routing page can keep a draft while the user changes the selection
 /// in Providers. Reopening its picker must not require restarting the panel.
 #[tokio::test]
