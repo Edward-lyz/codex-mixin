@@ -2980,7 +2980,10 @@ async function loadRoutes() {
     // untouched editor that was open when it started.
     if (draft && routing.draft === draft && !draft.dirty) {
       const saved = (data.routes || []).find((row) => row.model === draft.oldModel);
-      routing.draft = saved ? savedRouteDraft(saved) : null;
+      const picker = state.page === "routing" && $("#sheet[open] .picker");
+      if (picker && !saved) closeSheet();
+      // A picker is an edit in progress, even before its Done button is used.
+      if (!picker || !saved) routing.draft = saved ? savedRouteDraft(saved) : null;
     }
   } catch (error) {
     if (request === routingRequest) routing.error = error.message;
@@ -3109,8 +3112,9 @@ async function openRoute(model) {
   if (routing.selected === model && routing.draft && !routing.draft.dirty) return;
   if (!(await confirmDiscard())) return;
   const route = (routing.data?.routes || []).find((row) => row.model === model);
+  if (!route) return;
   routing.selected = model;
-  routing.draft = route ? savedRouteDraft(route) : null;
+  routing.draft = savedRouteDraft(route);
   routing.fusionPreview = "single";
   routing.enter = true;
   render({ animate: false });
@@ -3140,12 +3144,18 @@ function changeDraft(mutate) {
 // One model picker for every node: grouped by provider, searchable;
 // `multiple` keeps the sheet open and uses checkboxes.
 function pickModels(title, current, multiple, onDone) {
+  const draft = routing.draft;
+  const accept = (ids) => {
+    if (!draft || routing.draft !== draft) return;
+    closeSheet();
+    onDone(ids);
+  };
   const options = routeModelOptions();
   const picked = new Set(current);
   const search = h("input", { class: "input", type: "search", placeholder: t("搜索模型"), "aria-label": t("搜索模型"), spellcheck: "false", autocomplete: "off" });
   const list = h("div", { class: "picker-list", role: multiple ? "group" : "listbox", "aria-label": title });
   const count = h("span", { class: "field-hint" });
-  const done = h("button", { class: "btn btn-primary", type: "button", text: t("完成"), onclick: () => { closeSheet(); onDone([...picked]); } });
+  const done = h("button", { class: "btn btn-primary", type: "button", text: t("完成"), onclick: () => accept([...picked]) });
   const draw = () => {
     const query = search.value.trim().toLowerCase();
     const groups = new Map();
@@ -3165,7 +3175,7 @@ function pickModels(title, current, multiple, onDone) {
           h("span", { class: "picker-name", text: model.display_name || model.id }), h("span", { class: "row-sub", text: model.id }))
         : h("button", {
           class: `picker-item ${picked.has(model.id) ? "is-current" : ""}`.trim(), type: "button", role: "option", "aria-selected": String(picked.has(model.id)),
-          onclick: () => { closeSheet(); onDone([model.id]); },
+          onclick: () => accept([model.id]),
         }, h("span", { class: "picker-name", text: model.display_name || model.id }), h("span", { class: "row-sub", text: model.id }))))));
     if (!groups.size) list.append(emptyState(t("没有匹配的模型"), null));
     count.textContent = multiple ? t("已选 {0} / {1}", picked.size, MAX_CRITICS) : "";
@@ -3548,6 +3558,16 @@ function routePayload(draft, models) {
   return route;
 }
 
+// Retire an acknowledged identity before a slow GET can offer it for editing.
+function replaceRouteRow(model, replacement = null) {
+  const rows = routing.data?.routes;
+  const index = rows?.findIndex((row) => row.model === model) ?? -1;
+  if (index < 0) return;
+  if (replacement) rows[index] = replacement;
+  else rows.splice(index, 1);
+  if (state.page === "routing") render({ animate: false });
+}
+
 async function saveRoute(button) {
   const draft = routing.draft;
   let route;
@@ -3562,12 +3582,14 @@ async function saveRoute(button) {
   if (draft.oldModel) params.replace_model = draft.oldModel;
   const result = await runAction(button, "route_set", params, { ok: t("模型路由已保存并应用") });
   if (!result) return;
+  const model = route.id ? ROUTE_PREFIX + route.id : route.source;
   if (routing.draft === draft) {
-    routing.selected = route.id ? ROUTE_PREFIX + route.id : route.source;
+    routing.selected = model;
     // A second edit of a new or renamed route must replace the committed ID.
     draft.oldModel = routing.selected;
     draft.dirty = !sameSnapshot(draft.route, submitted);
   }
+  if (params.replace_model && params.replace_model !== model) replaceRouteRow(params.replace_model, { ...route, model });
   await loadRoutes();
 }
 
@@ -3586,6 +3608,7 @@ async function routeAction(action, model, messages) {
       draft.route.enabled = action === "route_enable";
     }
   }
+  if (deleting) replaceRouteRow(model);
   await loadRoutes();
 }
 
