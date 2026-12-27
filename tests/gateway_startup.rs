@@ -2160,6 +2160,139 @@ async fn first_start_accepts_client_key_created_during_client_sync() {
 }
 
 #[tokio::test]
+async fn model_listing_is_independent_of_the_context_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let database = root.join("context.db");
+    let providers = ["east", "west", "disabled"]
+        .into_iter()
+        .map(|id| {
+            let mut provider = ProviderPreset::Custom.create(id, "fixture-key");
+            provider.base_url = "http://127.0.0.1:9".to_owned();
+            provider.model_source = ProviderModelSource::Static;
+            provider.model_selection = ModelSelectionMode::Selected;
+            provider.enabled = id != "disabled";
+            provider.selected_models = vec!["chat".to_owned()];
+            provider.cached_models = ["chat", "hidden"]
+                .map(|name| ProviderModel {
+                    id: name.to_owned(),
+                    context_window: Some(65536),
+                    supports_image: Some(id == "east"),
+                    ..Default::default()
+                })
+                .to_vec();
+            provider
+        })
+        .collect();
+    save_stored_config_to_path(
+        &root.join("config.json"),
+        &StoredGatewayConfig {
+            providers,
+            failover_routes: vec![codex_mixin::config::FailoverRoute {
+                id: Some("trial".to_owned()),
+                source: "chat-east".to_owned(),
+                fallbacks: vec!["chat-west".to_owned()],
+            }],
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            context: codex_mixin::config::ContextSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // The fixture writer creates this lock. A read-only projection should
+    // work with the atomically published snapshot alone.
+    let config_lock = root.join("config.json.lock");
+    let original_config = fs::read(root.join("config.json")).unwrap();
+    fs::remove_file(&config_lock).unwrap();
+    // A legacy local placeholder would normally be migrated on CLI startup.
+    let codex = root.join("catalog-client");
+    fs::create_dir_all(&codex).unwrap();
+    let auth = codex.join("auth.json");
+    let placeholder =
+        br#"{"auth_mode":"bedrockApiKey","bedrock_api_key":{"api_key":"codex-mixin-local-test"}}"#;
+    fs::write(&auth, placeholder).unwrap();
+    let list = || async {
+        let output = common::tokio_cli(root)
+            .env("CODEX_HOME", &codex)
+            .env("CODEX_MIXIN_CONTEXT_DB", &database)
+            .args(["--no-tui", "--json-errors", "models", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let models = list().await;
+    assert_eq!(models.as_array().unwrap().len(), 3);
+    for expected in ["chat-east", "chat-west", "auto/trial"] {
+        assert!(
+            models
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == expected)
+        );
+    }
+    assert!(!database.exists(), "model discovery created an archive");
+    assert!(!database.with_extension("locks").exists());
+    assert!(
+        !config_lock.exists(),
+        "model discovery created a writer lock"
+    );
+    assert_eq!(fs::read(&auth).unwrap().as_slice(), placeholder);
+    assert_eq!(fs::read(root.join("config.json")).unwrap(), original_config);
+
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .env("CODEX_MIXIN_CONTEXT_DB", &database)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/v1/models", runtime.bind);
+    let gateway_models = || async {
+        let response: Value = tokio::time::timeout(STARTUP_TIMEOUT, async {
+            loop {
+                if let Ok(response) = client
+                    .get(&url)
+                    .bearer_auth("fixture-gateway-key")
+                    .send()
+                    .await
+                {
+                    break response.error_for_status().unwrap().json().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        response["data"].clone()
+    };
+    assert_eq!(gateway_models().await, models);
+
+    // The running gateway owns the archive. Listing models must also work
+    // while a different SQLite connection holds the writer transaction.
+    assert!(database.is_file());
+    let mut connection = rusqlite::Connection::open(&database).unwrap();
+    let writer = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    assert_eq!(list().await, models);
+    assert_eq!(gateway_models().await, models);
+    writer.rollback().unwrap();
+    assert_eq!(fs::read(&auth).unwrap().as_slice(), placeholder);
+}
+
+#[tokio::test]
 async fn only_effective_same_bind_edits_publish_a_new_gateway() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

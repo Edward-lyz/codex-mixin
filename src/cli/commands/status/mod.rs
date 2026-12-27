@@ -448,9 +448,7 @@ fn single_line(value: &str) -> String {
 }
 
 pub(in crate::cli) async fn models(json_output: bool) -> anyhow::Result<()> {
-    let config = GatewayConfig::from_stored_config()?;
-    let state = AppState::new(config)?;
-    let models = state.fetch_models().await?;
+    let models = codex_mixin::application::provider::gateway_models().await?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&models)?);
     } else if models.is_empty() {

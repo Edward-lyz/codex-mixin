@@ -25,7 +25,6 @@ use crate::gateway::{
 use crate::images::ImageRouteRegistry;
 use crate::protocol::ResponseStream;
 use crate::protocol::sse::encode_event;
-use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{ProviderRegistry, ProviderRuntime};
 use crate::web_search::{WebSearchCapabilities, WebSearchProbeSummary};
 

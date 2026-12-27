@@ -162,7 +162,13 @@ impl GatewayConfig {
     }
 
     pub fn from_stored_config() -> anyhow::Result<Self> {
-        let stored_config = match load_stored_config()? {
+        Self::from_config_snapshot(load_stored_config()?)
+    }
+
+    pub(crate) fn from_config_snapshot(
+        snapshot: Option<StoredGatewayConfig>,
+    ) -> anyhow::Result<Self> {
+        let stored_config = match snapshot {
             Some(config) => config,
             None => {
                 anyhow::ensure!(
