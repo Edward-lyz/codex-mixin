@@ -2963,15 +2963,25 @@ function resetRouteCatalog() {
   routing.error = null;
 }
 
+function savedRouteDraft(route) {
+  return { kind: route.kind, route: structuredClone(route), oldModel: route.model, dirty: false };
+}
+
 async function loadRoutes() {
   const request = ++routingRequest;
+  const draft = routing.draft;
   routing.loading = true;
   routing.error = null;
   try {
     const data = await api("/api/routes");
     if (request !== routingRequest) return;
     routing.data = data;
-    return data;
+    // A read can refresh the catalog for everyone, but only replace the
+    // untouched editor that was open when it started.
+    if (draft && routing.draft === draft && !draft.dirty) {
+      const saved = (data.routes || []).find((row) => row.model === draft.oldModel);
+      routing.draft = saved ? savedRouteDraft(saved) : null;
+    }
   } catch (error) {
     if (request === routingRequest) routing.error = error.message;
   } finally {
@@ -3100,7 +3110,7 @@ async function openRoute(model) {
   if (!(await confirmDiscard())) return;
   const route = (routing.data?.routes || []).find((row) => row.model === model);
   routing.selected = model;
-  routing.draft = route ? { kind: route.kind, route: structuredClone(route), oldModel: route.model, dirty: false } : null;
+  routing.draft = route ? savedRouteDraft(route) : null;
   routing.fusionPreview = "single";
   routing.enter = true;
   render({ animate: false });
@@ -3547,30 +3557,36 @@ async function saveRoute(button) {
     toast("bad", t("无法保存"), error.message);
     return;
   }
+  const submitted = structuredClone(draft.route);
   const params = { route };
   if (draft.oldModel) params.replace_model = draft.oldModel;
   const result = await runAction(button, "route_set", params, { ok: t("模型路由已保存并应用") });
   if (!result) return;
-  routing.selected = route.id ? ROUTE_PREFIX + route.id : route.source;
-  routing.draft = null;
-  const data = await loadRoutes();
-  if (!data) return;
-  const saved = (data.routes || []).find((row) => row.model === routing.selected);
-  if (saved) routing.draft = { kind: saved.kind, route: structuredClone(saved), oldModel: saved.model, dirty: false };
-  render({ animate: false });
+  if (routing.draft === draft) {
+    routing.selected = route.id ? ROUTE_PREFIX + route.id : route.source;
+    // A second edit of a new or renamed route must replace the committed ID.
+    draft.oldModel = routing.selected;
+    draft.dirty = !sameSnapshot(draft.route, submitted);
+  }
+  await loadRoutes();
 }
 
 async function routeAction(action, model, messages) {
+  const draft = routing.draft;
+  const deleting = action === "route_delete";
+  const submitted = deleting && draft ? structuredClone(draft.route) : null;
   const result = await runAction(null, action, { model }, messages);
   if (!result) return;
-  if (action === "route_delete") { routing.selected = null; routing.draft = null; }
-  const data = await loadRoutes();
-  if (!data) return;
-  if (routing.draft?.oldModel) {
-    const saved = (data.routes || []).find((row) => row.model === routing.draft.oldModel);
-    if (saved) routing.draft = { kind: saved.kind, route: structuredClone(saved), oldModel: saved.model, dirty: false };
+  if (draft && routing.draft === draft && draft.oldModel === model) {
+    if (deleting) {
+      routing.selected = null;
+      draft.oldModel = null;
+      draft.dirty = !sameSnapshot(draft.route, submitted);
+    } else {
+      draft.route.enabled = action === "route_enable";
+    }
   }
-  render({ animate: false });
+  await loadRoutes();
 }
 
 function routeEditor(draft) {
@@ -3634,7 +3650,7 @@ RENDERERS.routing = () => {
   if (!routing.draft && routes.length) {
     const initial = routes.find((route) => route.model === routing.selected) || routes[0];
     routing.selected = initial.model;
-    routing.draft = { kind: initial.kind, route: structuredClone(initial), oldModel: initial.model, dirty: false };
+    routing.draft = savedRouteDraft(initial);
     routing.fusionPreview = "single";
   }
   const list = h("div", { class: "svc-list-rows", role: "listbox", "aria-label": t("模型路由") }, routes.map((route) => {
