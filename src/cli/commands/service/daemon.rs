@@ -236,9 +236,14 @@ fn terminate_process(
     if wait_for_process_exit(pid, graceful_attempts)? {
         return Ok(false);
     }
-    // A live PID after TERM can already belong to a successor, even when
-    // --force skips the grace period. Check the original records again.
-    records.ensure_current()?;
+    // A listener can drop its metadata before its PID disappears. After a
+    // change, only observe the old PID: never signal a replacement.
+    if let Err(error) = records.ensure_current() {
+        if wait_for_process_exit(pid, FORCED_STOP_ATTEMPTS)? {
+            return Ok(false);
+        }
+        return Err(error);
+    }
     send_signal(pid, "KILL")?;
     if !quiet {
         let reason = if graceful_attempts == 0 {

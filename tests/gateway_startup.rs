@@ -1541,6 +1541,77 @@ esac
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn force_stop_allows_the_original_pid_to_exit_after_its_records_are_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // TERM removes both records. The first subsequent probe must still see
+    // the PID; only the later process-exit probe distinguishes the two cases.
+    const PID: u32 = 999_999_937;
+    for stays_alive in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write_local_gateway_config(root);
+        let record = json!({
+            "pid": PID, "bind": "127.0.0.1:0", "started_at": 1,
+            "version": "1.0.0", "log_file": root.join("gateway.log"),
+        });
+        for file in ["runtime.json", "daemon.json"] {
+            fs::write(root.join(file), serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        let adapter = root.join("kill");
+        fs::write(
+            &adapter,
+            r#"#!/bin/sh
+set -eu
+[ "$2" = "$FIXTURE_PID" ] || exit 2
+case "$1" in
+    -0)
+        if [ ! -f "$BARRIER/term" ] || [ "$STAYS_ALIVE" = yes ]; then exit 0; fi
+        if [ -f "$BARRIER/seen" ]; then exit 1; fi
+        : > "$BARRIER/seen" ;;
+    -TERM)
+        : > "$BARRIER/term"
+        rm -f "$BARRIER/runtime.json" "$BARRIER/daemon.json" ;;
+    -KILL)
+        : > "$BARRIER/unexpected-kill"; exit 1 ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = common::tokio_cli(root);
+        command
+            .args([
+                "--no-tui",
+                "service",
+                "stop",
+                "--allow-codex-disconnect",
+                "--force",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("FIXTURE_PID", PID.to_string())
+            .env("BARRIER", root)
+            .env("STAYS_ALIVE", if stays_alive { "yes" } else { "no" })
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(DAEMON_COMMAND_TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !stays_alive, "{stderr}");
+        if stays_alive {
+            assert!(stderr.contains("gateway owner changed"), "{stderr}");
+        } else {
+            assert!(root.join("seen").exists());
+        }
+        assert!(root.join("term").exists());
+        assert!(!root.join("unexpected-kill").exists());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn paused_service_commands_preserve_a_new_daemons_endpoint_and_log() {
