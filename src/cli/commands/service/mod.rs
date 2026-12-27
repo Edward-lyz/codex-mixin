@@ -186,6 +186,39 @@ async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
     wait_for_gateway_ready(&config).await
 }
 
+/// A headless installation can serve the panel before the first provider is
+/// committed. Only an empty inventory waits. Startup still reloads the strict
+/// configuration, even if the file changes between inspection and start.
+pub(in crate::cli) async fn wait_for_provider() -> anyhow::Result<()> {
+    // Keep the original Docker setup cadence without launching a CLI per poll.
+    const SETUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
+    let mut announced = false;
+    loop {
+        let configured = blocking(|| {
+            // Use the startup reader for an existing volume. A lock or parse
+            // failure must surface even when there are no stored providers.
+            let stored = match load_stored_config()? {
+                Some(stored) => stored,
+                None => codex_mixin::config::effective_stored_config()?,
+            };
+            let providers =
+                codex_mixin::application::provider::runtime_providers(stored.providers)?;
+            Ok(!providers.is_empty())
+        })
+        .await?;
+        if configured {
+            return Ok(());
+        }
+        if !announced {
+            eprintln!(
+                "The gateway is waiting for the first provider. It will start automatically when you add one in the control panel."
+            );
+            announced = true;
+        }
+        tokio::time::sleep(SETUP_POLL_INTERVAL).await;
+    }
+}
+
 /// Start the gateway the way the user's autostart choice implies: through the
 /// service manager when startup at login is enabled, otherwise as a daemon.
 /// Never changes the autostart choice.

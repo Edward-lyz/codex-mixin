@@ -637,11 +637,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             ServiceCommand::Start {
                 bind,
+                wait_for_provider,
                 foreground,
                 log_file,
                 managed,
                 json,
             } => {
+                if wait_for_provider {
+                    service::wait_for_provider().await?;
+                }
                 if managed || (!foreground && bind.is_none() && log_file.is_none()) {
                     service::start_managed().await?;
                 } else {

@@ -210,8 +210,6 @@ jobs:
       TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
-      - name: Reproduce first-run startup with the published Linux image
-        run: bash scripts/smoke-docker-startup.sh ghcr.io/edward-lyz/codex-mixin:1.0.11
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -243,3 +241,8 @@ jobs:
             cargo build --locked --release --target "$TARGET"
           ./scripts/verify-linux-static.sh "target/$TARGET/release/codex-mixin"
           ./scripts/smoke-linux-gateway.sh "target/$TARGET/release/codex-mixin"
+      - name: Smoke-test Docker startup with the static Linux CLI
+        run: |
+          install -D "target/$TARGET/release/codex-mixin" dist/docker/amd64/codex-mixin
+          docker build -t codex-mixin:smoke .
+          bash scripts/smoke-docker-startup.sh codex-mixin:smoke
