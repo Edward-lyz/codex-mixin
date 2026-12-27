@@ -658,7 +658,7 @@ async fn watch_runtime_config(
             // An in-flight blocking write can outlive cancellation of this
             // watcher. Retain ownership until the write has actually finished.
             let writer = Arc::clone(&owner);
-            blocking(move || writer.publish(&saved, None)).await?;
+            blocking(move || writer.publish(&saved, None, || {})).await?;
             observed = Some(stamp);
             observed_codex = Some(codex_stamp);
             anyhow::Ok(())
@@ -1163,14 +1163,13 @@ pub(in crate::cli) async fn start(
         .filter(|_| std::env::var_os(daemon::DAEMON_CHILD_ENV).is_some_and(|value| value == "1"));
     let writer = Arc::clone(&runtime_guard);
     let runtime = blocking(move || {
-        writer.publish(&runtime, daemon_log)?;
+        writer.publish(&runtime, daemon_log, || {
+            remember_log_file(log_file.as_deref());
+            record_gateway_run_started();
+        })?;
         Ok(runtime)
     })
     .await?;
-    // Only the listener that has committed its ownership records publishes
-    // diagnostic state. A rejected or delayed supervisor must not change it.
-    remember_log_file(log_file.as_deref());
-    record_gateway_run_started();
     let startup_config_path = config_path.clone();
     // Catalog sync reads configuration repeatedly. On Windows each protected
     // read can launch an ACL process; keep this off the readiness path.

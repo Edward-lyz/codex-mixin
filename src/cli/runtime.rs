@@ -60,6 +60,14 @@ fn gateway_log_record_path() -> PathBuf {
 
 pub(super) fn save_gateway_log_record(record: &GatewayLogRecord) -> anyhow::Result<()> {
     let path = gateway_log_record_path();
+    if let Ok(previous) = fs::metadata(&path) {
+        // The atomic writer compares old contents. Never open a pipe or
+        // device while the listener is publishing its ready state.
+        anyhow::ensure!(
+            previous.is_file(),
+            "gateway log record is not a regular file"
+        );
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -112,6 +120,16 @@ pub(super) struct GatewayRecords {
 }
 
 impl GatewayRecords {
+    pub(super) fn published_child_bind(&self, pid: u32) -> Option<SocketAddr> {
+        let daemon = self.daemon.as_ref()?;
+        let runtime = self.runtime.as_ref()?;
+        (daemon.pid == pid
+            && runtime.pid == pid
+            && daemon.bind == runtime.bind
+            && daemon.started_at == runtime.started_at)
+            .then_some(runtime.bind)
+    }
+
     /// Health and process probes run without a lock. The config fingerprint
     /// can change on a hot reload without changing the listener's identity.
     pub(super) fn ensure_current(&self) -> anyhow::Result<()> {
@@ -163,14 +181,18 @@ fn open_publication_lock() -> anyhow::Result<fs::File> {
 /// the gap between the two atomic writes. Release the read lock before any
 /// PID probes, signals or waits for the listener to exit.
 pub(super) fn read_records() -> anyhow::Result<GatewayRecords> {
+    try_read_records()?.context("gateway is publishing its endpoint. Retry the command shortly.")
+}
+
+pub(super) fn try_read_records() -> anyhow::Result<Option<GatewayRecords>> {
     let publication = open_publication_lock()?;
     match fs2::FileExt::try_lock_shared(&publication) {
-        Ok(()) => Ok(GatewayRecords {
+        Ok(()) => Ok(Some(GatewayRecords {
             daemon: load_daemon_metadata()?,
             runtime: load_runtime_metadata()?,
-        }),
+        })),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            anyhow::bail!("gateway is publishing its endpoint. Retry the command shortly.")
+            Ok(None)
         }
         Err(error) => Err(error).context("read gateway metadata under publication lock"),
     }
@@ -230,9 +252,10 @@ impl RuntimeMetadataGuard {
         &self,
         runtime: &RuntimeMetadata,
         log_file: Option<PathBuf>,
+        after_publication: impl FnOnce(),
     ) -> anyhow::Result<()> {
-        // Keep this guard through the runtime write. Foreground listeners
-        // and reloads publish just one atomic record.
+        // The supervisor must see an established daemon only after the listener
+        // has committed both records and attempted its diagnostic publication.
         let publication;
         if let Some(log_file) = log_file {
             publication = open_publication_lock()?;
@@ -253,6 +276,7 @@ impl RuntimeMetadataGuard {
             &runtime_metadata_path(),
             &serde_json::to_vec_pretty(runtime)?,
         )?;
+        after_publication();
         Ok(())
     }
 }
