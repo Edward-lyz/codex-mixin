@@ -101,12 +101,18 @@ struct ServiceGuard<'a> {
 
 impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
+        let runtime = self.root.join("runtime.json");
+        let pid = fs::read(&runtime)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|record| record["pid"].as_u64());
+        let error_log = self.root.join("cleanup.stderr");
         let mut command = common::cli(self.root);
         let mut child = command
             .env("CROMMACODE_HOME", self.crommacode_home)
             .args(["service", "stop", "--force"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(&error_log).expect("capture isolated gateway cleanup"))
             .spawn()
             .expect("start isolated gateway cleanup");
         let stopped = child
@@ -116,9 +122,19 @@ impl Drop for ServiceGuard<'_> {
         if !stopped {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(target_os = "linux")]
+            if let Some(pid) = pid
+                && let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status"))
+                && let Some(state) = status.lines().find(|line| line.starts_with("State:"))
+            {
+                eprintln!("cleanup PID {pid}: {state}");
+            }
             assert!(
                 std::thread::panicking(),
-                "failed to stop the isolated gateway"
+                "failed to stop the isolated gateway (pid={pid:?}, runtime={}, daemon={}): {}",
+                runtime.exists(),
+                self.root.join("daemon.json").exists(),
+                fs::read_to_string(error_log).unwrap_or_default()
             );
         }
     }

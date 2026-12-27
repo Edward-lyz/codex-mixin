@@ -1733,6 +1733,7 @@ kill "$@"
         assert!(stopped.status.success());
         assert!(!runtime_path.exists());
         assert!(!root.join("daemon.json").exists());
+        assert_eq!(read("gateway-log.json")["log_file"], log.to_str().unwrap());
     }
 }
 
