@@ -437,6 +437,8 @@ where
     }
     if !ducx_auth_carrier
         && !tool_report_hook
+        // Reading the model directory must leave managed client files alone.
+        && !matches!(&cli.command, Some(Command::Models { .. }))
         && !matches!(
             &cli.command,
             Some(Command::Config {

@@ -85,9 +85,7 @@ impl AppState {
         env_lookup: impl Fn(&str) -> Option<String>,
         previous: Option<&Self>,
     ) -> anyhow::Result<Self> {
-        ProviderCapabilities::from_default_path(&config.providers)?
-            .annotate_providers(&mut config.providers);
-        let web_search_capabilities = WebSearchCapabilities::from_default_path(&config)?;
+        let web_search_capabilities = CatalogService::load_capabilities(&mut config)?;
         Self::build(config, web_search_capabilities, env_lookup, previous)
     }
 
@@ -125,82 +123,7 @@ impl AppState {
             });
         let context_database =
             (config.context.enabled || context_database.exists()).then_some(context_database);
-        let mut runtime_providers = config.providers.clone();
-        if let Some(default) = config.default_openai_provider() {
-            let mut default = default.clone();
-            for model in crate::catalog::official_models::selected_official_models(&config)? {
-                if !default
-                    .cached_models
-                    .iter()
-                    .any(|cached| cached.id == model.id)
-                {
-                    default.cached_models.push(model);
-                }
-            }
-            let legacy_references = config
-                .failover_routes
-                .iter()
-                .flat_map(crate::config::FailoverRoute::models)
-                .map(String::as_str)
-                .chain(
-                    config
-                        .fusion_profiles
-                        .iter()
-                        .flat_map(crate::config::FusionProfile::referenced_models),
-                )
-                .filter_map(|reference| {
-                    reference.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX)
-                });
-            // Explicit legacy selections and route references are addressable
-            // during cold start, independently of the published catalogue.
-            let legacy_models: Vec<&str> = match default.model_selection {
-                crate::provider::ModelSelectionMode::Selected => {
-                    default.selected_models.iter().map(String::as_str).collect()
-                }
-                crate::provider::ModelSelectionMode::All => legacy_references.collect(),
-            };
-            for id in legacy_models {
-                if !default.cached_models.iter().any(|model| model.id == id) {
-                    default.cached_models.push(crate::provider::ProviderModel {
-                        id: id.to_owned(),
-                        ..Default::default()
-                    });
-                }
-            }
-            // A named Mixin-owned account passively marked as the active Codex
-            // primary already lives in `runtime_providers`; update it in place
-            // instead of inserting a duplicate provider ID.
-            if let Some(existing) = runtime_providers
-                .iter_mut()
-                .find(|provider| provider.id == default.id)
-            {
-                for model in default.cached_models {
-                    if !existing
-                        .cached_models
-                        .iter()
-                        .any(|cached| cached.id == model.id)
-                    {
-                        existing.cached_models.push(model);
-                    }
-                }
-            } else {
-                runtime_providers.push(default);
-            }
-        }
-        let providers = Arc::new(ProviderRegistry::new_with_env(
-            runtime_providers,
-            env_lookup,
-        )?);
-        crate::config::validate_fusion_model_references(
-            &config.fusion_profiles,
-            &providers,
-            config.default_openai_provider(),
-        )?;
-        crate::config::validate_failover_model_references(
-            &config.failover_routes,
-            &providers,
-            config.default_openai_provider(),
-        )?;
+        let providers = CatalogService::provider_registry(&config, env_lookup)?;
         let config = Arc::new(config);
         let plugins = Arc::new(match plugin_root {
             Some(root) => crate::plugin_pipeline::PluginPipeline::load_from_root(root)?,
