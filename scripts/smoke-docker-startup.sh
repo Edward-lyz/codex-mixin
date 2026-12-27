@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Exercise the image's default command with published ports and a disposable
 # /data volume. Only the synthetic upstream runs on the Linux Docker host.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "Docker smoke failed at line $LINENO" >&2' ERR
 
 image="${1:?usage: smoke-docker-startup.sh <image>}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 scratch="$(mktemp -d)"
-container="" volume="" upstream_pid=""
+container="" proxy="" volume="" upstream_pid=""
 cleanup() {
+  if [[ -n "$proxy" ]]; then docker rm -f "$proxy" >/dev/null || true; fi
   if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null || true; fi
   if [[ -n "$volume" ]]; then docker volume rm "$volume" >/dev/null || true; fi
   if [[ -n "$upstream_pid" ]]; then
@@ -62,8 +64,17 @@ check_gateway() {
 
 echo "Checking authenticated setup on a fresh volume"
 wait_for_panel
-panel_request api/snapshot |
-  jq -e '.status.configured == false and .providers == [] and any(.provider_catalog.presets[]; .id == "custom")' >/dev/null
+# A reverse proxy must be able to expose setup before the API port is ready.
+address="$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$container")"
+echo "server { listen 80; location / { proxy_pass http://$address:8318; } }" >"$scratch/panel.conf"
+proxy="$(docker run -d -p 127.0.0.1::80 \
+  -v "$scratch/panel.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine)"
+panel="http://$(docker port "$proxy" 80/tcp)"
+curl -fs --retry 20 --retry-all-errors --retry-delay 1 --max-time 2 "$panel/" >/dev/null
+[[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$panel/api/actions/stream" --json '{}')" == 401 ]]
+config_path="$(panel_request api/snapshot | jq -er '
+  select(.status.configured == false and .providers == [] and any(.provider_catalog.presets[]; .id == "custom"))
+  | .status.config_path')"
 if curl -fs --max-time 2 "$gateway/healthz" >/dev/null; then
   echo "Gateway reported ready without a provider" >&2
   exit 1
@@ -74,7 +85,7 @@ setup_log="$(docker logs "$container" 2>&1)"
 errors="$(grep -cE 'provider configuration is (missing|empty)|gateway not started yet' <<<"$setup_log" || true)"
 echo "Missing-provider error/retry lines during setup: $errors"
 
-echo "Adding the first provider via the panel, then routing a request without a restart"
+echo "Adding the first provider through Nginx, then routing a request without a restart"
 panel_request api/actions/stream --json "{
   \"action\":\"provider_add\",\"params\":{\"preset\":\"custom\",\"options\":{
     \"id\":\"first\",\"key\":\"synthetic-key\",\"base_url\":\"$upstream\",\"protocol\":\"openai_chat\",
@@ -87,10 +98,11 @@ previous_token="$token"
 docker restart "$container" >/dev/null
 wait_for_panel
 [[ "$token" != "$previous_token" ]]
+[[ "$(token="$previous_token" panel_request api/snapshot -o /dev/null -w '%{http_code}')" == 401 ]]
 check_gateway
 
 echo "Checking that malformed configuration remains a visible error"
-docker exec "$container" sh -c 'printf "{" >"$HOME/.codex-mixin/config.json"'
+docker exec "$container" sh -c 'printf "{" >"$1"' sh "$config_path"
 docker restart "$container" >/dev/null
 wait_for_panel
 [[ "$(panel_request api/snapshot -o /dev/null -w '%{http_code}')" == 502 ]]

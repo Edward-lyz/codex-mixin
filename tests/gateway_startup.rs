@@ -1077,6 +1077,31 @@ fn write_local_gateway_config(root: &std::path::Path) {
 }
 
 #[tokio::test]
+async fn waiting_for_a_provider_reports_an_unusable_configuration_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = serde_json::to_vec(&StoredGatewayConfig::default()).unwrap();
+    fs::write(root.join("config.json"), &config).unwrap();
+    // The snapshot is readable and empty, but startup cannot lock it.
+    fs::create_dir(root.join("config.json.lock")).unwrap();
+    let output = daemon_control(
+        root,
+        &[
+            "--no-tui",
+            "service",
+            "start",
+            "--wait-for-provider",
+            "--bind",
+            "127.0.0.1:0",
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("config.json.lock"));
+    assert_eq!(fs::read(root.join("config.json")).unwrap(), config);
+}
+
+#[tokio::test]
 async fn concurrent_foreground_starts_leave_one_recoverable_gateway() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

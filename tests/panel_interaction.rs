@@ -263,7 +263,7 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
             .unwrap()
     };
     // The first visit must expose setup without creating configuration or
-    // starting a gateway. The Docker supervisor still gets a startup error.
+    // starting a gateway. An ordinary service start must still fail fast.
     let data = snapshot("fresh volume").await;
     assert_eq!(data["status"]["configured"], false);
     assert_ne!(data["status"]["gateway"], "running");
@@ -339,8 +339,8 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
     assert!(!runtime_path.exists());
     assert_eq!(routes().await["models"][0]["provider_id"], "first");
 
-    // The Docker supervisor retries this startup after the first provider
-    // commit. Use a random local port and a foreground child we can reap.
+    // Use a random local port and a foreground child we can reap. The Docker
+    // smoke test covers the background startup on the published port.
     let mut gateway = common::Gateway(
         common::tokio_cli(root.path())
             .env("CODEX_GATEWAY_MODEL_METADATA", &metadata)

@@ -82,7 +82,9 @@ docker run -d --name codex-mixin \
 docker logs codex-mixin
 ```
 
-Open `http://127.0.0.1:8318` on the host and enter the token from the logs. On first launch, add a provider and select models in the panel. The container retries gateway startup automatically. The API base URL on the host is `http://127.0.0.1:8317/v1`.
+Open `http://127.0.0.1:8318` on the host and enter the token from the latest startup logs. On a fresh volume, add a provider and select models in the panel. The gateway starts automatically and clients can use `http://127.0.0.1:8317/v1`. Keep the `/data` volume to reuse the configuration across restarts.
+
+When using a reverse proxy, forward the panel to port `8318` and preserve the `Authorization` header. Check panel availability at `/` on port `8318` and gateway readiness at `/healthz` on port `8317`. The gateway port stays closed until a provider is configured.
 
 </details>
 

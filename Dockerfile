@@ -17,10 +17,7 @@ EXPOSE 8317 8318
 # foreground, so PID 1 must reap orphans and forward signals itself. tini does
 # that, which makes `docker run --init` / compose `init: true` unnecessary.
 ENTRYPOINT ["/sbin/tini", "--"]
-# The panel stays in the foreground so the container lives as long as the panel
-# and `docker logs` shows the panel URL. A fresh volume has no provider, so
-# `service start` fails until one is added in the panel; retry in the
-# background instead of exiting, and bind 0.0.0.0 so the saved endpoint is
-# reachable from outside the container. The loop is double-forked so tini, not
-# the panel, reaps it when it finishes.
-CMD ["sh", "-c", "( (until codex-mixin service start --bind 0.0.0.0:8317; do echo 'gateway not started yet: add a provider in the panel; retrying in 5s' >&2; sleep 5; done) & ); exec codex-mixin panel --bind 0.0.0.0:8318"]
+# Keep the authenticated panel in the foreground during first-time setup.
+# The CLI waits for a provider and binds the published port on startup. Only
+# actual startup errors reach the retry loop. Double-fork so tini reaps it.
+CMD ["sh", "-c", "( (until codex-mixin service start --wait-for-provider --bind 0.0.0.0:8317; do echo 'Gateway startup failed. Retrying in 5s.' >&2; sleep 5; done) & ); exec codex-mixin panel --bind 0.0.0.0:8318"]

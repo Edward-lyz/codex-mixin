@@ -405,6 +405,9 @@ pub(super) enum ServiceCommand {
     Start {
         #[arg(long)]
         bind: Option<SocketAddr>,
+        /// Wait for first-time provider setup before starting the gateway.
+        #[arg(long)]
+        wait_for_provider: bool,
         #[arg(long, conflicts_with_all = ["managed", "json"])]
         foreground: bool,
         #[arg(long, value_parser = log_file_parser())]
