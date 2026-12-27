@@ -67,9 +67,16 @@ impl CatalogService {
     pub(crate) fn load_capabilities(
         config: &mut GatewayConfig,
     ) -> anyhow::Result<WebSearchCapabilities> {
+        Self::annotate_provider_capabilities(config)?;
+        WebSearchCapabilities::from_default_path(config)
+    }
+
+    // Keep model capability evidence identical for live catalog generation and
+    // in-place managed-catalog migration, without writing a provider config.
+    pub(super) fn annotate_provider_capabilities(config: &mut GatewayConfig) -> anyhow::Result<()> {
         ProviderCapabilities::from_default_path(&config.providers)?
             .annotate_providers(&mut config.providers);
-        WebSearchCapabilities::from_default_path(config)
+        Ok(())
     }
 
     // The offline catalog and HTTP gateway must resolve exactly the same

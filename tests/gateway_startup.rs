@@ -1996,6 +1996,205 @@ async fn startup_corrects_legacy_route_discovery_without_a_provider_refresh() {
     }
 }
 
+fn save_route_capability_cache(
+    root: &std::path::Path,
+    provider: &ProviderDefinition,
+    stale: &ProviderDefinition,
+) {
+    use codex_mixin::provider::capabilities::{
+        CapabilityStatus, ModelCapabilities, ProtocolCapabilities, ProviderCapabilities,
+    };
+
+    let result = |provider: &ProviderDefinition, model: &str, tool_search| ModelCapabilities {
+        model: model.into(),
+        selected_protocol: Some(provider.protocol),
+        selected_api_path: Some(provider.api_path.clone()),
+        protocols: vec![ProtocolCapabilities {
+            protocol: provider.protocol,
+            api_path: provider.api_path.clone(),
+            baseline: CapabilityStatus::Supported,
+            function_tools: CapabilityStatus::Supported,
+            tool_search,
+            thinking: CapabilityStatus::Indeterminate,
+            image_input: CapabilityStatus::Indeterminate,
+            web_search: CapabilityStatus::Indeterminate,
+            error: None,
+        }],
+        probed_at_ms: 1,
+        last_probe_error: None,
+    };
+    let mut cache = ProviderCapabilities::load(
+        root.join("provider-capabilities.json"),
+        std::slice::from_ref(provider),
+    )
+    .unwrap();
+    cache
+        .merge_provider_results(
+            provider,
+            std::slice::from_ref(provider),
+            &[
+                result(provider, "cached", CapabilityStatus::Unsupported),
+                result(provider, "blocked", CapabilityStatus::Supported),
+            ],
+        )
+        .unwrap();
+    // The stale record is a legitimate result for a previous endpoint with
+    // the same provider ID. Neither live nor disk may trust it now.
+    let mut previous = stale.clone();
+    previous.api_path = "/v1/old-responses".into();
+    cache
+        .merge_provider_results(
+            &previous,
+            std::slice::from_ref(&previous),
+            &[result(&previous, "cached", CapabilityStatus::Unsupported)],
+        )
+        .unwrap();
+}
+
+fn assert_cache_route_discovery(catalog: &Value, cached: bool) {
+    for (slug, expected) in [
+        ("auto/books", cached),
+        ("auto/blocked", false),
+        ("auto/stale", false),
+        ("auto/unknown", false),
+    ] {
+        assert_eq!(
+            catalog_row(catalog, slug)["supports_search_tool"],
+            expected,
+            "{slug}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_route_discovery_uses_only_matching_current_capability_cache() {
+    use codex_mixin::config::FailoverRoute;
+
+    let (mut provider, requests) = static_route_provider(&[
+        ("native", Some(true)),
+        ("cached", None),
+        ("blocked", Some(false)),
+        ("unknown", None),
+    ])
+    .await;
+    provider
+        .cached_models
+        .iter_mut()
+        .find(|model| model.id == "blocked")
+        .unwrap()
+        .supports_function_tools = Some(false);
+    let mut stale = provider.clone();
+    stale.id = "stale".into();
+    let route = |id: &str, fallback: &str| FailoverRoute {
+        id: Some(id.into()),
+        source: "native-static".into(),
+        fallbacks: vec![fallback.into()],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("config.json");
+    save_route_capability_cache(root, &provider, &stale);
+    save_stored_config_to_path(
+        &config,
+        &StoredGatewayConfig {
+            providers: vec![provider, stale],
+            gateway_api_key: Some("fixture-gateway-key".into()),
+            failover_routes: vec![
+                route("books", "cached-static"),
+                route("blocked", "blocked-static"),
+                route("stale", "cached-stale"),
+                route("unknown", "unknown-static"),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Startup may re-encrypt the existing config with a new nonce. Compare
+    // the actual persisted provider and route definitions, not ciphertext.
+    let read_definitions = || {
+        let stored = load_stored_config_from_path(&config).unwrap().unwrap();
+        json!({"providers":stored.providers, "failover_routes":stored.failover_routes})
+    };
+    let config_before = read_definitions();
+    let cache_path = root.join("provider-capabilities.json");
+    let cache_before = fs::read(&cache_path).unwrap();
+    let home = root.join("codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        concat!(
+            "model_provider = 'codex-mixin-custom'\nmodel_catalog_json = 'catalog.json'\n",
+            "model = 'auto/books'\n",
+            "[model_providers.codex-mixin-custom]\n",
+            "base_url = 'http://127.0.0.1:8317/v1'\nwire_api = 'responses'\n",
+        ),
+    )
+    .unwrap();
+    let catalog = home.join("catalog.json");
+    fs::write(
+        &catalog,
+        serde_json::to_vec(&json!({"models":[
+            legacy_route_row("auto/books", false),
+            legacy_route_row("auto/blocked", true),
+            legacy_route_row("auto/stale", true),
+            legacy_route_row("auto/unknown", true)
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut first = None;
+    for pass in 0..2 {
+        assert_cache_route_discovery(&start_and_read_route_catalog(root, pass).await, true);
+        let bytes = fs::read(&catalog).unwrap();
+        assert_cache_route_discovery(&serde_json::from_slice(&bytes).unwrap(), true);
+        if let Some(previous) = &first {
+            assert_eq!(previous, &bytes, "second startup rewrote the catalog");
+        }
+        first = Some(bytes);
+        assert_eq!(read_definitions(), config_before);
+        assert_eq!(fs::read(&cache_path).unwrap(), cache_before);
+    }
+
+    // Independently exercise the offline full generation entrypoint.
+    let metadata = root.join("metadata.json");
+    fs::write(
+        &metadata,
+        r#"{"fixture":{"models":{"native":{"limit":{"context":128000}}}}}"#,
+    )
+    .unwrap();
+    let result = common::tokio_cli(root)
+        .args(["--no-tui", "refresh-codex-catalog"])
+        .env("CODEX_GATEWAY_MODEL_METADATA", metadata)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_cache_route_discovery(
+        &serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap(),
+        true,
+    );
+    assert_eq!(read_definitions(), config_before);
+
+    // A previous cache revision no longer supplies any capability evidence.
+    let mut outdated: Value = serde_json::from_slice(&cache_before).unwrap();
+    outdated["version"] = json!(outdated["version"].as_u64().unwrap() - 1);
+    let outdated = serde_json::to_vec(&outdated).unwrap();
+    fs::write(&cache_path, &outdated).unwrap();
+    assert_cache_route_discovery(&start_and_read_route_catalog(root, 2).await, false);
+    assert_cache_route_discovery(
+        &serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap(),
+        false,
+    );
+    assert_eq!(read_definitions(), config_before);
+    assert_eq!(fs::read(&cache_path).unwrap(), outdated);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn named_primary_route_discovery_survives_startup_and_oauth_template_refresh() {
     use codex_mixin::clients::codex;
