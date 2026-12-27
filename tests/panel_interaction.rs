@@ -595,11 +595,14 @@ async fn go_panel_adds_a_key_and_returns_to_it_after_clearing_dashboard_credenti
         ),
         (
             json!({"action":"provider_update","params":{"id":"opencode-go","options":{
-                "clear_quota_workspace_id":true, "clear_quota_auth_cookie":true
+                "display_name":"Renamed", "clear_quota_workspace_id":true, "clear_quota_auth_cookie":true
             }}}),
             false,
         ),
     ] {
+        let rename = action["params"]["options"]["display_name"]
+            .as_str()
+            .map(str::to_owned);
         let output = tokio::time::timeout(ACTION_TIMEOUT, async {
             panel.stream_action(action).await.text().await.unwrap()
         })
@@ -616,6 +619,9 @@ async fn go_panel_adds_a_key_and_returns_to_it_after_clearing_dashboard_credenti
             .iter()
             .find(|p| p.id == "opencode-go")
             .unwrap();
+        if let Some(rename) = rename {
+            assert_eq!(provider.display_name, rename);
+        }
         assert_eq!(provider.quota_workspace_id.is_some(), dashboard);
         assert_eq!(provider.quota_auth_cookie.is_some(), dashboard);
         if dashboard {

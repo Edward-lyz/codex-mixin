@@ -359,6 +359,7 @@ async function runAction(button, action, params, messages = {}) {
     if (!(await confirmAction(title, text, okLabel))) return null;
   }
   if (session !== panelSession || state.busy) return null;
+  const settleConnection = action === "provider_update" && goConnectionReceipt(button, params);
   state.busy = true;
   const controls = [...document.querySelectorAll("[data-action]")].map((node) => [node, node.disabled]);
   controls.forEach(([node]) => (node.disabled = true));
@@ -559,6 +560,7 @@ async function runAction(button, action, params, messages = {}) {
       connection.textContent = t("执行已结束 · 用时 {0} 秒", Math.round((performance.now() - started) / 1000));
       if (dialog.open) dismiss.focus({ preventScroll: true });
       finish();
+      if (result?.ok && settleConnection) settleConnection();
       // A successful mutation must not wait for unrelated snapshot/network I/O.
       void refresh(true);
       // Agent state comes from a separate CLI query; re-read it after changes.
@@ -792,7 +794,7 @@ async function refresh(force = false) {
     state.loadError = null;
     updateChrome();
     // An unrelated usage snapshot must not collapse the archive being read.
-    if (state.page !== "plugins" && changed && (force || (!userIsEditing() && !(state.page === "context" && contextArchive.session)))) {
+    if (state.page !== "plugins" && changed && !hasGoConnectionDraft(snapshot) && (force || (!userIsEditing() && !(state.page === "context" && contextArchive.session)))) {
       if (state.page === "apps") renderAgentInventory();
       else render({ animate: false });
     }
@@ -2639,6 +2641,40 @@ function showBillingFields(definition) {
   return definition.quota_credentials_required || definition.id === "opencode-go";
 }
 
+// The CLI result confirms the write before its follow-up snapshot arrives.
+function goConnectionReceipt(button, { id, options }) {
+  const form = button?.closest("form[data-go-connection]");
+  if (!form || form.dataset.goConnection !== id) return null;
+  const revision = Number(form.dataset.revision || 0);
+  const submitted = button.type === "submit";
+  return () => {
+    const row = state.snapshot?.providers?.find((p) => p.id === id && p.preset_id === "opencode-go");
+    if (!row) return;
+    // Only public snapshot fields are projected; typed secrets stay in their inputs.
+    if (Object.hasOwn(options, "display_name")) row.display_name = options.display_name;
+    if (Object.hasOwn(options, "quota_workspace_id")) row.quota_workspace_id = options.quota_workspace_id;
+    if (options.clear_quota_workspace_id) row.quota_workspace_id = null;
+    if (options.quota_auth_cookie || options.clear_quota_auth_cookie) row.quota_auth_cookie_configured = !options.clear_quota_auth_cookie;
+    if (options.key || options.clear_key) row.api_key_configured = !options.clear_key;
+    if (!form.isConnected) return;
+    for (const field of form.elements) {
+      if (!field.name || Number(field.dataset.edited || 0) > revision) continue;
+      const cleared = options[`clear_${field.name}`];
+      if (!submitted && !cleared) continue;
+      if (cleared || field.type === "password") field.value = "";
+      delete field.dataset.edited;
+    }
+    if (!form.querySelector("[data-edited]")) render({ animate: false });
+  };
+}
+
+function hasGoConnectionDraft(snapshot) {
+  if (state.page !== "providers") return false;
+  const form = $("#view form[data-go-connection]");
+  return Boolean(form?.querySelector("[data-edited]") &&
+    snapshot.providers?.some((p) => p.id === form.dataset.goConnection && p.preset_id === "opencode-go"));
+}
+
 function connectionTab(provider) {
   if (provider.kind === "official") {
     const form = h("form", { class: "svc-form", autocomplete: "off" }, formGroup(t("连接配置"),
@@ -2657,6 +2693,12 @@ function connectionTab(provider) {
   const definition = providerDefinition(preset);
   const aws = definition.auth_mode === "aws_sigv4";
   const form = h("form", { class: "svc-form", autocomplete: "off" });
+  if (preset === "opencode-go") {
+    form.dataset.goConnection = provider.id;
+    form.addEventListener("input", ({ target }) => {
+      if (target.name) target.dataset.edited = form.dataset.revision = String(Number(form.dataset.revision || 0) + 1);
+    });
+  }
   const connection = [
     formRow(t("服务商名称"), inlineInput("display_name", provider.display_name, { required: true })),
     formRow(t("服务商 ID"), h("span", { class: "mono muted", text: provider.id })),
@@ -2705,7 +2747,18 @@ function connectionTab(provider) {
   append(form, [groups, h("div", { class: "form-actions svc-form-actions" }, reset, apply)]);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const options = connectionChanges(provider, formValues(form));
+    const current = preset === "opencode-go"
+      ? state.snapshot?.providers?.find((p) => p.id === provider.id && p.preset_id === preset)
+      : provider;
+    if (!current) return;
+    const values = formValues(form);
+    if (preset === "opencode-go") {
+      // A background read can change untouched fields underneath a retained draft.
+      for (const name of ["display_name", "quota_workspace_id"]) {
+        if (!form.elements[name].dataset.edited) values[name] = current[name] || "";
+      }
+    }
+    const options = connectionChanges(current, values);
     if (options === null) return;
     if (!Object.keys(options).length) {
       toast("ok", t("没有需要应用的更改"));
