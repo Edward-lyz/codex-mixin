@@ -2,6 +2,7 @@ use super::*;
 use axum::Json;
 use codex_mixin::config::FailoverRoute;
 use codex_mixin::provider::ProviderProtocol::{AnthropicMessages, OpenAiChat, OpenAiResponses};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // A relay can echo private request data in any error field, including its code.
 const PRIVATE_MARKER: &str = "private-fixture-marker";
@@ -77,7 +78,7 @@ async fn start_fixture(
         provider
     };
     let mut offline = provider("offline", OpenAiChat, "/chat", &["shared"]);
-    offline.base_url = format!("http://{offline_address}");
+    offline.base_url = format!("https://{offline_address}");
     save_stored_config_to_path(
         &root.join("config.json"),
         &StoredGatewayConfig {
@@ -131,10 +132,28 @@ async fn start_fixture(
 #[tokio::test]
 async fn failed_attempt_logs_the_resolved_target_and_safe_next_step_even_after_failover() {
     let directory = tempfile::tempdir().unwrap();
-    // Keep a port reserved without listening so another test cannot claim it.
-    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
-    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let offline_address = reserved.local_addr().unwrap();
+    // A bound but non-listening socket may refuse a connection or time out
+    // depending on the OS. Keep the loopback port occupied by a listener and
+    // reject its TLS handshake with a plain HTTP reply instead. That produces
+    // a non-timeout connection error, without a certificate trust decision.
+    let offline_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let offline_address = offline_listener.local_addr().unwrap();
+    let rejected_handshake = tokio::spawn(async move {
+        let (mut peer, _) = offline_listener.accept().await.unwrap();
+        let mut record_header = [0; 5];
+        peer.read_exact(&mut record_header).await.unwrap();
+        assert_eq!(record_header[0], 22, "expected a TLS handshake record");
+        let length = usize::from(u16::from_be_bytes([record_header[3], record_header[4]]));
+        let mut record = vec![0; length];
+        peer.read_exact(&mut record).await.unwrap();
+        assert_eq!(record.first(), Some(&1), "expected a ClientHello");
+        peer.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        peer.shutdown().await.unwrap();
+    });
     let (_gateway, address) = start_fixture(directory.path(), offline_address).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let request = |path: &str| {
@@ -205,7 +224,14 @@ async fn failed_attempt_logs_the_resolved_target_and_safe_next_step_even_after_f
         .unwrap();
     assert_eq!(native.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(native.text().await.unwrap(), PRIVATE_MARKER);
-    let offline = responses("shared-offline").send().await.unwrap();
+    let offline = tokio::time::timeout(STARTUP_TIMEOUT, responses("shared-offline").send())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, rejected_handshake)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(offline.status(), StatusCode::BAD_GATEWAY);
     assert!(
         !offline
@@ -226,6 +252,10 @@ async fn failed_attempt_logs_the_resolved_target_and_safe_next_step_even_after_f
     ] {
         assert!(!text.contains(marker), "private fixture in gateway log");
     }
+    assert!(
+        !text.contains("upstream_tls_certificate_untrusted"),
+        "{text}"
+    );
     assert_attempts(&text);
 }
 
