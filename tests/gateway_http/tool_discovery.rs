@@ -654,6 +654,36 @@ async fn context_keeps_current_lite_search_and_waits_for_client_when_internal_to
     }
 }
 
+fn assert_configured_route_migration(config: &GatewayConfig, expected_routes: &[(&str, bool)]) {
+    use codex_mixin::catalog::migrate_managed_model_metadata_with_config;
+
+    let unmanaged = json!({"slug":"auto/gemini-backup","supports_search_tool":true});
+    let mut models: Vec<_> = expected_routes
+        .iter()
+        .map(|(slug, expected)| {
+            json!({
+                "slug":slug,
+                "codex_mixin_managed":true,
+                "supports_search_tool": !expected,
+            })
+        })
+        .collect();
+    models.push(unmanaged.clone());
+    let mut catalog = json!({"models":models});
+    assert!(migrate_managed_model_metadata_with_config(&mut catalog, config).unwrap());
+    for (index, (slug, expected)) in expected_routes.iter().enumerate() {
+        assert_eq!(catalog["models"][index]["slug"], *slug);
+        assert_eq!(
+            catalog["models"][index]["supports_search_tool"], *expected,
+            "{slug}"
+        );
+    }
+    assert_eq!(catalog["models"][expected_routes.len()], unmanaged);
+    let saved = catalog.clone();
+    assert!(!migrate_managed_model_metadata_with_config(&mut catalog, config).unwrap());
+    assert_eq!(catalog, saved);
+}
+
 #[tokio::test]
 async fn route_discovery_requires_every_possible_member_and_preserves_client_ownership() {
     let (upstream, seen) = discovery_upstream(true).await;
@@ -690,6 +720,16 @@ async fn route_discovery_requires_every_possible_member_and_preserves_client_own
         schedule("partial", "panel-b-custom"),
         fusion_profile(),
     ];
+    let expected_routes = [
+        ("auto/books", true),
+        ("auto/gemini-backup", false),
+        ("auto/retired", false),
+        ("auto/hours", true),
+        ("auto/partial", false),
+        ("auto/default", false),
+    ];
+    assert_configured_route_migration(&config, &expected_routes);
+    assert_configured_route_migration(&config, &[("mixin/fusion/hours", true)]);
     let gateway = spawn_gateway_with_config(config).await;
     let read = async |path: &str| {
         reqwest::Client::new()
@@ -706,14 +746,7 @@ async fn route_discovery_requires_every_possible_member_and_preserves_client_own
     };
     let catalog = read("codex-model-catalog").await;
     let raw = read("models").await;
-    for (slug, expected) in [
-        ("auto/books", true),
-        ("auto/gemini-backup", false),
-        ("auto/retired", false),
-        ("auto/hours", true),
-        ("auto/partial", false),
-        ("auto/default", false),
-    ] {
+    for (slug, expected) in expected_routes {
         let entry = catalog["models"]
             .as_array()
             .unwrap()

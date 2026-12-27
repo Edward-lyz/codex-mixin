@@ -8,7 +8,7 @@ use toml_edit::{DocumentMut, Item};
 use codex_mixin::catalog::{
     apply_auto_review_override, apply_official_context_overrides, apply_web_search_capabilities,
     codex_catalog_from_models_with_metadata, codex_oauth_proxy_catalog, load_template_catalog,
-    migrate_managed_model_metadata, refresh_managed_oauth_catalog,
+    migrate_managed_model_metadata_with_config, refresh_managed_oauth_catalog,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config};
 use codex_mixin::provider::{auxiliary_auto_review_slug, catalog_model_slug};
@@ -306,7 +306,7 @@ fn refresh_managed_codex_catalog_with_source(
     }
     let catalog_path = managed_catalog_path(&doc, &config_path)?;
     let mut managed_catalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    migrate_managed_model_metadata(&mut managed_catalog, gateway_config)?;
+    migrate_managed_model_metadata_with_config(&mut managed_catalog, gateway_config)?;
     let mut refreshed = if oauth_proxy && let Some((official_catalog, selection)) = official_source
     {
         let mut catalog = refresh_managed_oauth_catalog(official_catalog, &managed_catalog)?;
