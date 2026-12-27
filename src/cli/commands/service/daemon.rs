@@ -231,6 +231,8 @@ fn terminate_process(
     quiet: bool,
     graceful_attempts: usize,
 ) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    let managed = records.has_managed_listener(pid)?;
     records.ensure_current()?;
     send_signal(pid, "TERM")?;
     if wait_for_process_exit(pid, graceful_attempts)? {
@@ -240,6 +242,10 @@ fn terminate_process(
     // change, only observe the old PID: never signal a replacement.
     if let Err(error) = records.ensure_current() {
         if wait_for_process_exit(pid, FORCED_STOP_ATTEMPTS)? {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        if managed && crate::cli::runtime::managed_listener_retired()? {
             return Ok(false);
         }
         return Err(error);

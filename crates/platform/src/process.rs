@@ -169,14 +169,81 @@ pub fn pid_is_running(pid: u32, expected_image_name: &str) -> std::io::Result<bo
     #[cfg(not(windows))]
     {
         let _ = expected_image_name;
-        Command::new("kill")
+        let alive = Command::new("kill")
             .arg("-0")
             .arg(pid.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
+            .status()?
+            .success();
+        #[cfg(target_os = "linux")]
+        if alive && linux_pid_has_exited(pid) {
+            return Ok(false);
+        }
+        Ok(alive)
     }
+}
+
+// kill -0 also succeeds for exited children that have not been reaped.
+// A pidfd reports exit of the whole process, not just its group leader.
+#[cfg(target_os = "linux")]
+fn linux_pid_has_exited(pid: u32) -> bool {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    pidfd_reports_exit(pidfd_open(pid, PidfdFlags::empty()))
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_reports_exit(fd: rustix::io::Result<std::os::fd::OwnedFd>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // Older kernels, restricted hosts and a PID which just disappeared all
+    // retain the platform's existing kill -0 result until the next probe.
+    let Ok(fd) = fd else { return false };
+    let mut pollfd = [PollFd::new(&fd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    matches!(poll(&mut pollfd, Some(&now)), Ok(1)) && pollfd[0].revents().contains(PollFlags::IN)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn unavailable_pidfd_does_not_prove_a_live_probe_exited() {
+    use rustix::io::Errno;
+
+    for error in [Errno::NOSYS, Errno::PERM, Errno::ACCESS, Errno::SRCH] {
+        assert!(!pidfd_reports_exit(Err(error)));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn exited_child_is_not_running_before_reaping() {
+    use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, pidfd_open, waitid};
+
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_child(&child);
+    let pidfd_available = pidfd_open(pid, PidfdFlags::empty()).is_ok();
+    assert!(pid_is_running(child.id(), "").unwrap());
+    drop(child.stdin.take());
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    let running = pid_is_running(child.id(), "");
+    assert!(child.wait().unwrap().success());
+    // A host without pidfds retains the conservative positive kill -0 result.
+    assert_eq!(running.unwrap(), !pidfd_available);
 }
 
 pub fn send_process_signal(pid: u32, signal: &str) -> anyhow::Result<()> {

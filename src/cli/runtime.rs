@@ -130,6 +130,21 @@ impl GatewayRecords {
             .then_some(runtime.bind)
     }
 
+    /// Only a matching daemon/runtime pair holding both lifetime locks can
+    /// prove that its listener later retired independently of its process.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_managed_listener(&self, pid: u32) -> anyhow::Result<bool> {
+        if self.published_child_bind(pid).is_none() {
+            return Ok(false);
+        }
+        for path in [runtime_metadata_path(), daemon_metadata_path()] {
+            if try_lock_record(path)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Health and process probes run without a lock. The config fingerprint
     /// can change on a hot reload without changing the listener's identity.
     pub(super) fn ensure_current(&self) -> anyhow::Result<()> {
@@ -203,16 +218,34 @@ pub(super) fn try_read_records() -> anyhow::Result<Option<GatewayRecords>> {
 fn try_lock_records() -> anyhow::Result<Option<Vec<fs::File>>> {
     let mut locks = Vec::new();
     for record in [runtime_metadata_path(), daemon_metadata_path()] {
-        let lock = open_metadata_lock(record.with_added_extension("lock"))?;
-        match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => locks.push(lock),
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error).context("lock gateway metadata"),
-        }
+        let Some(lock) = try_lock_record(record)? else {
+            return Ok(None);
+        };
+        locks.push(lock);
     }
     Ok(Some(locks))
+}
+
+fn try_lock_record(record: PathBuf) -> anyhow::Result<Option<fs::File>> {
+    let lock = open_metadata_lock(record.with_added_extension("lock"))?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("lock gateway metadata"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn managed_listener_retired() -> anyhow::Result<bool> {
+    let Some(_locks) = try_lock_records()? else {
+        return Ok(false);
+    };
+    // Re-read under both locks. A new or partly published owner isn't a
+    // retirement receipt, even if it has the same numeric PID.
+    let current = read_records()?;
+    Ok(current.daemon.is_none() && current.runtime.is_none())
 }
 
 impl RuntimeMetadataGuard {
