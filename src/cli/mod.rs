@@ -375,7 +375,6 @@ where
     .and_then(|result| result)
     .map(|notice| notice.inspect(|message| eprintln!("warning: {message}")))
     .unwrap_or_else(|error| exit_with_command_error(error, false, true, json_errors));
-    let ducx_auth_carrier = matches!(&cli.command, Some(Command::DucxAuthCarrier));
     // The PostToolUse report hook runs after every tool call, so it skips the
     // startup log line and the Codex config migration.
     let tool_report_hook = matches!(
@@ -435,18 +434,7 @@ where
             "gateway process starting"
         );
     }
-    if !ducx_auth_carrier
-        && !tool_report_hook
-        // Reading the model directory must leave managed client files alone.
-        && !matches!(&cli.command, Some(Command::Models { .. }))
-        && !matches!(
-            &cli.command,
-            Some(Command::Config {
-                command: Some(ConfigCommand::Location { .. } | ConfigCommand::Relocate { .. }),
-                ..
-            })
-        )
-    {
+    if !tool_report_hook && should_migrate_managed_codex_auth(cli.command.as_ref()) {
         migrate_managed_codex_auth();
     }
     let result = if let Some(start_page) = interactive_start {
@@ -465,6 +453,21 @@ where
             json_errors,
         );
     }
+}
+
+fn should_migrate_managed_codex_auth(command: Option<&Command>) -> bool {
+    // Reading the model directory must leave managed client files alone.
+    !matches!(
+        command,
+        Some(
+            Command::DucxAuthCarrier
+                | Command::Models { .. }
+                | Command::Config {
+                    command: Some(ConfigCommand::Location { .. } | ConfigCommand::Relocate { .. }),
+                    ..
+                }
+        )
+    )
 }
 
 fn migrate_managed_codex_auth() {
