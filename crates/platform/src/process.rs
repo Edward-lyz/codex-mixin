@@ -163,6 +163,12 @@ pub fn prepare_daemon_command(command: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether shutdown may be verified from the retired listener's lifecycle
+/// locks and metadata even while the old process remains alive.
+pub const fn supports_listener_retirement_before_process_exit() -> bool {
+    cfg!(target_os = "linux")
+}
+
 pub fn pid_is_running(pid: u32, expected_image_name: &str) -> std::io::Result<bool> {
     #[cfg(windows)]
     return windows_pid_is_running(pid, Some(expected_image_name));

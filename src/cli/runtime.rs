@@ -132,7 +132,6 @@ impl GatewayRecords {
 
     /// Only a matching daemon/runtime pair holding both lifetime locks can
     /// prove that its listener later retired independently of its process.
-    #[cfg(target_os = "linux")]
     pub(super) fn has_managed_listener(&self, pid: u32) -> anyhow::Result<bool> {
         if self.published_child_bind(pid).is_none() {
             return Ok(false);
@@ -237,7 +236,6 @@ fn try_lock_record(record: PathBuf) -> anyhow::Result<Option<fs::File>> {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn managed_listener_retired() -> anyhow::Result<bool> {
     let Some(_locks) = try_lock_records()? else {
         return Ok(false);
