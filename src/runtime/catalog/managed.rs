@@ -125,7 +125,14 @@ pub fn apply_official_context_overrides(
     Ok(())
 }
 
-pub fn migrate_managed_model_metadata(
+/// Migrate catalog metadata without loading or interpreting a gateway config.
+/// This preserves the original behavior for callers of the one-argument API.
+pub fn migrate_managed_model_metadata(catalog: &mut Value) -> anyhow::Result<bool> {
+    migrate_managed_models(catalog, |model| Ok(enable_gemini_tool_search(model, true)))
+}
+
+/// Also refresh client tool-discovery hints using the supplied route selection.
+pub fn migrate_managed_model_metadata_with_config(
     catalog: &mut Value,
     config: &GatewayConfig,
 ) -> anyhow::Result<bool> {
@@ -133,21 +140,33 @@ pub fn migrate_managed_model_metadata(
     // Re-evaluate both positive and negative route hints from the current
     // selection before an optional OAuth template refresh copies these rows.
     let mut members = None;
-    migrate_managed_models(catalog, |slug| {
+    migrate_managed_models(catalog, |model| {
+        let Some(slug) = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|slug| super::is_virtual_route(slug))
+        else {
+            return Ok(enable_gemini_tool_search(model, false));
+        };
         if members.is_none() {
             members = Some(super::client_search::ClientSearchMembers::from_config(
                 config,
             )?);
         }
-        Ok(members
+        let supported = members
             .as_ref()
-            .is_some_and(|m| m.supports_route(config, slug)))
+            .is_some_and(|m| m.supports_route(config, slug));
+        if model["supports_search_tool"].as_bool() == Some(supported) {
+            return Ok(false);
+        }
+        model["supports_search_tool"] = json!(supported);
+        Ok(true)
     })
 }
 
 fn migrate_managed_models(
     catalog: &mut Value,
-    mut supports_route: impl FnMut(&str) -> anyhow::Result<bool>,
+    mut migrate_search: impl FnMut(&mut Value) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let models = catalog
         .get_mut("models")
@@ -159,28 +178,20 @@ fn migrate_managed_models(
         .filter(|model| is_managed_custom_model(model))
     {
         changed |= remove_official_lifecycle_metadata(model);
-        if let Some(slug) = model.get("slug").and_then(Value::as_str)
-            && super::is_virtual_route(slug)
-        {
-            let supported = supports_route(slug)?;
-            if model["supports_search_tool"].as_bool() != Some(supported) {
-                model["supports_search_tool"] = json!(supported);
-                changed = true;
-            }
-        } else {
-            changed |= enable_gemini_tool_search(model);
-        }
+        changed |= migrate_search(model)?;
     }
     Ok(changed)
 }
 
-fn enable_gemini_tool_search(model: &mut Value) -> bool {
+fn enable_gemini_tool_search(model: &mut Value, legacy_route_names: bool) -> bool {
     let model_id = model
         .get(UPSTREAM_MODEL_MARKER)
         .and_then(Value::as_str)
         .or_else(|| model.get("slug").and_then(Value::as_str))
         .unwrap_or_default();
-    if super::is_virtual_route(model_id) || !crate::protocol::gemini::is_gemini_model(model_id) {
+    if (!legacy_route_names && super::is_virtual_route(model_id))
+        || !crate::protocol::gemini::is_gemini_model(model_id)
+    {
         return false;
     }
     if model.get("supports_search_tool").and_then(Value::as_bool) == Some(true) {
@@ -400,14 +411,43 @@ mod tests {
             ]
         });
 
-        let changed =
-            migrate_managed_models(&mut catalog, |_| Ok(false)).expect("migrate metadata");
+        let changed = migrate_managed_model_metadata(&mut catalog).expect("migrate metadata");
         assert!(changed);
         assert_eq!(catalog["models"][0]["supports_search_tool"], json!(true));
         assert_eq!(catalog["models"][1]["supports_search_tool"], json!(false));
 
         let changed_again =
-            migrate_managed_models(&mut catalog, |_| Ok(false)).expect("idempotent migrate");
+            migrate_managed_model_metadata(&mut catalog).expect("idempotent migrate");
         assert!(!changed_again);
+    }
+
+    #[test]
+    fn legacy_migration_keeps_its_catalog_only_contract() {
+        let ordinary_route = json!({
+            "slug": "auto/books", CUSTOM_MODEL_MARKER: true, "supports_search_tool": true
+        });
+        let unmanaged = json!({
+            "slug": "Gemini-unmanaged", "upgrade": "personal", "supports_search_tool": false
+        });
+        let legacy = json!({
+            "slug": "auto/gemini-route", CUSTOM_MODEL_MARKER: true, "supports_search_tool": false
+        });
+        let mut catalog = json!({"models": [
+            ordinary_route, unmanaged, legacy,
+            {"slug":"gemini", CUSTOM_MODEL_MARKER:true, "upgrade":"old"}
+        ]});
+        assert!(migrate_managed_model_metadata(&mut catalog).unwrap());
+        assert_eq!(catalog["models"][0], ordinary_route);
+        assert_eq!(catalog["models"][1], unmanaged);
+        // Existing library callers still get the historical name hint.
+        assert_eq!(catalog["models"][2]["supports_search_tool"], true);
+        assert_eq!(catalog["models"][3]["supports_search_tool"], true);
+        assert!(catalog["models"][3].get("upgrade").is_none());
+        assert!(!migrate_managed_model_metadata(&mut catalog).unwrap());
+        assert!(
+            migrate_managed_model_metadata(&mut json!({"models": []}))
+                .is_ok_and(|changed| !changed)
+        );
+        assert!(migrate_managed_model_metadata(&mut json!({})).is_err());
     }
 }

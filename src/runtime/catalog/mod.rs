@@ -19,7 +19,8 @@ fn is_virtual_route(id: &str) -> bool {
 
 pub use generation::{codex_catalog_from_models_with_metadata, codex_oauth_proxy_catalog};
 pub use managed::{
-    apply_official_context_overrides, migrate_managed_model_metadata, refresh_managed_oauth_catalog,
+    apply_official_context_overrides, migrate_managed_model_metadata,
+    migrate_managed_model_metadata_with_config, refresh_managed_oauth_catalog,
 };
 pub(crate) use service::CatalogService;
 pub use template::{
