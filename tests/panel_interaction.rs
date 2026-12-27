@@ -233,7 +233,7 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
     let panel = Panel::start_with_cli(command).await;
     let url = format!("{}/api/snapshot", panel.url);
     assert_eq!(panel.client.get(&url).send().await.unwrap().status(), 401);
-    let snapshot = async || {
+    let snapshot = async |phase: &str| {
         let response = panel
             .client
             .get(&url)
@@ -244,7 +244,7 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
             .unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
-        assert_eq!(status, 200, "{body}");
+        assert_eq!(status, 200, "{phase}: {body}");
         body
     };
     let routes = async || {
@@ -264,7 +264,7 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
     };
     // The first visit must expose setup without creating configuration or
     // starting a gateway. The Docker supervisor still gets a startup error.
-    let data = snapshot().await;
+    let data = snapshot("fresh volume").await;
     assert_eq!(data["status"]["configured"], false);
     assert_ne!(data["status"]["gateway"], "running");
     assert_eq!(data["providers"], json!([]));
@@ -320,15 +320,23 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
     assert!(!output.contains("synthetic-first-key"));
     let terminal = assert_stream_contract(&output).pop().unwrap();
     assert_eq!(terminal["type"], "result", "{output}");
-    let stored = codex_mixin::config::load_stored_config_from_path(&config_path)
+    let mut stored = codex_mixin::config::load_stored_config_from_path(&config_path)
         .unwrap()
         .unwrap();
     assert_eq!(stored.providers[0].id, "first");
     assert_eq!(stored.providers[0].selected_models, ["fixture-model"]);
-    let configured = snapshot().await;
+    // The real first provider commit used the empty volume. Now make the
+    // stopped-gateway health probe independent of other tests using the
+    // default port: no TCP listener can own port zero. Startup below asks
+    // the OS to allocate the actual independent port.
+    stored.gateway_bind = Some("127.0.0.1:0".to_owned());
+    save_stored_config_to_path(&config_path, &stored).unwrap();
+    let configured = snapshot("after first provider commit").await;
     assert_eq!(configured["status"]["configured"], true);
     assert_eq!(configured["status"]["gateway"], "stopped");
     assert_eq!(configured["providers"][0]["id"], "first");
+    assert_eq!(configured["gateway_bind"], "127.0.0.1:0");
+    assert!(!runtime_path.exists());
     assert_eq!(routes().await["models"][0]["provider_id"], "first");
 
     // The Docker supervisor retries this startup after the first provider
@@ -374,8 +382,18 @@ async fn fresh_panel_adds_first_provider_before_gateway_start() {
     })
     .await
     .expect("gateway must start after the first provider is committed");
-    let ready = snapshot().await;
+    let ready = snapshot("after gateway startup").await;
     assert_eq!(ready["status"]["gateway"], "running");
+    assert_eq!(ready["status"]["bind"], ready["gateway_bind"]);
+    assert!(
+        ready["status"]["bind"]
+            .as_str()
+            .unwrap()
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .port()
+            > 0
+    );
     assert_eq!(ready["providers"][0]["id"], "first");
     assert_eq!(ready["usage"], json!([]));
 }
