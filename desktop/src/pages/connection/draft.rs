@@ -5,6 +5,7 @@ pub(super) struct Edits {
     revision: u64,
     saved: u64,
     cookie_edit: u64,
+    committed_workspace: Option<bool>,
 }
 
 impl Edits {
@@ -25,15 +26,31 @@ impl Edits {
         self.revision
     }
 
-    pub(super) fn finish_save(&mut self, submitted: u64, ok: bool, clear_cookie: impl FnOnce()) {
+    // A retained form is initialized from provider list. After a successful
+    // Go save its own receipt is newer than that list, which refreshes separately.
+    pub(super) fn saved_workspace(&self, listed: bool) -> bool {
+        self.committed_workspace.unwrap_or(listed)
+    }
+
+    pub(super) fn accept_fresh_listing(&mut self) {
+        self.committed_workspace = None;
+    }
+
+    pub(super) fn finish_save(
+        &mut self,
+        submitted: u64,
+        ok: bool,
+        go_workspace: Option<bool>,
+        reset_cookie: impl FnOnce(bool),
+    ) {
         if !ok || submitted < self.saved {
             return;
         }
         self.saved = submitted;
-        // A later name edit keeps the form dirty but must not retain the
-        // submitted cookie. A later cookie edit belongs to the next save.
-        if self.cookie_edit <= submitted {
-            clear_cookie();
+        if let Some(present) = go_workspace {
+            self.committed_workspace = Some(present);
+            // Reset the input's undo history even when its newer text must survive.
+            reset_cookie(self.cookie_edit > submitted);
         }
     }
 }

@@ -51,7 +51,9 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
     // Retain one desktop draft across CLI saves and provider snapshots.
     let mut edits = connection_draft::Edits::default();
     let mut cookie = String::new();
-    let mut saved_workspace = false;
+    // Delay each provider-list snapshot by one additional save: W1 is not
+    // visible when cleared, then its stale presence arrives after that clear.
+    let mut listings = std::collections::VecDeque::from([false, false]);
     for (workspace, name, typed, expect_ok) in [
         ("wrk_1", "First", Some("synthetic-cookie-1"), true),
         ("", "First", None, true),
@@ -60,6 +62,8 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
         // A failed save keeps a newly typed cookie for the corrected retry.
         ("", "Renamed", Some("synthetic-cookie-2"), false),
         ("wrk_2", "Renamed", None, true),
+        // C3, typed while C2 was committing, is the next value actually sent.
+        ("wrk_2", "Next", None, true),
     ] {
         edits.changed();
         if let Some(value) = typed {
@@ -67,6 +71,7 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
             edits.cookie_changed();
         }
         let mut args = vec!["--display-name".to_owned(), name.to_owned()];
+        let saved_workspace = edits.saved_workspace(listings.pop_front().unwrap());
         connection_draft::billing_args(&mut args, saved_workspace, workspace.to_owned(), |args| {
             if !cookie.is_empty() {
                 args.extend([
@@ -90,7 +95,7 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
         // A retained editor can receive more input before it processes the
         // CLI reply. Clearing W1 must not keep C1. Typing C3 must keep C3.
         let changed_workspace = workspace == "wrk_1";
-        let changed_cookie = ok && workspace == "wrk_2";
+        let changed_cookie = ok && workspace == "wrk_2" && name == "Renamed";
         if changed_workspace {
             edits.changed();
         }
@@ -98,7 +103,22 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
             cookie = "synthetic-cookie-3".to_owned();
             edits.cookie_changed();
         }
-        edits.finish_save(submitted, ok, || cookie.clear());
+        let mut input_reset = false;
+        edits.finish_save(
+            submitted,
+            ok,
+            Some(!workspace.is_empty()),
+            |keep_new_text| {
+                input_reset = true;
+                assert_eq!(keep_new_text, changed_cookie);
+                if !keep_new_text {
+                    cookie.clear();
+                }
+            },
+        );
+        // GPUI set_value runs on every confirmed Go save, including when
+        // preserving C3. Failed saves leave both the input and its history alone.
+        assert_eq!(input_reset, ok);
         assert_eq!(edits.is_dirty(), !ok || changed_workspace || changed_cookie);
         if !ok {
             let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
@@ -112,18 +132,38 @@ fn retained_go_connection_never_replays_a_cleared_cookie() {
         let listing = list_providers(root, &config);
         let saved = listed_provider(&listing, "go");
         assert_eq!(saved["display_name"], name);
-        saved_workspace = saved["quota_workspace_id"].is_string();
-        assert_eq!(saved_workspace, ok && !workspace.is_empty());
-        assert_eq!(saved["quota_auth_cookie_configured"], saved_workspace);
-        if saved_workspace {
+        let persisted = saved["quota_workspace_id"].is_string();
+        listings.push_back(persisted);
+        assert_eq!(persisted, ok && !workspace.is_empty());
+        assert_eq!(saved["quota_auth_cookie_configured"], persisted);
+        if persisted {
             assert_eq!(saved["quota_workspace_id"], workspace);
         }
     }
     let stored = load_stored_config_from_path(&config).unwrap().unwrap();
     assert_eq!(
         stored.providers[0].quota_auth_cookie.as_deref(),
-        Some("synthetic-cookie-2")
+        Some("synthetic-cookie-3")
     );
+
+    // Once the CLI list settles, a later external edit is authoritative again.
+    let result = common::cli(root)
+        .args([
+            "--no-tui",
+            "provider",
+            "update",
+            "go",
+            "--clear-quota-workspace-id",
+            "--clear-quota-auth-cookie",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let listing = list_providers(root, &config);
+    let saved = listed_provider(&listing, "go");
+    edits.accept_fresh_listing();
+    assert!(!edits.saved_workspace(saved["quota_workspace_id"].is_string()));
+    assert_eq!(saved["quota_auth_cookie_configured"], false);
 }
 
 #[test]
