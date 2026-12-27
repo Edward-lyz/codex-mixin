@@ -30,6 +30,9 @@ use tokio_rustls::TlsAcceptor;
 const PROVIDER_ID: &str = "intercepted";
 const MODEL_ID: &str = "intercepted-model";
 const GATEWAY_KEY: &str = "gateway-key";
+const QUOTED_HTTP_ERROR: &str = "upstream connect error: self-signed certificate in certificate chain; \
+        invalid peer certificate: UnknownIssuer; unable to get local issuer certificate; \
+        certificate verify failed";
 const PROXY_HINT: &str = "SSL Proxying";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DAEMON_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -420,7 +423,7 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let _daemon = Daemon(root);
-    let log = run_gateway_once(
+    let (log, status, body) = run_gateway_once(
         root,
         format!("http://{quoting}"),
         "http-error gateway.log",
@@ -428,12 +431,39 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     )
     .await;
 
+    // The HTTP client receives the actual upstream response. Logs identify
+    // that same attempt without copying the upstream's certificate wording.
+    assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(body, QUOTED_HTTP_ERROR);
     let text = std::fs::read_to_string(&log).unwrap();
-    // The upstream body really did reach the gateway log, so the absence of
-    // the event below is meaningful rather than an empty fixture.
     assert!(
-        text.contains("invalid peer certificate"),
-        "the fixture must exercise the misleading error text: {text}"
+        text.lines().any(|line| {
+            line.contains("provider_attempt_failed")
+                && line.contains(&format!("provider_id=\"{PROVIDER_ID}\""))
+                && line.contains(&format!("upstream_model_id=\"{MODEL_ID}\""))
+                && line.contains("http_status=502")
+                && line.contains("error_kind=\"server_error\"")
+        }),
+        "missing diagnostic for the actual HTTP attempt: {text}"
+    );
+    for phrase in [
+        "invalid peer certificate",
+        "UnknownIssuer",
+        "certificate verify failed",
+    ] {
+        assert!(
+            !text.contains(phrase),
+            "gateway log copied the upstream body: {text}"
+        );
+    }
+    let events = std::fs::read_to_string(root.join("gateway-events.jsonl")).unwrap();
+    assert!(
+        events.contains("\"event\":\"gateway_run_started\""),
+        "{events}"
+    );
+    assert!(
+        !events.contains("upstream_tls_certificate_untrusted"),
+        "{events}"
     );
     assert!(
         !text.contains("upstream_tls_certificate_untrusted"),
@@ -500,7 +530,7 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let _daemon = Daemon(root);
-    let log = run_gateway_once(
+    let (log, _, _) = run_gateway_once(
         root,
         format!("https://{untrusted}"),
         "untrusted gateway.log",
@@ -1013,7 +1043,7 @@ async fn run_gateway_once(
     base_url: String,
     log_name: &str,
     needle: &str,
-) -> std::path::PathBuf {
+) -> (std::path::PathBuf, reqwest::StatusCode, String) {
     save_config(root, &config(base_url, Some(GATEWAY_KEY.to_owned())));
     let log = root.join("logs").join(log_name);
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -1052,7 +1082,9 @@ async fn run_gateway_once(
         .send()
         .await
         .unwrap();
-    assert!(!response.status().is_success());
+    let status = response.status();
+    assert!(!status.is_success());
+    let body = response.text().await.unwrap();
     wait_for_log(&log, needle).await;
 
     let stopped = daemon_control(
@@ -1068,7 +1100,7 @@ async fn run_gateway_once(
         String::from_utf8_lossy(&stopped.stdout),
         String::from_utf8_lossy(&stopped.stderr)
     );
-    log
+    (log, status, body)
 }
 
 /// The ordinary report commands share the foreground logging variable with a
@@ -1351,9 +1383,6 @@ async fn spawn_untrusted_upstream() -> SocketAddr {
 /// certificate errors verbatim. Nothing about this exchange is a TLS
 /// handshake failure, so no certificate event or hint may come out of it.
 async fn spawn_certificate_quoting_http_error_upstream() -> SocketAddr {
-    let body = "upstream connect error: self-signed certificate in certificate chain; \
-        invalid peer certificate: UnknownIssuer; unable to get local issuer certificate; \
-        certificate verify failed";
     // Every route fails with the same body, including `/v1/models`. Model
     // discovery has to fail too, otherwise the CLI's HTTP error surface is
     // never exercised and its missing TLS hint would prove nothing.
@@ -1361,7 +1390,7 @@ async fn spawn_certificate_quoting_http_error_upstream() -> SocketAddr {
         (
             axum::http::StatusCode::BAD_GATEWAY,
             [(axum::http::header::CONTENT_TYPE, "text/plain")],
-            body,
+            QUOTED_HTTP_ERROR,
         )
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
