@@ -20,7 +20,9 @@ use std::time::Duration;
 use axum::Json;
 use axum::routing::get;
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
-use codex_mixin::provider::{ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol};
+use codex_mixin::provider::{
+    ModelRefreshPolicy, ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -423,9 +425,16 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let _daemon = Daemon(root);
+    // Keep the gateway request as the sole source of this failure. Discovery
+    // is exercised separately below, through its public CLI error contract.
+    let mut stored = config(format!("http://{quoting}"), Some(GATEWAY_KEY.to_owned()));
+    stored.providers[0].model_refresh = Some(ModelRefreshPolicy {
+        enabled: false,
+        interval_seconds: 30,
+    });
     let (log, status, body) = run_gateway_once(
         root,
-        format!("http://{quoting}"),
+        stored,
         "http-error gateway.log",
         "gateway upstream request failed",
     )
@@ -532,7 +541,7 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     let _daemon = Daemon(root);
     let (log, _, _) = run_gateway_once(
         root,
-        format!("https://{untrusted}"),
+        config(format!("https://{untrusted}"), Some(GATEWAY_KEY.to_owned())),
         "untrusted gateway.log",
         "upstream_tls_certificate_untrusted",
     )
@@ -1040,11 +1049,11 @@ async fn a_rejected_second_start_keeps_the_running_gateway_log_record() {
 /// run exactly as `doctor` does.
 async fn run_gateway_once(
     root: &Path,
-    base_url: String,
+    stored: StoredGatewayConfig,
     log_name: &str,
     needle: &str,
 ) -> (std::path::PathBuf, reqwest::StatusCode, String) {
-    save_config(root, &config(base_url, Some(GATEWAY_KEY.to_owned())));
+    save_config(root, &stored);
     let log = root.join("logs").join(log_name);
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
 

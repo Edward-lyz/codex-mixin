@@ -60,6 +60,34 @@ impl IntoResponse for GatewayError {
 }
 
 fn log_gateway_error(error: &GatewayError) {
+    report_typed_tls_failure(error);
+    let error_kind = safe_error_kind(error);
+    match error {
+        GatewayError::Unauthorized => {}
+        GatewayError::BadRequest(_)
+        | GatewayError::Forbidden(_)
+        | GatewayError::PayloadTooLarge
+        | GatewayError::Json(_) => {
+            tracing::warn!(error_kind, "gateway request rejected");
+        }
+        GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } | GatewayError::Http(_) => {
+            log_upstream_error(error, error_kind);
+        }
+        GatewayError::Io(_) | GatewayError::Other(_) => {
+            tracing::error!(error_kind, "gateway request failed");
+        }
+    }
+}
+
+fn log_upstream_error(error: &GatewayError, error_kind: &'static str) {
+    if is_local_worker_busy(error) {
+        tracing::warn!(error_kind, "gateway worker pool busy");
+    } else {
+        tracing::error!(error_kind, "gateway upstream request failed");
+    }
+}
+
+fn report_typed_tls_failure(error: &GatewayError) {
     // Typed, never a substring match on free-form error text. Only an error
     // chain that still carries the rustls certificate rejection counts as a
     // handshake failure. `UpstreamStatus` is an ordinary HTTP response with a
@@ -72,25 +100,6 @@ fn log_gateway_error(error: &GatewayError) {
     ) && tls_trust_failure(error)
     {
         report_tls_trust_failure();
-    }
-    let error_kind = safe_error_kind(error);
-    match error {
-        GatewayError::Unauthorized => {}
-        GatewayError::BadRequest(_)
-        | GatewayError::Forbidden(_)
-        | GatewayError::PayloadTooLarge
-        | GatewayError::Json(_) => {
-            tracing::warn!(error_kind, "gateway request rejected");
-        }
-        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
-            tracing::warn!(error_kind, "gateway worker pool busy");
-        }
-        GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } | GatewayError::Http(_) => {
-            tracing::error!(error_kind, "gateway upstream request failed");
-        }
-        GatewayError::Io(_) | GatewayError::Other(_) => {
-            tracing::error!(error_kind, "gateway request failed");
-        }
     }
 }
 
