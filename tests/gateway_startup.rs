@@ -26,6 +26,9 @@ use wait_timeout::ChildExt;
 mod common;
 #[path = "gateway_startup/diagnostics.rs"]
 mod diagnostics;
+#[cfg(target_os = "linux")]
+#[path = "gateway_startup/managed_retirement.rs"]
+mod managed_retirement;
 #[path = "gateway_startup/model_pricing.rs"]
 mod model_pricing;
 
