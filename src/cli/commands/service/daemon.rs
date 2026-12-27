@@ -11,8 +11,8 @@ use codex_mixin::config::GatewayConfig;
 
 use crate::cli::runtime::{
     DaemonMetadata, GatewayRecords, RuntimeMetadata, clean_stale_gateway_metadata,
-    default_log_file_path, load_daemon_metadata, load_runtime_metadata, pid_is_running,
-    read_records, replacement_bind_for_outdated_runtime, resolve_gateway_log_path, send_signal,
+    default_log_file_path, load_daemon_metadata, pid_is_running, read_records,
+    replacement_bind_for_outdated_runtime, resolve_gateway_log_path, send_signal, try_read_records,
 };
 
 // A service manager also uses "start --log-file". Only a child launched by
@@ -155,10 +155,10 @@ pub(super) fn spawn_daemon(
                 log_file.display()
             );
         }
-        if let Some(runtime) = load_runtime_metadata()?
-            && runtime.pid == pid
+        if let Some(bind) =
+            try_read_records()?.and_then(|records| records.published_child_bind(pid))
         {
-            actual_bind = Some(runtime.bind);
+            actual_bind = Some(bind);
             break;
         }
         thread::sleep(Duration::from_millis(100));

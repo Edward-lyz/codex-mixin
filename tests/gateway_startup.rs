@@ -1339,6 +1339,126 @@ async fn daemon_start_does_not_replace_a_listener_publishing_its_endpoint() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn explicit_start_waits_for_the_childs_completed_publication() {
+    use std::process::Command;
+    use tokio::net::unix::pipe;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_local_gateway_config(root);
+    let _cleanup = DaemonGuard(root);
+    let daemon = root.join("daemon.json");
+    let runtime = root.join("runtime.json");
+    let log = root.join("new.log");
+    let pointer = root.join("gateway-log.json");
+    let old = serde_json::to_vec(&json!({ "log_file": root.join("old.log") })).unwrap();
+    fs::write(&pointer, &old).unwrap();
+    // The supervisor's initial shared read is allowed; only publication by
+    // the child is held. A persisted port confirms the child has acquired
+    // its lifetime locks and no longer needs to read stale runtime metadata.
+    let gate = fs::File::create(daemon.with_added_extension("publish-lock")).unwrap();
+    fs2::FileExt::lock_shared(&gate).unwrap();
+    let mut parent = common::tokio_cli(root)
+        .args(["start", "--daemon", "--bind", "127.0.0.1:0", "--log-file"])
+        .arg(&log)
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while load_stored_config_from_path(&root.join("config.json"))
+            .unwrap()
+            .unwrap()
+            .gateway_bind
+            .is_none()
+        {
+            assert!(parent.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Pause only our own supervisor while arranging the fixture. It must
+    // never open the FIFO itself; the child holds its reader under its lock.
+    let pid = parent.id().unwrap().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while !fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("State:") && line.contains("stopped"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&runtime)
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(gate);
+    let hold = tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if daemon.is_file()
+                && let Ok(writer) = pipe::OpenOptions::new().open_sender(&runtime)
+            {
+                break writer;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Both visible records now identify exactly this child, but its real
+    // publication has not yet passed the runtime write or updated the log.
+    fs::remove_file(&runtime).unwrap();
+    fs::copy(&daemon, &runtime).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-CONT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), parent.wait())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&pointer).unwrap(), old);
+    drop(hold);
+    assert!(
+        tokio::time::timeout(STARTUP_TIMEOUT, parent.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        daemon_control(root, &["stop", "--allow-codex-disconnect"])
+            .await
+            .status
+            .success()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(pointer).unwrap()).unwrap()["log_file"],
+        log.to_str().unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn automatic_start_rejects_a_changed_owner_after_health_probe() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
