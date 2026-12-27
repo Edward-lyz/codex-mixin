@@ -210,6 +210,8 @@ jobs:
       TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
+      - name: Reproduce first-run startup with the published Linux image
+        run: bash scripts/smoke-docker-startup.sh ghcr.io/edward-lyz/codex-mixin:1.0.11
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable

@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import http from "node:http";
 
-const [protocol, expectedKey, requestLog, readyFile, quotaValue] =
+const [protocol, expectedKey, requestLog, readyFile, quotaValue, host = "127.0.0.1"] =
   process.argv.slice(2);
 if (!protocol || !expectedKey || !requestLog || !readyFile || !quotaValue) {
   throw new Error(
-    "usage: node e2e_mock_provider.mjs <anthropic|openai> <key> <request-log> <ready-file> <quota>",
+    "usage: node e2e_mock_provider.mjs <anthropic|openai> <key> <request-log> <ready-file> <quota> [host]",
   );
 }
 
@@ -105,7 +105,7 @@ const server = http.createServer((request, response) => {
   });
 });
 
-server.listen(0, "127.0.0.1", () => {
+server.listen(0, host, () => {
   const address = server.address();
   if (typeof address !== "object" || address === null) {
     throw new Error("mock provider did not expose a TCP address");
