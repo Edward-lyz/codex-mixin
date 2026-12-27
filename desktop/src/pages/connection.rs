@@ -224,6 +224,11 @@ impl ConnectionView {
 
     /// A saved provider snapshot arrived; a clean form shows it.
     pub fn sync(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        let store = Store::global(cx).read(cx);
+        // The store drains any queued post-write read before loading becomes false.
+        if !store.providers.loading && store.providers.error.is_none() {
+            self.edits.accept_fresh_listing();
+        }
         if !self.is_dirty() {
             self.protocol = Some(provider.protocol.clone());
             self.bridge = provider
@@ -245,6 +250,14 @@ impl ConnectionView {
 
     fn value(state: &Entity<InputState>, cx: &App) -> String {
         state.read(cx).value().trim().to_owned()
+    }
+
+    fn saved_billing_workspace(&self) -> bool {
+        self.edits.saved_workspace(
+            self.provider
+                .as_ref()
+                .is_some_and(|saved| saved.quota_workspace_id.is_some()),
+        )
     }
 
     fn ready_to_add(&self, cx: &App) -> bool {
@@ -385,9 +398,7 @@ impl ConnectionView {
         if preset.quota_credentials_required || preset.id == "opencode-go" {
             draft::billing_args(
                 &mut args,
-                self.provider
-                    .as_ref()
-                    .is_some_and(|saved| saved.quota_workspace_id.is_some()),
+                self.saved_billing_workspace(),
                 Self::value(&self.inputs.workspace, cx),
                 |args| {
                     secret(
@@ -471,27 +482,34 @@ impl ConnectionView {
             return gpui_kit::Task::ready(false);
         };
         let submitted = self.edits.revision();
-        let cookie_hint = (self.preset == "opencode-go").then(|| {
-            if Self::value(&self.inputs.workspace, cx).is_empty() {
-                tr!("connection.optional")
-            } else {
-                tr!("connection.keep_secret")
-            }
-        });
+        let has_workspace = !Self::value(&self.inputs.workspace, cx).is_empty();
+        let go_workspace = (self.preset == "opencode-go").then_some(has_workspace);
         let saved = run_change_then(change, cx);
         cx.spawn_in(window, async move |view, cx| {
             let ok = saved.await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |view, cx| {
-                    let clear_cookie = || {
-                        let Some(hint) = cookie_hint else { return };
+                    let reset_cookie = |keep_new_text: bool| {
                         view.inputs.cookie.update(cx, |input, cx| {
-                            // set_value also drops undo history without emitting Change.
-                            input.set_value("", window, cx);
+                            // set_value clears undo/redo without emitting another Change.
+                            if keep_new_text {
+                                let selection = input.selected_range();
+                                let reversed = input.cursor() == selection.start;
+                                input.set_value(input.value(), window, cx);
+                                input.set_selected_range_with_direction(selection, reversed, cx);
+                            } else {
+                                input.set_value("", window, cx);
+                            }
+                            let hint = if has_workspace {
+                                tr!("connection.keep_secret")
+                            } else {
+                                tr!("connection.optional")
+                            };
                             input.set_placeholder(hint, window, cx);
                         });
                     };
-                    view.edits.finish_save(submitted, ok, clear_cookie);
+                    view.edits
+                        .finish_save(submitted, ok, go_workspace, reset_cookie);
                     cx.notify();
                 });
             });
@@ -817,11 +835,7 @@ impl ConnectionView {
             .when(
                 preset.quota_credentials_required || (advanced && preset.id == "opencode-go"),
                 |form| {
-                    let hint = if self
-                        .provider
-                        .as_ref()
-                        .is_some_and(|saved| saved.quota_workspace_id.is_some())
-                    {
+                    let hint = if self.saved_billing_workspace() {
                         tr!("connection.go_clear_billing")
                     } else {
                         tr!("connection.go_billing")
