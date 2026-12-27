@@ -1677,14 +1677,27 @@ async fn responses_json_rejects_invalid_completion_objects() {
 
 #[tokio::test]
 async fn responses_json_hides_other_protocol_urls_when_headers_time_out() {
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(Arc::new(logs.reopen().unwrap()))
+            .finish(),
+    );
     let client = reqwest::Client::new();
     for (protocol, api_path) in [
         (ProviderProtocol::OpenAiChat, "/v1/chat/completions"),
         (ProviderProtocol::AnthropicMessages, "/v1/messages"),
     ] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
         let upstream = Router::new().route(
             api_path,
-            post(|Json(_): Json<Value>| async { std::future::pending::<StatusCode>().await }),
+            post(move |Json(_): Json<Value>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { std::future::pending::<StatusCode>().await }
+            }),
         );
         let mut config = timeout_config(upstream, false).await;
         config.providers[0].protocol = protocol;
@@ -1698,6 +1711,28 @@ async fn responses_json_hides_other_protocol_urls_when_headers_time_out() {
         assert!(
             !message.contains("127.0.0.1") && !message.contains(api_path),
             "{message}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+    let text = std::fs::read_to_string(logs.path()).unwrap();
+    let failures: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("provider_attempt_failed"))
+        .collect();
+    assert_eq!(failures.len(), 2, "{failures:#?}");
+    for protocol in ["OpenAiChat", "AnthropicMessages"] {
+        assert!(
+            failures.iter().any(|line| {
+                line.contains("provider_id=\"custom\"")
+                    && line.contains("upstream_model_id=\"DeepSeek-V4-Flash\"")
+                    && line.contains("catalog_slug=\"DeepSeek-V4-Flash-custom\"")
+                    && line.contains(&format!("protocol={protocol}"))
+                    && line.contains("error_kind=\"timeout\"")
+                    && line.contains("next_step=\"check_provider_latency\"")
+                    && !line.contains("http_status=")
+                    && !line.contains("127.0.0.1")
+            }),
+            "{failures:#?}"
         );
     }
 }
