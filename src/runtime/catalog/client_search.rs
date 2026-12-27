@@ -33,6 +33,12 @@ impl ClientSearchMembers {
         {
             return Ok(members);
         }
+        // The capability cache may contain a probe which was committed before
+        // its provider config update. Mirror live catalog annotation on a
+        // private snapshot, preserving configured values and cache identity.
+        let mut annotated = config.clone();
+        super::CatalogService::annotate_provider_capabilities(&mut annotated)?;
+        let config = &annotated;
         // Use the same effective endpoint and bridge policy as the serving
         // registry. Constructing a registry does not start any gateway tasks.
         let official = super::official_models::selected_official_models(config)?;
