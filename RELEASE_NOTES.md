@@ -1,4 +1,34 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.11
+
+### 主要更新
+
+- **桌面端新增「网关模型」**。可以跨服务商搜索名称和 ID，查看上下文窗口和模型能力，直接复制客户端需要的完整 ID。CLI 可用 `models` 查看已保存的选择，网关支持按 ID 查询 `GET /v1/models/{id}`。
+- **自定义模型支持非流式 Responses**。省略 `stream` 或设为 `false` 即可取得单个 JSON 响应。Messages 客户端可通过 `/v1/messages/count_tokens` 在本地估算输入 Token。Gemini 客户端可以用 JSON Schema 请求结构化输出。
+- **Codex 可按需加载 MCP 工具**。支持普通工具的 Messages 模型可通过网关桥接工具发现。命名主备和按时段路由仅在所有成员都支持原生或桥接发现时启用。升级后会自动校正托管目录，原有目录迁移接口的签名和行为保持不变。
+- **桌面端和 Web 面板** 支持按名称、ID 或别名查找 Agent。在 Web 面板接入 Codex 前可选择「官方账号 + 自定义模型」或「仅自定义模型」。编辑路由时，去「模型与服务」勾选模型再回来，选项会刷新，未保存的草稿也会保留。
+- **用量明细** 展示每次回复的缓存写入和预估费用依据。桌面端可筛选「未计价」记录。中转路由缺少报价时，Mixin 会尝试按上游实际返回的模型估价。桌面端和 Web 面板可查看缓存命中率的计算样本。
+- **OpenCode Go** 可直接用已有 API Key 查询 5 小时、周和月的套餐余量及已知重置时间。已配置工作区 ID 和 Cookie 的用户继续使用网页账单。
+- **网关失败日志** 会记录实际服务商、模型、错误类别和处理建议，并隐藏上游错误原文。即使备用模型接手成功，也能查到首选模型的失败原因。`doctor` 可分别检查上游 TLS 证书信任问题和生效的代理设置。
+
+### 问题修复
+
+- **Docker 空数据卷首次启动** 时，登录 Web 面板即可添加第一个服务商。保存有效配置后，容器会自动重试启动网关。修复了此前面板返回 502、无法完成配置的问题（#358、#359）。
+- **上下文引擎** 在网关重启、变更指令或重复提问后仍能接续上一轮回答。找不到 `previous_response_id` 且只有增量输入时，普通请求和上下文压缩都会保留原归档并返回 HTTP 400。请从最初的提问开始重发完整历史。
+- **流式响应** 遇到断流、上游报错或上下文耗尽时，会明确标记失败或截断。跨协议转发会保留本轮允许调用的函数，并将并行工具结果排在截图和缩放提示之前。显式选择 `original` 时保留原图。
+- **Claude Code** 接入和断开时遵循 `CLAUDE_CONFIG_DIR`，个人与工作配置可分开管理。修复 DeepSeek Harness 压缩上下文时部分推理模型返回 400 的问题。
+- **Fusion 和按时段路由** 支持扁平模型 ID。联网搜索能力随实际选中的服务商和模型切换。Fusion 同一模型在冷却期间收到的并发失败会共用原定恢复时间。
+- 修复 **用量统计** 中服务商筛选失效、Codex 本地与网关记录重复及 Gemini 思考 Token 漏计的问题。改善 New API 套餐、Sub2API 钱包、Claude 和 AGY 额度的识别，区分余额、消费和未知读数。
+- **配置备份** 在导出前会按导入限制检查文件，避免覆盖上一份可用备份。修复并发启动产生多个网关，以及其他服务占用旧端口后仍显示网关可用的问题。
+- **插件市场** 遇到 GitHub Raw 连接故障、超时或 HTTP 408、5xx 时，会通过 GitHub API 重试一次，读取同一仓库、同一引用和路径的内容。升级下载失败时会提示来源和失败阶段，保留原安装和审批记录。同 ID 插件更换来源前需要确认。
+- **Linux 通知依赖 `zbus`** 升级至 6.9.0，修复 [RUSTSEC-2026-0724](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0724.md)。将已撤回的 `pin-project-lite` 0.2.17 更新至 0.2.19。
+
+### 升级说明
+
+- 查询最近 30 天的流量趋势请使用 `codex-mixin --no-tui usage --series --window 30d`。`--series` 与 `--days` 互斥，用量接口会明确提示不支持的筛选参数。
+
+感谢 @Allen-Bayern 改进上游 TLS 证书诊断（#354），@BlackSmithM 改善插件市场下载兼容性（#255），@changdazhou 修复 DeepSeek Harness 上下文压缩问题（#258）。
+
 ## v1.0.10
 
 ### 主要更新
@@ -669,6 +699,36 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.11
+
+### 主要更新
+
+- **桌面版新增「閘道模型」**。可以跨服務商搜尋名稱和 ID，查看上下文視窗與模型能力，直接複製用戶端需要的完整 ID。CLI 可用 `models` 查看已儲存的選擇，閘道支援依 ID 查詢 `GET /v1/models/{id}`。
+- **自訂模型支援非串流 Responses**。省略 `stream` 或設為 `false` 即可取得單一 JSON 回應。Messages 用戶端可透過 `/v1/messages/count_tokens` 在本機估算輸入 Token。Gemini 用戶端可以用 JSON Schema 要求結構化輸出。
+- **Codex 可依需求載入 MCP 工具**。支援一般工具的 Messages 模型可透過閘道橋接工具探索。具名主備路由和依時段切換的路由，僅在所有成員都支援原生或橋接探索時啟用。升級後會自動校正受管理的目錄，原有目錄遷移介面的簽名和行為維持不變。
+- **桌面版與 Web 面板** 支援依名稱、ID 或別名尋找 Agent。在 Web 面板連接 Codex 前可選擇「官方帳號 + 自訂模型」或「僅自訂模型」。編輯路由時，到「模型與服務」勾選模型再回來，選項會重新整理，尚未儲存的草稿也會保留。
+- **用量明細** 顯示每次回覆的快取寫入與預估費用依據。桌面版可篩選「未計價」紀錄。中轉路由缺少報價時，Mixin 會嘗試依上游實際回傳的模型估價。桌面版與 Web 面板可查看快取命中率的計算樣本。
+- **OpenCode Go** 可直接用現有 API Key 查詢 5 小時、每週和每月的方案餘額及已知重設時間。已設定工作區 ID 與 Cookie 的使用者繼續使用網頁帳單。
+- **閘道失敗日誌** 會記錄實際服務商、模型、錯誤類別和處理建議，並隱藏上游錯誤原文。即使備用模型接手成功，也能查到首選模型的失敗原因。`doctor` 可分別檢查上游 TLS 憑證信任問題和生效的代理設定。
+
+### 錯誤修正
+
+- **Docker 使用空白資料卷首次啟動** 時，登入 Web 面板即可新增第一個服務商。儲存有效設定後，容器會自動重試啟動閘道。修正了先前面板回傳 502、無法完成設定的問題（#358、#359）。
+- **上下文引擎** 在閘道重新啟動、變更指令或重複提問後仍能接續上一輪回覆。找不到 `previous_response_id` 且只有增量輸入時，一般請求和上下文壓縮都會保留原歸檔並回傳 HTTP 400。請從最初的提問開始重新傳送完整歷史。
+- **串流回應** 遇到斷流、上游錯誤或上下文耗盡時，會明確標示失敗或截斷。跨協定轉送會保留本輪允許呼叫的函式，並將平行工具結果排在螢幕截圖和縮放提示之前。明確選擇 `original` 時保留原圖。
+- **Claude Code** 連接與中斷連接時遵循 `CLAUDE_CONFIG_DIR`，個人與工作設定可分開管理。修正 DeepSeek Harness 壓縮上下文時部分推理模型回傳 400 的問題。
+- **Fusion 與依時段切換的路由** 支援扁平模型 ID。網路搜尋能力隨實際選取的服務商和模型切換。Fusion 同一模型在冷卻期間收到的平行請求失敗會共用原定恢復時間。
+- 修正 **用量統計** 中服務商篩選失效、Codex 本機與閘道紀錄重複及 Gemini 思考 Token 漏計的問題。改善 New API 方案、Sub2API 錢包、Claude 和 AGY 額度的辨識，區分餘額、消費和未知讀數。
+- **設定備份** 在匯出前會依匯入限制檢查檔案，避免覆蓋上一份可用備份。修正同時啟動產生多個閘道，以及其他服務占用舊連接埠後仍顯示閘道可用的問題。
+- **外掛市集** 遇到 GitHub Raw 連線失敗、逾時或 HTTP 408、5xx 時，會透過 GitHub API 重試一次，讀取同一儲存庫、同一引用和路徑的內容。升級下載失敗時會提示來源和失敗階段，保留原安裝和核准紀錄。相同 ID 的外掛更換來源前需要確認。
+- **Linux 通知相依套件 `zbus`** 升級至 6.9.0，修正 [RUSTSEC-2026-0724](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0724.md)。將已撤回的 `pin-project-lite` 0.2.17 更新至 0.2.19。
+
+### 升級說明
+
+- 查詢最近 30 天的流量趨勢請使用 `codex-mixin --no-tui usage --series --window 30d`。`--series` 與 `--days` 互斥，用量介面會明確提示不支援的篩選參數。
+
+感謝 @Allen-Bayern 改進上游 TLS 憑證診斷（#354），@BlackSmithM 改善外掛市集下載相容性（#255），@changdazhou 修正 DeepSeek Harness 上下文壓縮問題（#258）。
+
 ## v1.0.10
 
 ### 主要更新
@@ -1341,6 +1401,36 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.11
+
+### Highlights
+
+- **Gateway Models** on desktop lets you search across providers by name or ID, check context windows and capabilities, and copy the exact model ID your client needs. Use `models` in the CLI to inspect saved selections or `GET /v1/models/{id}` to look up one visible model.
+- **Custom models support non-streaming Responses.** Omit `stream` or set it to `false` to receive a single JSON response. Messages clients can estimate input tokens locally with `/v1/messages/count_tokens`. Gemini clients can request structured output using JSON Schema.
+- **Codex can discover MCP tools on demand.** The gateway can bridge tool discovery for Messages models with verified function support. Named failover and scheduled routes advertise discovery only when every member supports it natively or through the bridge. Upgrades correct managed catalogs automatically and preserve the existing catalog migration API and its behavior.
+- **Desktop and Web** let you find agents by name, ID, or alias. In the Web panel, choose whether to keep your OpenAI account alongside custom models or use custom models only before connecting Codex. When you return from Models & Services, the route editor refreshes the model picker and keeps your unsaved draft.
+- **Usage details** show cache writes and explain each reply’s estimated cost. On desktop, filter by **Unpriced** to find metered replies with no estimate. For an unpriced relay route, Mixin tries the price of the model the upstream actually reported. Desktop and Web show the sample behind the cache hit rate.
+- **OpenCode Go** can use your existing API key to show remaining allowances and available reset times for the five-hour, weekly, and monthly windows. Setups with a workspace ID and cookie continue to use dashboard billing.
+- **Gateway diagnostics** identify the provider, model, error category, and next step for a failed attempt, even when a fallback succeeds. These entries omit the raw upstream error. `doctor` reports upstream TLS trust failures and active proxy settings separately.
+
+### Fixes
+
+- **First-run Docker setup** now lets you authenticate in the Web panel and add your first provider on an empty data volume. Once you save a valid configuration, the container retries gateway startup automatically. This fixes the HTTP 502 that blocked setup (#358, #359).
+- **Conversation history** survives gateway restarts, instruction changes, and repeated questions. If `previous_response_id` is unknown and the client sends only a delta, both regular and compact requests preserve the archive and return HTTP 400. Resend the full history starting with the original question.
+- **Streaming clients** receive a failure or truncation signal when a stream breaks, an upstream reports an error, or a Claude context window fills up. Protocol translation respects the functions allowed for the current turn and keeps parallel tool results together before screenshots and resize notices. Explicit `original` image requests preserve the source image.
+- **Claude Code** connections and disconnects respect `CLAUDE_CONFIG_DIR`, keeping personal and work settings separate. Fixed HTTP 400 errors during DeepSeek Harness compaction with some reasoning models.
+- **Fusion and scheduled routes** accept flat model IDs. Hosted web search follows the provider and model selected for each attempt. Concurrent failures during one Fusion model’s cooldown preserve the original recovery time.
+- **Usage reports** apply provider filters correctly, deduplicate matching local and gateway Codex replies, and include Gemini thought tokens even when candidate counts are missing. Improved New API plan, Sub2API wallet, Claude, and AGY readings distinguish remaining funds, spending, and missing data.
+- **Configuration exports** check import limits before replacing a usable backup. Fixed simultaneous starts leaving multiple gateways running and an unrelated service on a reused port appearing as a healthy gateway.
+- **Plugin marketplace downloads** retry once through the GitHub API for the same repository, ref, and path when GitHub Raw encounters connection failures, timeouts, HTTP 408, or 5xx responses. Failed update downloads identify the source and stage while preserving the existing installation and approval. Changing the source of a plugin with the same ID requires confirmation.
+- **Linux notifications** now use `zbus` 6.9.0 to address [RUSTSEC-2026-0724](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0724.md). Updated `pin-project-lite` from the yanked 0.2.17 release to 0.2.19.
+
+### Upgrade notes
+
+- For a 30-day traffic series, use `codex-mixin --no-tui usage --series --window 30d`. The CLI treats `--series` and `--days` as mutually exclusive, and usage endpoints report unsupported filters.
+
+Thanks to @Allen-Bayern for upstream TLS diagnostics (#354), @BlackSmithM for plugin marketplace download improvements (#255), and @changdazhou for the DeepSeek Harness compaction fix (#258).
+
 ## v1.0.10
 
 ### Highlights
