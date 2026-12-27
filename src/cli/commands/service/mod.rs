@@ -28,7 +28,7 @@ use crate::cli::commands::connect::codex::{
 use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
     GatewayRecords, RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint,
-    default_log_file_path, pid_is_running, remember_log_file, read_records,
+    default_log_file_path, pid_is_running, read_records, remember_log_file,
 };
 
 mod daemon;
