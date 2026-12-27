@@ -54,8 +54,8 @@ pub use process::{
     force_kill_process_tree_async, interactive_output_to_stderr, is_forbidden_agent_launch_env,
     isolate_process_group, isolate_tokio_process_group, kill_process_tree, kill_process_tree_async,
     pid_is_running, prepare_background_command, prepare_background_tokio_command,
-    prepare_daemon_command, send_process_signal, terminate_isolated_child,
-    terminate_isolated_tokio_child,
+    prepare_daemon_command, send_process_signal, supports_listener_retirement_before_process_exit,
+    terminate_isolated_child, terminate_isolated_tokio_child,
 };
 pub use shell::{
     PYTHON_LAUNCHER, is_report_hook_command, portable_path_text, report_hook_command, shell_quote,
