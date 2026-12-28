@@ -574,8 +574,9 @@ impl AccessOptions {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum RemoteCommand {
-    /// Issue a one-time pairing link for this gateway. The URL is its public HTTPS root.
+    /// Issue a one-time pairing link for this gateway.
     Invite {
+        /// Gateway root URL. Use HTTPS or, on a trusted network, HTTP with a loopback or private IP.
         #[arg(long)]
         url: String,
         #[arg(long)]

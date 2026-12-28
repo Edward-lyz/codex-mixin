@@ -6285,7 +6285,7 @@ RENDERERS.keys = () => {
         h("td", { class: "r" }, revoke));
     })))));
   const refresh = h("button", { type: "button", class: "btn btn-sm", text: t("刷新"), onclick: loadKeys });
-  return [card(t("远程 Mixin"), t("每台电脑使用独立授权，可调用网关模型并查看额度。请填写 HTTPS 网关根地址。"), remote, refresh),
+  return [card(t("远程 Mixin"), t("每台电脑单独授权。请填写 HTTPS 网关根地址，可信内网也可用 HTTP 加私有或回环 IP。HTTP 会明文传输设备密钥和请求内容。"), remote, refresh),
     createCard, card(t("已有密钥"), null, body)];
 };
 

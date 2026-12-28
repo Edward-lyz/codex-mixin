@@ -14,6 +14,13 @@ codex-mixin serve --remote-only --bind 127.0.0.1:8317
 
 最后一条命令在前台运行，可交给进程管理器托管。它只挂载 `/mixin/` 和用于存活检查的 `/healthz`，会重读保存的配置。已有普通 Mixin 网关也提供配对接口，使用原端口时只需运行一个网关。
 
+**可信内网直连**时，把上面的启动命令换成下面第一条，在另一个终端执行第二条。两处 IP 都换成客户端能访问的服务器私有 IP。客户端对该 HTTP 网关直连，跳过环境变量和系统代理。HTTP 会明文传输配对凭据、设备密钥、请求和响应。仅在可信网络使用，并限制可访问该端口的来源。
+
+```sh
+codex-mixin serve --remote-only --bind 10.0.0.8:8317
+codex-mixin remote invite --name laptop --url http://10.0.0.8:8317
+```
+
 **有域名时**，让 HTTPS 反向代理把 `https://ai.example.com/mixin/*` 原路径转发到 `http://127.0.0.1:8317/mixin/*`，保留认证头，关闭流式响应缓冲。普通网关按连接来源判断本机和内网访问，反向代理只应公开 `/mixin/`。管理面板保持私有。
 
 **仅使用 SSH 时**，在客户端保持下面的隧道。选用空闲的本机端口，以便本机网关仍能监听 8317。
@@ -47,7 +54,7 @@ ssh user@your-vps 'codex-mixin remote invite --name laptop --url https://ai.exam
   codex-mixin --no-tui remote join --id vps --json
 ```
 
-网关根地址支持 HTTPS。HTTP 仅接受回环 IP，供 SSH 隧道或本机使用。对应的短链以 `mixin://` 或 `mixin+http://` 开头。短链只用于配对，推理使用独立的设备密钥。
+域名和公网 IP 需要 HTTPS。HTTP 接受回环 IP、私有 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）和 IPv6 ULA（`fc00::/7`）。对应的短链以 `mixin://` 或 `mixin+http://` 开头。短链只用于配对，推理使用独立的设备密钥。
 
 ### 给一台电脑或一把密钥分配额度
 

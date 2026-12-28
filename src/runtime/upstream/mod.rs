@@ -151,10 +151,28 @@ impl UpstreamAccess {
         proxy_selection: crate::platform::proxy::ProxySelection,
         plugins: Arc<crate::plugin_pipeline::PluginPipeline>,
     ) -> anyhow::Result<Self> {
+        // Keep plaintext device keys off proxies in both inference pools.
+        // Match the paired origin, including the port, even for streaming calls.
+        let direct_origins = config
+            .providers
+            .iter()
+            .filter(|p| p.is_remote_mixin())
+            .map(|p| reqwest::Url::parse(&p.base_url))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|url| url.scheme() == "http")
+            .map(|url| url.origin())
+            .collect::<Vec<_>>();
         let provider_client = || {
-            proxy_selection
-                .clone()
-                .apply(Client::builder())
+            let selection = proxy_selection.clone();
+            let direct = direct_origins.clone();
+            Client::builder()
+                .proxy(reqwest::Proxy::custom(move |url| {
+                    if !direct.is_empty() && direct.contains(&url.origin()) {
+                        return None;
+                    }
+                    selection.select(url.scheme(), url.host_str()?, url.port_or_known_default()?)
+                }))
                 .pool_max_idle_per_host(8)
                 .pool_idle_timeout(std::time::Duration::from_secs(30))
         };

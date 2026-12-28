@@ -226,21 +226,21 @@ impl ProviderDefinition {
 
 pub(crate) fn public_root(value: &str) -> anyhow::Result<Url> {
     let url = Url::parse(value).context("invalid Mixin gateway address")?;
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    let allow_http = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
         _ => false,
     };
     ensure!(
         url.has_host()
-            && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            && (url.scheme() == "https" || (url.scheme() == "http" && allow_http))
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none()
             && !value.contains(['@', '\\'])
             && !value.chars().any(char::is_control),
-        "use a plain HTTPS gateway address without credentials, query or fragment; HTTP requires a loopback IP"
+        "use a gateway URL without credentials, query or fragment; HTTP requires a loopback, private IPv4 or unique local IPv6 address. Use HTTPS for hostnames and public IPs"
     );
     Ok(url)
 }
@@ -309,16 +309,25 @@ async fn request<T: DeserializeOwned>(
     secret: &str,
     tag: Option<&str>,
 ) -> anyhow::Result<Option<(T, Option<String>)>> {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    let client = match CLIENT.get() {
+    // Never send plaintext tickets or device keys through a configured proxy.
+    static DIRECT: OnceLock<Client> = OnceLock::new();
+    static HTTPS: OnceLock<Client> = OnceLock::new();
+    let direct = base.starts_with("http://");
+    let pool = if direct { &DIRECT } else { &HTTPS };
+    let client = match pool.get() {
         Some(client) => client.clone(),
         None => {
             // Never follow a location supplied by the remote with a credential.
-            let client = crate::platform::proxy::auto_proxy(Client::builder())
+            let builder = if direct {
+                Client::builder().no_proxy()
+            } else {
+                crate::platform::proxy::auto_proxy(Client::builder())
+            };
+            let client = builder
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .build()?;
-            let _ = CLIENT.set(client.clone());
+            let _ = pool.set(client.clone());
             client
         }
     };

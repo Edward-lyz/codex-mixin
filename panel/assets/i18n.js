@@ -73,7 +73,7 @@ const EN = {
  "已配对": "Paired",
  "待配对，{0} 到期": "Pending, expires at {0}",
  "远程 Mixin": "Remote Mixin",
- "每台电脑使用独立授权，可调用网关模型并查看额度。请填写 HTTPS 网关根地址。": "Each computer gets separate access to models and quotas. Enter the HTTPS root URL of your gateway.",
+ "每台电脑单独授权。请填写 HTTPS 网关根地址，可信内网也可用 HTTP 加私有或回环 IP。HTTP 会明文传输设备密钥和请求内容。": "Each computer gets separate access. Enter the HTTPS gateway root URL. On trusted networks, HTTP also works with private or loopback IPs. HTTP sends device keys and requests in plain text.",
  "概览": "Overview",
  "模型与服务": "Models & Services",
  "用量": "Usage",
