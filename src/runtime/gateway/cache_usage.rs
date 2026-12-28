@@ -971,7 +971,7 @@ impl TokenUsageAggregator {
                     estimated_cost_usd: row.get(9)?, unpriced_request_count: row.get(10)?,
                     average_ttft_ms: row.get(11)?, output_tps: row.get(12)?,
                     observed_cache_read_tokens: hits, observed_uncached_input_tokens: misses,
-                    cache_hit_percent: (observed > 0).then(|| hits as f64 * 100.0 / observed as f64),
+                    cache_hit_percent: if observed == 0 { None } else { Some(hits as f64 * 100.0 / observed as f64) },
                     ..Default::default()
                 }})
             })?;
