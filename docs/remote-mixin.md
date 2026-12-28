@@ -19,6 +19,12 @@ codex-mixin remote devices --json
 
 使用 `codex-mixin remote unshare` 停止分享。公共中继只转发设备间的连接。两端强制使用 TLS 1.3 的 X25519MLKEM768 混合后量子密钥交换，证书签名仍为传统算法。加密中转的模型目录默认每 5 分钟检查一次，也可手动刷新。
 
+### 仅给加密中转配置出站代理
+
+如果所在网络要求通过公司代理访问公网，可在分享端或接收端的配置文件旁设置 `config.json.relay-proxy`（自定义配置文件名时追加 `.relay-proxy`）。文件中只放一行 HTTPS 代理地址，例如 `https://proxy.example.com:8443`，也可使用无需认证的 HTTP CONNECT 代理。macOS 和 Linux 下请设置权限为 `600`，Windows 下 Mixin 会在读取前收紧文件访问权限。若地址含认证信息，请将整个文件视为密钥，不要提交或分享。
+
+该设置仅用于新建的 Cloudflare 中转连接，包括注册、接入和推理隧道。它不会改变模型上游、局域网直连或其他进程的代理设置。配置错误时连接失败，不会绕开指定代理。删除文件后，新中转连接恢复直连。
+
 ## 已有 VPS 的直接连接
 
 在 VPS 登录服务商、选模型、配置[模型路由](model-routing.md)。每台电脑只需配对一次，之后继续使用本机的 Mixin 配置 Codex、Claude Code 等客户端。本机发给云端模型的请求会经过 VPS，供应商密钥和 OAuth 登录留在 VPS。

@@ -23,6 +23,83 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+mod common;
+
+#[tokio::test]
+async fn relay_join_uses_private_connect_proxy_and_stops_on_denial() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}\n", listener.local_addr().unwrap());
+    codex_mixin::platform::write_owner_only(
+        &root.path().join("config.json.relay-proxy"),
+        proxy.as_bytes(),
+    )
+    .unwrap();
+    let deny = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let target = read_connect_target(&mut stream).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        target
+    });
+    let ticket = "Z".repeat(24);
+    let link = format!(
+        "mixin+e2e://mixin.edwardlyz.top/{}#{ticket}",
+        "A".repeat(43)
+    );
+    let mut command = common::tokio_cli(root.path());
+    command
+        .env_remove("MIXIN_LOCAL_WORKER_PORT")
+        .env("PAIR_LINK", link)
+        .args([
+            "--no-tui",
+            "remote",
+            "join",
+            "--link",
+            "@env:PAIR_LINK",
+            "--json",
+        ])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let target = tokio::time::timeout(Duration::from_secs(5), deny)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target, "mixin.edwardlyz.top:443");
+    for bytes in [&output.stderr, &output.stdout] {
+        assert!(!String::from_utf8_lossy(bytes).contains(&ticket));
+    }
+    // A malformed proxy must fail locally rather than retrying the invitation
+    // directly, and neither credential belongs in CLI diagnostics.
+    codex_mixin::platform::write_owner_only(
+        &root.path().join("config.json.relay-proxy"),
+        b"http://user:fixture-private@127.0.0.1:1",
+    )
+    .unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stderr),
+        String::from_utf8_lossy(&rejected.stdout)
+    );
+    assert!(diagnostic.contains("HTTP CONNECT proxy without credentials"));
+    assert!(!diagnostic.contains("fixture-private"));
+    assert!(!diagnostic.contains(&ticket));
+    let saved = codex_mixin::config::load_stored_config_from_path(&root.path().join("config.json"))
+        .unwrap();
+    assert!(saved.is_none_or(|config| config.providers.is_empty()));
+}
+
 #[derive(Clone)]
 struct OfficialState {
     connections: Arc<AtomicUsize>,

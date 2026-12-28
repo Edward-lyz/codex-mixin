@@ -45,6 +45,7 @@ mod quota;
 mod registry;
 pub(crate) mod remote;
 pub(crate) mod tunnel;
+pub(crate) mod websocket_proxy;
 pub use remote::{DirectoryModel, ModelOrigin};
 mod resolver;
 mod spec;

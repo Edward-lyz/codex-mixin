@@ -1,5 +1,6 @@
 //! A public relay is only a WebSocket byte pipe. Trust exactly the certificate
 //! fingerprint conveyed by the pairing link, never the outer HTTPS connection.
+use super::websocket_proxy::{FirstHop, WebSocketProxy};
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -94,7 +95,68 @@ impl Identity {
     }
 }
 
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<FirstHop>>;
+
+// Keep proxy credentials out of CLI arguments, child environments, exported
+// configuration, and HTTP clients that talk to model providers.
+async fn relay_proxy() -> anyhow::Result<Option<WebSocketProxy>> {
+    use tokio::io::AsyncReadExt;
+    let path = crate::platform::mixin_config_path().with_added_extension("relay-proxy");
+    let entry = match tokio::fs::symlink_metadata(&path).await {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot inspect relay proxy configuration"),
+    };
+    // Avoid blocking on pipes and treating a dangling link as direct access.
+    ensure!(entry.is_file(), "expected a regular relay proxy file");
+    if crate::platform::owner_only_status(&entry) == crate::platform::OwnerOnlyStatus::NotApplicable
+    {
+        // POSIX mode bits cannot establish privacy on ACL-based filesystems.
+        let private_path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::platform::restrict_owner_only_file(&private_path)
+        })
+        .await??;
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .context("cannot open relay proxy configuration")?;
+    let metadata = file.metadata().await?;
+    ensure!(
+        metadata.is_file()
+            && !matches!(
+                crate::platform::owner_only_status(&metadata),
+                crate::platform::OwnerOnlyStatus::TooOpen(_)
+            ),
+        "relay proxy configuration must be a private regular file"
+    );
+    // One URL, bounded even if a concurrent writer grows the file.
+    const MAX_PROXY_BYTES: u64 = 4096;
+    let mut value = String::new();
+    file.take(MAX_PROXY_BYTES + 1)
+        .read_to_string(&mut value)
+        .await?;
+    ensure!(
+        value.len() as u64 <= MAX_PROXY_BYTES,
+        "relay proxy URL is too long"
+    );
+    let value = value.trim();
+    let url = url::Url::parse(value).context("invalid relay proxy URL")?;
+    ensure!(
+        url.has_host()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !value.chars().any(char::is_control)
+            && (url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && url.username().is_empty()
+                    && url.password().is_none())),
+        "use an HTTPS proxy or an HTTP CONNECT proxy without credentials"
+    );
+    Ok(Some(WebSocketProxy::parse(url.as_str())?))
+}
+
 pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
     let mut url = url::Url::parse(COMMUNITY)?;
     url.set_scheme("wss")
@@ -104,11 +166,8 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
         url = url::Url::parse(&format!("ws://127.0.0.1:{}/_mixin", port.parse::<u16>()?))?;
     }
     url.set_path(&format!("/_mixin/{path}"));
-    let tcp = TcpStream::connect((
-        url.host_str().context("relay host")?,
-        url.port_or_known_default().context("relay port")?,
-    ))
-    .await?;
+    let host = url.host_str().context("relay host")?;
+    let port = url.port_or_known_default().context("relay port")?;
     let outer = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -117,7 +176,17 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
     ))
     .with_no_client_auth();
-    let connector = tokio_tungstenite_proxy::Connector::Rustls(Arc::new(outer));
+    let outer = Arc::new(outer);
+    // The debug loopback simulator always stays local. A configured proxy
+    // failure must not silently fall back to direct access.
+    let tcp = if url.scheme() == "wss"
+        && let Some(proxy) = relay_proxy().await?
+    {
+        proxy.connect(host, port, outer.clone()).await?
+    } else {
+        FirstHop::Left(TcpStream::connect((host, port)).await?)
+    };
+    let connector = tokio_tungstenite_proxy::Connector::Rustls(outer);
     let (socket, _) = tokio_tungstenite_proxy::client_async_tls_with_config(
         url.as_str(),
         tcp,
