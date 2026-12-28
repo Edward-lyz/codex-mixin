@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: "Platform to build"
+        description: "Platform to build (all = Linux and Windows)"
         required: true
         default: all
         type: choice
@@ -14,13 +14,14 @@ on:
           - all
           - linux-x86_64
           - linux-aarch64
-          - macos
-          - macos-aarch64
-          - macos-x86_64
           - windows-x86_64
           - windows-aarch64
   workflow_call:
     inputs:
+      release:
+        description: Include macOS only when called by Release
+        type: boolean
+        default: false
       platform:
         type: string
         default: all
@@ -44,9 +45,6 @@ jobs:
       ref: ${{ steps.plan.outputs.ref }}
       version: ${{ steps.plan.outputs.version }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      has_non_macos: ${{ steps.plan.outputs.has_non_macos }}
-      macos_matrix: ${{ steps.plan.outputs.macos_matrix }}
-      has_macos: ${{ steps.plan.outputs.has_macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,26 +55,17 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           VERSION: ${{ inputs.version }}
         run: |
-          non_macos='[
+          platforms='[
             {"name":"linux-x86_64","os":"linux","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-musl","deb_arch":"amd64"},
             {"name":"linux-aarch64","os":"linux","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-musl","deb_arch":"arm64"},
             {"name":"windows-x86_64","os":"windows","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},
             {"name":"windows-aarch64","os":"windows","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}
           ]'
-          macos_all='[
-            {"name":"macos-aarch64","target":"aarch64-apple-darwin"},
-            {"name":"macos-x86_64","target":"x86_64-apple-darwin"}
-          ]'
-          include="$(jq -c --arg p "$PLATFORM" '[.[] | select($p == "all" or .name == $p)]' <<<"$non_macos")"
-          macos_include="$(jq -c --arg p "$PLATFORM" '[.[] | select($p == "all" or $p == "macos" or .name == $p)]' <<<"$macos_all")"
-          if [[ "$include" == "[]" && "$macos_include" == "[]" ]]; then
+          include="$(jq -c --arg p "$PLATFORM" '[.[] | select($p == "all" or .name == $p)]' <<<"$platforms")"
+          if [[ "$include" == "[]" ]]; then
             echo "unknown platform: $PLATFORM" >&2
             exit 1
           fi
-          has_non_macos="true"
-          [[ "$include" == "[]" ]] && has_non_macos="false"
-          has_macos="true"
-          [[ "$macos_include" == "[]" ]] && has_macos="false"
           # Pin one commit so every platform builds the same source even if
           # main moves while the jobs queue.
           ref="$(git rev-parse HEAD)"
@@ -90,16 +79,12 @@ jobs:
             echo "ref=$ref"
             echo "version=$version"
             echo "matrix=$include"
-            echo "has_non_macos=$has_non_macos"
-            echo "macos_matrix=$macos_include"
-            echo "has_macos=$has_macos"
           } >>"$GITHUB_OUTPUT"
           echo "building $ref as $version for $PLATFORM"
 
   # Each platform packages as soon as its own two binaries are ready.
   build:
     needs: plan
-    if: needs.plan.outputs.has_non_macos == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -118,11 +103,15 @@ jobs:
   # Each macOS architecture compiles and packages on a single macos-latest runner.
   build-macos:
     needs: plan
-    if: needs.plan.outputs.has_macos == 'true'
+    if: inputs.release
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.macos_matrix) }}
+        include:
+          - name: macos-aarch64
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            target: x86_64-apple-darwin
     uses: ./.github/workflows/build-macos.yml
     with:
       ref: ${{ needs.plan.outputs.ref }}

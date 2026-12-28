@@ -40,6 +40,7 @@ jobs:
     needs: version
     uses: ./.github/workflows/build.yml
     with:
+      release: true
       ref: ${{ github.sha }}
       version: ${{ needs.version.outputs.version }}
     secrets: inherit

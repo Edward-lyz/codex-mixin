@@ -24,10 +24,6 @@ on:
       deb_arch:
         type: string
         default: ''
-      app_only:
-        description: Build and verify the macOS app without publishing installer artifacts
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -37,8 +33,7 @@ jobs:
   # the two release links neither serialize nor compete for memory.
   compile:
     name: Compile ${{ inputs.name }} (${{ matrix.part }})
-    # Compile both Mac targets on Apple Silicon; package on the native host.
-    runs-on: ${{ inputs.os == 'macos' && 'macos-26' || inputs.runner }}
+    runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,9 +52,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ inputs.target }}
-      - name: Select desktop SDK
-        if: inputs.os == 'macos' && matrix.part == 'desktop'
-        run: sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
       # Cached C objects (bundled SQLite, ring, zstd) are linked by this
       # runner's linker. Objects assembled on another runner image can be
       # mislinked (v1.0.0 x86_64 crashed on every SQLite open), so the
@@ -87,7 +79,7 @@ jobs:
               libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev
           fi
       - name: Refresh bundled models.dev snapshot
-        if: matrix.part == 'cli' && !inputs.app_only
+        if: matrix.part == 'cli'
         shell: bash
         run: ./scripts/update_models_dev_snapshot.sh || echo "::warning::models.dev unreachable; bundling the committed snapshot"
       - name: Build CLI
@@ -118,9 +110,6 @@ jobs:
             echo "BINARY=desktop/target/$TARGET/release/codex-mixin-desktop" >> "$GITHUB_ENV"
           else
             echo "BINARY=desktop/target/release/codex-mixin-desktop" >> "$GITHUB_ENV"
-          fi
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export MACOSX_DEPLOYMENT_TARGET=13.1
           fi
           cargo build --locked --release --manifest-path desktop/Cargo.toml
       # Keep intermediates out of the codex-mixin-* release asset set.
@@ -153,90 +142,8 @@ jobs:
       - name: Restore executable permissions
         if: inputs.os != 'windows'
         run: chmod +x "target/$TARGET/release/codex-mixin" "desktop/target/$TARGET/release/codex-mixin-desktop"
-      - name: Verify cross-built executables on Intel hardware
-        if: inputs.target == 'x86_64-apple-darwin'
-        run: |
-          test "$(uname -m)" = x86_64
-          lipo "target/$TARGET/release/codex-mixin" -verify_arch x86_64
-          lipo "desktop/target/$TARGET/release/codex-mixin-desktop" -verify_arch x86_64
-          "target/$TARGET/release/codex-mixin" --version | grep -F "$VERSION"
-      - name: Select Xcode 26.6
-        if: inputs.os == 'macos'
-        shell: bash
-        run: |
-          xcode_path=/Applications/Xcode_26.6.app/Contents/Developer
-          if [[ ! -d "$xcode_path" ]]; then
-            echo "required Xcode is missing: $xcode_path" >&2
-            exit 1
-          fi
-          sudo xcode-select --switch "$xcode_path"
-          xcode_version="$(xcodebuild -version)"
-          if [[ "${xcode_version%%$'\n'*}" != "Xcode 26.6" ]]; then
-            echo "failed to select Xcode 26.6" >&2
-            echo "$xcode_version" >&2
-            exit 1
-          fi
-      - name: Import Developer ID certificate
-        if: inputs.os == 'macos'
-        shell: bash
-        env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: |
-          if [[ -z "$MACOS_CERTIFICATE_P12_BASE64" ]]; then
-            echo "no Developer ID certificate configured; the app is signed ad hoc"
-            exit 0
-          fi
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          password="$(uuidgen)"
-          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          rm -f "$RUNNER_TEMP/certificate.p12"
-      - name: Package macOS app
-        if: inputs.os == 'macos'
-        env:
-          CARGO_BUILD_TARGET: ${{ inputs.target }}
-          MACOSX_DEPLOYMENT_TARGET: "13.1"
-          CODEX_MIXIN_REQUIRE_ADAPTIVE_ICON: "1"
-          CODEX_MIXIN_PREBUILT_CLI: target/${{ inputs.target }}/release/codex-mixin
-          CODEX_MIXIN_PREBUILT_DESKTOP: desktop/target/${{ inputs.target }}/release/codex-mixin-desktop
-          # Ad-hoc signing unless a Developer ID certificate is configured.
-          CODE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
-        shell: bash
-        run: |
-          if [[ -n "$NOTARY_KEY_BASE64" ]]; then
-            export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
-            printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
-          fi
-          ./desktop/macos/build_app.sh
-          rm -f "$RUNNER_TEMP/notary.p8"
-      - name: Verify macOS application icons
-        if: inputs.os == 'macos'
-        run: ./scripts/verify_macos_app_icon.sh --require-adaptive
-      - name: Package signed update archive
-        if: inputs.os == 'macos' && !inputs.app_only
-        shell: bash
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          mkdir -p dist/release
-          archive="dist/release/codex-mixin-app-$VERSION-${{ inputs.target }}.zip"
-          ditto -c -k --keepParent "dist/Codex Mixin.app" "$archive"
-          if [[ -z "$UPDATE_SIGNING_KEY" ]]; then
-            echo "::warning::UPDATE_SIGNING_KEY is not set; the update archive is unsigned and the app will reject it"
-            exit 0
-          fi
-          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" ./scripts/sign_update.sh "$archive"
       - name: Package CLI archive
-        if: inputs.os != 'windows' && !inputs.app_only
+        if: inputs.os != 'windows'
         run: ./scripts/package-cli.sh "${{ inputs.target }}" "$VERSION" dist/release
       - name: Package Linux installer
         if: inputs.os == 'linux'
@@ -254,45 +161,6 @@ jobs:
           fi
           target="${{ inputs.target }}"
           ./scripts/sign_update.sh "dist/release/codex-mixin-app-$VERSION-${target%-musl}-gnu.tar.gz"
-      - name: Package macOS installer
-        if: inputs.os == 'macos' && !inputs.app_only
-        run: ./scripts/package-macos-dmg.sh "${{ inputs.target }}" "$VERSION" dist/release
-      - name: Sign macOS Sparkle update feed
-        if: inputs.os == 'macos' && !inputs.app_only
-        shell: bash
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          RELEASE_TAG: v${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
-            echo "::warning::SPARKLE_PRIVATE_KEY is not set; skipping Sparkle appcast generation"
-            exit 0
-          fi
-          arch="${{ inputs.target }}"
-          arch="${arch%%-*}"
-          if ! ./scripts/extract_release_notes.sh "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"; then
-            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-              echo "::warning::release notes for $RELEASE_TAG not found; skipping Sparkle appcast on manual build"
-              exit 0
-            fi
-            exit 1
-          fi
-          sparkle_dir="$(./scripts/fetch_sparkle.sh)"
-          appcast_dir="$(mktemp -d)"
-          trap 'rm -rf "$appcast_dir"' EXIT
-          releases="https://github.com/Edward-lyz/codex-mixin/releases"
-          dmg="codex-mixin-$VERSION-${{ inputs.target }}.dmg"
-          cp "dist/release/$dmg" "$appcast_dir/"
-          cp "$RUNNER_TEMP/release-notes.md" "$appcast_dir/${dmg%.dmg}.md"
-          printf '%s' "$SPARKLE_PRIVATE_KEY" | "$sparkle_dir/bin/generate_appcast" \
-            --ed-key-file - --download-url-prefix "$releases/download/$RELEASE_TAG/" \
-            --embed-release-notes --maximum-deltas 0 --link "$releases/tag/$RELEASE_TAG" \
-            -o "dist/release/appcast-$arch.xml" "$appcast_dir"
-          xmllint --noout "dist/release/appcast-$arch.xml"
-          test "$(grep -c '<item>' "dist/release/appcast-$arch.xml")" = 1
-          grep -Fq "$dmg" "dist/release/appcast-$arch.xml"
-          grep -Fq 'sparkle:edSignature=' "dist/release/appcast-$arch.xml"
       - name: Install NSIS
         if: inputs.os == 'windows'
         shell: pwsh
@@ -341,7 +209,6 @@ jobs:
             }
           }
       - name: Upload artifacts
-        if: ${{ !inputs.app_only }}
         uses: actions/upload-artifact@v7
         with:
           name: codex-mixin-${{ inputs.name }}
