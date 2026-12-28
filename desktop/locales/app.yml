@@ -1790,9 +1790,66 @@ share.lan_detail:
 share.relay_detail:
   en: "End-to-end TLS 1.3 with hybrid post-quantum key exchange. The relay sees IPs, timing and traffic volume."
   zh-CN: "设备间使用 TLS 1.3 端到端加密和混合后量子密钥交换。中继可见 IP、连接时间和流量大小。"
+share.configure:
+  en: "Providers, models and quotas"
+  zh-CN: "服务商、模型与额度"
+share.count:
+  en: "%{providers} providers · %{models} models"
+  zh-CN: "%{providers} 个服务商 · %{models} 个模型"
+share.model_count:
+  en: "%{n} models"
+  zh-CN: "%{n} 个模型"
+share.choose_model:
+  en: "Choose a model or follow all published models."
+  zh-CN: "请勾选至少一个模型，或选择跟随全部模型。"
+share.request_hint:
+  en: "Count"
+  zh-CN: "次数"
+share.window_remaining:
+  en: "%{label} · %{left}% left"
+  zh-CN: "%{label} · 剩余 %{left}%"
+share.bad_value:
+  en: "Use a whole percentage from 1 to 100, or a positive request count."
+  zh-CN: "额度比例须为 1–100 的整数，请求次数须为正整数。"
+share.estimate:
+  en: "Share of the full quota. Active usage changes are split every 10 seconds by estimated USD cost. Delayed reporting can cause overshoot."
+  zh-CN: "按官方窗口总额度分配。活跃时每 10 秒按请求美元成本分摊变化，统计延迟可能导致超限。"
+share.checking:
+  en: "Checking quota windows…"
+  zh-CN: "正在查询此服务商的额度窗口…"
+share.window_hint:
+  en: "Choose a quota window and share, or a separate request cap for this link."
+  zh-CN: "选择官方额度窗口和比例，或单独限制这条短链的请求次数。"
+share.no_window:
+  en: "No measured percentage window available. You can limit requests."
+  zh-CN: "暂无可分摊的百分比窗口，可按请求次数限制。"
+share.clear:
+  en: "Clear group"
+  zh-CN: "清空本组"
+share.check_all:
+  en: "Select group"
+  zh-CN: "全选本组"
+share.follow:
+  en: "Follow all published models"
+  zh-CN: "跟随所有已发布模型"
+share.estimated:
+  en: "Estimated"
+  zh-CN: "估算"
+share.exhausted:
+  en: "Exhausted"
+  zh-CN: "额度已用完"
+share.paused:
+  en: "Paused · quota unavailable"
+  zh-CN: "采样异常，已暂停"
+share.idle:
+  en: "Idle · refreshes on use"
+  zh-CN: "空闲，使用前刷新"
+share.debit:
+  en: "Last change %{delta} pp · device share %{portion} pp (%{mine}/%{all} requests)"
+  zh-CN: "上次下降 %{delta} 个百分点，本设备分摊 %{portion}（%{mine}/%{all} 笔）"
 share.models:
-  en: "Models"
-  zh-CN: "可用模型"
+  en: "Models and quotas"
+  zh-CN: "模型与额度"
 share.all:
   en: "All published models"
   zh-CN: "所有已发布模型"
@@ -1812,20 +1869,20 @@ share.unlimited:
   en: "Unlimited"
   zh-CN: "不限"
 share.reset:
-  en: "A shared limit across providers for this device, reset at midnight UTC."
-  zh-CN: "按设备合计所有服务商用量，在每日或每月首日 UTC 零点重置。"
+  en: "This provider only. Resets at midnight UTC on the next day or first of next month."
+  zh-CN: "仅统计本服务商，按每日或每月首日 UTC 零点重置。"
 share.day:
-  en: "Daily"
-  zh-CN: "每天"
+  en: "Daily requests"
+  zh-CN: "每日请求数"
 share.month:
-  en: "Monthly"
-  zh-CN: "每月"
+  en: "Monthly requests"
+  zh-CN: "每月请求数"
 share.requests:
   en: "Requests"
   zh-CN: "请求次数"
 share.invalid_limit:
-  en: "Enter positive whole numbers. Leave usage blank for unlimited access."
-  zh-CN: "并发和用量须为正整数。用量留空表示不限。"
+  en: "Enter a positive concurrent request limit."
+  zh-CN: "最大并发请求数须为正整数。"
 share.summary:
   en: "Send links privately. One use within 10 minutes. Requests use your quota."
   zh-CN: "请私下传递短链，10 分钟内有效，限用一次。调用消耗你的额度。"

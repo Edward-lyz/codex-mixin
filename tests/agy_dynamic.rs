@@ -8,6 +8,93 @@ use codex_mixin::provider::{
     ProviderModel, ProviderModelSource, ProviderPreset, apply_discovered_models,
 };
 
+#[tokio::test]
+async fn agy_share_selects_the_weekly_gemini_family_without_token_totals() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let quota=Router::new().route("/v1internal:retrieveUserQuotaSummary",post(||async{
+        Json(json!({"groups":[
+          {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.1,"resetTime":"2099-01-01T00:00:00Z"},
+            {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8069272,"resetTime":"2099-01-07T00:00:00Z"}
+          ]},
+          {"displayName":"Claude and GPT Models","buckets":[
+            {"bucketId":"3p-weekly","window":"weekly","remainingFraction":1.0}
+          ]}
+        ]}))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, quota).await.unwrap() });
+    let mut agy = ProviderPreset::Agy.create("personal", "fixture-only");
+    agy.base_url = format!("http://{address}");
+    agy.cached_models = vec![
+        model("gemini-4-neon"),
+        model("gemini-4-hydrogen"),
+        model("claude-test"),
+    ];
+    agy.selected_models = agy.cached_models.iter().map(|m| m.id.clone()).collect();
+    agy.models_refreshed_at_ms = Some(1);
+    let config = codex_mixin::config::StoredGatewayConfig {
+        providers: vec![agy],
+        ..Default::default()
+    };
+    codex_mixin::config::save_stored_config_to_path(&root.path().join("config.json"), &config)
+        .unwrap();
+    let invite = async |ids: &[&str], window: &str| {
+        let policy = json!({"models":ids,"max_concurrent":2,"budgets":[{"source":"sampled",
+            "provider_id":"personal","quota_id":window,"percent":50}]});
+        common::tokio_cli(root.path())
+            .args([
+                "--no-tui",
+                "remote",
+                "invite",
+                "--name",
+                "client",
+                "--url",
+                "https://example.invalid",
+                "--json",
+                "--limits-json",
+                &policy.to_string(),
+            ])
+            .output()
+            .await
+            .unwrap()
+    };
+    let selected = ["gemini-4-hydrogen-personal", "gemini-4-neon-personal"];
+    let output = invite(&selected, "gemini-weekly").await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let issued: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let meter = &issued["meters"][0];
+    assert_eq!(meter["label"], "Gemini 7d");
+    assert_eq!(meter["quota_id"], "gemini-weekly");
+    assert_eq!(meter["estimated"], true);
+    assert_eq!(meter["remaining"].as_f64(), Some(50.0));
+    assert_eq!(meter["used"].as_f64(), Some(0.0));
+    assert_eq!(issued["limits"]["models"], json!(selected));
+    assert_eq!(issued["limits"]["budgets"][0]["unit"], "percent");
+    assert!(
+        !invite(&["claude-test-personal"], "gemini-weekly")
+            .await
+            .status
+            .success()
+    );
+    assert!(!invite(&selected, "not-a-window").await.status.success());
+    let devices = common::tokio_cli(root.path())
+        .args(["--no-tui", "remote", "devices", "--json"])
+        .output()
+        .await
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&devices.stdout).unwrap();
+    assert_eq!(rows["devices"].as_array().unwrap().len(), 1);
+    server.abort();
+}
+
 fn model(id: &str) -> ProviderModel {
     ProviderModel {
         id: id.to_owned(),

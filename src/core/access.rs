@@ -47,6 +47,8 @@ pub enum BudgetSource {
     Auto,
     Official,
     Custom,
+    /// Measured change in a provider's named quota window, attributed by spend.
+    Sampled,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -55,6 +57,7 @@ pub enum BudgetUnit {
     #[default]
     Requests,
     Tokens,
+    Percent,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -70,6 +73,8 @@ pub enum BudgetPeriod {
 pub struct ProviderBudget {
     /// None means a shared ceiling for all providers on this grant.
     pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_id: Option<String>,
     #[serde(default)]
     pub source: BudgetSource,
     pub percent: u8,

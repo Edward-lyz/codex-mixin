@@ -2,6 +2,358 @@ use super::*;
 use axum::{Json, body::Body, routing::get};
 use std::convert::Infallible;
 
+/// Shares are charged against changes observed after issuance, not the
+/// account's initial balance. A 1:3:4 price split must include local work.
+#[tokio::test]
+async fn sampled_window_attributes_two_shares_and_local_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let used = Arc::new(AtomicUsize::new(1900));
+    let usage = used.clone();
+    let resumed_reads = Arc::new(AtomicUsize::new(0));
+    let reads = resumed_reads.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let vendor = Router::new()
+        .route(
+            "/v1/responses",
+            post(|Json(body): Json<Value>| async move {
+                quota_warmup_http_response(body["model"].as_str().unwrap())
+            }),
+        )
+        .route(
+            "/quota",
+            get(move || {
+                let used = usage.load(Ordering::SeqCst) as f64 / 100.0;
+                let reads=reads.clone();
+                async move {
+                    if used==5.0 {
+                        // Two callers racing to wake the idle meter must wait
+                        // for the same slow observation of a later week.
+                        reads.fetch_add(1,Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        return Json(json!({"unit":"percent","limit":100,"used":used,
+                            "window_seconds":604800,"reset_at":(chrono::Utc::now()+chrono::Duration::days(1)).to_rfc3339()}));
+                    }
+                    Json(json!({"unit":"percent","limit":100,"used":used,
+                        "reset_at":"2099-01-01T00:00:00Z"}))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, vendor).await.unwrap() });
+    fs::write(
+        root.path().join("models_dev_api.json"),
+        json!({"weights":{"models":{
+            "small":{"cost":{"input":1,"output":1}},
+            "medium":{"cost":{"input":3,"output":3}},
+            "large":{"cost":{"input":4,"output":4}}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut provider = ProviderPreset::Custom.create("weights", "local-fixture");
+    provider.base_url = url.clone();
+    provider.quota_url = Some(format!("{url}/quota"));
+    provider.model_source = ProviderModelSource::Static;
+    provider.model_selection = ModelSelectionMode::All;
+    provider.cached_models = ["small", "medium", "large"]
+        .into_iter()
+        .map(|id| ProviderModel {
+            id: id.into(),
+            ..Default::default()
+        })
+        .collect();
+    save_stored_config_to_path(
+        &root.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_api_key: Some("local-only".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut gateway.0).await;
+    let base = format!("http://{}", runtime.bind);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let issue = async |name: &str, percent: u8| {
+        let policy = json!({"models":["small-weights","medium-weights"],"budgets":[
+            {"source":"sampled","provider_id":"weights","quota_id":"quota","percent":percent}
+        ]});
+        let output = common::tokio_cli(root.path())
+            .args([
+                "--no-tui",
+                "remote",
+                "invite",
+                "--name",
+                name,
+                "--url",
+                &base,
+                "--json",
+                "--limits-json",
+                &policy.to_string(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let invite: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ticket = invite["link"].as_str().unwrap().split_once('#').unwrap().1;
+        let paired: Value = client
+            .post(format!("{base}/mixin/v1/pair"))
+            .bearer_auth(ticket)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        paired["key"].as_str().unwrap().to_owned()
+    };
+    let a = issue("one", 2).await;
+    let b = issue("two", 50).await;
+    let send = async |model: &str, key: &str| {
+        let mount = if key == "local-only" { "" } else { "/mixin" };
+        let response = client
+            .post(format!("{base}{mount}/v1/responses"))
+            .bearer_auth(key)
+            .json(&json!({"model":model,"input":"hello","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        if status.is_success() {
+            assert!(text.contains("response.completed"));
+        }
+        status
+    };
+    let readings = async || {
+        let out = common::tokio_cli(root.path())
+            .args(["--no-tui", "remote", "devices", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        list["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["name"].as_str().unwrap().to_owned(),
+                    d["meters"][0].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let initial = readings().await;
+    assert_eq!(initial["one"]["used"].as_f64(), Some(0.0));
+    let directory: Value = client
+        .get(format!("{base}/mixin/v1/models"))
+        .bearer_auth(&a)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(directory["data"].as_array().unwrap().len(), 2);
+    assert_eq!(directory["limits"]["budgets"], json!([]));
+    assert_eq!(directory["sampled_budgets"][0]["quota_id"], "quota");
+    assert_eq!(send("large-weights", &a).await, StatusCode::FORBIDDEN);
+    for (model, key) in [
+        ("small-weights", a.as_str()),
+        ("medium-weights", &b),
+        ("large-weights", "local-only"),
+    ] {
+        assert_eq!(send(model, key).await, StatusCode::OK);
+    }
+    // Represent a delayed report without sleeping for over a minute. These
+    // are the three real, correctly priced replies from the fixture gateway.
+    let ledger = root.path().join("usage.sqlite3");
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if let Ok(db) = rusqlite::Connection::open(&ledger)
+                && db
+                    .query_row("SELECT COUNT(*) FROM token_usage_turns", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
+                    == Some(3)
+            {
+                db.execute("UPDATE token_usage_turns SET at_ms=at_ms-61000", [])
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = readings().await["one"]["sampled_at"].as_i64().unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while readings().await["one"]["sampled_at"].as_i64().unwrap() <= before {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    })
+    .await
+    .unwrap();
+    used.store(2700, Ordering::SeqCst);
+    let wait_used = async |expected: f64| {
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
+            loop {
+                let rows = readings().await;
+                if rows["one"]["used"].as_f64() == Some(expected) {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let rows = wait_used(1.0).await;
+    assert_eq!(rows["two"]["used"].as_f64(), Some(3.0));
+    let allocation = &rows["one"]["last_allocation"];
+    assert_eq!(allocation["local_points"].as_f64(), Some(4.0));
+    assert_eq!(allocation["other_points"].as_f64(), Some(3.0));
+    assert_eq!(allocation["turns"][0]["model"], "small");
+    assert_eq!(allocation["turns"][0]["points"].as_f64(), Some(1.0));
+    assert_eq!(allocation["basis"], "usd");
+    assert_eq!(allocation["total_requests"], 3);
+    let recipient: Value = client
+        .get(format!("{base}/mixin/v1/quotas"))
+        .bearer_auth(&a)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recipient[0]["used"].as_f64(), Some(1.0));
+    assert_eq!(recipient[0]["remaining"].as_f64(), Some(1.0));
+    assert!(recipient[0].get("last_allocation").is_none());
+    assert_eq!(rows["one"]["unit"], "percent");
+    assert_eq!(rows["one"]["quota_id"], "quota");
+    assert_eq!(send("small-weights", &a).await, StatusCode::OK);
+    used.store(2800, Ordering::SeqCst);
+    let rows = wait_used(2.0).await;
+    assert_eq!(rows["two"]["used"].as_f64(), Some(3.0));
+    assert_eq!(rows["one"]["sample_status"], "exhausted");
+    assert_eq!(rows["one"]["last_allocation"]["basis"], "single_owner");
+    assert_eq!(
+        send("small-weights", &a).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(send("medium-weights", &b).await, StatusCode::OK);
+    assert_eq!(send("small-weights", "local-only").await, StatusCode::OK);
+    // Reopening the actual server must not lose its cursor or grant a new allowance.
+    drop(gateway);
+    let mut restarted = common::Gateway(
+        common::tokio_cli(root.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut restarted.0).await;
+    let blocked = client
+        .post(format!("http://{}/mixin/v1/responses", runtime.bind))
+        .bearer_auth(&a)
+        .json(&json!({"model":"small-weights","input":"continued","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(readings().await["one"]["used"].as_f64(), Some(2.0));
+    drop(restarted);
+
+    // Restore the isolated fixture as if the host had slept through multiple
+    // resets. Only the local reply is in the latest week, so neither short
+    // link owes any of the new five-point change.
+    let now = chrono::Utc::now().timestamp();
+    let path = root.path().join("config.json.devices.json");
+    let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for grant in devices.as_array_mut().unwrap() {
+        let past = now - 10 * 86400;
+        grant["paired_at"] = json!(past);
+        let meter = &mut grant["meters"][0];
+        meter["reset_at"] = json!(past);
+        for key in ["activity_at", "attempted_at", "checked_at"] {
+            meter["sample"][key] = json!(past);
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&ledger).unwrap();
+    db.execute(
+        "UPDATE token_usage_turns SET at_ms=CASE WHEN grant_id IS NULL THEN ?1 ELSE ?2 END",
+        rusqlite::params![(now - 86400) * 1000, (now - 8 * 86400) * 1000],
+    )
+    .unwrap();
+    drop(db);
+    used.store(500, Ordering::SeqCst);
+    let mut resumed = common::Gateway(
+        common::tokio_cli(root.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut resumed.0).await;
+    let wake = |key: &str| {
+        client
+            .post(format!("http://{}/mixin/v1/responses", runtime.bind))
+            .bearer_auth(key)
+            .json(&json!({"model":"small-weights","input":"fresh","stream":true}))
+            .send()
+    };
+    let (one, two) = tokio::join!(wake(&a), wake(&b));
+    for response in [one, two] {
+        assert!(
+            response
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+    }
+    assert_eq!(resumed_reads.load(Ordering::SeqCst), 1);
+    let fresh = readings().await;
+    assert_eq!(fresh["one"]["used"].as_f64(), Some(0.0));
+    assert_eq!(fresh["two"]["used"].as_f64(), Some(0.0));
+    server.abort();
+}
+
 /// Drive the real issuer, middleware, relay and ledger. The first provider
 /// advertises a measurable request quota. The second only has a percentage.
 #[tokio::test]

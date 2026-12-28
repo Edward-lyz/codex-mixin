@@ -283,6 +283,7 @@ async fn collect(
                                 "provider_display_name": provider.display_name(),
                                 "display_name": format!("{} {}", provider.display_name(), window.label),
                                 "quota_id": window.id, "label": window.label,
+                                "model_prefixes":crate::provider::agy::quota_prefixes(&window.id),
                                 "currency": null, "unit": "percent", "source": "agy_oauth",
                                 "value": 100.0 - window.remaining_percent,
                                 "used": 100.0 - window.remaining_percent, "limit": 100.0,
@@ -349,11 +350,11 @@ async fn collect(
                             "error": null,
                             "stale_at": null,
                         });
-                        // Expose only explicitly metered, renewing request or
-                        // token limits. An inferred balance is never a budget.
+                        // Only explicitly metered, renewing windows qualify.
+                        // A percent gauge needs opt-in sampling, never token inference.
                         let window = if raw["data"].is_object() { &raw["data"] } else { &raw };
                         if provider.quota_parser() == ProviderQuotaParser::Generic
-                            && matches!(window["unit"].as_str(), Some("requests" | "tokens"))
+                            && matches!(window["unit"].as_str(), Some("requests" | "tokens" | "percent"))
                             && let Some(total) = window["limit"].as_u64()
                             && usage.limit == Some(total as f64)
                             && let Some(reset) = window["reset_at"].as_str()
@@ -363,6 +364,9 @@ async fn collect(
                             row["unit"] = window["unit"].clone();
                             row["currency"] = Value::Null;
                             row["reset_at"] = json!(reset);
+                            if let Some(span)=window["window_seconds"].as_u64().filter(|n|*n>0){
+                                row["window_seconds"]=json!(span);
+                            }
                         }
                         row["raw"] = raw;
                         provider_results.push(row);

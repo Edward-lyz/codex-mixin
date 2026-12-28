@@ -253,7 +253,7 @@ pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Re
 
 async fn issue_grant(
     name: &str,
-    limits: AccessLimits,
+    mut limits: AccessLimits,
     direct: bool,
     share: Option<String>,
 ) -> anyhow::Result<Value> {
@@ -326,11 +326,33 @@ async fn issue_grant(
             } else {
                 Vec::new()
             };
-            meters.push(devices::Meter::open(
-                rule,
-                &rows,
-                chrono::Utc::now().timestamp(),
-            )?);
+            let meter = devices::Meter::open(rule, &rows, chrono::Utc::now().timestamp())?;
+            if let Some(sample) = &meter.sample {
+                // A Gemini ceiling must not silently grant Claude access on
+                // the same account. Validate the exact backend ids at issuance.
+                ensure!(
+                    limits.models.is_some(),
+                    "select the models for a sampled provider window"
+                );
+                for entry in public.iter().filter(|item| {
+                    item.model.owned_by == rule.provider_id && limits.allows(&item.model.id)
+                }) {
+                    ensure!(
+                        entry
+                            .origin
+                            .as_ref()
+                            .is_some_and(|origin| sample.includes(&origin.model_id)),
+                        "model {} does not belong to the selected quota window",
+                        entry.model.id
+                    );
+                }
+            }
+            meters.push(meter);
+        }
+    }
+    for (rule, meter) in limits.budgets.iter_mut().zip(&meters) {
+        if meter.sample.is_some() {
+            rule.unit = crate::gateway_access::BudgetUnit::Percent;
         }
     }
     let name = name.to_owned();

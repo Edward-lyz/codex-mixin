@@ -26,6 +26,65 @@ pub(crate) const MAX_USAGE_DAYS: u64 = 3_650;
 pub(crate) const DEFAULT_TURN_LIMIT: usize = 200;
 pub(crate) const USAGE_LEDGER_FILENAME: &str = "usage.sqlite3";
 
+/// The sampling reader deliberately excludes prompts, session names, URLs and
+/// error bodies. Row IDs, unlike wall-clock timestamps, order committed turns.
+pub(crate) struct PricedTurn {
+    pub id: i64,
+    pub at_ms: i64,
+    pub provider: String,
+    pub model: String,
+    pub owner: Option<String>,
+    pub usd: Option<f64>,
+}
+
+/// None captures an issuance baseline without scanning historical traffic.
+pub(crate) fn priced_turns(
+    path: &Path,
+    after: Option<i64>,
+) -> anyhow::Result<(i64, Vec<PricedTurn>)> {
+    flush_usage_writer();
+    if !path.try_exists()? {
+        return Ok((0, Vec::new()));
+    }
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+    configure_usage_connection(&db)?;
+    let tx = db.transaction()?;
+    let ready: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_usage_turns') WHERE name='grant_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !ready {
+        return Ok((0, Vec::new()));
+    }
+    let end: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM token_usage_turns",
+        [],
+        |r| r.get(0),
+    )?;
+    let Some(after) = after.filter(|start| *start < end) else {
+        return Ok((end, Vec::new()));
+    };
+    let mut statement = tx.prepare(
+        "SELECT id,at_ms,provider_id,upstream_model_id,grant_id,estimated_cost_usd
+         FROM token_usage_turns WHERE id>?1 AND id<=?2 AND status='completed' ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map(params![after, end], |row| {
+            Ok(PricedTurn {
+                id: row.get(0)?,
+                at_ms: row.get(1)?,
+                provider: row.get(2)?,
+                model: row.get(3)?,
+                owner: row.get(4)?,
+                usd: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((end, rows))
+}
+
 pub(crate) const PERSIST_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BATCH_COMMANDS: usize = 256;
 const TURN_PRUNE_INTERVAL: u64 = 256;

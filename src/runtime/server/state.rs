@@ -48,14 +48,18 @@ impl axum::extract::FromRequestParts<AppState> for AppState {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let mut current = state.clone();
+        // Preserve accounting identity even for unrestricted paired devices.
+        // A server-created extension cannot be forged by a local HTTP caller.
+        if let Some(owner) = parts.extensions.get::<super::remote::GrantOwner>() {
+            Arc::make_mut(&mut current.cache_shapes).grant_id = Some(owner.0.clone());
+            Arc::make_mut(&mut current.gateway).cache_shapes = Arc::clone(&current.cache_shapes);
+        }
         if let Some(access) = parts
             .extensions
             .get::<Arc<crate::config::devices::Access>>()
         {
-            Arc::make_mut(&mut current.cache_shapes).grant_id = Some(access.id.clone());
             let gateway = Arc::make_mut(&mut current.gateway);
             gateway.access = Some(Arc::clone(access));
-            gateway.cache_shapes = Arc::clone(&current.cache_shapes);
         }
         Ok(current)
     }

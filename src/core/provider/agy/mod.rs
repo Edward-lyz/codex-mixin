@@ -511,6 +511,16 @@ pub struct AgyQuotaWindow {
     pub window_seconds: Option<u64>,
 }
 
+/// The AGY summary exposes separate Gemini and third-party buckets. Do not
+/// infer an unknown bucket from a display label or charge it across families.
+pub(crate) fn quota_prefixes(id: &str) -> &'static [&'static str] {
+    match id {
+        "gemini-weekly" | "gemini-5h" => &["gemini-"],
+        "3p-weekly" | "3p-5h" => &["claude-", "gpt-"],
+        _ => &[],
+    }
+}
+
 pub async fn fetch_agy_quota(provider: &ProviderDefinition) -> anyhow::Result<Vec<AgyQuotaWindow>> {
     let headers = auth_headers(provider).await?;
     let runtime = ProviderRuntime::new(provider.clone(), &|name| std::env::var(name).ok())?;

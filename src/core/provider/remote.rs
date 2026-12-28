@@ -131,6 +131,10 @@ pub(crate) struct PublishedProvider {
 pub(crate) struct Directory {
     #[serde(default)]
     pub limits: Option<crate::gateway_access::AccessLimits>,
+    // Legacy peers reject unknown budget variants inside limits. Keep the
+    // optional wire extension separate and reassemble it for the current CLI.
+    #[serde(default)]
+    sampled_budgets: Vec<crate::gateway_access::ProviderBudget>,
     #[serde(default)]
     pub mixin_version: String,
     #[serde(default)]
@@ -151,11 +155,14 @@ impl Directory {
         tag: Option<&str>,
     ) -> anyhow::Result<Option<(Self, Option<String>)>> {
         validate(def)?;
-        let Some((directory, revision)) =
+        let Some((mut directory, revision)) =
             request::<Self>(Method::GET, &def.base_url, "models", &def.auth.api_key, tag).await?
         else {
             return Ok(None);
         };
+        if let Some(limits) = &mut directory.limits {
+            limits.budgets.append(&mut directory.sampled_budgets);
+        }
         for entry in &directory.data {
             let Some(origin) = &entry.origin else {
                 continue;

@@ -22,7 +22,19 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "context_db": std::path::absolute(codex_mixin::context::database_path()?)?,
         },
         "proxy": proxy_view(),
-        "capabilities": {
+        "capabilities": capabilities(),
+    });
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("CLI interface version: {PROTOCOL_VERSION}");
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    }
+    Ok(())
+}
+
+fn capabilities() -> Value {
+    json!({
             "config_relocation": true,
             "structured_errors": true,
             "remote_mixin": true,
@@ -53,20 +65,13 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "context_compact_export": true,
             "cors_configuration": true,
             "remote_sharing": true,
+            "sampled_quota_budgets": true,
             "claude_desktop_routing": true,
             "official_ech_proxy": true,
             "cache_warmup": true,
             "quota_warmup": true,
             "cli_update": crate::cli::commands::update::cli_release_target().is_ok(),
-        },
-    });
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&value)?);
-    } else {
-        println!("CLI interface version: {PROTOCOL_VERSION}");
-        println!("{}", serde_json::to_string_pretty(&value)?);
-    }
-    Ok(())
+    })
 }
 
 /// The proxy policy gateway clients apply to the configured upstreams, so a

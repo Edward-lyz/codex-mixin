@@ -38,14 +38,29 @@ pub struct ShareLimits {
 
 #[derive(Clone, Deserialize)]
 pub struct ShareMeter {
-    pub used: u64,
-    pub limit: u64,
+    pub used: f64,
+    pub limit: f64,
     pub unit: String,
+    pub provider_id: Option<String>,
+    pub label: Option<String>,
+    pub sample_status: Option<String>,
+    pub last_allocation: Option<QuotaAllocation>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+pub struct QuotaAllocation {
+    pub delta: f64,
+    pub points: f64,
+    pub requests: u64,
+    pub total_requests: u64,
+    pub usd: Option<f64>,
+    pub total_usd: Option<f64>,
+}
+
+#[derive(Clone, Deserialize)]
 pub struct ShareModel {
     pub id: String,
+    pub display_name: Option<String>,
     pub owned_by: Option<String>,
     pub origin: Option<ModelOrigin>,
 }
@@ -291,6 +306,8 @@ pub struct ProviderModel {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ModelOrigin {
+    #[serde(default)]
+    pub model_id: String,
     pub provider_id: String,
     pub provider_display_name: String,
     pub route_kind: Option<String>,
@@ -374,6 +391,7 @@ pub struct ProtocolOption {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct QuotaEntry {
+    pub model_prefixes: Option<Vec<String>>,
     pub provider_id: Option<String>,
     pub provider_display_name: Option<String>,
     pub remote_window_label: Option<String>,

@@ -116,6 +116,7 @@ pub async fn serve(config: GatewayConfig) -> anyhow::Result<()> {
 }
 
 struct ServerTasks {
+    sampler: Option<tokio::task::JoinHandle<()>>,
     maintenance_shutdown: tokio::sync::watch::Sender<bool>,
     context_maintenance: Option<tokio::task::JoinHandle<()>>,
     auth_warmup: Option<tokio::task::JoinHandle<()>>,
@@ -125,9 +126,14 @@ struct ServerTasks {
 }
 
 impl ServerTasks {
-    fn start(state: &AppState, existing_auth: Option<tokio::task::JoinHandle<()>>) -> Self {
+    fn start(
+        state: &AppState,
+        existing_auth: Option<tokio::task::JoinHandle<()>>,
+        remote: RemoteApi,
+    ) -> Self {
         let (maintenance_shutdown, maintenance_stopped) = tokio::sync::watch::channel(false);
         Self {
+            sampler: super::remote::start_sampler(state, remote),
             context_maintenance: spawn_context_maintenance(state, maintenance_stopped.clone()),
             auth_warmup: Some(existing_auth.unwrap_or_else(|| spawn_auth_warmup(state.clone()))),
             cache_warmup: spawn_cache_warmup(state, maintenance_stopped.clone()),
@@ -139,6 +145,9 @@ impl ServerTasks {
 
     async fn shutdown(self) {
         let _ = self.maintenance_shutdown.send(true);
+        if let Some(task) = self.sampler {
+            task.abort();
+        }
         if let Some(task) = self.search_catalog {
             task.abort();
         }
@@ -334,7 +343,7 @@ impl LiveGateway {
         if let Some(tasks) = self.tasks.take() {
             tasks.shutdown().await;
         }
-        self.tasks = Some(ServerTasks::start(&self.state, auth));
+        self.tasks = Some(ServerTasks::start(&self.state, auth, self.remote));
         Ok(())
     }
 }
@@ -368,7 +377,7 @@ pub async fn serve_with_remote(
     let mut live = LiveGateway {
         routes,
         remote,
-        tasks: Some(ServerTasks::start(&state, None)),
+        tasks: Some(ServerTasks::start(&state, None, remote)),
         state,
     };
     // The sharing task follows the live route snapshot, including provider reloads.

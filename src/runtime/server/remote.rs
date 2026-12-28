@@ -13,6 +13,8 @@ use crate::config::devices;
 use crate::gateway_access::bearer_token;
 
 pub(super) use crate::gateway_access::DEVICE_HEADER;
+#[derive(Clone)]
+pub(super) struct GrantOwner(pub String);
 
 /// Read sanitized quota windows for the immutable serving generation.
 pub type QuotaReader = fn(Arc<GatewayConfig>) -> BoxFuture<'static, anyhow::Result<Vec<Value>>>;
@@ -23,6 +25,103 @@ pub enum RemoteApi {
     Disabled,
     Shared(QuotaReader),
     Exclusive(QuotaReader),
+}
+
+pub(super) fn start_sampler(
+    state: &AppState,
+    api: RemoteApi,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let (RemoteApi::Shared(read) | RemoteApi::Exclusive(read)) = api else {
+        return None;
+    };
+    let config = state.config.clone();
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(devices::sampled::INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = sample_windows(&config, read, None).await {
+                tracing::warn!(%error,"shared quota observation failed");
+            }
+        }
+    }))
+}
+
+async fn sample_windows(
+    config: &Arc<GatewayConfig>,
+    read: QuotaReader,
+    wake: Option<String>,
+) -> anyhow::Result<()> {
+    use devices::sampled::Poll;
+    // Allow for the vendor timeout plus publication, without waiting in the blocking pool.
+    let deadline =
+        tokio::time::Instant::now() + devices::sampled::INTERVAL + Duration::from_secs(2);
+    let plan = loop {
+        let requested = wake.clone();
+        match tokio::task::spawn_blocking(move || devices::sampled::plan(requested.as_deref()))
+            .await??
+        {
+            Poll::Ready(plan) => break plan,
+            Poll::InFlight if wake.is_some() && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            _ => return Ok(()),
+        }
+    };
+    // One vendor fetch per active provider, not per device or per window.
+    let mut config = config.as_ref().clone();
+    config.providers.retain(|p| plan.providers.contains(&p.id));
+    config.default_openai_provider = config
+        .default_openai_provider
+        .take()
+        .filter(|p| plan.providers.contains(&p.id));
+    let rows = match tokio::time::timeout(devices::sampled::INTERVAL, read(Arc::new(config))).await
+    {
+        Ok(Ok(rows)) => rows,
+        _ => {
+            tracing::warn!("provider quota unavailable; pausing affected budgets");
+            Vec::new()
+        }
+    };
+    tokio::task::spawn_blocking(move || plan.finish(&rows)).await?
+}
+
+async fn refresh_budgets(
+    config: &Arc<GatewayConfig>,
+    read: QuotaReader,
+    access: devices::Access,
+) -> Result<devices::Access, GatewayError> {
+    let now = chrono::Utc::now().timestamp();
+    let sampled = access.meters.iter().any(|m| {
+        m.sample
+            .as_ref()
+            .is_some_and(|s| s.unavailable(now) || m.reset_at <= now)
+    });
+    let expired = access
+        .meters
+        .iter()
+        .any(|m| m.sample.is_none() && m.reset_at <= now);
+    if !sampled && !expired {
+        return Ok(access);
+    }
+    if sampled {
+        sample_windows(config, read, Some(access.id.clone())).await?;
+    }
+    let rows = if expired {
+        match read(config.clone()).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                tracing::warn!("official Mixin quota window could not be renewed");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    tokio::task::spawn_blocking(move || devices::refresh_official(&access.id, &rows))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(Into::into)
 }
 
 struct RemoteState {
@@ -141,23 +240,12 @@ pub(super) async fn authorize(
         None
     };
     if (request.method() == axum::http::Method::POST || request.uri().path().ends_with("/quotas"))
-        && access
-            .meters
-            .iter()
-            .any(|m| m.reset_at <= chrono::Utc::now().timestamp())
         && let RemoteApi::Shared(read) | RemoteApi::Exclusive(read) = api
     {
-        match read(state.config.clone()).await {
-            Ok(rows) => {
-                let id = access.id.clone();
-                access = tokio::task::spawn_blocking(move || devices::refresh_official(&id, &rows))
-                    .await
-                    .map_err(anyhow::Error::from)??;
-            }
-            Err(_) => tracing::warn!("official Mixin quota window could not be renewed"),
-        }
+        access = refresh_budgets(&state.config, read, access).await?;
     }
     let device = access.id.clone();
+    request.extensions_mut().insert(GrantOwner(device.clone()));
     if !access.limits.unrestricted() {
         request.extensions_mut().insert(Arc::new(access));
     }
@@ -360,12 +448,26 @@ async fn models(
             })
         })
         .collect::<Vec<_>>();
+    // Policy is always enforced by this gateway. Older receivers can still
+    // read the model allowlist without parsing a new budget source enum.
+    let mut limits = state.gateway.access.as_ref().map(|a| a.limits.clone());
+    let sampled = limits
+        .as_mut()
+        .map(|policy| {
+            policy
+                .budgets
+                .extract_if(.., |rule| {
+                    rule.source == crate::gateway_access::BudgetSource::Sampled
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Ok((
         [(header::ETAG, tag)],
         Json(
             json!({"object": "list", "data": models, "providers": providers,
         "mixin_version": env!("CARGO_PKG_VERSION"),
-        "limits": state.gateway.access.as_ref().map(|a| &a.limits)}),
+        "limits": limits, "sampled_budgets":sampled}),
         ),
     )
         .into_response())
@@ -434,15 +536,21 @@ async fn quotas(
                 let reset = chrono::DateTime::from_timestamp(meter.reset_at, 0)
                     .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
                 let expired = meter.reset_at <= chrono::Utc::now().timestamp();
-                let error = if meter.uncertain {
+                let error = if meter
+                    .sample
+                    .as_ref()
+                    .is_some_and(|s| s.unavailable(chrono::Utc::now().timestamp()))
+                {
+                    Some("waiting for a reliable quota observation")
+                } else if meter.uncertain {
                     Some("incomplete token receipt")
                 } else {
                     expired.then_some("waiting for a fresh provider quota window")
                 };
                 rows.push(json!({
                     "provider_id":id, "provider_display_name":display, "quota_id":"access_budget",
-                    "label":"Assigned budget", "unit":meter.unit, "currency":meter.unit, "source":meter.source,
-                    "limit":meter.limit, "used":meter.used, "remaining":error.is_none().then(|| meter.limit.saturating_sub(meter.used)), "reset_at":reset,
+                    "label":if meter.sample.is_some(){"Estimated share"}else{"Assigned budget"}, "unit":meter.unit, "currency":meter.unit, "source":meter.source,
+                    "limit":meter.amount(meter.limit), "used":meter.amount(meter.used), "remaining":error.is_none().then(|| meter.amount(meter.limit.saturating_sub(meter.used))), "reset_at":reset,
                     "error":error,
                     "fetched_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                 }));

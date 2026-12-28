@@ -6067,7 +6067,10 @@ function accessLimits() {
     options.push(["", t("全部服务商合计")]);
     const existing = new Set([...budgets.querySelectorAll('[name="provider_id"]')].map(input => input.value));
     const owner = selectControl("provider_id", options, options.find(([id]) => !existing.has(id))?.[0] ?? "");
-    const source = selectControl("source", [["auto", t("优先官方额度")], ["official", t("仅用官方额度")], ["custom", t("自定预算")]], "auto");
+    const source = selectControl("source", [["auto", t("优先官方额度")], ["sampled", t("分摊官方窗口用量")], ["official", t("仅用官方额度")], ["custom", t("自定预算")]], "auto");
+    const bucket = selectControl("quota_id", [], "");
+    const bucketInput = bucket.querySelector("select");
+    const bucketField = field(t("额度窗口"), bucket);
     const share = textInput("percent", "100", { type: "number", min: 1, max: 100, step: 1, required: true });
     const total = textInput("total", "", { type: "number", min: 1, max: Number.MAX_SAFE_INTEGER, step: 1 });
     const unit = selectControl("unit", [["requests", t("请求次数")], ["tokens", "Token"]], "requests");
@@ -6077,22 +6080,49 @@ function accessLimits() {
     const remove = h("button", { class: "btn btn-sm btn-ghost", type: "button", text: t("移除预算") });
     const row = h("fieldset", { class: "access-budget" },
       h("div", { class: "form-row" }, field(t("预算范围"), owner), field(t("分配比例（%）"), share)),
-      field(t("额度来源"), source), custom, hint, h("div", { class: "card-actions" }, remove));
+      field(t("额度来源"), source), bucketField, custom, hint, h("div", { class: "card-actions" }, remove));
     const sourceInput = source.querySelector("select");
     const ownerInput = owner.querySelector("select");
+    let loadingFor = "";
+    const loadWindows = async id => {
+      loadingFor = id;
+      bucketInput.replaceChildren(h("option",{value:"",text:t("正在读取额度…")}));
+      try {
+        const data = await api(`/api/quota?${new URLSearchParams({provider:id})}`);
+        if (loadingFor !== id || !row.isConnected) return;
+        const windows = data.filter(q => !q.error && q.quota_id && q.unit === "percent" && q.limit === 100
+          && Number.isFinite(q.used) && (q.reset_at || (q.used === 0 && q.window_seconds > 0))
+          && (!q.model_prefixes || directory.some(m => m.owned_by === id && q.model_prefixes.some(prefix => m.origin.model_id.startsWith(prefix)))));
+        bucketInput.replaceChildren(...windows.map(q => h("option", {value:q.quota_id,
+          text: t("{0} · 剩余 {1}%", q.label, numberFormat.format(100 - q.used))})));
+        if (!windows.length) bucketInput.append(h("option",{value:"",text:t("暂无可分摊的额度窗口")}));
+      } catch {
+        if (loadingFor === id) bucketInput.replaceChildren(h("option",{value:"",text:t("读取失败，请重新选择服务商")}));
+      }
+    };
     const sync = () => {
       const global = !ownerInput.value;
       if (sourceInput.disabled !== global) sourceInput.value = global ? "custom" : "auto";
       sourceInput.disabled = global;
       const manual = sourceInput.value === "custom";
-      custom.hidden = sourceInput.value === "official";
+      const sampled = sourceInput.value === "sampled";
+      bucketField.hidden = !sampled;
+      bucketInput.disabled = !sampled;
+      bucketInput.required = sampled;
+      if (sampled && loadingFor !== ownerInput.value) {
+        scope.value = "pick";
+        update();
+        void loadWindows(ownerInput.value);
+      } else if (!sampled) loadingFor = "";
+      custom.hidden = sampled || sourceInput.value === "official";
       total.disabled = custom.hidden;
       total.required = manual;
       total.placeholder = manual ? t("请输入总量") : t("官方不可用时必填");
       const label = unit.querySelector("select").selectedOptions[0]?.textContent;
       const shareCount = Math.floor(Number(total.value) * Number(share.value) / 100);
       hint.textContent = [
-        !manual && t("仅接受有重置时间的请求数或 Token 总额，账号余额和余量百分比无法分摊。"),
+        sampled && t("请勾选窗口内的模型。活跃时每 10 秒按美元成本分摊官方用量变化，统计延迟可能导致超限。"),
+        !manual && !sampled && t("官方固定预算只接受有重置时间的请求数或 Token 总额。"),
         !custom.hidden && total.value && t("按自定总量可用 {0} {1}", numberFormat.format(shareCount), label),
         !custom.hidden && unit.querySelector("select").value === "tokens" && t("Token 会先预占，再按实际用量结算。缺少用量回执时保留预占。"),
       ].filter(Boolean).join(" ");
@@ -6129,7 +6159,14 @@ function accessLimits() {
         }
         selected.add(provider_id);
         const rule = { provider_id, source: value("source"), percent: Number(value("percent")) };
-        if (rule.source !== "official") Object.assign(rule, {
+        if (rule.source === "sampled") {
+          if (!limits.models || !value("quota_id")) {
+            editor.open = true;
+            toast("bad", t("请指定模型和额度窗口"));
+            return null;
+          }
+          Object.assign(rule, {quota_id:value("quota_id"), unit:"percent"});
+        } else if (rule.source !== "official") Object.assign(rule, {
           unit: value("unit"), period: value("period"), total: Number(value("total")) || null,
         });
         limits.budgets.push(rule);
@@ -6146,6 +6183,17 @@ function accessSummary(entry) {
     limits.models && t("{0} 个模型", limits.models.length)].filter(Boolean);
   const meters = (entry.meters || []).map((meter, i) => {
     const name = meter.provider_id || t("全部服务商合计");
+    if (meter.source === "sampled") {
+      const label = meter.label || meter.quota_id;
+      const last = meter.last_allocation;
+      return h("div", {class:"row-sub"}, [
+        t("{0} · {1} · 估算已用 {2}% / {3}%", name, label, numberFormat.format(meter.used), meter.limit),
+        last && t("最近一次分摊 {0} 个百分点", numberFormat.format(last.points)),
+        ["exhausted","upstream_exhausted"].includes(meter.sample_status) && t("额度已用完"),
+        !["active","idle","exhausted","upstream_exhausted"].includes(meter.sample_status) && t("采样异常，已暂停"),
+        meter.reset_at && t("{0} 重置", new Date(meter.reset_at * 1000).toLocaleString()),
+      ].filter(Boolean).join(" · "));
+    }
     const unit = meter.unit === "tokens" ? "Token" : t("请求次数");
     const source = meter.source === "official" ? t("官方额度") : t("自定预算");
     const reset = new Date(meter.reset_at * 1000).toLocaleString();

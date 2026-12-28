@@ -708,7 +708,12 @@ impl TokenUsageAggregator {
                     .then(|| ModelPrices::published_agy_price(id, SystemTime::now()))
                     .flatten()
             };
-            published(model_id).or_else(|| {
+            let base_price = self
+                .agy_providers
+                .contains(provider_id)
+                .then(|| crate::provider::agy::split_effort_suffix(model_id))
+                .and_then(|(family, effort)| effort.and_then(|_| prices.lookup(family)));
+            base_price.or_else(|| published(model_id)).or_else(|| {
                 let id = returned_model
                     .and_then(crate::protocol::openai_events::bounded_reported_model)
                     .map(str::trim)

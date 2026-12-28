@@ -16,6 +16,8 @@ use crate::gateway_access::{
     AccessLimits, BudgetPeriod, BudgetSource, BudgetUnit, ProviderBudget, SCOPED_KEY_PREFIX,
 };
 
+pub(crate) mod sampled;
+
 // Long enough to move a link between personal computers, even over SSH.
 const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -76,6 +78,8 @@ pub(crate) struct Access {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Meter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sample: Option<sampled::Sample>,
     pub provider_id: Option<String>,
     pub source: BudgetSource,
     pub unit: BudgetUnit,
@@ -93,8 +97,15 @@ impl Meter {
             (1..=100).contains(&rule.percent),
             "budget percent must be between 1 and 100"
         );
-        // Never infer a device's consumption from a change in an account-wide
-        // percentage or currency balance. Only additive, metered units qualify.
+        if rule.source == BudgetSource::Sampled {
+            return sampled::open(rule, rows, now);
+        }
+        ensure!(
+            rule.quota_id.is_none() && rule.unit != BudgetUnit::Percent,
+            "a percentage window requires a sampled budget"
+        );
+        // Automatic selection still requires additive vendor units. Sampling
+        // must be requested explicitly and name a single account window.
         let official = rule.provider_id.as_deref().and_then(|id| {
             let mut windows = rows.iter().filter_map(|row| {
                 if row["provider_id"] != id || !row["error"].is_null() {
@@ -156,6 +167,7 @@ impl Meter {
             "the selected share is less than one request or token"
         );
         Ok(Self {
+            sample: None,
             provider_id: rule.provider_id.clone(),
             source,
             unit,
@@ -203,6 +215,15 @@ impl Grant {
                 rule.provider_id == meter.provider_id,
                 "inconsistent access budget"
             );
+            if rule.source == BudgetSource::Sampled {
+                ensure!(
+                    meter.sample.is_some()
+                        && meter.unit == BudgetUnit::Percent
+                        && meter.source == BudgetSource::Sampled,
+                    "incomplete sampled budget"
+                );
+                continue;
+            }
             if meter.reset_at <= now {
                 // Resolve auto at issuance. A transient vendor outage cannot
                 // grant a second allowance or switch units in an active share.
@@ -336,7 +357,7 @@ fn update<T>(change: impl FnOnce(&mut Vec<Grant>, i64) -> anyhow::Result<T>) -> 
 pub(crate) fn issue(
     name: &str,
     limits: AccessLimits,
-    meters: Vec<Meter>,
+    mut meters: Vec<Meter>,
     direct: bool,
     share: Option<String>,
 ) -> anyhow::Result<Value> {
@@ -358,8 +379,10 @@ pub(crate) fn issue(
             .map_err(|_| anyhow::anyhow!("generate Mixin invitation"))?;
         URL_SAFE_NO_PAD.encode(bytes)
     };
+    sampled::capture_cursor(&mut meters)?;
     let id = uuid::Uuid::new_v4().to_string();
     update(|grants, now| {
+        sampled::align(&mut meters, grants);
         let expires_at = now + INVITE_TTL.as_secs() as i64;
         let mut grant = Grant {
             share,
@@ -378,8 +401,7 @@ pub(crate) fn issue(
         };
         grant.bind(&secret);
         grant.renew(now, &[])?;
-        let mut result =
-            json!({"id":id, "name":name, "limits":grant.limits, "meters":grant.meters});
+        let mut result = json!({"id":id, "name":name, "limits":grant.limits, "meters":sampled::views(&grant.meters, now)});
         if direct {
             result["key"] = json!(secret);
             result["masked_key"] = json!(grant.masked_key);
@@ -411,11 +433,17 @@ pub(crate) fn pair(ticket: &str, share: Option<&str>) -> anyhow::Result<Option<(
         return Ok(None);
     }
     update(|grants, now| {
-        let Some(grant) = grants.iter_mut().find(|grant| {
+        let Some(index) = grants.iter().position(|grant| {
             grant.share.as_deref() == share && grant.paired_at.is_none() && grant.matches(&hash)
         }) else {
             return Ok(None);
         };
+        // An invitation can stay open for minutes while its peers continue to
+        // spend. Join their current comparison interval at redemption.
+        let mut meters = std::mem::take(&mut grants[index].meters);
+        sampled::align(&mut meters, grants);
+        let grant = &mut grants[index];
+        grant.meters = meters;
         let key = if grant.limits.unrestricted() {
             crate::gateway_access::generate_gateway_api_key()?
         } else {
@@ -469,7 +497,11 @@ pub(crate) fn reserve(
         grant.renew(now, &[])?;
         let mut output_limit = None;
         for meter in grant.meters.iter().filter(|m| m.matches(provider)) {
-            if meter.uncertain || meter.reset_at <= now || meter.used >= meter.limit {
+            if meter.uncertain
+                || meter.reset_at <= now
+                || meter.used >= meter.limit
+                || meter.sample.as_ref().is_some_and(|s| s.blocked(now))
+            {
                 return Ok(None);
             }
             if meter.unit == BudgetUnit::Tokens {
@@ -505,6 +537,10 @@ pub(crate) fn reserve(
         {
             match meter.unit {
                 BudgetUnit::Requests => meter.used += 1,
+                BudgetUnit::Percent => {
+                    let sample = meter.sample.as_mut().context("missing quota sample")?;
+                    sample.activity_at = now;
+                }
                 BudgetUnit::Tokens => {
                     meter.used += reserved;
                     windows.push((index, meter.reset_at));
@@ -621,7 +657,7 @@ pub fn list() -> anyhow::Result<(Vec<Value>, Vec<String>)> {
                 "id": g.id, "name": g.name, "created_at": g.issued_at,
                 "paired_at": g.paired_at, "expires_at": g.paired_at.is_none().then_some(g.expires_at),
                 "status": if g.paired_at.is_some() { "paired" } else { "pending" },
-                "limits": g.limits, "meters": g.meters,
+                "limits": g.limits, "meters": sampled::views(&g.meters,now),
             }))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -682,7 +718,7 @@ pub fn keys() -> anyhow::Result<Vec<Value>> {
                 .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
             Ok(json!({
                 "id": g.id, "name": g.name, "masked_key": g.masked_key,
-                "created_at": created_at, "limits": g.limits, "meters": g.meters,
+                "created_at": created_at, "limits": g.limits, "meters": sampled::views(&g.meters,now),
             }))
         })
         .collect()
