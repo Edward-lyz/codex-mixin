@@ -248,6 +248,8 @@ Mixin 默认不上报使用统计或崩溃日志。网关默认监听 `127.0.0.1
 
 ## 文档与许可
 
+[Cloudflare 加密中继](cloudflare/relay/README.md) 可独立部署，该目录单独采用 [MIT 许可](cloudflare/relay/LICENSE)。可查看[中继源码](cloudflare/relay/src/index.js)、隐私说明与[线上版本](https://mixin.edwardlyz.top/_mixin/version)。
+
 - **使用**：[版本变更](RELEASE_NOTES.md) · [备份与恢复](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [常见问题](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ) · [排障 Skill](skills/mixin-troubleshooting/SKILL.md)
 - **参与项目**：[架构](docs/architecture.md) · [贡献指南](CONTRIBUTING.md) · [反馈问题](https://github.com/Edward-lyz/codex-mixin/issues) · [Linux Do](https://linux.do/)
 - **许可**：[CC BY-NC 4.0](LICENSE)，限非商业使用。商业授权请联系作者。[第三方声明](NOTICE)

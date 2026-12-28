@@ -1,0 +1,11 @@
+{
+  "name": "codex-mixin-relay",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
+    "cf": "1.4.0",
+    "vite": "^8.0.0"
+  }
+}

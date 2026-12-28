@@ -44,6 +44,7 @@ pub use plan::detect_provider_plan;
 mod quota;
 mod registry;
 pub(crate) mod remote;
+pub(crate) mod tunnel;
 pub use remote::{DirectoryModel, ModelOrigin};
 mod resolver;
 mod spec;

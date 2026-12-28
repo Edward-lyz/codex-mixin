@@ -27,6 +27,20 @@ pub struct ShareDevice {
     pub id: String,
     pub name: String,
     pub paired_at: Option<i64>,
+    pub limits: ShareLimits,
+    pub meters: Vec<ShareMeter>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ShareLimits {
+    pub max_concurrent: Option<u32>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ShareMeter {
+    pub used: u64,
+    pub limit: u64,
+    pub unit: String,
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,6 @@
 //! Reverse HTTP/2 over one outbound WebSocket. A trusted relay terminates TLS;
 //! device authentication and model limits still run on the publishing gateway.
+mod encrypted;
 use crate::config::sharing::{Sharing, route_id};
 use anyhow::{Context, ensure};
 use axum::{
@@ -241,6 +242,19 @@ async fn connect(share: &Sharing, routes: Receiver<Router>) -> anyhow::Result<()
 }
 
 async fn publish(mut share: Sharing, routes: Receiver<Router>) -> anyhow::Result<()> {
+    if share.identity.is_some() {
+        return encrypted::publish(&share, routes).await;
+    }
+    ensure!(
+        share.target == "local"
+            || share.target.starts_with("lan:")
+            || url::Url::parse(&share.target)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.trim_matches(['[', ']']).to_owned()))
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback()),
+        "legacy unencrypted relay disabled"
+    );
     if let Some(bind) = share.bind {
         let listener = TcpListener::bind(bind).await?;
         share.bound(listener.local_addr()?)?;

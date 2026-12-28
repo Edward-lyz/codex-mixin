@@ -1306,7 +1306,7 @@ impl ModelsView {
             .id(ElementId::Name(format!("model-{id}").into()))
             .group("model-row")
             .w_full()
-            .h_12()
+            .h_10()
             .text_sm()
             .rounded(cx.theme().radius)
             .when(selected, |row| row.bg(colors.table_active))
@@ -1342,6 +1342,7 @@ impl ModelsView {
                     .gap_2()
                     .child(
                         v_flex()
+                            .id(ElementId::Name(format!("rates-{id}").into()))
                             .min_w_0()
                             .child(
                                 div()
@@ -1374,17 +1375,9 @@ impl ModelsView {
                                         ));
                                     }
                                 }
-                                block.child(
-                                    div()
-                                        .id(ElementId::Name(format!("rates-{id}").into()))
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(colors.muted_foreground)
-                                        .child(text)
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(hint.clone()).build(window, cx)
-                                        }),
-                                )
+                                block.tooltip(move |window, cx| {
+                                    Tooltip::new(hint.clone()).build(window, cx)
+                                })
                             }),
                     )
                     .when(model.is_none(), |cell| {

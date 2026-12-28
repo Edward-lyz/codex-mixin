@@ -337,7 +337,11 @@ async fn request<T: DeserializeOwned>(
     if let Some(tag) = tag {
         request = request.header(reqwest::header::IF_NONE_MATCH, tag);
     }
-    let mut response = request.send().await.context("contact remote Mixin")?;
+    let mut response = if super::tunnel::is_tunnel(base) {
+        super::tunnel::execute(request.build()?, Duration::from_secs(30)).await?
+    } else {
+        request.send().await.context("contact remote Mixin")?
+    };
     if tag.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(None);
     }

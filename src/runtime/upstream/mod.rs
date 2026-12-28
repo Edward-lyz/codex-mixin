@@ -760,6 +760,11 @@ impl UpstreamAccess {
         if request.method() == reqwest::Method::POST {
             self.charge_send().await?;
         }
+        if crate::provider::tunnel::is_tunnel(request.url().as_str()) {
+            return crate::provider::tunnel::execute(request, self.config.request_timeout)
+                .await
+                .map_err(GatewayError::Other);
+        }
         let result = match &trace {
             Some(trace) => trace.execute(&client, request).await,
             None => client.execute(request).await,

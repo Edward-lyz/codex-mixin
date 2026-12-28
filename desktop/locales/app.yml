@@ -1767,8 +1767,8 @@ settings.export_label:
   en: "Export backup"
   zh-CN: "导出配置"
 share.title:
-  en: "Share models · Remote Mixin"
-  zh-CN: "共享模型 · Remote Mixin"
+  en: "Remote sharing"
+  zh-CN: "远程共享"
 connection.chatgpt_oauth:
   en: "ChatGPT OAuth sign-in"
   zh-CN: "ChatGPT OAuth 登录"
@@ -1776,17 +1776,11 @@ share.method:
   en: "Share via"
   zh-CN: "分享方式"
 share.community:
-  en: "Community relay"
-  zh-CN: "公益中转"
-share.custom:
-  en: "Custom relay"
-  zh-CN: "自建中转"
+  en: "Cloudflare · End-to-end encrypted"
+  zh-CN: "Cloudflare 加密中转"
 share.lan:
   en: "LAN · %{ip}"
   zh-CN: "局域网 · %{ip}"
-share.local:
-  en: "Local relay preview"
-  zh-CN: "本机中转体验"
 share.local_detail:
   en: "Run the relay on this machine. Only clients on this computer can redeem the link."
   zh-CN: "在本机模拟一次完整中转。短链只能在这台电脑使用。"
@@ -1794,11 +1788,8 @@ share.lan_detail:
   en: "For trusted networks only. HTTP sends keys and conversations in plain text."
   zh-CN: "同一可信网络内直接连接。HTTP 会明文传输密钥和对话。"
 share.relay_detail:
-  en: "No public IP needed. Use a trusted relay because it can read device keys and conversations."
-  zh-CN: "无需公网 IP。中转服务可读取设备密钥与对话，请只使用可信节点。"
-share.root:
-  en: "Relay URL"
-  zh-CN: "中转地址"
+  en: "End-to-end TLS 1.3 with hybrid post-quantum key exchange. The relay sees IPs, timing and traffic volume."
+  zh-CN: "设备间使用 TLS 1.3 端到端加密和混合后量子密钥交换。中继可见 IP、连接时间和流量大小。"
 share.models:
   en: "Models"
   zh-CN: "可用模型"
@@ -1806,11 +1797,38 @@ share.all:
   en: "All published models"
   zh-CN: "所有已发布模型"
 share.limits:
-  en: "One concurrent request per device. Usage counts against your quota."
-  zh-CN: "每台设备同时可发起 1 个请求，调用消耗你的额度。"
+  en: "All published models includes future additions."
+  zh-CN: "选择所有已发布模型时，后续发布的新模型也会共享。"
+share.concurrent:
+  en: "Concurrent requests"
+  zh-CN: "最大并发请求数"
+share.parallel:
+  en: "%{n} concurrent"
+  zh-CN: "并发 %{n}"
+share.budget:
+  en: "Usage limit"
+  zh-CN: "用量上限"
+share.unlimited:
+  en: "Unlimited"
+  zh-CN: "不限"
+share.reset:
+  en: "A shared limit across providers for this device, reset at midnight UTC."
+  zh-CN: "按设备合计所有服务商用量，在每日或每月首日 UTC 零点重置。"
+share.day:
+  en: "Daily"
+  zh-CN: "每天"
+share.month:
+  en: "Monthly"
+  zh-CN: "每月"
+share.requests:
+  en: "Requests"
+  zh-CN: "请求次数"
+share.invalid_limit:
+  en: "Enter positive whole numbers. Leave usage blank for unlimited access."
+  zh-CN: "并发和用量须为正整数。用量留空表示不限。"
 share.summary:
-  en: "One use within 10 minutes. One concurrent request per device, billed to your account."
-  zh-CN: "短链 10 分钟内有效，限用一次。每台设备并发 1 个请求，消耗你的额度。"
+  en: "Send links privately. One use within 10 minutes. Requests use your quota."
+  zh-CN: "请私下传递短链，10 分钟内有效，限用一次。调用消耗你的额度。"
 share.recipient:
   en: "Device name"
   zh-CN: "设备名称"

@@ -656,9 +656,9 @@ impl Render for SettingsPage {
                         div(),
                         cx,
                     ))
+                    .child(self.render_about(cx))
                     .child(self.render_gateway(cx))
                     .child(self.sharing.clone())
-                    .child(self.render_about(cx))
                     .child(self.render_backup(cx))
                     .child(self.render_diagnostics(cx)),
             )

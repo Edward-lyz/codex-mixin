@@ -5,6 +5,7 @@ use crate::config::devices;
 pub use crate::config::devices::{keys, list, revoke, revoke_key};
 use crate::config::sharing::{Sharing, lan_ips};
 use crate::gateway_access::{AccessLimits, BudgetSource};
+use crate::provider::tunnel;
 use crate::provider::{ModelSelectionMode, ProviderPreset, remote};
 
 /// Bound terminal and shell input while allowing reverse-proxy path prefixes.
@@ -22,20 +23,21 @@ pub fn sharing_status(gateway_urls: &[String]) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    let default_relay = std::env::var("CODEX_MIXIN_RELAY_URL")
-        .ok()
-        .or_else(|| option_env!("CODEX_MIXIN_RELAY_URL").map(str::to_owned));
     Ok(json!({
         "lan_ips":lan_ips(),
         "direct": direct,
-        "relay":default_relay.filter(|s|remote::public_root(s).is_ok_and(|url| url.scheme()=="https" && url.path()=="/")),
+        "relay":tunnel::COMMUNITY,
         "target":sharing.as_ref().map(|s|&s.target),
         "connected":sharing.as_ref().is_some_and(Sharing::ready),
     }))
 }
 
 pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
-    let target = via.trim().trim_end_matches('/');
+    let target = if via == "community" {
+        tunnel::COMMUNITY
+    } else {
+        via.trim().trim_end_matches('/')
+    };
     let (sharing, created) = Sharing::enable(target)?;
     // Only issue a ticket once the public route actually reaches the pairing API.
     let result = async {
@@ -49,6 +51,16 @@ pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Resul
                     .filter(|s| s.secret == sharing.secret)
                     .context("sharing stopped")?;
                 let address = current.address();
+                if current.ready() && current.identity.is_some() {
+                    let probe = client.get(format!("{address}/mixin/v1/models")).build()?;
+                    let response =
+                        tunnel::execute(probe, std::time::Duration::from_secs(10)).await?;
+                    ensure!(
+                        response.status() == reqwest::StatusCode::UNAUTHORIZED,
+                        "unexpected pairing endpoint"
+                    );
+                    return Ok(address);
+                }
                 if current.ready()
                     && client
                         .get(format!("{address}/mixin/v1/models"))
@@ -381,7 +393,11 @@ async fn issue_link(
         "mixin"
     };
     let authority = root[url::Position::BeforeHost..].trim_end_matches('/');
-    let prefix = format!("{scheme}://{authority}#");
+    let prefix = if tunnel::is_tunnel(url) {
+        format!("{}{}#", tunnel::LINK, root.path().trim_start_matches('/'))
+    } else {
+        format!("{scheme}://{authority}#")
+    };
     ensure!(
         prefix.len() + remote::TICKET_LENGTH <= MAX_LINK_BYTES,
         "Mixin invitation is too long"
@@ -451,7 +467,10 @@ pub async fn join(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
         "invalid Mixin invitation"
     );
-    let address = if let Some(host) = address.strip_prefix("mixin://") {
+    let address = if let Some(pin) = address.strip_prefix(tunnel::LINK) {
+        tunnel::validate_pin(pin)?;
+        tunnel::root(pin)
+    } else if let Some(host) = address.strip_prefix("mixin://") {
         format!("https://{host}")
     } else if let Some(host) = address.strip_prefix("mixin+http://") {
         format!("http://{host}")
@@ -473,9 +492,18 @@ pub async fn join(
     let mut provider = ProviderPreset::RemoteMixin.create(id, "");
     provider.display_name = match display_name {
         Some(name) => super::required("display name", name)?,
+        None if tunnel::is_tunnel(&address) => "Remote Mixin".into(),
         None => root.host_str().context("missing Mixin host")?.to_owned(),
     };
     provider.base_url = format!("{}{}", root.as_str().trim_end_matches('/'), remote::MOUNT);
+    // Keep conditional refreshes on a shared relay ten times less frequent
+    // than the usual 30-second LAN interval. Manual discovery remains immediate.
+    if tunnel::is_tunnel(&address) {
+        provider.model_refresh = Some(crate::provider::ModelRefreshPolicy {
+            enabled: true,
+            interval_seconds: 300,
+        });
+    }
     provider.quota_url = Some(format!("{}/v1/quotas", provider.base_url));
     provider.model_selection = ModelSelectionMode::All;
     // A disabled draft validates the local fields without requiring a key.

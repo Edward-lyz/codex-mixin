@@ -11,6 +11,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Sharing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::provider::tunnel::Identity>,
     pub target: String,
     pub bind: Option<SocketAddr>,
     pub secret: uuid::Uuid,
@@ -35,7 +37,10 @@ impl Sharing {
             );
             return Ok((old, false));
         }
-        let bind = if let Some(host) = target.strip_prefix("lan:") {
+        let community = target == crate::provider::tunnel::COMMUNITY;
+        let bind = if community {
+            None
+        } else if let Some(host) = target.strip_prefix("lan:") {
             let ip: IpAddr = host.parse()?;
             ensure!(
                 lan_ips().contains(&ip),
@@ -48,16 +53,19 @@ impl Sharing {
             let url = crate::provider::remote::public_root(target)?;
             ensure!(
                 url.path() == "/"
-                    && (url.scheme() == "https"
-                        || url.host_str().is_some_and(|host| host
-                            .trim_matches(['[', ']'])
-                            .parse::<IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))),
-                "use a trusted HTTPS relay root or a local loopback relay"
+                    && url.scheme() == "http"
+                    && url.host_str().is_some_and(|host| host
+                        .trim_matches(['[', ']'])
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())),
+                "use the encrypted community relay or a local loopback preview"
             );
             None
         };
         let share = Self {
+            identity: community
+                .then(crate::provider::tunnel::Identity::generate)
+                .transpose()?,
             target: target.into(),
             bind,
             secret: uuid::Uuid::new_v4(),
@@ -106,6 +114,9 @@ impl Sharing {
     }
 
     pub fn address(&self) -> String {
+        if let Some(identity) = &self.identity {
+            return crate::provider::tunnel::root(&identity.pin());
+        }
         if self.target.starts_with("lan:") {
             return self.root();
         }

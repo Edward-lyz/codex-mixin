@@ -10,7 +10,10 @@ pub(super) struct SharePanel {
     data: ShareSnapshot,
     models: Vec<(String, SharedString)>,
     name: Entity<InputState>,
-    relay: Entity<InputState>,
+    concurrency: Entity<InputState>,
+    budget: Entity<InputState>,
+    unit: String,
+    period: String,
     method: Option<String>,
     model: Option<String>,
     invitation: Option<Invitation>,
@@ -23,8 +26,8 @@ pub(super) struct SharePanel {
 impl SharePanel {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("share.recipient_hint")));
-        let relay =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://relay.example.com"));
+        let concurrency = cx.new(|cx| InputState::new(window, cx).default_value("1"));
+        let budget = cx.new(|cx| InputState::new(window, cx).placeholder(t!("share.unlimited")));
         let poll = cx.spawn(async move |this, cx| {
             // Poll only while Settings exists, to remove redeemed links and reflect reconnects.
             loop {
@@ -38,7 +41,10 @@ impl SharePanel {
             data: ShareSnapshot::default(),
             models: vec![],
             name,
-            relay,
+            concurrency,
+            budget,
+            unit: "requests".into(),
+            period: "day".into(),
             method: None,
             model: None,
             invitation: None,
@@ -111,10 +117,27 @@ impl SharePanel {
     }
 
     fn generate(&mut self, method: String, cx: &mut Context<Self>) {
-        let target = if method == "custom" {
-            self.relay.read(cx).value().trim().to_owned()
+        let target = method;
+        let Ok(concurrency) = self
+            .concurrency
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<std::num::NonZeroU32>()
+        else {
+            self.error = Some(t!("share.invalid_limit").to_string());
+            cx.notify();
+            return;
+        };
+        let budget = self.budget.read(cx).value();
+        let total = if budget.trim().is_empty() {
+            None
+        } else if let Ok(limit) = budget.trim().parse::<std::num::NonZeroU64>() {
+            Some(limit)
         } else {
-            method
+            self.error = Some(t!("share.invalid_limit").to_string());
+            cx.notify();
+            return;
         };
         let raw = self.name.read(cx).value();
         let name = if raw.trim().is_empty() {
@@ -122,7 +145,7 @@ impl SharePanel {
         } else {
             raw.trim().to_owned()
         };
-        // A limited grant hides other devices' usage and permits one active request per recipient.
+        // Keep each grant scoped even when no usage ceiling is selected.
         let (action, destination) = if self.data.sharing.direct.contains(&target) {
             ("invite", format!("--url={target}"))
         } else {
@@ -133,9 +156,14 @@ impl SharePanel {
             action.into(),
             destination,
             format!("--name={name}"),
-            "--max-concurrent=1".into(),
+            format!("--max-concurrent={concurrency}"),
             "--json".into(),
         ];
+        if let Some(total) = total {
+            let policy = serde_json::json!({"budgets":[{"source":"custom","period":self.period,
+                "unit":self.unit,"total":total,"percent":100}]});
+            args.push(format!("--limits-json={policy}"));
+        }
         if let Some(model) = &self.model {
             args.push(format!("--model={model}"));
         }
@@ -167,15 +195,12 @@ impl SharePanel {
         if let Some(root) = &state.relay {
             options.push((root.clone(), tr!("share.community")));
         }
-        // Without a published relay the first trial stays on this machine.
-        options.push(("local".into(), tr!("share.local")));
         for url in &state.direct {
             options.push((url.clone(), url.clone().into()));
         }
         for ip in &state.lan_ips {
             options.push((format!("lan:{ip}"), tr!("share.lan", ip = ip)));
         }
-        options.push(("custom".into(), tr!("share.custom")));
         options
     }
 }
@@ -195,7 +220,7 @@ impl Render for SharePanel {
             .target
             .clone()
             .or_else(|| self.method.clone())
-            .unwrap_or_else(|| choices[0].0.clone());
+            .unwrap_or_else(|| choices.first().map(|v| v.0.clone()).unwrap_or_default());
         let label = choices
             .iter()
             .find(|(key, _)| key == &method)
@@ -260,14 +285,8 @@ impl Render for SharePanel {
                 .text_color(cx.theme().colors.muted_foreground)
                 .child(detail),
         );
-        if method == "custom" && state.target.is_none() {
-            body = body.child(row_divider(cx)).child(setting_row(
-                t!("share.root"),
-                None,
-                div().w_72().child(Input::new(&self.relay).small()),
-                cx,
-            ));
-        }
+        let units = cx.entity().downgrade();
+        let periods = units.clone();
         body =
             body.child(row_divider(cx))
                 .child(setting_row(
@@ -291,6 +310,60 @@ impl Render for SharePanel {
                 ))
                 .child(row_divider(cx))
                 .child(setting_row(
+                    t!("share.concurrent"),
+                    None,
+                    div().w_24().child(Input::new(&self.concurrency).small()),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    t!("share.budget"),
+                    Some(tr!("share.reset")),
+                    h_flex()
+                        .gap_2()
+                        .child(choice_button(
+                            "share-period",
+                            Some(self.period.clone()),
+                            None,
+                            vec![
+                                ("day".into(), tr!("share.day")),
+                                ("month".into(), tr!("share.month")),
+                            ],
+                            move |choice, cx| {
+                                if let Some(period) = choice {
+                                    periods
+                                        .update(cx, |view, cx| {
+                                            view.period = period;
+                                            cx.notify()
+                                        })
+                                        .ok();
+                                }
+                            },
+                        ))
+                        .child(div().w_24().child(Input::new(&self.budget).small()))
+                        .child(choice_button(
+                            "share-unit",
+                            Some(self.unit.clone()),
+                            None,
+                            vec![
+                                ("requests".into(), tr!("share.requests")),
+                                ("tokens".into(), "Token".into()),
+                            ],
+                            move |choice, cx| {
+                                if let Some(unit) = choice {
+                                    units
+                                        .update(cx, |view, cx| {
+                                            view.unit = unit;
+                                            cx.notify()
+                                        })
+                                        .ok();
+                                }
+                            },
+                        )),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
                     t!("share.recipient"),
                     Some(if running {
                         tr!("share.hint")
@@ -305,7 +378,7 @@ impl Render for SharePanel {
                                 .primary()
                                 .small()
                                 .label(t!("share.generate"))
-                                .disabled(!running || busy)
+                                .disabled(!running || busy || method.is_empty())
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.generate(method.clone(), cx)
                                 })),
@@ -336,6 +409,18 @@ impl Render for SharePanel {
         }
         for device in &self.data.devices {
             let id = device.id.clone();
+            let mut usage = Vec::new();
+            if let Some(n) = device.limits.max_concurrent {
+                usage.push(t!("share.parallel", n = n).to_string());
+            }
+            for meter in &device.meters {
+                let unit = if meter.unit == "tokens" {
+                    "Token".to_string()
+                } else {
+                    t!("share.requests").to_string()
+                };
+                usage.push(format!("{} / {} {unit}", meter.used, meter.limit));
+            }
             let pending = device.paired_at.is_none();
             let invitation = self
                 .invitation
@@ -353,6 +438,12 @@ impl Render for SharePanel {
                 None,
                 h_flex()
                     .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().colors.muted_foreground)
+                            .child(usage.join(" · ")),
+                    )
                     .child(
                         div()
                             .text_xs()

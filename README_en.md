@@ -248,6 +248,8 @@ By default, Mixin sends no usage analytics or crash reports. The gateway listens
 
 ## Documentation and license
 
+The [Cloudflare relay](cloudflare/relay/README.md) is independently deployable. Its directory is licensed separately under [MIT](cloudflare/relay/LICENSE). Review the [relay source](cloudflare/relay/src/index.js) and [deployed source digest](https://mixin.edwardlyz.top/_mixin/version).
+
 - **Help**: [Release notes](RELEASE_NOTES.md) · [Backup and restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ) · [Troubleshooting skill](skills/mixin-troubleshooting/SKILL.md)
 - **Contribute**: [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/Edward-lyz/codex-mixin/issues) · [Linux Do](https://linux.do/)
 - **License**: [CC BY-NC 4.0](LICENSE) for non-commercial use. Contact the author for commercial licensing. [Third-party notices](NOTICE)

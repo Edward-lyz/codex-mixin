@@ -98,9 +98,13 @@ pub(super) enum PanelAction {
     },
     RemoteInvite {
         name: String,
+        #[serde(default)]
+        community: bool,
+        #[serde(default)]
         url: String,
         limits: Option<codex_mixin::gateway_access::AccessLimits>,
     },
+    RemoteUnshare,
     RemoteRevoke {
         id: String,
     },
@@ -657,15 +661,27 @@ impl PanelAction {
                 invocation.push("--json");
                 Ok(invocation)
             }
-            Self::RemoteInvite { name, url, limits } => {
-                let mut invocation = CliInvocation::fixed(&["remote", "invite", "--json"]);
+            Self::RemoteUnshare => Ok(CliInvocation::fixed(&["remote", "unshare", "--json"])),
+            Self::RemoteInvite {
+                name,
+                url,
+                limits,
+                community,
+            } => {
+                let mut invocation = if *community {
+                    CliInvocation::fixed(&["remote", "share", "--via=community", "--json"])
+                } else {
+                    CliInvocation::fixed(&["remote", "invite", "--json"])
+                };
                 if url.contains(['@', '?', '#']) {
                     return Err(
                         "gateway URL must not contain credentials, query or fragment".to_owned(),
                     );
                 }
                 invocation.push_value("name", name.trim())?;
-                invocation.push_value("url", url.trim())?;
+                if !*community {
+                    invocation.push_value("url", url.trim())?;
+                }
                 if let Some(limits) = limits {
                     invocation.push_value(
                         "limits-json",

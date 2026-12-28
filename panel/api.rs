@@ -706,6 +706,7 @@ async fn keys() -> Result<Json<Value>, ApiError> {
     let devices = devices?;
     keys["devices"] = devices["devices"].clone();
     keys["gateway_urls"] = devices["gateway_urls"].clone();
+    keys["sharing"] = devices["sharing"].clone();
     // Revocation must remain available even when discovery needs repair.
     match models {
         Ok(models) => keys["models"] = models,

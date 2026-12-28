@@ -579,9 +579,9 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         bind: SocketAddr,
     },
-    /// Publish the running gateway and issue one invitation. Use local, lan:IP or an HTTPS relay root.
+    /// Publish through the encrypted community relay, lan:IP or a local preview.
     Share {
-        #[arg(long)]
+        #[arg(long, default_value = "community")]
         via: String,
         #[arg(long)]
         name: String,

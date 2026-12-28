@@ -6254,7 +6254,29 @@ RENDERERS.keys = () => {
   invite.dataset.action = "";
   const notice = h("div", { role: "status" });
   const deviceScope = accessLimits();
+  const sharing = keysPage.data?.sharing;
+  const onRelay = sharing?.relay && sharing.target === sharing.relay;
+  const mode = selectControl("share_mode", [["community", t("Cloudflare 加密中转")], ["direct", t("网关直连")]], "community");
+  const picker = mode.querySelector("select");
+  const privacy = h("p", {class:"field-hint"});
+  const syncMode = () => {
+    const encrypted = picker.value === "community";
+    addressField.hidden = encrypted;
+    host.disabled = encrypted;
+    privacy.textContent = encrypted
+      ? t("配对和对话在设备间加密。中转可见 IP、连接时间和流量大小。请私下传递短链。")
+      : t("HTTP 会明文传输设备密钥和对话，仅在可信内网使用。");
+  };
+  picker.addEventListener("change", syncMode);
+  syncMode();
+  const stop = h("button", {type:"button",class:"btn btn-sm btn-danger",text:t("停止分享"),onclick: async () => {
+    const result = await runAction(stop,"remote_unshare",null,{ok:t("已停止分享"),
+      confirm:[t("停止分享"),t("本次分享的所有短链和设备授权都将失效。")]});
+    if (result) await loadKeys();
+  }});
   const remote = h("form", { class: "form" },
+    field(t("分享方式"),mode),privacy,
+    onRelay ? h("div",{class:"card-actions"},t(sharing.connected ? "中转已连接" : "中转连接中"),stop) : null,
     addressField, field(t("设备名称"), device),
     deviceScope.editor,
     h("div", { class: "card-actions" }, invite), notice);
@@ -6262,7 +6284,8 @@ RENDERERS.keys = () => {
     event.preventDefault();
     const access = deviceScope.read();
     if (!access) return;
-    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), url: host.value.trim(), ...access },
+    const destination = picker.value === "community" ? {community:true} : {url:host.value.trim()};
+    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), ...destination, ...access },
       { ok: t("已生成配对短链"), inline: notice });
     if (!result?.json?.link || state.page !== "keys") return;
     const session = panelSession;
@@ -6299,7 +6322,7 @@ RENDERERS.keys = () => {
         h("td", { class: "r" }, revoke));
     })))));
   const refresh = h("button", { type: "button", class: "btn btn-sm", text: t("刷新"), onclick: loadKeys });
-  return [card(t("远程 Mixin"), t("每台电脑单独授权。请填写 HTTPS 网关根地址，可信内网也可用 HTTP 加私有或回环 IP。HTTP 会明文传输设备密钥和请求内容。"), remote, refresh),
+  return [card(t("远程共享"), t("每台设备使用独立授权，调用消耗分享者的额度。"), remote, refresh),
     createCard, card(t("已有密钥"), null, body)];
 };
 
