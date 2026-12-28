@@ -192,6 +192,7 @@ pub struct AgentsPage {
     error: Option<SharedString>,
     loading: bool,
     reload_pending: bool,
+    show_available: bool,
     show_undetected: bool,
     codex_overrides_open: bool,
     revision: u64,
@@ -223,6 +224,7 @@ impl AgentsPage {
             error: None,
             loading: false,
             reload_pending: false,
+            show_available: false,
             show_undetected: false,
             codex_overrides_open: false,
             revision: Store::global(cx).read(cx).revision,
@@ -572,16 +574,16 @@ impl AgentsPage {
         .flatten()
         .collect();
         let problem = agent.integration.error.clone().or_else(|| {
-            agent.cli.error.clone().map(|error| {
+            agent.cli.error.clone().and_then(|error| {
                 if error
                     == format!(
                         "{} upgrade unavailable: no verified updater for this install",
                         agent.id
                     )
                 {
-                    t!("agents.update_via_installation").into_owned()
+                    None
                 } else {
-                    t!("agents.version_failed", error = error).into_owned()
+                    Some(t!("agents.version_failed", error = error).into_owned())
                 }
             })
         });
@@ -597,8 +599,7 @@ impl AgentsPage {
         };
         // The group already says whether the agent is connected; the row
         // only spells out states that need attention or name a mode.
-        let plain = matches!(agent.integration.state.as_str(), "managed" | "unmanaged")
-            && agent.integration.mode.is_none();
+        let plain = matches!(agent.integration.state.as_str(), "managed" | "unmanaged");
         let show_state = agent.integration.state != "unsupported" && !plain;
         let missing_installer = connected && !agent.detected;
         let id = agent.id.clone();
@@ -637,9 +638,6 @@ impl AgentsPage {
                             .child(div().text_sm().font_semibold().child(agent.name.clone()))
                             .children(versions.into_iter().map(|version| {
                                 div()
-                                    .px_1p5()
-                                    .rounded_sm()
-                                    .bg(colors.muted)
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(colors.muted_foreground)
@@ -776,15 +774,8 @@ impl Render for AgentsPage {
         let (available, missing): (Vec<_>, Vec<_>) =
             other.into_iter().partition(|agent| agent.detected);
         let count = connected.len() + available.len() + missing.len();
-        let summary = if query.is_empty() {
-            tr!(
-                "agents.summary",
-                connected = connected.len(),
-                detected = agents.iter().filter(|agent| agent.detected).count()
-            )
-        } else {
-            tr!("agents.results", shown = count, total = agents.len())
-        };
+        let summary =
+            (!query.is_empty()).then(|| tr!("agents.results", shown = count, total = agents.len()));
         let group_title = |label: SharedString, count: usize| {
             h_flex()
                 .gap_1p5()
@@ -798,10 +789,29 @@ impl Render for AgentsPage {
         let mut groups = Vec::new();
         // Search reveals undetected matches without changing the disclosure
         // the user chose while browsing the full inventory.
-        for (label, members, collapsible) in [
-            (tr!("agents.group.connected"), connected, false),
-            (tr!("agents.group.available"), available, false),
-            (tr!("agents.group.missing"), missing, query.is_empty()),
+        let has_connected = !connected.is_empty();
+        for (group_id, label, members, collapsible, expanded) in [
+            (
+                "connected",
+                tr!("agents.group.connected"),
+                connected,
+                false,
+                true,
+            ),
+            (
+                "available",
+                tr!("agents.group.available"),
+                available,
+                query.is_empty() && has_connected,
+                self.show_available,
+            ),
+            (
+                "missing",
+                tr!("agents.group.missing"),
+                missing,
+                query.is_empty(),
+                self.show_undetected,
+            ),
         ] {
             if members.is_empty() {
                 continue;
@@ -809,12 +819,12 @@ impl Render for AgentsPage {
             let title = group_title(label, members.len());
             let header = if collapsible {
                 h_flex()
-                    .id("toggle-undetected")
+                    .id(SharedString::from(format!("toggle-{group_id}")))
                     .gap_1()
                     .cursor_pointer()
                     .child(title)
                     .child(
-                        Icon::new(if self.show_undetected {
+                        Icon::new(if expanded {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
@@ -822,31 +832,37 @@ impl Render for AgentsPage {
                         .xsmall()
                         .text_color(colors.muted_foreground),
                     )
-                    .on_click(cx.listener(|page, _, _, cx| {
-                        page.show_undetected = !page.show_undetected;
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        if group_id == "available" {
+                            page.show_available = !page.show_available;
+                        } else {
+                            page.show_undetected = !page.show_undetected;
+                        }
                         cx.notify();
                     }))
                     .into_any_element()
             } else {
                 title.into_any_element()
             };
-            groups.push(v_flex().gap_1p5().child(header).when(
-                !collapsible || self.show_undetected,
-                |group| {
-                    group.child(
-                        v_flex()
-                            .rounded_xl()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.group_box)
-                            .shadow_xs()
-                            .children(members.into_iter().enumerate().map(|(index, agent)| {
-                                self.render_agent(agent, index == 0, cx).into_any_element()
-                            })),
-                    )
-                },
-            ));
+            groups.push(
+                v_flex()
+                    .gap_1p5()
+                    .child(header)
+                    .when(!collapsible || expanded, |group| {
+                        group.child(
+                            v_flex()
+                                .rounded_xl()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.group_box)
+                                .shadow_xs()
+                                .children(members.into_iter().enumerate().map(|(index, agent)| {
+                                    self.render_agent(agent, index == 0, cx).into_any_element()
+                                })),
+                        )
+                    }),
+            );
         }
         div()
             .id("agents-scroll")
@@ -864,7 +880,7 @@ impl Render for AgentsPage {
                     .child(page_header(
                         IconName::Bot,
                         t!("console.page.agents"),
-                        Some(summary),
+                        summary,
                         Button::new("check-agent-versions")
                             .ghost()
                             .small()

@@ -750,6 +750,7 @@ impl ModelsView {
             });
         let saved_count = self.provider.selected_models.len();
         let retry_status = self.benchmark_status_error.is_some();
+        let more_view = view.clone();
         h_flex()
             .px_6()
             .gap_2()
@@ -764,53 +765,27 @@ impl ModelsView {
             .child(filter_button)
             .child(order_button)
             .child(div().flex_1())
-            .child(
-                Button::new("add-model")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label(t!("models.add"))
-                    .disabled(
-                        self.provider.is_official()
-                            || self.provider.preset_id.as_deref() == Some("remote-mixin"),
-                    )
-                    .toggled(self.add_open)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.add_open = !view.add_open;
-                        if view.add_open {
-                            view.add_input
-                                .update(cx, |input, cx| input.focus(window, cx));
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                h_flex()
-                    .child(
-                        Button::new("refresh-models")
-                            .secondary()
+            .when(
+                !self.provider.is_official()
+                    && self.provider.preset_id.as_deref() != Some("remote-mixin"),
+                |bar| {
+                    bar.child(
+                        Button::new("add-model")
+                            .ghost()
                             .small()
-                            .icon(IconName::RefreshCw)
-                            .label(t!("models.refresh"))
-                            .loading(self.refreshing)
-                            .disabled(busy)
-                            .on_click(cx.listener(|view, _, _, cx| view.refresh_models(cx))),
+                            .icon(IconName::Plus)
+                            .label(t!("models.add"))
+                            .toggled(self.add_open)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.add_open = !view.add_open;
+                                if view.add_open {
+                                    view.add_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
                     )
-                    .child(
-                        Popover::new("refresh-settings")
-                            .anchor(Anchor::TopRight)
-                            .trigger(
-                                Button::new("refresh-settings-trigger")
-                                    .secondary()
-                                    .small()
-                                    .icon(IconName::ChevronDown)
-                                    .tooltip(t!("models.refresh_settings")),
-                            )
-                            .content({
-                                let view = view.clone();
-                                move |_, _, cx| render_refresh_settings(&view, cx)
-                            }),
-                    ),
+                },
             )
             .child(
                 h_flex()
@@ -850,6 +825,19 @@ impl ModelsView {
                             .content(move |_, _, cx| render_benchmark_settings(&view, cx)),
                     ),
             )
+            .child(
+                Popover::new("models-more-actions")
+                    .anchor(Anchor::TopRight)
+                    .trigger(
+                        Button::new("models-more-trigger")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Settings2)
+                            .loading(self.refreshing)
+                            .tooltip(t!("models.refresh_settings")),
+                    )
+                    .content(move |_, _, cx| render_refresh_settings(&more_view, cx)),
+            )
     }
 
     fn benchmark_running(&self) -> bool {
@@ -875,12 +863,54 @@ fn popover_row(label: SharedString, control: impl IntoElement) -> impl IntoEleme
         .child(control)
 }
 
+fn popover_menu_item<F>(
+    id: &'static str,
+    icon: IconName,
+    label: SharedString,
+    disabled: bool,
+    cx: &App,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let colors = cx.theme().colors;
+    let row = h_flex()
+        .id(id)
+        .w_full()
+        .h_8()
+        .px_2()
+        .gap_2p5()
+        .items_center()
+        .rounded_md()
+        .text_sm()
+        .child(
+            Icon::new(icon)
+                .xsmall()
+                .flex_none()
+                .text_color(colors.muted_foreground),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label));
+    if disabled {
+        row.opacity(0.45).into_any_element()
+    } else {
+        row.cursor_pointer()
+            .hover(move |style| style.bg(colors.list_hover))
+            .on_click(move |_, window, cx| on_click(window, cx))
+            .into_any_element()
+    }
+}
+
 fn render_refresh_settings(view: &WeakEntity<ModelsView>, cx: &mut App) -> AnyElement {
     let Some(entity) = view.upgrade() else {
         return div().into_any_element();
     };
     let colors = cx.theme().colors;
     let model_view = entity.read(cx);
+    let busy = is_busy(cx) || model_view.refreshing;
+    let refreshing = model_view.refreshing;
+    let has_selected = !model_view.provider.selected_models.is_empty();
+    let visible_count = model_view.rows().len();
     let policy = model_view.refresh_policy();
     let refreshed = model_view
         .provider
@@ -891,59 +921,130 @@ fn render_refresh_settings(view: &WeakEntity<ModelsView>, cx: &mut App) -> AnyEl
             |time| t!("models.last_refreshed", time = time),
         );
     let error = model_view.provider.last_model_refresh_error.clone();
+    let refresh_view = view.clone();
+    let probe_view = view.clone();
+    let select_all_view = view.clone();
+    let deselect_all_view = view.clone();
     let toggle_view = view.clone();
     let toggle_policy = policy.clone();
     let interval_view = view.clone();
     let interval_policy = policy.clone();
     v_flex()
         .w_72()
-        .gap_3()
+        .gap_2()
         .p_1()
-        .child(popover_row(
-            t!("models.auto_refresh").into(),
-            Switch::new("auto-refresh")
-                .small()
-                .checked(policy.enabled)
-                .on_change(move |enabled, _, cx| {
-                    let policy = ModelRefresh {
-                        enabled: *enabled,
-                        ..toggle_policy.clone()
-                    };
-                    toggle_view
-                        .update(cx, |view, cx| view.set_model_refresh(policy, cx))
-                        .ok();
-                }),
-        ))
-        .child(popover_row(
-            t!("models.refresh_interval").into(),
-            Button::new("refresh-interval")
-                .secondary()
-                .xsmall()
-                .label(format_interval(policy.interval_seconds))
-                .dropdown_caret(true)
-                .disabled(!policy.enabled)
-                .dropdown_menu(move |menu, _, _| {
-                    REFRESH_INTERVALS.into_iter().fold(menu, |menu, seconds| {
-                        let view = interval_view.clone();
-                        let policy = ModelRefresh {
-                            interval_seconds: seconds,
-                            ..interval_policy.clone()
-                        };
-                        menu.item(
-                            PopupMenuItem::new(format_interval(seconds))
-                                .checked(seconds == interval_policy.interval_seconds)
-                                .on_click(move |_, _, cx| {
-                                    let policy = policy.clone();
-                                    view.update(cx, |view, cx| view.set_model_refresh(policy, cx))
-                                        .ok();
-                                }),
-                        )
-                    })
-                }),
-        ))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(popover_menu_item(
+                    "refresh-models",
+                    if refreshing {
+                        IconName::LoaderCircle
+                    } else {
+                        IconName::RefreshCw
+                    },
+                    t!("models.refresh").into(),
+                    busy,
+                    cx,
+                    move |_, cx| {
+                        refresh_view
+                            .update(cx, |view, cx| view.refresh_models(cx))
+                            .ok();
+                    },
+                ))
+                .child(popover_menu_item(
+                    "probe-capabilities",
+                    IconName::ScanSearch,
+                    t!("models.probe").into(),
+                    is_busy(cx) || !has_selected,
+                    cx,
+                    move |window, cx| {
+                        probe_view
+                            .update(cx, |view, cx| view.probe_capabilities(window, cx))
+                            .ok();
+                    },
+                ))
+                .child(popover_menu_item(
+                    "select-visible",
+                    IconName::Check,
+                    t!("models.select_visible").into(),
+                    visible_count == 0,
+                    cx,
+                    move |_, cx| {
+                        select_all_view
+                            .update(cx, |view, cx| view.select_visible(true, cx))
+                            .ok();
+                    },
+                ))
+                .child(popover_menu_item(
+                    "deselect-visible",
+                    IconName::Minus,
+                    t!("models.deselect_visible").into(),
+                    visible_count == 0,
+                    cx,
+                    move |_, cx| {
+                        deselect_all_view
+                            .update(cx, |view, cx| view.select_visible(false, cx))
+                            .ok();
+                    },
+                )),
+        )
         .child(div().h_px().bg(colors.border))
         .child(
             v_flex()
+                .gap_2p5()
+                .px_2()
+                .py_1()
+                .child(popover_row(
+                    t!("models.auto_refresh").into(),
+                    Switch::new("auto-refresh")
+                        .small()
+                        .checked(policy.enabled)
+                        .on_change(move |enabled, _, cx| {
+                            let policy = ModelRefresh {
+                                enabled: *enabled,
+                                ..toggle_policy.clone()
+                            };
+                            toggle_view
+                                .update(cx, |view, cx| view.set_model_refresh(policy, cx))
+                                .ok();
+                        }),
+                ))
+                .child(popover_row(
+                    t!("models.refresh_interval").into(),
+                    Button::new("refresh-interval")
+                        .secondary()
+                        .xsmall()
+                        .label(format_interval(policy.interval_seconds))
+                        .dropdown_caret(true)
+                        .disabled(!policy.enabled)
+                        .dropdown_menu(move |menu, _, _| {
+                            REFRESH_INTERVALS.into_iter().fold(menu, |menu, seconds| {
+                                let view = interval_view.clone();
+                                let policy = ModelRefresh {
+                                    interval_seconds: seconds,
+                                    ..interval_policy.clone()
+                                };
+                                menu.item(
+                                    PopupMenuItem::new(format_interval(seconds))
+                                        .checked(seconds == interval_policy.interval_seconds)
+                                        .on_click(move |_, _, cx| {
+                                            let policy = policy.clone();
+                                            view.update(cx, |view, cx| {
+                                                view.set_model_refresh(policy, cx)
+                                            })
+                                            .ok();
+                                        }),
+                                )
+                            })
+                        }),
+                )),
+        )
+        .child(div().h_px().bg(colors.border))
+        .child(
+            v_flex()
+                .px_2()
+                .py_0p5()
                 .gap_1()
                 .text_xs()
                 .text_color(colors.muted_foreground)
@@ -1071,13 +1172,9 @@ impl ModelsView {
         let cell = |kind: Column, label: SharedString| column(kind).child(label);
         let explained_cell =
             |kind: Column, id: &'static str, label: SharedString, help: SharedString| {
-                column(kind).child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(label)
-                        .child(crate::widgets::help_tip(id, help, cx)),
-                )
+                column(kind).child(div().id(id).child(label).tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
+                }))
             };
         h_flex()
             .mx_6()
@@ -1357,6 +1454,7 @@ impl ModelsView {
 impl ModelsView {
     fn render_footer(&self, visible: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let progress = self.benchmark_progress(cx);
         h_flex()
             .px_6()
             .h_11()
@@ -1373,35 +1471,8 @@ impl ModelsView {
                         selected = self.selected.len()
                     )),
             )
-            .child(
-                Button::new("select-visible")
-                    .ghost()
-                    .xsmall()
-                    .label(t!("models.select_visible"))
-                    .disabled(visible == 0)
-                    .on_click(cx.listener(|view, _, _, cx| view.select_visible(true, cx))),
-            )
-            .child(
-                Button::new("deselect-visible")
-                    .ghost()
-                    .xsmall()
-                    .label(t!("models.deselect_visible"))
-                    .disabled(visible == 0)
-                    .on_click(cx.listener(|view, _, _, cx| view.select_visible(false, cx))),
-            )
             .child(div().flex_1())
-            .children(self.benchmark_progress(cx))
-            .child(
-                Button::new("probe-capabilities")
-                    .secondary()
-                    .xsmall()
-                    .icon(IconName::ScanSearch)
-                    .label(t!("models.probe"))
-                    .disabled(is_busy(cx) || self.provider.selected_models.is_empty())
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.probe_capabilities(window, cx)),
-                    ),
-            )
+            .children(progress)
     }
 
     fn benchmark_progress(&self, cx: &App) -> Option<impl IntoElement> {
@@ -1559,6 +1630,7 @@ impl Render for ModelsView {
         .px_6()
         .pb_2();
         let empty = count == 0;
+        let show_footer = self.benchmark_progress(cx).is_some();
         v_flex()
             .relative()
             .size_full()
@@ -1576,7 +1648,9 @@ impl Render for ModelsView {
                     cx,
                 )))
             })
-            .child(self.render_footer(count, cx))
+            .when(show_footer, |body| {
+                body.child(self.render_footer(count, cx))
+            })
             .when(self.is_dirty(), |body| {
                 body.child(self.render_apply_bar(cx))
             })

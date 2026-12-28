@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement,
@@ -378,26 +379,21 @@ pub fn help_tip(id: impl Into<SharedString>, detail: SharedString, cx: &App) -> 
         })
 }
 
-/// A label whose explanation can be expanded from an inline `?` button.
-fn explained(label: SharedString, detail: Option<SharedString>, cx: &App) -> impl IntoElement {
+/// A label whose explanation is revealed on hover via tooltip.
+fn explained(label: SharedString, detail: Option<SharedString>, _cx: &App) -> impl IntoElement {
     // Section titles and row labels can repeat on a page; the explanation
     // tells them apart, so hover state is never shared.
     let id = format!(
         "explained-{label}-{}",
         detail.as_deref().unwrap_or_default()
     );
-    h_flex()
-        .items_center()
-        .gap_1()
+    div()
+        .id(ElementId::Name(id.into()))
         .min_w_0()
-        .child(
-            div()
-                .id(ElementId::Name(id.clone().into()))
-                .truncate()
-                .child(label),
-        )
-        .when_some(detail, |label, detail| {
-            label.child(help_tip(id, detail, cx))
+        .truncate()
+        .child(label)
+        .when_some(detail, |el, detail| {
+            el.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
         })
 }
 

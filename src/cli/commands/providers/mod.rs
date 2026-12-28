@@ -249,6 +249,10 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                         actions.push("reauth");
                     }
                     obj.insert("available_actions".to_owned(), json!(actions));
+                    obj.insert(
+                        "plan".to_owned(),
+                        json!(codex_mixin::provider::detect_provider_plan(provider)),
+                    );
                 }
                 Ok(item)
             })
@@ -550,6 +554,10 @@ fn official_provider_view(
         object.insert("codex_primary_account".to_owned(), json!(true));
         object.insert("binding_state".to_owned(), json!(binding_state));
         object.insert("available_actions".to_owned(), json!(available_actions));
+        object.insert(
+            "plan".to_owned(),
+            json!(codex_mixin::provider::detect_provider_plan(provider)),
+        );
     }
     view
 }

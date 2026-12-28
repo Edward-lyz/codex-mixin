@@ -32,7 +32,7 @@ use crate::quota_card::{
 use crate::store::{QUOTA_REFRESH_INTERVAL, Store, query};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{Segmented, help_tip, page_header, status_dot};
+use crate::widgets::{Segmented, page_header, status_dot};
 
 const RANGES: [u64; 4] = [1, 7, 30, 90];
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -101,20 +101,31 @@ enum CacheSamples {
 
 impl CacheSamples {
     fn add(&mut self, row: &DailyUsage) {
-        *self = match (
-            *self,
+        let counts = match (
             row.observed_cache_read_tokens,
             row.observed_uncached_input_tokens,
         ) {
-            (Self::Empty, Some(hits), Some(misses)) => Self::Observed {
+            (Some(hits), Some(misses)) => Some((hits, misses)),
+            (None, None)
+                if row.cache_read_tokens > 0
+                    || row.cache_creation_tokens > 0
+                    || row.cache_hit_percent.is_some() =>
+            {
+                let misses = row.input_tokens.saturating_add(row.cache_creation_tokens);
+                Some((row.cache_read_tokens, misses))
+            }
+            _ => None,
+        };
+        *self = match (*self, counts) {
+            (Self::Empty, Some((hits, misses))) => Self::Observed {
                 hits: hits.into(),
                 misses: misses.into(),
             },
-            (Self::Observed { hits, misses }, Some(h), Some(m)) => Self::Observed {
+            (Self::Observed { hits, misses }, Some((h, m))) => Self::Observed {
                 hits: hits + u128::from(h),
                 misses: misses + u128::from(m),
             },
-            (Self::Empty, None, None) => Self::Unweighted(
+            (Self::Empty, None) => Self::Unweighted(
                 row.cache_hit_percent
                     .filter(|rate| (0.0..=100.0).contains(rate)),
             ),
@@ -1043,8 +1054,9 @@ impl UsagePage {
             .border_color(colors.border)
             .bg(colors.group_box)
             .shadow_xs()
-            .child(
-                h_flex()
+            .child({
+                let header = h_flex()
+                    .id(SharedString::from(format!("usage-card-{title}")))
                     .gap_2()
                     .text_xs()
                     .font_medium()
@@ -1059,15 +1071,18 @@ impl UsagePage {
                             .bg(colors.muted)
                             .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground)),
                     )
-                    .child(title)
-                    .when_some(
-                        match comparison {
-                            Comparison::Rate(sample, _) => Some(sample.detail()),
-                            Comparison::Relative(..) => None,
-                        },
-                        |header, detail| header.child(help_tip("usage-cache-sample", detail, cx)),
-                    ),
-            )
+                    .child(title);
+                match comparison {
+                    Comparison::Rate(sample, _) => {
+                        let detail = sample.detail();
+                        header.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(detail.clone())
+                                .build(window, cx)
+                        })
+                    }
+                    Comparison::Relative(..) => header,
+                }
+            })
             .child(div().text_2xl().font_semibold().child(value))
             .child(delta)
     }
@@ -1770,10 +1785,7 @@ impl UsagePage {
         let cache_hit = current
             .cache
             .percent()
-            .map_or_else(|| NO_VALUE.to_owned(), |hit| format!("\u{2248}{hit:.1}%"));
-        let latency = current
-            .latency()
-            .map_or_else(|| NO_VALUE.to_owned(), super::models::format_latency);
+            .map_or_else(|| NO_VALUE.to_owned(), |hit| format!("{hit:.1}%"));
         let cards = h_flex()
             .gap_3()
             .flex_wrap()
@@ -1817,17 +1829,6 @@ impl UsagePage {
                 cache_hit,
                 Comparison::Rate(current.cache, previous.cache),
                 false,
-                cx,
-            ))
-            .child(Self::card(
-                IconName::Timer,
-                tr!("usage.latency"),
-                latency,
-                Comparison::Relative(
-                    current.latency().unwrap_or_default(),
-                    previous.latency().unwrap_or_default(),
-                ),
-                true,
                 cx,
             ));
         let chart_card = self.render_chart_card(days, bars, cx);
@@ -1954,8 +1955,14 @@ impl UsagePage {
             .when(supports_local, |toolbar| {
                 let page = cx.weak_entity();
                 toolbar.child(
-                    h_flex()
-                        .gap_1()
+                    div()
+                        .id("include-local-turns-wrap")
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tr!(
+                                "usage.turn.local_detail"
+                            ))
+                            .build(window, cx)
+                        })
                         .child(
                             Checkbox::new("include-local-turns")
                                 .label(tr!("usage.turn.include_local"))
@@ -1966,12 +1973,7 @@ impl UsagePage {
                                         page.change_turn_scope(cx);
                                     });
                                 }),
-                        )
-                        .child(help_tip(
-                            "usage-local-detail",
-                            tr!("usage.turn.local_detail"),
-                            cx,
-                        )),
+                        ),
                 )
             })
             .when(self.include_local, |toolbar| {
@@ -2727,7 +2729,9 @@ impl Render for UsagePage {
                                 Button::new("usage-trends-only")
                                     .ghost()
                                     .small()
-                                    .label(if self.trends_only {
+                                    .icon(IconName::Shield)
+                                    .toggled(self.trends_only)
+                                    .tooltip(if self.trends_only {
                                         t!("usage.show_details")
                                     } else {
                                         t!("usage.trends_only")

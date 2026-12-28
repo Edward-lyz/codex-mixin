@@ -60,8 +60,8 @@ const KINDS: [&str; 6] = [
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
-    #[default]
     Discover,
+    #[default]
     Installed,
 }
 
@@ -1388,7 +1388,6 @@ impl PluginsPage {
         let action_id = id.clone();
         let installed = self.installed().iter().find(|plugin| plugin.id == id);
         let action = self.card_action(entry, installed);
-        let version = installed.map_or_else(|| entry.candidate_version(), |p| p.version.as_str());
         let pending = self.running.as_ref().and_then(|id| id.as_ref()) == Some(&id);
         let focus_id = ElementId::Name(format!("plugin-card-focus-{id}").into());
         let focus = window
@@ -1478,34 +1477,20 @@ impl PluginsPage {
                     .gap_3()
                     .child(plugin_icon_tile(&entry.kinds, false, cx))
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_semibold()
-                                    .text_color(colors.foreground)
-                                    .truncate()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(colors.muted_foreground)
-                                    .truncate()
-                                    .child(entry.author.as_ref().map_or_else(
-                                        || entry.id.clone(),
-                                        |author| format!("{author} \u{b7} {}", entry.id),
-                                    )),
-                            ),
+                        v_flex().flex_1().min_w_0().gap(px(2.0)).child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(colors.foreground)
+                                .truncate()
+                                .child(entry.name.clone()),
+                        ),
                     )
                     .child(div().flex_none().child(action_control)),
             )
             .child(
                 div()
-                    .h(px(38.0))
+                    .h(px(19.0))
                     .overflow_hidden()
                     .text_size(px(12.5))
                     .line_height(px(19.0))
@@ -1514,46 +1499,28 @@ impl PluginsPage {
                     } else {
                         colors.foreground.opacity(0.74)
                     })
-                    .line_clamp(2)
+                    .line_clamp(1)
                     .child(failure.map_or_else(
                         || localized_desc(&entry.description, entry.description_zh.as_deref()),
                         |failure| failure.error.clone(),
                     )),
             )
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .children(
-                                entry
-                                    .kinds
-                                    .iter()
-                                    .take(2)
-                                    .map(|kind| muted_tag(kind_label(kind), cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(colors.muted_foreground)
-                                    .truncate()
-                                    .child(format!("\u{b7}  {}", runtime_label(&entry.runtime))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(colors.muted_foreground.opacity(0.78))
-                            .child(format!("v{version}")),
-                    ),
+                h_flex().items_center().gap_2().child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .children(
+                            entry
+                                .kinds
+                                .iter()
+                                .take(1)
+                                .map(|kind| muted_tag(kind_label(kind), cx)),
+                        ),
+                ),
             )
             .into_any_element()
     }

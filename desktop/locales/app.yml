@@ -1464,14 +1464,14 @@ routing.effort_max_tag_2:
   en: "Review ≤3 · xhigh"
   zh-CN: "专家复审 ≤3 · 深度推理"
 routing.effort_standard_detail:
-  en: "One model per turn. Routine tasks favor Flash, while harder tasks can use the primary model directly."
-  zh-CN: "每轮只用一个模型。日常任务优先用 Flash，难题可直接选主力模型。"
+  en: "Single model per turn. Routine tasks favor Flash."
+  zh-CN: "每轮单模型，日常优先 Flash。"
 routing.effort_high_detail:
-  en: "Feature work and debugging: Flash Only for routine turns, Chained Answer for verifiable edits, Expert Review for hard tasks."
-  zh-CN: "常规开发与调试：日常仅 Flash 模型，可验证任务走串联回答，复杂攻坚开启专家复审。"
+  en: "Balanced mode with chained checks and up to 2 reviewers."
+  zh-CN: "常规开发推荐，支持串联回答与至多 2 位专家复审。"
 routing.effort_max_detail:
-  en: "Deep refactors and hard tasks: up to 3 cross-family expert reviewers and max reasoning while keeping trivial turns on Flash."
-  zh-CN: "长链路重构与高难任务：开放至多 3 位跨厂商专家复审与深度推理，简单轮次仍走 Flash 模型。"
+  en: "Up to 3 cross-family reviewers with deep reasoning."
+  zh-CN: "高难任务模式，开放至多 3 位专家复审与深度推理。"
 routing.fusion_map_title:
   en: "Adaptive Routing Map"
   zh-CN: "自适应调度拓扑"
@@ -1833,11 +1833,11 @@ usage.cache_sample:
   en: "%{hits} of %{total} input tokens with cache data were hits. Cache writes count as misses. Older gateways could count missing reports as misses. For a measured rate, use UTC days starting after the update."
   zh-CN: "上报缓存数据的 %{total} 个输入 Token 中，%{hits} 个命中。写入计作未命中。旧版网关可能把未上报的请求计作未命中，核对时请选取网关升级后开始的 UTC 日期。"
 usage.change:
-  en: "%{arrow} %{percent}% vs previous"
-  zh-CN: "%{arrow} %{percent}% 较上期"
+  en: "%{arrow} %{percent}%"
+  zh-CN: "%{arrow} %{percent}%"
 usage.change_points:
-  en: "%{arrow} %{points} pp vs previous"
-  zh-CN: "%{arrow} 较上期 %{points} 个百分点"
+  en: "%{arrow} %{points} pp"
+  zh-CN: "%{arrow} %{points} pp"
 usage.column.cost:
   en: "Cost"
   zh-CN: "费用"

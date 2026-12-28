@@ -49,7 +49,6 @@ struct ContextSessions {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct StatsTotals {
     sessions: u64,
-    messages: u64,
     compressions: u64,
     saved_tokens: u64,
     cache: CacheStats,
@@ -74,7 +73,6 @@ struct SessionStats {
     #[serde(default)]
     display: String,
     compressions: u64,
-    messages: u64,
     saved_tokens: u64,
     view_tokens: u64,
     cache: CacheStats,
@@ -245,7 +243,6 @@ impl ContextPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let busy = is_busy(cx);
-        let off = !settings.enabled || busy;
         let body = v_flex()
             .child(setting_row(
                 t!("context.enabled"),
@@ -256,63 +253,38 @@ impl ContextPage {
                     .on_change(|value, _, cx| Self::set("--enabled", value.to_string(), cx)),
                 cx,
             ))
-            .child(row_divider(cx))
-            .child(setting_row(
-                t!("context.guidance_only"),
-                Some(tr!("context.guidance_only_detail")),
-                Switch::new("context-guidance")
-                    .checked(settings.guidance_only)
-                    .disabled(off)
-                    .on_change(|value, _, cx| Self::set("--guidance-only", value.to_string(), cx)),
-                cx,
-            ));
+            .when(settings.enabled, |body| {
+                body.child(row_divider(cx)).child(setting_row(
+                    t!("context.guidance_only"),
+                    Some(tr!("context.guidance_only_detail")),
+                    Switch::new("context-guidance")
+                        .checked(settings.guidance_only)
+                        .disabled(busy)
+                        .on_change(|value, _, cx| {
+                            Self::set("--guidance-only", value.to_string(), cx)
+                        }),
+                    cx,
+                ))
+            });
         section(t!("context.engine"), None, body, cx)
     }
 
-    fn tile(
-        title: SharedString,
-        value: String,
-        note: Option<String>,
-        icon: IconName,
-        cx: &App,
-    ) -> impl IntoElement {
+    fn tile(title: SharedString, value: String, icon: IconName, cx: &App) -> impl IntoElement {
         let colors = cx.theme().colors;
-        v_flex()
+        h_flex()
+            .flex_1()
             .min_w_0()
             .gap_2()
-            .p_4()
-            .rounded_xl()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box)
-            .shadow_xs()
+            .items_center()
+            .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground))
             .child(
-                h_flex()
-                    .gap_2()
+                div()
                     .text_xs()
-                    .font_medium()
                     .text_color(colors.muted_foreground)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size_6()
-                            .rounded_md()
-                            .bg(colors.muted)
-                            .child(Icon::new(icon).xsmall().text_color(colors.muted_foreground)),
-                    )
+                    .truncate()
                     .child(title),
             )
-            .child(div().text_2xl().font_semibold().child(value))
-            .when_some(note, |tile, note| {
-                tile.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(note),
-                )
-            })
+            .child(div().text_sm().font_semibold().child(value))
     }
 
     fn render_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -348,7 +320,6 @@ impl ContextPage {
                 })
                 .hover(|style| style.bg(colors.table_hover))
                 .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
-                .child(cell(session.messages.to_string()))
                 .child(cell(session.compressions.to_string()))
                 .child(cell(compact_number(session.saved_tokens as f64)))
                 .child(cell(compact_number(session.view_tokens as f64)))
@@ -385,7 +356,6 @@ impl ContextPage {
                             .text_color(colors.table_head_foreground)
                             .child(t!("context.column.session")),
                     )
-                    .child(head(tr!("context.column.messages")))
                     .child(head(tr!("context.column.compressions")))
                     .child(head(tr!("context.column.saved")))
                     .child(head(tr!("context.column.view")))
@@ -447,41 +417,37 @@ impl ContextPage {
     }
 
     fn render_summary(totals: &StatsTotals, cx: &App) -> impl IntoElement {
-        div()
-            .grid()
-            .grid_cols(4)
-            .gap_3()
+        let colors = cx.theme().colors;
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.group_box)
+            .shadow_xs()
             .child(Self::tile(
                 tr!("context.sessions"),
                 compact_number(totals.sessions as f64),
-                Some(
-                    t!(
-                        "context.archived",
-                        count = compact_number(totals.messages as f64)
-                    )
-                    .into_owned(),
-                ),
                 IconName::MessagesSquare,
                 cx,
             ))
             .child(Self::tile(
                 tr!("context.compressions"),
                 compact_number(totals.compressions as f64),
-                None,
                 IconName::Layers,
                 cx,
             ))
             .child(Self::tile(
                 tr!("context.saved"),
                 compact_number(totals.saved_tokens as f64),
-                None,
                 IconName::Leaf,
                 cx,
             ))
             .child(Self::tile(
                 tr!("context.cache_hit"),
                 totals.cache.display(),
-                None,
                 IconName::Zap,
                 cx,
             ))
@@ -514,7 +480,9 @@ impl Render for ContextPage {
                                 Button::new("context-session-privacy")
                                     .ghost()
                                     .small()
-                                    .label(if self.hide_stats {
+                                    .icon(IconName::Shield)
+                                    .toggled(self.hide_stats)
+                                    .tooltip(if self.hide_stats {
                                         t!("context.show_stats")
                                     } else {
                                         t!("context.hide_stats")

@@ -450,51 +450,45 @@ impl SettingsPage {
             .children(results)
             .when_some(paths, |body, (paths, can_relocate)| {
                 let current = paths.state.clone();
-                body.child(row_divider(cx))
-                    .child(setting_row(
-                        t!("settings.files"),
-                        None,
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("open-gateway-log")
-                                    .secondary()
-                                    .small()
-                                    .icon(IconName::FileText)
-                                    .label(t!("settings.open_log"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.reveal_path(std::path::Path::new(&paths.gateway_log));
-                                    }),
-                            )
-                            .child(
-                                Button::new("open-config-folder")
-                                    .secondary()
-                                    .small()
-                                    .icon(IconName::Folder)
-                                    .label(t!("settings.open_state"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.reveal_path(std::path::Path::new(&paths.state));
-                                    }),
-                            ),
-                        cx,
-                    ))
-                    .when(can_relocate, |body| {
-                        body.child(row_divider(cx)).child(setting_row(
-                            t!("settings.open_state"),
-                            Some(current.into()),
-                            Button::new("change-config-folder")
-                                .small()
+                body.child(row_divider(cx)).child(setting_row(
+                    t!("settings.files"),
+                    Some(current.into()),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("open-gateway-log")
                                 .secondary()
-                                .disabled(is_busy(cx))
-                                .label(t!("settings.change_state"))
-                                .on_click(
-                                    cx.listener(|page, _, window, cx| {
+                                .small()
+                                .icon(IconName::FileText)
+                                .label(t!("settings.open_log"))
+                                .on_click(move |_, _, cx| {
+                                    cx.reveal_path(std::path::Path::new(&paths.gateway_log));
+                                }),
+                        )
+                        .child(
+                            Button::new("open-config-folder")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Folder)
+                                .label(t!("settings.open_state"))
+                                .on_click(move |_, _, cx| {
+                                    cx.reveal_path(std::path::Path::new(&paths.state));
+                                }),
+                        )
+                        .when(can_relocate, |row| {
+                            row.child(
+                                Button::new("change-config-folder")
+                                    .small()
+                                    .secondary()
+                                    .disabled(is_busy(cx))
+                                    .label(t!("settings.change_state"))
+                                    .on_click(cx.listener(|page, _, window, cx| {
                                         page.choose_state(window, cx)
-                                    }),
-                                ),
-                            cx,
-                        ))
-                    })
+                                    })),
+                            )
+                        }),
+                    cx,
+                ))
             });
         section(t!("settings.diagnostics"), None, body, cx)
     }

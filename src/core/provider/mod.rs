@@ -39,6 +39,8 @@ pub use model_order::{ModelOrder, compare_model_ids};
 pub use pricing::ModelPrices;
 pub(crate) use pricing::{LivePrices, ModelPrice};
 mod models_dev;
+mod plan;
+pub use plan::detect_provider_plan;
 mod quota;
 mod registry;
 pub(crate) mod remote;

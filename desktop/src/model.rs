@@ -162,6 +162,9 @@ pub struct Provider {
     /// Actions the backend supports for this row. Empty from older CLIs.
     #[serde(default)]
     pub available_actions: Vec<String>,
+    /// Detected account subscription plan (e.g. Free, Plus, Go, Pro, Max, Ultra).
+    #[serde(default)]
+    pub plan: Option<String>,
 }
 
 impl Provider {

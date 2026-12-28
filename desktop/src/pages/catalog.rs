@@ -95,6 +95,7 @@ impl CatalogModel {
         );
         h_flex()
             .id(SharedString::from(format!("catalog-model-{id}")))
+            .w_full()
             .h(px(56.0))
             .px_2()
             .gap_2()
@@ -107,6 +108,7 @@ impl CatalogModel {
                     .gap_0p5()
                     .child(
                         h_flex()
+                            .w_full()
                             .gap_2()
                             .child(
                                 div()
@@ -120,6 +122,7 @@ impl CatalogModel {
                             .when_some(self.owned_by.clone(), |row, owner| {
                                 row.child(
                                     div()
+                                        .flex_none()
                                         .max_w(px(144.0))
                                         .truncate()
                                         .text_xs()
@@ -139,16 +142,19 @@ impl CatalogModel {
                     }),
             )
             .child(
-                Button::new(SharedString::from(format!("copy-catalog-model-{id}")))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Copy)
-                    .accessibility_label(copy.clone())
-                    .tooltip(copy)
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
-                        window.push_notification(Notification::success(t!("catalog.copied")), cx);
-                    }),
+                div().flex_none().child(
+                    Button::new(SharedString::from(format!("copy-catalog-model-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Copy)
+                        .accessibility_label(copy.clone())
+                        .tooltip(copy)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                            window
+                                .push_notification(Notification::success(t!("catalog.copied")), cx);
+                        }),
+                ),
             )
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .into_any_element()

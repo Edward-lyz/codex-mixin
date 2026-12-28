@@ -1112,7 +1112,7 @@ impl ConnectionView {
             .child(setting_row(
                 t!("connection.name"),
                 None,
-                Input::new(&self.inputs.name),
+                div().w_64().child(Input::new(&self.inputs.name).small()),
                 cx,
             ))
             .child(row_divider(cx))

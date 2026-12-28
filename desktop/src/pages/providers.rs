@@ -284,11 +284,8 @@ impl ProvidersPage {
     fn render_header(&self, provider: &Provider, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let (state_color, state) = readiness(provider, cx);
-        let state_label: SharedString = if provider.is_healthy() {
-            t!("providers.ready").into()
-        } else {
-            state
-        };
+        let show_status = !provider.is_healthy();
+        let show_subtitle = self.tab == 1;
         h_flex()
             .px_6()
             .pt_2()
@@ -310,41 +307,65 @@ impl ProvidersPage {
                                     .child(provider.display_name.clone()),
                             )
                             .when(provider.is_official(), |title| {
-                                title.child(pill(t!("providers.official"), colors.muted_foreground))
+                                title.when(
+                                    provider
+                                        .plan
+                                        .as_deref()
+                                        .is_none_or(|plan| plan.trim().is_empty()),
+                                    |title| {
+                                        title.child(pill(
+                                            t!("providers.official"),
+                                            colors.muted_foreground,
+                                        ))
+                                    },
+                                )
                             })
+                            .when_some(
+                                provider
+                                    .plan
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|plan| !plan.is_empty())
+                                    .map(str::to_owned),
+                                |title, plan| title.child(pill(plan, colors.muted_foreground)),
+                            )
                             .when(provider.codex_primary_account, |title| {
                                 title.child(pill(t!("providers.codex_primary"), colors.primary))
                             })
                             .when(provider.plugin_managed, |title| {
                                 title.child(pill(t!("providers.plugin_managed"), colors.primary))
                             })
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(status_dot(state_color))
-                                    .child(state_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .truncate()
-                            .child(if provider.plugin_managed {
-                                provider
-                                    .native_plugin_id
-                                    .clone()
-                                    .unwrap_or_else(|| provider.id.clone())
-                            } else {
-                                provider
-                                    .base_url
-                                    .clone()
-                                    .unwrap_or_else(|| provider.id.clone())
+                            .when(show_status, |title| {
+                                title.child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(status_dot(state_color))
+                                        .child(state),
+                                )
                             }),
-                    ),
+                    )
+                    .when(show_subtitle, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .truncate()
+                                .child(if provider.plugin_managed {
+                                    provider
+                                        .native_plugin_id
+                                        .clone()
+                                        .unwrap_or_else(|| provider.id.clone())
+                                } else {
+                                    provider
+                                        .base_url
+                                        .clone()
+                                        .unwrap_or_else(|| provider.id.clone())
+                                }),
+                        )
+                    }),
             )
             .child(div().flex_1())
             .when_some(provider.native_plugin_id.clone(), |header, plugin_id| {

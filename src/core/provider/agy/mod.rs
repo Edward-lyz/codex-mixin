@@ -194,6 +194,9 @@ pub(crate) async fn project_id(
             value.is_object(),
             "invalid AGY {operation} project response"
         );
+        if let Some(plan) = extract_plan_tier(&value) {
+            save_cached_plan(provider.definition().clone(), plan).await;
+        }
         project = std::iter::once(&value)
             .chain(
                 ["projects", "projectIds", "cloudaicompanionProjects"]
@@ -520,7 +523,150 @@ pub async fn fetch_agy_quota(provider: &ProviderDefinition) -> anyhow::Result<Ve
         Some(serde_json::json!({})),
     )
     .await?;
+    if let Some(plan) = extract_plan_tier(&report) {
+        save_cached_plan(provider.clone(), plan).await;
+    }
     parse_quota(&report)
+}
+
+// 24-hour TTL for cached AGY plan tier so tier changes eventually refresh.
+const PLAN_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn short_sha256_hex(parts: &[&str]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        context.update(part.as_bytes());
+        context.update(&[0]);
+    }
+    context.finish().as_ref()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn plan_cache_path(provider_id: &str) -> std::path::PathBuf {
+    // Hash provider_id so cache file names cannot traverse outside the OAuth state dir.
+    let key = short_sha256_hex(&["agy-plan-id", provider_id]);
+    crate::platform::oauth::oauth_path(&format!("agy-plan-{key}"))
+}
+
+fn account_fingerprint(provider: &ProviderDefinition) -> Option<String> {
+    let token_path = if provider.is_legacy_oauth_instance() {
+        crate::platform::oauth::agy_auth_path()
+    } else {
+        provider.owned_oauth_path()
+    };
+    if let Some(path) = token_path
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(token) = doc.get("token")
+    {
+        let secret = token
+            .get("refresh_token")
+            .or_else(|| token.get("access_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(secret) = secret {
+            return Some(short_sha256_hex(&["agy-plan-account", secret]));
+        }
+    }
+    provider
+        .discovered_credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|fp| short_sha256_hex(&["agy-plan-discovered", fp]))
+}
+
+async fn save_cached_plan(provider: ProviderDefinition, plan: String) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if provider.validate().is_err() {
+            return;
+        }
+        let Some(fingerprint) = account_fingerprint(&provider) else {
+            return;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+            "plan": plan,
+            "fingerprint": fingerprint,
+            "updated_at_ms": now_ms,
+        })) {
+            let _ = crate::platform::oauth::save_oauth(&plan_cache_path(&provider.id), &bytes);
+        }
+    })
+    .await;
+}
+
+pub(crate) fn cached_plan(provider: &ProviderDefinition) -> Option<String> {
+    let current_fp = account_fingerprint(provider)?;
+    let bytes = std::fs::read(plan_cache_path(&provider.id)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let cached_fp = value.get("fingerprint").and_then(Value::as_str)?;
+    if cached_fp != current_fp {
+        return None;
+    }
+    let updated_at_ms = value.get("updated_at_ms").and_then(Value::as_i64)?;
+    let age_ms = chrono::Utc::now().timestamp_millis() - updated_at_ms;
+    if age_ms > PLAN_CACHE_TTL_MS {
+        return None;
+    }
+    value
+        .get("plan")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn extract_plan_tier(value: &Value) -> Option<String> {
+    for key in ["paidTier", "currentTier", "userTier"] {
+        let Some(tier) = value.get(key) else {
+            continue;
+        };
+        if let Some(plan) = normalize_agy_tier(tier) {
+            return Some(plan);
+        }
+    }
+    None
+}
+
+fn normalize_agy_tier(tier: &Value) -> Option<String> {
+    let id = tier
+        .as_str()
+        .or_else(|| tier.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = tier
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let combined = format!(
+        "{} {}",
+        id.unwrap_or_default().to_ascii_lowercase(),
+        name.unwrap_or_default().to_ascii_lowercase()
+    );
+    if combined.contains("ultra") {
+        return Some("Ultra".to_owned());
+    }
+    if combined.contains("pro") {
+        return Some("Pro".to_owned());
+    }
+    if combined.contains("enterprise") {
+        return Some("Enterprise".to_owned());
+    }
+    if combined.contains("team") {
+        return Some("Team".to_owned());
+    }
+    if combined.contains("standard") {
+        return Some("Standard".to_owned());
+    }
+    if combined.contains("free") {
+        return Some("Free".to_owned());
+    }
+    name.or(id).map(str::to_owned)
 }
 
 #[derive(Deserialize)]

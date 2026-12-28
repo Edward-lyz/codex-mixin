@@ -35,7 +35,7 @@ use super::{is_busy, placeholder, run_change, run_change_then};
 use crate::store::{Change, Store, query};
 use crate::theme;
 use crate::tr;
-use crate::widgets::{Segmented, help_tip, pill, row_divider, section, setting_row, status_dot};
+use crate::widgets::{Segmented, pill, row_divider, section, setting_row, status_dot};
 
 /// Virtual models created by fusion and schedule routes; they cannot be the
 /// target of another route.
@@ -1478,30 +1478,24 @@ impl RoutingPage {
                 "standard",
                 tr!("routing.effort_standard"),
                 false,
-                tr!("routing.effort_standard_tag_1"),
-                tr!("routing.effort_standard_tag_2"),
                 tr!("routing.effort_standard_detail"),
             ),
             (
                 "high",
                 tr!("routing.effort_high"),
                 true,
-                tr!("routing.effort_high_tag_1"),
-                tr!("routing.effort_high_tag_2"),
                 tr!("routing.effort_high_detail"),
             ),
             (
                 "max",
                 tr!("routing.effort_max"),
                 false,
-                tr!("routing.effort_max_tag_1"),
-                tr!("routing.effort_max_tag_2"),
                 tr!("routing.effort_max_detail"),
             ),
         ];
         let effort_cards: Vec<AnyElement> = tier_specs
             .into_iter()
-            .map(|(tier_id, title, recommended, tag_a, tag_b, detail)| {
+            .map(|(tier_id, title, recommended, detail)| {
                 let selected = effort == tier_id;
                 let pick_view = view.clone();
                 let key_view = view.clone();
@@ -1514,21 +1508,6 @@ impl RoutingPage {
                     .read(cx)
                     .clone();
                 let key_focus = focus.clone();
-                let chip = |text: SharedString| {
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_size(px(11.0))
-                        .font_medium()
-                        .bg(colors.muted)
-                        .text_color(if selected {
-                            colors.foreground
-                        } else {
-                            colors.muted_foreground
-                        })
-                        .child(text)
-                };
                 v_flex()
                     .id(ElementId::Name(format!("fusion-effort-{tier_id}").into()))
                     .track_focus(&focus)
@@ -1636,17 +1615,11 @@ impl RoutingPage {
                             }),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(chip(tag_a))
-                            .child(chip(tag_b)),
-                    )
-                    .child(
                         div()
                             .text_xs()
                             .line_height(relative(1.4))
                             .text_color(colors.muted_foreground)
+                            .line_clamp(2)
                             .child(detail),
                     )
                     .into_any_element()
@@ -2381,11 +2354,7 @@ impl RoutingPage {
                                     .text_sm()
                                     .font_semibold()
                                     .child(t!("routing.fusion_map_title")),
-                            )
-                            .child(pill(
-                                t!("routing.fusion_map_zero_llm"),
-                                colors.muted_foreground,
-                            )),
+                            ),
                     )
                     .child(
                         Segmented::new("fusion-preview-mode")
@@ -2424,25 +2393,30 @@ impl RoutingPage {
                             .child(stage),
                     ),
             )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .bg(colors.muted.opacity(0.2))
-                    .child(status_dot(caption_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .line_height(relative(1.4))
-                            .text_color(colors.muted_foreground)
-                            .child(caption_text),
-                    ),
+            .when(
+                !critique_enabled && preview != FusionPreview::Single,
+                |card| {
+                    card.child(
+                        h_flex()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(colors.border)
+                            .bg(colors.muted.opacity(0.2))
+                            .child(status_dot(caption_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(relative(1.4))
+                                    .text_color(colors.muted_foreground)
+                                    .child(caption_text),
+                            ),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -2467,7 +2441,7 @@ impl RoutingPage {
                         subtitle: SharedString,
                         help: SharedString,
                         control: AnyElement,
-                        cx: &App| {
+                        _cx: &App| {
             h_flex()
                 .gap_4()
                 .px_4()
@@ -2499,14 +2473,16 @@ impl RoutingPage {
                                 .min_w_0()
                                 .gap_0p5()
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .child(
-                                            div().text_sm().font_medium().truncate().child(title),
-                                        )
-                                        .child(help_tip(help_id, help, cx)),
+                                    div()
+                                        .id(help_id)
+                                        .text_sm()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(title)
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(help.clone())
+                                                .build(window, cx)
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2743,22 +2719,18 @@ impl RoutingPage {
                                             .min_w_0()
                                             .gap_0p5()
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_medium()
-                                                            .truncate()
-                                                            .child(t!("routing.critics")),
-                                                    )
-                                                    .child(help_tip(
-                                                        "fusion-role-critics",
-                                                        tr!("routing.critics_help"),
-                                                        cx,
-                                                    )),
+                                                div()
+                                                    .id("fusion-role-critics")
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(t!("routing.critics"))
+                                                    .tooltip(|window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            tr!("routing.critics_help"),
+                                                        )
+                                                        .build(window, cx)
+                                                    }),
                                             )
                                             .child(
                                                 div()
