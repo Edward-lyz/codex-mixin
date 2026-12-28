@@ -80,7 +80,7 @@ pub(super) struct MapperState {
     pub(super) chat_tools: HashMap<u64, StreamingTool>,
     pub(super) pending_web_searches: HashMap<String, PendingWebSearch>,
     pub(super) ignored_web_searches: HashSet<String>,
-    missing_id_web_searches: HashSet<String>,
+    ignored_idless_web_searches: usize,
     pub(super) ignored_web_search_result_indexes: HashSet<u64>,
     pub(super) web_search_result_indexes: HashSet<u64>,
     pub(super) usage: Usage,
@@ -127,7 +127,7 @@ impl MapperState {
             chat_tools: HashMap::new(),
             pending_web_searches: HashMap::new(),
             ignored_web_searches: HashSet::new(),
-            missing_id_web_searches: HashSet::new(),
+            ignored_idless_web_searches: 0,
             ignored_web_search_result_indexes: HashSet::new(),
             web_search_result_indexes: HashSet::new(),
             usage: Usage::default(),
@@ -518,6 +518,9 @@ impl MapperState {
             .tools
             .remove(&index)
             .ok_or_else(|| format!("tool call at index {index} was not started"))?;
+        if let ToolBlockKind::WebSearch = block.kind {
+            return self.finish_web_search_tool(block);
+        }
         let id = block
             .id
             .as_deref()
@@ -535,41 +538,6 @@ impl MapperState {
         } else {
             block.delta_input_json.trim().to_owned()
         };
-        if let ToolBlockKind::WebSearch = block.kind {
-            let Some(query) = web_search_query(&block.delta_input_json)
-                .or_else(|| web_search_query(&block.start_input_json))
-            else {
-                if !self.ignored_web_searches.insert(id.clone()) {
-                    return Err(format!("duplicate web_search tool_use id: {id}"));
-                }
-                return Ok(Vec::new());
-            };
-            let output_index = self.output.len();
-            if self
-                .pending_web_searches
-                .insert(
-                    id.clone(),
-                    PendingWebSearch {
-                        output_index,
-                        query,
-                    },
-                )
-                .is_some()
-            {
-                return Err(format!("duplicate web_search tool_use id: {id}"));
-            }
-            let item = json!({
-                "type":"web_search_call",
-                "id":id,
-                "status":"in_progress"
-            });
-            self.output.push(item.clone());
-            return Ok(vec![encode_event(
-                "response.output_item.added",
-                &json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
-            )
-            .unwrap()]);
-        }
         if arguments.is_empty() {
             arguments = "{}".to_owned();
         }
@@ -694,23 +662,16 @@ impl MapperState {
         start_input_json: String,
     ) -> Result<Vec<Bytes>, String> {
         // Baidu OneAPI's Kimi web_search converter omits `id` on aborted empty
-        // searches (empty partial_json followed by an empty, id-less result block)
-        // and sometimes on real ones. Track missing-id blocks with a unique
-        // placeholder so input_json_delta still lands in `self.tools`; empty
-        // queries are dropped in `finish_tool` like other empty web searches.
-        let id = match id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => id.to_owned(),
-            None => {
-                let placeholder = format!("srvtoolu_missing_{index}");
-                tracing::warn!(
-                    index,
-                    placeholder = %placeholder,
-                    "Anthropic web_search server_tool_use omitted id; using placeholder id"
-                );
-                self.missing_id_web_searches.insert(placeholder.clone());
-                placeholder
-            }
-        };
+        // searches (empty partial_json followed by an empty, id-less result block).
+        // Keep the block in `self.tools` so input_json_delta accumulates, and let
+        // finish_tool inspect the query. Non-empty upstream ids are kept verbatim.
+        let id = id.filter(|id| !id.trim().is_empty());
+        if id.is_none() {
+            tracing::warn!(
+                index,
+                "Anthropic web_search server_tool_use omitted id; deferring to query inspection"
+            );
+        }
         if name.as_deref() != Some("web_search") {
             return Err(format!(
                 "unsupported Anthropic server tool: {}",
@@ -723,7 +684,7 @@ impl MapperState {
         self.tools.insert(
             index,
             ToolBlock {
-                id: Some(id),
+                id,
                 name,
                 start_input_json,
                 delta_input_json: String::new(),
@@ -731,6 +692,58 @@ impl MapperState {
             },
         );
         Ok(Vec::new())
+    }
+
+    fn finish_web_search_tool(&mut self, block: ToolBlock) -> Result<Vec<Bytes>, String> {
+        let query = web_search_query(&block.delta_input_json)
+            .or_else(|| web_search_query(&block.start_input_json));
+        let id = block.id.filter(|id| !id.trim().is_empty());
+        let id = match id {
+            Some(id) => id,
+            None if query.is_none() => {
+                // Id-less empty search: skip it without touching upstream-id-keyed
+                // maps, and count it so only an exact empty result block lacking
+                // tool_use_id can retire it later.
+                self.ignored_idless_web_searches += 1;
+                return Ok(Vec::new());
+            }
+            None => {
+                // Non-empty query without an upstream id gets a unique per-call id
+                // that cannot collide with upstream ids or repeat across turns.
+                format!("srvtoolu_{}", Uuid::new_v4().simple())
+            }
+        };
+        let Some(query) = query else {
+            if !self.ignored_web_searches.insert(id.clone()) {
+                return Err(format!("duplicate web_search tool_use id: {id}"));
+            }
+            return Ok(Vec::new());
+        };
+        let output_index = self.output.len();
+        if self
+            .pending_web_searches
+            .insert(
+                id.clone(),
+                PendingWebSearch {
+                    output_index,
+                    query,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate web_search tool_use id: {id}"));
+        }
+        let item = json!({
+            "type":"web_search_call",
+            "id":id,
+            "status":"in_progress"
+        });
+        self.output.push(item.clone());
+        Ok(vec![encode_event(
+            "response.output_item.added",
+            &json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
+        )
+        .unwrap()])
     }
 
     pub(super) fn finish_web_search_result(
@@ -741,8 +754,33 @@ impl MapperState {
         if !self.web_search_result_indexes.insert(index) {
             return Err(format!("duplicate web_search result index: {index}"));
         }
+        let is_exact_empty_result = content_block
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
         let tool_use_id = match content_block.get("tool_use_id").and_then(Value::as_str) {
             Some(tool_use_id) => tool_use_id.to_owned(),
+            None if is_exact_empty_result && self.ignored_idless_web_searches > 0 => {
+                // Exact empty-result evidence retires a skipped id-less empty search
+                // rather than mis-completing a real pending search that is still
+                // waiting for its own result.
+                self.ignored_idless_web_searches -= 1;
+                self.ignored_web_search_result_indexes.insert(index);
+                tracing::warn!(
+                    index,
+                    "ignoring exact empty result block of skipped id-less web search"
+                );
+                return Ok(Vec::new());
+            }
+            None if self.ignored_idless_web_searches > 0 => {
+                // Non-empty, error, or malformed results are not evidence of an
+                // empty search; with skipped id-less searches still outstanding,
+                // ownership is ambiguous so fail explicitly instead of dropping.
+                return Err(format!(
+                    "web_search result at index {index} without tool_use_id is not an empty result with {} skipped id-less web search(es) pending",
+                    self.ignored_idless_web_searches
+                ));
+            }
             None if self.pending_web_searches.len() == 1 => {
                 let tool_use_id = self
                     .pending_web_searches
@@ -758,23 +796,6 @@ impl MapperState {
                 tool_use_id
             }
             None => {
-                // The result block of a skipped id-less empty search has no
-                // `tool_use_id` either; consume one ignored missing-id search.
-                let ignored_id = self
-                    .missing_id_web_searches
-                    .iter()
-                    .find(|candidate| self.ignored_web_searches.contains(*candidate))
-                    .cloned();
-                if let Some(ignored_id) = ignored_id {
-                    self.ignored_web_searches.remove(&ignored_id);
-                    self.missing_id_web_searches.remove(&ignored_id);
-                    self.ignored_web_search_result_indexes.insert(index);
-                    tracing::warn!(
-                        index,
-                        "ignoring tool_use_id-less result of skipped id-less web search"
-                    );
-                    return Ok(Vec::new());
-                }
                 return Err(format!(
                     "web_search result at index {index} missing tool_use_id with {} pending searches",
                     self.pending_web_searches.len()
@@ -782,7 +803,6 @@ impl MapperState {
             }
         };
         if self.ignored_web_searches.remove(&tool_use_id) {
-            self.missing_id_web_searches.remove(&tool_use_id);
             self.ignored_web_search_result_indexes.insert(index);
             return Ok(Vec::new());
         }
@@ -792,7 +812,6 @@ impl MapperState {
             .ok_or_else(|| {
                 format!("web_search result references unknown tool_use_id: {tool_use_id}")
             })?;
-        self.missing_id_web_searches.remove(&tool_use_id);
         let content = content_block
             .get("content")
             .filter(|content| content.is_array() || content.is_object())
