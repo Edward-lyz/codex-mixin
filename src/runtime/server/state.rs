@@ -37,6 +37,30 @@ pub struct AppState {
     pub(crate) catalog: Arc<CatalogService>,
 }
 
+// Only handlers on the paired surface use this extractor. Install a typed
+// grant on a request-local executor so fallbacks and Fusion inherit it, with
+// no client-supplied policy headers or changes to another request's state.
+impl axum::extract::FromRequestParts<AppState> for AppState {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let mut current = state.clone();
+        if let Some(access) = parts
+            .extensions
+            .get::<Arc<crate::config::devices::Access>>()
+        {
+            Arc::make_mut(&mut current.cache_shapes).grant_id = Some(access.id.clone());
+            let gateway = Arc::make_mut(&mut current.gateway);
+            gateway.access = Some(Arc::clone(access));
+            gateway.cache_shapes = Arc::clone(&current.cache_shapes);
+        }
+        Ok(current)
+    }
+}
+
 impl AppState {
     /// Explicit formal-gateway startup hook: staging and one-shot CLI states
     /// never enable activation-scoped plugin reporting.

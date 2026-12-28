@@ -2643,6 +2643,7 @@ impl Render for TurnRow {
 impl Render for UsagePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view;
+        let mut limited = false;
         let gateways = Store::global(cx)
             .read(cx)
             .providers
@@ -2650,7 +2651,15 @@ impl Render for UsagePage {
             .iter()
             .flat_map(|list| &list.providers)
             .filter(|p| p.enabled && p.preset_id.as_deref() == Some("remote-mixin"))
-            .map(|p| (p.id.clone(), tr!("usage.cloud", name = &p.display_name)))
+            .map(|p| {
+                let label = if p.remote_limited {
+                    limited |= self.remote.as_ref() == Some(&p.id);
+                    tr!("usage.grant", name = &p.display_name)
+                } else {
+                    tr!("usage.cloud", name = &p.display_name)
+                };
+                (p.id.clone(), label)
+            })
             .collect::<Vec<_>>();
         let owner = cx.entity().downgrade();
         let body = match view {
@@ -2787,7 +2796,9 @@ impl Render for UsagePage {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(cx.theme().colors.muted_foreground)
-                                    .child(if self.remote.is_some() {
+                                    .child(if limited {
+                                        tr!("usage.grant_detail")
+                                    } else if self.remote.is_some() {
                                         tr!("usage.cloud_detail")
                                     } else {
                                         tr!("usage.local_detail")

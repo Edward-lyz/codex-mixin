@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use wait_timeout::ChildExt;
 
+#[path = "gateway_startup/access_limits.rs"]
+mod access_limits;
 mod common;
 #[path = "gateway_startup/diagnostics.rs"]
 mod diagnostics;

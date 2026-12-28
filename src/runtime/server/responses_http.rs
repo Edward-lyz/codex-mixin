@@ -2,7 +2,7 @@ use super::auth::check_gateway_auth;
 use super::*;
 
 pub(super) async fn responses(
-    State(state): State<AppState>,
+    state: AppState,
     request: axum::extract::Request,
 ) -> Result<Response, GatewayError> {
     let (parts, body) = request.into_parts();
@@ -52,7 +52,9 @@ pub(super) async fn responses(
     // Custom routes and response hooks consume a canonical stream internally.
     // Collect for JSON clients with the same total deadline as Chat/Messages.
     if (body["stream"] == false || body["stream"].is_null())
-        && (route.native_responses().is_none() || state.gateway.plugins.has_gateway_hooks())
+        && (route.native_responses().is_none()
+            || state.gateway.plugins.has_gateway_hooks()
+            || state.gateway.access.is_some())
     {
         body["stream"] = Value::Bool(true);
         let state = state.with_downstream(ClientProtocol::Responses, false);

@@ -3,7 +3,7 @@ use super::*;
 use crate::protocol::chat_compat;
 
 pub(super) async fn chat(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, GatewayError> {

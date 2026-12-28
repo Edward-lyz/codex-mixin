@@ -2,7 +2,8 @@ use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
 use crate::config::devices;
-pub use crate::config::devices::{list, revoke};
+pub use crate::config::devices::{keys, list, revoke, revoke_key};
+use crate::gateway_access::{AccessLimits, BudgetSource};
 use crate::provider::{ModelSelectionMode, ProviderPreset, remote};
 
 /// Bound terminal and shell input while allowing reverse-proxy path prefixes.
@@ -146,7 +147,128 @@ pub async fn usage_series(
     Ok(bytes::Bytes::from(serde_json::to_vec(&rows)?))
 }
 
-pub fn invite(url: &str, name: &str) -> anyhow::Result<Value> {
+/// Resolve provider shares once when signing. A pinned vendor window may
+/// renew only from a fresh vendor measurement, never by resetting on error.
+pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Result<Value> {
+    if let Some(limit) = limits.max_concurrent {
+        ensure!(
+            limit > 0 && (limit as usize) <= tokio::sync::Semaphore::MAX_PERMITS,
+            "invalid maximum concurrency"
+        );
+    }
+    let mut meters = Vec::new();
+    if limits.models.is_some() || !limits.budgets.is_empty() {
+        // A global custom budget is independent of the provider catalog,
+        // including during the first run before any provider is configured.
+        let catalog = if limits.models.is_some()
+            || limits.budgets.iter().any(|rule| rule.provider_id.is_some())
+        {
+            super::gateway_models().await?
+        } else {
+            Vec::new()
+        };
+        let public = catalog
+            .iter()
+            .filter(|entry| {
+                entry.origin.as_ref().is_some_and(|origin| {
+                    entry.model.owned_by.as_ref() == Some(&origin.provider_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        if let Some(selected) = &limits.models {
+            ensure!(
+                !selected.is_empty(),
+                "select at least one model or omit the model filter"
+            );
+            for model in selected {
+                ensure!(
+                    public.iter().any(|entry| entry.model.id == *model),
+                    "model is not published: {model}"
+                );
+            }
+            if selected
+                .iter()
+                .any(|model| model.starts_with(crate::config::FUSION_MODEL_PREFIX))
+            {
+                validate_route_members(selected)?;
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for rule in &limits.budgets {
+            ensure!(
+                seen.insert(rule.provider_id.as_deref()),
+                "duplicate budget for the same provider"
+            );
+            let rows = if let Some(id) = rule.provider_id.as_deref() {
+                ensure!(
+                    public
+                        .iter()
+                        .any(|entry| entry.model.owned_by.as_deref() == Some(id)
+                            && entry
+                                .origin
+                                .as_ref()
+                                .is_some_and(|o| o.route_kind.is_none())
+                            && limits.allows(&entry.model.id)),
+                    "provider has no permitted model: {id}"
+                );
+                if rule.source == BudgetSource::Custom {
+                    Vec::new()
+                } else {
+                    super::quota::rows(Some(id)).await?
+                }
+            } else {
+                Vec::new()
+            };
+            meters.push(devices::Meter::open(
+                rule,
+                &rows,
+                chrono::Utc::now().timestamp(),
+            )?);
+        }
+    }
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || devices::issue(&name, limits, meters, direct)).await?
+}
+
+fn validate_route_members(selected: &std::collections::BTreeSet<String>) -> anyhow::Result<()> {
+    let snapshot = crate::config::load_stored_config_read_only()?;
+    let config = crate::config::GatewayConfig::from_config_snapshot(snapshot)?;
+    for route in selected
+        .iter()
+        .filter(|id| id.starts_with(crate::config::FUSION_MODEL_PREFIX))
+    {
+        let members = if let Some(profile) = config.route_fusion_profile(route) {
+            profile
+                .referenced_models()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            config
+                .route_primary_member_models(route)
+                .context("unknown model route")?
+        };
+        for member in members {
+            let slug = match member.strip_prefix(crate::config::OFFICIAL_MODEL_PREFIX) {
+                Some(model) => crate::provider::catalog_model_slug(
+                    model,
+                    &config
+                        .default_openai_provider()
+                        .context("missing default account")?
+                        .id,
+                ),
+                None => member,
+            };
+            ensure!(
+                selected.contains(&slug),
+                "route {route} also requires selecting {slug}"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn invite(url: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
     let root = remote::public_root(url.trim())?;
     let scheme = if root.scheme() == "http" {
         "mixin+http"
@@ -159,11 +281,16 @@ pub fn invite(url: &str, name: &str) -> anyhow::Result<Value> {
         prefix.len() + remote::TICKET_LENGTH <= MAX_LINK_BYTES,
         "Mixin invitation is too long"
     );
-    let (id, ticket, expires_at) = devices::invite(name)?;
-    Ok(json!({
-        "id": id, "name": name.trim(), "expires_at": expires_at,
-        "link": format!("{prefix}{ticket}"),
-    }))
+    let mut result = issue(name, limits, false).await?;
+    let ticket = result
+        .as_object_mut()
+        .and_then(|obj| obj.remove("ticket"))
+        .context("missing invitation")?;
+    result["link"] = json!(format!(
+        "{prefix}{}",
+        ticket.as_str().context("invalid invitation")?
+    ));
+    Ok(result)
 }
 
 /// Compare the live publication with the client's last synchronized selection.
@@ -193,7 +320,7 @@ pub async fn status(id: &str) -> anyhow::Result<Value> {
     }).collect::<Vec<_>>();
     Ok(json!({
         "id": id, "display_name": provider.display_name, "mixin_version": directory.mixin_version,
-        "providers": directory.providers, "models": models, "quotas": quotas,
+        "providers": directory.providers, "models": models, "quotas": quotas, "limits": directory.limits,
     }))
 }
 

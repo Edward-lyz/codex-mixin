@@ -773,6 +773,12 @@ usage.this_computer:
 usage.cloud:
   en: "Gateway total · %{name}"
   zh-CN: "云端总量 · %{name}"
+usage.grant:
+  en: "This grant · %{name}"
+  zh-CN: "本授权用量 · %{name}"
+usage.grant_detail:
+  en: "Only requests made with this grant are included"
+  zh-CN: "仅统计使用本授权发出的请求"
 usage.cloud_detail:
   en: "All devices, grouped by the provider and model that served the request"
   zh-CN: "所有设备的用量，按实际处理请求的服务商和模型统计"

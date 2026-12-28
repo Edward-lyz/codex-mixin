@@ -694,11 +694,19 @@ async fn routes() -> Result<Json<Value>, ApiError> {
 }
 
 async fn keys() -> Result<Json<Value>, ApiError> {
-    let (mut keys, devices) = tokio::try_join!(
+    let (keys, devices, models) = tokio::join!(
         run_json(&["config", "keys", "list", "--json"]),
-        run_json(&["remote", "devices", "--json"])
-    )?;
+        run_json(&["remote", "devices", "--json"]),
+        run_json(&["models", "--json"])
+    );
+    let mut keys = keys?;
+    let devices = devices?;
     keys["devices"] = devices["devices"].clone();
+    // Revocation must remain available even when discovery needs repair.
+    match models {
+        Ok(models) => keys["models"] = models,
+        Err(_) => keys["models_unavailable"] = json!(true),
+    }
     Ok(Json(keys))
 }
 
@@ -1321,7 +1329,10 @@ async fn action(
     } else {
         Value::Null
     };
-    if matches!(action, PanelAction::RemoteInvite { .. }) {
+    if matches!(
+        action,
+        PanelAction::RemoteInvite { .. } | PanelAction::KeyCreate { .. }
+    ) {
         stdout.clear();
     }
     Ok(Json(
@@ -1342,9 +1353,12 @@ async fn action_stream(
     State(state): State<Shared>,
     Json(action): Json<PanelAction>,
 ) -> Result<Response, ApiError> {
-    if matches!(action, PanelAction::RemoteInvite { .. }) {
+    if matches!(
+        action,
+        PanelAction::RemoteInvite { .. } | PanelAction::KeyCreate { .. }
+    ) {
         return Err(ApiError::invalid(
-            "pairing links cannot be streamed to the operation log".to_owned(),
+            "pairing links and keys cannot be streamed to the operation log".to_owned(),
         ));
     }
     let invocations = action.invocations().map_err(ApiError::invalid)?;

@@ -148,7 +148,7 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
     let root = tempfile::tempdir().unwrap();
     let panel = Panel::start(root.path()).await;
     let invite = json!({"action":"remote_invite","params":{
-        "name":"test laptop","url":"https://example.invalid/team"
+        "name":"test laptop","url":"https://example.invalid/team","limits":{"max_concurrent":2}
     }});
     let stream = panel.stream_action(invite.clone()).await;
     assert_eq!(stream.status(), reqwest::StatusCode::BAD_REQUEST);
@@ -186,6 +186,7 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
     let listed: Value = serde_json::from_str(&listed).unwrap();
     assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
     assert_eq!(listed["devices"][0]["status"], "pending");
+    assert_eq!(listed["devices"][0]["limits"]["max_concurrent"], 2);
     assert!(listed["devices"][0].get("digest").is_none());
     let revoke = json!({"action":"remote_revoke","params":{"id":issued["json"]["id"]}});
     panel
@@ -199,6 +200,38 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
     let remaining: Value = devices().await.unwrap().json().await.unwrap();
     assert_eq!(remaining["devices"], json!([]));
     assert!(!panel.log.lock().unwrap().contains(link));
+    let create = json!({"action":"key_create","params":{"name":"shared","limits":{
+        "max_concurrent":1,"budgets":[{"source":"custom","total":100,"percent":20}]
+    }}});
+    assert_eq!(
+        panel.stream_action(create.clone()).await.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    let result: Value = panel
+        .post("/api/actions")
+        .json(&create)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["stdout"], "");
+    let secret = result["json"]["key"].as_str().unwrap();
+    let current: Value = devices().await.unwrap().json().await.unwrap();
+    assert_eq!(current["keys"][0]["meters"][0]["limit"], 20);
+    assert!(!current.to_string().contains(secret));
+    assert!(!panel.log.lock().unwrap().contains(secret));
+    panel
+        .post("/api/actions")
+        .json(&json!({"action":"key_revoke","params":{"id":result["json"]["id"]}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 #[tokio::test]

@@ -49,6 +49,46 @@ ssh user@your-vps 'codex-mixin remote invite --name laptop --url https://ai.exam
 
 网关根地址支持 HTTPS。HTTP 仅接受回环 IP，供 SSH 隧道或本机使用。对应的短链以 `mixin://` 或 `mixin+http://` 开头。短链只用于配对，推理使用独立的设备密钥。
 
+### 给一台电脑或一把密钥分配额度
+
+在服务端 Web 面板打开 **访问密钥**。在 **远程 Mixin** 或 **生成访问密钥** 下展开 **访问限制**，可以同时设置以下三项。留空会保留原来的完整访问权限。先用 `codex-mixin interface --json` 确认签发端和运行中的网关均支持 `capabilities.remote_access_limits`。
+
+| 设置 | 生效方式 |
+|---|---|
+| 最大并发请求数 | 同一个网关进程按授权分别计数，流式请求到结束或断开才释放名额。目录和额度查询不占名额 |
+| 可见模型 | 选择全部会跟随网关新发布的模型。指定模型时使用服务端的完整模型 ID。虚拟路由须同时授权路由和全部成员，直接请求也不能转到未授权的备用模型 |
+| 添加预算 | 每个服务商可配置一个份额，同一服务商的模型共享。还可设置所有服务商合计的上限。两个限制同时生效，未列出的服务商只受总上限和模型范围约束 |
+
+**例如**，将 `work` 的份额设为 20%，`private` 的份额设为 5%。当 `work` 的官方窗口总量为 500 次请求时，这台电脑最多可用 100 次。如果官方只提供账号余额或余量百分比，则用自定总量。以下命令在 VPS 上运行，模型 ID 和服务商 ID 请替换为 `models --json` 与 `providers list --json` 中的实际值。
+
+```sh
+codex-mixin remote invite --name laptop --url https://ai.example.com \
+  --max-concurrent 2 --model code-work --model chat-private \
+  --limits-json '{"budgets":[
+    {"provider_id":"work","percent":20,"source":"auto","total":500,"unit":"requests","period":"day"},
+    {"provider_id":"private","percent":5,"source":"custom","total":1000000,"unit":"tokens","period":"month"}
+  ]}'
+```
+
+不使用 Mixin 客户端的应用可以直接使用受限密钥。下例允许一个并发请求，每天最多 50 次上游执行，所有服务商合计。只在可信终端查看一次性显示的密钥。外部应用以 `https://ai.example.com/mixin/v1` 为 API 根地址，使用 Bearer 或 `x-api-key` 认证。对外只发布 `/mixin/`，或者使用 `serve --remote-only`。普通网关仍保留本机和局域网的免密路径。
+
+```sh
+codex-mixin config keys create --name notebook --max-concurrent 1 \
+  --limits-json '{"budgets":[{"source":"custom","total":50,"unit":"requests","period":"day","percent":100}]}'
+codex-mixin config keys list --json
+codex-mixin config keys revoke KEY_ID
+```
+
+**额度来源和周期**
+
+- `auto` 在签发时优先使用可计量的官方窗口。例如服务商额度接口提供 `{"unit":"requests","limit":500,"used":100,"reset_at":"2030-01-01T00:00:00Z"}`。需要唯一的请求数或 Token 总量、明确单位和未来的重置时间。无法归因的余额、账号百分比和多重窗口使用填写的自定预算。缺少可用的总量时签发失败。
+- `official` 仅使用官方窗口。已采用官方额度的授权到期后须取得同单位的新窗口才能继续，查询失败时不会再发一份自定额度。其他服务商的有效预算仍可用。
+- `custom` 使用自定的 `total`，单位为 `requests` 或 `tokens`，每天或每月 UTC 零点重置。省略 `provider_id` 表示设置总上限。比例为 1 至 100 的整数，按总量向下取整。每份授权独立设上限，多个上限可以重叠，不会预留或保证上游余额。
+
+请求数按实际发往模型的执行尝试计，重试、故障转移和多模型协作可能占多次。Token 先按估算输入和输出上限预占，余额不足会收紧输出上限。完成后按上游报告的输入、缓存读写和输出结算。估算可能与上游不同，若本次结算超过上限，会按实际用量记录并阻止后续请求。中断、缺少完整用量回执时保留预占。原生压缩不支持输出上限，Token 受限时拒绝该调用。
+
+未授权模型返回 HTTP 403。超出并发或预算返回 HTTP 429，错误码分别为 `concurrency_limit` 和 `budget_exhausted`。管理页的授权列表显示实际采用的来源、已用、上限和重置时间。若需更换权限，吊销旧授权并重新签发。
+
 ## 3. 选模型、用路由、查额度
 
 假设服务端在 `work` 服务商上发布了 `code`，并配置了 `auto/backup`，本机给网关取的 ID 为 `vps`。
@@ -70,7 +110,7 @@ ssh user@your-vps 'codex-mixin remote invite --name laptop --url https://ai.exam
 
 ## 4. 分开看本机和云端用量
 
-在桌面应用或 Web 面板的用量页切换来源。**本机用量**包括从这台电脑发出的请求，可查看单次请求和会话。**云端总量**按服务商、模型和日期汇总当前发布的模型，包含所有设备和 VPS 本机对它们的调用。两者有重叠，不能直接相加。云端视图不提供其他设备的会话、请求内容、逐次明细或错误文本。
+在桌面应用或 Web 面板的用量页切换来源。**本机用量**包括从这台电脑发出的请求，可查看单次请求和会话。完整授权的 **云端总量** 汇总当前发布模型在所有设备和 VPS 本机上的调用。受限授权显示 **本授权用量**，只统计服务端保留的该授权记录。预算计数独立保存，不因清理历史明细而恢复。两种来源有重叠，不能直接相加。云端视图不提供其他设备的会话、请求内容、逐次明细或错误文本。
 
 在客户端运行以下命令。第一条只查本机经过 `vps` 的调用，随后三条直接查询 VPS，分别查看 7 天合计、每日用量和最近 24 小时各服务商的分时用量。即使本机网关暂时停用，也可使用已配对的服务商查云端总量。
 
@@ -92,6 +132,6 @@ codex-mixin remote devices --json
 codex-mixin remote revoke DEVICE_ID
 ```
 
-在 VPS 用列表里的 `id` 替换 `DEVICE_ID`，可取消待配对链接或吊销已连接设备。新请求会立即被拒绝，其他设备继续使用。每个已配对设备都可以调用该网关发布的模型、读取服务商额度和已发布模型的汇总用量。管理面板和供应商凭据独立保管。
+在 VPS 用列表里的 `id` 替换 `DEVICE_ID`，可取消待配对链接或吊销已连接设备。新请求会立即被拒绝，其他设备继续使用。列表中的 `limits` 为签发策略，`meters` 为每项预算的有效额度和本期消耗。管理面板和供应商凭据独立保管。
 
 配对失败时，先检查隧道或 HTTPS 路径，再确认短链是否已使用或过期。若命令报告已保存但模型刷新失败，恢复连接后用 `providers discover` 重试。设备已吊销时，在客户端移除原远程服务商，然后使用新链接配对。

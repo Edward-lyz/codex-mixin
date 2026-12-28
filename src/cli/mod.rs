@@ -894,7 +894,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             ) => settings::location::relocate(path, dry_run, json).await,
             (Some(ConfigCommand::Apply), None) => config_apply::run().await,
             (Some(ConfigCommand::Cors { command }), None) => cors::run(command),
-            (Some(ConfigCommand::Keys { command }), None) => keys::run(command),
+            (Some(ConfigCommand::Keys { command }), None) => keys::run(command).await,
             (Some(ConfigCommand::Export { path }), None) => export_config(&path),
             (Some(ConfigCommand::Import { path }), None) => import_config(&path),
             (None, Some(path)) => export_config(&path),

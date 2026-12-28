@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Extension, Request};
-use axum::middleware::{Next, from_fn};
+use axum::middleware::{Next, from_fn_with_state};
 use futures_util::future::BoxFuture;
 use tokio::sync::OnceCell;
 
@@ -32,7 +32,7 @@ struct RemoteState {
     started: Instant,
 }
 
-pub(super) fn routes(read: QuotaReader) -> Router<AppState> {
+pub(super) fn routes(read: QuotaReader, state: &AppState) -> Router<AppState> {
     let devices = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/usage", get(super::routes::token_usage))
@@ -43,7 +43,10 @@ pub(super) fn routes(read: QuotaReader) -> Router<AppState> {
         .route("/v1/responses/compact", post(super::compact::compact))
         .route("/v1/messages", post(super::messages_http::messages))
         .route("/v1/chat/completions", post(super::chat_http::chat))
-        .route_layer(from_fn(authorize))
+        .route_layer(from_fn_with_state(
+            (state.clone(), RemoteApi::Exclusive(read)),
+            authorize,
+        ))
         .layer(Extension(Arc::new(RemoteState {
             read,
             snapshot: Mutex::default(),
@@ -69,17 +72,84 @@ async fn pair(headers: HeaderMap) -> Result<impl IntoResponse, GatewayError> {
     ))
 }
 
-async fn authorize(mut request: Request, next: Next) -> Result<Response, GatewayError> {
+pub(super) async fn authorize(
+    State((state, api)): State<(AppState, RemoteApi)>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, GatewayError> {
+    let paired = matches!(api, RemoteApi::Exclusive(_));
+    if !paired {
+        // Regular credentials keep the existing gateway authentication and
+        // routes. A limited key must not use local trust to reach another API.
+        if !bearer_token(request.headers())
+            .is_some_and(|key| key.starts_with(crate::gateway_access::SCOPED_KEY_PREFIX))
+        {
+            return Ok(next.run(request).await);
+        }
+        let path = request.uri().path();
+        let permitted = match *request.method() {
+            axum::http::Method::GET => {
+                matches!(path, "/v1" | "/v1/models") || path.starts_with("/v1/models/")
+            }
+            axum::http::Method::POST => matches!(
+                path,
+                "/v1/responses" | "/v1/responses/compact" | "/v1/messages" | "/v1/chat/completions"
+            ),
+            _ => false,
+        };
+        if !permitted {
+            return Err(GatewayError::Forbidden(
+                "unsupported operation for a limited access key".into(),
+            ));
+        }
+    }
     let key = bearer_token(request.headers())
         .filter(|key| {
             key.starts_with("sk-") && key.len() <= crate::provider::remote::MAX_DEVICE_KEY_BYTES
         })
         .ok_or(GatewayError::Unauthorized)?
         .to_owned();
-    let device = tokio::task::spawn_blocking(move || devices::authenticate(&key))
+    let mut access = tokio::task::spawn_blocking(move || devices::authenticate(&key))
         .await
         .map_err(anyhow::Error::from)??
         .ok_or(GatewayError::Unauthorized)?;
+    let permit = if request.method() == axum::http::Method::POST
+        && let Some(max) = access.limits.max_concurrent
+    {
+        let Some(permit) = state.activity.try_device(&access.id, max) else {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{
+                    "code":"concurrency_limit","message":"concurrent request limit reached"
+                }})),
+            )
+                .into_response());
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    if (request.method() == axum::http::Method::POST || request.uri().path().ends_with("/quotas"))
+        && access
+            .meters
+            .iter()
+            .any(|m| m.reset_at <= chrono::Utc::now().timestamp())
+        && let RemoteApi::Shared(read) | RemoteApi::Exclusive(read) = api
+    {
+        match read(state.config.clone()).await {
+            Ok(rows) => {
+                let id = access.id.clone();
+                access = tokio::task::spawn_blocking(move || devices::refresh_official(&id, &rows))
+                    .await
+                    .map_err(anyhow::Error::from)??;
+            }
+            Err(_) => tracing::warn!("official Mixin quota window could not be renewed"),
+        }
+    }
+    let device = access.id.clone();
+    if !access.limits.unrestricted() {
+        request.extensions_mut().insert(Arc::new(access));
+    }
     // Never pass the device credential, local-trust markers, vendor overrides
     // or workspace paths through to the native inference handlers.
     let headers = request.headers_mut();
@@ -123,18 +193,56 @@ async fn authorize(mut request: Request, next: Next) -> Result<Response, Gateway
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
+    if let Some(permit) = permit {
+        // The handler returns before the first SSE delta. Own the permit in
+        // the body until completion or disconnect, including an unpolled body.
+        let (parts, body) = response.into_parts();
+        let stream = async_stream::stream! {
+            let _permit = permit;
+            let mut stream = body.into_data_stream();
+            while let Some(item) = stream.next().await {
+                yield item;
+            }
+        };
+        return Ok(Response::from_parts(parts, Body::from_stream(stream)));
+    }
     Ok(response)
 }
 
 // Use the same publication rule for discovery and admission. Local convenience
 // aliases (notably automatic review) can otherwise select a hidden account.
-fn published(state: &AppState, model: &str) -> bool {
+pub(super) fn published(state: &AppState, model: &str) -> bool {
+    let limits = state.gateway.access.as_ref().map(|a| &a.limits);
+    if limits.is_some_and(|policy| !policy.allows(model)) {
+        return false;
+    }
     let Some(id) = model.strip_prefix(crate::config::FUSION_MODEL_PREFIX) else {
         return state.providers.resolve(model).is_some_and(|target| {
             target.catalog_slug == model && !target.provider.definition().is_remote_mixin()
         });
     };
     let local = |member: &str| {
+        if let Some(policy) = limits.filter(|p| p.models.is_some()) {
+            return state
+                .gateway
+                .resolve_model_reference(member)
+                .is_ok_and(|route| {
+                    let ResolvedModelRoute::Provider {
+                        provider_id,
+                        upstream_model_id,
+                        ..
+                    } = route
+                    else {
+                        return false;
+                    };
+                    let id = crate::provider::catalog_model_slug(&upstream_model_id, &provider_id);
+                    policy.allows(&id)
+                        && state
+                            .providers
+                            .resolve(&id)
+                            .is_some_and(|r| !r.provider.definition().is_remote_mixin())
+                });
+        }
         !state
             .providers
             .resolve_known(member)
@@ -181,12 +289,17 @@ pub(super) fn published_usage(state: &AppState, provider: &str, model: &str) -> 
         provider
     };
     let slug = crate::provider::catalog_model_slug(model, owner);
-    state.providers.resolve(&slug).is_some_and(|target| {
-        target.catalog_slug == slug
-            && !target.provider.definition().is_remote_mixin()
-            && target.provider.id() == owner
-            && target.upstream_model_id == model
-    })
+    state
+        .gateway
+        .access
+        .as_ref()
+        .is_none_or(|access| access.limits.allows(&slug))
+        && state.providers.resolve(&slug).is_some_and(|target| {
+            target.catalog_slug == slug
+                && !target.provider.definition().is_remote_mixin()
+                && target.provider.id() == owner
+                && target.upstream_model_id == model
+        })
 }
 
 pub(super) fn published_row(state: &AppState, row: &mut ProviderTokenUsage) -> bool {
@@ -199,15 +312,16 @@ pub(super) fn published_row(state: &AppState, row: &mut ProviderTokenUsage) -> b
 }
 
 async fn models(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Extension(remote): Extension<Arc<RemoteState>>,
 ) -> Result<Response, GatewayError> {
     // A live config swap replaces the entire router. Periodically re-read
     // external price/capability caches even when the config has not changed.
     let tag = format!(
-        "W/\"{}-{}\"",
+        "W/\"{}-{}-{}\"",
         remote.generation,
+        state.gateway.access.as_ref().map_or("", |a| a.id.as_str()),
         remote.started.elapsed().as_secs()
             / crate::provider::PROVIDER_MODEL_REFRESH_INTERVAL.as_secs()
     );
@@ -232,6 +346,12 @@ async fn models(
         .providers()
         .iter()
         .filter(|p| p.definition().enabled && !p.definition().is_remote_mixin())
+        .filter(|p| {
+            state.gateway.access.is_none()
+                || models
+                    .iter()
+                    .any(|m| m.model.owned_by.as_deref() == Some(p.id()))
+        })
         .map(|p| {
             json!({
                 "id": p.id(), "display_name": p.display_name(),
@@ -244,14 +364,15 @@ async fn models(
         [(header::ETAG, tag)],
         Json(
             json!({"object": "list", "data": models, "providers": providers,
-        "mixin_version": env!("CARGO_PKG_VERSION")}),
+        "mixin_version": env!("CARGO_PKG_VERSION"),
+        "limits": state.gateway.access.as_ref().map(|a| &a.limits)}),
         ),
     )
         .into_response())
 }
 
 async fn quotas(
-    State(state): State<AppState>,
+    state: AppState,
     Extension(cache): Extension<Arc<RemoteState>>,
 ) -> Result<impl IntoResponse, GatewayError> {
     // Concurrent menu bars share a single vendor refresh. A gateway reload
@@ -272,9 +393,57 @@ async fn quotas(
     };
     let (_, bytes) = slot
         .get_or_try_init(|| async {
-            let rows = (cache.read)(state.config).await?;
+            let rows = (cache.read)(state.config.clone()).await?;
             Ok::<_, anyhow::Error>((Instant::now(), Bytes::from(serde_json::to_vec(&rows)?)))
         })
         .await?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], bytes.clone()))
+    let body = match &state.gateway.access {
+        None => bytes.clone(),
+        Some(access) => {
+            let mut rows: Vec<Value> = serde_json::from_slice(bytes)?;
+            rows.retain(|row| {
+                row["provider_id"].as_str().is_some_and(|id| {
+                    state
+                        .providers
+                        .routable_models()
+                        .any(|m| m.provider.id() == id && published(&state, m.catalog_slug))
+                        && !access.meters.iter().any(|meter| meter.matches(id))
+                })
+            });
+            for row in &mut rows {
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("sessions");
+                }
+            }
+            for meter in &access.meters {
+                let (id, display) = if let Some(id) = meter.provider_id.as_deref() {
+                    let Some(provider) = state.providers.provider(id) else {
+                        continue;
+                    };
+                    if !state
+                        .providers
+                        .routable_models()
+                        .any(|m| m.provider.id() == id && published(&state, m.catalog_slug))
+                    {
+                        continue;
+                    }
+                    (id, provider.display_name())
+                } else {
+                    ("mixin", "Mixin")
+                };
+                let reset = chrono::DateTime::from_timestamp(meter.reset_at, 0)
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                let expired = meter.reset_at <= chrono::Utc::now().timestamp();
+                rows.push(json!({
+                    "provider_id":id, "provider_display_name":display, "quota_id":"access_budget",
+                    "label":"Assigned budget", "unit":meter.unit, "currency":meter.unit, "source":meter.source,
+                    "limit":meter.limit, "used":meter.used, "remaining":(!expired).then(|| meter.limit.saturating_sub(meter.used)), "reset_at":reset,
+                    "error":expired.then_some("waiting for a fresh provider quota window"),
+                    "fetched_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }));
+            }
+            Bytes::from(serde_json::to_vec(&rows)?)
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, "application/json")], body))
 }

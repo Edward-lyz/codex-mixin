@@ -387,7 +387,7 @@ async function runAction(button, action, params, messages = {}) {
     button.textContent = t("进行中…");
     messages.inline.replaceChildren();
     try {
-      const result = action === "remote_invite"
+      const result = action === "remote_invite" || action === "key_create"
         ? await api("/api/actions", { method: "POST", body: { action, params } })
         : await streamAction(action, params, () => {});
       if (session !== panelSession) return null;
@@ -628,7 +628,9 @@ function setPanelToken(token) {
   state.busy = false;
   if ($("#operation").open) $("#operation").close();
   if ($("#confirm").open) $("#confirm").close("cancel");
-  if (["apps", "usage", "routing"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
+  if (["apps", "usage", "routing", "keys"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
+  ++keysPage.request;
+  Object.assign(keysPage, { data: null, created: null, loading: false, error: null });
   resetUsageSession();
 }
 
@@ -728,6 +730,11 @@ function navigate(pageId, options = {}) {
     contextArchive.loading = false;
   }
   if (changed && state.page === "plugins" && pluginView.detail) closeSheet();
+  if (changed && state.page === "keys") {
+    ++keysPage.request;
+    Object.assign(keysPage, { data: null, created: null, loading: false, error: null });
+    if ($("#sheet").open) closeSheet();
+  }
   if (changed && state.page === "routing" && $("#sheet").open) closeSheet();
   // A trip to Providers can change the picker even while editing a route.
   if (changed && page.id === "routing") {
@@ -763,6 +770,7 @@ function navigate(pageId, options = {}) {
 function userIsEditing() {
   const active = document.activeElement;
   if ($("#sheet").open || $("#confirm").open || $("#operation").open) return true;
+  if (state.page === "keys" && $("#view .access-limits[open]")) return true;
   return Boolean(active && $("#view").contains(active) && active.matches("input, select, textarea"));
 }
 
@@ -1634,7 +1642,7 @@ RENDERERS.usage = () => {
     gateways.length ? h("select", { class: "select select-sm", "aria-label": t("用量来源"),
       onchange: (event) => reload({ remote: event.target.value, provider: "", session: "", model: "", client: "" }) },
       h("option", { value: "", text: t("本机用量"), selected: !usagePage.remote }),
-      gateways.map((p) => h("option", { value: p.id, text: t("云端总量 · {0}", providerName(p)), selected: p.id === usagePage.remote }))) : null,
+      gateways.map((p) => h("option", { value: p.id, text: p.remote_limited ? t("本授权用量 · {0}", providerName(p)) : t("云端总量 · {0}", providerName(p)), selected: p.id === usagePage.remote }))) : null,
     segmented(USAGE_DAYS, usagePage.days, (days) => reload({ days, session: "" }), t("统计范围")),
     h("select", { class: "select select-sm", "aria-label": "Provider", onchange: (event) => { Object.assign(usagePage, { provider: event.target.value, session: "" }); render({ animate: false }); } },
       h("option", { value: "", text: t("全部 Provider"), selected: !usagePage.provider }),
@@ -1698,9 +1706,10 @@ RENDERERS.usage = () => {
           h("td", { class: "r", text: compact(attempts(stats)) }), h("td", { class: "r", text: compact(tokensOf(stats)) }),
           h("td", { class: "r", text: usd(costOf(stats), stats.unpriced),
             title: stats.unpriced ? t("{0} 次回复没有标价", stats.unpriced) : null }))))));
+    const limited = gateways.find(p => p.id === usagePage.remote)?.remote_limited;
     return [toolbar, warning, stagger(usageCards(current, previous, slots)),
       card(days === 1 ? t("每小时用量") : t("每日用量"), days === 1
-        ? t("点击小时可查看该时段各服务商的用量。") : t("包含网关上所有设备的用量，点击日期可筛选模型明细。"), usageChart(slots, keys), chartControls),
+        ? t("点击小时可查看该时段各服务商的用量。") : limited ? t("仅统计本授权的用量，点击日期可筛选模型明细。") : t("包含网关上所有设备的用量，点击日期可筛选模型明细。"), usageChart(slots, keys), chartControls),
       card(selectedHour ? t("各服务商用量") : t("云端模型用量"), usagePage.slot?.label,
         totals.size ? table : h("p", { class: "muted", text: t("暂无用量记录") }), null, "card-flush")];
   }
@@ -1780,7 +1789,7 @@ function quotaEntry(row) {
     else if (remaining !== null) ratio = (limit - remaining) / limit;
   }
   const id = monthly && (used !== null || limit !== null) ? "monthly_usage" : row.quota_id || "quota";
-  const label = QUOTA_LABELS[id] || row.remote_window_label || row.label || row.display_name || id;
+  const label = id.endsWith("/access_budget") ? t("分配额度") : QUOTA_LABELS[id] || row.remote_window_label || row.label || row.display_name || id;
   const currency = percent ? "" : str(row.currency ?? row.unit, "");
   let value = t("额度未知");
   if (row.error) value = t("查询失败");
@@ -6013,46 +6022,187 @@ function importBackup(button) {
   picker.click();
 }
 
-const keysPage = { data: null, loading: false, error: null, created: null };
+const keysPage = { data: null, loading: false, error: null, created: null, request: 0 };
+
+// The host validates IDs and selects the authoritative quota window. Both
+// issuance forms submit the same optional policy through the CLI.
+function accessLimits() {
+  const directory = (keysPage.data?.models || []).filter(m => m.origin && m.owned_by === m.origin.provider_id);
+  const providers = new Map(directory.filter(m => !m.origin.route_kind)
+    .map(m => [m.owned_by, m.origin.provider_display_name || m.owned_by]));
+  const parallel = textInput("max_concurrent", "", { type: "number", min: 1, step: 1, placeholder: t("不限") });
+  const visibility = selectControl("visibility", [["all", t("全部已发布模型")], ["pick", t("指定模型")]], "all");
+  const choices = h("div", { class: "access-models" }, directory.map(model =>
+    h("label", { title: model.id },
+      h("input", { type: "checkbox", name: "allowed_model", value: model.id }),
+      h("span", null, model.display_name || model.id, h("small", { class: "row-sub mono", text: model.id })))));
+  const selection = h("div", { hidden: true },
+    directory.length ? choices : h("p", { class: "muted", text: t("请先发布模型，再选择可见范围。") }),
+    h("p", { class: "field-hint", text: t("授权虚拟路由时，还需勾选它的所有成员。未授权的备用模型不会被调用。") }));
+  const budgets = h("div", { class: "access-budgets" });
+  const add = h("button", { type: "button", class: "btn btn-sm", text: t("添加预算") });
+  const status = h("span", { class: "row-sub", text: t("默认不限") });
+  const editor = h("details", { class: "access-limits" },
+    h("summary", null, t("访问限制"), status),
+    h("div", { class: "form" },
+      h("div", { class: "form-row" }, field(t("最大并发请求数"), parallel), field(t("可见模型"), visibility)),
+      selection, budgets,
+      h("div", { class: "card-actions" }, add),
+      h("p", { class: "field-hint", text: t("只限制已添加的预算。同一服务商的模型共享份额，全部服务商可另设总上限。") })));
+  const scope = visibility.querySelector("select");
+  const update = () => {
+    selection.hidden = scope.value === "all";
+    const count = choices.querySelectorAll("input:checked").length;
+    status.textContent = [
+      parallel.value && t("并发 {0}", parallel.value),
+      !selection.hidden && t("{0} 个模型", count),
+      budgets.children.length && t("{0} 项预算", budgets.children.length),
+    ].filter(Boolean).join(" · ") || t("默认不限");
+    add.disabled = budgets.children.length >= providers.size + 1;
+  };
+  editor.addEventListener("input", update);
+  editor.addEventListener("change", update);
+  add.addEventListener("click", () => {
+    const options = [...providers].map(([id, name]) => [id, name === id ? id : name + " · " + id]);
+    options.push(["", t("全部服务商合计")]);
+    const existing = new Set([...budgets.querySelectorAll('[name="provider_id"]')].map(input => input.value));
+    const owner = selectControl("provider_id", options, options.find(([id]) => !existing.has(id))?.[0] ?? "");
+    const source = selectControl("source", [["auto", t("优先官方额度")], ["official", t("仅用官方额度")], ["custom", t("自定预算")]], "auto");
+    const share = textInput("percent", "100", { type: "number", min: 1, max: 100, step: 1, required: true });
+    const total = textInput("total", "", { type: "number", min: 1, max: Number.MAX_SAFE_INTEGER, step: 1 });
+    const unit = selectControl("unit", [["requests", t("请求次数")], ["tokens", "Token"]], "requests");
+    const period = selectControl("period", [["day", t("每天")], ["month", t("每月")]], "day");
+    const hint = h("p", { class: "field-hint" });
+    const custom = h("div", { class: "access-custom" }, field(t("自定总量"), total), field(t("单位"), unit), field(t("重置周期 · UTC"), period));
+    const remove = h("button", { class: "btn btn-sm btn-ghost", type: "button", text: t("移除预算") });
+    const row = h("fieldset", { class: "access-budget" },
+      h("div", { class: "form-row" }, field(t("预算范围"), owner), field(t("分配比例（%）"), share)),
+      field(t("额度来源"), source), custom, hint, h("div", { class: "card-actions" }, remove));
+    const sourceInput = source.querySelector("select");
+    const ownerInput = owner.querySelector("select");
+    const sync = () => {
+      const global = !ownerInput.value;
+      if (sourceInput.disabled !== global) sourceInput.value = global ? "custom" : "auto";
+      sourceInput.disabled = global;
+      const manual = sourceInput.value === "custom";
+      custom.hidden = sourceInput.value === "official";
+      total.disabled = custom.hidden;
+      total.required = manual;
+      total.placeholder = manual ? t("请输入总量") : t("官方不可用时必填");
+      const label = unit.querySelector("select").selectedOptions[0]?.textContent;
+      const shareCount = Math.floor(Number(total.value) * Number(share.value) / 100);
+      hint.textContent = [
+        !manual && t("仅接受有重置时间的请求数或 Token 总额，账号余额和余量百分比无法分摊。"),
+        !custom.hidden && total.value && t("按自定总量可用 {0} {1}", numberFormat.format(shareCount), label),
+        !custom.hidden && unit.querySelector("select").value === "tokens" && t("Token 会先预占，再按实际用量结算。缺少用量回执时保留预占。"),
+      ].filter(Boolean).join(" ");
+    };
+    row.addEventListener("input", sync);
+    row.addEventListener("change", sync);
+    remove.addEventListener("click", () => { row.remove(); update(); });
+    budgets.append(row);
+    sync();
+    update();
+    ownerInput.focus();
+  });
+  const read = () => {
+    const limits = {};
+    if (parallel.value) limits.max_concurrent = Number(parallel.value);
+    if (scope.value === "pick") {
+      limits.models = [...choices.querySelectorAll("input:checked")].map(input => input.value);
+      if (!limits.models.length) {
+        editor.open = true;
+        toast("bad", t("请至少勾选一个模型"));
+        return null;
+      }
+    }
+    if (budgets.children.length) {
+      const selected = new Set();
+      limits.budgets = [];
+      for (const row of budgets.children) {
+        const value = name => row.querySelector(`[name="${name}"]`).value;
+        const provider_id = value("provider_id") || null;
+        if (selected.has(provider_id)) {
+          editor.open = true;
+          toast("bad", t("每个预算范围只能添加一次"));
+          return null;
+        }
+        selected.add(provider_id);
+        const rule = { provider_id, source: value("source"), percent: Number(value("percent")) };
+        if (rule.source !== "official") Object.assign(rule, {
+          unit: value("unit"), period: value("period"), total: Number(value("total")) || null,
+        });
+        limits.budgets.push(rule);
+      }
+    }
+    return Object.keys(limits).length ? { limits } : {};
+  };
+  return { editor, read };
+}
+
+function accessSummary(entry) {
+  const limits = entry.limits || {};
+  const overview = [limits.max_concurrent && t("并发 {0}", limits.max_concurrent),
+    limits.models && t("{0} 个模型", limits.models.length)].filter(Boolean);
+  const meters = (entry.meters || []).map((meter, i) => {
+    const name = meter.provider_id || t("全部服务商合计");
+    const unit = meter.unit === "tokens" ? "Token" : t("请求次数");
+    const source = meter.source === "official" ? t("官方额度") : t("自定预算");
+    const reset = new Date(meter.reset_at * 1000).toLocaleString();
+    return h("div", { class: "row-sub", text: `${name} · ${source} ${limits.budgets[i].percent}% · ${numberFormat.format(meter.used)} / ${numberFormat.format(meter.limit)} ${unit} · ${t("{0} 重置", reset)}` });
+  });
+  return h("div", { class: "access-summary" }, overview.length ? h("div", { text: overview.join(" · ") }) : null,
+    limits.models ? h("details", null, h("summary", { text: t("查看模型") }), h("div", { class: "mono", text: limits.models.join(" · ") })) : null,
+    meters, !overview.length && !meters.length ? t("不限") : null);
+}
 
 async function loadKeys() {
+  const request = ++keysPage.request;
   keysPage.loading = true;
   keysPage.error = null;
   try {
-    keysPage.data = await api("/api/keys");
+    const data = await api("/api/keys");
+    if (request === keysPage.request) keysPage.data = data;
   } catch (error) {
-    keysPage.error = error.message;
+    if (request === keysPage.request) keysPage.error = error.message;
   } finally {
-    keysPage.loading = false;
-    if (state.page === "keys") render({ animate: false });
+    if (request === keysPage.request) {
+      keysPage.loading = false;
+      if (state.page === "keys") render({ animate: false });
+    }
   }
 }
 
 RENDERERS.keys = () => {
-  if (!keysPage.data && !keysPage.loading && !keysPage.error) queueMicrotask(loadKeys);
+  if (!keysPage.data && !keysPage.error) {
+    if (!keysPage.loading) void loadKeys();
+    return h("div", { class: "skeleton" });
+  }
   const name = textInput("name", "", { placeholder: t("例如：笔记本、同事 A"), maxlength: "64", "aria-label": t("密钥名称") });
-  const create = h("button", { class: "btn btn-primary", type: "button", "data-action": "", text: t("生成密钥") });
-  name.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
-      create.click();
-    }
-  });
-  create.addEventListener("click", async () => {
+  const create = submitButton(t("生成密钥"));
+  create.dataset.action = "";
+  const keyScope = accessLimits();
+  const keyNotice = h("div", { role: "status" });
+  const keyForm = h("form", { class: "form" }, field(t("名称"), name), keyScope.editor, h("div", { class: "card-actions" }, create), keyNotice);
+  keyForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
     const value = name.value.trim();
     if (!value) {
       toast("bad", t("请填写名称"), t("名称用来区分密钥的用途。"));
       name.focus();
       return;
     }
-    const result = await runAction(create, "key_create", { name: value }, { ok: t("已生成访问密钥") });
-    if (result?.json?.key) keysPage.created = result.json;
+    const access = keyScope.read();
+    if (!access) return;
+    const result = await runAction(create, "key_create", { name: value, ...access }, { ok: t("已生成访问密钥"), inline: keyNotice });
+    if (!result?.json?.key || state.page !== "keys") return;
+    keysPage.created = result.json;
     await loadKeys();
   });
   const createCard = card(
     t("生成访问密钥"),
-    t("公网来源调用网关时须携带其中任一密钥（Authorization: Bearer 或 x-api-key）。本机与局域网设备无需密钥。修改后运行中的网关会自动生效。"),
-    h("div", { class: "form" }, field(t("名称"), h("div", { class: "key-create" }, name, create)), keysPage.created
+    t("受限密钥使用 /mixin/v1 接入。对外分享时只公开 /mixin/，避免本机和局域网的免密入口。"),
+    h("div", { class: "form" }, keyForm, keysPage.created
       ? h("div", { class: "notice", role: "status" },
         h("div", null,
           h("strong", { text: t("新密钥「{0}」只显示这一次", keysPage.created.name) }),
@@ -6068,7 +6218,7 @@ RENDERERS.keys = () => {
     body.prepend(h("span", { class: "empty-glyph", "aria-hidden": "true" }));
   }
   else body = h("div", { class: "table-wrap" }, h("table", { class: "table" },
-    h("thead", null, h("tr", null, ...[t("名称"), t("密钥"), t("创建时间"), ""].map((text) => h("th", { scope: "col", text })))),
+    h("thead", null, h("tr", null, ...[t("名称"), t("密钥"), t("访问限制"), t("创建时间"), ""].map((text) => h("th", { scope: "col", text })))),
     h("tbody", null, ...keysPage.data.keys.map((key) => {
       const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: t("吊销"), "aria-label": t("吊销 {0}", key.name) });
       revoke.addEventListener("click", async () => {
@@ -6082,6 +6232,7 @@ RENDERERS.keys = () => {
       return h("tr", null,
         h("td", { text: key.name }),
         h("td", { class: "mono", text: key.masked_key }),
+        h("td", null, accessSummary(key)),
         h("td", { text: key.created_at ? new Date(key.created_at).toLocaleString() : t("早期版本生成") }),
         h("td", { class: "r" }, revoke));
     }))));
@@ -6090,26 +6241,35 @@ RENDERERS.keys = () => {
   const invite = submitButton(t("生成配对短链"));
   invite.dataset.action = "";
   const notice = h("div", { role: "status" });
+  const deviceScope = accessLimits();
   const remote = h("form", { class: "form" },
     field(t("网关地址"), host), field(t("设备名称"), device),
+    deviceScope.editor,
     h("div", { class: "card-actions" }, invite), notice);
   remote.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), url: host.value.trim() },
+    const access = deviceScope.read();
+    if (!access) return;
+    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), url: host.value.trim(), ...access },
       { ok: t("已生成配对短链"), inline: notice });
-    if (!result?.json?.link) return;
+    if (!result?.json?.link || state.page !== "keys") return;
+    const session = panelSession;
     const { link, expires_at } = result.json;
     const value = textInput("link", link, { readonly: true, spellcheck: "false", autocomplete: "off" });
     const copy = h("button", { type: "button", class: "btn btn-primary", text: t("复制"), onclick: () => copyText(link) });
     openSheet(t("Mixin 配对短链"), h("div", { class: "form" },
       field(t("只能使用一次，{0} 前有效", new Date(expires_at * 1000).toLocaleTimeString()), value),
+      accessSummary(result.json),
       h("p", { class: "muted", text: t("在另一台电脑的新增服务商中选择 Remote Mixin，粘贴此短链。") }),
       h("div", { class: "card-actions" }, copy)));
-    $("#sheet").addEventListener("close", () => { value.value = ""; loadKeys(); }, { once: true });
+    $("#sheet").addEventListener("close", () => {
+      value.value = "";
+      if (session === panelSession && state.page === "keys") void loadKeys();
+    }, { once: true });
   });
   const devices = keysPage.data?.devices || [];
   if (devices.length) remote.append(h("div", { class: "table-wrap" }, h("table", { class: "table" },
-    h("thead", null, h("tr", null, ...[t("设备名称"), t("状态"), ""].map((text) => h("th", { scope: "col", text })))),
+    h("thead", null, h("tr", null, ...[t("设备名称"), t("状态"), t("访问限制"), ""].map((text) => h("th", { scope: "col", text })))),
     h("tbody", null, ...devices.map((entry) => {
       const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: t("吊销"),
         "aria-label": t("吊销 {0}", entry.name) });
@@ -6121,6 +6281,7 @@ RENDERERS.keys = () => {
       });
       return h("tr", null, h("td", { text: entry.name }),
         h("td", { text: entry.paired_at ? t("已配对") : t("待配对，{0} 到期", new Date(entry.expires_at * 1000).toLocaleTimeString()) }),
+        h("td", null, accessSummary(entry)),
         h("td", { class: "r" }, revoke));
     })))));
   const refresh = h("button", { type: "button", class: "btn btn-sm", text: t("刷新"), onclick: loadKeys });

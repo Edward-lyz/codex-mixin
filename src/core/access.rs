@@ -14,6 +14,71 @@ pub(crate) const LOOPBACK_PEER_HEADER: &str = "x-codex-mixin-internal-loopback-p
 pub(crate) const PUBLIC_PEER_HEADER: &str = "x-codex-mixin-internal-public-peer";
 // Only a successfully authenticated /mixin request carries this marker.
 pub(crate) const DEVICE_HEADER: &str = "x-codex-mixin-internal-device";
+/// Scoped credentials must be recognizable even after revocation, so a
+/// rejected credential cannot fall through to the trusted-LAN default.
+pub(crate) const SCOPED_KEY_PREFIX: &str = "sk-mixin-";
+
+/// A missing selection follows the host's published catalog. An explicit
+/// selection is exact, including the provider suffix and virtual route ID.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessLimits {
+    pub max_concurrent: Option<u32>,
+    pub models: Option<std::collections::BTreeSet<String>>,
+    pub budgets: Vec<ProviderBudget>,
+}
+
+impl AccessLimits {
+    pub fn unrestricted(&self) -> bool {
+        self.max_concurrent.is_none() && self.models.is_none() && self.budgets.is_empty()
+    }
+
+    pub(crate) fn allows(&self, model: &str) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|models| models.contains(model))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSource {
+    #[default]
+    Auto,
+    Official,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetUnit {
+    #[default]
+    Requests,
+    Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPeriod {
+    #[default]
+    Day,
+    Month,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderBudget {
+    /// None means a shared ceiling for all providers on this grant.
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub source: BudgetSource,
+    pub percent: u8,
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub unit: BudgetUnit,
+    #[serde(default)]
+    pub period: BudgetPeriod,
+}
 
 /// Loopback and private-LAN peers may use the gateway without a key.
 pub(crate) fn is_trusted_peer(ip: std::net::IpAddr) -> bool {

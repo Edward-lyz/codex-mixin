@@ -38,10 +38,12 @@ pub(super) struct TrackedSessions {
 
 /// Recent provider-visible cache shapes per session, used to detect prefix loss
 /// across turns on both the HTTP and WebSocket paths.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CacheShapeTracker {
     pub(super) sessions: Arc<Mutex<TrackedSessions>>,
     pub(super) usage: Arc<TokenUsageAggregator>,
+    pub(crate) token_debit: Option<Arc<crate::config::devices::TokenDebit>>,
+    pub(crate) grant_id: Option<String>,
 }
 
 /// One upstream request that failed before any reply streamed.
@@ -77,6 +79,7 @@ impl CacheShapeTracker {
         };
         self.usage.record_turn(
             TurnUsage {
+                grant_id: self.grant_id.clone(),
                 at_ms: unix_millis(),
                 session: session_tag(
                     routing.map_or(ANONYMOUS_SESSION, |routing| &routing.session_id),
@@ -111,6 +114,8 @@ impl CacheShapeTracker {
         Self {
             sessions: Arc::default(),
             usage: Arc::new(usage),
+            token_debit: None,
+            grant_id: None,
         }
     }
 
@@ -121,6 +126,8 @@ impl CacheShapeTracker {
         Ok(Self {
             sessions: self.sessions.clone(),
             usage: Arc::new(self.usage.reconfigured(providers)?),
+            token_debit: None,
+            grant_id: None,
         })
     }
 
@@ -146,8 +153,13 @@ impl CacheShapeTracker {
         by_provider: bool,
         published: impl Fn(&str, &str) -> bool,
     ) -> anyhow::Result<Vec<crate::usage::UsageSeriesBucket>> {
-        self.usage
-            .usage_series(window, provider_id, by_provider, published)
+        self.usage.usage_series(
+            window,
+            provider_id,
+            by_provider,
+            self.grant_id.as_deref(),
+            published,
+        )
     }
 
     pub(crate) fn usage_snapshot(&self) -> Vec<ProviderTokenUsage> {
@@ -262,6 +274,8 @@ pub(crate) fn record_provider_prefix(
             reused_turns: 0,
             total_turns: shape.turns.len(),
             usage: tracker.usage(),
+            token_debit: tracker.token_debit.clone(),
+            grant_id: tracker.grant_id.clone(),
             started_at: Instant::now(),
         });
     };
@@ -340,6 +354,8 @@ pub(crate) fn record_provider_prefix(
         reused_turns: report.reused_turns,
         total_turns: report.total_turns,
         usage: tracker.usage(),
+        token_debit: tracker.token_debit.clone(),
+        grant_id: tracker.grant_id.clone(),
         started_at: Instant::now(),
     })
 }
@@ -357,6 +373,8 @@ pub(super) const MIN_SERVED_FRACTION_OF_REUSABLE: f64 = 0.5;
 /// that arrive later can be judged against the prefix we know we preserved.
 #[derive(Clone, Debug)]
 pub(crate) struct PrefixObservation {
+    grant_id: Option<String>,
+    token_debit: Option<Arc<crate::config::devices::TokenDebit>>,
     pub(super) session: String,
     pub(super) client: String,
     pub(super) provider_id: String,
@@ -661,6 +679,26 @@ impl UpstreamCacheObserver {
                 }
             }
         }
+        // A streaming client may immediately send its next request on
+        // another connection as soon as it receives the final usage frame.
+        if self.terminal && !self.awaiting_terminal_delivery {
+            self.settle_budget();
+        }
+    }
+
+    fn settle_budget(&self) {
+        if self.terminal
+            && self.failure.is_none()
+            && let Some(debit) = &self.observation.token_debit
+            && let (Some(input), Some(output)) = (self.usage.input_tokens, self.usage.output_tokens)
+        {
+            debit.settle(
+                input
+                    .saturating_add(output)
+                    .saturating_add(self.usage.cache_read_tokens.unwrap_or_default())
+                    .saturating_add(self.usage.cache_creation_tokens.unwrap_or_default()),
+            );
+        }
     }
 
     fn turn_usage(&self) -> TurnUsage {
@@ -673,6 +711,7 @@ impl UpstreamCacheObserver {
             _ => None,
         };
         TurnUsage {
+            grant_id: observation.grant_id.clone(),
             at_ms: unix_millis(),
             session: observation.session.clone(),
             session_display: None,
@@ -780,6 +819,7 @@ fn reasoning_delta_chars(value: &Value) -> u64 {
 
 impl Drop for UpstreamCacheObserver {
     fn drop(&mut self) {
+        self.settle_budget();
         let receipt = self.remote_target.take();
         let observation = &mut self.observation;
         let served = receipt
@@ -1045,6 +1085,7 @@ where
                         && crate::protocol::openai_events::anthropic_error_name(&event);
                     if !named_failure && event.data == "[DONE]" {
                         report.terminal = true;
+                        report.settle_budget();
                         continue;
                     }
                     // The truncating delta can omit usage, even after the
@@ -1074,6 +1115,7 @@ where
                         // The mapper returns at this event. Never count a
                         // later, unconsumed frame from the same network read.
                         report.terminal = true;
+                        report.settle_budget();
                         break;
                     }
                 }

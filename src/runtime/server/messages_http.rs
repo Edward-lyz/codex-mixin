@@ -6,7 +6,7 @@ use async_stream::stream;
 use serde::Deserialize;
 
 pub(super) async fn messages(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, GatewayError> {
@@ -62,9 +62,10 @@ pub(super) async fn messages_body(
             catalog_slug,
             failover_entry,
             ..
-        } if failover_entry
-            .as_ref()
-            .is_none_or(|entry| entry == catalog_slug)
+        } if state.gateway.access.is_none()
+            && failover_entry
+                .as_ref()
+                .is_none_or(|entry| entry == catalog_slug)
             && !requested_model.starts_with(crate::config::FUSION_MODEL_PREFIX)
             && !requested_model.starts_with(crate::config::LEGACY_FUSION_MODEL_PREFIX) =>
         {

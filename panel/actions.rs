@@ -91,6 +91,7 @@ pub(super) enum PanelAction {
     },
     KeyCreate {
         name: String,
+        limits: Option<codex_mixin::gateway_access::AccessLimits>,
     },
     KeyRevoke {
         id: String,
@@ -98,6 +99,7 @@ pub(super) enum PanelAction {
     RemoteInvite {
         name: String,
         url: String,
+        limits: Option<codex_mixin::gateway_access::AccessLimits>,
     },
     RemoteRevoke {
         id: String,
@@ -637,9 +639,15 @@ impl PanelAction {
                 Ok(invocation)
             }
             Self::RouteDelete { model } => route_model_command("delete", model),
-            Self::KeyCreate { name } => {
+            Self::KeyCreate { name, limits } => {
                 let mut invocation = CliInvocation::fixed(&["config", "keys", "create"]);
                 invocation.push_value("name", name.trim())?;
+                if let Some(limits) = limits {
+                    invocation.push_value(
+                        "limits-json",
+                        &serde_json::to_string(limits).map_err(|e| e.to_string())?,
+                    )?;
+                }
                 invocation.push("--json");
                 Ok(invocation)
             }
@@ -649,7 +657,7 @@ impl PanelAction {
                 invocation.push("--json");
                 Ok(invocation)
             }
-            Self::RemoteInvite { name, url } => {
+            Self::RemoteInvite { name, url, limits } => {
                 let mut invocation = CliInvocation::fixed(&["remote", "invite", "--json"]);
                 if url.contains(['@', '?', '#']) {
                     return Err(
@@ -658,6 +666,12 @@ impl PanelAction {
                 }
                 invocation.push_value("name", name.trim())?;
                 invocation.push_value("url", url.trim())?;
+                if let Some(limits) = limits {
+                    invocation.push_value(
+                        "limits-json",
+                        &serde_json::to_string(limits).map_err(|e| e.to_string())?,
+                    )?;
+                }
                 Ok(invocation)
             }
             Self::RemoteRevoke { id } => {

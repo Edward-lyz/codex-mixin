@@ -132,6 +132,7 @@ pub fn offline_turns(
     rows.extend(local.into_iter().rev().take(limit).map(|call| {
         ListedTurn {
             turn: TurnUsage {
+                grant_id: None,
                 at_ms: call.at_ms,
                 session: call.session,
                 session_display: None,

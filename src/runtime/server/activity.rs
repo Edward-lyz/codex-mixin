@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -10,6 +13,9 @@ use futures_util::StreamExt;
 #[derive(Default)]
 pub(super) struct RequestActivity {
     inner: Mutex<ActivityState>,
+    // The activity tracker survives live router replacement. Weak handles
+    // ensure an idle or revoked grant cannot accumulate in memory.
+    devices: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
 
 struct ActivityState {
@@ -27,6 +33,20 @@ impl Default for ActivityState {
 }
 
 impl RequestActivity {
+    pub(super) fn try_device(&self, id: &str, limit: u32) -> Option<OwnedSemaphorePermit> {
+        let mut devices = self.devices.lock().ok()?;
+        let slots = match devices.get(id).and_then(Weak::upgrade) {
+            Some(slots) => slots,
+            None => {
+                devices.retain(|_, slots| slots.strong_count() != 0);
+                let slots = Arc::new(Semaphore::new(limit as usize));
+                devices.insert(id.to_owned(), Arc::downgrade(&slots));
+                slots
+            }
+        };
+        slots.try_acquire_owned().ok()
+    }
+
     pub(super) fn begin(self: &Arc<Self>) -> RequestGuard {
         // Poisoning must never make the updater consider the gateway idle.
         let mut state = self

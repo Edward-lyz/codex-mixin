@@ -335,7 +335,7 @@ async fn collect(
                         } else {
                             usage.currency.as_deref().or(provider.quota_currency())
                         };
-                        provider_results.push(serde_json::json!({
+                        let mut row = serde_json::json!({
                             "provider_id": provider.id(),
                             "provider_display_name": provider.display_name(),
                             "display_name": provider.display_name(),
@@ -348,8 +348,24 @@ async fn collect(
                             "remaining": usage.remaining,
                             "error": null,
                             "stale_at": null,
-                            "raw": raw,
-                        }));
+                        });
+                        // Expose only explicitly metered, renewing request or
+                        // token limits. An inferred balance is never a budget.
+                        let window = if raw["data"].is_object() { &raw["data"] } else { &raw };
+                        if provider.quota_parser() == ProviderQuotaParser::Generic
+                            && matches!(window["unit"].as_str(), Some("requests" | "tokens"))
+                            && let Some(total) = window["limit"].as_u64()
+                            && usage.limit == Some(total as f64)
+                            && let Some(reset) = window["reset_at"].as_str()
+                            && chrono::DateTime::parse_from_rfc3339(reset).is_ok()
+                        {
+                            row["limit"] = json!(total);
+                            row["unit"] = window["unit"].clone();
+                            row["currency"] = Value::Null;
+                            row["reset_at"] = json!(reset);
+                        }
+                        row["raw"] = raw;
+                        provider_results.push(row);
                     }
                     Err(error) => provider_results.push(serde_json::json!({
                         "provider_id": provider.id(),

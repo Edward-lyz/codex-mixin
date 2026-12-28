@@ -120,6 +120,8 @@ pub struct Provider {
     // Retained editors share the immutable catalog, not their selection drafts.
     pub cached_models: Arc<[ProviderModel]>,
     pub preset_id: Option<String>,
+    #[serde(default)]
+    pub remote_limited: bool,
     pub base_url: Option<String>,
     pub website_url: Option<String>,
     pub api_path: Option<String>,
