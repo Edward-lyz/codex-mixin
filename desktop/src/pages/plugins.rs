@@ -97,16 +97,22 @@ impl CardAction {
     }
 }
 
-fn show_plan(
+struct PlanReview {
     plan: NativePluginPlan,
     source: String,
     target: Option<String>,
     update: bool,
     prior: Option<NativePluginActivation>,
-    page: WeakEntity<PluginsPage>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+}
+
+fn show_plan(review: PlanReview, page: WeakEntity<PluginsPage>, window: &mut Window, cx: &mut App) {
+    let PlanReview {
+        plan,
+        source,
+        target,
+        update,
+        prior,
+    } = review;
     let label = if update {
         tr!("plugins.update")
     } else {
@@ -745,11 +751,13 @@ impl PluginsPage {
                                 })
                                 .flatten();
                             show_plan(
-                                plan,
-                                source,
-                                target,
-                                update,
-                                prior,
+                                PlanReview {
+                                    plan,
+                                    source,
+                                    target,
+                                    update,
+                                    prior,
+                                },
                                 cx.weak_entity(),
                                 window,
                                 cx,
