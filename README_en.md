@@ -88,6 +88,10 @@ When using a reverse proxy, forward the panel to port `8318` and preserve the `A
 
 </details>
 
+### Personal cloud gateway
+
+Keep your provider accounts on a VPS. Run `codex-mixin serve --remote-only --bind 127.0.0.1:8317` behind an HTTPS reverse proxy or SSH tunnel. Create a one-time link in **Access keys → Remote Mixin** on the server and paste it into **Add provider → Remote Mixin** on another computer. Models and routes sync automatically. Check each provider's quota and switch between local usage and gateway totals to see tokens and estimated costs by model. [Deployment and pairing guide](docs/remote-mixin.md)
+
 ### Change the configuration folder
 
 In **Settings → Diagnostics → Config Folder → Change Folder**, choose an empty private folder. Mixin pauses an idle gateway, copies and checks settings, credentials, databases and recovery records, then switches locations. The original folder remains a recovery copy containing credentials. Codex's `CODEX_HOME` stays separate.

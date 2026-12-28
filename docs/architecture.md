@@ -47,6 +47,7 @@ Windows 为 `%LOCALAPPDATA%\CodexMixin`）。
 | 命令 | 用途 |
 |---|---|
 | `interface --json` | 协议版本、CLI 版本、状态/配置/日志路径与能力开关 |
+| `remote invite\|join\|status\|usage\|devices\|revoke --json` | [个人云网关](remote-mixin.md)的配对、模型与价格、额度与用量查询、设备管理 |
 | `--json-errors` | 失败时 stderr 最后一行为 `{protocol_version, error:{code, message, committed, stage}}` |
 | `service status\|ensure --json` | 网关状态；`ensure` 按版本、自启设置与服务定义收敛到唯一的当前网关 |
 | `service start\|stop\|restart --managed --json` | 启停；自启已开启时经系统服务管理器，否则为后台 daemon |
@@ -63,6 +64,14 @@ Windows 为 `%LOCALAPPDATA%\CodexMixin`）。
 服务定义迁移都不改变这一设置；GUI 超时不代表 CLI 操作已停止。
 
 ## 组件模型
+
+配对入口挂在 `/mixin/v1` 下。CLI 把 `app::provider::quota::published` 传入服务端，按当前运行配置读取额度。普通 `quota` 命令和远程请求共用同一套服务商适配。每次重载都会替换额度缓存。设备授权由 `infra::config::devices` 用原有配置锁和私有文件原子写入，推理沿用网关执行链。
+
+普通和远程模型目录复用 `CatalogService`，以 `origin` 传递来源、路由类型和分档参考价。客户端运行时按服务商的发现策略发起条件请求，默认间隔 30 秒。服务端先验证设备，再比较 ETag。配置重载或每 15 分钟的外部元数据刷新会更换版本。客户端收到 304 时保留本机选择和配置文件。
+
+设备协商路由信息后，网关在 Responses 流中发送实际选中且已发布的模型 ID 和对应的 `origin`。本机在协议转换前校验并消费该事件，单次用量保留请求名，按实际来源和本次参考价估算费用。这样，新加入的备用模型在设备下次同步前也能正确记账，且不会改变本机选择。`/mixin/v1/usage`、`/mixin/v1/usage/daily` 和 `/mixin/v1/usage/series` 复用本地统计，先按当前发布范围筛选，再汇总不同模型。CLI 和界面单独展示云端合计，不向客户端复制服务端会话或合并两份账本。
+
+兼容只返回模型 ID 的路由事件时，本机用该 ID 精确查找已同步的目录。若新目标尚未同步，则保留网关名和实际公开 ID，费用标为未知。携带 `origin` 的事件须通过身份和价格校验，无法解析时不按旧格式接收。
 
 - `upstream::UpstreamAccess`：HTTP client、官方认证缓存、DUCX 运行时，提供
   provider/官方发送与认证；`server` 与 `gateway` 都通过它发请求。

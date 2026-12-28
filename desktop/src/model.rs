@@ -24,6 +24,7 @@ pub struct ServiceStatus {
     pub gateway: Option<String>,
     pub endpoint: Option<String>,
     pub gateway_version: Option<String>,
+    pub config_revision: Option<u64>,
     pub activity: Option<GatewayActivity>,
     pub provider_readiness: Option<String>,
     pub error: Option<String>,
@@ -225,12 +226,35 @@ pub struct QuotaWarmup {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ProviderModel {
     pub id: String,
+    pub origin: Option<ModelOrigin>,
     pub display_name: Option<String>,
     pub context_window: Option<u64>,
     pub source_context_window: Option<u64>,
     pub supports_image: Option<bool>,
     pub supports_function_tools: Option<bool>,
     pub supports_thinking: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ModelOrigin {
+    pub provider_id: String,
+    pub provider_display_name: String,
+    pub route_kind: Option<String>,
+    pub price_usd_per_million: Option<PriceCard>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PriceCard {
+    pub base: Rates,
+    pub tiers: Vec<(u64, Rates)>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -294,6 +318,10 @@ pub struct ProtocolOption {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct QuotaEntry {
+    pub provider_id: Option<String>,
+    pub provider_display_name: Option<String>,
+    pub remote_window_label: Option<String>,
+    pub fetched_at: Option<String>,
     pub quota_id: Option<String>,
     pub label: String,
     pub error: Option<String>,
@@ -494,6 +522,12 @@ pub struct UsageSeriesBucket {
     pub cached_requests: u64,
     #[serde(default)]
     pub input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub unpriced_request_count: u64,
     #[serde(default)]
     pub output_tokens: u64,
     #[serde(default)]

@@ -27,6 +27,9 @@ use wait_timeout::ChildExt;
 mod common;
 #[path = "gateway_startup/diagnostics.rs"]
 mod diagnostics;
+#[cfg(unix)]
+#[path = "common/ducx.rs"]
+mod ducx;
 #[cfg(target_os = "linux")]
 #[path = "gateway_startup/managed_retirement.rs"]
 mod managed_retirement;
@@ -3350,6 +3353,624 @@ async fn spawn_quota_warmup_upstream() -> (String, QuotaWarmupRequests) {
         axum::serve(listener, app).await.unwrap();
     });
     (format!("http://{address}"), requests)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paired_mixin_is_a_managed_client_for_ducx() {
+    use ducx::{CARRIER_LINE, ducx_provider, install_ducx};
+    let server = tempfile::tempdir().unwrap();
+    let (upstream, requests) = spawn_quota_warmup_upstream().await;
+    let (executable, _) = install_ducx(server.path(), &format!("printf '%s\\n' '{CARRIER_LINE}'"));
+    let mut provider = ducx_provider(&executable, &upstream);
+    provider.cached_models = vec![ProviderModel {
+        id: "gpt-test".into(),
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["gpt-test".into()];
+    provider.model_refresh = Some(codex_mixin::provider::ModelRefreshPolicy {
+        enabled: false,
+        interval_seconds: 60,
+    });
+    save_stored_config_to_path(
+        &server.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            gateway_api_key: Some("gateway-key".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(server.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&server.path().join("runtime.json"), &mut gateway.0).await;
+    let root = format!("http://{}", runtime.bind);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let request = json!({"model":"gpt-test-baidu-oneapi","input":"hello","stream":true});
+    if cfg!(feature = "client-auth") {
+        let unpaired = client
+            .post(format!("{root}/v1/responses"))
+            .header(
+                "x-codex-mixin-internal-device",
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .bearer_auth("gateway-key")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
+        assert!(requests.lock().unwrap().is_empty());
+    }
+    let invite = common::tokio_cli(server.path())
+        .args([
+            "--no-tui", "remote", "invite", "--url", &root, "--name", "laptop",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(invite.status.success());
+    let link = String::from_utf8(invite.stdout).unwrap();
+    let (_, code) = link.trim().split_once('#').unwrap();
+    let grant: Value = client
+        .post(format!("{root}/mixin/v1/pair"))
+        .bearer_auth(code)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = grant["key"].as_str().unwrap();
+    let response = client
+        .post(format!("{root}/mixin/v1/responses"))
+        .bearer_auth(key)
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("response.completed"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "gpt-test");
+    assert!(!requests[0].headers.values().any(|value| {
+        value
+            .as_bytes()
+            .windows(key.len())
+            .any(|w| w == key.as_bytes())
+    }));
+}
+
+#[tokio::test]
+async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = tempfile::tempdir().unwrap();
+    let laptop = tempfile::tempdir().unwrap();
+    // No such model exists in the laptop's prices. The host's long-context
+    // tier must apply to the 12 input tokens even through a virtual route.
+    fs::write(
+        server.path().join("models_dev_api.json"),
+        json!({
+            "vendor": {"models": {"m0": {"cost": {"input": 1, "output": 2,
+                "tiers": [{"tier": {"type":"context","size":10}, "input":3, "output":4}]
+            }}, "m1": {"cost": {"input":2,"output":4}}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let requests = QuotaWarmupRequests::default();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let hits = reads.clone();
+    let app =
+        Router::new()
+            .route(
+                "/v1/responses",
+                post(
+                    |State(requests): State<QuotaWarmupRequests>,
+                     headers: HeaderMap,
+                     body: String| async move {
+                        let model = record_quota_warmup_body(&requests, headers, body);
+                        // The first host call succeeds. The laptop then encounters a
+                        // depleted primary and receives the status delta before the reply.
+                        if model == "m2" || (model == "m0" && requests.lock().unwrap().len() > 1) {
+                            return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        }
+                        quota_warmup_http_response(&model)
+                    },
+                ),
+            )
+            .route(
+                "/quota",
+                axum::routing::get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { axum::Json(json!({"used": 3, "limit": 10, "internal": "vendor-only"})) }
+                }),
+            )
+            .with_state(requests.clone());
+    let vendor = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut provider = ProviderPreset::Custom.create("vendor", "vendor-only");
+    provider.base_url = upstream.clone();
+    provider.quota_url = Some(format!("{upstream}/quota"));
+    provider.model_source = ProviderModelSource::Static;
+    provider.model_selection = ModelSelectionMode::All;
+    // The remote's full selection must survive the ordinary new-model limit.
+    provider.cached_models = (0..12)
+        .map(|index| ProviderModel {
+            id: format!("m{index}"),
+            context_window: Some(98_304),
+            supports_image: Some(true),
+            ..Default::default()
+        })
+        .collect();
+    save_stored_config_to_path(
+        &server.path().join("config.json"),
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            failover_routes: vec![codex_mixin::config::FailoverRoute {
+                id: Some("work".into()),
+                source: "m0-vendor".into(),
+                fallbacks: vec!["m1-vendor".into()],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut gateway = common::Gateway(
+        common::tokio_cli(server.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&server.path().join("runtime.json"), &mut gateway.0).await;
+    let root = format!("http://{}", runtime.bind);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let models = format!("{root}/mixin/v1/models");
+    assert_eq!(
+        client
+            .get(&models)
+            .header("x-codex-mixin-internal-device", "untrusted")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let invitation = common::tokio_cli(server.path())
+        .args([
+            "--no-tui", "remote", "invite", "--url", &root, "--name", "laptop", "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(invitation.status.success());
+    let invitation: Value = serde_json::from_slice(&invitation.stdout).unwrap();
+    let link = invitation["link"].as_str().unwrap();
+    let join = |id: &str| {
+        let mut cmd = common::tokio_cli(laptop.path());
+        cmd.env("PAIR_LINK", link).args([
+            "--no-tui",
+            "remote",
+            "join",
+            "--link",
+            "@env:PAIR_LINK",
+            "--id",
+            id,
+            "--json",
+        ]);
+        cmd
+    };
+    let joined = join("vps").output().await.unwrap();
+    assert!(
+        joined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&joined.stdout).unwrap()["model_count"],
+        13
+    );
+    let replay = join("another").output().await.unwrap();
+    assert!(!replay.status.success());
+    assert!(!String::from_utf8_lossy(&replay.stderr).contains(link));
+    let config = load_stored_config_from_path(&laptop.path().join("config.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.providers.len(), 1);
+    let remote = &config.providers[0];
+    assert_eq!(remote.effective_selected_models().len(), 13);
+    assert_ne!(remote.auth.api_key, "vendor-only");
+    let directory = client
+        .get(&models)
+        .bearer_auth(&remote.auth.api_key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let revision = directory.headers()["etag"].clone();
+    let published: Value = directory.json().await.unwrap();
+    assert!(published["data"].as_array().unwrap().iter().any(|entry| {
+        entry["id"] == "auto/work" && entry["origin"]["route_kind"] == "failover"
+    }));
+    let revalidate = || {
+        client
+            .get(&models)
+            .bearer_auth(&remote.auth.api_key)
+            .header("if-none-match", &revision)
+            .send()
+    };
+    assert_eq!(
+        revalidate().await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+    let listed = common::tokio_cli(laptop.path())
+        .args(["--no-tui", "providers", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("13/13"));
+    let unknown = common::tokio_cli(laptop.path())
+        .args([
+            "--no-tui",
+            "providers",
+            "select",
+            "vps",
+            "--model",
+            "unpublished",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!unknown.status.success());
+    // Local automatic-review aliases and unscoped account operations do not
+    // appear in the directory that this device was granted.
+    let hidden = client
+        .post(format!("{root}/mixin/v1/responses"))
+        .bearer_auth(&remote.auth.api_key)
+        .json(&json!({"model":"codex-auto-review","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
+    for path in ["images/generations", "images/edits"] {
+        let image = client
+            .post(format!("{root}/mixin/v1/{path}"))
+            .bearer_auth(&remote.auth.api_key)
+            .json(&json!({"prompt":"test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(image.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(remote.cached_models.iter().any(|m| m.id == "m0-vendor"
+        && m.context_window == Some(98_304)
+        && m.supports_image == Some(true)));
+    let quota = common::tokio_cli(laptop.path())
+        .args(["--no-tui", "quota", "--provider", "vps/vendor", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(quota.status.success());
+    let rows: Value = serde_json::from_slice(&quota.stdout).unwrap();
+    assert_eq!(rows[0]["provider_id"], "vps/vendor");
+    assert_eq!(rows[0]["remaining"], 7.0);
+    assert!(rows[0].get("raw").is_none());
+    let status = common::tokio_cli(laptop.path())
+        .args(["--no-tui", "remote", "status", "vps", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success());
+    let info: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(info["providers"][0]["id"], "vendor");
+    let entry = info["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["remote_id"] == "m0-vendor")
+        .unwrap();
+    assert_eq!(entry["origin"]["provider_id"], "vendor");
+    assert_eq!(entry["origin"]["model_id"], "m0");
+    assert_eq!(
+        entry["origin"]["price_usd_per_million"]["base"]["input"],
+        1.0
+    );
+    assert_eq!(info["quotas"][0]["provider_id"], "vps/vendor");
+    assert!(
+        info["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "vps/auto/work"
+                && model["remote_id"] == "auto/work"
+                && model["selected"] == true)
+    );
+    let cached = client
+        .get(format!("{root}/mixin/v1/quotas"))
+        .bearer_auth(&remote.auth.api_key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!cached.contains("vendor-only"));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let inference = || {
+        client
+            .post(format!("{root}/mixin/v1/responses"))
+            .bearer_auth(&remote.auth.api_key)
+            .json(&json!({"model":"auto/work","input":"hello","stream":true}))
+            .send()
+    };
+    let response = inference()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("response.completed"));
+    assert!(!response.contains("mixin.route"));
+    assert_eq!(requests.lock().unwrap()[0].body["model"], "m0");
+    // The laptop deliberately keeps the original menu. A new fallback on
+    // the host must still be accounted to the provider that served it.
+    let mut manual = config.clone();
+    manual.providers[0].model_refresh = Some(codex_mixin::provider::ModelRefreshPolicy {
+        enabled: false,
+        interval_seconds: codex_mixin::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS,
+    });
+    save_stored_config_to_path(&laptop.path().join("config.json"), &manual).unwrap();
+    let mut local = common::Gateway(
+        common::tokio_cli(laptop.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let listening = wait_for_runtime(&laptop.path().join("runtime.json"), &mut local.0).await;
+    let reply = client
+        .post(format!("http://{}/v1/responses", listening.bind))
+        .json(&json!({"model":"vps/auto/work","stream":true,"input":"from laptop"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reply.contains("response.completed"));
+    assert!(!reply.contains("mixin.route"));
+    let local_turns = common::tokio_cli(laptop.path())
+        .args([
+            "--no-tui",
+            "usage",
+            "--turns",
+            "--provider",
+            "vps",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(local_turns.status.success());
+    let turns: Value = serde_json::from_slice(&local_turns.stdout).unwrap();
+    assert_eq!(turns[0]["provider_id"], "vps/vendor");
+    assert_eq!(turns[0]["catalog_slug"], "vps/auto/work");
+    assert_eq!(turns[0]["upstream_model_id"], "m1");
+    assert_eq!(turns[0]["estimated_cost_usd"], 0.000036);
+    let cloud = common::tokio_cli(laptop.path())
+        .args([
+            "--no-tui", "remote", "usage", "vps", "--days", "1", "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(cloud.status.success());
+    let usage: Value = serde_json::from_slice(&cloud.stdout).unwrap();
+    assert_eq!(usage[0]["provider_id"], "vps/vendor");
+    assert_eq!(usage[0]["request_count"], 1);
+    assert_eq!(usage[0]["estimated_cost_usd"], 0.000048);
+    assert_eq!(usage[1]["model_id"], "m1");
+    assert_eq!(
+        usage[1]["estimated_cost_usd"],
+        turns[0]["estimated_cost_usd"]
+    );
+    assert!(!String::from_utf8_lossy(&cloud.stdout).contains("from laptop"));
+    let daily = || {
+        client
+            .get(format!("{root}/mixin/v1/usage/daily?days=1"))
+            .bearer_auth(&remote.auth.api_key)
+            .send()
+    };
+    let rows: Value = daily()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(rows[0]["day"].is_number());
+    assert!(rows[0].get("session").is_none());
+    assert!(rows[0].get("client").is_none());
+    assert_eq!(
+        client
+            .get(format!("{root}/mixin/v1/usage/turns"))
+            .bearer_auth(&remote.auth.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // A published and a retired model share one provider and time bucket.
+    // The device must see only the surviving model in every aggregate.
+    let path = server.path().join("config.json");
+    let mut host = load_stored_config_from_path(&path).unwrap().unwrap();
+    host.failover_routes = vec![codex_mixin::config::FailoverRoute {
+        id: None,
+        source: "m2-vendor".into(),
+        fallbacks: vec!["m1-replacement".into()],
+    }];
+    host.providers[0]
+        .cached_models
+        .retain(|model| matches!(model.id.as_str(), "m1" | "m2"));
+    let mut replacement = host.providers[0].clone();
+    replacement.id = "replacement".into();
+    replacement.cached_models.retain(|m| m.id == "m1");
+    host.providers.push(replacement);
+    save_stored_config_to_path(&path, &host).unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let result = revalidate().await.unwrap();
+            if result.status() == StatusCode::OK {
+                let body: Value = result.json().await.unwrap();
+                if body["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["id"] == "m1-replacement")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rows: Vec<Value> = daily().await.unwrap().json().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["model_id"], "m1");
+    for window in ["24h", "7d"] {
+        let series = common::tokio_cli(laptop.path())
+            .args([
+                "--no-tui",
+                "remote",
+                "usage",
+                "vps",
+                "--series",
+                "--window",
+                window,
+                "--by-provider",
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            series.status.success(),
+            "{}",
+            String::from_utf8_lossy(&series.stderr)
+        );
+        let buckets: Vec<Value> = serde_json::from_slice(&series.stdout).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0]["provider_id"], "vps/vendor");
+        assert_eq!(buckets[0]["requests"], 1);
+        assert_eq!(
+            buckets[0]["estimated_cost_usd"],
+            turns[0]["estimated_cost_usd"]
+        );
+        assert!(buckets[0].get("session").is_none());
+    }
+    let switched = client
+        .post(format!("http://{}/v1/responses", listening.bind))
+        .json(&json!({"model":"m2-vendor-vps","input":"pinned directory","stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(switched.contains("response.completed"));
+    assert!(!switched.contains("mixin.route"));
+    let turns: Vec<Value> = client
+        .get(format!(
+            "http://{}/v1/usage/turns?provider=vps",
+            listening.bind
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(turns[0]["catalog_slug"], "m2-vendor-vps");
+    assert_eq!(turns[0]["provider_id"], "vps/replacement");
+    assert_eq!(turns[0]["upstream_model_id"], "m1");
+    assert_eq!(turns[0]["estimated_cost_usd"], 0.000036);
+    let revoked = common::tokio_cli(server.path())
+        .args([
+            "--no-tui",
+            "remote",
+            "revoke",
+            invitation["id"].as_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(revoked.status.success());
+    // Conditional catalog reads must authenticate even when the ETag matches.
+    assert_eq!(
+        revalidate().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(daily().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        inference().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{root}/mixin/v1/quotas"))
+            .bearer_auth(&remote.auth.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    vendor.abort();
 }
 
 #[derive(Clone)]

@@ -318,6 +318,16 @@ impl AppState {
         self.catalog.fetch_models().await
     }
 
+    /// Model discovery for CLI and HTTP consumers, including pricing and
+    /// origin. Inference paths use the lighter internal catalog.
+    pub async fn model_directory(
+        &self,
+    ) -> Result<Vec<crate::provider::DirectoryModel>, GatewayError> {
+        self.catalog
+            .directory(Arc::clone(&self.cache_shapes.usage().prices))
+            .await
+    }
+
     pub async fn fetch_official_models_catalog(&self, source_url: &str) -> anyhow::Result<Value> {
         crate::catalog::official::fetch_cached_catalog(source_url).await
     }

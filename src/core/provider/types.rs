@@ -157,6 +157,10 @@ impl ProviderRequestPolicy {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct ProviderModel {
     pub id: String,
+    /// The remote gateway's selected endpoint and rates. Local origins are
+    /// projected on read, never persisted as a second source of pricing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Box<super::ModelOrigin>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -334,6 +338,9 @@ pub struct QuotaWarmupPolicy {
 
 /// Shortest background refresh interval a provider may request.
 pub const MIN_MODEL_REFRESH_INTERVAL_SECONDS: u64 = 30;
+/// Keep metadata-only directory revalidation on the same cycle as discovery.
+pub const PROVIDER_MODEL_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
 
 impl ProviderDefinition {
     /// Discovery scheduling and the standalone report hook read these from
@@ -564,6 +571,9 @@ impl ProviderDefinition {
             self.id
         );
         validate_base_url(self)?;
+        if self.is_remote_mixin() {
+            super::remote::validate(self)?;
+        }
         for (model, context_window) in &self.model_context_overrides {
             ensure!(
                 *context_window > 0,

@@ -11,6 +11,8 @@
 //!   `daily` covers twice the range so the page can compare against the
 //!   previous period of equal length. Optional `since_ms`/`until_ms` (both
 //!   or neither) narrow `turns` to one chart bucket.
+//!   With `remote=<id>` this returns `remote`, `daily` and, for one day,
+//!   `hourly` counters by provider. Turn queries stay on the local gateway.
 //! - `GET /api/routes` -> `{routes, models}` from `route list --json` and
 //!   `route models --json`.
 //! - `GET /api/quota?provider=<id>` -> `quota --json` with an optional provider filter; `GET /api/doctor` ->
@@ -529,6 +531,7 @@ impl UsageDays {
 struct UsageDetailsQuery {
     #[serde(default)]
     days: UsageDays,
+    remote: Option<String>,
     /// Optional chart bucket `[since_ms, until_ms)`; narrows `turns` only.
     since_ms: Option<u64>,
     until_ms: Option<u64>,
@@ -599,6 +602,46 @@ async fn context_stats(Query(query): Query<ContextQuery>) -> Result<Json<Value>,
 }
 
 async fn usage_details(Query(query): Query<UsageDetailsQuery>) -> Result<Json<Value>, ApiError> {
+    if let Some(remote) = query.remote.as_deref() {
+        if remote.is_empty()
+            || remote.len() > 64
+            || !remote.as_bytes()[0].is_ascii_alphanumeric()
+            || !remote
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || query.since_ms.is_some()
+            || query.until_ms.is_some()
+        {
+            return Err(ApiError::invalid("invalid remote usage query".to_owned()));
+        }
+        let daily_args = [
+            "remote",
+            "usage",
+            remote,
+            "--daily",
+            "--json",
+            "--days",
+            query.days.comparison_arg(),
+        ];
+        if matches!(query.days, UsageDays::Day) {
+            let hourly_args = [
+                "remote",
+                "usage",
+                remote,
+                "--series",
+                "--window",
+                "24h",
+                "--by-provider",
+                "--json",
+            ];
+            let (daily, hourly) = tokio::try_join!(run_json(&daily_args), run_json(&hourly_args))?;
+            return Ok(Json(
+                json!({"remote":remote, "daily":daily, "hourly":hourly}),
+            ));
+        }
+        let daily = run_json(&daily_args).await?;
+        return Ok(Json(json!({"remote":remote, "daily":daily})));
+    }
     let days = query.days.arg();
     let daily_args = [
         "usage",
@@ -651,7 +694,12 @@ async fn routes() -> Result<Json<Value>, ApiError> {
 }
 
 async fn keys() -> Result<Json<Value>, ApiError> {
-    Ok(Json(run_json(&["config", "keys", "list", "--json"]).await?))
+    let (mut keys, devices) = tokio::try_join!(
+        run_json(&["config", "keys", "list", "--json"]),
+        run_json(&["remote", "devices", "--json"])
+    )?;
+    keys["devices"] = devices["devices"].clone();
+    Ok(Json(keys))
 }
 
 #[derive(Deserialize)]
@@ -665,9 +713,13 @@ async fn quota(Query(query): Query<QuotaQuery>) -> Result<Json<Value>, ApiError>
     };
     if provider.is_empty()
         || provider.len() > 256
-        || !provider
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        || provider.split('/').count() > 2
+        || !provider.split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
     {
         return Err(ApiError::invalid("invalid quota provider id".to_owned()));
     }
@@ -1269,6 +1321,9 @@ async fn action(
     } else {
         Value::Null
     };
+    if matches!(action, PanelAction::RemoteInvite { .. }) {
+        stdout.clear();
+    }
     Ok(Json(
         json!({ "ok": true, "stdout": stdout, "json": parsed }),
     ))
@@ -1287,6 +1342,11 @@ async fn action_stream(
     State(state): State<Shared>,
     Json(action): Json<PanelAction>,
 ) -> Result<Response, ApiError> {
+    if matches!(action, PanelAction::RemoteInvite { .. }) {
+        return Err(ApiError::invalid(
+            "pairing links cannot be streamed to the operation log".to_owned(),
+        ));
+    }
     let invocations = action.invocations().map_err(ApiError::invalid)?;
     let guard = state
         .action_lock

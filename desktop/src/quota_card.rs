@@ -39,12 +39,17 @@ pub struct MiniActivityBar {
     pub current: bool,
 }
 
-/// Local gateway spend summary for one provider across 24h, 7d and 30d.
+/// Keep unknown prices separate for each range and gateway.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderSpendSummary {
+    pub unpriced_24h: u64,
+    pub unpriced_7d: u64,
+    pub unpriced_30d: u64,
     pub cost_24h: f64,
     pub cost_7d: f64,
     pub cost_30d: f64,
+    pub requests_24h: u64,
+    pub requests_7d: u64,
     pub requests_30d: u64,
 }
 
@@ -268,7 +273,22 @@ fn format_currency_amount(value: f64, currency: Option<&str>) -> String {
     if tiny { format!("<{amount}") } else { amount }
 }
 
-fn format_usd(value: f64) -> String {
+pub(crate) fn format_usd(value: f64, partial: bool) -> String {
+    // Retain microdollars for a partial estimate rather than combining
+    // a lower bound with the small-value display's less-than sign.
+    if partial {
+        return if value < 0.01 {
+            format!("\u{2265}${value:.6}")
+        } else {
+            format!("\u{2265}${value:.2}")
+        };
+    }
+    if value > 0.0 && value < 0.0001 {
+        return "<$0.0001".to_owned();
+    }
+    if value > 0.0 && value < 0.01 {
+        return format!("${value:.4}");
+    }
     format!("${value:.2}")
 }
 
@@ -532,7 +552,7 @@ fn render_quota_row(
 
 fn render_spend_footer(spend: &ProviderSpendSummary, compact: bool, cx: &App) -> AnyElement {
     let colors = cx.theme().colors;
-    let metric = |window_label: &'static str, value: f64| {
+    let metric = |window_label: &'static str, value: f64, requests: u64, unpriced: u64| {
         h_flex()
             .gap_1()
             .items_baseline()
@@ -547,7 +567,11 @@ fn render_spend_footer(spend: &ProviderSpendSummary, compact: bool, cx: &App) ->
                     .text_size(px(if compact { 11.5 } else { 12.5 }))
                     .font_semibold()
                     .text_color(colors.foreground)
-                    .child(format_usd(value)),
+                    .child(if unpriced > 0 && requests == unpriced {
+                        "\u{2014}".to_owned()
+                    } else {
+                        format_usd(value, unpriced > 0)
+                    }),
             )
     };
     v_flex()
@@ -571,9 +595,24 @@ fn render_spend_footer(spend: &ProviderSpendSummary, compact: bool, cx: &App) ->
         .child(
             h_flex()
                 .gap_3()
-                .child(metric("24h", spend.cost_24h))
-                .child(metric("7d", spend.cost_7d))
-                .child(metric("30d", spend.cost_30d)),
+                .child(metric(
+                    "24h",
+                    spend.cost_24h,
+                    spend.requests_24h,
+                    spend.unpriced_24h,
+                ))
+                .child(metric(
+                    "7d",
+                    spend.cost_7d,
+                    spend.requests_7d,
+                    spend.unpriced_7d,
+                ))
+                .child(metric(
+                    "30d",
+                    spend.cost_30d,
+                    spend.requests_30d,
+                    spend.unpriced_30d,
+                )),
         )
         .into_any_element()
 }
@@ -722,6 +761,27 @@ pub fn render_quota_card(
         })
         .font_features(tabular_figures)
         .child(header)
+        .when_some(
+            entries
+                .first()
+                .and_then(|e| e.fetched_at.as_deref())
+                .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                .filter(|_| !compact),
+            |card, stamp| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(t!(
+                            "usage.quota_time",
+                            time = stamp
+                                .with_timezone(&chrono::Local)
+                                .format("%H:%M:%S")
+                                .to_string()
+                        )),
+                )
+            },
+        )
         .when(!rows.is_empty(), |card| {
             card.child(
                 v_flex()

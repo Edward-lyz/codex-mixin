@@ -2,6 +2,10 @@
 
 The panel still executes the real CLI. `POST /api/actions` retains its final JSON response for existing consumers. The Web interface uses authenticated `POST /api/actions/stream` with the same allowlisted action body and bearer token.
 
+The `remote_invite` action takes `name` and `url` through the non-streaming endpoint only. It returns a single-use link in `json.link` with empty `stdout` to keep it out of the operation log. The authenticated `GET /api/keys` includes devices and pending invitations. Use `remote_revoke` with the device ID to revoke either. The existing `provider_add` action accepts preset `remote-mixin` and passes the link through the secret field `options.key`.
+
+Use `GET /api/usage?remote=vps&days=7` to view a paired gateway by its local provider ID. The response contains `remote` and `daily` for the selected period and the preceding comparison period. With `days=1` the response also includes `hourly` buckets by provider. Each row includes the local gateway prefix in `provider_id`. The gateway reports totals across devices for currently published models. Turn details and time bucket queries using `since_ms` or `until_ms` are local only.
+
 The response is `application/x-ndjson`, with one JSON object per line:
 
 | Type | Fields | Meaning |

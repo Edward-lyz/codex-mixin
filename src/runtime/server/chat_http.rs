@@ -20,6 +20,7 @@ pub(super) async fn chat(
         .as_str()
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
+    super::remote::check_model(&state, &headers, &requested_model)?;
     let route = state.gateway.resolve_model_route(&requested_model).await?;
     let (converted, _) = crate::images::normalize_provider_images_blocking(converted).await?;
     let stream =

@@ -16,8 +16,8 @@ use codex_mixin::platform::{
     remove_startup_service, show_notification, start_startup_service, startup_service_status,
     stop_startup_service,
 };
-use codex_mixin::provider::ProviderModelSource;
-use codex_mixin::server::{LiveGateway, ServeExit, serve_with_reloads};
+use codex_mixin::provider::{PROVIDER_MODEL_REFRESH_INTERVAL, ProviderModelSource};
+use codex_mixin::server::{LiveGateway, ServeExit, serve_with_remote};
 use codex_mixin::web_search::WebSearchCapabilities;
 
 use crate::cli::commands::connect::codex::{
@@ -464,7 +464,6 @@ use logging::log_gateway_configuration;
 pub(in crate::cli) const CODEX_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(in crate::cli) const OFFICIAL_CODEX_CATALOG_REFRESH_INTERVAL: Duration =
     Duration::from_secs(6 * 60 * 60);
-pub(in crate::cli) const PROVIDER_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const AGY_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Longest wait before a provider whose model refresh keeps failing is tried again.
 const PROVIDER_MODEL_REFRESH_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
@@ -597,13 +596,67 @@ async fn async_codex_auth_fingerprint(
     }
 }
 
-async fn watch_runtime_config(
+// Keep validators in memory for exactly the life of this client. A fresh
+// client always reads the full directory, including its current permissions.
+type RemoteRevisions = std::collections::HashMap<String, (std::time::Instant, Option<String>)>;
+
+async fn sync_remote_catalogs(
+    targets: Vec<(String, Duration)>,
+    scheduled: std::time::Instant,
+    mut revisions: RemoteRevisions,
+    managed: bool,
+) -> RemoteRevisions {
+    use futures_util::{StreamExt, stream};
+
+    revisions.retain(|id, _| targets.iter().any(|(current, _)| current == id));
+    let due = targets
+        .into_iter()
+        .filter_map(|(id, period)| {
+            let known = revisions.get(&id);
+            if known.is_some_and(|(last, _)| scheduled.duration_since(*last) < period) {
+                return None;
+            }
+            Some((id, known.and_then(|(_, tag)| tag.clone())))
+        })
+        .collect::<Vec<_>>();
+    // Match the existing quota fan-out; a slow gateway must not hold up
+    // another gateway or the live configuration watcher.
+    const MAX_CONCURRENT_DIRECTORIES: usize = 4;
+    let updates = stream::iter(due)
+        .map(|(id, tag)| async move {
+            let result = codex_mixin::application::provider::remote::refresh(id.clone(), tag).await;
+            (id, result)
+        })
+        .buffer_unordered(MAX_CONCURRENT_DIRECTORIES);
+    tokio::pin!(updates);
+    let mut changed = false;
+    while let Some((id, result)) = updates.next().await {
+        let tag = match result {
+            Ok((tag, updated)) => {
+                changed |= updated;
+                tag
+            }
+            Err(error) => {
+                tracing::warn!(provider_id = id, %error, "could not refresh remote models");
+                None
+            }
+        };
+        revisions.insert(id, (scheduled, tag));
+    }
+    if managed {
+        refresh_client_models_after_change(changed).await;
+    }
+    revisions
+}
+
+pub(in crate::cli) async fn watch_runtime_config(
     live: &mut LiveGateway,
     config: GatewayConfig,
-    mut metadata: RuntimeMetadata,
-    owner: Arc<RuntimeMetadataGuard>,
+    mut metadata: Option<(RuntimeMetadata, Arc<RuntimeMetadataGuard>)>,
     mut official_changes: tokio::sync::watch::Receiver<u64>,
 ) -> ServeExit {
+    use futures_util::StreamExt;
+    let bind = config.bind;
     let mut served = serving_view(config);
     // An initial read catches a save that raced with startup.
     let mut observed = None;
@@ -611,11 +664,35 @@ async fn watch_runtime_config(
     let mut keychain_tick = 0u32;
     let mut pending_official = false;
     let mut catalog_task_running = true;
+    // Check a remote revision at the existing minimum refresh interval.
+    // Keep slow VPS requests out of both the reload loop and local discovery.
+    let cadence = Duration::from_secs(codex_mixin::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS);
+    let mut remote_tick = tokio::time::interval(cadence);
+    remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut revisions = RemoteRevisions::new();
     let mut interval = tokio::time::interval(RUNTIME_CONFIG_WATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            Some(next) = pending.next(), if !pending.is_empty() => {
+                revisions = next;
+                continue;
+            }
+            scheduled = remote_tick.tick(), if pending.is_empty() => {
+                let targets = served.providers.iter()
+                    .filter(|p| p.enabled && p.is_remote_mixin() && p.model_refresh.is_none_or(|policy| policy.enabled))
+                    .map(|p| (p.id.clone(), p.model_refresh.map_or(cadence, |policy| Duration::from_secs(policy.interval_seconds))))
+                    .collect::<Vec<_>>();
+                if targets.is_empty() {
+                    revisions.clear();
+                } else {
+                    pending.push(sync_remote_catalogs(targets, scheduled.into_std(),
+                        std::mem::take(&mut revisions), metadata.is_some()));
+                }
+                continue;
+            }
             changed = official_changes.changed(), if catalog_task_running => {
                 if changed.is_err() {
                     catalog_task_running = false;
@@ -627,9 +704,18 @@ async fn watch_runtime_config(
         }
         let applied = async {
             let mut stamp = async_config_fingerprint().await?;
-            let codex_stamp =
-                async_codex_auth_fingerprint(observed_codex.as_ref(), &mut keychain_tick).await?;
-            let codex_changed = observed_codex.as_ref() != Some(&codex_stamp);
+            // Foreground servers follow saved provider edits, including a
+            // freshly synchronized remote directory. Only a managed service
+            // reconciles the host's Codex account and keychain.
+            let codex_stamp = if metadata.is_some() {
+                Some(
+                    async_codex_auth_fingerprint(observed_codex.as_ref(), &mut keychain_tick)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let codex_changed = observed_codex != codex_stamp;
             if observed == Some(stamp) && !codex_changed && !pending_official {
                 return Ok(());
             }
@@ -642,7 +728,6 @@ async fn watch_runtime_config(
                     stamp = async_config_fingerprint().await?;
                 }
             }
-            let bind = metadata.bind;
             let next =
                 blocking(move || codex_mixin::application::lifecycle::reload_for_listener(bind))
                     .await?;
@@ -655,7 +740,8 @@ async fn watch_runtime_config(
                 pending_official = false;
                 tracing::info!(%bind, "gateway state reloaded from stored configuration");
             }
-            if let Some(refresh_config) = catalog_refresh_config
+            if metadata.is_some()
+                && let Some(refresh_config) = catalog_refresh_config
                 && let Err(error) = blocking(move || {
                     let codex_config = resolve_codex_config_path(None)?;
                     if !codex_config_is_managed(&codex_config) {
@@ -679,14 +765,16 @@ async fn watch_runtime_config(
             }
             // Record the revision we actually read. A concurrent write gets
             // another pass; a rejected candidate never claims to be applied.
-            metadata.config_fingerprint = stamp;
-            let saved = metadata.clone();
-            // An in-flight blocking write can outlive cancellation of this
-            // watcher. Retain ownership until the write has actually finished.
-            let writer = Arc::clone(&owner);
-            blocking(move || writer.publish(&saved, None, || {})).await?;
+            if let Some((metadata, owner)) = metadata.as_mut() {
+                metadata.config_fingerprint = stamp;
+                let saved = metadata.clone();
+                // An in-flight blocking write can outlive cancellation of this
+                // watcher. Retain ownership until the write has actually finished.
+                let writer = Arc::clone(owner);
+                blocking(move || writer.publish(&saved, None, || {})).await?;
+            }
             observed = Some(stamp);
-            observed_codex = Some(codex_stamp);
+            observed_codex = codex_stamp;
             anyhow::Ok(())
         }
         .await;
@@ -758,7 +846,7 @@ fn model_refresh_targets(
 ) -> Vec<ProviderModelRefreshTarget> {
     providers
         .iter()
-        .filter(|provider| provider.enabled)
+        .filter(|provider| provider.enabled && !provider.is_remote_mixin())
         .filter(|provider| {
             matches!(provider.preset_id.as_deref(), Some("agy" | "claude-code"))
                 || provider.discovered_credential.is_some()
@@ -1243,9 +1331,16 @@ pub(in crate::cli) async fn start(
         }
     });
     let owner = Arc::clone(&runtime_guard);
-    let result = serve_with_reloads(config.clone(), listener, async move |live| {
-        watch_runtime_config(live, config, runtime, owner, reload_receiver).await
-    })
+    let result = serve_with_remote(
+        config.clone(),
+        listener,
+        codex_mixin::server::RemoteApi::Shared(
+            codex_mixin::application::provider::quota::published,
+        ),
+        async move |live| {
+            watch_runtime_config(live, config, Some((runtime, owner)), reload_receiver).await
+        },
+    )
     .await
     .map(|_| ());
     refresh_task.abort();

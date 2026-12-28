@@ -7,8 +7,8 @@ use codex_mixin::config::{
 };
 use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{
-    ModelSelectionMode, OAuthBindingIssue, OAuthBindingState, ProviderDefinition, ProviderModel,
-    ProviderProtocol, spec_for,
+    ModelOrigin, ModelSelectionMode, OAuthBindingIssue, OAuthBindingState, ProviderDefinition,
+    ProviderModel, ProviderProtocol, spec_for,
 };
 use console::style;
 use serde_json::json;
@@ -34,6 +34,22 @@ pub(in crate::cli) use models::{
     discover_models, discover_models_with_output, probe_selected_models, select_models,
     test_provider,
 };
+
+pub(in crate::cli) async fn join_remote(
+    link: &str,
+    id: Option<String>,
+    display_name: Option<String>,
+) -> anyhow::Result<(String, usize)> {
+    use codex_mixin::application::provider::{after_provider_commit_async, discovery, remote};
+    let id = remote::join(link, id, display_name).await?;
+    let result = after_provider_commit_async(
+        "remote model discovery",
+        discovery::refresh_provider_models(&id),
+    )
+    .await?;
+    models::sync_model_clients().await?;
+    Ok((id, result.model_count))
+}
 
 #[derive(Debug, clap::Args)]
 pub(in crate::cli) struct TestProviderOptions {
@@ -102,6 +118,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
         }
     }
     if json_output {
+        let prices = std::cell::OnceCell::new();
         let mut providers = config
             .providers
             .iter()
@@ -171,12 +188,13 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                     "baidu_auth_bridge": provider.request_policy.baidu_auth_bridge,
                     "baidu_code_report": provider.request_policy.baidu_code_report,
                     "model_refresh": provider.model_refresh,
-                    "selected_models": provider.selected_models,
+                    "selected_models": provider.effective_selected_models(),
                     "model_order": provider.model_order,
                     "new_models": provider.new_models,
                     "unavailable_selected_models": unavailable_selected_models,
                     "cached_models": provider.cached_models.iter().map(|model| {
                         let mut named = model.clone();
+                        named.origin = ModelOrigin::from_provider(provider, model, &prices);
                         named.display_name = Some(codex_mixin::provider::provider_model_display_name(model, provider));
                         named
                     }).collect::<Vec<_>>(),
@@ -235,7 +253,11 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         if let Some(official) = &official_provider {
-            providers.insert(0, official_provider_view(official, load_official_models()?));
+            let mut models = load_official_models()?;
+            for model in &mut models {
+                model.origin = ModelOrigin::from_provider(official, model, &prices);
+            }
+            providers.insert(0, official_provider_view(official, models));
         }
         println!(
             "{}",
@@ -286,8 +308,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                 protocol_name(provider.protocol),
                 format!(
                     "{}/{}",
-                    provider.selected_models.len(),
-                    provider.cached_models.len()
+                    readiness.selected_model_count, readiness.available_model_count
                 ),
                 readiness.routable_model_count.to_string(),
                 readiness.status.as_str().to_owned(),

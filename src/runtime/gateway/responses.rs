@@ -61,6 +61,14 @@ where
                 Ok(bytes) => {
                     for event in decoder.push(&bytes) {
                         let event_name = event.event.as_deref().unwrap_or("message");
+                        if event_name == crate::provider::remote::ROUTE_EVENT {
+                            // The mapper owns observation for bounded Responses
+                            // streams. Other streams already observed this hop.
+                            if let Some(report) = observer.as_mut() {
+                                report.observe_route(&event.data);
+                            }
+                            continue;
+                        }
                         if event.data == "[DONE]" {
                             if custom_timeout.is_some() {
                                 break 'read;

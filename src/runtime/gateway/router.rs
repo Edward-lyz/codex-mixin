@@ -164,6 +164,12 @@ pub(crate) fn stable_session_routing(
         Ok((!value.is_empty()).then_some(value))
     };
     let thread_id = read_header("thread-id")?;
+    // The device credential is removed at ingress. Scope body-derived session
+    // keys as well as thread/parent IDs so equal prompts on paired machines
+    // cannot share a mutable archive or backend affinity.
+    let device = read_header(crate::gateway_access::DEVICE_HEADER)?
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    let namespace = device.unwrap_or(uuid::Uuid::NAMESPACE_URL);
     let x_session_id = read_header("x-session-id")?;
     let session_id = read_header("session-id")?;
     let opencode_session = read_header(crate::provider::OPENCODE_SESSION_HEADER)?;
@@ -208,14 +214,10 @@ pub(crate) fn stable_session_routing(
         }
         return Ok(Some(super::UpstreamRouting {
             session_id: thread_id.to_owned(),
-            hash_key: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, cache_namespace.as_bytes())
-                .to_string(),
+            hash_key: uuid::Uuid::new_v5(&namespace, cache_namespace.as_bytes()).to_string(),
             // Backend affinity is shared; mutable archives belong to each thread.
-            context_hash_key: uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_URL,
-                context_namespace.as_bytes(),
-            )
-            .to_string(),
+            context_hash_key: uuid::Uuid::new_v5(&namespace, context_namespace.as_bytes())
+                .to_string(),
             derived: false,
         }));
     }
@@ -230,8 +232,12 @@ pub(crate) fn stable_session_routing(
     let Some(session_id) = explicit.or_else(|| derived_conversation_session(headers, body)) else {
         return Ok(None);
     };
-    let hash_key =
-        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, session_id.as_bytes()).to_string();
+    let hash_key = uuid::Uuid::new_v5(&namespace, session_id.as_bytes()).to_string();
+    let session_id = if device.is_some() {
+        hash_key.clone()
+    } else {
+        session_id
+    };
     Ok(Some(super::UpstreamRouting {
         context_hash_key: hash_key.clone(),
         hash_key,

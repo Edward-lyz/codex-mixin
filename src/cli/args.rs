@@ -234,6 +234,11 @@ pub(super) enum Command {
         #[arg(long, requires = "turns")]
         agent: Option<String>,
     },
+    /// Pair computers with a personal Mixin gateway.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
     /// Back up, restore, or inspect the Codex Mixin configuration.
     Config {
         #[command(subcommand)]
@@ -275,7 +280,7 @@ pub(super) enum Command {
         #[arg(short, long)]
         follow: bool,
     },
-    #[command(hide = true)]
+    /// Run the gateway in the foreground, optionally only for paired devices.
     Serve {
         #[arg(long)]
         bind: Option<SocketAddr>,
@@ -284,6 +289,9 @@ pub(super) enum Command {
             help = "Run only the foreground HTTP server; skip client configuration, keys, catalogs, skills, and service management"
         )]
         no_client_sync: bool,
+        /// Serve only /mixin and a minimal health check; skip local client management.
+        #[arg(long)]
+        remote_only: bool,
     },
     /// Open the web control panel (all interfaces, port 8318 or a free port in 8000-9000).
     Panel {
@@ -521,6 +529,65 @@ pub(super) enum ConfigCommand {
     Keys {
         #[command(subcommand)]
         command: KeysCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum RemoteCommand {
+    /// Issue a one-time pairing link for this gateway. The URL is its public HTTPS root.
+    Invite {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect to a personal gateway. Read the link from stdin or use @env:NAME.
+    Join {
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a remote gateway's live providers, models, selection and quota windows.
+    Status {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Aggregate usage and cost on the host, across all its clients.
+    Usage {
+        id: String,
+        #[arg(long, conflicts_with = "series")]
+        days: Option<u64>,
+        #[arg(long, conflicts_with = "series")]
+        daily: bool,
+        /// List traffic buckets across devices without exposing individual turns.
+        #[arg(long)]
+        series: bool,
+        /// Window for --series (10m, 1h, 24h, 7d, 30d, 90d).
+        #[arg(long, requires = "series")]
+        window: Option<String>,
+        #[arg(long, requires = "series")]
+        by_provider: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List paired devices and unexpired invitations without credentials.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Immediately revoke a device or a pending invitation.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1068,6 +1135,8 @@ pub(super) enum SetupCodexMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(super) enum CliProviderPreset {
+    #[value(name = "remote-mixin")]
+    RemoteMixin,
     #[value(name = "custom")]
     Custom,
     #[value(name = "openai", alias = "official")]
@@ -1100,6 +1169,7 @@ impl CliProviderPreset {
     pub(super) fn as_provider_preset(self) -> ProviderPreset {
         match self {
             Self::Custom => ProviderPreset::Custom,
+            Self::RemoteMixin => ProviderPreset::RemoteMixin,
             Self::Official => ProviderPreset::OpenAi,
             Self::ChatGptApi => ProviderPreset::ChatGptApi,
             Self::GeminiCli => ProviderPreset::GeminiCli,
@@ -1124,6 +1194,7 @@ impl From<ProviderPreset> for CliProviderPreset {
     fn from(value: ProviderPreset) -> Self {
         match value {
             ProviderPreset::Custom => Self::Custom,
+            ProviderPreset::RemoteMixin => Self::RemoteMixin,
             ProviderPreset::OpenAi => Self::Official,
             ProviderPreset::ChatGptApi => Self::ChatGptApi,
             ProviderPreset::GeminiCli => Self::GeminiCli,

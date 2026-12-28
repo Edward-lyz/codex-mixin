@@ -268,6 +268,59 @@ impl CatalogService {
         Ok(models)
     }
 
+    /// The regular model list and the personal gateway use identical names,
+    /// capability flags and rate cards. A virtual route has no fixed price.
+    pub(crate) async fn directory(
+        &self,
+        live_prices: Arc<crate::provider::LivePrices>,
+    ) -> Result<Vec<crate::provider::DirectoryModel>, GatewayError> {
+        let models = self.fetch_models().await?;
+        let providers = self.providers.clone();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            models
+                .into_iter()
+                .map(|model| {
+                    let origin = if let Some(target) = providers.resolve(&model.id) {
+                        target.model.and_then(|entry| {
+                            crate::provider::ModelOrigin::from_catalog(
+                                target.provider.definition(),
+                                entry,
+                                || live_prices.lookup_or_else(&entry.id, |_| None),
+                            )
+                        })
+                    } else {
+                        model
+                            .id
+                            .strip_prefix(crate::config::FUSION_MODEL_PREFIX)
+                            .map(|id| {
+                                let kind = match config
+                                    .fusion_profiles
+                                    .iter()
+                                    .find(|p| p.id == id)
+                                    .map(|p| p.mode)
+                                {
+                                    Some(FusionMode::TimeRotation) => "schedule",
+                                    Some(FusionMode::Orchestration) => "fusion",
+                                    None => "failover",
+                                };
+                                Box::new(crate::provider::ModelOrigin {
+                                    provider_id: crate::CODEX_MIXIN_PROVIDER.into(),
+                                    provider_display_name: "Mixin".into(),
+                                    model_id: model.id.clone(),
+                                    route_kind: Some(kind.into()),
+                                    price_usd_per_million: None,
+                                })
+                            })
+                    };
+                    crate::provider::DirectoryModel { model, origin }
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| GatewayError::Other(e.into()))
+    }
+
     pub(crate) async fn invalidate_response_cache(&self) {
         *self.response_cache.lock().await = None;
     }

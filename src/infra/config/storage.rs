@@ -860,7 +860,7 @@ fn decrypt_config_if_needed(path: &std::path::Path, raw: &[u8]) -> anyhow::Resul
 /// on each config read walks hundreds of thousands of session files and strips
 /// those ACEs. Writes harden only the lock file and the config files.
 #[derive(Clone, Copy)]
-enum LockPurpose {
+pub(super) enum LockPurpose {
     Read,
     Write,
 }
@@ -922,7 +922,7 @@ pub fn lock_state_for_write() -> anyhow::Result<Option<fs::File>> {
     Ok(Some(publication))
 }
 
-fn lock_stored_config(
+pub(super) fn lock_stored_config(
     path: &std::path::Path,
     purpose: LockPurpose,
 ) -> anyhow::Result<(fs::File, Option<fs::File>)> {

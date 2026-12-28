@@ -95,6 +95,13 @@ pub(super) enum PanelAction {
     KeyRevoke {
         id: String,
     },
+    RemoteInvite {
+        name: String,
+        url: String,
+    },
+    RemoteRevoke {
+        id: String,
+    },
     RouteEnable {
         model: String,
     },
@@ -455,6 +462,7 @@ impl PanelAction {
             Self::ProviderTest { .. }
                 | Self::EchTest
                 | Self::KeyCreate { .. }
+                | Self::RemoteInvite { .. }
                 | Self::NativePluginInstall { .. }
                 | Self::NativePluginUpdate { .. }
                 | Self::NativePluginRemove { .. }
@@ -639,6 +647,22 @@ impl PanelAction {
                 let mut invocation = CliInvocation::fixed(&["config", "keys", "revoke"]);
                 invocation.push_id("key id", id)?;
                 invocation.push("--json");
+                Ok(invocation)
+            }
+            Self::RemoteInvite { name, url } => {
+                let mut invocation = CliInvocation::fixed(&["remote", "invite", "--json"]);
+                if url.contains(['@', '?', '#']) {
+                    return Err(
+                        "gateway URL must not contain credentials, query or fragment".to_owned(),
+                    );
+                }
+                invocation.push_value("name", name.trim())?;
+                invocation.push_value("url", url.trim())?;
+                Ok(invocation)
+            }
+            Self::RemoteRevoke { id } => {
+                let mut invocation = CliInvocation::fixed(&["remote", "revoke"]);
+                invocation.push_id("device id", id)?;
                 Ok(invocation)
             }
             Self::RouteEnable { model } => route_model_command("enable", model),

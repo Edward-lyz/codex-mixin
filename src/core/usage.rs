@@ -21,6 +21,8 @@ pub(crate) const MAX_TRACKED_TURNS: usize = 100_000;
 
 /// Largest page one turn query may return.
 pub(crate) const MAX_TURN_PAGE: usize = 5_000;
+/// Local, offline and paired-device queries share the ten-year history bound.
+pub(crate) const MAX_USAGE_DAYS: u64 = 3_650;
 pub(crate) const DEFAULT_TURN_LIMIT: usize = 200;
 pub(crate) const USAGE_LEDGER_FILENAME: &str = "usage.sqlite3";
 
@@ -794,7 +796,7 @@ impl UsageSeriesWindow {
 }
 
 /// One aggregated time bucket returned by `/v1/usage/series` and `usage --series`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct UsageSeriesBucket {
     pub(crate) bucket_start_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -805,8 +807,15 @@ pub(crate) struct UsageSeriesBucket {
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cache_read_tokens: u64,
+    #[serde(default)]
+    pub(crate) cache_creation_tokens: u64,
     pub(crate) estimated_cost_usd: f64,
+    #[serde(default)]
+    pub(crate) unpriced_request_count: u64,
 }
+
+/// The serving gateway owns the publication policy for each provider/model.
+pub(crate) type UsageModelFilter<'a> = dyn Fn(&str, &str) -> bool + 'a;
 
 /// Turn rows live only in usage.sqlite3; queries read them on demand so the
 /// gateway does not keep thousands of rows resident between dashboard refreshes.
@@ -842,12 +851,12 @@ impl TurnLedger {
     pub(crate) fn query(
         &self,
         query: &TurnQuery,
-        providers: Option<&HashSet<String>>,
+        include: Option<&UsageModelFilter<'_>>,
     ) -> Vec<TurnUsage> {
         let Some(path) = self.persist_path.as_deref().filter(|path| path.exists()) else {
             return Vec::new();
         };
-        match query_turns(path, query, providers, None) {
+        match query_turns(path, query, include, None) {
             Ok(turns) => turns,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to read turn usage");
@@ -951,7 +960,7 @@ impl TurnLedger {
         window: UsageSeriesWindow,
         provider_id: Option<&str>,
         by_provider: bool,
-        providers: Option<&HashSet<String>>,
+        include: Option<&UsageModelFilter<'_>>,
     ) -> Vec<UsageSeriesBucket> {
         let now_ms = unix_millis();
         let bucket_ms = window.bucket_ms();
@@ -981,7 +990,7 @@ impl TurnLedger {
             bucket_ms,
             provider_id,
             by_provider,
-            providers,
+            include,
         ) {
             Ok(rows) => {
                 if by_provider {
@@ -1012,7 +1021,7 @@ fn query_series(
     bucket_ms: u64,
     provider_id: Option<&str>,
     by_provider: bool,
-    providers: Option<&HashSet<String>>,
+    include: Option<&UsageModelFilter<'_>>,
 ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1034,10 +1043,17 @@ fn query_series(
         "'completed'"
     };
     let cost_expr = if has("estimated_cost_usd") {
-        "COALESCE(estimated_cost_usd, 0.0)"
+        "estimated_cost_usd"
     } else {
-        "0.0"
+        "NULL"
     };
+    let creation_expr = if has("cache_creation_tokens") {
+        "cache_creation_tokens"
+    } else {
+        "0"
+    };
+    // Check publication before summing different models from the same provider.
+    // A private or retired model must not contribute to the public chart.
     let mut statement = connection.prepare(&format!(
         "SELECT ((at_ms / ?1) * ?1) AS bucket_start_ms,
                 provider_id,
@@ -1047,10 +1063,13 @@ fn query_series(
                 SUM(COALESCE(input_tokens, 0)) AS input_tokens,
                 SUM(COALESCE(output_tokens, 0)) AS output_tokens,
                 SUM(COALESCE(cache_read_tokens, 0)) AS cache_read_tokens,
-                SUM({cost_expr}) AS estimated_cost_usd
+                SUM(COALESCE({cost_expr}, 0.0)) AS estimated_cost_usd,
+                upstream_model_id,
+                SUM(COALESCE({creation_expr}, 0)) AS cache_creation_tokens,
+                SUM(CASE WHEN {status_expr} != 'failed' AND {cost_expr} IS NULL THEN 1 ELSE 0 END) AS unpriced
          FROM token_usage_turns
-         WHERE at_ms >= ?2 AND at_ms < ?3 AND (?4 IS NULL OR provider_id = ?4)
-         GROUP BY bucket_start_ms, provider_id
+         WHERE at_ms >= ?2 AND at_ms < ?3 AND (?4 IS NULL OR provider_id = ?4 OR instr(provider_id, ?4 || '/') = 1)
+         GROUP BY bucket_start_ms, provider_id, upstream_model_id
          ORDER BY bucket_start_ms ASC, provider_id ASC"
     ))?;
     let mut rows = statement.query(params![
@@ -1063,7 +1082,8 @@ fn query_series(
     while let Some(row) = rows.next()? {
         let bucket_start_ms: u64 = row.get::<_, i64>(0)?.max(0) as u64;
         let row_provider: String = row.get(1)?;
-        if providers.is_some_and(|allowed| !allowed.contains(&row_provider)) {
+        let model = row.get_ref(9)?.as_str()?;
+        if include.is_some_and(|accept| !accept(&row_provider, model)) {
             continue;
         }
         let key_provider = by_provider.then_some(row_provider);
@@ -1093,6 +1113,8 @@ fn query_series(
             .cache_read_tokens
             .saturating_add(row.get::<_, i64>(7)?.max(0) as u64);
         entry.estimated_cost_usd += row.get::<_, f64>(8)?;
+        entry.cache_creation_tokens = entry.cache_creation_tokens.saturating_add(row.get(10)?);
+        entry.unpriced_request_count = entry.unpriced_request_count.saturating_add(row.get(11)?);
     }
     Ok(merged.into_values().collect())
 }
@@ -1132,7 +1154,7 @@ pub(crate) fn signature(
 fn query_turns(
     path: &Path,
     query: &TurnQuery,
-    providers: Option<&HashSet<String>>,
+    include: Option<&UsageModelFilter<'_>>,
     mut candidates: Option<&mut HashMap<[u64; 3], VecDeque<usize>>>,
 ) -> anyhow::Result<Vec<TurnUsage>> {
     flush_usage_writer();
@@ -1172,7 +1194,7 @@ fn query_turns(
                 output_tokens, reasoning_tokens, reasoning_chars, ttft_ms, output_tps,
                 {status_columns}, {cost_column}, {client_column}
          FROM token_usage_turns
-         WHERE at_ms >= ?1 AND (?2 IS NULL OR provider_id = ?2)
+         WHERE at_ms >= ?1 AND (?2 IS NULL OR provider_id = ?2 OR instr(provider_id, ?2 || '/') = 1)
                AND at_ms {upper} ?3
                AND (?4 IS NULL OR {client_column} = ?4 COLLATE NOCASE)
          ORDER BY at_ms DESC, id DESC"
@@ -1190,8 +1212,8 @@ fn query_turns(
         let Some(row) = rows.next()? else {
             break;
         };
-        if let Some(providers) = providers
-            && !providers.contains(row.get_ref(2)?.as_str()?)
+        if let Some(accept) = include
+            && !accept(row.get_ref(2)?.as_str()?, row.get_ref(4)?.as_str()?)
         {
             continue;
         }

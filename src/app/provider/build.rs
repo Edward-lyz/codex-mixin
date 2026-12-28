@@ -372,6 +372,13 @@ pub fn update_provider_from_input(
         .find(|provider| provider.id == id)
         .ok_or_else(|| before_commit(anyhow::anyhow!("unknown provider: {id}")))?;
     let mut provider = snapshot.clone();
+    if provider.is_remote_mixin()
+        && (refresh || input.clear_key || input.quota_url.is_some() || input.clear_quota)
+    {
+        return Err(before_commit(anyhow::anyhow!(
+            "the remote Mixin device key is bound to the paired address; use a new pairing link to change gateways"
+        )));
+    }
     if input.clear_key {
         provider.auth.api_key.clear();
     } else if let Some(key) = &input.key {

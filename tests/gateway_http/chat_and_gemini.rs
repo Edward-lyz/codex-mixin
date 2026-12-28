@@ -628,6 +628,42 @@ async fn gemini_inbound_counts_inline_image_without_counting_base64_as_text() {
 }
 
 #[tokio::test]
+async fn chat_limit_retains_trailing_usage_in_responses() {
+    // llama-server sends the answer, the length marker and then a separate
+    // usage chunk. A paired Mixin consumes the resulting Responses stream.
+    let upstream = spawn_router(Router::new().route("/chat/completions", post(|| async {
+        ([(header::CONTENT_TYPE, "text/event-stream")], concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"short\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":36,\"completion_tokens\":4,\"total_tokens\":40}}\n\n",
+            "data: [DONE]\n\n"
+        ))
+    }))).await;
+    let mut config = test_config(upstream);
+    configure_openai_chat(&mut config, "/chat/completions");
+    let gateway = spawn_gateway_with_config(config).await;
+    let mut bytes = reqwest::Client::new().post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&json!({"model":"DeepSeek-V4-Flash-custom","stream":true,"input":"count","max_output_tokens":4}))
+        .send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap().to_vec();
+    let terminal = drain_events(&mut bytes)
+        .into_iter()
+        .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(
+        terminal[0]["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(terminal[0]["response"]["usage"]["total_tokens"], 40);
+}
+
+#[tokio::test]
 async fn chat_endpoint_returns_json_or_sse_and_real_usage() {
     let (upstream, requests) = spawn_mock_upstream(MockMode::Text).await;
     let gateway = spawn_gateway(upstream).await;

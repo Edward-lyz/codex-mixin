@@ -19,7 +19,11 @@ pub enum ServeExit {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    gateway_router(state, RemoteApi::Disabled)
+}
+
+fn gateway_router(state: AppState, remote: RemoteApi) -> Router {
+    let local = Router::new()
         .route("/healthz", get(healthz))
         // Empryo probes its configured base URL before fetching /models.
         .route("/v1", get(models))
@@ -77,7 +81,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/live", get(live_ws).post(realtime_call))
         .route("/v1/live/{call_id}", get(live_sideband_ws))
         .route("/v1/images/generations", post(image_generations))
-        .route("/v1/images/edits", post(image_edits))
+        .route("/v1/images/edits", post(image_edits));
+    let routes = match remote {
+        RemoteApi::Disabled => local,
+        RemoteApi::Shared(reader) => local.merge(super::remote::routes(reader)),
+        RemoteApi::Exclusive(reader) => super::remote::routes(reader)
+            .route("/healthz", get(|| async { Json(json!({"ok": true})) })),
+    };
+    routes
         .layer(RequestDecompressionLayer::new())
         .layer(CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest))
         .layer(axum::middleware::from_fn_with_state(
@@ -286,6 +297,7 @@ async fn join_task(name: &'static str, task: tokio::task::JoinHandle<()>) {
 /// selects one immutable router before authentication or body processing.
 pub struct LiveGateway {
     state: AppState,
+    remote: RemoteApi,
     routes: watch::Sender<Router>,
     tasks: Option<ServerTasks>,
 }
@@ -303,7 +315,10 @@ impl LiveGateway {
         // long time, but they must not race the new generation on the shared
         // sidecar activation binding.
         self.state.disable_plugin_reporting().await;
-        drop(self.routes.send_replace(router(next.clone())));
+        drop(
+            self.routes
+                .send_replace(gateway_router(next.clone(), self.remote)),
+        );
         // No lock or request drain: only the superseded maintenance jobs stop.
         let auth = self.tasks.as_mut().and_then(|tasks| {
             same_auth_warmup(&self.state.providers, &next.providers)
@@ -325,8 +340,19 @@ impl LiveGateway {
 const SIGNAL_HTTP_DRAIN: std::time::Duration = std::time::Duration::from_millis(4_500);
 
 pub async fn serve_with_reloads(
+    config: GatewayConfig,
+    listener: tokio::net::TcpListener,
+    control: impl AsyncFnOnce(&mut LiveGateway) -> ServeExit,
+) -> anyhow::Result<ServeExit> {
+    serve_with_remote(config, listener, RemoteApi::Disabled, control).await
+}
+
+/// The CLI supplies the same quota use case it uses interactively. Embedded
+/// gateways without it retain their original local-only API surface.
+pub async fn serve_with_remote(
     mut config: GatewayConfig,
     listener: tokio::net::TcpListener,
+    remote: RemoteApi,
     control: impl AsyncFnOnce(&mut LiveGateway) -> ServeExit,
 ) -> anyhow::Result<ServeExit> {
     let bind = listener.local_addr()?;
@@ -334,9 +360,10 @@ pub async fn serve_with_reloads(
     let state = AppState::new(config)?;
     state.enable_plugin_reporting();
     let mut shutdown = crate::platform::ShutdownSignal::install()?;
-    let (routes, active) = watch::channel(router(state.clone()));
+    let (routes, active) = watch::channel(gateway_router(state.clone(), remote));
     let mut live = LiveGateway {
         routes,
+        remote,
         tasks: Some(ServerTasks::start(&state, None)),
         state,
     };
@@ -465,7 +492,7 @@ async fn models(
     headers: HeaderMap,
 ) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let models = state.fetch_models().await?;
+    let models = state.model_directory().await?;
     Ok(Json(json!({"object":"list","data":models})).into_response())
 }
 
@@ -497,8 +524,8 @@ async fn model(
     let id = crate::provider::unflatten_model_id(&requested).unwrap_or(requested);
     // Match the advertised catalog, including virtual routes, without revealing
     // cached models that the user has not selected.
-    let models = state.fetch_models().await?;
-    match models.into_iter().find(|model| model.id == id) {
+    let models = state.model_directory().await?;
+    match models.into_iter().find(|entry| entry.model.id == id) {
         Some(model) => Ok(Json(model).into_response()),
         None => Ok((
             StatusCode::NOT_FOUND,
@@ -605,22 +632,25 @@ async fn start_model_benchmarks(
         .into_response())
 }
 
-async fn token_usage(
+pub(super) async fn token_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
     query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<ProviderTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let usage = match usage_days(query)? {
+    let mut usage = match usage_days(query)? {
         Some(days) => state.cache_shapes.usage_snapshot_for_days(days)?,
         None => state.cache_shapes.usage_snapshot(),
     };
+    if headers.contains_key(super::remote::DEVICE_HEADER) {
+        usage.retain_mut(|row| super::remote::published_row(&state, row));
+    }
     Ok(Json(usage))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TokenUsageQuery {
+pub(super) struct TokenUsageQuery {
     days: Option<u64>,
 }
 
@@ -638,7 +668,7 @@ fn usage_days(
 }
 
 fn validate_usage_days(days: Option<u64>) -> Result<Option<u64>, GatewayError> {
-    if days.is_some_and(|days| !(1..=3_650).contains(&days)) {
+    if days.is_some_and(|days| !(1..=crate::usage::MAX_USAGE_DAYS).contains(&days)) {
         return Err(GatewayError::BadRequest(
             "usage days must be between 1 and 3650".to_owned(),
         ));
@@ -649,14 +679,18 @@ fn validate_usage_days(days: Option<u64>) -> Result<Option<u64>, GatewayError> {
 /// Days charted when the caller does not pick a range.
 const DEFAULT_DAILY_DAYS: u64 = 30;
 
-async fn token_usage_daily(
+pub(super) async fn token_usage_daily(
     State(state): State<AppState>,
     headers: HeaderMap,
     query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::gateway::DailyTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
     let days = usage_days(query)?.unwrap_or(DEFAULT_DAILY_DAYS);
-    Ok(Json(state.cache_shapes.usage_daily(days)?))
+    let mut rows = state.cache_shapes.usage_daily(days)?;
+    if headers.contains_key(super::remote::DEVICE_HEADER) {
+        rows.retain_mut(|row| super::remote::published_row(&state, &mut row.usage));
+    }
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
@@ -709,14 +743,14 @@ async fn token_usage_turns(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SeriesUsageQuery {
+pub(super) struct SeriesUsageQuery {
     window: Option<String>,
     provider: Option<String>,
     #[serde(default)]
     by_provider: bool,
 }
 
-async fn token_usage_series(
+pub(super) async fn token_usage_series(
     State(state): State<AppState>,
     headers: HeaderMap,
     query: Result<Query<SeriesUsageQuery>, QueryRejection>,
@@ -735,10 +769,28 @@ async fn token_usage_series(
     })?;
     let provider = query.provider;
     let by_provider = query.by_provider;
+    let remote = headers.contains_key(super::remote::DEVICE_HEADER);
     let buckets = tokio::task::spawn_blocking(move || {
-        state
-            .cache_shapes
-            .usage_series(window, provider.as_deref(), by_provider)
+        let mut buckets = state.cache_shapes.usage_series(
+            window,
+            provider.as_deref(),
+            by_provider,
+            |owner, model| !remote || super::remote::published_usage(&state, owner, model),
+        )?;
+        if remote
+            && by_provider
+            && let Some(default) = state.config.default_openai_provider()
+        {
+            for owner in buckets
+                .iter_mut()
+                .filter_map(|row| row.provider_id.as_mut())
+            {
+                if owner == "official" {
+                    owner.clone_from(&default.id);
+                }
+            }
+        }
+        anyhow::Ok(buckets)
     })
     .await
     .map_err(|error| GatewayError::Other(error.into()))??;

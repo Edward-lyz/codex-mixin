@@ -31,15 +31,20 @@ pub(in crate::cli) async fn warmup_status(json_output: bool) -> anyhow::Result<(
 pub(crate) async fn usage(
     json_output: bool,
     days: Option<u64>,
+    remote: Option<&str>,
     provider: Option<&str>,
 ) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
-    let mut rows: Vec<ProviderTokenUsageRow> =
-        serde_json::from_slice(&gateway_get("/v1/usage", &query).await?)?;
+    let body = match remote {
+        Some(id) => codex_mixin::application::provider::remote::usage(id, days, false).await?,
+        None => gateway_get("/v1/usage", &query).await?,
+    };
+    let mut rows: Vec<ProviderTokenUsageRow> = serde_json::from_slice(&body)?;
+    drop(body);
     // Totals already have one row per provider and model. Select those rows
     // here so this CLI also works with gateways that predate the filter.
     if let Some(provider) = provider {
-        rows.retain(|row| row.provider_id == provider);
+        rows.retain(|row| provider_matches(&row.provider_id, provider));
     }
     if json_output {
         let mut out = BufWriter::new(std::io::stdout().lock());
@@ -125,17 +130,25 @@ async fn gateway_get(path: &str, query: &str) -> anyhow::Result<bytes::Bytes> {
 pub(crate) async fn usage_daily(
     json_output: bool,
     days: Option<u64>,
+    remote: Option<&str>,
     provider: Option<&str>,
 ) -> anyhow::Result<()> {
     let query = days.map(|days| format!("days={days}")).unwrap_or_default();
-    let body = gateway_get("/v1/usage/daily", &query).await?;
+    let body = match remote {
+        Some(id) => codex_mixin::application::provider::remote::usage(id, days, true).await?,
+        None => gateway_get("/v1/usage/daily", &query).await?,
+    };
     if json_output {
         return print_usage_json(&body, provider);
     }
     let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     drop(body);
     if let Some(provider) = provider {
-        rows.retain(|row| row["provider_id"] == provider);
+        rows.retain(|row| {
+            row["provider_id"]
+                .as_str()
+                .is_some_and(|id| provider_matches(id, provider))
+        });
     }
     if rows.is_empty() {
         println!("no provider token usage recorded");
@@ -267,6 +280,15 @@ pub(crate) async fn usage_offline_turns(
     Ok(())
 }
 
+// As with turns and time buckets, a gateway id includes its children.
+// Requiring the slash keeps similarly named providers independent.
+fn provider_matches(owner: &str, provider: &str) -> bool {
+    owner == provider
+        || owner
+            .split_once('/')
+            .is_some_and(|(gateway, _)| gateway == provider)
+}
+
 fn print_usage_json(body: &[u8], provider: Option<&str>) -> anyhow::Result<()> {
     struct UsageRows<'a> {
         output: &'a mut Vec<u8>,
@@ -285,7 +307,11 @@ fn print_usage_json(body: &[u8], provider: Option<&str>) -> anyhow::Result<()> {
             let mut serializer = serde_json::Serializer::pretty(self.output);
             let mut sequence = serializer.serialize_seq(None).map_err(A::Error::custom)?;
             while let Some(row) = rows.next_element::<serde_json::Value>()? {
-                if self.provider.is_some_and(|id| row["provider_id"] != id) {
+                if self.provider.is_some_and(|id| {
+                    row["provider_id"]
+                        .as_str()
+                        .is_none_or(|owner| !provider_matches(owner, id))
+                }) {
                     continue;
                 }
                 sequence.serialize_element(&row).map_err(A::Error::custom)?;
@@ -312,21 +338,31 @@ pub(crate) async fn usage_series(
     window: Option<&str>,
     provider: Option<&str>,
     by_provider: bool,
+    remote: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut query = reqwest::Url::parse("http://query.invalid/")?;
-    {
-        let mut pairs = query.query_pairs_mut();
-        if let Some(window) = window {
-            pairs.append_pair("window", window);
+    let body = if let Some(id) = remote {
+        codex_mixin::application::provider::remote::usage_series(
+            id,
+            window.unwrap_or("1h"),
+            by_provider,
+        )
+        .await?
+    } else {
+        let mut query = reqwest::Url::parse("http://query.invalid/")?;
+        {
+            let mut pairs = query.query_pairs_mut();
+            if let Some(window) = window {
+                pairs.append_pair("window", window);
+            }
+            if let Some(provider) = provider {
+                pairs.append_pair("provider", provider);
+            }
+            if by_provider {
+                pairs.append_pair("by_provider", "true");
+            }
         }
-        if let Some(provider) = provider {
-            pairs.append_pair("provider", provider);
-        }
-        if by_provider {
-            pairs.append_pair("by_provider", "true");
-        }
-    }
-    let body = gateway_get("/v1/usage/series", query.query().unwrap_or("")).await?;
+        gateway_get("/v1/usage/series", query.query().unwrap_or("")).await?
+    };
     if json_output {
         return print_usage_json(&body, None);
     }
@@ -401,6 +437,11 @@ fn turn_line(row: &serde_json::Value) -> String {
             "{} [local session]",
             row["client"].as_str().unwrap_or("Agent")
         )
+    } else if row["provider_id"]
+        .as_str()
+        .is_some_and(|id| id.contains('/'))
+    {
+        format!("{} -> {}", text("catalog_slug"), text("provider_id"))
     } else {
         text("provider_id")
     };

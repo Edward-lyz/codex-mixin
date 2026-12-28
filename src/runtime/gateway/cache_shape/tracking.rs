@@ -144,8 +144,10 @@ impl CacheShapeTracker {
         window: crate::usage::UsageSeriesWindow,
         provider_id: Option<&str>,
         by_provider: bool,
+        published: impl Fn(&str, &str) -> bool,
     ) -> anyhow::Result<Vec<crate::usage::UsageSeriesBucket>> {
-        self.usage.usage_series(window, provider_id, by_provider)
+        self.usage
+            .usage_series(window, provider_id, by_provider, published)
     }
 
     pub(crate) fn usage_snapshot(&self) -> Vec<ProviderTokenUsage> {
@@ -433,6 +435,7 @@ impl PrefixObservation {
         usage: &UpstreamCacheUsage,
         completed: bool,
         returned_model: Option<&str>,
+        served: Option<&crate::provider::ModelOrigin>,
     ) -> Option<f64> {
         let cost = self.usage.record(
             &self.provider_id,
@@ -440,6 +443,7 @@ impl PrefixObservation {
             usage,
             completed,
             returned_model,
+            served,
         );
         let cache_read_tokens = usage.cache_read_tokens.unwrap_or(0);
         let uncached_input_tokens = usage.input_tokens.unwrap_or(0);
@@ -495,6 +499,7 @@ pub(crate) struct UpstreamCacheObserver {
     usage: UpstreamCacheUsage,
     first_token_at: Option<Instant>,
     returned_model: Option<String>,
+    remote_target: Option<crate::provider::remote::RouteReceipt>,
     reasoning_tokens: Option<u64>,
     reasoning_chars: u64,
     /// Upstream error reported inside the stream, or a broken transport.
@@ -514,6 +519,7 @@ impl UpstreamCacheObserver {
             usage: UpstreamCacheUsage::default(),
             first_token_at: None,
             returned_model: None,
+            remote_target: None,
             reasoning_tokens: None,
             reasoning_chars: 0,
             failure: None,
@@ -530,6 +536,39 @@ impl UpstreamCacheObserver {
 
     pub(crate) fn terminal_delivered(&mut self) {
         self.awaiting_terminal_delivery = false;
+    }
+
+    // Only the paired peer's first valid receipt can name the serving target.
+    // An unknown ID must fit the same bound as a vendor-reported model ID.
+    pub(crate) fn observe_route(&mut self, data: &str) {
+        use crate::provider::remote::{MAX_DIRECTORY_BYTES, ROUTE_EVENT, RouteReceipt};
+        let usage = &self.observation.usage;
+        let owner = &self.observation.provider_id;
+        if self.remote_target.is_some()
+            || !usage.is_remote(owner)
+            || data.len() > MAX_DIRECTORY_BYTES
+        {
+            return;
+        }
+        let Ok(receipt) = serde_json::from_str::<RouteReceipt>(data) else {
+            return;
+        };
+        if receipt.kind != ROUTE_EVENT {
+            return;
+        }
+        let model = if let Some(origin) = &receipt.origin {
+            if origin.validate_target(&receipt.model).is_err() {
+                return;
+            }
+            &origin.model_id
+        } else {
+            &receipt.model
+        };
+        if crate::protocol::openai_events::bounded_reported_model(model).is_some()
+            || usage.remote_origin(owner, &receipt.model).is_some()
+        {
+            self.remote_target = Some(receipt);
+        }
     }
 
     pub(crate) fn needs_event(&self, data: &[u8]) -> bool {
@@ -741,6 +780,35 @@ fn reasoning_delta_chars(value: &Value) -> u64 {
 
 impl Drop for UpstreamCacheObserver {
     fn drop(&mut self) {
+        let receipt = self.remote_target.take();
+        let observation = &mut self.observation;
+        let served = receipt
+            .as_ref()
+            .map_or(observation.upstream_model_id.as_str(), |r| r.model.as_str());
+        let received = receipt.as_ref().and_then(|r| r.origin.as_deref());
+        let source = received.or_else(|| {
+            observation
+                .usage
+                .remote_origin(&observation.provider_id, served)
+        });
+        // A gateway echoes the requested alias even after failover. Keep it
+        // in catalog_slug without flagging a false vendor substitution.
+        if (source.is_some() || receipt.is_some())
+            && self
+                .returned_model
+                .as_deref()
+                .is_some_and(|name| name == served || name == observation.upstream_model_id)
+        {
+            self.returned_model = None;
+        }
+        if let Some(source) = source {
+            observation.provider_id = format!("{}/{}", observation.provider_id, source.provider_id);
+            observation.upstream_model_id.clone_from(&source.model_id);
+        } else if let Some(legacy) = &receipt {
+            // A slug-only receipt for a newly published target identifies
+            // the public model but cannot justify charging the original one.
+            observation.upstream_model_id.clone_from(&legacy.model);
+        }
         if self.failure.is_none() {
             if !self.terminal {
                 self.failure = Some(
@@ -775,6 +843,7 @@ impl Drop for UpstreamCacheObserver {
                 &self.usage,
                 completed,
                 self.returned_model.as_deref(),
+                received,
             );
             let mut turn = self.turn_usage();
             turn.estimated_cost_usd = cost.filter(|_| completed);
@@ -980,6 +1049,10 @@ where
                     }
                     // The truncating delta can omit usage, even after the
                     // first token. Escaped JSON names are valid too.
+                    if event.event.as_deref() == Some(crate::provider::remote::ROUTE_EVENT) {
+                        report.observe_route(&event.data);
+                        continue;
+                    }
                     let possible_stop = translated_anthropic
                         && (event.data.contains("message_delta") || event.data.contains(r"\u"));
                     if !named_failure && !possible_stop && !report.needs_event(event.data.as_bytes()) {

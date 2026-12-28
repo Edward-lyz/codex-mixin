@@ -144,6 +144,64 @@ fn assert_stream_contract(output: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_links() {
+    let root = tempfile::tempdir().unwrap();
+    let panel = Panel::start(root.path()).await;
+    let invite = json!({"action":"remote_invite","params":{
+        "name":"test laptop","url":"https://example.invalid/team"
+    }});
+    let stream = panel.stream_action(invite.clone()).await;
+    assert_eq!(stream.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let issued: Value = panel
+        .post("/api/actions")
+        .json(&invite)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issued["stdout"], "");
+    let link = issued["json"]["link"].as_str().unwrap();
+    assert!(link.starts_with("mixin://example.invalid/team#"));
+    let devices = || {
+        panel
+            .client
+            .get(format!("{}/api/keys", panel.url))
+            .bearer_auth(&panel.token)
+            .send()
+    };
+    let listed = devices()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!listed.contains(link));
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["devices"][0]["status"], "pending");
+    assert!(listed["devices"][0].get("digest").is_none());
+    let revoke = json!({"action":"remote_revoke","params":{"id":issued["json"]["id"]}});
+    panel
+        .post("/api/actions")
+        .json(&revoke)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let remaining: Value = devices().await.unwrap().json().await.unwrap();
+    assert_eq!(remaining["devices"], json!([]));
+    assert!(!panel.log.lock().unwrap().contains(link));
+}
+
+#[tokio::test]
 async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lock() {
     let root = tempfile::tempdir().unwrap();
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

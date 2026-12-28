@@ -829,6 +829,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Status { json } => status(json).await,
         Command::Models { json } => models(json).await,
         Command::Quota { json, provider } => quota(json, provider.as_deref()).await,
+        Command::Remote { command } => commands::remote::run(command).await,
         Command::Usage {
             json,
             days,
@@ -861,11 +862,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else if turns {
                 usage_turns(json, days, provider.as_deref(), limit, since_ms, until_ms).await
             } else if series {
-                usage_series(json, window.as_deref(), provider.as_deref(), by_provider).await
+                usage_series(
+                    json,
+                    window.as_deref(),
+                    provider.as_deref(),
+                    by_provider,
+                    None,
+                )
+                .await
             } else if daily {
-                usage_daily(json, days, provider.as_deref()).await
+                usage_daily(json, days, None, provider.as_deref()).await
             } else {
-                usage(json, days, provider.as_deref()).await
+                usage(json, days, None, provider.as_deref()).await
             }
         }
         Command::Config {
@@ -912,13 +920,37 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve {
             bind,
             no_client_sync,
+            remote_only,
         } => {
-            if no_client_sync {
+            if no_client_sync || remote_only {
+                use codex_mixin::application::provider::quota::published;
+                use codex_mixin::server::RemoteApi;
                 let mut config = GatewayConfig::from_stored_config()?;
                 if let Some(bind) = bind {
                     config.bind = bind;
                 }
-                codex_mixin::server::serve(config).await
+                let listener = tokio::net::TcpListener::bind(config.bind).await?;
+                config.bind = listener.local_addr()?;
+                codex_mixin::server::serve_with_remote(
+                    config.clone(),
+                    listener,
+                    if remote_only {
+                        RemoteApi::Exclusive(published)
+                    } else {
+                        RemoteApi::Shared(published)
+                    },
+                    async move |live| {
+                        commands::service::watch_runtime_config(
+                            live,
+                            config,
+                            None,
+                            tokio::sync::watch::channel(0).1,
+                        )
+                        .await
+                    },
+                )
+                .await
+                .map(|_| ())
             } else {
                 start(bind, false, None).await
             }

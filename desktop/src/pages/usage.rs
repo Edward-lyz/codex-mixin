@@ -65,6 +65,8 @@ struct DailyUsage {
     #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
     observed_cache_read_tokens: Option<u64>,
@@ -72,6 +74,10 @@ struct DailyUsage {
     observed_uncached_input_tokens: Option<u64>,
     #[serde(default)]
     cache_hit_percent: Option<f64>,
+    #[serde(default)]
+    cache_creation_tokens: u64,
+    #[serde(default)]
+    unpriced_request_count: u64,
     #[serde(default)]
     estimated_cost_usd: Option<f64>,
     #[serde(default)]
@@ -152,6 +158,7 @@ struct Totals {
     output: u64,
     cache: CacheSamples,
     cost: f64,
+    unpriced: u64,
     /// Request-weighted latency sum, divided by `latency_requests`.
     latency_sum: f64,
     latency_requests: u64,
@@ -161,10 +168,11 @@ impl Totals {
     fn add(&mut self, row: &DailyUsage) {
         self.requests += row.request_count;
         self.errors += row.error_count;
-        self.input += row.input_tokens;
+        self.input += row.input_tokens + row.cache_read_tokens + row.cache_creation_tokens;
         self.output += row.output_tokens;
         self.cache.add(row);
         self.cost += row.estimated_cost_usd.unwrap_or_default();
+        self.unpriced += row.unpriced_request_count;
         if let Some(latency) = row.average_ttft_ms {
             self.latency_sum += latency * row.request_count as f64;
             self.latency_requests += row.request_count;
@@ -173,6 +181,13 @@ impl Totals {
 
     fn latency(&self) -> Option<f64> {
         (self.latency_requests > 0).then(|| self.latency_sum / self.latency_requests as f64)
+    }
+
+    fn cost_label(&self) -> String {
+        if self.unpriced > 0 && self.unpriced == self.requests {
+            return NO_VALUE.to_owned();
+        }
+        crate::quota_card::format_usd(self.cost, self.unpriced > 0)
     }
 }
 
@@ -430,6 +445,9 @@ struct TrafficPoint {
 
 pub struct UsagePage {
     view: UsageView,
+    // A cloud overview replaces local totals. Mixing them would bill this
+    // computer's remote calls twice. Session rows are always local.
+    remote: Option<String>,
     range: usize,
     rows: Option<Vec<DailyUsage>>,
     rows_generation: u64,
@@ -507,7 +525,19 @@ impl UsagePage {
             }
         });
         let store = Store::global(cx);
-        let store_subscription = cx.observe(&store, |_, _, cx| {
+        let store_subscription = cx.observe(&store, |page, store, cx| {
+            if let Some(id) = &page.remote
+                && store.read(cx).providers.value.as_ref().is_some_and(|list| {
+                    !list.providers.iter().any(|p| {
+                        p.enabled && &p.id == id && p.preset_id.as_deref() == Some("remote-mixin")
+                    })
+                })
+            {
+                page.remote = None;
+                page.rows = None;
+                page.error = None;
+                page.reload(cx);
+            }
             cx.notify();
         });
         // Follow the ledger while the Turn view is on screen; the loop ends
@@ -571,6 +601,7 @@ impl UsagePage {
         })
         .detach();
         let mut page = Self {
+            remote: None,
             view: if turns_first {
                 UsageView::Turns
             } else {
@@ -684,21 +715,26 @@ impl UsagePage {
         self.refresh_all_quotas(cx);
     }
 
+    fn usage_args(&self) -> Vec<String> {
+        match &self.remote {
+            Some(id) => vec!["remote".into(), "usage".into(), id.clone()],
+            None => vec!["usage".into()],
+        }
+    }
+
     fn reload_traffic(&mut self, cx: &mut Context<Self>) {
         self.traffic_generation = self.traffic_generation.wrapping_add(1);
         let generation = self.traffic_generation;
         self.traffic_loading = true;
         let window = range_series_window(RANGES[self.range]);
-        let task = query::<Vec<UsageSeriesBucket>>(
-            vec![
-                "usage".into(),
-                "--series".into(),
-                "--window".into(),
-                window.into(),
-                "--json".into(),
-            ],
-            cx,
-        );
+        let mut args = self.usage_args();
+        args.extend([
+            "--series".into(),
+            "--window".into(),
+            window.into(),
+            "--json".into(),
+        ]);
+        let task = query::<Vec<UsageSeriesBucket>>(args, cx);
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
@@ -725,20 +761,22 @@ impl UsagePage {
             return;
         }
         self.hourly_loading = true;
-        let task = query::<Vec<UsageSeriesBucket>>(
-            vec![
-                "usage".into(),
-                "--series".into(),
-                "--window".into(),
-                "24h".into(),
-                "--by-provider".into(),
-                "--json".into(),
-            ],
-            cx,
-        );
+        let source = self.remote.clone();
+        let mut args = self.usage_args();
+        args.extend([
+            "--series".into(),
+            "--window".into(),
+            "24h".into(),
+            "--by-provider".into(),
+            "--json".into(),
+        ]);
+        let task = query::<Vec<UsageSeriesBucket>>(args, cx);
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
+                if page.remote != source {
+                    return;
+                }
                 page.hourly_loading = false;
                 match result {
                     Ok(buckets) => {
@@ -867,6 +905,12 @@ impl UsagePage {
     fn show(&mut self, view: UsageView, cx: &mut Context<Self>) {
         self.view = view;
         if view == UsageView::Turns {
+            if self.remote.take().is_some() {
+                self.rows_generation = self.rows_generation.wrapping_add(1);
+                self.rows = None;
+                self.error = None;
+                self.loading = false;
+            }
             self.reload_turns(cx);
         } else if self.rows.is_none() && !self.loading {
             self.reload(cx);
@@ -876,6 +920,15 @@ impl UsagePage {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        // A different source must never display the previous gateway's
+        // chart or spend while the new requests are still in flight.
+        if self.rows.is_none() {
+            self.traffic_buckets = None;
+            self.traffic_error = None;
+            self.hourly_by_provider.clear();
+            self.hourly_error = None;
+            self.hourly_loading = false;
+        }
         self.reload_traffic(cx);
         self.reload_hourly_by_provider(cx);
         self.reload_daily(cx);
@@ -889,16 +942,14 @@ impl UsagePage {
         // Twice the range so the summary cards can compare with the prior period,
         // and at least 30 days so the Usage limits spend footer always has 7d/30d totals.
         let days = (RANGES[self.range] * 2).max(30);
-        let task = query::<Vec<DailyUsage>>(
-            vec![
-                "usage".into(),
-                "--daily".into(),
-                "--json".into(),
-                "--days".into(),
-                days.to_string(),
-            ],
-            cx,
-        );
+        let mut args = self.usage_args();
+        args.extend([
+            "--daily".into(),
+            "--json".into(),
+            "--days".into(),
+            days.to_string(),
+        ]);
+        let task = query::<Vec<DailyUsage>>(args, cx);
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
@@ -911,7 +962,12 @@ impl UsagePage {
                         page.rows = Some(rows);
                         page.error = None;
                     }
-                    Err(error) => page.error = Some(error.message.into()),
+                    Err(error) => {
+                        if page.remote.is_some() {
+                            page.rows = None;
+                        }
+                        page.error = Some(error.message.into());
+                    }
                 }
                 cx.notify();
             })
@@ -1202,7 +1258,11 @@ impl UsagePage {
                                 .iter()
                                 .map(|bucket| DayBar {
                                     label: traffic_x_label(bucket.bucket_start_ms, window_key),
-                                    tokens: (bucket.input_tokens + bucket.output_tokens) as f64,
+                                    tokens: (bucket.input_tokens
+                                        + bucket.cache_read_tokens
+                                        + bucket.cache_creation_tokens
+                                        + bucket.output_tokens)
+                                        as f64,
                                 })
                                 .collect()
                         })
@@ -1296,6 +1356,8 @@ impl UsagePage {
             };
             let entry = spend.entry(provider_id).or_default();
             entry.cost_24h += bucket.estimated_cost_usd;
+            entry.unpriced_24h += bucket.unpriced_request_count;
+            entry.requests_24h += bucket.requests;
             if bucket.bucket_start_ms >= start_5h_ms && bucket.bucket_start_ms <= current_hour_ms {
                 let slot = bucket.bucket_start_ms - bucket.bucket_start_ms.rem_euclid(hour_ms);
                 *hourly_map
@@ -1332,11 +1394,14 @@ impl UsagePage {
                 continue;
             }
             let entry = spend.entry(&row.provider_id).or_default();
+            entry.unpriced_30d += row.unpriced_request_count;
             let cost = row.estimated_cost_usd.unwrap_or_default();
             entry.cost_30d += cost;
             entry.requests_30d += row.request_count;
             if row.day >= start_7d {
                 entry.cost_7d += cost;
+                entry.unpriced_7d += row.unpriced_request_count;
+                entry.requests_7d += row.request_count;
                 *daily_map
                     .entry(&row.provider_id)
                     .or_default()
@@ -1469,10 +1534,54 @@ impl UsagePage {
                     .unwrap_or_default();
                 let (spend_map, mini_map) = self.build_provider_spend_and_mini(rows);
                 let mut quota_cards = Vec::new();
-                for provider in providers.iter().filter(|provider| provider.enabled) {
+                for provider in providers.iter().filter(|provider| {
+                    provider.enabled && self.remote.as_ref().is_none_or(|id| id == &provider.id)
+                }) {
                     let slot = store_ref.quotas.get(&provider.id);
                     let entries = slot.and_then(|slot| slot.value.as_deref()).unwrap_or(&[]);
                     let loading = slot.is_some_and(|slot| slot.loading);
+                    if entries
+                        .first()
+                        .is_some_and(|entry| entry.remote_window_label.is_some())
+                    {
+                        // Keep one query and one stored credential per gateway.
+                        // Totals and quota windows use the same qualified owner.
+                        for group in entries.chunk_by(|a, b| a.provider_id == b.provider_id) {
+                            let Some(owner) = group.first() else { continue };
+                            let Some(id) = owner.provider_id.as_deref() else {
+                                continue;
+                            };
+                            let mut source = provider.clone();
+                            source.id = id.to_owned();
+                            if let Some(name) = &owner.provider_display_name {
+                                source.display_name.clone_from(name);
+                            }
+                            let mut view = crate::store::Snapshot::default();
+                            view.loading = loading;
+                            view.error = slot.and_then(|s| s.error.clone());
+                            view.value = Some(
+                                group
+                                    .iter()
+                                    .cloned()
+                                    .map(|mut row| {
+                                        if let Some(label) = row.remote_window_label.take() {
+                                            row.label = label;
+                                        }
+                                        row
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
+                            quota_cards.push(render_quota_card(
+                                &source,
+                                Some(&view),
+                                QuotaCardDensity::Full,
+                                mini_map.get(id),
+                                spend_map.get(id),
+                                cx,
+                            ));
+                        }
+                        continue;
+                    }
                     let spend = spend_map.get(provider.id.as_str());
                     let has_spend = spend.is_some_and(|summary| {
                         summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
@@ -1548,7 +1657,10 @@ impl UsagePage {
             }
             current.add(row);
             if let Some(tokens) = per_day.get_mut((row.day - start) as usize) {
-                *tokens += (row.input_tokens + row.output_tokens) as f64;
+                *tokens += (row.input_tokens
+                    + row.cache_read_tokens
+                    + row.cache_creation_tokens
+                    + row.output_tokens) as f64;
             }
             let entry = per_model
                 .entry((&row.model_id, &row.provider_id))
@@ -1625,7 +1737,7 @@ impl UsagePage {
                         .child(cell(
                             tps.map(|tps| format!("{tps:.1}/s")).unwrap_or_default(),
                         ))
-                        .child(cell(format!("${:.2}", totals.cost)))
+                        .child(cell(totals.cost_label()))
                 });
         let table = v_flex()
             .child(
@@ -1682,8 +1794,15 @@ impl UsagePage {
             .child(Self::card(
                 IconName::DollarSign,
                 tr!("usage.cost"),
-                format!("${:.2}", current.cost),
-                Comparison::Relative(current.cost, previous.cost),
+                current.cost_label(),
+                Comparison::Relative(
+                    current.cost,
+                    if previous.unpriced == 0 && current.unpriced == 0 {
+                        previous.cost
+                    } else {
+                        0.0
+                    },
+                ),
                 true,
                 cx,
             ))
@@ -1722,6 +1841,14 @@ impl UsagePage {
                     .pb_6()
                     .gap_4()
                     .child(cards)
+                    .when(current.unpriced > 0, |body| {
+                        body.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(t!("usage.unpriced", count = current.unpriced)),
+                        )
+                    })
                     .child(chart_card)
                     .child(usage_limits)
                     .child(
@@ -2231,12 +2358,16 @@ impl UsagePage {
             .bg(colors.primary.opacity(0.035))
             .border_b_1()
             .border_color(colors.border)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(turn.catalog_slug.clone()),
-            )
+            .child(div().text_xs().text_color(colors.muted_foreground).child(
+                if turn.provider_id.contains('/') {
+                    format!(
+                        "{}  \u{2192}  {} / {}",
+                        turn.catalog_slug, turn.provider_id, turn.upstream_model_id
+                    )
+                } else {
+                    turn.catalog_slug.clone()
+                },
+            ))
             .child(
                 h_flex()
                     .gap_3()
@@ -2435,6 +2566,8 @@ impl Render for TurnRow {
                             })
                             .child(if turn.is_local() {
                                 tr!("usage.turn.local_session")
+                            } else if turn.provider_id.contains('/') {
+                                format!("{} / {}", turn.provider_id, turn.upstream_model_id).into()
                             } else {
                                 turn.provider_id.clone().into()
                             }),
@@ -2510,6 +2643,16 @@ impl Render for TurnRow {
 impl Render for UsagePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view;
+        let gateways = Store::global(cx)
+            .read(cx)
+            .providers
+            .value
+            .iter()
+            .flat_map(|list| &list.providers)
+            .filter(|p| p.enabled && p.preset_id.as_deref() == Some("remote-mixin"))
+            .map(|p| (p.id.clone(), tr!("usage.cloud", name = &p.display_name)))
+            .collect::<Vec<_>>();
+        let owner = cx.entity().downgrade();
         let body = match view {
             UsageView::Overview => self.render_overview(cx),
             UsageView::Turns => self.render_turns(cx),
@@ -2609,6 +2752,49 @@ impl Render for UsagePage {
                                     .on_click(cx.listener(|page, _, _, cx| page.reload(cx))),
                             )
                     }),
+            )
+            .when(
+                view == UsageView::Overview && !self.trends_only && !gateways.is_empty(),
+                |page| {
+                    page.child(
+                        h_flex()
+                            .mx_auto()
+                            .w_full()
+                            .max_w(gpui_kit::rems(64.0))
+                            .px_6()
+                            .pt_3()
+                            .gap_3()
+                            .child(choice_button(
+                                "usage-source",
+                                self.remote.clone(),
+                                Some(tr!("usage.this_computer")),
+                                gateways,
+                                move |remote, cx| {
+                                    let _ = owner.update(cx, |page, cx| {
+                                        if page.remote == remote {
+                                            return;
+                                        }
+                                        page.remote = remote;
+                                        page.rows = None;
+                                        page.error = None;
+                                        page.reload(cx);
+                                    });
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().colors.muted_foreground)
+                                    .child(if self.remote.is_some() {
+                                        tr!("usage.cloud_detail")
+                                    } else {
+                                        tr!("usage.local_detail")
+                                    }),
+                            ),
+                    )
+                },
             )
             .child(div().flex_1().min_h_0().child(body))
     }

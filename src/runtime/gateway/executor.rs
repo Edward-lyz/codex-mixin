@@ -557,7 +557,12 @@ impl GatewayExecutor {
         provider: &ProviderRuntime,
         headers: &HeaderMap,
     ) -> Result<(), GatewayError> {
-        if !cfg!(feature = "client-auth") || !provider.uses_managed_auth_bridge() {
+        // A paired Mixin is a managed client. This marker is stripped at
+        // ingress and is set only after checking its revocable device key.
+        if !cfg!(feature = "client-auth")
+            || !provider.uses_managed_auth_bridge()
+            || headers.contains_key(crate::gateway_access::DEVICE_HEADER)
+        {
             return Ok(());
         }
         if self
@@ -889,6 +894,18 @@ impl GatewayExecutor {
         has_fallback: bool,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        // Do not ferry one gateway's device requests into another one, even
+        // when a local route picked the second gateway as a fallback.
+        if headers.contains_key(crate::gateway_access::DEVICE_HEADER)
+            && self
+                .providers
+                .provider(&target.provider_id)
+                .is_some_and(|provider| provider.definition().is_remote_mixin())
+        {
+            return Err(GatewayError::Forbidden(
+                "remote Mixin relay is disabled".to_owned(),
+            ));
+        }
         let account = if let Some(hooks) = hooks.filter(|h| h.selects_account()) {
             let owner = self
                 .providers
@@ -977,6 +994,46 @@ impl GatewayExecutor {
         }
         if has_fallback {
             stream = super::failover::first_output(stream, metadata.as_ref()).await?;
+        }
+        // The failover gate discards the entire prefix of a rejected attempt.
+        // Only a paired Mixin can opt in. Use the same public origin as
+        // discovery, never upstream endpoints, credentials or request data.
+        if headers.contains_key(crate::gateway_access::DEVICE_HEADER)
+            && headers
+                .get(crate::provider::remote::ROUTE_HEADER)
+                .is_some_and(|value| value == "1")
+        {
+            let slug =
+                crate::provider::catalog_model_slug(&target.upstream_model_id, &target.provider_id);
+            if let Some(published) = self.providers.resolve(&slug)
+                && published.provider.id() == target.provider_id
+                && published.upstream_model_id == target.upstream_model_id
+                && published.catalog_slug == slug
+                && let Some(model) = published.model
+                && let Some(origin) = crate::provider::ModelOrigin::from_catalog(
+                    published.provider.definition(),
+                    model,
+                    || {
+                        self.cache_shapes
+                            .usage()
+                            .prices
+                            .lookup_or_else(&model.id, |_| None)
+                    },
+                )
+            {
+                let name = crate::provider::remote::ROUTE_EVENT;
+                let event = encode_event(
+                    name,
+                    &crate::provider::remote::RouteReceipt {
+                        kind: name.to_owned(),
+                        model: slug,
+                        origin: Some(origin),
+                    },
+                )?;
+                stream = futures_util::stream::once(async move { Ok(event) })
+                    .chain(stream)
+                    .boxed();
+            }
         }
         Ok((stream, body))
     }

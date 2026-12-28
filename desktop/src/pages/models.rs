@@ -15,6 +15,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
@@ -343,7 +344,10 @@ impl ModelsView {
 
     fn add_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.add_input.read(cx).value().trim().to_owned();
-        if id.is_empty() || self.provider.is_official() {
+        if id.is_empty()
+            || self.provider.is_official()
+            || self.provider.preset_id.as_deref() == Some("remote-mixin")
+        {
             return;
         }
         let known = self
@@ -766,7 +770,10 @@ impl ModelsView {
                     .small()
                     .icon(IconName::Plus)
                     .label(t!("models.add"))
-                    .disabled(self.provider.is_official())
+                    .disabled(
+                        self.provider.is_official()
+                            || self.provider.preset_id.as_deref() == Some("remote-mixin"),
+                    )
                     .toggled(self.add_open)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.add_open = !view.add_open;
@@ -1126,6 +1133,15 @@ impl ModelsView {
             .filter(|name| !name.trim().is_empty())
             .unwrap_or(&row.id);
         let manual = self.manual.contains(&row.id);
+        let origin = model.and_then(|model| model.origin.as_ref());
+        let price = origin.and_then(|o| o.price_usd_per_million.as_ref());
+        let price_label = price
+            .map(|p| t!("models.price", input = p.base.input, output = p.base.output).to_string())
+            .or_else(|| {
+                origin
+                    .and_then(|o| o.route_kind.as_ref())
+                    .map(|_| t!("models.route_price").to_string())
+            });
         let context_override = self.context_override(&row.id);
         let context = context_override
             .or_else(|| {
@@ -1228,10 +1244,51 @@ impl ModelsView {
                 column(Column::Model)
                     .gap_2()
                     .child(
-                        div()
-                            .truncate()
-                            .when(selected, |name| name.font_semibold())
-                            .child(name.to_owned()),
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .when(selected, |name| name.font_semibold())
+                                    .child(name.to_owned()),
+                            )
+                            .when_some(price_label, |block, text| {
+                                let mut hint = text.clone();
+                                if let Some(card) = price {
+                                    let base = &card.base;
+                                    if base.cache_read.is_some() || base.cache_write.is_some() {
+                                        // The ledger bills a missing cache rate as regular input.
+                                        let read = base.cache_read.unwrap_or(base.input);
+                                        let write = base.cache_write.unwrap_or(base.input);
+                                        hint.push_str(&format!(
+                                            "\n{}",
+                                            t!("models.price_cache", read = read, write = write)
+                                        ));
+                                    }
+                                    for (above, tier) in &card.tiers {
+                                        hint.push_str(&format!(
+                                            "\n{}",
+                                            t!(
+                                                "models.price_tier",
+                                                above = above,
+                                                input = tier.input,
+                                                output = tier.output
+                                            )
+                                        ));
+                                    }
+                                }
+                                block.child(
+                                    div()
+                                        .id(ElementId::Name(format!("rates-{id}").into()))
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(colors.muted_foreground)
+                                        .child(text)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(hint.clone()).build(window, cx)
+                                        }),
+                                )
+                            }),
                     )
                     .when(model.is_none(), |cell| {
                         cell.child(crate::widgets::pill(

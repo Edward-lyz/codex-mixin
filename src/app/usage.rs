@@ -69,7 +69,7 @@ pub fn offline_turns(
         (Some(since), _) => Some(since),
         (None, Some(days)) => {
             ensure!(
-                (1..=3_650).contains(&days),
+                (1..=crate::usage::MAX_USAGE_DAYS).contains(&days),
                 "usage days must be between 1 and 3650"
             );
             Some(first_day_start_ms(days))

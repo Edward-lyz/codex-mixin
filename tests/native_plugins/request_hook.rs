@@ -167,10 +167,11 @@ serve({mixin:{gateway:{onBegin({input:{body, ...ctx}}){
         id: "m1".into(),
         ..Default::default()
     }];
-    let mut config = gateway_config_from(StoredGatewayConfig {
+    let stored = StoredGatewayConfig {
         providers: vec![provider],
         ..Default::default()
-    });
+    };
+    let mut config = gateway_config_from(stored.clone());
     // client-auth still requires a key on loopback if the deployment
     // configured one. Exercise anonymous local ingress on its own listener.
     let local = build_test_router_with_config_path(config.clone(), &root.join("config.json"));
@@ -319,6 +320,92 @@ serve({mixin:{gateway:{onBegin({input:{body, ...ctx}}){
     assert_eq!(rows[7]["origin"], "remote");
     assert_eq!(rows[8]["origin"], "local");
     assert!(rows[8]["key"].is_null());
+
+    // The same explicit thread lineage on two paired devices must be stable
+    // within one device but never collide in the plugin's session cache.
+    save_stored_config_to_path(&root.join("config.json"), &stored).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let _gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args([
+                "--no-tui",
+                "serve",
+                "--remote-only",
+                "--bind",
+                &addr.to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut sessions = Vec::new();
+    for name in ["laptop", "desktop"] {
+        let invite = run_cli_json(
+            root,
+            &["remote", "invite", "--name", name, "--url", &base, "--json"],
+            &[],
+        )
+        .await;
+        let (_, ticket) = invite["link"].as_str().unwrap().split_once('#').unwrap();
+        let grant: Value = client
+            .post(format!("{base}/mixin/v1/pair"))
+            .bearer_auth(ticket)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            fs::remove_file(&event_path).unwrap();
+            let reply = client.post(format!("{base}/mixin/v1/responses"))
+                .bearer_auth(grant["key"].as_str().unwrap())
+                .json(&json!({"model":"m1-ctx","stream":false,"input":"same question",
+                    "client_metadata":{"thread_id":"same-child","parent_thread_id":"same-parent","x-openai-subagent":"thread_spawn"}}))
+                .send().await.unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            let event: Value = serde_json::from_slice(&fs::read(&event_path).unwrap()).unwrap();
+            assert_eq!(event["origin"], "remote");
+            assert!(event["key"].is_null());
+            sessions.push((
+                event["session"].as_str().unwrap().to_owned(),
+                event["subagent"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    assert_eq!(sessions[0], sessions[1]);
+    assert_eq!(sessions[2], sessions[3]);
+    assert_ne!(sessions[0].0, sessions[2].0);
+    assert_ne!(sessions[0].1, sessions[2].1);
 }
 
 #[tokio::test]

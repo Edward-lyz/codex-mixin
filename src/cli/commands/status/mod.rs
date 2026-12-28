@@ -19,12 +19,11 @@ use console::style;
 use crate::cli::runtime::*;
 
 mod config;
-mod opencode_go;
 mod quota;
 mod usage;
 
 pub(in crate::cli) use config::{export_config, import_config, show_config};
-pub(in crate::cli) use quota::quota;
+pub(in crate::cli) use quota::{print_quota, quota};
 pub(in crate::cli) use usage::{
     usage, usage_daily, usage_offline_turns, usage_series, usage_turns, warmup_status,
 };
@@ -116,6 +115,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
                 "log": metadata.as_ref().map(|metadata| metadata.log_file.clone()),
                 "gateway": "running",
                 "gateway_version": gateway_version,
+                "config_revision": config_fingerprint()?,
                 "activity": activity,
                 "official_ech": codex_mixin::application::ech::status()?,
                 "bind": bind,
@@ -369,6 +369,7 @@ fn print_gateway_unavailable(
                 "pid": metadata.map(|metadata| metadata.pid),
                 "log": metadata.map(|metadata| metadata.log_file.clone()),
                 "gateway": if process_alive { "unresponsive" } else { "stopped" },
+                "config_revision": config_fingerprint()?,
                 "healthz": healthz,
                 "providers": {
                     "total": total,
@@ -499,8 +500,8 @@ pub(in crate::cli) async fn models(json_output: bool) -> anyhow::Result<()> {
         );
         eprintln!("Run `codex-mixin doctor --quick` to diagnose missing models.");
     } else {
-        for model in models {
-            println!("{}", model.id);
+        for entry in models {
+            println!("{}", entry.model.id);
         }
     }
     Ok(())
