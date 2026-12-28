@@ -81,11 +81,15 @@ fn gateway_router(state: AppState, remote: RemoteApi) -> Router {
         .route("/v1/live", get(live_ws).post(realtime_call))
         .route("/v1/live/{call_id}", get(live_sideband_ws))
         .route("/v1/images/generations", post(image_generations))
-        .route("/v1/images/edits", post(image_edits));
+        .route("/v1/images/edits", post(image_edits))
+        .route_layer(axum::middleware::from_fn_with_state(
+            (state.clone(), remote),
+            super::remote::authorize,
+        ));
     let routes = match remote {
         RemoteApi::Disabled => local,
-        RemoteApi::Shared(reader) => local.merge(super::remote::routes(reader)),
-        RemoteApi::Exclusive(reader) => super::remote::routes(reader)
+        RemoteApi::Shared(reader) => local.merge(super::remote::routes(reader, &state)),
+        RemoteApi::Exclusive(reader) => super::remote::routes(reader, &state)
             .route("/healthz", get(|| async { Json(json!({"ok": true})) })),
     };
     routes
@@ -487,12 +491,17 @@ async fn warmup(
     Ok(Json(json!({"cache": cache, "quota": quota})))
 }
 
-async fn models(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, GatewayError> {
+async fn models(state: AppState, headers: HeaderMap) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let models = state.model_directory().await?;
+    let mut models = state.model_directory().await?;
+    if state.gateway.access.is_some() {
+        models.retain(|entry| super::remote::published(&state, &entry.model.id));
+        for entry in &mut models {
+            entry.model.protocol = None;
+            entry.model.api_path = None;
+            entry.model.capability_probe_error = None;
+        }
+    }
     Ok(Json(json!({"object":"list","data":models})).into_response())
 }
 
@@ -502,19 +511,21 @@ struct ModelsQuery {
 }
 
 async fn models_with_format(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     query: Result<Query<ModelsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, GatewayError> {
-    if query.is_ok_and(|Query(query)| query.format.as_deref() == Some("antigravity")) {
+    if state.gateway.access.is_none()
+        && query.is_ok_and(|Query(query)| query.format.as_deref() == Some("antigravity"))
+    {
         check_gateway_auth(&state, &headers).await?;
         return Ok(Json(json!({"list":state.catalog.antigravity_models().await?})).into_response());
     }
-    models(State(state), headers).await
+    models(state, headers).await
 }
 
 async fn model(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
 ) -> Result<Response, GatewayError> {
@@ -526,8 +537,17 @@ async fn model(
     // cached models that the user has not selected.
     let models = state.model_directory().await?;
     match models.into_iter().find(|entry| entry.model.id == id) {
-        Some(model) => Ok(Json(model).into_response()),
-        None => Ok((
+        Some(mut entry)
+            if state.gateway.access.is_none() || super::remote::published(&state, &id) =>
+        {
+            if state.gateway.access.is_some() {
+                entry.model.protocol = None;
+                entry.model.api_path = None;
+                entry.model.capability_probe_error = None;
+            }
+            Ok(Json(entry).into_response())
+        }
+        _ => Ok((
             StatusCode::NOT_FOUND,
             Json(json!({"error": {
                 "message": "Model not found",
@@ -633,14 +653,23 @@ async fn start_model_benchmarks(
 }
 
 pub(super) async fn token_usage(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<ProviderTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let mut usage = match usage_days(query)? {
-        Some(days) => state.cache_shapes.usage_snapshot_for_days(days)?,
-        None => state.cache_shapes.usage_snapshot(),
+    let days = usage_days(query)?;
+    let mut usage = match (&state.gateway.access, days) {
+        (Some(access), _) => state
+            .cache_shapes
+            .usage()
+            .grant_rows(&access.id, days, false)
+            .await?
+            .into_iter()
+            .map(|r| r.usage)
+            .collect(),
+        (None, Some(days)) => state.cache_shapes.usage_snapshot_for_days(days)?,
+        (None, None) => state.cache_shapes.usage_snapshot(),
     };
     if headers.contains_key(super::remote::DEVICE_HEADER) {
         usage.retain_mut(|row| super::remote::published_row(&state, row));
@@ -680,13 +709,21 @@ fn validate_usage_days(days: Option<u64>) -> Result<Option<u64>, GatewayError> {
 const DEFAULT_DAILY_DAYS: u64 = 30;
 
 pub(super) async fn token_usage_daily(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     query: Result<Query<TokenUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::gateway::DailyTokenUsage>>, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
     let days = usage_days(query)?.unwrap_or(DEFAULT_DAILY_DAYS);
-    let mut rows = state.cache_shapes.usage_daily(days)?;
+    let mut rows = if let Some(access) = &state.gateway.access {
+        state
+            .cache_shapes
+            .usage()
+            .grant_rows(&access.id, Some(days), true)
+            .await?
+    } else {
+        state.cache_shapes.usage_daily(days)?
+    };
     if headers.contains_key(super::remote::DEVICE_HEADER) {
         rows.retain_mut(|row| super::remote::published_row(&state, &mut row.usage));
     }
@@ -751,7 +788,7 @@ pub(super) struct SeriesUsageQuery {
 }
 
 pub(super) async fn token_usage_series(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     query: Result<Query<SeriesUsageQuery>, QueryRejection>,
 ) -> Result<Json<Vec<crate::usage::UsageSeriesBucket>>, GatewayError> {

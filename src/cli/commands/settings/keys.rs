@@ -1,15 +1,17 @@
+use codex_mixin::application::provider::remote;
 use codex_mixin::config::{load_stored_config, mutate_stored_config};
 use codex_mixin::gateway_access::{GatewayApiKey, generate_gateway_api_key};
 use serde_json::{Value, json};
 
 use crate::cli::args::KeysCommand;
 
-pub(in crate::cli) fn run(command: KeysCommand) -> anyhow::Result<()> {
+pub(in crate::cli) async fn run(command: KeysCommand) -> anyhow::Result<()> {
     match command {
         KeysCommand::List { json } => {
             let mut config = load_stored_config()?.unwrap_or_default();
             adopt_legacy_key(&mut config.gateway_api_key, &mut config.gateway_api_keys);
-            let keys: Vec<Value> = config.gateway_api_keys.iter().map(summary).collect();
+            let mut keys: Vec<Value> = config.gateway_api_keys.iter().map(summary).collect();
+            keys.extend(remote::keys()?);
             if json {
                 println!(
                     "{}",
@@ -18,18 +20,32 @@ pub(in crate::cli) fn run(command: KeysCommand) -> anyhow::Result<()> {
             } else if keys.is_empty() {
                 println!("No gateway API keys. Create one with `codex-mixin config keys create`.");
             } else {
-                for entry in &config.gateway_api_keys {
+                for entry in &keys {
                     println!(
                         "{}  {}  {}  {}",
-                        entry.id,
-                        masked(&entry.key),
-                        entry.created_at,
-                        entry.name
+                        entry["id"].as_str().unwrap_or_default(),
+                        entry["masked_key"].as_str().unwrap_or_default(),
+                        entry["created_at"].as_str().unwrap_or_default(),
+                        entry["name"].as_str().unwrap_or_default()
                     );
                 }
             }
         }
-        KeysCommand::Create { name, json } => {
+        KeysCommand::Create { name, access, json } => {
+            let limits = access.parse_limits()?;
+            if !limits.unrestricted() {
+                let value = remote::issue(&name, limits, true).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    println!(
+                        "Created limited API key {} for /mixin/v1. It is shown once:\n  {}",
+                        value["id"].as_str().unwrap_or_default(),
+                        value["key"].as_str().unwrap_or_default()
+                    );
+                }
+                return Ok(());
+            }
             let key = generate_gateway_api_key()?;
             let entry = GatewayApiKey {
                 id: key[3..11].to_owned(),
@@ -55,6 +71,15 @@ pub(in crate::cli) fn run(command: KeysCommand) -> anyhow::Result<()> {
             }
         }
         KeysCommand::Revoke { id, json } => {
+            if uuid::Uuid::parse_str(&id).is_ok() {
+                remote::revoke_key(&id)?;
+                if json {
+                    println!("{}", json!({"revoked":id}));
+                } else {
+                    println!("Revoked gateway API key {id}.");
+                }
+                return Ok(());
+            }
             let mut removed = false;
             mutate_stored_config(|config| {
                 adopt_legacy_key(&mut config.gateway_api_key, &mut config.gateway_api_keys);

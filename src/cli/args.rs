@@ -532,6 +532,46 @@ pub(super) enum ConfigCommand {
     },
 }
 
+#[derive(Debug, Args)]
+pub(super) struct AccessOptions {
+    /// Maximum simultaneous inference requests, including streaming replies.
+    #[arg(long)]
+    pub max_concurrent: Option<u32>,
+    /// Exact published model ID. Repeat to select more than one.
+    #[arg(long = "model")]
+    pub models: Vec<String>,
+    /// Per-provider budgets and access rules. See docs/remote-mixin.md.
+    #[arg(long)]
+    pub limits_json: Option<String>,
+}
+
+impl AccessOptions {
+    pub(in crate::cli) fn parse_limits(
+        self,
+    ) -> anyhow::Result<codex_mixin::gateway_access::AccessLimits> {
+        let supplied = self.limits_json.is_some();
+        let mut limits: codex_mixin::gateway_access::AccessLimits = match self.limits_json {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => Default::default(),
+        };
+        if let Some(value) = self.max_concurrent {
+            anyhow::ensure!(
+                limits.max_concurrent.replace(value).is_none(),
+                "duplicate concurrency limit"
+            );
+        }
+        if !self.models.is_empty() {
+            anyhow::ensure!(limits.models.is_none(), "duplicate model selection");
+            limits.models = Some(self.models.into_iter().collect());
+        }
+        anyhow::ensure!(
+            !supplied || !limits.unrestricted(),
+            "an explicit policy must specify at least one limit"
+        );
+        Ok(limits)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum RemoteCommand {
     /// Issue a one-time pairing link for this gateway. The URL is its public HTTPS root.
@@ -540,6 +580,8 @@ pub(super) enum RemoteCommand {
         url: String,
         #[arg(long)]
         name: String,
+        #[command(flatten)]
+        access: AccessOptions,
         #[arg(long)]
         json: bool,
     },
@@ -602,6 +644,8 @@ pub(super) enum KeysCommand {
     Create {
         #[arg(long)]
         name: String,
+        #[command(flatten)]
+        access: AccessOptions,
         #[arg(long)]
         json: bool,
     },

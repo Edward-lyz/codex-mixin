@@ -130,6 +130,8 @@ pub(crate) struct PublishedProvider {
 #[derive(Deserialize)]
 pub(crate) struct Directory {
     #[serde(default)]
+    pub limits: Option<crate::gateway_access::AccessLimits>,
+    #[serde(default)]
     pub mixin_version: String,
     #[serde(default)]
     pub providers: Vec<PublishedProvider>,
@@ -211,6 +213,14 @@ impl ProviderAdapter for RemoteMixin {
 impl ProviderDefinition {
     pub fn is_remote_mixin(&self) -> bool {
         self.preset_id.as_deref() == Some(PRESET_ID)
+    }
+
+    pub fn is_limited_remote(&self) -> bool {
+        self.is_remote_mixin()
+            && self
+                .auth
+                .api_key
+                .starts_with(crate::gateway_access::SCOPED_KEY_PREFIX)
     }
 }
 

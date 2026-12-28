@@ -51,6 +51,8 @@ struct ProviderStreamPlan<'a> {
 /// server or CLI layers.
 #[derive(Clone)]
 pub(crate) struct GatewayExecutor {
+    /// Set only on a request-local clone after the host authenticates a grant.
+    pub(crate) access: Option<Arc<crate::config::devices::Access>>,
     // Set on the request-local clone only. Never add private fields to a tool result.
     pub(crate) gemini_ingress: bool,
     pub(crate) client_protocol: super::ClientProtocol,
@@ -113,6 +115,7 @@ impl GatewayExecutor {
                     .all(|model| old.keeps_model_binding(&providers, model, owners))
         });
         Self {
+            access: None,
             gemini_ingress: false,
             client_protocol: super::ClientProtocol::Responses,
             client_streaming: true,
@@ -171,7 +174,8 @@ impl GatewayExecutor {
         body: &serde_json::Value,
         route: &super::ResolvedModelRoute,
     ) -> bool {
-        self.context_required(body)
+        self.access.is_some()
+            || self.context_required(body)
             || route.native_responses().is_some_and(|(endpoint, model)| {
                 self.plugins.has_gateway_hooks()
                     || self
@@ -714,6 +718,28 @@ impl GatewayExecutor {
                 .await?;
         }
         super::failover::enforce_privacy_scope(self, &plan.target.provider_id, route, &mut slots)?;
+        if let Some(access) = self.access.as_ref().filter(|a| a.limits.models.is_some()) {
+            // A sticky fallback or a plug-in order must never elevate a key.
+            slots.retain(|slot| {
+                let Ok(super::ResolvedModelRoute::Provider {
+                    provider_id,
+                    upstream_model_id,
+                    ..
+                }) = self.resolve_model_reference(name(*slot))
+                else {
+                    return false;
+                };
+                access.limits.allows(&crate::provider::catalog_model_slug(
+                    &upstream_model_id,
+                    &provider_id,
+                ))
+            });
+            if slots.is_empty() {
+                return Err(GatewayError::Forbidden(
+                    "no permitted model for this route".into(),
+                ));
+            }
+        }
         let mut remaining = slots.into_iter().peekable();
         let mut slot = remaining.next().unwrap_or(first);
         let mut changed: Option<crate::config::FailoverSwitch> = None;
@@ -894,6 +920,16 @@ impl GatewayExecutor {
         has_fallback: bool,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        if self.access.as_ref().is_some_and(|access| {
+            !access.limits.allows(&crate::provider::catalog_model_slug(
+                &target.upstream_model_id,
+                &target.provider_id,
+            ))
+        }) {
+            return Err(GatewayError::Forbidden(
+                "model outside the granted selection".into(),
+            ));
+        }
         // Do not ferry one gateway's device requests into another one, even
         // when a local route picked the second gateway as a fallback.
         if headers.contains_key(crate::gateway_access::DEVICE_HEADER)
@@ -1038,14 +1074,96 @@ impl GatewayExecutor {
         Ok((stream, body))
     }
 
+    /// Charge the resolved provider, including each executed failover or
+    /// Fusion member. Unrestricted requests take no lock and perform no I/O.
+    pub(crate) async fn reserve_budget(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        body: &mut serde_json::Value,
+        compact: bool,
+    ) -> Result<Option<Arc<crate::config::devices::TokenDebit>>, GatewayError> {
+        let Some(access) = self
+            .access
+            .as_ref()
+            .filter(|access| access.meters.iter().any(|m| m.matches(provider_id)))
+        else {
+            return Ok(None);
+        };
+        let tokens = access
+            .meters
+            .iter()
+            .any(|m| m.matches(provider_id) && m.unit == crate::gateway_access::BudgetUnit::Tokens);
+        if tokens && compact {
+            // Native compaction has no output cap or comparable usage receipt.
+            return Err(GatewayError::Forbidden(
+                "native compaction cannot enforce a token budget".into(),
+            ));
+        }
+        let requested = body["max_output_tokens"].as_u64().unwrap_or_else(|| {
+            let declared = self
+                .providers
+                .provider(provider_id)
+                .and_then(|p| p.model_max_output_tokens(model_id))
+                .unwrap_or(self.config.default_max_tokens);
+            self.output_limits
+                .default_for(provider_id, model_id, declared)
+        });
+        let owner = provider_id.to_owned();
+        let id = access.id.clone();
+        // Serialize large prompts on the blocking worker and do not copy
+        // their media payloads. A request-only budget needs no token count.
+        let request = tokens.then(|| body.take());
+        let (reservation, request) = tokio::task::spawn_blocking(move || {
+            let input = request
+                .as_ref()
+                .map_or(0, crate::context::types::estimate_item_tokens);
+            let reservation = crate::config::devices::reserve(&id, &owner, input, requested);
+            (reservation, request)
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        if let Some(request) = request {
+            *body = request;
+        }
+        let Some(reservation) = reservation? else {
+            return Err(GatewayError::UpstreamStatus {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                body: serde_json::json!({"error":{"code":"budget_exhausted","message":"not enough assigned budget for this request"}}).to_string(),
+                content_type: Some(axum::http::HeaderValue::from_static("application/json")),
+                context: "Mixin access budget".into(),
+            });
+        };
+        if let Some(limit) = reservation.output_limit {
+            body["max_output_tokens"] = serde_json::json!(limit);
+        }
+        Ok(reservation.debit)
+    }
+
     async fn dispatch_attempt(
         &self,
         plan: &RequestPlan,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
         headers: &HeaderMap,
         metadata: Option<UpstreamAttemptMetadata>,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        let mut scoped;
+        let executor = if let Some(debit) = self
+            .reserve_budget(
+                &target.provider_id,
+                &target.upstream_model_id,
+                &mut body,
+                false,
+            )
+            .await?
+        {
+            scoped = self.clone();
+            Arc::make_mut(&mut scoped.cache_shapes).token_debit = Some(debit);
+            &scoped
+        } else {
+            self
+        };
         match &target.native_responses {
             Some(endpoint) => {
                 let catalog_slug = plan
@@ -1059,7 +1177,7 @@ impl GatewayExecutor {
                     catalog_slug,
                     headers,
                 );
-                let (stream, body) = self
+                let (stream, body) = executor
                     .stream_official(endpoint, &target.upstream_model_id, headers, body)
                     .await
                     .inspect_err(|error| {
@@ -1075,20 +1193,21 @@ impl GatewayExecutor {
                 Ok((stream, body))
             }
             None => {
-                self.stream_provider(
-                    body,
-                    ProviderStreamPlan {
-                        downstream_model: plan.downstream_model.as_deref(),
-                        catalog_slug: &target.catalog_slug,
-                        provider_id: &target.provider_id,
-                        upstream_model_id: &target.upstream_model_id,
-                        routing: target.routing.as_ref(),
-                        native_messages: plan.native_messages.as_ref(),
-                    },
-                    headers,
-                    metadata,
-                )
-                .await
+                executor
+                    .stream_provider(
+                        body,
+                        ProviderStreamPlan {
+                            downstream_model: plan.downstream_model.as_deref(),
+                            catalog_slug: &target.catalog_slug,
+                            provider_id: &target.provider_id,
+                            upstream_model_id: &target.upstream_model_id,
+                            routing: target.routing.as_ref(),
+                            native_messages: plan.native_messages.as_ref(),
+                        },
+                        headers,
+                        metadata,
+                    )
+                    .await
             }
         }
     }

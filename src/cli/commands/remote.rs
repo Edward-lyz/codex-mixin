@@ -6,8 +6,13 @@ use crate::cli::args::RemoteCommand;
 
 pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
     match command {
-        RemoteCommand::Invite { url, name, json } => {
-            let invite = remote::invite(&url, &name)?;
+        RemoteCommand::Invite {
+            url,
+            name,
+            access,
+            json,
+        } => {
+            let invite = remote::invite(&url, &name, access.parse_limits()?).await?;
             if json {
                 println!("{invite}");
             } else {

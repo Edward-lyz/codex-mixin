@@ -928,6 +928,57 @@ pub(crate) struct DailyTokenUsage {
 }
 
 impl TokenUsageAggregator {
+    /// A shared key sees only its own retained counters. Summing the host's
+    /// daily table would expose other devices using the same allowed model.
+    pub(crate) async fn grant_rows(
+        &self,
+        grant: &str,
+        days: Option<u64>,
+        daily: bool,
+    ) -> anyhow::Result<Vec<DailyTokenUsage>> {
+        let path = self.persist_path.clone();
+        let grant = grant.to_owned();
+        tokio::task::spawn_blocking(move || {
+            flush_usage_writer();
+            let Some(path) = path.filter(|p| p.exists()) else { return Ok(Vec::new()); };
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(PERSIST_BUSY_TIMEOUT)?;
+            let scoped: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_usage_turns') WHERE name='grant_id')",
+                [], |row| row.get(0))?;
+            if !scoped { return Ok(Vec::new()); }
+            let since = days.map_or(0, crate::usage::first_day_start_ms);
+            let mut stmt = db.prepare(
+                "SELECT CASE WHEN ?3 THEN at_ms / ?4 ELSE 0 END AS day, provider_id, upstream_model_id,
+                  SUM(status!='failed'), SUM(status='failed'), SUM(COALESCE(input_tokens,0)),
+                  SUM(COALESCE(cache_read_tokens,0)), SUM(COALESCE(cache_creation_tokens,0)),
+                  SUM(COALESCE(output_tokens,0)), SUM(estimated_cost_usd),
+                  SUM(status!='failed' AND estimated_cost_usd IS NULL),
+                  AVG(ttft_ms), AVG(output_tps),
+                  SUM(CASE WHEN cache_read_tokens IS NOT NULL AND input_tokens IS NOT NULL THEN cache_read_tokens ELSE 0 END),
+                  SUM(CASE WHEN cache_read_tokens IS NOT NULL AND input_tokens IS NOT NULL THEN input_tokens+COALESCE(cache_creation_tokens,0) ELSE 0 END)
+                 FROM token_usage_turns WHERE grant_id=?1 AND at_ms>=?2 AND at_ms<=?5
+                 GROUP BY day, provider_id, upstream_model_id ORDER BY day, provider_id, upstream_model_id")?;
+            let rows = stmt.query_map(params![grant, since, daily, crate::usage::DAY_MS, crate::usage::unix_millis()], |row| {
+                let hits: u64 = row.get(13)?;
+                let misses: u64 = row.get(14)?;
+                let observed = hits.saturating_add(misses);
+                Ok(DailyTokenUsage { day: row.get(0)?, usage: ProviderTokenUsage {
+                    provider_id: row.get(1)?, model_id: row.get(2)?,
+                    request_count: row.get(3)?, error_count: row.get(4)?,
+                    input_tokens: row.get(5)?, cache_read_tokens: row.get(6)?,
+                    cache_creation_tokens: row.get(7)?, output_tokens: row.get(8)?,
+                    estimated_cost_usd: row.get(9)?, unpriced_request_count: row.get(10)?,
+                    average_ttft_ms: row.get(11)?, output_tps: row.get(12)?,
+                    observed_cache_read_tokens: hits, observed_uncached_input_tokens: misses,
+                    cache_hit_percent: (observed > 0).then(|| hits as f64 * 100.0 / observed as f64),
+                    ..Default::default()
+                }})
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }).await?
+    }
+
     /// Per-day rows for the last `days` days, oldest first.
     pub(crate) fn daily_series(&self, days: u64) -> anyhow::Result<Vec<DailyTokenUsage>> {
         let days = recent_days(days)?;
@@ -953,12 +1004,15 @@ impl TokenUsageAggregator {
         window: UsageSeriesWindow,
         provider_id: Option<&str>,
         by_provider: bool,
+        grant_id: Option<&str>,
         published: impl Fn(&str, &str) -> bool,
     ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
         let include = |provider: &str, model: &str| {
             self.includes_provider(provider) && published(provider, model)
         };
-        if let Some(days) = window.days() {
+        if let Some(days) = window.days()
+            && grant_id.is_none()
+        {
             let days = recent_days(days)?;
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut merged = BTreeMap::<(u64, Option<&str>), UsageSeriesBucket>::new();
@@ -1018,7 +1072,7 @@ impl TokenUsageAggregator {
         }
         Ok(self
             .turns
-            .series(window, provider_id, by_provider, Some(&include)))
+            .series(window, provider_id, by_provider, Some(&include), grant_id))
     }
 }
 

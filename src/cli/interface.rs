@@ -27,6 +27,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "structured_errors": true,
             "remote_mixin": true,
             "remote_usage": true,
+            "remote_access_limits": true,
             "login_stdio": true,
             "agent_management": true,
             "native_plugins": true,

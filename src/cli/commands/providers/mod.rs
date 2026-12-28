@@ -161,6 +161,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                     "auto_review_model": provider.auto_review_model,
                     "codex_thread_title_model": provider.codex_thread_title_model,
                     "preset_id": provider.preset_id,
+                    "remote_limited": provider.is_limited_remote(),
                     "protocol": provider.protocol,
                     "base_url": provider.base_url,
                     "website_url": provider.website_url,

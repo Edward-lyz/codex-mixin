@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use futures_util::stream;
@@ -26,7 +25,7 @@ const EMPTY_LOCAL_TRANSCRIPT: &str =
     "No text messages were retained from the compacted conversation.";
 
 pub(super) async fn compact(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, GatewayError> {
@@ -621,6 +620,10 @@ async fn forward_official_compact(
         ));
     }
     body["model"] = Value::String(upstream_model_id.to_owned());
+    state
+        .gateway
+        .reserve_budget(&endpoint.provider_id, upstream_model_id, &mut body, true)
+        .await?;
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let (authorization, account_id) = state
         .upstream

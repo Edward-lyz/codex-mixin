@@ -149,11 +149,12 @@ pub(crate) struct UsageAggregateWrite {
 
 /// Ledger columns added after the first release; older ledgers gain them on the
 /// next write and read them as completed replies until then.
-const TURN_STATUS_COLUMNS: [(&str, &str); 4] = [
+const TURN_STATUS_COLUMNS: [(&str, &str); 5] = [
     ("status", "TEXT NOT NULL DEFAULT 'completed'"),
     ("error", "TEXT"),
     ("estimated_cost_usd", "REAL"),
     ("client", "TEXT"),
+    ("grant_id", "TEXT"),
 ];
 
 /// Longest upstream failure summary kept per reply.
@@ -189,6 +190,10 @@ impl TurnStatus {
 /// report them, so unknown values are never shown as zero.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct TurnUsage {
+    /// Internal owner for restricted usage reports. Never a credential or
+    /// a field in the turn API. Existing rows have no owner.
+    #[serde(skip)]
+    pub(crate) grant_id: Option<String>,
     pub(crate) at_ms: u64,
     /// Short hash of the client session, so turns of one conversation group
     /// together without exposing the session identifier.
@@ -257,7 +262,7 @@ pub(crate) fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
-const DAY_MS: u64 = 86_400_000;
+pub(crate) const DAY_MS: u64 = 86_400_000;
 
 /// Start of the earliest UTC day in a `days`-long range ending today; the
 /// daily aggregates bucket by the same UTC days.
@@ -961,6 +966,7 @@ impl TurnLedger {
         provider_id: Option<&str>,
         by_provider: bool,
         include: Option<&UsageModelFilter<'_>>,
+        grant_id: Option<&str>,
     ) -> Vec<UsageSeriesBucket> {
         let now_ms = unix_millis();
         let bucket_ms = window.bucket_ms();
@@ -985,12 +991,12 @@ impl TurnLedger {
         };
         match query_series(
             path,
-            start_ms,
-            end_ms,
+            start_ms..end_ms,
             bucket_ms,
             provider_id,
             by_provider,
             include,
+            grant_id,
         ) {
             Ok(rows) => {
                 if by_provider {
@@ -1016,12 +1022,12 @@ impl TurnLedger {
 
 fn query_series(
     path: &Path,
-    start_ms: u64,
-    end_ms: u64,
+    range: std::ops::Range<u64>,
     bucket_ms: u64,
     provider_id: Option<&str>,
     by_provider: bool,
     include: Option<&UsageModelFilter<'_>>,
+    grant_id: Option<&str>,
 ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
     flush_usage_writer();
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1052,6 +1058,7 @@ fn query_series(
     } else {
         "0"
     };
+    let grant_expr = if has("grant_id") { "grant_id" } else { "NULL" };
     // Check publication before summing different models from the same provider.
     // A private or retired model must not contribute to the public chart.
     let mut statement = connection.prepare(&format!(
@@ -1069,14 +1076,16 @@ fn query_series(
                 SUM(CASE WHEN {status_expr} != 'failed' AND {cost_expr} IS NULL THEN 1 ELSE 0 END) AS unpriced
          FROM token_usage_turns
          WHERE at_ms >= ?2 AND at_ms < ?3 AND (?4 IS NULL OR provider_id = ?4 OR instr(provider_id, ?4 || '/') = 1)
+               AND (?5 IS NULL OR {grant_expr} = ?5)
          GROUP BY bucket_start_ms, provider_id, upstream_model_id
          ORDER BY bucket_start_ms ASC, provider_id ASC"
     ))?;
     let mut rows = statement.query(params![
         bucket_ms.min(i64::MAX as u64) as i64,
-        start_ms.min(i64::MAX as u64) as i64,
-        end_ms.min(i64::MAX as u64) as i64,
+        range.start.min(i64::MAX as u64) as i64,
+        range.end.min(i64::MAX as u64) as i64,
         provider_id,
+        grant_id,
     ])?;
     let mut merged = std::collections::BTreeMap::<(u64, Option<String>), UsageSeriesBucket>::new();
     while let Some(row) = rows.next()? {
@@ -1234,6 +1243,7 @@ fn query_turns(
         }
         turns.push(
             TurnUsage {
+                grant_id: None,
                 at_ms: row.get(0)?,
                 session: row.get(1)?,
                 session_display: None,
@@ -1504,9 +1514,9 @@ fn insert_turn_row(connection: &Connection, turn: &TurnUsage) -> rusqlite::Resul
             at_ms, session, provider_id, catalog_slug, upstream_model_id, returned_model,
             protocol, prefix_state, input_tokens, cache_read_tokens, cache_creation_tokens,
             output_tokens, reasoning_tokens, reasoning_chars, ttft_ms, output_tps, status, error,
-            estimated_cost_usd, client
+            estimated_cost_usd, client, grant_id
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                   ?19, ?20)",
+                   ?19, ?20, ?21)",
     )?;
     stmt.execute(params![
         turn.at_ms,
@@ -1529,6 +1539,7 @@ fn insert_turn_row(connection: &Connection, turn: &TurnUsage) -> rusqlite::Resul
         turn.error,
         turn.estimated_cost_usd,
         turn.client,
+        turn.grant_id,
     ])?;
     Ok(())
 }
@@ -1714,6 +1725,10 @@ fn ensure_turn_table(connection: &Connection) -> anyhow::Result<()> {
             return Err(error.into());
         }
     }
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS token_usage_turns_grant_at
+        ON token_usage_turns (grant_id, at_ms) WHERE grant_id IS NOT NULL;",
+    )?;
     Ok(())
 }
 
@@ -1748,6 +1763,7 @@ mod tests {
         cost: Option<f64>,
     ) -> TurnUsage {
         TurnUsage {
+            grant_id: None,
             at_ms: at_ms as u64,
             session: "sess-1".to_string(),
             session_display: None,
@@ -1806,7 +1822,7 @@ mod tests {
         ));
         let mut buckets = Vec::new();
         for _ in 0..50 {
-            buckets = ledger.series(UsageSeriesWindow::TenMinutes, None, false, None);
+            buckets = ledger.series(UsageSeriesWindow::TenMinutes, None, false, None, None);
             let total: u64 = buckets
                 .iter()
                 .map(|bucket| bucket.requests + bucket.errors)
@@ -1827,7 +1843,7 @@ mod tests {
         assert_eq!(total_errors, 1);
         assert!((total_cost - 0.85).abs() < 1e-6);
 
-        let by_provider = ledger.series(UsageSeriesWindow::TenMinutes, None, true, None);
+        let by_provider = ledger.series(UsageSeriesWindow::TenMinutes, None, true, None, None);
         let openai_requests: u64 = by_provider
             .iter()
             .filter(|bucket| bucket.provider_id.as_deref() == Some("openai"))
