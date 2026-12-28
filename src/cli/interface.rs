@@ -162,7 +162,7 @@ fn provider_catalog() -> Value {
     })
     .collect();
     json!({
-        "default_preset": ProviderPreset::BaiduOneApi.as_str(),
+        "default_preset": ProviderPreset::RemoteMixin.as_str(),
         "default_protocol": ProviderProtocol::OpenAiResponses,
         "default_aws_region": codex_mixin::provider::AWS_BEDROCK_DEFAULT_REGION,
         "oauth_timeout_seconds": codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS,

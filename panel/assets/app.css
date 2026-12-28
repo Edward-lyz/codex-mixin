@@ -529,6 +529,8 @@ h1, h2, h3, p { margin: 0; }
 .icon-close::after { transform: rotate(-45deg); }
 
 .field { display: grid; gap: 5px; }
+.gateway-address { display: grid; gap: 7px; min-width: 0; }
+.gateway-address .btn { max-width: 100%; height: auto; min-height: 26px; white-space: normal; overflow-wrap: anywhere; cursor: pointer; }
 .field > .chip { justify-self: start; }
 .field-label { color: var(--ink-64); font-size: var(--fs-xs); font-weight: 500; }
 .field-hint { color: var(--ink-64); font-size: var(--fs-xs); }

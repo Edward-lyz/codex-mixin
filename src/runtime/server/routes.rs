@@ -385,6 +385,22 @@ pub async fn serve_with_remote(
     })
     .into_future();
     tokio::pin!(serving);
+    // Both managed and standalone listeners can share one configuration.
+    // Keep a shared lock for the listener's lifetime so a crash leaves no live hint.
+    let _advertisement = if matches!(remote, RemoteApi::Disabled) {
+        None
+    } else {
+        let directory = crate::config::stored_config_path().with_added_extension("listeners");
+        std::fs::create_dir_all(&directory)
+            .and_then(|()| tempfile::NamedTempFile::new_in(directory))
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, bind.to_string().as_bytes())?;
+                file.as_file().try_lock_shared()?;
+                Ok(file)
+            })
+            .inspect_err(|error| tracing::warn!(%error, "could not advertise pairing address"))
+            .ok()
+    };
     tracing::info!(%bind, "codex-mixin listening");
     let (exit, signalled) = tokio::select! {
         () = shutdown.recv() => (ServeExit::Shutdown, true),

@@ -138,9 +138,12 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
             }
         }
         RemoteCommand::Devices { json } => {
-            let devices = remote::list()?;
+            let (devices, gateway_urls) = remote::list()?;
             if json {
-                println!("{}", json!({"devices": devices}));
+                println!(
+                    "{}",
+                    json!({"devices": devices, "gateway_urls": gateway_urls})
+                );
             } else {
                 for device in devices {
                     println!(

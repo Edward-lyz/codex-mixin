@@ -64,6 +64,8 @@ const EN = {
  "例如：工作笔记本": "For example, work laptop",
  "生成配对短链": "Create pairing link",
  "网关地址": "Gateway address",
+ "可选网关地址": "Available gateway addresses",
+ "点击填入": "Click to fill",
  "设备名称": "Device name",
  "已生成配对短链": "Pairing link created",
  "只能使用一次，{0} 前有效": "Single use, expires at {0}",

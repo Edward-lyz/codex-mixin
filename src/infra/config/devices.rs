@@ -605,9 +605,9 @@ impl TokenDebit {
     }
 }
 
-pub fn list() -> anyhow::Result<Vec<serde_json::Value>> {
+pub fn list() -> anyhow::Result<(Vec<Value>, Vec<String>)> {
     let now = chrono::Utc::now().timestamp();
-    current_grants()?
+    let devices = current_grants()?
         .into_iter()
         .filter(|g| g.masked_key.is_none() && (g.paired_at.is_some() || g.expires_at > now))
         .map(|mut g| {
@@ -619,7 +619,51 @@ pub fn list() -> anyhow::Result<Vec<serde_json::Value>> {
                 "limits": g.limits, "meters": g.meters,
             }))
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    // Discovery is optional. Never block device revocation on a missing interface.
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let mut urls = Vec::new();
+    let directory = stored_config_path().with_added_extension("listeners");
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+        else {
+            continue;
+        };
+        if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            continue;
+        }
+        let mut value = String::new();
+        if file.read_to_string(&mut value).is_err() {
+            continue;
+        }
+        let Ok(bind) = value.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        for interface in &interfaces {
+            let ip = interface.ip();
+            if !interface.is_oper_up()
+                || ip.is_ipv4() != bind.is_ipv4()
+                || (!bind.ip().is_unspecified() && bind.ip() != ip)
+                || (bind.ip().is_unspecified() && ip.is_loopback())
+            {
+                continue;
+            }
+            let url = format!("http://{}", std::net::SocketAddr::new(ip, bind.port()));
+            if crate::provider::remote::public_root(&url).is_ok() {
+                urls.push(url);
+            }
+        }
+    }
+    urls.sort_unstable();
+    urls.dedup();
+    Ok((devices, urls))
 }
 
 pub fn keys() -> anyhow::Result<Vec<Value>> {

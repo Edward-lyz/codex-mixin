@@ -132,6 +132,7 @@ pub fn provider_icon_path(icon: &str) -> SharedString {
         "agy" => "agents/agy.svg".into(),
         "copilot" => "agents/copilot.svg".into(),
         "gemini" => "agents/gemini.svg".into(),
+        "mixin" => "app/app-icon-128.png".into(),
         "aws" | "baidu" | "claude" | "custom" | "deepseek" | "kiro" | "openai" | "opencode"
         | "openrouter" => format!("providers/{icon}.svg").into(),
         _ => "providers/custom.svg".into(),

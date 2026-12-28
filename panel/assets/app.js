@@ -6238,12 +6238,24 @@ RENDERERS.keys = () => {
     }))));
   const host = textInput("url", "", { type: "url", required: true, placeholder: "https://ai.example.com", autocomplete: "off" });
   const device = textInput("device", "", { required: true, maxlength: "64", placeholder: t("例如：工作笔记本") });
+  const addresses = keysPage.data?.gateway_urls || [];
+  const addressField = h("div", { class: "gateway-address" }, field(t("网关地址"), host),
+    addresses.length ? h("div", { class: "card-actions", role: "group", "aria-label": t("可选网关地址") },
+      h("span", { class: "field-hint", text: t("点击填入") }),
+      addresses.map(url => h("button", {
+        type: "button", class: "btn btn-sm btn-tinted mono", text: url,
+        onclick: () => {
+          host.value = url;
+          host.dispatchEvent(new Event("input", { bubbles: true }));
+          device.focus();
+        },
+      }))) : null);
   const invite = submitButton(t("生成配对短链"));
   invite.dataset.action = "";
   const notice = h("div", { role: "status" });
   const deviceScope = accessLimits();
   const remote = h("form", { class: "form" },
-    field(t("网关地址"), host), field(t("设备名称"), device),
+    addressField, field(t("设备名称"), device),
     deviceScope.editor,
     h("div", { class: "card-actions" }, invite), notice);
   remote.addEventListener("submit", async (event) => {
@@ -6279,7 +6291,9 @@ RENDERERS.keys = () => {
         });
         if (result) await loadKeys();
       });
-      return h("tr", null, h("td", { text: entry.name }),
+      return h("tr", null, h("td", null, h("div", { class: "card-actions" },
+        entry.paired_at ? h("img", { src: "/logo.png", alt: "", width: 18, height: 18 }) : null,
+        entry.name)),
         h("td", { text: entry.paired_at ? t("已配对") : t("待配对，{0} 到期", new Date(entry.expires_at * 1000).toLocaleTimeString()) }),
         h("td", null, accessSummary(entry)),
         h("td", { class: "r" }, revoke));

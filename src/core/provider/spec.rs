@@ -51,23 +51,22 @@ pub enum ProviderPreset {
 }
 
 impl ProviderPreset {
-    /// Display order everywhere presets are listed: accounts signed in on
-    /// this machine, then API-key services, then the free-form Custom last.
+    /// A–Z by display name, shared by the interactive CLI and both pickers.
     pub const ALL: [Self; 14] = [
-        Self::OpenAi,
+        Self::AwsBedrock,
+        Self::BaiduOneApi,
         Self::ChatGptApi,
         Self::ClaudeCode,
-        Self::Agy,
+        Self::Custom,
+        Self::DeepSeek,
         Self::GeminiCli,
         Self::Copilot,
+        Self::Agy,
         Self::Kiro,
+        Self::OpenAi,
         Self::OpenCodeGo,
-        Self::BaiduOneApi,
         Self::OpenRouter,
-        Self::DeepSeek,
-        Self::AwsBedrock,
         Self::RemoteMixin,
-        Self::Custom,
     ];
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
@@ -295,7 +294,7 @@ static SPECS: [ProviderSpec; 14] = [
         id: super::remote::PRESET_ID,
         display_name: "Remote Mixin",
         description: "Connect with a one-time Mixin link to use another gateway's models and quotas",
-        icon: "custom",
+        icon: "mixin",
         website_url: None,
         protocol: ProviderProtocol::OpenAiResponses,
         base_url: "",

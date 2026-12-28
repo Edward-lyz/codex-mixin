@@ -273,6 +273,9 @@ async fn agent_icon(Path(id): Path<String>) -> Response {
 }
 
 async fn provider_icon(Path(id): Path<String>) -> Response {
+    if id == "mixin" {
+        return binary("image/png", LOGO_PNG);
+    }
     match PROVIDER_ICONS.iter().find(|(icon_id, _)| *icon_id == id) {
         Some((_, body)) => binary("image/svg+xml", body),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -702,6 +705,7 @@ async fn keys() -> Result<Json<Value>, ApiError> {
     let mut keys = keys?;
     let devices = devices?;
     keys["devices"] = devices["devices"].clone();
+    keys["gateway_urls"] = devices["gateway_urls"].clone();
     // Revocation must remain available even when discovery needs repair.
     match models {
         Ok(models) => keys["models"] = models,
