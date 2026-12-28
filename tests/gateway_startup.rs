@@ -4573,7 +4573,7 @@ async fn quota_warmup_runs_once_per_slot_for_official_and_named_openai() {
         wait_for_completed_warmup(&client, server.address, &named_id, &local_slot).await;
     assert_eq!(named_status["model"], named_model);
 
-    let official_usage = wait_for_usage(&client, server.address, "official", &default_model).await;
+    let official_usage = wait_for_usage(&client, server.address, &default_id, &default_model).await;
     assert_eq!(official_usage["request_count"], 1);
     assert_eq!(official_usage["input_tokens"], 12);
     assert_eq!(official_usage["output_tokens"], 3);
@@ -4614,7 +4614,7 @@ async fn quota_warmup_runs_once_per_slot_for_official_and_named_openai() {
         wait_for_completed_warmup(&client, restarted.address, &default_id, &local_slot).await;
     assert_eq!(restarted_status["state"], "completed");
     let restarted_usage =
-        wait_for_usage(&client, restarted.address, "official", &default_model).await;
+        wait_for_usage(&client, restarted.address, &default_id, &default_model).await;
     assert_eq!(restarted_usage["request_count"], 1);
     assert_eq!(restarted.stop().await, ServeExit::Reload);
     drop(named_account);
@@ -4697,7 +4697,7 @@ async fn quota_warmup_runs_accounts_concurrently() {
     let default_status =
         wait_for_warmup_state(&client, server.address, &default_id, "completed").await;
     assert_eq!(default_status["model"], default_model);
-    let default_usage = wait_for_usage(&client, server.address, "official", &default_model).await;
+    let default_usage = wait_for_usage(&client, server.address, &default_id, &default_model).await;
     assert_eq!(default_usage["request_count"], 1);
     assert_eq!(default_usage["input_tokens"], 12);
     assert_eq!(default_usage["output_tokens"], 3);

@@ -1,7 +1,6 @@
 //! A device grant is separate from the portable provider configuration. A
 //! backup or import must never resurrect an invitation or a revoked device.
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Seek, Write};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -38,6 +37,29 @@ struct Grant {
     limits: AccessLimits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     meters: Vec<Meter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<Pending>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    receipt: String,
+    reserved: u64,
+    windows: Vec<(usize, i64)>,
+}
+
+fn receipt_path(id: &str) -> anyhow::Result<std::path::PathBuf> {
+    let id = uuid::Uuid::parse_str(id)?;
+    Ok(stored_config_path().with_added_extension(format!("debit-{id}")))
+}
+
+// The complement detects a torn in-place write. A locked receipt belongs
+// to an active stream. If the process exits without usage, retain its cap.
+fn receipt_bytes(amount: u64) -> [u8; 16] {
+    let mut record = [0; 16];
+    record[..8].copy_from_slice(&amount.to_le_bytes());
+    record[8..].copy_from_slice(&(!amount).to_le_bytes());
+    record
 }
 
 /// A credential's public policy and debits. The secret and its digest never
@@ -58,6 +80,8 @@ pub struct Meter {
     pub limit: u64,
     pub used: u64,
     pub reset_at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
 }
 
 impl Meter {
@@ -135,6 +159,7 @@ impl Meter {
             total,
             limit,
             used: 0,
+            uncertain: false,
             reset_at,
         })
     }
@@ -214,12 +239,78 @@ fn load() -> anyhow::Result<Vec<Grant>> {
     }
 }
 
+// Readers share the lock so a read-only probe cannot make a completed
+// receipt look like an in-flight writer to the admission transaction.
+fn unlocked_receipt(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::File::open(path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_receipt(mut file: std::fs::File) -> anyhow::Result<u64> {
+    let mut bytes = [0; 16];
+    file.read_exact(&mut bytes)?;
+    let actual = u64::from_le_bytes(bytes[..8].try_into()?);
+    ensure!(bytes == receipt_bytes(actual), "incomplete token receipt");
+    Ok(actual)
+}
+
+// A fresh process may be the first reader after a publication failure.
+// Keep ordinary authentication read-only when there is nothing to recover.
+fn current_grants() -> anyhow::Result<Vec<Grant>> {
+    let grants = load()?;
+    for pending in grants.iter().flat_map(|g| &g.pending) {
+        if !matches!(unlocked_receipt(&receipt_path(&pending.receipt)?), Ok(None)) {
+            update(|_, _| Ok(()))?;
+            return load();
+        }
+    }
+    Ok(grants)
+}
+
 fn update<T>(change: impl FnOnce(&mut Vec<Grant>, i64) -> anyhow::Result<T>) -> anyhow::Result<T> {
     // Share the config publication lock with relocation. Readers see the old
     // or new complete file. Only a single process can redeem each link.
     let path = stored_config_path();
     let _lock = lock_stored_config(&path, LockPurpose::Write)?;
     let mut grants = load()?;
+    let mut completed = Vec::new();
+    for grant in &mut grants {
+        for pending in std::mem::take(&mut grant.pending) {
+            let receipt = receipt_path(&pending.receipt)?;
+            let actual = match unlocked_receipt(&receipt) {
+                Ok(None) => {
+                    grant.pending.push(pending);
+                    continue;
+                }
+                Ok(Some(file)) => read_receipt(file),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error.into()),
+                Err(error) => return Err(error.into()),
+            };
+            if let Err(error) = &actual {
+                tracing::error!(%error, "unreadable token receipt; blocking affected windows");
+            }
+            for (index, end) in pending.windows {
+                if let Some(meter) = grant.meters.get_mut(index)
+                    && meter.unit == BudgetUnit::Tokens
+                    && meter.reset_at == end
+                {
+                    let Ok(actual) = actual else {
+                        meter.uncertain = true;
+                        continue;
+                    };
+                    meter.used = meter
+                        .used
+                        .saturating_sub(pending.reserved)
+                        .saturating_add(actual);
+                }
+            }
+            completed.push(receipt);
+        }
+    }
     let now = chrono::Utc::now().timestamp();
     grants.retain(|grant| grant.paired_at.is_some() || grant.expires_at > now);
     let result = change(&mut grants, now)?;
@@ -227,6 +318,15 @@ fn update<T>(change: impl FnOnce(&mut Vec<Grant>, i64) -> anyhow::Result<T>) -> 
         &path.with_added_extension("devices.json"),
         &serde_json::to_vec(&grants)?,
     )?;
+    if !completed.is_empty() || grants.iter().any(|grant| !grant.pending.is_empty()) {
+        crate::platform::sync_published_file(&path.with_added_extension("devices.json"), None)?;
+    }
+    // The meter change and removal of its pending ID publish atomically.
+    for receipt in completed {
+        if let Err(error) = std::fs::remove_file(receipt) {
+            tracing::warn!(%error, "remove committed token receipt");
+        }
+    }
     Ok(result)
 }
 
@@ -269,6 +369,7 @@ pub(crate) fn issue(
                 .then(|| format!("{SCOPED_KEY_PREFIX}...{}", &secret[secret.len() - 4..])),
             limits,
             meters,
+            pending: Vec::new(),
         };
         grant.bind(&secret);
         grant.renew(now, &[])?;
@@ -325,7 +426,7 @@ pub(crate) fn pair(ticket: &str) -> anyhow::Result<Option<(String, String)>> {
 
 pub(crate) fn authenticate(key: &str) -> anyhow::Result<Option<Access>> {
     let hash = digest::digest(&digest::SHA256, key.as_bytes());
-    load()?
+    current_grants()?
         .into_iter()
         .find(|grant| grant.paired_at.is_some() && grant.matches(&hash))
         .map(|mut grant| {
@@ -353,6 +454,7 @@ pub(crate) fn reserve(
     provider: &str,
     input: u64,
     requested_output: u64,
+    preview: bool,
 ) -> anyhow::Result<Option<Reservation>> {
     update(|grants, now| {
         let grant = grants
@@ -362,7 +464,7 @@ pub(crate) fn reserve(
         grant.renew(now, &[])?;
         let mut output_limit = None;
         for meter in grant.meters.iter().filter(|m| m.matches(provider)) {
-            if meter.reset_at <= now || meter.used >= meter.limit {
+            if meter.uncertain || meter.reset_at <= now || meter.used >= meter.limit {
                 return Ok(None);
             }
             if meter.unit == BudgetUnit::Tokens {
@@ -377,89 +479,135 @@ pub(crate) fn reserve(
                 output_limit = Some(output);
             }
         }
+        if preview {
+            return Ok(Some(Reservation {
+                output_limit,
+                debit: None,
+            }));
+        }
+        // The payload is already serialized. A concurrent call may have
+        // consumed the remaining allowance since conversion.
+        if output_limit.is_some_and(|cap| cap < requested_output) {
+            return Ok(None);
+        }
         let mut windows = Vec::new();
         let reserved = input.saturating_add(output_limit.unwrap_or_default());
-        for meter in grant.meters.iter_mut().filter(|m| m.matches(provider)) {
+        for (index, meter) in grant
+            .meters
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, m)| m.matches(provider))
+        {
             match meter.unit {
                 BudgetUnit::Requests => meter.used += 1,
                 BudgetUnit::Tokens => {
                     meter.used += reserved;
-                    windows.push((meter.provider_id.clone(), meter.reset_at));
+                    windows.push((index, meter.reset_at));
                 }
             }
         }
+        let debit = if output_limit.is_some() {
+            let receipt = uuid::Uuid::new_v4().to_string();
+            let path = receipt_path(&receipt)?;
+            // Allocate the full record before accepting the call, so a
+            // failed rename of devices.json cannot discard an overage.
+            // Zeroes are intentionally not a valid amount/complement pair.
+            // A hard crash mid-write must not make an overage look settled.
+            crate::platform::write_owner_only(&path, &[0; 16])?;
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            crate::platform::sync_published_file(&path, Some(&file))?;
+            file.lock()?;
+            grant.pending.push(Pending {
+                receipt,
+                reserved,
+                windows,
+            });
+            Some(Receipt {
+                file,
+                amount: Some(reserved),
+            })
+        } else {
+            None
+        };
         Ok(Some(Reservation {
             output_limit,
-            debit: output_limit.map(|_| {
-                Arc::new(TokenDebit {
-                    id: id.to_owned(),
-                    reserved,
-                    windows,
-                    settled: AtomicBool::new(false),
-                })
-            }),
+            debit,
         }))
     })
 }
 
 pub(crate) struct Reservation {
     pub output_limit: Option<u64>,
-    pub debit: Option<Arc<TokenDebit>>,
+    pub debit: Option<Receipt>,
 }
 
-/// Unmetered, interrupted or failed calls retain the pre-charge. A response
-/// arriving after reset can only settle its own original windows.
 #[derive(Debug)]
-pub(crate) struct TokenDebit {
-    id: String,
-    reserved: u64,
-    windows: Vec<(Option<String>, i64)>,
-    settled: AtomicBool,
+pub(crate) struct Receipt {
+    file: std::fs::File,
+    amount: Option<u64>,
 }
+
+impl Receipt {
+    fn persist(&mut self) -> std::io::Result<()> {
+        if let Some(amount) = self.amount {
+            self.file.rewind()?;
+            self.file.write_all(&receipt_bytes(amount))?;
+            self.file.sync_all()?;
+            self.amount = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        // Failed/retried streams retain the original reservation. If writing
+        // actual usage failed, retry that amount, never the old estimate.
+        if let Err(error) = self.persist() {
+            tracing::error!(%error, "cannot persist final token receipt");
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TokenDebit(pub std::sync::Mutex<Option<Receipt>>);
 
 impl TokenDebit {
     pub(crate) fn settle(&self, actual: u64) {
-        if self.settled.swap(true, Ordering::AcqRel) || actual == self.reserved {
-            return;
-        }
-        // Commit before exposing completion. A detached write can race a
-        // follow-up call or be dropped on shutdown. Use the same blocking
-        // isolation as the live price loader in multithreaded gateways.
-        let debit = self;
-        let commit = || {
-            if let Err(error) = update(|grants, _| {
-                if let Some(grant) = grants.iter_mut().find(|g| g.id == debit.id) {
-                    for meter in &mut grant.meters {
-                        if debit
-                            .windows
-                            .iter()
-                            .any(|(id, end)| *id == meter.provider_id && *end == meter.reset_at)
-                        {
-                            meter.used = meter
-                                .used
-                                .saturating_sub(debit.reserved)
-                                .saturating_add(actual);
-                        }
-                    }
-                }
-                Ok(())
-            }) {
-                tracing::warn!(%error, "could not settle Mixin token reservation");
+        let commit = || -> anyhow::Result<()> {
+            let mut slot = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(receipt) = slot.as_mut() {
+                receipt.amount = Some(actual);
+                receipt.persist()?;
+                // Unlock only after the actual amount is durable. Any later
+                // ledger transaction can finish this settlement exactly once.
+                slot.take();
+                update(|_, _| Ok(()))?;
             }
+            Ok(())
         };
-        if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        let result = if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         }) {
-            tokio::task::block_in_place(commit);
+            tokio::task::block_in_place(commit)
         } else {
-            commit();
+            commit()
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "pending Mixin token settlement");
         }
     }
 }
 
 pub fn list() -> anyhow::Result<Vec<serde_json::Value>> {
     let now = chrono::Utc::now().timestamp();
-    load()?
+    current_grants()?
         .into_iter()
         .filter(|g| g.masked_key.is_none() && (g.paired_at.is_some() || g.expires_at > now))
         .map(|mut g| {
@@ -476,7 +624,7 @@ pub fn list() -> anyhow::Result<Vec<serde_json::Value>> {
 
 pub fn keys() -> anyhow::Result<Vec<Value>> {
     let now = Utc::now().timestamp();
-    load()?
+    current_grants()?
         .into_iter()
         .filter(|g| g.masked_key.is_some())
         .map(|mut g| {
@@ -500,12 +648,19 @@ pub fn revoke_key(id: &str) -> anyhow::Result<()> {
 }
 
 fn remove(id: &str, direct: bool) -> anyhow::Result<()> {
-    update(|grants, _| {
+    let pending = update(|grants, _| {
         let index = grants
             .iter()
             .position(|g| g.id == id && g.masked_key.is_some() == direct)
             .context("unknown or expired Mixin device")?;
-        grants.remove(index);
-        Ok(())
-    })
+        Ok(grants.remove(index).pending)
+    })?;
+    // A revoked grant can never spend the allowance again, even when
+    // the streaming writer still holds an open handle to the receipt.
+    for debit in pending {
+        if let Err(error) = std::fs::remove_file(receipt_path(&debit.receipt)?) {
+            tracing::warn!(%error, "remove revoked token receipt");
+        }
+    }
+    Ok(())
 }

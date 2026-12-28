@@ -210,6 +210,15 @@ impl GatewayExecutor {
     /// Authenticated client display name, or a stable placeholder when the
     /// build has no client keys. Context sessions never merge clients.
     pub(crate) fn client_identity(&self, headers: &HeaderMap) -> String {
+        // The first segment of an archive key is the checkpoint owner.
+        // Thread affinity alone cannot distinguish two legitimate forks.
+        if let Some(device) = headers
+            .get(crate::gateway_access::DEVICE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        {
+            return format!("device/{device}");
+        }
         self.config
             .gateway_client_keys
             .authenticate(headers)
@@ -911,6 +920,22 @@ impl GatewayExecutor {
         Ok(Some(scoped))
     }
 
+    // Local context expansion consumes verified IDs before dispatch.
+    // Raw upstream IDs carry no device ownership evidence.
+    pub(crate) fn check_continuation(
+        headers: &HeaderMap,
+        body: &serde_json::Value,
+    ) -> Result<(), GatewayError> {
+        if headers.contains_key(crate::gateway_access::DEVICE_HEADER)
+            && !body["previous_response_id"].is_null()
+        {
+            return Err(GatewayError::BadRequest(
+                "remote continuation requires a device context or full history".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn dispatch_round(
         &self,
         plan: &RequestPlan,
@@ -920,6 +945,7 @@ impl GatewayExecutor {
         has_fallback: bool,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
+        Self::check_continuation(headers, &body)?;
         if self.access.as_ref().is_some_and(|access| {
             !access.limits.allows(&crate::provider::catalog_model_slug(
                 &target.upstream_model_id,
@@ -1076,13 +1102,13 @@ impl GatewayExecutor {
 
     /// Charge the resolved provider, including each executed failover or
     /// Fusion member. Unrestricted requests take no lock and perform no I/O.
-    pub(crate) async fn reserve_budget(
+    pub(crate) async fn prepare_budget(
         &self,
         provider_id: &str,
         model_id: &str,
         body: &mut serde_json::Value,
         compact: bool,
-    ) -> Result<Option<Arc<crate::config::devices::TokenDebit>>, GatewayError> {
+    ) -> Result<Option<crate::upstream::SendBudget>, GatewayError> {
         let Some(access) = self
             .access
             .as_ref()
@@ -1113,31 +1139,39 @@ impl GatewayExecutor {
         let id = access.id.clone();
         // Serialize large prompts on the blocking worker and do not copy
         // their media payloads. A request-only budget needs no token count.
-        let request = tokens.then(|| body.take());
-        let (reservation, request) = tokio::task::spawn_blocking(move || {
-            let input = request
-                .as_ref()
-                .map_or(0, crate::context::types::estimate_item_tokens);
-            let reservation = crate::config::devices::reserve(&id, &owner, input, requested);
-            (reservation, request)
-        })
-        .await
-        .map_err(anyhow::Error::from)?;
-        if let Some(request) = request {
-            *body = request;
-        }
-        let Some(reservation) = reservation? else {
-            return Err(GatewayError::UpstreamStatus {
-                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                body: serde_json::json!({"error":{"code":"budget_exhausted","message":"not enough assigned budget for this request"}}).to_string(),
-                content_type: Some(axum::http::HeaderValue::from_static("application/json")),
-                context: "Mixin access budget".into(),
-            });
+        let mut budget = crate::upstream::SendBudget {
+            id,
+            owner,
+            input: 0,
+            output: requested,
+            debit: Arc::default(),
         };
-        if let Some(limit) = reservation.output_limit {
-            body["max_output_tokens"] = serde_json::json!(limit);
+        if tokens {
+            let request = body.take();
+            let (planned, request) = tokio::task::spawn_blocking(move || {
+                budget.input = crate::context::types::estimate_item_tokens(&request);
+                let preview = crate::config::devices::reserve(
+                    &budget.id,
+                    &budget.owner,
+                    budget.input,
+                    requested,
+                    true,
+                );
+                ((budget, preview), request)
+            })
+            .await
+            .map_err(anyhow::Error::from)?;
+            *body = request;
+            budget = planned.0;
+            let preview = planned
+                .1?
+                .ok_or_else(crate::upstream::SendBudget::exhausted)?;
+            if let Some(limit) = preview.output_limit {
+                budget.output = limit;
+                body["max_output_tokens"] = serde_json::json!(limit);
+            }
         }
-        Ok(reservation.debit)
+        Ok(Some(budget))
     }
 
     async fn dispatch_attempt(
@@ -1149,8 +1183,8 @@ impl GatewayExecutor {
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         let target = &plan.target;
         let mut scoped;
-        let executor = if let Some(debit) = self
-            .reserve_budget(
+        let executor = if let Some(budget) = self
+            .prepare_budget(
                 &target.provider_id,
                 &target.upstream_model_id,
                 &mut body,
@@ -1159,7 +1193,8 @@ impl GatewayExecutor {
             .await?
         {
             scoped = self.clone();
-            Arc::make_mut(&mut scoped.cache_shapes).token_debit = Some(debit);
+            Arc::make_mut(&mut scoped.cache_shapes).token_debit = Some(budget.debit.clone());
+            Arc::make_mut(&mut scoped.upstream).budget = Some(budget);
             &scoped
         } else {
             self
@@ -1257,7 +1292,8 @@ impl GatewayExecutor {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("official")
             .to_owned();
-        let observation = self.official_prefix_observation(headers, &body)?;
+        let observation =
+            self.official_prefix_observation(endpoint, upstream_model_id, headers, &body)?;
         let (mut upstream, body, plaintext_collaboration) = self
             .upstream
             .send_official_responses(endpoint, headers, body, false)
@@ -1355,6 +1391,7 @@ impl GatewayExecutor {
         headers: &HeaderMap,
         mut body: serde_json::Value,
     ) -> Result<OfficialSendResult, GatewayError> {
+        Self::check_continuation(headers, &body)?;
         // Guard raw passthrough independently of planning, including a plan activated
         // between route selection and actual dispatch.
         if self.plugins.requires_request_policy(&endpoint.provider_id) {
@@ -1365,7 +1402,8 @@ impl GatewayExecutor {
         body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
         let body = super::prepare_compaction_replay(body, true).await?;
-        let observation = self.official_prefix_observation(headers, &body)?;
+        let observation =
+            self.official_prefix_observation(endpoint, upstream_model_id, headers, &body)?;
         let (mut response, body, plaintext_collaboration) = self
             .upstream
             .send_official_responses(endpoint, headers, body, true)
@@ -1402,6 +1440,8 @@ impl GatewayExecutor {
 
     pub(crate) fn official_prefix_observation(
         &self,
+        endpoint: &crate::upstream::BoundResponsesEndpoint,
+        upstream_model_id: &str,
         headers: &HeaderMap,
         body: &serde_json::Value,
     ) -> Result<Option<PrefixObservation>, GatewayError> {
@@ -1412,9 +1452,9 @@ impl GatewayExecutor {
         let routing = stable_session_routing(headers, body)?;
         Ok(record_provider_prefix(
             &self.cache_shapes,
-            "official",
+            &endpoint.provider_id,
             model,
-            model,
+            upstream_model_id,
             routing.as_ref(),
             &self.usage_agent(headers),
             CacheShape::from_openai_responses(body),

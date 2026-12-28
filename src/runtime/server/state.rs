@@ -204,11 +204,18 @@ impl AppState {
         let image_routes = previous
             .map(|old| old.image_routes.for_unchanged_providers(&unchanged))
             .unwrap_or_default();
+        // The primary can be removed from config.providers while still
+        // serving native requests. Use the complete runtime provider set.
+        let owners = providers
+            .providers()
+            .iter()
+            .map(crate::provider::ProviderRuntime::definition)
+            .collect::<Vec<_>>();
         let cache_shapes = match previous {
-            Some(old) => Arc::new(old.cache_shapes.for_providers(&config.providers)?),
+            Some(old) => Arc::new(old.cache_shapes.for_providers(&owners)?),
             None => Arc::new(CacheShapeTracker::with_usage(
                 crate::gateway::TokenUsageAggregator::try_from_default_path()?
-                    .with_providers(&config.providers)?,
+                    .with_providers(&owners)?,
             )),
         };
         cache_shapes.usage().bind_usage_plugins(&plugins);

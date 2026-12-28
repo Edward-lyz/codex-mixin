@@ -672,7 +672,7 @@ pub(super) async fn token_usage(
         (None, None) => state.cache_shapes.usage_snapshot(),
     };
     if headers.contains_key(super::remote::DEVICE_HEADER) {
-        usage.retain_mut(|row| super::remote::published_row(&state, row));
+        usage.retain(|row| super::remote::published_usage(&state, &row.provider_id, &row.model_id));
     }
     Ok(Json(usage))
 }
@@ -725,7 +725,9 @@ pub(super) async fn token_usage_daily(
         state.cache_shapes.usage_daily(days)?
     };
     if headers.contains_key(super::remote::DEVICE_HEADER) {
-        rows.retain_mut(|row| super::remote::published_row(&state, &mut row.usage));
+        rows.retain(|row| {
+            super::remote::published_usage(&state, &row.usage.provider_id, &row.usage.model_id)
+        });
     }
     Ok(Json(rows))
 }
@@ -808,26 +810,11 @@ pub(super) async fn token_usage_series(
     let by_provider = query.by_provider;
     let remote = headers.contains_key(super::remote::DEVICE_HEADER);
     let buckets = tokio::task::spawn_blocking(move || {
-        let mut buckets = state.cache_shapes.usage_series(
-            window,
-            provider.as_deref(),
-            by_provider,
-            |owner, model| !remote || super::remote::published_usage(&state, owner, model),
-        )?;
-        if remote
-            && by_provider
-            && let Some(default) = state.config.default_openai_provider()
-        {
-            for owner in buckets
-                .iter_mut()
-                .filter_map(|row| row.provider_id.as_mut())
-            {
-                if owner == "official" {
-                    owner.clone_from(&default.id);
-                }
-            }
-        }
-        anyhow::Ok(buckets)
+        state
+            .cache_shapes
+            .usage_series(window, provider.as_deref(), by_provider, |owner, model| {
+                !remote || super::remote::published_usage(&state, owner, model)
+            })
     })
     .await
     .map_err(|error| GatewayError::Other(error.into()))??;

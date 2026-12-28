@@ -228,10 +228,12 @@ async fn handle_official_ws_request(
                 downstream_model,
                 context.headers,
             );
-            let observation = context
-                .state
-                .gateway
-                .official_prefix_observation(context.headers, &body);
+            let observation = context.state.gateway.official_prefix_observation(
+                endpoint,
+                upstream_model_id,
+                context.headers,
+                &body,
+            );
             let Value::Array(history) = body["input"].take() else {
                 unreachable!("official cache observation input was not an array");
             };
@@ -248,10 +250,12 @@ async fn handle_official_ws_request(
                 downstream_model,
                 context.headers,
             );
-            context
-                .state
-                .gateway
-                .official_prefix_observation(context.headers, &body)?
+            context.state.gateway.official_prefix_observation(
+                endpoint,
+                upstream_model_id,
+                context.headers,
+                &body,
+            )?
         }
     };
     let mut usage_observer =

@@ -455,6 +455,35 @@ fn codex_primary_switches_between_existing_account_and_auto_adopted_account() {
         false
     );
 
+    assert_independent_primary_switch(root);
+
+    // 3) Codex switches to unseen account C (team plan): C is auto-adopted
+    //    silently without prompting, while `gpt-pro` drops the primary badge
+    //    and remains healthy.
+    write_codex_auth(root, "acct-c", Some("team"), "token-c");
+    let list_c = query(root, &["providers", "list", "--json"]);
+    let rows_c = list_c["providers"].as_array().unwrap();
+    assert_eq!(rows_c.len(), 3, "{list_c}");
+    assert_eq!(rows_c[0]["kind"], "official");
+    assert_eq!(rows_c[0]["instance_id"], "openai-team");
+    assert_eq!(rows_c[0]["codex_primary_account"], true);
+    let row_pro_c = find_provider(&list_c, "gpt-pro");
+    assert_eq!(row_pro_c["codex_primary_account"], false);
+    assert_eq!(row_pro_c["readiness"], "healthy");
+
+    // 4) Codex switches back to A: existing `openai` re-activates without
+    //    creating a duplicate provider.
+    write_codex_auth(root, "acct-a", Some("plus"), "token-a-2");
+    let list_back = query(root, &["providers", "list", "--json"]);
+    let rows_back = list_back["providers"].as_array().unwrap();
+    assert_eq!(rows_back.len(), 2, "{list_back}");
+    assert_eq!(rows_back[0]["kind"], "official");
+    assert_eq!(rows_back[0]["instance_id"], "openai");
+    assert_eq!(rows_back[0]["codex_primary_account"], true);
+    assert_eq!(rows_back[0]["binding_state"], "ready");
+}
+
+fn assert_independent_primary_switch(root: &std::path::Path) {
     // 2) Codex switches to B (already present as Mixin-owned `gpt-pro`):
     //    `gpt-pro` passively gets `codex_primary_account: true` while keeping
     //    its `account` credential source, and `openai` stays offline/degraded.
@@ -487,31 +516,6 @@ fn codex_primary_switches_between_existing_account_and_auto_adopted_account() {
         find_provider(&switched, "openai")["binding_state"],
         "account_changed"
     );
-
-    // 3) Codex switches to unseen account C (team plan): C is auto-adopted
-    //    silently without prompting, while `gpt-pro` drops the primary badge
-    //    and remains healthy.
-    write_codex_auth(root, "acct-c", Some("team"), "token-c");
-    let list_c = query(root, &["providers", "list", "--json"]);
-    let rows_c = list_c["providers"].as_array().unwrap();
-    assert_eq!(rows_c.len(), 3, "{list_c}");
-    assert_eq!(rows_c[0]["kind"], "official");
-    assert_eq!(rows_c[0]["instance_id"], "openai-team");
-    assert_eq!(rows_c[0]["codex_primary_account"], true);
-    let row_pro_c = find_provider(&list_c, "gpt-pro");
-    assert_eq!(row_pro_c["codex_primary_account"], false);
-    assert_eq!(row_pro_c["readiness"], "healthy");
-
-    // 4) Codex switches back to A: existing `openai` re-activates without
-    //    creating a duplicate provider.
-    write_codex_auth(root, "acct-a", Some("plus"), "token-a-2");
-    let list_back = query(root, &["providers", "list", "--json"]);
-    let rows_back = list_back["providers"].as_array().unwrap();
-    assert_eq!(rows_back.len(), 2, "{list_back}");
-    assert_eq!(rows_back[0]["kind"], "official");
-    assert_eq!(rows_back[0]["instance_id"], "openai");
-    assert_eq!(rows_back[0]["codex_primary_account"], true);
-    assert_eq!(rows_back[0]["binding_state"], "ready");
 }
 
 #[test]

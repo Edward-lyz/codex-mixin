@@ -529,7 +529,7 @@ impl TokenUsageAggregator {
 
     pub(super) fn reconfigured(
         &self,
-        providers: &[crate::provider::ProviderDefinition],
+        providers: &[&crate::provider::ProviderDefinition],
     ) -> anyhow::Result<Self> {
         Self {
             state: self.state.clone(),
@@ -543,9 +543,10 @@ impl TokenUsageAggregator {
 
     pub(crate) fn with_providers(
         mut self,
-        providers: &[crate::provider::ProviderDefinition],
+        providers: &[&crate::provider::ProviderDefinition],
     ) -> anyhow::Result<Self> {
-        // Official forwarding is built in and has no custom provider entry.
+        // Pre-migration "official" records remain visible locally. Only
+        // named instances can prove ownership for a remote report.
         // Keep history on disk so re-adding a provider restores its usage.
         // Legacy costs can be reconstructed only for local models. In
         // particular a remote's unknown price must stay unknown on restart.
@@ -575,7 +576,7 @@ impl TokenUsageAggregator {
         let active_models: Vec<String> = providers
             .iter()
             .filter(|provider| !provider.is_remote_mixin())
-            .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
+            .flat_map(|provider| provider.effective_selected_models())
             .collect();
         let has_persisted = self.persist_path.as_deref().is_some_and(Path::exists);
         if has_persisted || !active_models.is_empty() {

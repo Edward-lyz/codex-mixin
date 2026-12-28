@@ -172,7 +172,7 @@ async fn wait_for_usage(gateway: &str, session: &str, count: usize) -> Vec<Value
         loop {
             let turns = client
                 .get(format!(
-                    "{gateway}/v1/usage/turns?provider=official&limit=5000"
+                    "{gateway}/v1/usage/turns?provider=openai&limit=5000"
                 ))
                 .bearer_auth("gateway-key")
                 .send()

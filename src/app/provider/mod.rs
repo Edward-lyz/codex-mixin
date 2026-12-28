@@ -25,16 +25,27 @@ pub mod skill;
 /// capability projection as `/v1/models` without starting the gateway. This
 /// operation does not write the configuration, probe providers, or open the
 /// request executor or context archive.
-pub async fn gateway_models() -> anyhow::Result<Vec<crate::provider::DirectoryModel>> {
+pub async fn gateway_models() -> anyhow::Result<Vec<crate::anthropic::ModelInfo>> {
+    Ok(saved_catalog()?.fetch_models().await?)
+}
+
+fn saved_catalog() -> anyhow::Result<crate::catalog::CatalogService> {
     let snapshot = crate::config::load_stored_config_read_only()?;
     let mut config = crate::config::GatewayConfig::from_config_snapshot(snapshot)?;
     let capabilities = crate::catalog::CatalogService::load_capabilities(&mut config)?;
     let providers = crate::catalog::CatalogService::provider_registry(&config, |name| {
         std::env::var(name).ok()
     })?;
-    let catalog =
-        crate::catalog::CatalogService::new(std::sync::Arc::new(config), providers, capabilities);
-    Ok(catalog
+    Ok(crate::catalog::CatalogService::new(
+        std::sync::Arc::new(config),
+        providers,
+        capabilities,
+    ))
+}
+
+/// Read the same saved catalog with public origin and pricing metadata.
+pub async fn gateway_model_directory() -> anyhow::Result<Vec<crate::provider::DirectoryModel>> {
+    Ok(saved_catalog()?
         .directory(std::sync::Arc::new(crate::provider::LivePrices::load()))
         .await?)
 }

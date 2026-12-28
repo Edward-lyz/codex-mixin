@@ -243,6 +243,7 @@ impl UpstreamAccess {
                 (session, Step::NewTurn(latest))
             }
         };
+        self.charge_send().await?;
         match step {
             Step::Resume(results, extra) => {
                 session.desk.deliver(results);

@@ -54,10 +54,20 @@ struct IdleSocket {
     response_id: String,
 }
 
+fn websocket_url(mut url: reqwest::Url) -> Option<reqwest::Url> {
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return None,
+    };
+    url.set_scheme(scheme).ok()?;
+    Some(url)
+}
+
 impl UpstreamAccess {
     pub(super) async fn try_official_responses_websocket(
         &self,
-        mut url: reqwest::Url,
+        url: reqwest::Url,
         provider_id: &str,
         headers: &HeaderMap,
         (authorization, account_id): (&HeaderValue, Option<&HeaderValue>),
@@ -66,15 +76,12 @@ impl UpstreamAccess {
         let Some(key) = socket_key(&url, provider_id, headers, authorization, account_id) else {
             return Ok(None);
         };
-        let scheme = match url.scheme() {
-            "https" => "wss",
-            "http" => "ws",
-            _ => return Ok(None),
+        let Some(url) = websocket_url(url) else {
+            return Ok(None);
         };
-        if url.set_scheme(scheme).is_err()
-            || !body["input"]
-                .as_array()
-                .is_some_and(|items| items.len() <= MAX_HISTORY_ITEMS)
+        if !body["input"]
+            .as_array()
+            .is_some_and(|items| items.len() <= MAX_HISTORY_ITEMS)
             || headers.contains_key("x-oai-attestation")
         {
             return Ok(None);
@@ -133,6 +140,7 @@ impl UpstreamAccess {
         );
         // A transport error after a write may mean the server accepted the turn.
         // Only explicit pre-generation rejections are eligible for an HTTP replay.
+        self.charge_send().await?;
         tokio::time::timeout(timeout, socket.send(Message::Text(message.into())))
             .await
             .context("official Responses WebSocket write timed out")

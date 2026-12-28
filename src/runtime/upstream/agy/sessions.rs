@@ -376,6 +376,7 @@ pub(super) async fn spawn(
     effort: Option<&str>,
     fingerprint: u64,
     sessions: &AgySessions,
+    transport: &super::UpstreamAccess,
 ) -> Result<Session, GatewayError> {
     let _spawn = sessions.spawn.lock().await;
     let tools = normalized.tools.mcp_tools();
@@ -459,6 +460,7 @@ pub(super) async fn spawn(
                 GatewayError::Upstream("Personal Antigravity CLI could not start".to_owned())
             })?;
     wait_ready(&mut events, provider.id()).await?;
+    transport.charge_send().await?;
     input.send(prepared.input).await.map_err(|_| {
         GatewayError::Upstream("Personal Antigravity CLI stopped before accepting input".to_owned())
     })?;

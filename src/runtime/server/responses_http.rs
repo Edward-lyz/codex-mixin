@@ -33,7 +33,14 @@ pub(super) async fn responses(
             return super::compact::compact_custom_provider_for_model(body, &requested_model);
         }
     }
-    if let Some((endpoint, upstream_model_id)) = route.native_responses()
+    // Receipt-aware peers take the same accepted-attempt path for native
+    // and custom models. Do not attach a second observer to the raw relay.
+    let wants_receipt = headers.contains_key(super::remote::DEVICE_HEADER)
+        && headers
+            .get(crate::provider::remote::ROUTE_HEADER)
+            .is_some_and(|v| v == "1");
+    if !wants_receipt
+        && let Some((endpoint, upstream_model_id)) = route.native_responses()
         && !state.gateway.plan_required(&body, &route)
     {
         let (body, _) = crate::images::normalize_provider_images_blocking(body).await?;
@@ -54,7 +61,8 @@ pub(super) async fn responses(
     if (body["stream"] == false || body["stream"].is_null())
         && (route.native_responses().is_none()
             || state.gateway.plugins.has_gateway_hooks()
-            || state.gateway.access.is_some())
+            || state.gateway.access.is_some()
+            || wants_receipt)
     {
         body["stream"] = Value::Bool(true);
         let state = state.with_downstream(ClientProtocol::Responses, false);
