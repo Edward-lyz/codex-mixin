@@ -80,6 +80,7 @@ pub(super) struct MapperState {
     pub(super) chat_tools: HashMap<u64, StreamingTool>,
     pub(super) pending_web_searches: HashMap<String, PendingWebSearch>,
     pub(super) ignored_web_searches: HashSet<String>,
+    missing_id_web_searches: HashSet<String>,
     pub(super) ignored_web_search_result_indexes: HashSet<u64>,
     pub(super) web_search_result_indexes: HashSet<u64>,
     pub(super) usage: Usage,
@@ -126,6 +127,7 @@ impl MapperState {
             chat_tools: HashMap::new(),
             pending_web_searches: HashMap::new(),
             ignored_web_searches: HashSet::new(),
+            missing_id_web_searches: HashSet::new(),
             ignored_web_search_result_indexes: HashSet::new(),
             web_search_result_indexes: HashSet::new(),
             usage: Usage::default(),
@@ -691,10 +693,24 @@ impl MapperState {
         name: Option<String>,
         start_input_json: String,
     ) -> Result<Vec<Bytes>, String> {
-        let id = id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| format!("server tool call at index {index} missing id"))?;
+        // Baidu OneAPI's Kimi web_search converter omits `id` on aborted empty
+        // searches (empty partial_json followed by an empty, id-less result block)
+        // and sometimes on real ones. Track missing-id blocks with a unique
+        // placeholder so input_json_delta still lands in `self.tools`; empty
+        // queries are dropped in `finish_tool` like other empty web searches.
+        let id = match id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => {
+                let placeholder = format!("srvtoolu_missing_{index}");
+                tracing::warn!(
+                    index,
+                    placeholder = %placeholder,
+                    "Anthropic web_search server_tool_use omitted id; using placeholder id"
+                );
+                self.missing_id_web_searches.insert(placeholder.clone());
+                placeholder
+            }
+        };
         if name.as_deref() != Some("web_search") {
             return Err(format!(
                 "unsupported Anthropic server tool: {}",
@@ -707,7 +723,7 @@ impl MapperState {
         self.tools.insert(
             index,
             ToolBlock {
-                id: Some(id.to_owned()),
+                id: Some(id),
                 name,
                 start_input_json,
                 delta_input_json: String::new(),
@@ -742,6 +758,23 @@ impl MapperState {
                 tool_use_id
             }
             None => {
+                // The result block of a skipped id-less empty search has no
+                // `tool_use_id` either; consume one ignored missing-id search.
+                let ignored_id = self
+                    .missing_id_web_searches
+                    .iter()
+                    .find(|candidate| self.ignored_web_searches.contains(*candidate))
+                    .cloned();
+                if let Some(ignored_id) = ignored_id {
+                    self.ignored_web_searches.remove(&ignored_id);
+                    self.missing_id_web_searches.remove(&ignored_id);
+                    self.ignored_web_search_result_indexes.insert(index);
+                    tracing::warn!(
+                        index,
+                        "ignoring tool_use_id-less result of skipped id-less web search"
+                    );
+                    return Ok(Vec::new());
+                }
                 return Err(format!(
                     "web_search result at index {index} missing tool_use_id with {} pending searches",
                     self.pending_web_searches.len()
@@ -749,6 +782,7 @@ impl MapperState {
             }
         };
         if self.ignored_web_searches.remove(&tool_use_id) {
+            self.missing_id_web_searches.remove(&tool_use_id);
             self.ignored_web_search_result_indexes.insert(index);
             return Ok(Vec::new());
         }
@@ -758,6 +792,7 @@ impl MapperState {
             .ok_or_else(|| {
                 format!("web_search result references unknown tool_use_id: {tool_use_id}")
             })?;
+        self.missing_id_web_searches.remove(&tool_use_id);
         let content = content_block
             .get("content")
             .filter(|content| content.is_array() || content.is_object())
