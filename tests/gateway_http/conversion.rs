@@ -3179,3 +3179,123 @@ async fn maps_deferred_tool_search_back_to_codex_call() {
     assert!(body.contains("\"execution\":\"client\""));
     assert!(body.contains("\"query\":\"calendar create\""));
 }
+
+async fn run_baidu_web_search_fixture_sse(events: Vec<Value>) -> String {
+    let mut all = vec![json!({
+        "type": "message_start",
+        "message": {"id": "chatcmpl-fixture", "type": "message", "role": "assistant", "content": [], "model": "kimi-k3.2-flash", "stop_reason": null, "usage": {"input_tokens": 29, "output_tokens": 0}}
+    })];
+    all.extend(events);
+    let sse: String = all
+        .into_iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let sse = sse.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+    let mut config = test_config(upstream);
+    config.providers[0].id = "baidu-oneapi".to_owned();
+    config.enable_web_search_tool = true;
+    let gateway_url = spawn_gateway_with_config(config).await;
+    let mut request = responses_request();
+    request["model"] = json!("DeepSeek-V4-Flash-baidu-oneapi");
+    request["tools"] = json!([
+        {"type":"function","name":"read","description":"read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}},
+        {"type":"web_search"}
+    ]);
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.text().await.unwrap()
+}
+
+// Shape captured from Baidu OneAPI (Kimi K3.2 Flash, Anthropic Messages SSE): the model
+// aborts an empty web search (no id, empty partial_json, tool_use_id-less empty result)
+// and immediately continues to thinking plus client read tool calls.
+#[tokio::test]
+async fn skips_idless_empty_anthropic_web_search_and_continues_turn() {
+    let body = run_baidu_web_search_fixture_sse(vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Search results for query: "}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","name":"web_search"}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","content":[]}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"Read the skill file first."}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"read_0_deadbeef","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"SKILL.md\"}"}}),
+        json!({"type":"content_block_stop","index":4}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}),
+        json!({"type":"message_stop"}),
+    ])
+    .await;
+
+    assert!(!body.contains("\"type\":\"response.failed\""), "{body}");
+    assert!(!body.contains("missing id"), "{body}");
+    assert!(!body.contains("\"type\":\"web_search_call\""), "{body}");
+    assert!(body.contains("\"type\":\"reasoning\""), "{body}");
+    assert!(body.contains("\"type\":\"function_call\""), "{body}");
+    assert!(body.contains("\"name\":\"read\""), "{body}");
+    assert!(body.contains("SKILL.md"), "{body}");
+    assert!(body.contains("\"type\":\"response.completed\""), "{body}");
+}
+
+#[tokio::test]
+async fn completes_idless_nonempty_anthropic_web_search() {
+    let body = run_baidu_web_search_fixture_sse(vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"rust lang\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","content":[{"type":"web_search_result","title":"Rust","url":"https://www.rust-lang.org/"}]}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}),
+        json!({"type":"message_stop"}),
+    ])
+    .await;
+
+    assert!(!body.contains("\"type\":\"response.failed\""), "{body}");
+    assert!(body.contains("\"type\":\"web_search_call\""), "{body}");
+    assert!(body.contains("\"query\":\"rust lang\""), "{body}");
+    assert!(body.contains("\"type\":\"response.completed\""), "{body}");
+}
+
+#[tokio::test]
+async fn client_tool_use_missing_id_still_fails() {
+    let body = run_baidu_web_search_fixture_sse(vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"SKILL.md\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+        json!({"type":"message_stop"}),
+    ])
+    .await;
+
+    assert!(body.contains("\"type\":\"response.failed\""), "{body}");
+    assert!(body.contains("tool call at index 0 missing id"), "{body}");
+    assert!(!body.contains("\"type\":\"response.completed\""), "{body}");
+}
