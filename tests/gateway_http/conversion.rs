@@ -3299,3 +3299,373 @@ async fn client_tool_use_missing_id_still_fails() {
     assert!(body.contains("tool call at index 0 missing id"), "{body}");
     assert!(!body.contains("\"type\":\"response.completed\""), "{body}");
 }
+
+fn parse_ws_fixture_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .collect()
+}
+
+fn web_search_lifecycle(body: &str) -> Vec<(String, String, String)> {
+    parse_ws_fixture_events(body)
+        .into_iter()
+        .filter(|ev| {
+            ev.get("item")
+                .and_then(|it| it.get("type"))
+                .and_then(Value::as_str)
+                == Some("web_search_call")
+        })
+        .map(|ev| {
+            let item = &ev["item"];
+            (
+                ev["type"].as_str().unwrap_or_default().to_owned(),
+                item["id"].as_str().unwrap_or_default().to_owned(),
+                format!(
+                    "{}|{}",
+                    item["status"].as_str().unwrap_or_default(),
+                    item.pointer("/action/query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                ),
+            )
+        })
+        .collect()
+}
+
+fn web_search_tool_block(index: u64, id: Option<&str>, query_fragment: &str) -> Vec<Value> {
+    let mut cb = json!({"type": "server_tool_use", "name": "web_search"});
+    if let Some(id) = id {
+        cb["id"] = json!(id);
+    }
+    vec![
+        json!({"type":"content_block_start","index":index,"content_block":cb}),
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":query_fragment}}),
+        json!({"type":"content_block_stop","index":index}),
+    ]
+}
+
+fn web_search_result_block(index: u64, tool_use_id: Option<&str>, content: Value) -> Vec<Value> {
+    let mut cb = json!({"type": "web_search_tool_result", "content": content});
+    if let Some(id) = tool_use_id {
+        cb["tool_use_id"] = json!(id);
+    }
+    vec![
+        json!({"type":"content_block_start","index":index,"content_block":cb}),
+        json!({"type":"content_block_stop","index":index}),
+    ]
+}
+
+fn end_turn_events() -> Vec<Value> {
+    vec![
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn non_empty_search_content(title: &str) -> Value {
+    json!([{"type":"web_search_result","title":title,"url":"https://example.com"}])
+}
+
+fn assert_completed_response(body: &str) -> Vec<Value> {
+    assert!(!body.contains("\"type\":\"response.failed\""), "{body}");
+    let events = parse_ws_fixture_events(body);
+    events
+        .into_iter()
+        .find(|ev| ev["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("missing response.completed: {body}"))["response"]["output"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+// Reviewer P1, sequence 1: real search A is pending and id-less empty search B is ignored,
+// then B's id-less empty result arrives first. A must stay pending until A's own id'd result.
+#[tokio::test]
+async fn idless_empty_result_first_does_not_complete_real_pending_search() {
+    for b_first in [true, false] {
+        let mut events = Vec::new();
+        events.extend(web_search_tool_block(
+            0,
+            Some("srv_real_a"),
+            "{\"query\":\"alpha query\"}",
+        ));
+        events.extend(web_search_tool_block(1, None, ""));
+        if b_first {
+            events.extend(web_search_result_block(2, None, json!([])));
+            events.extend(web_search_result_block(
+                3,
+                Some("srv_real_a"),
+                non_empty_search_content("A"),
+            ));
+        } else {
+            events.extend(web_search_result_block(
+                2,
+                Some("srv_real_a"),
+                non_empty_search_content("A"),
+            ));
+            events.extend(web_search_result_block(3, None, json!([])));
+        }
+        events.extend(end_turn_events());
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        let output = assert_completed_response(&body);
+        let expected_lifecycle = vec![
+            (
+                "response.output_item.added".to_owned(),
+                "srv_real_a".to_owned(),
+                "in_progress|".to_owned(),
+            ),
+            (
+                "response.output_item.done".to_owned(),
+                "srv_real_a".to_owned(),
+                "completed|alpha query".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            web_search_lifecycle(&body),
+            expected_lifecycle,
+            "b_first={b_first}: {body}"
+        );
+        let ws_output: Vec<&Value> = output
+            .iter()
+            .filter(|it| it["type"] == "web_search_call")
+            .collect();
+        assert_eq!(ws_output.len(), 1, "b_first={b_first}: {body}");
+        assert_eq!(ws_output[0]["id"], "srv_real_a");
+        assert_eq!(ws_output[0]["status"], "completed");
+        assert_eq!(ws_output[0]["action"]["query"], "alpha query");
+    }
+}
+
+// Reviewer P1, multiple pending: A1 and A2 stay distinct regardless of where B's empty result lands.
+#[tokio::test]
+async fn multiple_pending_keep_ids_and_order_with_idless_empty_result_between_them() {
+    let mut events = Vec::new();
+    events.extend(web_search_tool_block(
+        0,
+        Some("srv_p1"),
+        "{\"query\":\"q1\"}",
+    ));
+    events.extend(web_search_tool_block(
+        1,
+        Some("srv_p2"),
+        "{\"query\":\"q2\"}",
+    ));
+    events.extend(web_search_tool_block(2, None, ""));
+    // Return A2 first, then B's id-less empty result, then A1 last.
+    events.extend(web_search_result_block(
+        3,
+        Some("srv_p2"),
+        non_empty_search_content("A2"),
+    ));
+    events.extend(web_search_result_block(4, None, json!([])));
+    events.extend(web_search_result_block(
+        5,
+        Some("srv_p1"),
+        non_empty_search_content("A1"),
+    ));
+    events.extend(end_turn_events());
+
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let output_ws_ids: Vec<&str> = output
+        .iter()
+        .filter(|it| it["type"] == "web_search_call")
+        .map(|it| it["id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        output_ws_ids,
+        vec!["srv_p1", "srv_p2"],
+        "final output order must match added order: {body}"
+    );
+    let expected = vec![
+        (
+            "response.output_item.added".to_owned(),
+            "srv_p1".to_owned(),
+            "in_progress|".to_owned(),
+        ),
+        (
+            "response.output_item.added".to_owned(),
+            "srv_p2".to_owned(),
+            "in_progress|".to_owned(),
+        ),
+        (
+            "response.output_item.done".to_owned(),
+            "srv_p2".to_owned(),
+            "completed|q2".to_owned(),
+        ),
+        (
+            "response.output_item.done".to_owned(),
+            "srv_p1".to_owned(),
+            "completed|q1".to_owned(),
+        ),
+    ];
+    assert_eq!(web_search_lifecycle(&body), expected, "{body}");
+}
+
+// Reviewer P1, ambiguous / non-empty evidence: must fail explicitly instead of dropping content
+// or completing an arbitrary pending search with the wrong payload.
+#[tokio::test]
+async fn ambiguous_or_nonempty_idless_results_fail_explicitly_without_false_done() {
+    let mut cases = Vec::new();
+    // Case 1: one ignored id-less empty search + one real pending search + id-less NON-EMPTY result.
+    {
+        let mut ev = web_search_tool_block(0, None, "");
+        ev.extend(web_search_tool_block(
+            1,
+            Some("srv_keep"),
+            "{\"query\":\"keep\"}",
+        ));
+        ev.extend(web_search_result_block(
+            2,
+            None,
+            non_empty_search_content("not empty"),
+        ));
+        ev.extend(end_turn_events());
+        cases.push(("ignored-plus-nonempty", ev, vec!["srv_keep"]));
+    }
+    // Case 2: one ignored id-less empty search + id-less search ERROR result.
+    {
+        let mut ev = web_search_tool_block(0, None, "");
+        ev.extend(web_search_tool_block(
+            1,
+            Some("srv_keep"),
+            "{\"query\":\"keep\"}",
+        ));
+        ev.extend(web_search_result_block(
+            2,
+            None,
+            json!([{"type":"web_search_tool_result_error","error":{"type":"too_many_requests","message":"rate limited"}}]),
+        ));
+        ev.extend(end_turn_events());
+        cases.push(("ignored-plus-error", ev, vec!["srv_keep"]));
+    }
+    // Case 3: two pending real searches (no ignored id-less search) + id-less result (ambiguous owner).
+    {
+        let mut ev = web_search_tool_block(0, Some("srv_a"), "{\"query\":\"qa\"}");
+        ev.extend(web_search_tool_block(
+            1,
+            Some("srv_b"),
+            "{\"query\":\"qb\"}",
+        ));
+        ev.extend(web_search_result_block(
+            2,
+            None,
+            non_empty_search_content("ambiguous"),
+        ));
+        ev.extend(end_turn_events());
+        cases.push(("two-pending-ambiguous", ev, vec!["srv_a", "srv_b"]));
+    }
+
+    for (name, events, tracked_ids) in cases {
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        assert!(
+            body.contains("\"type\":\"response.failed\""),
+            "{name} must fail explicitly: {body}"
+        );
+        assert!(
+            !body.contains("\"type\":\"response.completed\""),
+            "{name}: {body}"
+        );
+        let done_ids: Vec<String> = web_search_lifecycle(&body)
+            .into_iter()
+            .filter(|(ev, _, _)| ev == "response.output_item.done")
+            .map(|(_, id, _)| id)
+            .collect();
+        for tid in &tracked_ids {
+            assert!(
+                !done_ids.iter().any(|d| d == tid),
+                "{name} must not falsely complete {tid}: {body}"
+            );
+        }
+    }
+}
+
+// Reviewer P2: placeholder ids must never collide with real upstream ids (even strings shaped like
+// the old placeholder) and must not be reused across responses; real upstream ids stay verbatim.
+#[tokio::test]
+async fn idless_call_ids_are_unique_and_upstream_ids_kept_verbatim() {
+    // Case a: real upstream id equals old placeholder format `srvtoolu_missing_1` while index 1 lacks id.
+    {
+        let mut events =
+            web_search_tool_block(0, Some("srvtoolu_missing_1"), "{\"query\":\"real query\"}");
+        events.extend(web_search_tool_block(
+            1,
+            None,
+            "{\"query\":\"other query\"}",
+        ));
+        events.extend(web_search_result_block(
+            2,
+            Some("srvtoolu_missing_1"),
+            non_empty_search_content("real"),
+        ));
+        events.extend(web_search_result_block(
+            3,
+            None,
+            non_empty_search_content("other"),
+        ));
+        events.extend(end_turn_events());
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        assert_completed_response(&body);
+        let lifecycle = web_search_lifecycle(&body);
+        let done_ids: Vec<&str> = lifecycle
+            .iter()
+            .filter(|(ev, _, _)| ev == "response.output_item.done")
+            .map(|(_, id, _)| id.as_str())
+            .collect();
+        assert_eq!(done_ids.len(), 2, "{body}");
+        assert!(
+            done_ids.contains(&"srvtoolu_missing_1"),
+            "upstream id must be preserved: {body}"
+        );
+        assert_ne!(
+            done_ids[0], done_ids[1],
+            "call ids must be distinct: {body}"
+        );
+    }
+
+    // Case b: same block index=0 in two separate responses must not reuse the same call id.
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut events = web_search_tool_block(0, None, "{\"query\":\"repeat query\"}");
+        events.extend(web_search_result_block(
+            1,
+            None,
+            non_empty_search_content("repeat"),
+        ));
+        events.extend(end_turn_events());
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        assert_completed_response(&body);
+        let lifecycle = web_search_lifecycle(&body);
+        let done_ids: Vec<String> = lifecycle
+            .into_iter()
+            .filter(|(ev, _, _)| ev == "response.output_item.done")
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(done_ids.len(), 1, "{body}");
+        ids.push(done_ids[0].clone());
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "call ids must not be reused across responses: {ids:?}"
+    );
+
+    // Case c: non-empty upstream id with surrounding spaces is preserved verbatim (not trimmed).
+    {
+        let mut events =
+            web_search_tool_block(0, Some(" srv_keep_spaces "), "{\"query\":\"keep\"}");
+        events.extend(web_search_result_block(
+            1,
+            Some(" srv_keep_spaces "),
+            non_empty_search_content("keep"),
+        ));
+        events.extend(end_turn_events());
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        assert_completed_response(&body);
+        let lifecycle = web_search_lifecycle(&body);
+        assert!(
+            lifecycle.iter().all(|(_, id, _)| id == " srv_keep_spaces "),
+            "upstream id must stay verbatim: {body}"
+        );
+    }
+}
