@@ -50,7 +50,7 @@ impl UpstreamAccess {
             if let Some(kind) = session.token_type {
                 call = call.header("tokentype", kind);
             }
-            let reply = call.send().await?;
+            let reply = self.send_official(call).await?;
             let unauthorized = reply.status() == reqwest::StatusCode::UNAUTHORIZED;
             response = Some(reply);
             if !unauthorized || force || !provider.definition().auth.api_key.is_empty() {

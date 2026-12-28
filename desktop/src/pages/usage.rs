@@ -463,6 +463,7 @@ pub struct UsagePage {
     /// Per-provider hourly buckets for the last 24h (feeds 5h mini bars & 24h spend).
     hourly_by_provider: Vec<UsageSeriesBucket>,
     hourly_loading: bool,
+    hourly_generation: u64,
     hourly_error: Option<SharedString>,
     limits_open: bool,
     show_all_providers: bool,
@@ -621,6 +622,7 @@ impl UsagePage {
             traffic_error: None,
             hourly_by_provider: Vec::new(),
             hourly_loading: false,
+            hourly_generation: 0,
             hourly_error: None,
             limits_open: true,
             show_all_providers: false,
@@ -761,7 +763,8 @@ impl UsagePage {
             return;
         }
         self.hourly_loading = true;
-        let source = self.remote.clone();
+        self.hourly_generation = self.hourly_generation.wrapping_add(1);
+        let generation = self.hourly_generation;
         let mut args = self.usage_args();
         args.extend([
             "--series".into(),
@@ -774,7 +777,7 @@ impl UsagePage {
         cx.spawn(async move |page, cx| {
             let result = task.await;
             page.update(cx, |page, cx| {
-                if page.remote != source {
+                if page.hourly_generation != generation {
                     return;
                 }
                 page.hourly_loading = false;
@@ -906,6 +909,8 @@ impl UsagePage {
         self.view = view;
         if view == UsageView::Turns {
             if self.remote.take().is_some() {
+                self.hourly_generation = self.hourly_generation.wrapping_add(1);
+                self.hourly_loading = false;
                 self.rows_generation = self.rows_generation.wrapping_add(1);
                 self.rows = None;
                 self.error = None;

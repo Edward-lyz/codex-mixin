@@ -10,8 +10,16 @@ async fn grants_enforce_model_concurrency_and_provider_shares() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let release = Arc::new(Notify::new());
+    let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = sends.clone();
     let upstream = Router::new()
-        .route("/v1/responses", post(|State(gate): State<Arc<Notify>>, Json(body): Json<Value>| async move {
+        .route("/v1/responses", post(move |State(gate): State<Arc<Notify>>, headers: HeaderMap, bytes: axum::body::Bytes| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move {
+            if headers.contains_key(header::CONTENT_ENCODING) {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
             let model = body["model"].as_str().unwrap().to_owned();
             if model == "failed" {
                 return StatusCode::BAD_GATEWAY.into_response();
@@ -22,10 +30,10 @@ async fn grants_enforce_model_concurrency_and_provider_shares() {
             let frames = async_stream::stream! {
                 yield Ok::<_, Infallible>("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ready\"}\n\n".to_owned());
                 gate.notified().await;
-                yield Ok(quota_warmup_sse(&model));
+                yield Ok(quota_warmup_sse(&model).replace("\"input_tokens\":12", "\"input_tokens\":1200"));
             };
             Response::builder().header(header::CONTENT_TYPE, "text/event-stream").body(Body::from_stream(frames)).unwrap()
-        }))
+        }}).options(|| async { [(header::ACCEPT_ENCODING, "gzip")] }))
         .route("/requests", get(|| async {
             Json(json!({"unit":"requests","limit":10,"used":3,
                 "reset_at":(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339()}))
@@ -334,5 +342,171 @@ async fn grants_enforce_model_concurrency_and_provider_shares() {
         call("fast-other", direct).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
+    // A compressed POST gets a 415, then only the second grant has
+    // enough requests left to send the plain representation.
+    for total in [1, 2] {
+        let result = common::tokio_cli(root.path())
+            .args([
+                "--no-tui",
+                "config",
+                "keys",
+                "create",
+                "--name",
+                "retry",
+                "--json",
+                "--limits-json",
+                &json!({"budgets":[{"source":"custom","percent":100,"total":total}]}).to_string(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let auth: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let retry = auth["key"].as_str().unwrap();
+        sends.store(0, std::sync::atomic::Ordering::Relaxed);
+        let reply = client
+            .post(format!("{api}/responses"))
+            .bearer_auth(retry)
+            .json(&json!({"model":"fast-shared","stream":true,"input":"x".repeat(70 * 1024)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status(),
+            if total == 1 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            }
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::Relaxed), total);
+        assert_eq!(get_json("quotas", retry).await[0]["used"], total);
+    }
+    // Hold two live reservations across a failed ledger publication.
+    // A different process must recover both overages exactly once.
+    let result = common::tokio_cli(root.path())
+        .args([
+            "--no-tui",
+            "config",
+            "keys",
+            "create",
+            "--name",
+            "recover",
+            "--json",
+            "--limits-json",
+            &json!({"budgets":[{"unit":"tokens","source":"custom","percent":100,"total":1000}]})
+                .to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success());
+    let auth: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let recovery = auth["key"].as_str().unwrap();
+    let mut first = call("slow-shared", recovery)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(first.chunk().await.unwrap().is_some());
+    let mut second = call("slow-shared", recovery)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(second.chunk().await.unwrap().is_some());
+    let ledger = config.with_added_extension("devices.json");
+    let saved = root.path().join("saved");
+    std::fs::rename(&ledger, &saved).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    release.notify_waiters();
+    for stream in [first, second] {
+        assert!(stream.text().await.unwrap().contains("response.completed"));
+    }
+    std::fs::remove_dir(&ledger).unwrap();
+    std::fs::rename(&saved, &ledger).unwrap();
+    for _ in 0..2 {
+        let listed = common::tokio_cli(root.path())
+            .args(["--no-tui", "config", "keys", "list", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(listed.status.success());
+        let data: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        let row = data
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == auth["id"])
+            .unwrap();
+        assert_eq!(row["meters"][0]["used"], 2406);
+        assert!(row.get("pending").is_none());
+    }
+    assert_eq!(
+        call("fast-shared", recovery).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    host.context.enabled = true;
+    host.providers[0].display_name = "Context enabled".into();
+    save_stored_config_to_path(&config, &host).unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while get_json("models", key).await["providers"][0]["display_name"] != "Context enabled" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let issued = common::tokio_cli(root.path())
+        .args([
+            "--no-tui",
+            "config",
+            "keys",
+            "create",
+            "--name",
+            "fork",
+            "--json",
+            "--max-concurrent",
+            "1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(issued.status.success());
+    let fork: Value = serde_json::from_slice(&issued.stdout).unwrap();
+    let owner = fork["key"].as_str().unwrap();
+    let compact = client.post(format!("{api}/responses/compact")).bearer_auth(owner)
+        .header("thread-id","parent").json(&json!({"model":"fast-shared","input":[
+            {"role":"user","content":"private opening"},{"role":"assistant","content":"private reply"},
+            {"role":"user","content":"second question"}]})).send().await.unwrap()
+        .error_for_status().unwrap().json::<Value>().await.unwrap();
+    let checkpoint = &compact["output"][0];
+    assert!(checkpoint["encrypted_content"].is_string());
+    let replay = |endpoint: &str, who: &str| {
+        client.post(format!("{api}/{endpoint}"))
+        .bearer_auth(who).header("thread-id","child")
+        .json(&json!({"model":"fast-shared","stream":true,"input":[checkpoint,{"role":"user","content":"follow up"}]}))
+        .send()
+    };
+    for endpoint in ["responses", "responses/compact"] {
+        let reply = replay(endpoint, key).await.unwrap();
+        assert_eq!(
+            reply.status(),
+            StatusCode::BAD_REQUEST,
+            "{}",
+            reply.text().await.unwrap()
+        );
+    }
+    let own = replay("responses", owner).await.unwrap();
+    assert_eq!(
+        own.status(),
+        StatusCode::OK,
+        "{}",
+        own.text().await.unwrap()
+    );
+    assert!(own.text().await.unwrap().contains("response.completed"));
     vendor.abort();
 }

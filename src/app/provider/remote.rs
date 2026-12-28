@@ -163,7 +163,7 @@ pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Re
         let catalog = if limits.models.is_some()
             || limits.budgets.iter().any(|rule| rule.provider_id.is_some())
         {
-            super::gateway_models().await?
+            super::gateway_model_directory().await?
         } else {
             Vec::new()
         };

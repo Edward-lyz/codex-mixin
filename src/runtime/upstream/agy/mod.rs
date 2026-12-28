@@ -117,12 +117,16 @@ impl UpstreamAccess {
                     effort_arg,
                     fingerprint,
                     &self.agy,
+                    self,
                 )
                 .await?;
                 (session, None)
             }
         };
         session.accept(&normalized.pieces);
+        if plan.is_some() {
+            self.charge_send().await?;
+        }
         sessions::continue_session(&mut session, plan).await?;
         let tools = normalized.tools;
         let (sender, receiver) = tokio::sync::mpsc::channel(sessions::EVENT_QUEUE);

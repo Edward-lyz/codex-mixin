@@ -280,14 +280,12 @@ pub(super) fn check_model(
 /// Remote views contain only numeric aggregates for currently published
 /// models. The server's per-turn rows, session labels and errors stay local.
 pub(super) fn published_usage(state: &AppState, provider: &str, model: &str) -> bool {
-    let owner = if provider == "official" {
-        let Some(default) = state.config.default_openai_provider() else {
-            return false;
-        };
-        default.id.as_str()
-    } else {
-        provider
-    };
+    // A legacy "official" row has no evidence of which instance paid.
+    // It remains local and is never attributed to the current primary.
+    if provider == "official" {
+        return false;
+    }
+    let owner = provider;
     let slug = crate::provider::catalog_model_slug(model, owner);
     state
         .gateway
@@ -300,15 +298,6 @@ pub(super) fn published_usage(state: &AppState, provider: &str, model: &str) -> 
                 && target.provider.id() == owner
                 && target.upstream_model_id == model
         })
-}
-
-pub(super) fn published_row(state: &AppState, row: &mut ProviderTokenUsage) -> bool {
-    if row.provider_id == "official"
-        && let Some(default) = state.config.default_openai_provider()
-    {
-        row.provider_id.clone_from(&default.id);
-    }
-    published_usage(state, &row.provider_id, &row.model_id)
 }
 
 async fn models(
@@ -434,11 +423,16 @@ async fn quotas(
                 let reset = chrono::DateTime::from_timestamp(meter.reset_at, 0)
                     .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
                 let expired = meter.reset_at <= chrono::Utc::now().timestamp();
+                let error = if meter.uncertain {
+                    Some("incomplete token receipt")
+                } else {
+                    expired.then_some("waiting for a fresh provider quota window")
+                };
                 rows.push(json!({
                     "provider_id":id, "provider_display_name":display, "quota_id":"access_budget",
                     "label":"Assigned budget", "unit":meter.unit, "currency":meter.unit, "source":meter.source,
-                    "limit":meter.limit, "used":meter.used, "remaining":(!expired).then(|| meter.limit.saturating_sub(meter.used)), "reset_at":reset,
-                    "error":expired.then_some("waiting for a fresh provider quota window"),
+                    "limit":meter.limit, "used":meter.used, "remaining":error.is_none().then(|| meter.limit.saturating_sub(meter.used)), "reset_at":reset,
+                    "error":error,
                     "fetched_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                 }));
             }

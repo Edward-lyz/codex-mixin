@@ -37,6 +37,7 @@ pub(super) async fn compact(
         return Ok(response);
     }
     let body = expand_archived_checkpoints(&state, &headers, body).await?;
+    crate::gateway::GatewayExecutor::check_continuation(&headers, &body)?;
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -620,9 +621,9 @@ async fn forward_official_compact(
         ));
     }
     body["model"] = Value::String(upstream_model_id.to_owned());
-    state
+    let budget = state
         .gateway
-        .reserve_budget(&endpoint.provider_id, upstream_model_id, &mut body, true)
+        .prepare_budget(&endpoint.provider_id, upstream_model_id, &mut body, true)
         .await?;
     let body = crate::gateway::prepare_compaction_replay(body, true).await?;
     let (authorization, account_id) = state
@@ -647,7 +648,11 @@ async fn forward_official_compact(
         request = request.header("chatgpt-account-id", account_id);
     }
     let request = forward_official_headers(request, headers);
-    let upstream = state.upstream.send_json(request, body, None).await?;
+    let mut transport = state.upstream.clone();
+    if budget.is_some() {
+        std::sync::Arc::make_mut(&mut transport).budget = budget;
+    }
+    let upstream = transport.send_json(request, body, None).await?;
     let status = upstream.status();
     let content_type = upstream
         .headers()

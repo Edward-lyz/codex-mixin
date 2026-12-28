@@ -61,10 +61,31 @@ pub(crate) enum CustomResponsesTimeout {
     Total(std::time::Duration),
 }
 
+#[derive(Clone)]
+pub(crate) struct SendBudget {
+    pub id: String,
+    pub owner: String,
+    pub input: u64,
+    pub output: u64,
+    pub debit: Arc<crate::config::devices::TokenDebit>,
+}
+
+impl SendBudget {
+    pub(crate) fn exhausted() -> GatewayError {
+        GatewayError::UpstreamStatus {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body: json!({"error":{"code":"budget_exhausted","message":"not enough assigned budget for this request"}}).to_string(),
+            content_type: Some(header::HeaderValue::from_static("application/json")),
+            context: "Mixin access budget".into(),
+        }
+    }
+}
+
 /// Transport + auth runtime shared by every upstream send path.
 #[derive(Clone)]
 pub(crate) struct UpstreamAccess {
     // Populated only on a per-attempt clone, never on the reusable client.
+    pub(crate) budget: Option<SendBudget>,
     plugin_context: Value,
     plugin_account: Option<String>,
     plugin_headers: reqwest::header::HeaderMap,
@@ -88,6 +109,33 @@ pub(crate) struct UpstreamAccess {
 }
 
 impl UpstreamAccess {
+    async fn charge_send(&self) -> Result<(), GatewayError> {
+        let Some(budget) = self.budget.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut slot = budget
+                .debit
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // No usage was returned for the previous rejected attempt.
+            slot.take();
+            let reservation = crate::config::devices::reserve(
+                &budget.id,
+                &budget.owner,
+                budget.input,
+                budget.output,
+                false,
+            )?
+            .ok_or_else(SendBudget::exhausted)?;
+            *slot = reservation.debit;
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
     pub(crate) fn bind_plugin_request(
         &mut self,
         context: Value,
@@ -146,6 +194,7 @@ impl UpstreamAccess {
             })
             .collect();
         Ok(Self {
+            budget: None,
             config,
             client,
             responses_stream_client: Some(responses_stream_client),
@@ -690,6 +739,9 @@ impl UpstreamAccess {
         // the transport release the request bytes as soon as it sends them.
         let uses_ech = trace.as_ref().is_some_and(TransportTrace::uses_ech);
         let retry = if uses_ech { request.try_clone() } else { None };
+        if request.method() == reqwest::Method::POST {
+            self.charge_send().await?;
+        }
         let result = match &trace {
             Some(trace) => trace.execute(&client, request).await,
             None => client.execute(request).await,
@@ -705,6 +757,9 @@ impl UpstreamAccess {
                     .map_err(GatewayError::Other)?;
                 if let Some(retry) = retry {
                     let client = self.official_fallback_client().await?;
+                    if retry.method() == reqwest::Method::POST {
+                        self.charge_send().await?;
+                    }
                     return trace
                         .direct_retry()
                         .execute(client, retry)

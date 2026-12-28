@@ -121,7 +121,7 @@ impl CacheShapeTracker {
 
     pub(crate) fn for_providers(
         &self,
-        providers: &[crate::provider::ProviderDefinition],
+        providers: &[&crate::provider::ProviderDefinition],
     ) -> anyhow::Result<Self> {
         Ok(Self {
             sessions: self.sessions.clone(),
