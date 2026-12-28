@@ -1,4 +1,21 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.0.12
+
+### 主要更新
+
+- **支持原生远端管理和配对**。可以将远程 Codex Mixin 网关给的短链接入本地，同步远端的所有信息，在本地也能看到远端的信息（#363）。
+- **远端授权与配额管控**。签发命名密钥或配对邀请时，可按授权对象限制可用模型、最大并发流及服务商预算，并在热重载、Fusion 和故障转移下持续生效。
+- **桌面端界面精简**。全站移除内联问号图标改为悬停提示。服务商页保留测速与 TTFT、吞吐列，低频操作收拢至更多菜单。Agent 页默认折叠未接入列表，插件页默认打开「已安装」并精简卡片，用量、上下文、路由与设置页同步降密。
+- **服务商套餐识别**。支持自动识别 OpenAI、AGY 和 Claude 的订阅档位（如 Free、Plus、Pro Lite、Pro、Max 等），并在服务商标题栏直接展示。
+
+### 问题修复
+
+- **修复无 ID `web_search` 导致流式中断**。安全跳过 Anthropic 兼容上游无 ID 的空搜索，并区分无 ID 搜索结果配对，避免中断后续思考与工具调用（#356、#364）。
+- **改进 Docker 首次启动**。空数据卷未配置服务商时，容器安静等待有效配置落盘，不再反复刷出启动失败日志（#362）。
+- **修复远端结算与桌面端细节**。完善远端授权按次记账与异常结算恢复，修复分母为空时的缓存命中率上报。修复官方连接页「服务商名称」输入框被压扁以及「网关模型」弹窗未对齐的问题。
+
+感谢 @liquanfeng 修复 Anthropic 兼容上游无 ID `web_search` 块处理与配对问题（#356、#364）。
+
 ## v1.0.11
 
 ### 主要更新
@@ -699,6 +716,23 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.0.12
+
+### 主要更新
+
+- **支援原生遠端管理與配對**。可將遠端 Codex Mixin 閘道提供的短連結接入本機，同步遠端的所有資訊，在本機也能查看遠端資訊（#363）。
+- **遠端授權與配額控管**。簽發具名金鑰或配對邀請時，可依授權對象限制可用模型、最大平行串流數及服務商預算，並在熱重載、Fusion 和故障轉移下持續生效。
+- **桌面版介面精簡**。全站移除內嵌問號圖示並改為懸停提示。服務商頁保留測速與 TTFT、吞吐量欄位，低頻操作收攏至更多選單。Agent 頁預設摺疊未連接清單，外掛頁預設開啟「已安裝」並精簡卡片，用量、上下文、路由與設定頁同步降密。
+- **服務商方案辨識**。支援自動辨識 OpenAI、AGY 與 Claude 的訂閱方案（如 Free、Plus、Pro Lite、Pro、Max 等），並在服務商標題列直接顯示。
+
+### 錯誤修正
+
+- **修正無 ID `web_search` 導致串流中斷**。安全略過 Anthropic 相容上游無 ID 的空白搜尋，並區分無 ID 搜尋結果配對，避免中斷後續思考與工具呼叫（#356、#364）。
+- **改進 Docker 首次啟動**。空白資料卷尚未設定服務商時，容器安靜等待有效設定寫入，不再反覆輸出啟動失敗日誌（#362）。
+- **修正遠端結算與桌面版細節**。完善遠端授權逐次記帳與異常結算恢復，修正分母為空時的快取命中率回報。修正官方連線頁「服務商名稱」輸入框寬度過窄及「閘道模型」彈窗未對齊的問題。
+
+感謝 @liquanfeng 修正 Anthropic 相容上游無 ID `web_search` 區塊處理與配對問題（#356、#364）。
+
 ## v1.0.11
 
 ### 主要更新
@@ -1401,6 +1435,23 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.0.12
+
+### Highlights
+
+- **Native remote management and pairing.** Connect a remote Codex Mixin gateway via its short link to sync remote models, routes, usage, and quotas and inspect them locally (#363).
+- **Scoped remote grants and budgets.** Issue named keys or pairing invites with per-grant model access, concurrent stream limits, and provider budgets enforced across live reloads, Fusion, and failover.
+- **Streamlined desktop UI.** Replaced inline `?` icons with hover tooltips across the app. Providers keep benchmarking and TTFT/throughput columns while tucking low-frequency actions into an overflow menu. Agents collapses unconnected entries by default, Plugins opens on Installed with slimmer cards, and Usage, Context, Routing, and Settings reduce visual density.
+- **Provider plan detection.** Automatically detects OpenAI, AGY, and Claude subscription tiers (such as Free, Plus, Pro Lite, Pro, and Max) and displays the plan badge in the provider header.
+
+### Fixes
+
+- **Anthropic-compatible `web_search` blocks without ID.** Safely skips id-less empty web searches and disambiguates id-less search result pairing so streams continue without interruption (#356, #364).
+- **Docker first-run startup.** Waits cleanly for the first valid provider configuration on an empty volume instead of repeatedly logging startup failures (#362).
+- **Remote settlement and desktop fixes.** Accounts per send with grant settlement recovery, avoids empty denominators in scoped cache-hit reports, restores the official provider display-name input width, and aligns rows in the Gateway Models dialog.
+
+Thanks to @liquanfeng for fixing id-less `web_search` block handling and result pairing for Anthropic-compatible upstreams (#356, #364).
+
 ## v1.0.11
 
 ### Highlights
