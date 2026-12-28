@@ -1,0 +1,24 @@
+name: Dispatch release
+run-name: Dispatch release for ${{ github.ref_name }}
+
+on:
+  push:
+    tags: ['v*']
+
+# GitHub scopes caches to the triggering ref. Dispatch on main so the next
+# release can restore them, while pinning the source to the pushed commit.
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start release on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f tag="$GITHUB_REF_NAME" -f expected_sha="$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

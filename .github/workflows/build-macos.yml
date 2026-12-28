@@ -68,16 +68,52 @@ jobs:
         run: |
           fingerprint="$({ cc --version 2>&1 | sed -n 1p || true; ld -v 2>&1 | sed -n 1p || true; } | cksum | cut -d ' ' -f 1)"
           echo "key=${ImageOS:-$RUNNER_OS}-$fingerprint" >>"$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@v2
+          echo "start=$(date +%s)" >>"$GITHUB_OUTPUT"
+      - name: Restore CLI dependencies
+        id: cli-cache
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
           shared-key: release-${{ inputs.target }}-cli-${{ steps.native-toolchain.outputs.key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore desktop dependencies
+        id: desktop-cache
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
           shared-key: release-${{ inputs.target }}-desktop-${{ steps.native-toolchain.outputs.key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Record release cache hits
+        shell: bash
+        env:
+          START: ${{ steps.native-toolchain.outputs.start }}
+          CLI_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
+          DESKTOP_HIT: ${{ steps.desktop-cache.outputs.cache-hit }}
+        run: |
+          restore_seconds=$(( $(date +%s) - START ))
+          exact=0
+          workspaces=(CLI DESKTOP)
+          # rust-cache reports false for both fallback and miss. Check for
+          # restored release dependencies before running any Cargo builds.
+          for workspace in "${workspaces[@]}"; do
+            hit="${workspace}_HIT"
+            dir="target/$TARGET/release/deps"
+            if [[ "$workspace" == DESKTOP ]]; then dir="desktop/$dir"; fi
+            if [[ "${!hit}" == true ]]; then
+              status=exact
+              exact=$((exact + 1))
+            elif compgen -G "$dir/*.rlib" >/dev/null; then
+              status='fallback (dependencies restored)'
+            else
+              status='no cached rlibs'
+            fi
+            echo "${workspace}_CACHE=$status" >>"$GITHUB_ENV"
+          done
+          {
+            echo "### $TARGET · $exact/${#workspaces[@]} exact cache hits · ${restore_seconds}s restore"
+            echo '| Workspace | Cache | Build | Compiled units |'
+            echo '|---|---|---:|---:|'
+          } >>"$GITHUB_STEP_SUMMARY"
       # Run the native suite once on the ARM release runner before signing.
       - uses: taiki-e/install-action@6ee898e1c11a020f0f76fd2e5d76568a20635c03 # nextest
         if: inputs.target == 'aarch64-apple-darwin'
@@ -88,6 +124,9 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       - name: Run strict Clippy
         if: inputs.target == 'aarch64-apple-darwin'
+        env:
+          # Keep debug artifacts out of the release cache.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/macos-checks
         run: |
           cargo clippy --locked --all-targets -- \
             -D clippy::cognitive_complexity \
@@ -97,6 +136,7 @@ jobs:
       - name: Run E2E tests
         if: inputs.target == 'aarch64-apple-darwin'
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/macos-checks
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: cargo nextest run --locked --no-fail-fast
       - name: Refresh bundled models.dev snapshot
@@ -104,10 +144,16 @@ jobs:
         run: ./scripts/update_models_dev_snapshot.sh || echo "::warning::models.dev unreachable; bundling the committed snapshot"
       - name: Build CLI
         shell: bash
-        run: cargo build --locked --release --target "$TARGET" --bin "codex-mixin"
+        run: |
+          SECONDS=0
+          cargo build --locked --release --target "$TARGET" --bin codex-mixin --color never 2>&1 | tee "$RUNNER_TEMP/cli.log"
+          echo "| CLI | $CLI_CACHE | ${SECONDS}s | $(grep -c '^[[:space:]]*Compiling ' "$RUNNER_TEMP/cli.log") |" >>"$GITHUB_STEP_SUMMARY"
       - name: Build desktop
         shell: bash
-        run: CARGO_BUILD_TARGET="$TARGET" cargo build --locked --release --manifest-path desktop/Cargo.toml
+        run: |
+          SECONDS=0
+          CARGO_BUILD_TARGET="$TARGET" cargo build --locked --release --manifest-path desktop/Cargo.toml --color never 2>&1 | tee "$RUNNER_TEMP/desktop.log"
+          echo "| Desktop | $DESKTOP_CACHE | ${SECONDS}s | $(grep -c '^[[:space:]]*Compiling ' "$RUNNER_TEMP/desktop.log") |" >>"$GITHUB_STEP_SUMMARY"
       - name: Verify built executables
         shell: bash
         run: |
@@ -205,13 +251,7 @@ jobs:
             exit 0
           fi
           arch="${TARGET%%-*}"
-          if ! ./scripts/extract_release_notes.sh "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"; then
-            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-              echo "::warning::release notes for $RELEASE_TAG not found; skipping Sparkle appcast on manual build"
-              exit 0
-            fi
-            exit 1
-          fi
+          ./scripts/extract_release_notes.sh "$RELEASE_TAG" "$RUNNER_TEMP/release-notes.md"
           sparkle_dir="$(./scripts/fetch_sparkle.sh)"
           appcast_dir="$(mktemp -d)"
           trap 'rm -rf "$appcast_dir"' EXIT

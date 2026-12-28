@@ -1,18 +1,23 @@
 name: Release
+run-name: Release ${{ inputs.tag }}
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag, for example v0.1.0"
         required: true
-        default: "v0.1.0"
+        type: string
+      expected_sha:
+        description: "Commit from the tag push (optional for manual releases)"
+        type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: true
 
 jobs:
   version:
@@ -21,19 +26,37 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - id: version
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            tag="$INPUT_TAG"
-          else
-            tag="${GITHUB_REF_NAME}"
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Run Release on main with an existing version tag"
+            exit 1
           fi
-          echo "tag=$tag" >>"$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          if [[ -n "$EXPECTED_SHA" && "$sha" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Release tag changed after dispatch"
+            exit 1
+          fi
+          # Only trusted main history may populate the default-branch cache.
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || {
+            echo "::error::Release commit must be on main"
+            exit 1
+          }
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "tag=$TAG" >>"$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >>"$GITHUB_OUTPUT"
+          printf 'Releasing %s from `%s`\n' "$TAG" "$sha" >>"$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build
@@ -41,7 +64,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       release: true
-      ref: ${{ github.sha }}
+      ref: ${{ needs.version.outputs.sha }}
       version: ${{ needs.version.outputs.version }}
     secrets: inherit
 
@@ -49,8 +72,30 @@ jobs:
     name: Publish release
     needs: [version, build]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
     steps:
+      - name: Report macOS queue and runner time
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The jobs API includes runner setup, tests, signing and cache saves.
+          {
+            echo '### macOS release jobs'
+            echo '| Target | Queue | Runner |'
+            echo '|---|---:|---:|'
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
+              jq -r '.jobs[] | select(.name | contains("Build & Package macos-")) |
+                (.name | split(" ") | last) as $target |
+                (.started_at | fromdateiso8601) as $start |
+                "| \($target) | \($start - (.created_at | fromdateiso8601))s | \((.completed_at | fromdateiso8601) - $start)s |"'
+          } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -116,7 +161,6 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/package-managers.sh "${{ needs.version.outputs.version }}" dist/release "$RUNNER_TEMP/pm"
-          cp -R "$RUNNER_TEMP/pm/Formula" "$RUNNER_TEMP/pm/Casks" .
       - name: Add stable names for GitHub latest desktop downloads
         shell: bash
         working-directory: dist/release
@@ -141,10 +185,23 @@ jobs:
           find . -maxdepth 1 -type f ! -name SHA256SUMS -exec basename {} \; | LC_ALL=C sort \
             | xargs $hash_cmd > SHA256SUMS
           test -s SHA256SUMS
+      # An existing tag overrides target_commitish. Recheck it after the builds.
+      - name: Verify remote release tag before publishing
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Release tag moved during the build"
+            exit 1
+          fi
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ needs.version.outputs.sha }}
           name: Codex Mixin ${{ needs.version.outputs.tag }}
           body_path: .current-release-notes.md
           files: dist/release/*
@@ -156,6 +213,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin main
           git checkout -B homebrew-update origin/main
+          cp -R "$RUNNER_TEMP/pm/Formula" "$RUNNER_TEMP/pm/Casks" .
           git add Formula Casks
           if git diff --cached --quiet; then
             exit 0
@@ -172,6 +230,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - name: Download Linux CLI archives
         uses: actions/download-artifact@v8
         with:
@@ -196,6 +256,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify remote release tag before publishing
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Release tag moved during the build"
+            exit 1
+          fi
       - uses: docker/build-push-action@v6
         with:
           context: .
