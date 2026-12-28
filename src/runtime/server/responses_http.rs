@@ -14,6 +14,7 @@ pub(super) async fn responses(
         .and_then(Value::as_str)
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
+    super::remote::check_model(&state, headers, &requested_model)?;
     let route = state
         .gateway
         .resolve_responses_route(&requested_model, headers, &body)

@@ -33,6 +33,7 @@ pub(super) async fn compact(
     check_gateway_auth(&state, &headers).await?;
     let mut body = super::request_body::parse_json(body).await?;
     validate_compact_request(&body)?;
+    super::remote::check_model(&state, &headers, body["model"].as_str().unwrap_or_default())?;
     if let Some(response) = context_checkpoint_response(&state, &headers, &mut body).await? {
         return Ok(response);
     }

@@ -173,7 +173,7 @@ pub(crate) fn usage_client(headers: &HeaderMap, keys: &GatewayClientKeys) -> Str
 /// Provider-level token and prompt cache counters observed on upstream
 /// responses, kept compact so the menu can visualize usage without retaining
 /// request bodies or history.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub(crate) struct ProviderTokenUsage {
     pub(crate) provider_id: String,
     pub(crate) model_id: String,
@@ -499,7 +499,9 @@ pub(crate) struct TokenUsageAggregator {
     /// Antigravity instances, whose unlisted agent models use published
     /// Gemini standard rates as a provider-scoped fallback.
     agy_providers: HashSet<String>,
-    prices: Arc<crate::provider::LivePrices>,
+    /// Gateway id -> published slug -> original owner, wire id and rates.
+    remote_models: HashMap<String, HashMap<String, crate::provider::ModelOrigin>>,
+    pub(crate) prices: Arc<crate::provider::LivePrices>,
 }
 
 impl TokenUsageAggregator {
@@ -520,6 +522,7 @@ impl TokenUsageAggregator {
             provider_adapters: HashMap::new(),
             configured_providers: None,
             agy_providers: HashSet::new(),
+            remote_models: HashMap::new(),
             prices: Arc::new(prices),
         })
     }
@@ -544,8 +547,11 @@ impl TokenUsageAggregator {
     ) -> anyhow::Result<Self> {
         // Official forwarding is built in and has no custom provider entry.
         // Keep history on disk so re-adding a provider restores its usage.
-        let configured_providers: HashSet<String> = providers
+        // Legacy costs can be reconstructed only for local models. In
+        // particular a remote's unknown price must stay unknown on restart.
+        let mut configured_providers: HashSet<String> = providers
             .iter()
+            .filter(|p| !p.is_remote_mixin())
             .map(|provider| provider.id.clone())
             .chain(std::iter::once("official".to_owned()))
             .collect();
@@ -568,6 +574,7 @@ impl TokenUsageAggregator {
         // aliases use the same startup index without keeping it resident.
         let active_models: Vec<String> = providers
             .iter()
+            .filter(|provider| !provider.is_remote_mixin())
             .flat_map(crate::provider::ProviderDefinition::effective_selected_models)
             .collect();
         let has_persisted = self.persist_path.as_deref().is_some_and(Path::exists);
@@ -591,6 +598,15 @@ impl TokenUsageAggregator {
                     &configured_providers,
                     &self.agy_providers,
                 )?;
+            }
+        }
+        for provider in providers.iter().filter(|p| p.is_remote_mixin()) {
+            configured_providers.insert(provider.id.clone());
+            let directory = self.remote_models.entry(provider.id.clone()).or_default();
+            for model in &provider.cached_models {
+                if let Some(origin) = model.origin.as_deref().filter(|v| v.route_kind.is_none()) {
+                    directory.insert(model.id.clone(), origin.clone());
+                }
             }
         }
         self.configured_providers = Some(configured_providers);
@@ -620,7 +636,9 @@ impl TokenUsageAggregator {
     }
 
     pub(crate) fn turns(&self, query: &TurnQuery) -> Vec<TurnUsage> {
-        let mut turns = self.turns.query(query, self.configured_providers.as_ref());
+        let mut turns = self
+            .turns
+            .query(query, Some(&|owner, _| self.includes_provider(owner)));
         for turn in &mut turns {
             if !self.cache_metrics_available(&turn.provider_id, &turn.upstream_model_id) {
                 turn.cache_hit_percent = None;
@@ -636,6 +654,69 @@ impl TokenUsageAggregator {
             .is_none_or(|adapter| adapter.cache_metrics_available(model_id))
     }
 
+    pub(super) fn is_remote(&self, provider: &str) -> bool {
+        self.remote_models.contains_key(provider)
+    }
+
+    // A remote's historical or newly selected fallback may be absent from
+    // this computer's model menu. Keep its spend while the parent is paired.
+    fn includes_provider(&self, id: &str) -> bool {
+        self.configured_providers
+            .as_ref()
+            .is_none_or(|ids| ids.contains(id))
+            || id
+                .split_once('/')
+                .is_some_and(|(host, _)| self.is_remote(host))
+    }
+
+    pub(super) fn remote_origin(
+        &self,
+        provider: &str,
+        slug: &str,
+    ) -> Option<&crate::provider::ModelOrigin> {
+        self.remote_models.get(provider)?.get(slug)
+    }
+
+    fn model_price(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        returned_model: Option<&str>,
+    ) -> Option<Arc<crate::provider::ModelPrice>> {
+        if let Some((gateway, child)) = provider_id.split_once('/') {
+            let slug = crate::provider::catalog_model_slug(model_id, child);
+            return self
+                .remote_origin(gateway, &slug)?
+                .price_usd_per_million
+                .clone()
+                .map(Arc::new);
+        }
+        if let Some(models) = self.remote_models.get(provider_id) {
+            return models
+                .get(model_id)?
+                .price_usd_per_million
+                .clone()
+                .map(Arc::new);
+        }
+        // Preserve the mainline returned-model fallback for local relays
+        // only. A paired gateway owns its price card, including absent rates.
+        self.prices.lookup_or_else(model_id, |prices| {
+            let published = |id: &str| {
+                self.agy_providers
+                    .contains(provider_id)
+                    .then(|| ModelPrices::published_agy_price(id, SystemTime::now()))
+                    .flatten()
+            };
+            published(model_id).or_else(|| {
+                let id = returned_model
+                    .and_then(crate::protocol::openai_events::bounded_reported_model)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && *id != model_id)?;
+                prices.lookup(id).or_else(|| published(id))
+            })
+        })
+    }
+
     /// Estimated list-price USD for 1M blended tokens (80% input, 20% output)
     /// using the already-loaded `LivePrices` catalog.
     pub(crate) fn model_blended_cost_per_million(
@@ -643,13 +724,7 @@ impl TokenUsageAggregator {
         provider_id: &str,
         model_id: &str,
     ) -> Option<f64> {
-        self.prices
-            .lookup_or_else(model_id, |_| {
-                self.agy_providers
-                    .contains(provider_id)
-                    .then(|| ModelPrices::published_agy_price(model_id, SystemTime::now()))
-                    .flatten()
-            })
+        self.model_price(provider_id, model_id, None)
             .map(|price| price.base_cost_usd(800_000, 0, 0, 200_000))
     }
 
@@ -662,36 +737,26 @@ impl TokenUsageAggregator {
         usage: &UpstreamCacheUsage,
         completed: bool,
         returned_model: Option<&str>,
+        served: Option<&crate::provider::ModelOrigin>,
     ) -> Option<f64> {
         // Priced when recorded: the request's own prompt size selects the tier.
         let cost = if completed {
-            // A relay can serve several models behind one unpriced name.
-            // Keep the request's price (including zero) and aggregation key.
-            self.prices
-                .lookup_or_else(model_id, |prices| {
-                    let published = |id: &str| {
-                        if self.agy_providers.contains(provider_id) {
-                            ModelPrices::published_agy_price(id, SystemTime::now())
-                        } else {
-                            None
-                        }
-                    };
-                    published(model_id).or_else(|| {
-                        let id = returned_model
-                            .and_then(crate::protocol::openai_events::bounded_reported_model)
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty() && *id != model_id)?;
-                        prices.lookup(id).or_else(|| published(id))
-                    })
-                })
-                .map(|price| {
-                    price.cost_usd(
-                        usage.input_tokens.unwrap_or(0),
-                        usage.cache_read_tokens.unwrap_or(0),
-                        usage.cache_creation_tokens.unwrap_or(0),
-                        usage.output_tokens.unwrap_or(0),
-                    )
-                })
+            let estimate = |price: &crate::provider::ModelPrice| {
+                price.cost_usd(
+                    usage.input_tokens.unwrap_or(0),
+                    usage.cache_read_tokens.unwrap_or(0),
+                    usage.cache_creation_tokens.unwrap_or(0),
+                    usage.output_tokens.unwrap_or(0),
+                )
+            };
+            match served {
+                // A missing price on a fresh receipt supersedes any old rate.
+                Some(origin) => origin.price_usd_per_million.as_ref().map(estimate),
+                None => self
+                    .model_price(provider_id, model_id, returned_model)
+                    .as_deref()
+                    .map(estimate),
+            }
         } else {
             Some(0.0)
         };
@@ -821,9 +886,7 @@ impl TokenUsageAggregator {
     }
 
     fn finalize_entries(&self, mut entries: Vec<ProviderTokenUsage>) -> Vec<ProviderTokenUsage> {
-        if let Some(providers) = &self.configured_providers {
-            entries.retain(|entry| providers.contains(&entry.provider_id));
-        }
+        entries.retain(|entry| self.includes_provider(&entry.provider_id));
         for entry in &mut entries {
             self.finalize_usage(entry);
         }
@@ -871,11 +934,7 @@ impl TokenUsageAggregator {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rows = state
             .daily_rows(days)
-            .filter(|((_, provider, _), _)| {
-                self.configured_providers
-                    .as_ref()
-                    .is_none_or(|providers| providers.contains(provider))
-            })
+            .filter(|((_, provider, _), _)| self.includes_provider(provider))
             .map(|((day, _, _), usage)| DailyTokenUsage {
                 day: *day,
                 usage: usage.clone(),
@@ -894,7 +953,11 @@ impl TokenUsageAggregator {
         window: UsageSeriesWindow,
         provider_id: Option<&str>,
         by_provider: bool,
+        published: impl Fn(&str, &str) -> bool,
     ) -> anyhow::Result<Vec<UsageSeriesBucket>> {
+        let include = |provider: &str, model: &str| {
+            self.includes_provider(provider) && published(provider, model)
+        };
         if let Some(days) = window.days() {
             let days = recent_days(days)?;
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -913,12 +976,13 @@ impl TokenUsageAggregator {
             }
             // Only additive counters are needed here, not the derived per-model
             // percentages, latencies or copies of every daily row.
-            for ((day, provider, _), usage) in state.daily_rows(days) {
-                if provider_id.is_some_and(|filter| provider != filter)
-                    || self
-                        .configured_providers
-                        .as_ref()
-                        .is_some_and(|ids| !ids.contains(provider))
+            for ((day, provider, model), usage) in state.daily_rows(days) {
+                if provider_id.is_some_and(|filter| {
+                    provider != filter
+                        && provider
+                            .split_once('/')
+                            .is_none_or(|(root, _)| root != filter)
+                }) || !include(provider, model)
                 {
                     continue;
                 }
@@ -943,15 +1007,18 @@ impl TokenUsageAggregator {
                     .cache_read_tokens
                     .saturating_add(usage.cache_read_tokens);
                 entry.estimated_cost_usd += usage.estimated_cost_usd.unwrap_or_default();
+                entry.cache_creation_tokens = entry
+                    .cache_creation_tokens
+                    .saturating_add(usage.cache_creation_tokens);
+                entry.unpriced_request_count = entry
+                    .unpriced_request_count
+                    .saturating_add(usage.unpriced_request_count);
             }
             return Ok(merged.into_values().collect());
         }
-        Ok(self.turns.series(
-            window,
-            provider_id,
-            by_provider,
-            self.configured_providers.as_ref(),
-        ))
+        Ok(self
+            .turns
+            .series(window, provider_id, by_provider, Some(&include)))
     }
 }
 

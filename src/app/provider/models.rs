@@ -43,6 +43,10 @@ pub fn apply_model_selection(
         .collect::<Vec<_>>();
     for model in &models {
         if known.insert(model.clone()) {
+            anyhow::ensure!(
+                !provider.is_remote_mixin(),
+                "model is not in the remote Mixin directory; refresh the provider first"
+            );
             provider.cached_models.push(ProviderModel {
                 id: model.clone(),
                 manually_added: true,

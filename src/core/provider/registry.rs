@@ -18,7 +18,7 @@ use super::types::{
     is_auto_review_model_id,
 };
 
-const FUSION_MODEL_PREFIX: &str = "auto/";
+pub(super) const FUSION_MODEL_PREFIX: &str = "auto/";
 const LEGACY_FUSION_MODEL_PREFIX: &str = "mixin/fusion/";
 const OFFICIAL_MODEL_PREFIX: &str = "official:";
 
@@ -357,6 +357,9 @@ impl ProviderRuntime {
         protocol: ProviderProtocol,
     ) -> RequestBuilder {
         let request = request.headers(self.custom_headers.clone());
+        if self.definition.is_remote_mixin() {
+            return request.header(super::remote::ROUTE_HEADER, "1");
+        }
         if protocol == ProviderProtocol::AnthropicMessages {
             request.header(
                 "anthropic-version",
@@ -569,6 +572,19 @@ impl ProviderRegistry {
             let provider_index = runtimes.len();
             provider_indices.insert(provider.id.clone(), provider_index);
             let runtime = ProviderRuntime::new(provider, &env_lookup)?;
+            if !runtime.definition.is_remote_mixin() {
+                // Only paired gateways publish another instance's auto/ routes.
+                ensure!(
+                    !runtime
+                        .definition
+                        .cached_models
+                        .iter()
+                        .map(|m| &m.id)
+                        .chain(&runtime.definition.selected_models)
+                        .any(|id| id.starts_with(FUSION_MODEL_PREFIX)),
+                    "provider model slug uses a reserved namespace: auto/"
+                );
+            }
             for (model_index, model) in runtime.definition.cached_models.iter().enumerate() {
                 let slug = catalog_model_slug(&model.id, runtime.id());
                 validate_catalog_slug(&slug)?;
@@ -780,6 +796,11 @@ fn validate_catalog_slug(slug: &str) -> anyhow::Result<()> {
 }
 
 pub fn catalog_model_slug(upstream_model_id: &str, provider_id: &str) -> String {
+    // A published virtual route must remain a normal provider target here.
+    // Keep its upstream id intact so that only its host runs the route.
+    if upstream_model_id.starts_with(FUSION_MODEL_PREFIX) {
+        return format!("{provider_id}/{upstream_model_id}");
+    }
     format!("{upstream_model_id}-{provider_id}")
 }
 

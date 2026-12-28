@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// How often a running gateway checks whether the models.dev cache changed.
 const PRICE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -50,7 +50,8 @@ const VENDOR_ORDER: [&str; 10] = [
 ];
 
 /// USD per million tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawRates")]
 struct Rates {
     input: f64,
     output: f64,
@@ -58,15 +59,41 @@ struct Rates {
     cache_write: Option<f64>,
 }
 
+// Both the catalog loader and the Mixin wire format admit only finite rates.
+// NaN cannot enter the equality comparison of saved provider snapshots.
+impl Eq for Rates {}
+
+impl TryFrom<RawRates> for Rates {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRates) -> Result<Self, Self::Error> {
+        if [raw.cache_read, raw.cache_write]
+            .into_iter()
+            .flatten()
+            .any(|rate| !rate.is_finite() || rate < 0.0)
+        {
+            return Err("invalid cache rate");
+        }
+        raw.resolve(None).ok_or("invalid model rate")
+    }
+}
+
 /// What one model costs: base rates and the rates a whole request is billed
 /// at once its prompt exceeds a size, smallest size first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelPrice {
     base: Rates,
     tiers: Vec<(u64, Rates)>,
 }
 
 impl ModelPrice {
+    // Tier selection walks backwards from the highest context threshold.
+    // A peer must preserve the order used by RawCost::price.
+    pub(super) fn has_ordered_tiers(&self) -> bool {
+        self.tiers.first().is_none_or(|(above, _)| *above > 0)
+            && self.tiers.is_sorted_by_key(|(above, _)| *above)
+    }
+
     fn has_charge(&self) -> bool {
         self.base.has_charge() || self.tiers.iter().any(|(_, rates)| rates.has_charge())
     }
@@ -124,7 +151,7 @@ impl Rates {
 /// Prices keyed by normalized model id, with memoized lookups for the
 /// request path.
 #[derive(Debug, Default)]
-pub(crate) struct ModelPrices {
+pub struct ModelPrices {
     by_id: HashMap<Box<str>, Arc<ModelPrice>>,
     /// Ids with their namespace ("siliconflow/deepseek-r1-0528"): a relay's
     /// own listing of a model it serves under that name.
@@ -283,6 +310,12 @@ fn note_price(
 }
 
 impl ModelPrices {
+    /// One rates snapshot per directory, using the same catalog and vendor
+    /// fallback as the request ledger. Never price a provider-qualified alias.
+    pub fn for_directory() -> Self {
+        Self::from_default_files(&super::models_dev::metadata_catalog_path())
+    }
+
     /// The models.dev cache the metadata resolver keeps, else the bundled
     /// snapshot when that cache is absent or unreadable. Never fails: no
     /// prices means every request is unpriced.

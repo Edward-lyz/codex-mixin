@@ -41,11 +41,15 @@ mod messages_count;
 mod messages_http;
 mod plugin_mcp;
 mod realtime;
+mod remote;
 mod request_body;
 mod responses_http;
 mod responses_ws;
 mod routes;
 mod state;
 
-pub use routes::{LiveGateway, ServeExit, router, serve, serve_on_listener, serve_with_reloads};
+pub use remote::{QuotaReader, RemoteApi};
+pub use routes::{
+    LiveGateway, ServeExit, router, serve, serve_on_listener, serve_with_reloads, serve_with_remote,
+};
 pub use state::{AnthropicByteStream, AppState};

@@ -45,6 +45,7 @@ struct Inputs {
     website: Entity<InputState>,
     api_path: Entity<InputState>,
     key: Entity<InputState>,
+    remote_link: Entity<InputState>,
     quota_username: Entity<InputState>,
     workspace: Entity<InputState>,
     cookie: Entity<InputState>,
@@ -141,6 +142,7 @@ impl ConnectionView {
                 cx,
             ),
             key: input(String::new(), keep.clone(), true, cx),
+            remote_link: input(String::new(), "mixin://".into(), true, cx),
             quota_username: input(text(&saved.quota_username), "".into(), false, cx),
             workspace: input(
                 text(&saved.quota_workspace_id),
@@ -261,7 +263,9 @@ impl ConnectionView {
     }
 
     fn ready_to_add(&self, cx: &App) -> bool {
-        if self.preset == "opencode-go" {
+        if self.preset == "remote-mixin" {
+            !Self::value(&self.inputs.remote_link, cx).is_empty()
+        } else if self.preset == "opencode-go" {
             // The CLI supplies the preset name if the user leaves it blank.
             !self.inputs.key.read(cx).value().trim().is_empty()
         } else {
@@ -291,6 +295,7 @@ impl ConnectionView {
     fn save_provider_change(&self, cx: &App) -> Option<Change> {
         let creating = self.provider.is_none();
         let preset = self.preset_definition(cx)?;
+        let remote = preset.id == "remote-mixin";
         let mut args = vec![
             "provider".to_owned(),
             if creating { "add" } else { "update" }.to_owned(),
@@ -310,7 +315,7 @@ impl ConnectionView {
             args.extend(["--display-name".to_owned(), name]);
         }
         let oauth = creating && preset.auth_mode == "local_oauth";
-        if !oauth {
+        if !oauth && !remote {
             for (flag, state) in [
                 ("--base-url", &self.inputs.base_url),
                 ("--website-url", &self.inputs.website),
@@ -350,7 +355,16 @@ impl ConnectionView {
             args.extend([flag.to_owned(), format!("@env:{variable}")]);
             secrets.push(Secret { variable, value });
         };
-        if preset.auth_mode == "aws_sigv4" {
+        if remote {
+            if creating {
+                secret(
+                    "--key",
+                    "CM_REMOTE_LINK",
+                    &self.inputs.remote_link,
+                    &mut args,
+                );
+            }
+        } else if preset.auth_mode == "aws_sigv4" {
             secret(
                 "--aws-access-key-id",
                 "CM_AWS_ID",
@@ -659,6 +673,7 @@ impl ConnectionView {
 
     fn render_fields(&self, preset: &ProviderPreset, cx: &mut Context<Self>) -> Form {
         let creating = self.provider.is_none();
+        let remote = preset.id == "remote-mixin";
         let advanced = !creating || self.advanced;
         let oauth = creating && preset.auth_mode == "local_oauth";
         let interactive_oauth = creating && (oauth || preset.browser_oauth);
@@ -694,7 +709,20 @@ impl ConnectionView {
             .label_layout(Axis::Horizontal)
             .label_width(px(if creating { 124.0 } else { 150.0 }))
             .child(field(t!("connection.name"), &self.inputs.name))
-            .when(!oauth, |form| {
+            .when(remote && creating, |form| {
+                form.child(
+                    field(t!("connection.remote_link"), &self.inputs.remote_link)
+                        .description(tr!("connection.remote_hint")),
+                )
+            })
+            .when(remote && !creating, |form| {
+                form.child(
+                    Field::new()
+                        .label(tr!("connection.remote_address"))
+                        .child(div().child(Self::value(&self.inputs.base_url, cx))),
+                )
+            })
+            .when(!oauth && !remote, |form| {
                 form.when(!aws, |form| form.child(field(key_label, &self.inputs.key)))
                     .child(field(t!("connection.base_url"), &self.inputs.base_url))
             })
@@ -727,7 +755,7 @@ impl ConnectionView {
                     ),
                 )
             })
-            .when(advanced && !oauth, |form| {
+            .when(advanced && !oauth && !remote, |form| {
                 form.child(field(t!("connection.website"), &self.inputs.website))
                     .when(preset.custom_endpoint, |form| {
                         form.child(field(t!("connection.api_path"), &self.inputs.api_path))
@@ -1184,7 +1212,8 @@ impl Render for ConnectionView {
                 .gap_4()
                 .child(self.render_preset_picker(cx))
                 .when_some(preset, |layout, preset| {
-                    let show_advanced = preset.auth_mode != "local_oauth";
+                    let show_advanced =
+                        preset.auth_mode != "local_oauth" && preset.id != "remote-mixin";
                     let busy = Store::global(cx).read(cx).busy();
                     layout.child(
                         v_flex()

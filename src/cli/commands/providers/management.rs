@@ -23,6 +23,26 @@ pub(crate) async fn add_provider(options: AddProviderInput) -> anyhow::Result<St
 
 async fn add_provider_inner(options: AddProviderInput) -> anyhow::Result<String> {
     let preset = codex_mixin::provider::ProviderPreset::parse(&options.preset)?;
+    if preset == ProviderPreset::RemoteMixin {
+        anyhow::ensure!(
+            options.base_url.is_none()
+                && options.protocol.is_none()
+                && options.api_path.is_none()
+                && options.models_path.is_none()
+                && options.quota_url.is_none()
+                && options.static_models.is_empty()
+                && options.header_env.is_empty()
+                && options.gateway_key.is_none(),
+            "remote Mixin uses the address and models from the pairing link"
+        );
+        let link = options
+            .key
+            .context("remote Mixin requires a pairing link")?;
+        let (id, count) = super::join_remote(&link, options.id, options.display_name).await?;
+        println!("provider added: {id}");
+        println!("provider models refreshed: {id} ({count} available)");
+        return Ok(id);
+    }
     let timeout = options
         .oauth_timeout_seconds
         .unwrap_or(codex_mixin::provider::OAUTH_LOGIN_TIMEOUT_SECONDS);

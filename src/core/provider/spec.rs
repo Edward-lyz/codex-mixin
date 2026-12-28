@@ -35,6 +35,7 @@ pub fn aws_bedrock_runtime_base_url(region: &str) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderPreset {
     Custom,
+    RemoteMixin,
     OpenAi,
     ChatGptApi,
     GeminiCli,
@@ -52,7 +53,7 @@ pub enum ProviderPreset {
 impl ProviderPreset {
     /// Display order everywhere presets are listed: accounts signed in on
     /// this machine, then API-key services, then the free-form Custom last.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::OpenAi,
         Self::ChatGptApi,
         Self::ClaudeCode,
@@ -65,12 +66,14 @@ impl ProviderPreset {
         Self::OpenRouter,
         Self::DeepSeek,
         Self::AwsBedrock,
+        Self::RemoteMixin,
         Self::Custom,
     ];
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
         match value {
             "custom" => Ok(Self::Custom),
+            super::remote::PRESET_ID => Ok(Self::RemoteMixin),
             "openai" | "official" => Ok(Self::OpenAi),
             "chatgpt-api" => Ok(Self::ChatGptApi),
             "gemini-cli" | "gemini" => Ok(Self::GeminiCli),
@@ -283,7 +286,31 @@ impl ProviderSpec {
     }
 }
 
-static SPECS: [ProviderSpec; 13] = [
+static SPECS: [ProviderSpec; 14] = [
+    ProviderSpec {
+        preset: ProviderPreset::RemoteMixin,
+        auth_mode: AuthMode::ApiKey,
+        credential_url: None,
+        quota_login: QuotaLogin::None,
+        id: super::remote::PRESET_ID,
+        display_name: "Remote Mixin",
+        description: "Connect with a one-time Mixin link to use another gateway's models and quotas",
+        icon: "custom",
+        website_url: None,
+        protocol: ProviderProtocol::OpenAiResponses,
+        base_url: "",
+        api_path: "/v1/responses",
+        anthropic_version: None,
+        model_source: ModelSourceSpec::OpenAiCompatible("/v1/models"),
+        models_dev_provider: None,
+        quota_url: None,
+        quota_currency: None,
+        quota_parser: ProviderQuotaParser::Generic,
+        declares_model_capabilities: true,
+        default_managed_auth_bridge: None,
+        seed_models: Vec::new,
+        request_policy: ProviderRequestPolicy::default,
+    },
     ProviderSpec {
         preset: ProviderPreset::Custom,
         auth_mode: AuthMode::ApiKey,

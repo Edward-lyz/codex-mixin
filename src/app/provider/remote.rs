@@ -1,0 +1,256 @@
+use anyhow::{Context, ensure};
+use serde_json::{Value, json};
+
+use crate::config::devices;
+pub use crate::config::devices::{list, revoke};
+use crate::provider::{ModelSelectionMode, ProviderPreset, remote};
+
+/// Bound terminal and shell input while allowing reverse-proxy path prefixes.
+pub const MAX_LINK_BYTES: usize = 4096;
+
+/// Conditional background discovery, also used by a foreground Mixin
+/// without a desktop shell. A 304 must not rewrite the saved configuration.
+pub async fn refresh(id: String, tag: Option<String>) -> anyhow::Result<(Option<String>, bool)> {
+    let snapshot = tokio::task::spawn_blocking(move || super::provider_for_refresh(&id)).await??;
+    ensure!(
+        snapshot.is_remote_mixin()
+            && snapshot.enabled
+            && snapshot.model_refresh.is_none_or(|policy| policy.enabled),
+        "remote refresh disabled"
+    );
+    let previous = if snapshot.models_refresh_error.is_none() {
+        tag.as_deref()
+    } else {
+        None
+    };
+    match remote::Directory::fetch_if_changed(&snapshot, previous).await {
+        Ok(None) => Ok((tag, false)),
+        Ok(Some((directory, tag))) => {
+            let changes = tokio::task::spawn_blocking(move || {
+                let models = directory.into_models();
+                // A v1 server or proxy may omit validators. Do not rewrite
+                // preferences or clear new-model badges on every poll.
+                if snapshot.models_refresh_error.is_none()
+                    && snapshot.models_refreshed_at_ms.is_some()
+                    && snapshot.cached_models == models
+                {
+                    return Ok(crate::provider::ModelDiscoveryChanges::default());
+                }
+                super::commit_discovered_models(&snapshot.id, &snapshot, models, None)
+            })
+            .await??;
+            Ok((
+                tag,
+                !changes.added.is_empty()
+                    || !changes.removed.is_empty()
+                    || !changes.updated.is_empty(),
+            ))
+        }
+        Err(error) => {
+            let message = crate::provider::redact_provider_error(&snapshot, &format!("{error:#}"));
+            if snapshot.models_refresh_error.as_deref() != Some(&message) {
+                tokio::task::spawn_blocking(move || {
+                    super::record_refresh_failure(&snapshot.id, &snapshot, message, None)
+                })
+                .await??;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn connected(id: &str) -> anyhow::Result<crate::provider::ProviderDefinition> {
+    let gateway = id.to_owned();
+    let provider =
+        tokio::task::spawn_blocking(move || super::provider_for_refresh(&gateway)).await??;
+    ensure!(
+        provider.is_remote_mixin() && provider.enabled,
+        "expected an enabled remote Mixin provider"
+    );
+    Ok(provider)
+}
+
+/// These totals include all computers served by this gateway. Keep them
+/// separate from the local ledger, which already counted this machine.
+pub async fn usage(id: &str, days: Option<u64>, daily: bool) -> anyhow::Result<bytes::Bytes> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Row {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        day: Option<u64>,
+        #[serde(flatten)]
+        counters: crate::gateway::ProviderTokenUsage,
+    }
+    let provider = connected(id).await?;
+    let mut path = if daily { "usage/daily" } else { "usage" }.to_string();
+    if let Some(days) = days {
+        ensure!(
+            (1..=crate::usage::MAX_USAGE_DAYS).contains(&days),
+            "usage days must be between 1 and 3650"
+        );
+        path.push_str(&format!("?days={days}"));
+    }
+    let mut rows: Vec<Row> = remote::get(&provider, &path).await?;
+    for row in &mut rows {
+        let counters = &mut row.counters;
+        let owner = &mut counters.provider_id;
+        ensure!(
+            daily == row.day.is_some()
+                && row.day.is_none_or(|day| i64::try_from(day).is_ok())
+                && !owner.is_empty()
+                && !owner.contains('/')
+                && !owner.chars().any(char::is_control)
+                && !counters.model_id.is_empty()
+                && !counters.model_id.chars().any(char::is_control)
+                && counters.unpriced_request_count <= counters.request_count
+                && counters
+                    .estimated_cost_usd
+                    .is_none_or(|cost| cost.is_finite() && cost >= 0.0),
+            "invalid remote Mixin usage"
+        );
+        *owner = format!("{id}/{owner}");
+    }
+    Ok(bytes::Bytes::from(serde_json::to_vec(&rows)?))
+}
+
+/// Only fixed-size chart buckets cross the device boundary. Converting
+/// through the local type also drops unknown fields from a newer peer.
+pub async fn usage_series(
+    id: &str,
+    window: &str,
+    by_provider: bool,
+) -> anyhow::Result<bytes::Bytes> {
+    let provider = connected(id).await?;
+    let window = window.trim().to_ascii_lowercase();
+    ensure!(
+        crate::usage::UsageSeriesWindow::parse(&window).is_some(),
+        "unsupported remote usage series window"
+    );
+    let path = format!("usage/series?window={window}&by_provider={by_provider}");
+    let mut rows: Vec<crate::usage::UsageSeriesBucket> = remote::get(&provider, &path).await?;
+    for row in &mut rows {
+        ensure!(
+            row.provider_id.is_some() == by_provider
+                && row.unpriced_request_count <= row.requests
+                && row.estimated_cost_usd.is_finite()
+                && row.estimated_cost_usd >= 0.0,
+            "invalid remote Mixin usage series"
+        );
+        if let Some(owner) = row.provider_id.as_mut() {
+            ensure!(
+                !owner.is_empty() && !owner.contains('/') && !owner.chars().any(char::is_control),
+                "invalid remote Mixin provider"
+            );
+            *owner = format!("{id}/{owner}");
+        }
+    }
+    Ok(bytes::Bytes::from(serde_json::to_vec(&rows)?))
+}
+
+pub fn invite(url: &str, name: &str) -> anyhow::Result<Value> {
+    let root = remote::public_root(url.trim())?;
+    let scheme = if root.scheme() == "http" {
+        "mixin+http"
+    } else {
+        "mixin"
+    };
+    let authority = root[url::Position::BeforeHost..].trim_end_matches('/');
+    let prefix = format!("{scheme}://{authority}#");
+    ensure!(
+        prefix.len() + remote::TICKET_LENGTH <= MAX_LINK_BYTES,
+        "Mixin invitation is too long"
+    );
+    let (id, ticket, expires_at) = devices::invite(name)?;
+    Ok(json!({
+        "id": id, "name": name.trim(), "expires_at": expires_at,
+        "link": format!("{prefix}{ticket}"),
+    }))
+}
+
+/// Compare the live publication with the client's last synchronized selection.
+/// This uses the same quota cache as the menu bar and sends no inference.
+pub async fn status(id: &str) -> anyhow::Result<Value> {
+    let provider = connected(id).await?;
+    let (directory, quotas) = tokio::try_join!(
+        remote::Directory::fetch(&provider),
+        super::quota::rows(Some(id)),
+    )?;
+    let selected = provider
+        .effective_selected_models()
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let models = directory.data.into_iter().map(|entry| {
+        let model = entry.model;
+        let local_id = crate::provider::catalog_model_slug(&model.id, id);
+        json!({
+            "id": local_id, "remote_id": model.id, "provider_id": model.owned_by,
+            "origin": entry.origin,
+            "display_name": model.display_name, "selected": selected.contains(&model.id),
+            "context_window": model.context_window, "max_output_tokens": model.max_output_tokens,
+            "price_type": model.price_type, "ratio": model.ratio, "supports_tool_search": model.supports_tool_search,
+            "supports_image": model.supports_image, "supports_thinking": model.supports_thinking,
+            "supports_function_tools": model.supports_function_tools, "supports_web_search": model.supports_web_search,
+        })
+    }).collect::<Vec<_>>();
+    Ok(json!({
+        "id": id, "display_name": provider.display_name, "mixin_version": directory.mixin_version,
+        "providers": directory.providers, "models": models, "quotas": quotas,
+    }))
+}
+
+/// Validate the local destination before consuming the one-time invitation.
+/// Once redeemed, persist the key before fetching any slow vendor metadata.
+pub async fn join(
+    link: &str,
+    id: Option<String>,
+    display_name: Option<String>,
+) -> anyhow::Result<String> {
+    ensure!(
+        link.trim().len() <= MAX_LINK_BYTES,
+        "Mixin invitation is too long"
+    );
+    let (address, ticket) = link
+        .trim()
+        .split_once('#')
+        .context("expected a Mixin pairing link")?;
+    ensure!(
+        ticket.len() == remote::TICKET_LENGTH
+            && ticket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid Mixin invitation"
+    );
+    let address = if let Some(host) = address.strip_prefix("mixin://") {
+        format!("https://{host}")
+    } else if let Some(host) = address.strip_prefix("mixin+http://") {
+        format!("http://{host}")
+    } else {
+        anyhow::bail!("expected a mixin:// pairing link");
+    };
+    let root = remote::public_root(&address)?;
+    let config = crate::config::effective_stored_config()?;
+    let base = id.is_none().then_some(remote::PRESET_ID);
+    let id = id.unwrap_or_else(|| super::build::allocate_provider_id(&config, remote::PRESET_ID));
+    ensure!(
+        !config.providers.iter().any(|p| p.id == id),
+        "provider already exists: {id}"
+    );
+    ensure!(
+        id != "auto",
+        "remote Mixin provider id auto would conflict with local routes"
+    );
+    let mut provider = ProviderPreset::RemoteMixin.create(id, "");
+    provider.display_name = match display_name {
+        Some(name) => super::required("display name", name)?,
+        None => root.host_str().context("missing Mixin host")?.to_owned(),
+    };
+    provider.base_url = format!("{}{}", root.as_str().trim_end_matches('/'), remote::MOUNT);
+    provider.quota_url = Some(format!("{}/v1/quotas", provider.base_url));
+    provider.model_selection = ModelSelectionMode::All;
+    // A disabled draft validates the local fields without requiring a key.
+    provider.enabled = false;
+    provider.validate()?;
+    provider.auth.api_key = remote::pair(&provider.base_url, ticket).await?;
+    provider.enabled = true;
+    provider.validate()?;
+    Ok(super::add_provider(provider, None, base)?)
+}

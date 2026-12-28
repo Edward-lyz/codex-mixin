@@ -12,6 +12,7 @@ pub(crate) mod maintenance;
 pub(crate) mod native_plugin;
 pub(crate) mod plugin;
 pub(crate) mod providers;
+pub(crate) mod remote;
 pub(crate) mod report_hook;
 pub(crate) mod service;
 pub(crate) mod settings;

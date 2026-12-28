@@ -178,10 +178,37 @@ pub fn discover_provider_models<'a>(
     Box::pin(discover_provider_models_inner(client, definition))
 }
 
+impl super::remote::Directory {
+    pub(crate) fn into_models(self) -> Vec<ProviderModel> {
+        let mut models = self
+            .data
+            .into_iter()
+            .map(|entry| {
+                let mut model = entry.model;
+                // Only the remote gateway knows the vendor endpoint. Never accept
+                // a path or protocol that could send a device key somewhere else.
+                model.protocol = None;
+                model.api_path = None;
+                model.capability_probe_error = None;
+                let mut model = openai_model_to_provider_model(model, false);
+                model.origin = entry.origin;
+                model
+            })
+            .collect::<Vec<_>>();
+        normalize_models(&mut models);
+        models
+    }
+}
+
 async fn discover_provider_models_inner(
     client: &Client,
     definition: &ProviderDefinition,
 ) -> anyhow::Result<Vec<ProviderModel>> {
+    if definition.is_remote_mixin() {
+        return Ok(super::remote::Directory::fetch(definition)
+            .await?
+            .into_models());
+    }
     if definition.preset_id.as_deref() == Some("openai") {
         // Reads the path the provider is bound to, and requires the pinned
         // account to match when the binding recorded one.
@@ -712,6 +739,7 @@ fn openai_model_to_provider_model(model: ModelInfo, is_openrouter: bool) -> Prov
         };
     ProviderModel {
         id: model.id,
+        origin: None,
         aliases: Vec::new(),
         manually_added: false,
         display_name: model.display_name,
@@ -882,6 +910,7 @@ pub fn apply_discovered_models(
         }
         if !preserve_selection
             && provider.preset_id.as_deref() != Some("agy")
+            && !provider.is_remote_mixin()
             && !changes.added.is_empty()
             && changes.added.len() < AUTO_SELECT_NEW_MODEL_LIMIT
         {

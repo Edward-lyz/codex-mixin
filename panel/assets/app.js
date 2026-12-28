@@ -167,8 +167,9 @@ function fixed(value, digits = 1, suffix = "") {
 
 // List-price USD from the CLI. Below a cent keeps four decimals, so one cheap
 // reply does not read as free.
-function usd(value) {
+function usd(value, partial = false) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "\u2014";
+  if (partial) return value < 0.01 ? `\u2265$${value.toFixed(6)}` : `\u2265${usd(value)}`;
   if (value > 0 && value < 0.0001) return "<$0.0001";
   if (value > 0 && value < 0.01) return `$${value.toFixed(4)}`;
   return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -386,7 +387,9 @@ async function runAction(button, action, params, messages = {}) {
     button.textContent = t("进行中…");
     messages.inline.replaceChildren();
     try {
-      const result = await streamAction(action, params, () => {});
+      const result = action === "remote_invite"
+        ? await api("/api/actions", { method: "POST", body: { action, params } })
+        : await streamAction(action, params, () => {});
       if (session !== panelSession) return null;
       if (result.json?.ok === false) throw new Error(result.json.message || t("操作失败"));
       toast("ok", messages.ok || t("已完成"), result.json?.message);
@@ -1081,13 +1084,13 @@ function usageCard() {
               h("td", { class: "r", text: compact(row.input_tokens) }),
               h("td", { class: "r", text: fixed(row.cache_hit_percent, 1, "%") }),
               h("td", { class: "r", text: compact(row.output_tokens) }),
-              h("td", { class: "r", text: usd(row.estimated_cost_usd) }),
+              h("td", { class: "r", text: usd(row.estimated_cost_usd, row.unpriced_request_count) }),
               h("td", { class: "r", text: fixed(row.average_ttft_ms, 0, " ms") }),
               h("td", { class: "r", text: fixed(row.output_tps, 1, " t/s") }),
             ),
           ),
         ),
-        h("tfoot", null, h("tr", null, h("td", { text: t("合计") }), h("td", { class: "r", text: compact(total("request_count")) }), h("td", { class: "r", text: compact(total("input_tokens")) }), h("td", { class: "r muted", text: "" }), h("td", { class: "r", text: compact(total("output_tokens")) }), h("td", { class: "r", text: priced ? usd(total("estimated_cost_usd")) : "\u2014" }), h("td", { class: "r muted", text: "" }), h("td", { class: "r muted", text: "" }))),
+        h("tfoot", null, h("tr", null, h("td", { text: t("合计") }), h("td", { class: "r", text: compact(total("request_count")) }), h("td", { class: "r", text: compact(total("input_tokens")) }), h("td", { class: "r muted", text: "" }), h("td", { class: "r", text: compact(total("output_tokens")) }), h("td", { class: "r", text: priced ? usd(total("estimated_cost_usd"), total("unpriced_request_count")) : "\u2014" }), h("td", { class: "r muted", text: "" }), h("td", { class: "r muted", text: "" }))),
       ),
     );
   }
@@ -1101,6 +1104,7 @@ function usageCard() {
 // records. The page only aggregates CLI rows for display.
 
 const usagePage = {
+  remote: "",
   days: "7", provider: "", chart: "tokens", split: false,
   status: "all", model: "", client: "", substitutions: false, grouped: false, expanded: new Set(),
   session: "", slot: null, slotTurns: null, slotLoading: false, slotError: null, shown: 100,
@@ -1132,7 +1136,7 @@ function resetUsageSession() {
   ++usageRequest;
   resetUsageSlot();
   Object.assign(usagePage, {
-    data: null, loading: false, error: null, session: "", provider: "", model: "", client: "",
+    data: null, loading: false, error: null, session: "", provider: "", model: "", client: "", remote: "",
     status: "all", substitutions: false,
   });
   usagePage.expanded.clear();
@@ -1144,8 +1148,13 @@ async function loadUsageDetails() {
   usagePage.loading = true;
   usagePage.error = null;
   try {
-    const data = await api(`/api/usage?days=${days}`);
-    if (!Array.isArray(data?.daily) || !Array.isArray(data.turns)) throw new Error(t("用量数据不完整，请重试。"));
+    const query = new URLSearchParams({ days });
+    const remote = usagePage.remote;
+    if (remote) query.set("remote", remote);
+    const data = await api(`/api/usage?${query}`);
+    if (!Array.isArray(data?.daily) || (remote
+      ? data.remote !== remote || (days === "1" && !Array.isArray(data.hourly))
+      : !Array.isArray(data.turns))) throw new Error(t("用量数据不完整，请重试。"));
     if (request === usageRequest) usagePage.data = data;
   } catch (error) {
     if (request === usageRequest) usagePage.error = error.message;
@@ -1159,7 +1168,7 @@ async function loadUsageDetails() {
 
 function resetUsageSlot(slot = null) {
   ++slotRequest;
-  Object.assign(usagePage, { slot, slotTurns: null, slotLoading: Boolean(slot), slotError: null, shown: TURN_PAGE });
+  Object.assign(usagePage, { slot, slotTurns: null, slotLoading: Boolean(slot) && !usagePage.remote, slotError: null, shown: TURN_PAGE });
 }
 
 // A chart column narrows the table to the replies of that period.
@@ -1167,7 +1176,7 @@ async function selectUsageSlot(slot) {
   resetUsageSlot(slot);
   const request = slotRequest;
   render({ animate: false });
-  if (!slot) return;
+  if (!slot || usagePage.remote) return;
   try {
     const data = await api(`/api/usage?days=${usagePage.days}&since_ms=${slot.start}&until_ms=${slot.end}`);
     if (!Array.isArray(data?.turns)) throw new Error(t("用量数据不完整，请重试。"));
@@ -1272,7 +1281,8 @@ function dayLabel(day) {
 
 // Match the CLI's UTC day boundary even for fractional local time offsets.
 // Keep quiet periods on the axis and display hourly labels in local time.
-function usageSlots(daily, turns, days) {
+function usageSlots(daily, turns, days, hourlyRows = []) {
+  const hourly = days === 1;
   const now = Date.now();
   const firstDay = Math.floor(now / DAY_MS) - days + 1;
   const current = emptyStats();
@@ -1283,7 +1293,7 @@ function usageSlots(daily, turns, days) {
     addStats(slot.total, stats);
     slot.byProvider.set(provider, addStats(slot.byProvider.get(provider) || emptyStats(), stats));
   };
-  if (days === 1) {
+  if (hourly) {
     const firstHour = firstDay * DAY_MS;
     for (let at = firstHour; at <= now; at += HOUR_MS) {
       const local = new Date(at);
@@ -1294,6 +1304,14 @@ function usageSlots(daily, turns, days) {
       const slot = slots[Math.floor((turn.at_ms - firstHour) / HOUR_MS)];
       if (slot) add(slot, rowStats(turn, turnFailed(turn), true), turn.provider_id);
     }
+    // Paired gateways return counters for each provider, never the turns.
+    for (const bucket of hourlyRows) {
+      const slot = slots[Math.floor((bucket.bucket_start_ms - firstHour) / HOUR_MS)];
+      if (!slot) continue;
+      const stats = rowStats({ ...bucket, request_count: bucket.requests, error_count: bucket.errors,
+        estimated_cost_usd: bucket.requests > bucket.unpriced_request_count ? bucket.estimated_cost_usd : null });
+      add(slot, stats, bucket.provider_id);
+    }
   } else {
     for (let day = firstDay; day < firstDay + days; day += 1) {
       slots.push({ start: day * DAY_MS, end: (day + 1) * DAY_MS, label: dayLabel(day), total: emptyStats(), byProvider: new Map() });
@@ -1303,7 +1321,7 @@ function usageSlots(daily, turns, days) {
     const stats = rowStats(row);
     if (row.day >= firstDay) {
       addStats(current, stats);
-      if (days !== 1) add(slots[row.day - firstDay], stats, row.provider_id);
+      if (!hourly) add(slots[row.day - firstDay], stats, row.provider_id);
     } else {
       addStats(previous, stats);
     }
@@ -1394,7 +1412,8 @@ function usageCards(current, previous, slots) {
   const costDelta = current.unpriced || previous.unpriced ? null
     : costOf(previous) === 0 ? (costOf(current) ? t("上一周期 {0}", usd(0)) : null)
     : deltaText(costOf(current), costOf(previous));
-  const cost = kpiCard(t("预估费用"), usd(costOf(current)), t("按 API 标价估算"),
+  const cost = kpiCard(t("预估费用"), usd(costOf(current), current.unpriced), current.unpriced
+    ? t("{0} 次回复没有标价", current.unpriced) : t("按 API 标价估算"),
     costDelta, sparkline(slots.map((slot) => costPoint(slot.total))));
   cost.title = t("按 models.dev 公布的 API 标价估算；订阅账号不按此扣费。");
   return h("div", { class: "grid grid-5" },
@@ -1419,7 +1438,7 @@ function usageChart(slots, keys) {
   const valueOf = (stats) => (cost ? stats.cost : requests ? attempts(stats) : tokensOf(stats));
   const partValue = (slot, key) => (usagePage.split ? valueOf(slot.byProvider.get(key) || emptyStats()) : slot.total[key]);
   // Cost labels read the CLI estimate, so an unpriced period shows a dash.
-  const totalText = (stats) => (cost ? usd(costOf(stats)) : compact(valueOf(stats)));
+  const totalText = (stats) => (cost ? usd(costOf(stats), stats.unpriced) : compact(valueOf(stats)));
   const partText = (slot, key) => (cost ? totalText(usagePage.split ? slot.byProvider.get(key) || emptyStats() : slot.total) : compact(partValue(slot, key)));
   const max = Math.max(1, ...slots.map((slot) => valueOf(slot.total)));
   const labelEvery = Math.ceil(slots.length / 8);
@@ -1517,6 +1536,7 @@ function turnRow(turn) {
     })),
     h("td", { class: "nowrap", text: turn.client || "\u2014" }),
     h("td", { class: "turn-model" },
+      turn.provider_id?.includes("/") ? h("div", { class: "row-sub mono", text: t("请求 {0}", turn.catalog_slug) }) : null,
       h("span", { text: turn.upstream_model_id }),
       h("span", { class: "row-sub", text: ` · ${providerName(turn.provider_id)}` }),
       substituted ? h("span", { class: "substituted", title: t("上游实际返回的模型与请求不同"), text: ` → ${turn.returned_model}` }) : null),
@@ -1551,7 +1571,7 @@ function turnsTable(turns) {
         },
         h("span", { class: "group-caret", "aria-hidden": "true", text: open ? "\u25be" : "\u25b8" }),
         h("span", { class: "mono", text: rows[0].session_display || session }),
-        h("span", { class: "row-sub", text: t("{0} 次 · {1} tokens{2}", rows.length, compact(tokensOf(stats)), stats.errors ? t(" · 失败 {0}", stats.errors) : "") + (stats.costed ? ` · ${usd(stats.cost)}` : "") })))));
+        h("span", { class: "row-sub", text: t("{0} 次 · {1} tokens{2}", rows.length, compact(tokensOf(stats)), stats.errors ? t(" · 失败 {0}", stats.errors) : "") + (stats.costed ? ` · ${usd(stats.cost, stats.unpriced)}` : "") })))));
       if (open) for (const turn of rows) body.append(turnRow(turn));
     }
   } else {
@@ -1591,11 +1611,15 @@ function usageFilters(turns, substitutions) {
 }
 
 RENDERERS.usage = () => {
-  if (!gatewayRunning()) return card(null, null, emptyState(t("网关未运行"), t("启动网关后即可查看用量明细。")));
-  if (!usagePage.data && !usagePage.loading && !usagePage.error) void loadUsageDetails();
+  const gateways = (state.snapshot?.providers || []).filter((p) => p.enabled && p.preset_id === "remote-mixin");
+  if (usagePage.remote && !gateways.some((p) => p.id === usagePage.remote)) {
+    resetUsageSession();
+  }
+  const online = usagePage.remote || gatewayRunning();
+  if (online && !usagePage.data && !usagePage.loading && !usagePage.error) void loadUsageDetails();
   const reload = (patch) => {
     resetUsageSlot();
-    if (patch.days && patch.days !== usagePage.days) usagePage.data = null;
+    if ((patch.days && patch.days !== usagePage.days) || (patch.remote !== undefined && patch.remote !== usagePage.remote)) usagePage.data = null;
     Object.assign(usagePage, patch);
     void loadUsageDetails();
     render({ animate: false });
@@ -1607,12 +1631,17 @@ RENDERERS.usage = () => {
   const byProvider = (row) => !usagePage.provider || row.provider_id === usagePage.provider;
 
   const toolbar = h("div", { class: "usage-toolbar" },
+    gateways.length ? h("select", { class: "select select-sm", "aria-label": t("用量来源"),
+      onchange: (event) => reload({ remote: event.target.value, provider: "", session: "", model: "", client: "" }) },
+      h("option", { value: "", text: t("本机用量"), selected: !usagePage.remote }),
+      gateways.map((p) => h("option", { value: p.id, text: t("云端总量 · {0}", providerName(p)), selected: p.id === usagePage.remote }))) : null,
     segmented(USAGE_DAYS, usagePage.days, (days) => reload({ days, session: "" }), t("统计范围")),
     h("select", { class: "select select-sm", "aria-label": "Provider", onchange: (event) => { Object.assign(usagePage, { provider: event.target.value, session: "" }); render({ animate: false }); } },
       h("option", { value: "", text: t("全部 Provider"), selected: !usagePage.provider }),
       providers.map((id) => h("option", { value: id, text: providerName(id), selected: usagePage.provider === id }))),
     h("button", { class: `btn btn-ghost btn-sm ${usagePage.loading ? "is-busy" : ""}`.trim(), type: "button", text: t("刷新"), disabled: usagePage.loading, onclick: () => reload({}) }));
 
+  if (!online) return [toolbar, card(null, null, emptyState(t("网关未运行"), t("启动网关后即可查看用量明细。")))];
   const warning = usagePage.error ? h("div", { class: "notice", role: "alert" },
     h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
     h("div", null, h("strong", { text: usagePage.data ? t("刷新失败，显示上次读取的用量") : t("无法读取用量") }),
@@ -1622,7 +1651,8 @@ RENDERERS.usage = () => {
   const days = Number(usagePage.days);
   const rows = usagePage.provider ? daily.filter(byProvider) : daily;
   const providerTurns = usagePage.provider ? allTurns.filter(byProvider) : allTurns;
-  const { slots, current, previous } = usageSlots(rows, providerTurns, days);
+  const hours = (usagePage.data.hourly || []).filter(byProvider);
+  const { slots, current, previous } = usageSlots(rows, providerTurns, days, hours);
   const providerTotals = new Map();
   for (const slot of slots) for (const [key, stats] of slot.byProvider) providerTotals.set(key, (providerTotals.get(key) || 0) + tokensOf(stats));
   const keys = [...providerTotals.entries()].sort((a, b) => b[1] - a[1]).map(([key]) => key);
@@ -1643,6 +1673,37 @@ RENDERERS.usage = () => {
   const chartControls = h("div", { class: "usage-toolbar" },
     segmented([["tokens", "Tokens"], ["requests", t("请求")], ["cost", t("费用")]], usagePage.chart, (chart) => { usagePage.chart = chart; render({ animate: false }); }, t("图表指标")),
     segmented([["merge", t("构成")], ["split", t("按 Provider")]], usagePage.split ? "split" : "merge", (value) => { usagePage.split = value === "split"; render({ animate: false }); }, t("图表分组")));
+  if (usagePage.remote) {
+    const totals = new Map();
+    const selectedHour = days === 1 && usagePage.slot
+      ? slots.find((slot) => slot.start === usagePage.slot.start) : null;
+    if (selectedHour) {
+      for (const [provider, stats] of selectedHour.byProvider) {
+        totals.set(provider, { provider, stats });
+      }
+    } else for (const row of rows) {
+      const day = row.day * DAY_MS;
+      if (usagePage.slot ? day !== usagePage.slot.start : day < slots[0].start) continue;
+      const key = JSON.stringify([row.provider_id, row.model_id]);
+      const entry = totals.get(key) || { provider: row.provider_id, model: row.model_id, stats: emptyStats() };
+      addStats(entry.stats, rowStats(row));
+      totals.set(key, entry);
+    }
+    const labels = selectedHour ? [t("服务商")] : [t("服务商"), t("模型")];
+    const table = h("div", { class: "table-wrap" }, h("table", { class: "table" },
+      h("thead", null, h("tr", null, ...[...labels, t("请求次数"), "Tokens", t("预估费用")].map((text, i) =>
+        h("th", { scope: "col", class: i >= labels.length ? "r" : null, text })))),
+      h("tbody", null, ...[...totals.values()].sort((a, b) => tokensOf(b.stats) - tokensOf(a.stats)).map(({provider, model, stats}) =>
+        h("tr", null, h("td", { text: providerName(provider) }), selectedHour ? null : h("td", { class: "mono", text: model }),
+          h("td", { class: "r", text: compact(attempts(stats)) }), h("td", { class: "r", text: compact(tokensOf(stats)) }),
+          h("td", { class: "r", text: usd(costOf(stats), stats.unpriced),
+            title: stats.unpriced ? t("{0} 次回复没有标价", stats.unpriced) : null }))))));
+    return [toolbar, warning, stagger(usageCards(current, previous, slots)),
+      card(days === 1 ? t("每小时用量") : t("每日用量"), days === 1
+        ? t("点击小时可查看该时段各服务商的用量。") : t("包含网关上所有设备的用量，点击日期可筛选模型明细。"), usageChart(slots, keys), chartControls),
+      card(selectedHour ? t("各服务商用量") : t("云端模型用量"), usagePage.slot?.label,
+        totals.size ? table : h("p", { class: "muted", text: t("暂无用量记录") }), null, "card-flush")];
+  }
   const tableNote = usagePage.slotLoading || usagePage.slotError ? usagePage.slot.label
     : t("{0} 条{1}；点击柱子只看该时段", turns.length, usagePage.slot ? `（${usagePage.slot.label}）` : t("，最近 {0} 条以内", allTurns.length));
   const ledger = usagePage.slotLoading ? h("div", { role: "status" }, emptyState(t("正在读取所选时段…")))
@@ -1719,7 +1780,7 @@ function quotaEntry(row) {
     else if (remaining !== null) ratio = (limit - remaining) / limit;
   }
   const id = monthly && (used !== null || limit !== null) ? "monthly_usage" : row.quota_id || "quota";
-  const label = QUOTA_LABELS[id] || row.label || row.display_name || id;
+  const label = QUOTA_LABELS[id] || row.remote_window_label || row.label || row.display_name || id;
   const currency = percent ? "" : str(row.currency ?? row.unit, "");
   let value = t("额度未知");
   if (row.error) value = t("查询失败");
@@ -1729,6 +1790,10 @@ function quotaEntry(row) {
   else if (remaining !== null) value = t("余额 {0} {1}", quotaAmount(remaining), currency).trim();
   else if (used !== null) value = t("已用 {0} {1}", quotaAmount(used), currency).trim();
   const detail = [];
+  if (row.remote_gateway_id && row.fetched_at) {
+    const date = new Date(row.fetched_at);
+    if (Number.isFinite(date.getTime())) detail.push(t("网关更新于 {0}", date.toLocaleTimeString()));
+  }
   if (monthly && balance !== null) {
     if (used !== null) detail.push(t("本月已用 {0} {1}", quotaAmount(used), currency).trim());
     if (limit !== null) detail.push(t("月上限 {0} {1}", quotaAmount(limit), currency).trim());
@@ -1954,6 +2019,12 @@ function configuredProviders() {
 function providerName(provider) {
   if (typeof provider === "string") {
     const id = provider;
+    if (id.includes("/")) {
+      const [host, child] = id.split("/");
+      const gateway = state.snapshot?.providers?.find((p) => p.id === host && p.preset_id === "remote-mixin");
+      const origin = gateway?.cached_models?.find((m) => m.origin?.provider_id === child)?.origin;
+      if (origin) return `${origin.provider_display_name} · ${providerName(gateway)}`;
+    }
     provider = (state.snapshot?.providers || []).find((row) => row.id === id);
     if (!provider) return id;
   }
@@ -2473,7 +2544,7 @@ function modelsTab(provider) {
     ...(provider.kind === "official" ? [] : [{ label: t("重新探测已加入模型的能力"), disabled: state.busy || changes > 0 || appliedCount === 0, run: () => runAction(null, "provider_probe", { id: provider.id }, { ok: t("能力探测完成，请查看能力列") }) }, "-"]),
     { label: t("全选当前结果"), run: () => { visibleIds.forEach((id) => draft.models.add(id)); render({ animate: false }); } },
     { label: t("取消选择当前结果"), run: () => { visibleIds.forEach((id) => draft.models.delete(id)); render({ animate: false }); } },
-    { label: t("手动添加模型…"), run: () => { svc.manualOpen = true; render({ animate: false }); $("#svc-manual")?.focus(); } },
+    ...(provider.preset_id === "remote-mixin" ? [] : [{ label: t("手动添加模型…"), run: () => { svc.manualOpen = true; render({ animate: false }); $("#svc-manual")?.focus(); } }]),
     "-",
   ], "btn btn-ghost btn-sm");
   more.querySelector("button").textContent = "\u22ef \u25be";
@@ -2492,7 +2563,7 @@ function modelsTab(provider) {
   const save = h("button", { class: "btn btn-primary btn-sm", type: "button", "data-action": "", disabled: state.busy || changes === 0, text: changes ? t("保存模型选择（{0}）", changes) : t("保存模型选择") });
   save.addEventListener("click", () => saveModels(provider, save));
 
-  const manual = svc.manualOpen
+  const manual = svc.manualOpen && provider.preset_id !== "remote-mixin"
     ? (() => {
         const input = h("input", { class: "input mono", id: "svc-manual", placeholder: t("手动输入模型 ID（可不在 /v1/models 中）"), spellcheck: "false", autocomplete: "off" });
         const add = () => {
@@ -2537,6 +2608,18 @@ function modelsTab(provider) {
     if (row.isNew) tags.push(h("span", { class: "badge badge-ok", text: t("新增") }));
     if (row.unavailable) tags.push(h("span", { class: "badge badge-bad", text: t("不可用") }));
     if (row.selected !== row.savedSelected) tags.push(h("span", { class: "badge", text: row.selected ? t("待加入") : t("待移除") }));
+    const origin = row.model.origin;
+    const price = origin?.price_usd_per_million;
+    const rate = price?.base;
+    const priceText = rate ? t("每百万 Token 输入 ${0} · 输出 ${1}", rate.input, rate.output)
+      : origin?.route_kind ? t("按实际路由模型计价") : null;
+    const details = [];
+    if (rate && (rate.cache_read != null || rate.cache_write != null)) {
+      details.push(t("缓存读取 ${0} · 写入 ${1}", rate.cache_read ?? rate.input, rate.cache_write ?? rate.input));
+    }
+    for (const [above, tier] of price?.tiers || []) {
+      details.push(t("超过 {0} Token 后，输入 ${1} · 输出 ${2}", above, tier.input, tier.output));
+    }
     const position = ordered.indexOf(row.model.id);
     const moves = row.selected ? popoverMenu(t("调整 {0} 的顺序", row.model.id), [
       { label: t("上移"), disabled: state.busy || position <= 0, run: () => moveModel(provider, row.model.id, position - 1) },
@@ -2553,7 +2636,8 @@ function modelsTab(provider) {
       h("td", { class: "c-model" },
         h("span", { text: row.model.display_name || row.model.id }), ...tags,
         row.savedSelected ? nativeSlot("model_row", provider.id, row.model.id) : null,
-        row.model.display_name && row.model.display_name !== row.model.id ? h("span", { class: "model-id mono", text: row.model.id }) : null),
+        row.model.display_name && row.model.display_name !== row.model.id ? h("span", { class: "model-id mono", text: row.model.id }) : null,
+        priceText ? h("span", { class: "model-id", text: priceText, title: details.join("\n") || null }) : null),
       h("td", { class: "r mono", text: fixed(row.bench?.ttft_ms, 0, " ms").replace("\u2014", "-") }),
       h("td", { class: "r mono", text: fixed(row.bench?.tps, 1, " t/s").replace("\u2014", "-") }),
       h("td", { class: "r" }, contextCell(provider, row)),
@@ -2721,6 +2805,8 @@ function connectionTab(provider) {
       formRow("Session Token", h("div", { class: "card-actions" }, inlineSecret("aws_session_token", provider.aws_session_token_configured), provider.aws_session_token_configured ? clearButton(t("清除 Session Token"), provider, { clear_aws_session_token: true }, t("Session Token 已清除")) : null)),
     );
     if (provider.aws_sigv4_configured) connection.push(formRow(t("已保存的 AWS 凭据"), clearButton(t("清除 AWS 凭据"), provider, { clear_aws_credentials: true }, t("AWS 凭据已清除"))));
+  } else if (preset === "remote-mixin") {
+    connection.push(formRow(t("远程网关"), h("span", { class: "mono muted", text: provider.base_url })));
   } else if (definition.auth_mode !== "local_oauth" || preset === "agy") {
     const keyLabel = preset === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
     connection.push(formRow(keyLabel, h("div", { class: "card-actions" }, inlineSecret("key", provider.api_key_configured), provider.api_key_configured ? clearButton(t("清除密钥"), provider, { clear_key: true }, t("密钥已清除")) : null)));
@@ -2817,6 +2903,7 @@ function openAddProvider() {
   const rows = {
     display: formRow(t("服务商名称"), inlineInput("display_name", "", { pattern: ".*\\S.*" })),
     key: formRow(t("API 密钥"), inlineSecret("key", false)),
+    remote: formRow(t("Mixin 配对短链"), inlineSecret("remote_link", false)),
     base: formRow(t("API 地址"), inlineInput("base_url", "", { placeholder: "https://api.example.com/v1", inputmode: "url" })),
     protocol: formRow(t("API 端点"), selectControl("protocol", providerProtocols().map(([id, label]) => [id, label]), catalog.default_protocol), null, t("与上游服务商通信的接口协议格式（OpenAI Responses、Chat Completions 或 Anthropic Messages）。")),
     website: formRow(t("官网地址"), inlineInput("website_url", "", { inputmode: "url" })),
@@ -2835,7 +2922,8 @@ function openAddProvider() {
   const sync = () => {
     const definition = providerDefinition(preset.querySelector("select").value);
     const show = new Set(["display"]);
-    if (definition.auth_mode === "aws_sigv4") {
+    if (definition.id === "remote-mixin") show.add("remote");
+    else if (definition.auth_mode === "aws_sigv4") {
       for (const name of ["region", "awsId", "awsSecret", "awsToken"]) show.add(name);
     } else if (definition.auth_mode === "local_oauth") show.add("timeout");
     else show.add("key");
@@ -2848,8 +2936,9 @@ function openAddProvider() {
     if (keyTitle) keyTitle.textContent = definition.id === "claude-code" ? t("Claude Code 设置令牌（可选）") : t("API 密钥");
     const go = definition.id === "opencode-go";
     rows.display.querySelector("input").placeholder = go ? definition.display_name : "";
-    const required = new Set(go ? [] : ["display"]);
-    if (definition.api_key_required) required.add("key");
+    const remote = definition.id === "remote-mixin";
+    const required = new Set(go ? [] : [remote ? "remote" : "display"]);
+    if (definition.api_key_required && !remote) required.add("key");
     if (definition.custom_endpoint) required.add("base");
     if (definition.auth_mode === "aws_sigv4") for (const name of ["awsId", "awsSecret", "region"]) required.add(name);
     if (definition.quota_username_required) required.add("quota");
@@ -2859,8 +2948,10 @@ function openAddProvider() {
       row.querySelector("input, select").required = required.has(name);
     }
     const interactiveOauth = definition.auth_mode === "local_oauth" || definition.browser_oauth;
-    hint.hidden = !interactiveOauth;
-    if (definition.id === "copilot" || (definition.id === "openai" && deviceCodeSwitch.checked)) {
+    hint.hidden = !interactiveOauth && !remote;
+    if (remote) {
+      hint.textContent = t("粘贴个人网关生成的一次性短链，名称留空时使用主机名。连接后自动同步模型和额度。");
+    } else if (definition.id === "copilot" || (definition.id === "openai" && deviceCodeSwitch.checked)) {
       hint.textContent = t("验证链接与一次性授权码会显示在执行输出中，在任意浏览器完成确认即可。");
     } else if (definition.id === "claude-code") {
       hint.textContent = t("留空设置令牌将自动通过浏览器运行 claude auth login --claudeai 登录，也可直接粘贴 sk-ant-oat... 令牌。");
@@ -2881,6 +2972,10 @@ function openAddProvider() {
       options[name] = value;
     }
     if (values.preset === "claude-code" && options.key) delete options.oauth_timeout_seconds;
+    if (values.preset === "remote-mixin") {
+      options.key = options.remote_link;
+      delete options.remote_link;
+    }
     if (options.protocol) options.api_path = providerProtocols().find(([id]) => id === options.protocol)?.[2];
     pending = true;
     const result = await runAction(event.submitter, "provider_add", { preset: values.preset, options }, { ok: t("服务商已添加，模型列表已刷新") });
@@ -5990,7 +6085,47 @@ RENDERERS.keys = () => {
         h("td", { text: key.created_at ? new Date(key.created_at).toLocaleString() : t("早期版本生成") }),
         h("td", { class: "r" }, revoke));
     }))));
-  return [createCard, card(t("已有密钥"), null, body)];
+  const host = textInput("url", "", { type: "url", required: true, placeholder: "https://ai.example.com", autocomplete: "off" });
+  const device = textInput("device", "", { required: true, maxlength: "64", placeholder: t("例如：工作笔记本") });
+  const invite = submitButton(t("生成配对短链"));
+  invite.dataset.action = "";
+  const notice = h("div", { role: "status" });
+  const remote = h("form", { class: "form" },
+    field(t("网关地址"), host), field(t("设备名称"), device),
+    h("div", { class: "card-actions" }, invite), notice);
+  remote.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), url: host.value.trim() },
+      { ok: t("已生成配对短链"), inline: notice });
+    if (!result?.json?.link) return;
+    const { link, expires_at } = result.json;
+    const value = textInput("link", link, { readonly: true, spellcheck: "false", autocomplete: "off" });
+    const copy = h("button", { type: "button", class: "btn btn-primary", text: t("复制"), onclick: () => copyText(link) });
+    openSheet(t("Mixin 配对短链"), h("div", { class: "form" },
+      field(t("只能使用一次，{0} 前有效", new Date(expires_at * 1000).toLocaleTimeString()), value),
+      h("p", { class: "muted", text: t("在另一台电脑的新增服务商中选择 Remote Mixin，粘贴此短链。") }),
+      h("div", { class: "card-actions" }, copy)));
+    $("#sheet").addEventListener("close", () => { value.value = ""; loadKeys(); }, { once: true });
+  });
+  const devices = keysPage.data?.devices || [];
+  if (devices.length) remote.append(h("div", { class: "table-wrap" }, h("table", { class: "table" },
+    h("thead", null, h("tr", null, ...[t("设备名称"), t("状态"), ""].map((text) => h("th", { scope: "col", text })))),
+    h("tbody", null, ...devices.map((entry) => {
+      const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: t("吊销"),
+        "aria-label": t("吊销 {0}", entry.name) });
+      revoke.addEventListener("click", async () => {
+        const result = await runAction(revoke, "remote_revoke", { id: entry.id }, {
+          ok: t("已吊销"), confirm: [t("吊销设备"), t("「{0}」的短链和设备授权将立即失效。", entry.name), t("吊销")],
+        });
+        if (result) await loadKeys();
+      });
+      return h("tr", null, h("td", { text: entry.name }),
+        h("td", { text: entry.paired_at ? t("已配对") : t("待配对，{0} 到期", new Date(entry.expires_at * 1000).toLocaleTimeString()) }),
+        h("td", { class: "r" }, revoke));
+    })))));
+  const refresh = h("button", { type: "button", class: "btn btn-sm", text: t("刷新"), onclick: loadKeys });
+  return [card(t("远程 Mixin"), t("每台电脑使用独立授权，可调用网关模型并查看额度。请填写 HTTPS 网关根地址。"), remote, refresh),
+    createCard, card(t("已有密钥"), null, body)];
 };
 
 RENDERERS.advanced = () => {

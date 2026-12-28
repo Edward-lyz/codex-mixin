@@ -192,6 +192,9 @@ impl Store {
             };
             if preview {
                 store.refresh_status(cx);
+                // Read-only usage can also select a paired gateway. Leave
+                // managed clients, quota polling and settings untouched.
+                store.refresh_providers(cx);
             } else {
                 store.refresh_all(cx);
             }
@@ -252,6 +255,14 @@ impl Store {
                 // Activity changes on every idle poll. Keep it for update
                 // reconciliation without invalidating every open window.
                 // Include new display fields here; errors only render their message.
+                let reload_catalog = result.as_ref().is_ok_and(|next| {
+                    next.config_revision.is_some()
+                        && store
+                            .service
+                            .value
+                            .as_ref()
+                            .is_some_and(|last| last.config_revision != next.config_revision)
+                });
                 let changed = match &result {
                     Ok(status) => {
                         store
@@ -276,6 +287,11 @@ impl Store {
                     store.refresh_status(cx);
                 } else if store.service.error.is_none() && store.running.is_empty() {
                     store.reconcile_gateway_at_launch(cx);
+                }
+                if reload_catalog {
+                    // The daemon can publish a new remote catalog without a
+                    // desktop command or any change in provider health.
+                    store.refresh_providers(cx);
                 }
                 if changed {
                     cx.notify();

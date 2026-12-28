@@ -11,42 +11,18 @@ use std::time::{Duration, Instant};
 
 use axum::{Json, Router, routing::post};
 use codex_mixin::config::{StoredGatewayConfig, save_stored_config_to_path};
-use codex_mixin::provider::{
-    BaiduAuthBridge, ProviderDefinition, ProviderPreset, discover_provider_models,
-};
+use codex_mixin::provider::{ProviderDefinition, discover_provider_models};
 use serde_json::json;
 
 mod common;
 use common::Gateway;
 
-const CARRIER_LINE: &str = r#"CODEX_MIXIN_DUCX_AUTH_V1={"version":1,"model_token":"fixture-token","custom_header":"fixture-header"}"#;
-
-/// Installs a scripted `ducx` in the managed layout. Every run appends its PID
-/// to the returned log, then runs `body`.
-fn install_ducx(root: &Path, body: &str) -> (PathBuf, PathBuf) {
-    let executable = root.join("home/.codex-mixin/ducx/home/.baidu-cx/baidu-cx/bin/ducx");
-    fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    let log = root.join("ducx-runs.log");
-    fs::write(
-        &executable,
-        format!("#!/bin/sh\necho \"$$\" >> '{}'\n{body}\n", log.display()),
-    )
-    .unwrap();
-    codex_mixin::platform::make_executable(&executable).unwrap();
-    (executable, log)
-}
+#[path = "common/ducx.rs"]
+mod ducx;
+use ducx::{CARRIER_LINE, ducx_provider, install_ducx};
 
 fn runs(log: &Path) -> usize {
     fs::read_to_string(log).map_or(0, |text| text.lines().count())
-}
-
-fn ducx_provider(executable: &Path, base_url: &str) -> ProviderDefinition {
-    let mut provider = ProviderPreset::BaiduOneApi.create("baidu-oneapi", "fixture-key");
-    provider.base_url = base_url.to_owned();
-    provider.quota_url = None;
-    provider.request_policy.baidu_auth_bridge = Some(BaiduAuthBridge::DucxLoopback);
-    provider.request_policy.ducx_executable = Some(executable.to_owned());
-    provider
 }
 
 /// Ends the carriers a failing test leaves running.

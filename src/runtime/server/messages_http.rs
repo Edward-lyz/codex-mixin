@@ -17,6 +17,7 @@ pub(super) async fn messages(
         .and_then(Value::as_str)
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
+    super::remote::check_model(&state, &headers, &model)?;
     let route = state.gateway.resolve_messages_route(&model).await?;
     messages_body(state, headers, body, &model, route).await
 }

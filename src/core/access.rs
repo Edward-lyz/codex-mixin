@@ -12,6 +12,8 @@ pub(crate) const LOOPBACK_PEER_HEADER: &str = "x-codex-mixin-internal-loopback-p
 // Set only by the inbound adapter for peers outside loopback and private LAN
 // ranges; those requests must carry the gateway API key.
 pub(crate) const PUBLIC_PEER_HEADER: &str = "x-codex-mixin-internal-public-peer";
+// Only a successfully authenticated /mixin request carries this marker.
+pub(crate) const DEVICE_HEADER: &str = "x-codex-mixin-internal-device";
 
 /// Loopback and private-LAN peers may use the gateway without a key.
 pub(crate) fn is_trusted_peer(ip: std::net::IpAddr) -> bool {

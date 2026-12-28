@@ -81,12 +81,11 @@ pub(in crate::cli) fn claude_model_picker(
     let mut options = Vec::new();
     let mut picker_models = BTreeSet::new();
     for provider in config.providers.iter().filter(|provider| provider.enabled) {
-        for model in provider.cached_models.iter().filter(|model| {
-            provider
-                .selected_models
-                .iter()
-                .any(|selected| selected == &model.id)
-        }) {
+        for model in provider
+            .cached_models
+            .iter()
+            .filter(|model| provider.selects_model(&model.id))
+        {
             let target = catalog_model_slug(&model.id, &provider.id);
             if !picker_models.insert(target.clone()) {
                 continue;

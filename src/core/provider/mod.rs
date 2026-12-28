@@ -36,10 +36,13 @@ mod opencode_go;
 mod pricing;
 pub(crate) use model_alias::{flat_model_id, unflatten_model_id};
 pub use model_order::{ModelOrder, compare_model_ids};
-pub(crate) use pricing::{LivePrices, ModelPrices};
+pub use pricing::ModelPrices;
+pub(crate) use pricing::{LivePrices, ModelPrice};
 mod models_dev;
 mod quota;
 mod registry;
+pub(crate) mod remote;
+pub use remote::{DirectoryModel, ModelOrigin};
 mod resolver;
 mod spec;
 mod types;
@@ -68,10 +71,10 @@ pub use types::{
     AwsSigV4AuthConfig, BaiduAuthBridge, CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS,
     CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS, CACHE_WARMUP_MIN_INTERVAL_SECONDS, CONFIG_VERSION,
     CacheWarmupPolicy, MANUAL_MODEL_CONTEXT_WINDOW, MIN_MODEL_REFRESH_INTERVAL_SECONDS,
-    ModelRefreshPolicy, ModelSelectionMode, ProviderAuthConfig, ProviderAuthHeader,
-    ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol, ProviderQuotaParser,
-    ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy, QuotaWarmupPolicy,
-    is_native_plugin_provider,
+    ModelRefreshPolicy, ModelSelectionMode, PROVIDER_MODEL_REFRESH_INTERVAL, ProviderAuthConfig,
+    ProviderAuthHeader, ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol,
+    ProviderQuotaParser, ProviderReadiness, ProviderReadinessStatus, ProviderRequestPolicy,
+    QuotaWarmupPolicy, is_native_plugin_provider,
 };
 
 pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;

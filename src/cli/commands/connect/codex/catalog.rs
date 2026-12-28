@@ -28,7 +28,7 @@ use codex_mixin::catalog::official::{
 pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::Result<()> {
     let config_path = resolve_codex_config_path(None)?;
     let Some((oauth_proxy, catalog_path)) = managed_catalog_settings(&config_path)? else {
-        println!("Codex model catalog is not managed by codex-mixin");
+        crate::cli::progress_step("Codex model catalog is not managed by codex-mixin");
         return Ok(());
     };
     let gateway_config = GatewayConfig::from_stored_config()?;
@@ -87,17 +87,23 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         auto_review_slug.as_deref(),
         oauth_proxy.then_some(&stored_config.official_model_contexts),
     )? {
-        println!("Codex model catalog refreshed: {}", catalog_path.display());
+        crate::cli::progress_step(&format!(
+            "Codex model catalog refreshed: {}",
+            catalog_path.display()
+        ));
     } else {
-        println!(
+        crate::cli::progress_step(&format!(
             "Codex model catalog already current: {}",
             catalog_path.display()
-        );
+        ));
     }
     if let Some(summary) = managed_catalog_summary(&config_path)? {
-        println!("catalog mode: {}", summary.mode);
-        println!("catalog models: {}", summary.model_count);
-        println!("catalog managed models: {}", summary.managed_model_count);
+        crate::cli::progress_step(&format!("catalog mode: {}", summary.mode));
+        crate::cli::progress_step(&format!("catalog models: {}", summary.model_count));
+        crate::cli::progress_step(&format!(
+            "catalog managed models: {}",
+            summary.managed_model_count
+        ));
     }
     Ok(())
 }

@@ -92,7 +92,9 @@ impl ProviderAdapter for DefaultProviderAdapter {}
 static DEFAULT_ADAPTER: DefaultProviderAdapter = DefaultProviderAdapter;
 
 pub(crate) fn adapter_for(def: &ProviderDefinition) -> &'static dyn ProviderAdapter {
-    if def.model_source == ProviderModelSource::BaiduOneApi
+    if def.is_remote_mixin() {
+        &super::remote::ADAPTER
+    } else if def.model_source == ProviderModelSource::BaiduOneApi
         || def.preset_id.as_deref() == Some("baidu-oneapi")
         || def.id == "baidu-oneapi"
     {

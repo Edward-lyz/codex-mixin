@@ -16,7 +16,7 @@ use crate::cli::{
 
 pub(in crate::cli) use codex_mixin::platform::installation::install_cli_command;
 
-fn read_secret(prompt: &str) -> anyhow::Result<String> {
+pub(in crate::cli) fn read_secret(prompt: &str) -> anyhow::Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let value = read_secret_line_no_echo()?;
@@ -195,6 +195,12 @@ pub(in crate::cli) async fn run(
         && key.as_deref().is_none_or(|key| key.trim().is_empty());
     let key = if oauth {
         String::new()
+    } else if provider_preset == ProviderPreset::RemoteMixin {
+        match key {
+            Some(link) => link,
+            None if io::stdin().is_terminal() => read_secret("Mixin pairing link: ")?,
+            None => anyhow::bail!("provide the Mixin pairing link with --key @env:NAME"),
+        }
     } else {
         match key.or_else(|| std::env::var("CODEX_MIXIN_API_KEY").ok()) {
             Some(key) if !key.trim().is_empty() => key,
@@ -239,7 +245,9 @@ pub(in crate::cli) async fn run(
         )
         .await?;
         codex_mixin::application::provider::DEFAULT_ACCOUNT_PROVIDER_ID.to_owned()
-    } else if let Some(existing_provider) = existing_provider {
+    } else if let Some(existing_provider) =
+        existing_provider.filter(|_| provider_preset != ProviderPreset::RemoteMixin)
+    {
         anyhow::ensure!(
             existing_provider.preset_id.as_deref() == Some(preset),
             "provider {preset} already exists with another preset; choose another provider ID"
@@ -279,7 +287,7 @@ pub(in crate::cli) async fn run(
             device_code: false,
             reauthorize: false,
             auxiliary_model_upstream: None,
-            id: Some(preset.to_owned()),
+            id: (provider_preset != ProviderPreset::RemoteMixin).then(|| preset.to_owned()),
             key: Some(key),
             aws_access_key_id: None,
             aws_secret_access_key: None,

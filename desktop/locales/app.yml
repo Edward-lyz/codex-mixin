@@ -755,6 +755,45 @@ connection.protocol_auto:
 connection.api_path:
   en: "API path"
   zh-CN: "API 路径"
+models.price:
+  en: "$%{input} input · $%{output} output per 1M tokens"
+  zh-CN: "每百万 Token 输入 $%{input} · 输出 $%{output}"
+models.price_cache:
+  en: "Cache read $%{read} · write $%{write}"
+  zh-CN: "缓存读取 $%{read} · 写入 $%{write}"
+models.price_tier:
+  en: "Above %{above} tokens · $%{input} input · $%{output} output"
+  zh-CN: "超过 %{above} Token · 输入 $%{input} · 输出 $%{output}"
+models.route_price:
+  en: "Priced by the model that serves the request"
+  zh-CN: "按实际路由模型计价"
+usage.this_computer:
+  en: "This computer"
+  zh-CN: "本机用量"
+usage.cloud:
+  en: "Gateway total · %{name}"
+  zh-CN: "云端总量 · %{name}"
+usage.cloud_detail:
+  en: "All devices, grouped by the provider and model that served the request"
+  zh-CN: "所有设备的用量，按实际处理请求的服务商和模型统计"
+usage.local_detail:
+  en: "Requests from this computer, including calls to remote gateways"
+  zh-CN: "本机发起的请求，包含通过远程网关的调用"
+usage.unpriced:
+  en: "%{count} replies have no price and are excluded from cost estimates."
+  zh-CN: "%{count} 次回复没有标价，未计入预估费用。"
+usage.quota_time:
+  en: "Gateway update · %{time}"
+  zh-CN: "网关更新于 %{time}"
+connection.remote_link:
+  en: "Pairing link"
+  zh-CN: "Mixin 配对短链"
+connection.remote_hint:
+  en: "Paste a one-time link from your gateway. Leave the name blank to use its host. Models and quotas sync automatically."
+  zh-CN: "粘贴网关生成的一次性短链，名称留空时使用主机名。连接后自动同步模型和额度。"
+connection.remote_address:
+  en: "Remote gateway"
+  zh-CN: "远程网关"
 connection.key_optional:
   en: "API Key (optional, local OAuth when empty)"
   zh-CN: "API Key（可选，留空使用本地 OAuth）"

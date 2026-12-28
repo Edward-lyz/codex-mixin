@@ -33,8 +33,13 @@ impl GatewayExecutor {
         let lineage = Lineage::read(headers, body);
         // A shared session label supplied by two different clients must not
         // merge their conversations in a provider's keep-alive cache.
+        let device_scope = headers
+            .get(crate::gateway_access::DEVICE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .unwrap_or(Uuid::NAMESPACE_URL);
         let namespace = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
+            &device_scope,
             format!("mixin-plugin\0{}\0{}", key.map_or("", |(id, _)| id), client).as_bytes(),
         );
         let project = |name: &str| Uuid::new_v5(&namespace, name.as_bytes()).to_string();

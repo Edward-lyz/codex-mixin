@@ -17,13 +17,15 @@ pub mod build;
 pub mod discovery;
 pub mod login;
 pub mod models;
+pub mod quota;
+pub mod remote;
 pub mod skill;
 
 /// Read the saved gateway model catalog, using the same IDs, selection and
 /// capability projection as `/v1/models` without starting the gateway. This
 /// operation does not write the configuration, probe providers, or open the
 /// request executor or context archive.
-pub async fn gateway_models() -> anyhow::Result<Vec<crate::anthropic::ModelInfo>> {
+pub async fn gateway_models() -> anyhow::Result<Vec<crate::provider::DirectoryModel>> {
     let snapshot = crate::config::load_stored_config_read_only()?;
     let mut config = crate::config::GatewayConfig::from_config_snapshot(snapshot)?;
     let capabilities = crate::catalog::CatalogService::load_capabilities(&mut config)?;
@@ -32,7 +34,9 @@ pub async fn gateway_models() -> anyhow::Result<Vec<crate::anthropic::ModelInfo>
     })?;
     let catalog =
         crate::catalog::CatalogService::new(std::sync::Arc::new(config), providers, capabilities);
-    Ok(catalog.fetch_models().await?)
+    Ok(catalog
+        .directory(std::sync::Arc::new(crate::provider::LivePrices::load()))
+        .await?)
 }
 
 pub fn required(label: &str, value: String) -> anyhow::Result<String> {

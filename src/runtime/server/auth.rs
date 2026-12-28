@@ -17,6 +17,7 @@ pub(super) async fn mark_loopback_peer(
     let headers = request.headers_mut();
     headers.remove(LOOPBACK_PEER_HEADER);
     headers.remove(PUBLIC_PEER_HEADER);
+    headers.remove(super::remote::DEVICE_HEADER);
     if peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
         headers.insert(
             LOOPBACK_PEER_HEADER,
@@ -36,6 +37,9 @@ pub(super) async fn check_gateway_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), GatewayError> {
+    if headers.contains_key(super::remote::DEVICE_HEADER) {
+        return Ok(());
+    }
     // Public peers always need a key; client-auth builds also check local ones.
     let public_peer = headers.contains_key(PUBLIC_PEER_HEADER);
     if !cfg!(feature = "client-auth") && !public_peer {

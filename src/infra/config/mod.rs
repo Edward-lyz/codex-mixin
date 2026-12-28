@@ -31,6 +31,7 @@ pub use fusion::{
     FusionWorkflowPattern, LEGACY_FUSION_MODEL_PREFIX, OFFICIAL_MODEL_PREFIX,
     VALID_FUSION_REASONING_EFFORTS, validate_fusion_model_references, validate_fusion_profiles,
 };
+pub(crate) mod devices;
 mod migration;
 mod storage;
 #[allow(unused_imports)] // Consumed by the provider control plane.
