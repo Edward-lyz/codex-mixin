@@ -60,6 +60,8 @@ ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "http2", "rustls-tls", "stream", "gzip", "brotli", "deflate", "zstd"] }
 regex = "1.12"
 hickory-proto = { version = "0.26", default-features = false }
+hyper = { version = "1", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23.41", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
@@ -74,7 +76,7 @@ tempfile = "3.23"
 thiserror = "2.0"
 zstd = "0.13"
 tokio = { version = "1.48", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite-proxy = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", features = ["proxy", "rustls-tls-webpki-roots"] }
 toml_edit = "0.22"
 tower = { version = "0.5", features = ["util"] }
@@ -82,7 +84,7 @@ tower-http = { version = "0.7", features = ["decompression-full", "compression-f
 url = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.18", features = ["v4", "v5"] }
+uuid = { version = "1.18", features = ["v4", "v5", "serde"] }
 wait-timeout = "0.2"
 walkdir = "2.5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

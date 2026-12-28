@@ -52,6 +52,7 @@ pub(super) fn describe(json_output: bool) -> anyhow::Result<()> {
             "context_management": true,
             "context_compact_export": true,
             "cors_configuration": true,
+            "remote_sharing": true,
             "claude_desktop_routing": true,
             "official_ech_proxy": true,
             "cache_warmup": true,
@@ -125,6 +126,7 @@ fn provider_catalog() -> Value {
             let spec = preset.spec();
             json!({
                 "id": spec.id,
+                "existing_only": *preset == ProviderPreset::ChatGptApi,
                 "default_id": preset.default_id(),
                 "allow_multiple": true,
                 "browser_oauth": preset.supports_oauth_login(),

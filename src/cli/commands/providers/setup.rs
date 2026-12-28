@@ -107,7 +107,11 @@ fn choose_setup_preset(preset: Option<CliProviderPreset>) -> anyhow::Result<CliP
         );
     }
     println!("Choose a provider preset:");
-    for (index, preset) in ProviderPreset::ALL.iter().enumerate() {
+    let presets: Vec<_> = ProviderPreset::ALL
+        .into_iter()
+        .filter(|p| *p != ProviderPreset::ChatGptApi)
+        .collect();
+    for (index, preset) in presets.iter().enumerate() {
         println!(
             "  {}. {} - {}",
             index + 1,
@@ -115,7 +119,7 @@ fn choose_setup_preset(preset: Option<CliProviderPreset>) -> anyhow::Result<CliP
             preset.description()
         );
     }
-    print!("Choose [1-{}]: ", ProviderPreset::ALL.len());
+    print!("Choose [1-{}]: ", presets.len());
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
@@ -123,7 +127,7 @@ fn choose_setup_preset(preset: Option<CliProviderPreset>) -> anyhow::Result<CliP
         .trim()
         .parse::<usize>()
         .map_err(|_| anyhow::anyhow!("invalid preset choice; enter a number"))?;
-    ProviderPreset::ALL
+    presets
         .get(index.saturating_sub(1))
         .copied()
         .filter(|_| index >= 1)
@@ -131,7 +135,7 @@ fn choose_setup_preset(preset: Option<CliProviderPreset>) -> anyhow::Result<CliP
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "invalid preset choice; choose a number between 1 and {}",
-                ProviderPreset::ALL.len()
+                presets.len()
             )
         })
 }

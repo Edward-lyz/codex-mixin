@@ -3,11 +3,97 @@ use serde_json::{Value, json};
 
 use crate::config::devices;
 pub use crate::config::devices::{keys, list, revoke, revoke_key};
+use crate::config::sharing::{Sharing, lan_ips};
 use crate::gateway_access::{AccessLimits, BudgetSource};
 use crate::provider::{ModelSelectionMode, ProviderPreset, remote};
 
 /// Bound terminal and shell input while allowing reverse-proxy path prefixes.
 pub const MAX_LINK_BYTES: usize = 4096;
+
+pub fn sharing_status(gateway_urls: &[String]) -> anyhow::Result<Value> {
+    let sharing = Sharing::read()?;
+    let direct: Vec<_> = gateway_urls
+        .iter()
+        .filter(|s| {
+            remote::public_root(s).is_ok_and(|root| match root.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_private(),
+                Some(url::Host::Ipv6(ip)) => ip.is_unique_local(),
+                _ => false,
+            })
+        })
+        .collect();
+    let default_relay = std::env::var("CODEX_MIXIN_RELAY_URL")
+        .ok()
+        .or_else(|| option_env!("CODEX_MIXIN_RELAY_URL").map(str::to_owned));
+    Ok(json!({
+        "lan_ips":lan_ips(),
+        "direct": direct,
+        "relay":default_relay.filter(|s|remote::public_root(s).is_ok_and(|url| url.scheme()=="https" && url.path()=="/")),
+        "target":sharing.as_ref().map(|s|&s.target),
+        "connected":sharing.as_ref().is_some_and(Sharing::ready),
+    }))
+}
+
+pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
+    let target = via.trim().trim_end_matches('/');
+    let (sharing, created) = Sharing::enable(target)?;
+    // Only issue a ticket once the public route actually reaches the pairing API.
+    let result = async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let ready = async {
+            loop {
+                let current = Sharing::read()?
+                    .filter(|s| s.secret == sharing.secret)
+                    .context("sharing stopped")?;
+                let address = current.address();
+                if current.ready()
+                    && client
+                        .get(format!("{address}/mixin/v1/models"))
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
+                {
+                    return Ok::<_, anyhow::Error>(address);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        let address = tokio::time::timeout(std::time::Duration::from_secs(12), ready)
+            .await
+            .context("sharing unavailable: start the gateway and check the relay address")??;
+        issue_link(
+            &address,
+            name,
+            limits,
+            Some(crate::config::sharing::route_id(sharing.secret)),
+        )
+        .await
+    }
+    .await;
+    if result.is_err() && created {
+        Sharing::disable(Some(&sharing))?;
+    }
+    result
+}
+
+pub async fn unshare() -> anyhow::Result<()> {
+    let old = Sharing::read()?;
+    Sharing::disable(old.as_ref())?;
+    if let Some(old) = old {
+        devices::revoke_share(&crate::config::sharing::route_id(old.secret))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while old.ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("sharing is still shutting down")?;
+    }
+    Ok(())
+}
 
 /// Conditional background discovery, also used by a foreground Mixin
 /// without a desktop shell. A 304 must not rewrite the saved configuration.
@@ -150,6 +236,15 @@ pub async fn usage_series(
 /// Resolve provider shares once when signing. A pinned vendor window may
 /// renew only from a fresh vendor measurement, never by resetting on error.
 pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Result<Value> {
+    issue_grant(name, limits, direct, None).await
+}
+
+async fn issue_grant(
+    name: &str,
+    limits: AccessLimits,
+    direct: bool,
+    share: Option<String>,
+) -> anyhow::Result<Value> {
     if let Some(limit) = limits.max_concurrent {
         ensure!(
             limit > 0 && (limit as usize) <= tokio::sync::Semaphore::MAX_PERMITS,
@@ -227,7 +322,8 @@ pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Re
         }
     }
     let name = name.to_owned();
-    tokio::task::spawn_blocking(move || devices::issue(&name, limits, meters, direct)).await?
+    tokio::task::spawn_blocking(move || devices::issue(&name, limits, meters, direct, share))
+        .await?
 }
 
 fn validate_route_members(selected: &std::collections::BTreeSet<String>) -> anyhow::Result<()> {
@@ -269,6 +365,15 @@ fn validate_route_members(selected: &std::collections::BTreeSet<String>) -> anyh
 }
 
 pub async fn invite(url: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
+    issue_link(url, name, limits, None).await
+}
+
+async fn issue_link(
+    url: &str,
+    name: &str,
+    limits: AccessLimits,
+    share: Option<String>,
+) -> anyhow::Result<Value> {
     let root = remote::public_root(url.trim())?;
     let scheme = if root.scheme() == "http" {
         "mixin+http"
@@ -281,7 +386,7 @@ pub async fn invite(url: &str, name: &str, limits: AccessLimits) -> anyhow::Resu
         prefix.len() + remote::TICKET_LENGTH <= MAX_LINK_BYTES,
         "Mixin invitation is too long"
     );
-    let mut result = issue(name, limits, false).await?;
+    let mut result = issue_grant(name, limits, false, share).await?;
     let ticket = result
         .as_object_mut()
         .and_then(|obj| obj.remove("ticket"))

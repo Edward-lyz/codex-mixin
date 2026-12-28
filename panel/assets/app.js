@@ -2907,7 +2907,7 @@ function connectionChanges(provider, values) {
 
 function openAddProvider() {
   const catalog = providerCatalog();
-  const preset = selectControl("preset", catalog.presets.map((entry) => [entry.id, entry.display_name]), catalog.default_preset);
+  const preset = selectControl("preset", catalog.presets.filter(entry => !entry.existing_only).map((entry) => [entry.id, entry.display_name]), catalog.default_preset);
   const deviceCodeSwitch = h("input", { class: "switch", type: "checkbox", role: "switch", name: "device_code", "aria-label": t("使用 Device Code 登录") });
   const rows = {
     display: formRow(t("服务商名称"), inlineInput("display_name", "", { pattern: ".*\\S.*" })),

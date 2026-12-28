@@ -21,6 +21,9 @@ const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize, Deserialize)]
 struct Grant {
+    // Extra listeners and relays must never accept credentials from another share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share: Option<String>,
     id: String,
     name: String,
     issued_at: i64,
@@ -335,6 +338,7 @@ pub(crate) fn issue(
     limits: AccessLimits,
     meters: Vec<Meter>,
     direct: bool,
+    share: Option<String>,
 ) -> anyhow::Result<Value> {
     let name = name.trim();
     ensure!(
@@ -358,6 +362,7 @@ pub(crate) fn issue(
     update(|grants, now| {
         let expires_at = now + INVITE_TTL.as_secs() as i64;
         let mut grant = Grant {
+            share,
             id: id.clone(),
             name: name.to_owned(),
             issued_at: now,
@@ -397,20 +402,18 @@ fn scoped_key() -> anyhow::Result<String> {
     ))
 }
 
-pub(crate) fn pair(ticket: &str) -> anyhow::Result<Option<(String, String)>> {
+pub(crate) fn pair(ticket: &str, share: Option<&str>) -> anyhow::Result<Option<(String, String)>> {
     let hash = digest::digest(&digest::SHA256, ticket.as_bytes());
     // Invalid public traffic must not acquire the config lock or create files.
-    if !load()?
-        .iter()
-        .any(|grant| grant.paired_at.is_none() && grant.matches(&hash))
-    {
+    if !load()?.iter().any(|grant| {
+        grant.share.as_deref() == share && grant.paired_at.is_none() && grant.matches(&hash)
+    }) {
         return Ok(None);
     }
     update(|grants, now| {
-        let Some(grant) = grants
-            .iter_mut()
-            .find(|grant| grant.paired_at.is_none() && grant.matches(&hash))
-        else {
+        let Some(grant) = grants.iter_mut().find(|grant| {
+            grant.share.as_deref() == share && grant.paired_at.is_none() && grant.matches(&hash)
+        }) else {
             return Ok(None);
         };
         let key = if grant.limits.unrestricted() {
@@ -424,11 +427,13 @@ pub(crate) fn pair(ticket: &str) -> anyhow::Result<Option<(String, String)>> {
     })
 }
 
-pub(crate) fn authenticate(key: &str) -> anyhow::Result<Option<Access>> {
+pub(crate) fn authenticate(key: &str, share: Option<&str>) -> anyhow::Result<Option<Access>> {
     let hash = digest::digest(&digest::SHA256, key.as_bytes());
     current_grants()?
         .into_iter()
-        .find(|grant| grant.paired_at.is_some() && grant.matches(&hash))
+        .find(|grant| {
+            grant.share.as_deref() == share && grant.paired_at.is_some() && grant.matches(&hash)
+        })
         .map(|mut grant| {
             grant.renew(Utc::now().timestamp(), &[])?;
             Ok(grant.access())
@@ -685,6 +690,21 @@ pub fn keys() -> anyhow::Result<Vec<Value>> {
 
 pub fn revoke(id: &str) -> anyhow::Result<()> {
     remove(id, false)
+}
+
+pub(crate) fn revoke_share(share: &str) -> anyhow::Result<()> {
+    let removed = update(|grants, _| {
+        Ok(grants
+            .extract_if(.., |g| g.share.as_deref() == Some(share))
+            .flat_map(|g| g.pending)
+            .collect::<Vec<_>>())
+    })?;
+    for pending in removed {
+        if let Err(error) = std::fs::remove_file(receipt_path(&pending.receipt)?) {
+            tracing::warn!(%error,"remove retired share receipt");
+        }
+    }
+    Ok(())
 }
 
 pub fn revoke_key(id: &str) -> anyhow::Result<()> {

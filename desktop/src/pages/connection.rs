@@ -609,40 +609,43 @@ impl ConnectionView {
     fn render_preset_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let presets = catalog(cx).presets;
-        let rows = presets.into_iter().map(|preset| {
-            let selected = preset.id == self.preset;
-            let id = preset.id.clone();
-            h_flex()
-                .id(SharedString::from(format!("preset-{}", preset.id)))
-                .gap_2()
-                .h_11()
-                .px_2()
-                .flex_none()
-                .rounded(cx.theme().radius)
-                .cursor_pointer()
-                .when(selected, |row| row.bg(colors.list_active))
-                .when(!selected, |row| {
-                    row.hover(|style| style.bg(colors.list_hover))
-                })
-                .on_click(cx.listener(move |view, _, _, cx| view.set_preset(id.clone(), cx)))
-                .child(provider_logo(&preset.icon, false, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .child(preset.display_name),
-                )
-                .when(selected, |row| {
-                    row.child(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(colors.primary),
+        let rows = presets
+            .into_iter()
+            .filter(|p| !p.existing_only)
+            .map(|preset| {
+                let selected = preset.id == self.preset;
+                let id = preset.id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("preset-{}", preset.id)))
+                    .gap_2()
+                    .h_11()
+                    .px_2()
+                    .flex_none()
+                    .rounded(cx.theme().radius)
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(colors.list_active))
+                    .when(!selected, |row| {
+                        row.hover(|style| style.bg(colors.list_hover))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_preset(id.clone(), cx)))
+                    .child(provider_logo(&preset.icon, false, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .child(preset.display_name),
                     )
-                })
-        });
+                    .when(selected, |row| {
+                        row.child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(colors.primary),
+                        )
+                    })
+            });
         v_flex()
             .w(px(232.0))
             .h_full()
@@ -1406,6 +1409,7 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
                 .provider_catalog
                 .presets
                 .iter()
+                .filter(|p| !p.existing_only)
                 .position(|p| p.id == view.preset)
         {
             view.preset_scroll.scroll_to_item(index);

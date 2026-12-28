@@ -467,7 +467,7 @@ impl Render for ProvidersPage {
             let custom = presets.iter().find(|preset| preset.custom_endpoint);
             let shortcuts = presets
                 .iter()
-                .filter(|preset| !preset.custom_endpoint)
+                .filter(|preset| !preset.custom_endpoint && !preset.existing_only)
                 .map(|preset| {
                     let id = preset.id.clone();
                     div()

@@ -57,15 +57,20 @@ pub(super) fn routes(read: QuotaReader, state: &AppState) -> Router<AppState> {
     Router::new().nest(crate::provider::remote::MOUNT, devices)
 }
 
-async fn pair(headers: HeaderMap) -> Result<impl IntoResponse, GatewayError> {
+async fn pair(
+    headers: HeaderMap,
+    share: Option<Extension<super::relay::ShareRoute>>,
+) -> Result<impl IntoResponse, GatewayError> {
     let ticket = bearer_token(&headers)
         .filter(|ticket| ticket.len() == crate::provider::remote::TICKET_LENGTH)
         .ok_or(GatewayError::Unauthorized)?
         .to_owned();
-    let (id, key) = tokio::task::spawn_blocking(move || devices::pair(&ticket))
-        .await
-        .map_err(anyhow::Error::from)??
-        .ok_or(GatewayError::Unauthorized)?;
+    let (id, key) = tokio::task::spawn_blocking(move || {
+        devices::pair(&ticket, share.as_ref().map(|s| s.0.0.as_str()))
+    })
+    .await
+    .map_err(anyhow::Error::from)??
+    .ok_or(GatewayError::Unauthorized)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({"version": 1, "device_id": id, "key": key})),
@@ -109,10 +114,16 @@ pub(super) async fn authorize(
         })
         .ok_or(GatewayError::Unauthorized)?
         .to_owned();
-    let mut access = tokio::task::spawn_blocking(move || devices::authenticate(&key))
-        .await
-        .map_err(anyhow::Error::from)??
-        .ok_or(GatewayError::Unauthorized)?;
+    let share = request
+        .extensions()
+        .get::<super::relay::ShareRoute>()
+        .cloned();
+    let mut access = tokio::task::spawn_blocking(move || {
+        devices::authenticate(&key, share.as_ref().map(|s| s.0.as_str()))
+    })
+    .await
+    .map_err(anyhow::Error::from)??
+    .ok_or(GatewayError::Unauthorized)?;
     let permit = if request.method() == axum::http::Method::POST
         && let Some(max) = access.limits.max_concurrent
     {

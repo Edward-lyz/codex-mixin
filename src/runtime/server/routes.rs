@@ -371,6 +371,11 @@ pub async fn serve_with_remote(
         tasks: Some(ServerTasks::start(&state, None)),
         state,
     };
+    // The sharing task follows the live route snapshot, including provider reloads.
+    let mut sharing = tokio::task::JoinSet::new();
+    if !matches!(remote, RemoteApi::Disabled) {
+        sharing.spawn(super::relay::watch(active.clone()));
+    }
     // Dispatch per request, not per connection: keep-alives also see new policy.
     let app = Router::new().fallback_service(tower::service_fn(move |request| {
         active.borrow().clone().oneshot(request)

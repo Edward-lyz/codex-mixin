@@ -53,12 +53,6 @@ console.window_title:
 console.brand:
   en: "Codex Mixin"
   zh-CN: "Codex Mixin"
-console.workspace:
-  en: "Workspace"
-  zh-CN: "工作区"
-console.manage:
-  en: "Management"
-  zh-CN: "管理"
 console.page.providers:
   en: "Providers"
   zh-CN: "服务商"
@@ -1772,6 +1766,102 @@ settings.export_detail:
 settings.export_label:
   en: "Export backup"
   zh-CN: "导出配置"
+share.title:
+  en: "Share models · Remote Mixin"
+  zh-CN: "共享模型 · Remote Mixin"
+connection.chatgpt_oauth:
+  en: "ChatGPT OAuth sign-in"
+  zh-CN: "ChatGPT OAuth 登录"
+share.method:
+  en: "Share via"
+  zh-CN: "分享方式"
+share.community:
+  en: "Community relay"
+  zh-CN: "公益中转"
+share.custom:
+  en: "Custom relay"
+  zh-CN: "自建中转"
+share.lan:
+  en: "LAN · %{ip}"
+  zh-CN: "局域网 · %{ip}"
+share.local:
+  en: "Local relay preview"
+  zh-CN: "本机中转体验"
+share.local_detail:
+  en: "Run the relay on this machine. Only clients on this computer can redeem the link."
+  zh-CN: "在本机模拟一次完整中转。短链只能在这台电脑使用。"
+share.lan_detail:
+  en: "For trusted networks only. HTTP sends keys and conversations in plain text."
+  zh-CN: "同一可信网络内直接连接。HTTP 会明文传输密钥和对话。"
+share.relay_detail:
+  en: "No public IP needed. Use a trusted relay because it can read device keys and conversations."
+  zh-CN: "无需公网 IP。中转服务可读取设备密钥与对话，请只使用可信节点。"
+share.root:
+  en: "Relay URL"
+  zh-CN: "中转地址"
+share.models:
+  en: "Models"
+  zh-CN: "可用模型"
+share.all:
+  en: "All published models"
+  zh-CN: "所有已发布模型"
+share.limits:
+  en: "One concurrent request per device. Usage counts against your quota."
+  zh-CN: "每台设备同时可发起 1 个请求，调用消耗你的额度。"
+share.summary:
+  en: "One use within 10 minutes. One concurrent request per device, billed to your account."
+  zh-CN: "短链 10 分钟内有效，限用一次。每台设备并发 1 个请求，消耗你的额度。"
+share.recipient:
+  en: "Device name"
+  zh-CN: "设备名称"
+share.recipient_hint:
+  en: "Work laptop"
+  zh-CN: "例如：工作电脑"
+share.device:
+  en: "Shared device"
+  zh-CN: "共享设备"
+share.generate:
+  en: "Create and copy link"
+  zh-CN: "生成并复制短链"
+share.hint:
+  en: "One use per link, valid for 10 minutes."
+  zh-CN: "10 分钟内有效，每条短链只能配对一次。"
+share.start:
+  en: "Start the local gateway above first."
+  zh-CN: "请先启动上方的本地网关。"
+share.refresh:
+  en: "Refresh sharing"
+  zh-CN: "刷新分享状态"
+share.online:
+  en: "Connected"
+  zh-CN: "已连接"
+share.waiting:
+  en: "Connecting"
+  zh-CN: "连接中"
+share.pending:
+  en: "Pending"
+  zh-CN: "待配对"
+share.paired:
+  en: "Paired"
+  zh-CN: "已配对"
+share.copied:
+  en: "Link copied. Waiting for pairing."
+  zh-CN: "短链已复制，等待对方配对"
+share.copy:
+  en: "Copy again"
+  zh-CN: "重新复制"
+share.revoke:
+  en: "Revoke"
+  zh-CN: "撤销授权"
+share.stop:
+  en: "Stop sharing"
+  zh-CN: "停止分享"
+share.stop_detail:
+  en: "Revoke invitations and devices on this connection. Other connections stay active."
+  zh-CN: "撤销本次分享的所有短链和设备授权，不影响其他连接。"
+share.invalid:
+  en: "Could not read the invitation. Revoke it and try again."
+  zh-CN: "未能读取配对短链，请撤销后重试。"
 settings.gateway:
   en: "Gateway"
   zh-CN: "本地网关"

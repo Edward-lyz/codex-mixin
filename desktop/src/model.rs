@@ -7,6 +7,41 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+#[derive(Clone, Default, Deserialize)]
+pub struct ShareSnapshot {
+    pub devices: Vec<ShareDevice>,
+    pub sharing: ShareState,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct ShareState {
+    pub direct: Vec<String>,
+    pub lan_ips: Vec<String>,
+    pub relay: Option<String>,
+    pub target: Option<String>,
+    pub connected: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ShareDevice {
+    pub id: String,
+    pub name: String,
+    pub paired_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct ShareModel {
+    pub id: String,
+    pub owned_by: Option<String>,
+    pub origin: Option<ModelOrigin>,
+}
+
+#[derive(Deserialize)]
+pub struct Invitation {
+    pub link: String,
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Autostart {
     pub enabled: bool,
@@ -302,6 +337,8 @@ pub struct ProviderCatalog {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ProviderPreset {
+    #[serde(default)]
+    pub existing_only: bool,
     pub id: String,
     pub display_name: String,
     pub description: String,

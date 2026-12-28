@@ -574,6 +574,27 @@ impl AccessOptions {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum RemoteCommand {
+    /// Run a trusted reverse relay on loopback behind an HTTPS proxy.
+    Relay {
+        #[arg(long)]
+        bind: SocketAddr,
+    },
+    /// Publish the running gateway and issue one invitation. Use local, lan:IP or an HTTPS relay root.
+    Share {
+        #[arg(long)]
+        via: String,
+        #[arg(long)]
+        name: String,
+        #[command(flatten)]
+        access: AccessOptions,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close the additional share listener or relay without stopping the local gateway.
+    Unshare {
+        #[arg(long)]
+        json: bool,
+    },
     /// Issue a one-time pairing link for this gateway.
     Invite {
         /// Gateway root URL. Use HTTPS or, on a trusted network, HTTP with a loopback or private IP.

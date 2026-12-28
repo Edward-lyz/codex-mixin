@@ -457,7 +457,17 @@ impl Store {
         }
         let cli = self.cli.clone();
         cx.spawn(async move |this, cx| {
-            let result = cli_thread(move || cli.query::<Interface>(&["interface", "--json"])).await;
+            let mut result =
+                cli_thread(move || cli.query::<Interface>(&["interface", "--json"])).await;
+            if let Ok(interface) = &mut result
+                && let Some(account) = interface
+                    .provider_catalog
+                    .presets
+                    .iter_mut()
+                    .find(|p| p.id == "openai")
+            {
+                account.display_name = rust_i18n::t!("connection.chatgpt_oauth").to_string();
+            }
             this.update(cx, |store, cx| {
                 if let Ok(interface) = &result {
                     crate::favicon::set_state_dir(&interface.paths.state);

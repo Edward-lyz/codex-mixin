@@ -4,8 +4,49 @@ use std::io::IsTerminal;
 
 use crate::cli::args::RemoteCommand;
 
+fn print_invitation(invite: &serde_json::Value, json: bool) {
+    if json {
+        println!("{invite}");
+    } else {
+        println!("{}", invite["link"].as_str().unwrap_or_default());
+    }
+}
+
+fn read_link(link: Option<String>, json: bool) -> anyhow::Result<String> {
+    if let Some(value) = link {
+        return Ok(value);
+    }
+    if std::io::stdin().is_terminal() {
+        anyhow::ensure!(!json, "pass the link through stdin or --link @env:NAME");
+        return super::providers::setup::read_secret("Mixin pairing link: ");
+    }
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    // Allow CRLF after the longest link and detect truncation.
+    let limit = (remote::MAX_LINK_BYTES + b"\r\n".len() + 1) as u64;
+    std::io::stdin().lock().take(limit).read_line(&mut line)?;
+    anyhow::ensure!((line.len() as u64) < limit, "Mixin invitation is too long");
+    Ok(line)
+}
+
 pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
     match command {
+        RemoteCommand::Relay { bind } => codex_mixin::server::relay::serve(bind).await?,
+        RemoteCommand::Share {
+            via,
+            name,
+            access,
+            json,
+        } => {
+            let invite = remote::share(&via, &name, access.parse_limits()?).await?;
+            print_invitation(&invite, json);
+        }
+        RemoteCommand::Unshare { json } => {
+            remote::unshare().await?;
+            if json {
+                println!("{}", json!({"sharing":false}));
+            }
+        }
         RemoteCommand::Invite {
             url,
             name,
@@ -13,11 +54,7 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
             json,
         } => {
             let invite = remote::invite(&url, &name, access.parse_limits()?).await?;
-            if json {
-                println!("{invite}");
-            } else {
-                println!("{}", invite["link"].as_str().unwrap_or_default());
-            }
+            print_invitation(&invite, json);
         }
         RemoteCommand::Join {
             link,
@@ -25,24 +62,7 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
             display_name,
             json,
         } => {
-            let link = match link {
-                Some(value) => value,
-                None if std::io::stdin().is_terminal() && !json => {
-                    super::providers::setup::read_secret("Mixin pairing link: ")?
-                }
-                None if std::io::stdin().is_terminal() => {
-                    anyhow::bail!("pass the link through stdin or --link @env:NAME")
-                }
-                None => {
-                    use std::io::{BufRead, Read};
-                    let mut line = String::new();
-                    // Allow CRLF after the longest link and detect truncation.
-                    let limit = (remote::MAX_LINK_BYTES + b"\r\n".len() + 1) as u64;
-                    std::io::stdin().lock().take(limit).read_line(&mut line)?;
-                    anyhow::ensure!((line.len() as u64) < limit, "Mixin invitation is too long");
-                    line
-                }
-            };
+            let link = read_link(link, json)?;
             let (id, count) = super::providers::join_remote(&link, id, display_name).await?;
             if json {
                 println!("{}", json!({"provider_id": id, "model_count": count}));
@@ -142,7 +162,7 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
             if json {
                 println!(
                     "{}",
-                    json!({"devices": devices, "gateway_urls": gateway_urls})
+                    json!({"devices": devices, "gateway_urls": gateway_urls, "sharing":remote::sharing_status(&gateway_urls)?})
                 );
             } else {
                 for device in devices {

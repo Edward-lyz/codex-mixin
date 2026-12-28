@@ -41,6 +41,7 @@ mod messages_count;
 mod messages_http;
 mod plugin_mcp;
 mod realtime;
+pub mod relay;
 mod remote;
 mod request_body;
 mod responses_http;

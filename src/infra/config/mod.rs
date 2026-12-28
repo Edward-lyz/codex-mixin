@@ -12,6 +12,7 @@ mod context;
 mod cors;
 mod failover;
 mod fusion;
+pub(crate) mod sharing;
 pub use context::{
     ContextSettings, DEFAULT_GROWTH_THRESHOLD_TOKENS, DEFAULT_MAX_INTERNAL_ROUNDS,
     DEFAULT_MAX_TIER, DEFAULT_PRESSURE_RATIO, DEFAULT_PROTECTED_MESSAGES, DEFAULT_PROTECTED_TOKENS,

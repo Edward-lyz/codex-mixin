@@ -48,10 +48,10 @@ pub enum Page {
 const PAGES: [Page; 7] = [
     Page::Providers,
     Page::Agents,
-    Page::Plugins,
     Page::Usage,
-    Page::Context,
+    Page::Plugins,
     Page::Routing,
+    Page::Context,
     Page::Settings,
 ];
 
@@ -64,7 +64,8 @@ const CONSOLE_REUSE_INTERVAL: Duration = Duration::from_secs(10);
 // Keep the sliding highlight aligned with the rows across the section break.
 const NAV_ITEM_HEIGHT: f32 = 34.0;
 const NAV_STEP: f32 = NAV_ITEM_HEIGHT + 2.0;
-const NAV_SECTION_HEIGHT: f32 = 44.0;
+// Give each of the two hairline dividers breathing room without section labels.
+const NAV_SECTION_HEIGHT: f32 = 16.0;
 
 impl Page {
     fn icon(self) -> IconName {
@@ -633,13 +634,12 @@ impl Console {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let section_break = PAGES
-            .partition_point(|page| matches!(page, Page::Providers | Page::Agents | Page::Plugins));
-        let offset = if selected >= section_break {
-            NAV_SECTION_HEIGHT
-        } else {
-            0.0
-        };
+        let breaks = [Page::Plugins, Page::Settings];
+        let offset = PAGES[..=selected]
+            .iter()
+            .filter(|page| breaks.contains(page))
+            .count() as f32
+            * NAV_SECTION_HEIGHT;
         let position = transition(
             "console-navigation",
             selected as f32 * NAV_STEP + offset,
@@ -672,36 +672,48 @@ impl Console {
             let active = index == selected;
             let page = *page;
             let available = !preview || page == Page::Usage;
-            h_flex()
-                .id(SharedString::from(format!("console-nav-{index}")))
-                .relative()
-                .h(px(NAV_ITEM_HEIGHT))
-                .px_2p5()
-                .gap_2p5()
-                .rounded(cx.theme().radius)
-                .text_sm()
-                .when(available, |item| item.cursor_pointer())
-                .text_color(if active {
-                    colors.sidebar_accent_foreground
-                } else {
-                    colors.sidebar_foreground
-                })
-                .when(active, |item| item.font_semibold())
-                .when(!active && available, |item| {
-                    item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
-                })
-                .when(!available, |item| item.opacity(0.45))
-                .child(Icon::new(page.icon()).size_4().text_color(if active {
-                    colors.sidebar_accent_foreground
-                } else {
-                    colors.muted_foreground
-                }))
-                .child(page.title())
-                .when(available, |item| {
-                    item.on_click(
-                        cx.listener(move |console, _, window, cx| console.select(page, window, cx)),
+            v_flex()
+                .when(breaks.contains(&page), |group| {
+                    group.child(
+                        v_flex()
+                            .h(px(NAV_SECTION_HEIGHT))
+                            .justify_center()
+                            .mx_2p5()
+                            .child(div().h_px().bg(colors.sidebar_border)),
                     )
                 })
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("console-nav-{index}")))
+                        .relative()
+                        .h(px(NAV_ITEM_HEIGHT))
+                        .px_2p5()
+                        .gap_2p5()
+                        .rounded(cx.theme().radius)
+                        .text_sm()
+                        .when(available, |item| item.cursor_pointer())
+                        .text_color(if active {
+                            colors.sidebar_accent_foreground
+                        } else {
+                            colors.sidebar_foreground
+                        })
+                        .when(active, |item| item.font_semibold())
+                        .when(!active && available, |item| {
+                            item.hover(|style| style.bg(colors.sidebar_accent.opacity(0.5)))
+                        })
+                        .when(!available, |item| item.opacity(0.45))
+                        .child(Icon::new(page.icon()).size_4().text_color(if active {
+                            colors.sidebar_accent_foreground
+                        } else {
+                            colors.muted_foreground
+                        }))
+                        .child(page.title())
+                        .when(available, |item| {
+                            item.on_click(cx.listener(move |console, _, window, cx| {
+                                console.select(page, window, cx)
+                            }))
+                        }),
+                )
         });
         let service = &Store::global(cx).read(cx).service;
         let status = service.value.as_ref();
@@ -750,39 +762,11 @@ impl Console {
                     .child(t!("console.brand")),
             )
             .child(
-                div()
-                    .px_2p5()
-                    .pb_1p5()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(colors.muted_foreground)
-                    .child(t!("console.workspace")),
-            )
-            .child(
                 v_flex()
                     .relative()
                     .child(indicator)
-                    .child(
-                        v_flex()
-                            .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
-                            .children(items.clone().take(section_break)),
-                    )
-                    .child(
-                        v_flex()
-                            .h(px(NAV_SECTION_HEIGHT + NAV_STEP - NAV_ITEM_HEIGHT))
-                            .justify_end()
-                            .px_2p5()
-                            .pb_1p5()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(colors.muted_foreground)
-                            .child(t!("console.manage")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
-                            .children(items.skip(section_break)),
-                    ),
+                    .gap(px(NAV_STEP - NAV_ITEM_HEIGHT))
+                    .children(items),
             )
             .child(div().flex_1())
             .child(

@@ -647,6 +647,8 @@ dependencies = [
  "futures-util",
  "hickory-proto",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "image",
  "indicatif",
