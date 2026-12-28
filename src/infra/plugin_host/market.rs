@@ -527,6 +527,105 @@ pub(crate) async fn read_bounded_response(
 }
 
 pub fn copy_local_plugin_dir(src_dir: &Path, staging_dir: &Path) -> anyhow::Result<PluginManifest> {
+    if src_dir.is_file() {
+        ensure!(
+            src_dir
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+            "unsupported local plugin file: {}. Choose a .zip file or extract the archive and select the folder containing mixin-plugin.json",
+            src_dir.display()
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(src_dir)?
+            .take(MAX_ARCHIVE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= MAX_ARCHIVE_BYTES,
+            "plugin ZIP exceeds maximum archive size"
+        );
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .with_context(|| format!("invalid plugin ZIP: {}", src_dir.display()))?;
+        ensure!(
+            archive.len() <= MAX_EXTRACTED_FILES * 2,
+            "too many plugin ZIP entries"
+        );
+        archive
+            .validate_header_consistency()
+            .context("invalid plugin ZIP headers")?;
+        ensure_owner_only_dir(staging_dir)?;
+        let mut paths = std::collections::BTreeSet::new();
+        let mut directories = std::collections::BTreeSet::new();
+        let mut remaining = MAX_EXTRACTED_BYTES;
+        let mut files = 0;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).context(
+                "cannot open plugin ZIP entry; use an unencrypted ZIP with Store or Deflate compression",
+            )?;
+            ensure!(!entry.is_symlink(), "plugin ZIP must not contain symlinks");
+            let name = entry.name().context("invalid plugin ZIP entry name")?;
+            ensure!(
+                name.len() <= MAX_ARCHIVE_PATH_BYTES && !name.contains('\\'),
+                "invalid plugin ZIP path"
+            );
+            let name = name.strip_prefix("./").unwrap_or(&name);
+            if name.is_empty() && entry.is_dir() {
+                continue;
+            }
+            let name = name.strip_suffix('/').unwrap_or(name);
+            ensure!(
+                name.split('/')
+                    .all(crate::platform::is_portable_archive_component),
+                "plugin ZIP contains a nonportable path"
+            );
+            let rel = Path::new(name);
+            validate_safe_rel_path(rel)?;
+            // Finder adds these alongside the single wrapper directory.
+            if rel.starts_with("__MACOSX") || rel.file_name().is_some_and(|n| n == ".DS_Store") {
+                continue;
+            }
+            let dst = staging_dir.join(rel);
+            ensure!(
+                paths.insert(name.to_lowercase()),
+                "duplicate plugin ZIP path"
+            );
+            // ZIP writers may omit directory entries. Bound implicit parents before creating them.
+            for dir in rel.ancestors().skip(usize::from(!entry.is_dir())) {
+                if dir.as_os_str().is_empty() || !directories.insert(dir.to_owned()) {
+                    break;
+                }
+                ensure!(
+                    directories.len() <= MAX_EXTRACTED_FILES * 2,
+                    "plugin ZIP has too many directories"
+                );
+            }
+            if entry.is_dir() {
+                ensure_owner_only_dir(&dst)?;
+                continue;
+            }
+            files += 1;
+            ensure!(
+                files <= MAX_EXTRACTED_FILES,
+                "plugin ZIP has too many files"
+            );
+            let mut data = Vec::new();
+            entry
+                .take(remaining + 1)
+                .read_to_end(&mut data)
+                .context("cannot read plugin ZIP entry")?;
+            remaining = remaining
+                .checked_sub(data.len() as u64)
+                .context("plugin ZIP exceeds maximum unpacked size")?;
+            ensure_owner_only_dir(dst.parent().context("invalid plugin ZIP path")?)?;
+            write_owner_only(&dst, &data)?;
+        }
+        if !staging_dir.join(MANIFEST_FILE_NAME).is_file() {
+            let nested = find_single_nested_manifest_dir(staging_dir)?.context(
+                "plugin ZIP must contain mixin-plugin.json at the root or inside a single folder",
+            )?;
+            promote_nested_dir(&nested, staging_dir)?;
+        }
+        return super::store::read_package_manifest(staging_dir);
+    }
     ensure!(
         src_dir.is_dir(),
         "local plugin path does not exist or is not a directory: {}",

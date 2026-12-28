@@ -1,5 +1,7 @@
 # 插件来源与固定版本更新
 
+本地安装可直接填写插件目录或 ZIP 文件路径。ZIP 支持未压缩和 Deflate，`mixin-plugin.json` 应位于根目录或唯一一层外包装目录内。在压缩包所在目录运行 `codex-mixin --no-tui plugin plan ./plugin.zip --json` 预览权限，安装时使用同一路径。更新会重新读取该文件，请保留原路径。其他本地压缩格式请先解压，再选择含清单的目录。
+
 Mixin 可以从配置的市场、目录、tar.gz 直链、npm 精确版本或 GitHub 固定提交安装原生插件。npm 和 GitHub 模式要求包根目录含 schema 2 的 `mixin-plugin.json`。包可以有一层外包装目录。原生 Node 插件需要事先打包其依赖。宿主只下载、校验和解包，授权后才运行 Mixin 的 sidecar 握手。npm 生命周期脚本、Git 钩子和第三方包的兼容入口不会作为安装过程执行。
 
 市场有三种选包方式。普通 `plugins` 记录保留兼容包，`negotiated` 提供协商版。需要新宿主才能解析的清单可声明 `capability_upgrade`，只有所列能力全部存在且包版本更高才会作为协商候选。没有旧版实现的新插件放在 `negotiated_plugins`，旧宿主会忽略该字段。所有包仍要核对摘要和身份，安装时独立授权。

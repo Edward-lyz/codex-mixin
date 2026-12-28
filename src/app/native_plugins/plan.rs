@@ -445,12 +445,24 @@ impl Candidate {
             });
         }
         // A working directory named after a market ID must not shadow its receipt.
-        let local = expected_identity
-            .map_or_else(|| Path::new(source).is_dir(), |s| s.starts_with("local:"));
+        let url = source.starts_with("http://") || source.starts_with("https://");
+        let path = Path::new(source);
+        let local = match expected_identity {
+            Some(identity) => identity.starts_with("local:"),
+            None if url => false,
+            None => source.contains(['/', '\\', '.']) || path.try_exists()?,
+        };
         if local {
-            let src = tokio::fs::canonicalize(source)
-                .await
-                .context("resolve local plugin source")?;
+            let src = match tokio::fs::canonicalize(path).await {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    anyhow::bail!(
+                        "local plugin path does not exist: {source}. Choose an existing folder or .zip file"
+                    )
+                }
+                result => {
+                    result.with_context(|| format!("cannot access local plugin path: {source}"))?
+                }
+            };
             let source = format!(
                 "local:{}",
                 src.to_str().context("plugin source is not UTF-8")?
@@ -466,7 +478,7 @@ impl Candidate {
                 artifact: json!({"kind": "local"}),
             });
         }
-        if source.starts_with("http://") || source.starts_with("https://") {
+        if url {
             check_source(source)?;
             let manifest = download_and_extract_bundle(source, None, stage).await?;
             return Ok(Self {

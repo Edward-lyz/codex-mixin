@@ -58,7 +58,7 @@ pub(in crate::cli) enum NativePluginCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Install a native plugin by market ID, directory, bundle URL, npm pin, or GitHub commit.
+    /// Install a native plugin by market ID, local directory or ZIP, bundle URL, npm pin, or GitHub commit.
     Install {
         #[arg(
             value_name = "SOURCE",

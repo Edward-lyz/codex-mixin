@@ -183,8 +183,8 @@ plugins.action_input:
   en: "Action parameters must be a JSON object."
   zh-CN: "操作参数必须是 JSON 对象。"
 plugins.source_hint:
-  en: "Local plugin folder path, bundle URL, or market ID"
-  zh-CN: "本地插件目录路径、插件包链接或市场 ID"
+  en: "Local plugin folder or ZIP file, bundle URL, or market ID"
+  zh-CN: "本地插件目录或 ZIP 文件路径、插件包链接或市场 ID"
 plugins.update:
   en: "Update"
   zh-CN: "更新"
