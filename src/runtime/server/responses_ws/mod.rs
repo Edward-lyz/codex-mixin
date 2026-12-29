@@ -1,6 +1,7 @@
 use super::auth::check_gateway_auth;
 use super::*;
-use crate::upstream::websocket::UpstreamWebSocket as OfficialWebSocket;
+use crate::upstream::transport_log::is_subscription_reserve;
+use crate::upstream::websocket::UpstreamWebSocket;
 use futures_util::stream::SplitStream;
 use std::collections::VecDeque;
 
@@ -12,6 +13,7 @@ use official::{
 };
 
 type ResponsesClientSender = SplitSink<WebSocket, AxumWsMessage>;
+type OfficialWebSocket = (UpstreamWebSocket, ring::digest::Digest);
 
 const MAX_QUEUED_RESPONSES_WS_REQUESTS: usize = 16;
 
@@ -288,8 +290,8 @@ async fn handle_official_ws_request(
             context.client_sender,
             response_id,
             None,
-            error,
-            "server_error",
+            &error,
+            request_error_code(&error, "server_error"),
         )
         .await?;
     }
@@ -339,7 +341,7 @@ async fn handle_custom_ws_request(
                 None,
                 None,
                 crate::error::client_message(error.as_ref()),
-                "invalid_request_error",
+                request_error_code(&error, "invalid_request_error"),
             )
             .await?;
         }
@@ -357,6 +359,14 @@ fn disconnect_official_ws_for_custom_request(context: &mut ResponsesWsContext<'_
     *context.official_state = None;
 }
 
+fn request_error_code(error: &anyhow::Error, fallback: &'static str) -> &'static str {
+    if error.downcast_ref().is_some_and(is_subscription_reserve) {
+        "insufficient_quota"
+    } else {
+        fallback
+    }
+}
+
 async fn send_responses_ws_failure(
     client_sender: &mut ResponsesClientSender,
     response_id: Option<String>,
@@ -369,7 +379,11 @@ async fn send_responses_ws_failure(
             crate::protocol::sse::response_failed_payload(
                 response_id,
                 model,
-                error.to_string(),
+                if code == "insufficient_quota" {
+                    crate::upstream::subscription::reserve_message()
+                } else {
+                    error.to_string()
+                },
                 code,
             )
             .to_string()

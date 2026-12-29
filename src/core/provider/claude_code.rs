@@ -373,9 +373,7 @@ pub(crate) fn limits_path(provider_id: &str) -> std::path::PathBuf {
     })
 }
 
-/// Rows in the shape `quota --json` prints for percentage windows.
-pub fn fetch_claude_code_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec<Value>> {
-    let provider_id = provider.id();
+fn allowance_snapshot(provider_id: &str, token: &str) -> anyhow::Result<Value> {
     let path = limits_path(provider_id);
     let file = std::fs::File::open(&path).map_err(|error| {
         anyhow::anyhow!(
@@ -385,30 +383,65 @@ pub fn fetch_claude_code_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec
     let snapshot = read_allowance(file)?;
     let profile = uses_isolated_profile(provider_id)
         .then(|| crate::platform::oauth::claude_code_account_config_dir(provider_id));
-    let owner = claude_allowance_owner(profile.as_deref(), &provider.definition().auth.api_key)
+    let owner = claude_allowance_owner(profile.as_deref(), token)
         .context("cannot identify the current Claude Code account for its allowance")?;
     anyhow::ensure!(
         snapshot["owner"].as_str() == Some(owner.as_str()),
         "no allowance recorded for the current Claude Code account yet"
     );
+    Ok(snapshot)
+}
+
+struct Allowance {
+    used: f64,
+    captured: DateTime<Utc>,
+    reset: Option<DateTime<Utc>>,
+}
+
+fn active_window(snapshot: &Value, key: &str, now: DateTime<Utc>) -> Option<Allowance> {
+    let window = snapshot["windows"].get(key)?;
+    let captured = capture_time(snapshot, window).filter(|time| *time <= now)?;
+    let utilization = window["utilization"].as_f64().filter(|v| *v >= 0.0)?;
+    let reset = reset_time(window);
+    // The old period ended. No measurement exists for the next one yet.
+    if reset.is_some_and(|reset| reset <= now) {
+        return None;
+    }
+    Some(Allowance {
+        used: (utilization * 100.0).clamp(0.0, 100.0),
+        captured,
+        reset,
+    })
+}
+
+pub(crate) fn quota_reserved(provider_id: &str, token: &str, freshness: Duration) -> bool {
+    let Ok(snapshot) = allowance_snapshot(provider_id, token) else {
+        return false;
+    };
+    let now = Utc::now();
+    WINDOWS.iter().any(|(_, key, _)| {
+        active_window(&snapshot, key, now).is_some_and(|window| {
+            // Do not pin an account indefinitely on a reply lacking a reset.
+            100.0 - window.used <= super::SUBSCRIPTION_RESERVE_PERCENT
+                && (window.reset.is_some() || window.captured + freshness > now)
+        })
+    })
+}
+
+/// Rows in the shape `quota --json` prints for percentage windows.
+pub fn fetch_claude_code_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec<Value>> {
+    let snapshot = allowance_snapshot(provider.id(), &provider.definition().auth.api_key)?;
     let now = Utc::now();
     let mut rows = Vec::new();
     for (_, key, label) in WINDOWS {
-        let Some(window) = snapshot["windows"].get(key) else {
+        let Some(Allowance {
+            used,
+            captured,
+            reset,
+        }) = active_window(&snapshot, key, now)
+        else {
             continue;
         };
-        let Some(captured) = capture_time(&snapshot, window).filter(|time| *time <= now) else {
-            continue;
-        };
-        let Some(utilization) = window["utilization"].as_f64().filter(|v| *v >= 0.0) else {
-            continue;
-        };
-        let reset = reset_time(window);
-        // The old period ended. No measurement exists for the next one yet.
-        if reset.is_some_and(|reset| reset <= now) {
-            continue;
-        }
-        let used = (utilization * 100.0).clamp(0.0, 100.0);
         let window_seconds: Option<u64> = match key {
             "five_hour" => Some(5 * 3_600),
             "seven_day" => Some(7 * 86_400),

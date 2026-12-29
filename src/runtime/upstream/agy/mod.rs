@@ -44,6 +44,34 @@ impl UpstreamAccess {
         Some(permit)
     }
 
+    async fn check_agy_quota(
+        &self,
+        provider: &ProviderRuntime,
+        model: &str,
+        token: &auth::agy::PersonalToken,
+        login: &[u8],
+    ) -> Result<(), GatewayError> {
+        let owner = ring::digest::digest(&ring::digest::SHA256, login);
+        self.check_subscription(provider.id(), owner, Some(model), async {
+            let headers = token.headers().await?;
+            let windows =
+                agy::quota_with_client(&self.official_client, provider, Some(headers)).await?;
+            Ok(windows
+                .into_iter()
+                .map(|window| crate::provider::SubscriptionWindow {
+                    remaining_percent: window.remaining_percent,
+                    reset_at: window
+                        .reset_at
+                        .as_deref()
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .map(|time| time.timestamp()),
+                    model_prefixes: Some(agy::quota_prefixes(&window.id)),
+                })
+                .collect())
+        })
+        .await
+    }
+
     pub(crate) async fn send_resumed_gemini(
         &self,
         provider: &ProviderRuntime,
@@ -89,6 +117,8 @@ impl UpstreamAccess {
             ))
         })?;
         let (model_arg, effort_arg) = cli_model_flags(provider, model, effort)?;
+        self.check_agy_quota(provider, &model_arg, &token, &login)
+            .await?;
         let fingerprint = session_fingerprint(&model_arg, effort_arg, &normalized);
         let bridge = self.claude_code.bridge().await?;
         let key = thread.map(|thread| (provider.id().to_owned(), thread.to_owned()));
@@ -156,6 +186,15 @@ impl UpstreamAccess {
         let definition = provider.definition();
         let normalized = fingerprint::normalize(request).ok()?;
         let (model_arg, effort_arg) = cli_model_flags(provider, model, effort).ok()?;
+        agy::require_native_account(definition).ok()?;
+        let token = auth::agy::personal_token(definition).await.ok()?;
+        let login = token.cli_login().ok()?;
+        if let Err(error) = self
+            .check_agy_quota(provider, &model_arg, &token, &login)
+            .await
+        {
+            return Some(Err(error));
+        }
         let fingerprint = session_fingerprint(&model_arg, effort_arg, &normalized);
         let key = (provider.id().to_owned(), thread.to_owned());
         let session = self.agy.take(&key).await?;
@@ -166,10 +205,7 @@ impl UpstreamAccess {
                 .iter()
                 .zip(&session.accepted)
                 .all(|(left, right)| left.same(right));
-        let login_ok = auth::agy::personal_token(definition)
-            .await
-            .ok()
-            .is_some_and(|token| session.started_with_login_expiry(token.expiry()));
+        let login_ok = session.started_with_login_expiry(token.expiry());
         if !same_history || !login_ok || session.has_pending_calls() {
             self.agy.put(key, session).await;
             return None;

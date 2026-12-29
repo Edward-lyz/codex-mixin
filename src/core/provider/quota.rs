@@ -13,6 +13,42 @@ const MAX_QUOTA_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_QUOTA_REDIRECTS: usize = 3;
 const GO_WINDOWS_ONLY: &str = "Use the quota command to read the separate OpenCode Go plan windows";
 
+// Keep the last percentage point for in-flight turns. This is an admission
+// threshold, never a correction to measured usage or shared-device accounting.
+pub(crate) const SUBSCRIPTION_RESERVE_PERCENT: f64 = 1.0;
+
+pub(crate) struct SubscriptionWindow {
+    pub remaining_percent: f64,
+    pub reset_at: Option<i64>,
+    pub model_prefixes: Option<&'static [&'static str]>,
+}
+
+// Only the main Codex allowance applies across the account. Additional
+// feature-specific limits must not disable unrelated requests.
+pub(crate) async fn codex_subscription_windows(
+    response: reqwest::Response,
+) -> anyhow::Result<Vec<SubscriptionWindow>> {
+    let usage = read_quota_response(response).await?;
+    let limits = &usage["rate_limit"];
+    Ok(["primary_window", "secondary_window"]
+        .into_iter()
+        .filter_map(|name| {
+            let window = &limits[name];
+            let used = &window["used_percent"];
+            let used = used.as_f64().or_else(|| used.as_str()?.parse().ok())?;
+            let reset_at = match &window["reset_at"] {
+                serde_json::Value::Null => None,
+                value => Some(value.as_i64()?),
+            };
+            used.is_finite().then_some(SubscriptionWindow {
+                remaining_percent: 100.0 - used,
+                reset_at,
+                model_prefixes: None,
+            })
+        })
+        .collect())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaUsageSummary {
     pub used: Option<f64>,

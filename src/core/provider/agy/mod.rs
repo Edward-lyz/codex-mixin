@@ -526,16 +526,24 @@ pub async fn fetch_agy_quota(provider: &ProviderDefinition) -> anyhow::Result<Ve
     let headers = auth_headers(provider).await?;
     let runtime = ProviderRuntime::new(provider.clone(), &|name| std::env::var(name).ok())?;
     let client = crate::platform::proxy::auto_proxy(reqwest::Client::builder()).build()?;
+    quota_with_client(&client, &runtime, headers).await
+}
+
+pub(crate) async fn quota_with_client(
+    client: &reqwest::Client,
+    runtime: &ProviderRuntime,
+    headers: Option<reqwest::header::HeaderMap>,
+) -> anyhow::Result<Vec<AgyQuotaWindow>> {
     let report = fetch_json(
-        &client,
-        &runtime,
+        client,
+        runtime,
         headers,
         "retrieveUserQuotaSummary",
         Some(serde_json::json!({})),
     )
     .await?;
     if let Some(plan) = extract_plan_tier(&report) {
-        save_cached_plan(provider.clone(), plan).await;
+        save_cached_plan(runtime.definition().clone(), plan).await;
     }
     parse_quota(&report)
 }

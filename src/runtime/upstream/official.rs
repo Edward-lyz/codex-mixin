@@ -260,6 +260,80 @@ impl UpstreamAccess {
         }
     }
 
+    /// Bind the quota read to the exact credentials used for this send.
+    /// Inbound auth and local model resolution never check spending limits.
+    pub(crate) async fn checked_responses_auth(
+        &self,
+        endpoint: &BoundResponsesEndpoint,
+    ) -> Result<crate::provider::auth::official::OfficialAuthHeaders, GatewayError> {
+        let auth = self.bound_responses_auth(endpoint, false).await?;
+        self.check_codex_quota(
+            &endpoint.provider_id,
+            &endpoint.url,
+            &auth.0,
+            auth.1.as_ref(),
+        )
+        .await?;
+        Ok(auth)
+    }
+
+    pub(super) async fn check_named_quota(
+        &self,
+        provider: &crate::provider::ProviderRuntime,
+        authorization: &HeaderValue,
+        account_id: Option<&HeaderValue>,
+    ) -> Result<(), GatewayError> {
+        // Unlike a bound endpoint, a named provider can have a custom URL.
+        // Only send the extra OAuth quota request to the ChatGPT origin.
+        let url = provider.api_url();
+        if url.scheme() == "https"
+            && url.host_str() == Some("chatgpt.com")
+            && url.port_or_known_default() == Some(443)
+        {
+            self.check_codex_quota(provider.id(), url, authorization, account_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_codex_quota(
+        &self,
+        provider_id: &str,
+        endpoint: &reqwest::Url,
+        authorization: &HeaderValue,
+        account_id: Option<&HeaderValue>,
+    ) -> Result<ring::digest::Digest, GatewayError> {
+        // The quota cache and a reused WebSocket must agree on both the
+        // selected workspace and the login that authorized the request.
+        let mut identity = ring::digest::Context::new(&ring::digest::SHA256);
+        if let Some(account) = account_id {
+            identity.update(account.as_bytes());
+        }
+        identity.update(&[0]);
+        identity.update(authorization.as_bytes());
+        let owner = identity.finish();
+        // The wham usage endpoint belongs to the Codex backend only.
+        // Generic /v1/responses endpoints have no such quota contract.
+        if endpoint.path() != "/backend-api/codex/responses" {
+            return Ok(owner);
+        }
+        self.check_subscription(provider_id, owner, None, async {
+            let url = endpoint.join("/backend-api/wham/usage")?;
+            let mut request = self
+                .official_request(reqwest::Method::GET, url, provider_id)
+                .await?
+                .header(header::AUTHORIZATION, authorization)
+                .header("originator", "codex_cli_rs");
+            if let Some(account) = account_id {
+                request = request.header("chatgpt-account-id", account);
+            }
+            let response = self.send_official(request).await?;
+            crate::provider::codex_subscription_windows(response).await
+        })
+        .await?;
+        Ok(owner)
+    }
+
     /// Read the inbound Codex CLI login used to authenticate loopback clients.
     ///
     /// Reads `codex_auth_path` directly (never redirected to Mixin's own
@@ -310,10 +384,7 @@ impl UpstreamAccess {
         body: OfficialResponsesBody,
         prefer_websocket: bool,
     ) -> Result<(reqwest::Response, OfficialResponsesBody), GatewayError> {
-        let (authorization, account_id) = self
-            .bound_responses_auth(endpoint, false)
-            .await
-            .map_err(GatewayError::Other)?;
+        let (authorization, account_id) = self.checked_responses_auth(endpoint).await?;
         let url = endpoint.url.clone();
         // A first-frame WebSocket rejection has not delivered any events.
         // Give a 401 the same one-shot OAuth recovery as an HTTP rejection.
@@ -356,6 +427,13 @@ impl UpstreamAccess {
         let Some((authorization, account_id)) = refreshed else {
             return Ok((response, body));
         };
+        self.check_codex_quota(
+            &endpoint.provider_id,
+            &endpoint.url,
+            &authorization,
+            account_id.as_ref(),
+        )
+        .await?;
         tracing::warn!(
             provider_id = endpoint.provider_id,
             "retrying after upstream rejected OAuth credentials"

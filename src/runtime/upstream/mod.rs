@@ -33,6 +33,7 @@ mod official;
 mod plugin_request;
 pub(crate) use plugin_request::resolve_native_plugin_request;
 mod responses_websocket;
+pub(crate) mod subscription;
 pub(crate) mod transport_log;
 pub(crate) mod websocket;
 use transport_log::{OfficialTransport, TransportTrace, attach_trace, take_trace};
@@ -98,6 +99,7 @@ pub(crate) struct UpstreamAccess {
     official_direct_client: Arc<tokio::sync::OnceCell<Client>>,
     official_auth_cache: OfficialAuthSlot,
     official_account_auth: Arc<tokio::sync::Mutex<HashMap<PathBuf, OfficialAuthSlot>>>,
+    subscription_probes: Arc<tokio::sync::Mutex<HashMap<String, Arc<subscription::Probe>>>>,
     managed_auth_runtimes: Arc<tokio::sync::Mutex<HashMap<String, Arc<DucxRuntime>>>>,
     gzip_support: Arc<tokio::sync::Mutex<HashMap<reqwest::Url, bool>>>,
     responses_websockets: Arc<tokio::sync::Mutex<responses_websocket::ResponsesWebSockets>>,
@@ -225,6 +227,7 @@ impl UpstreamAccess {
             official_direct_client: Arc::new(tokio::sync::OnceCell::new()),
             official_auth_cache: Arc::new(tokio::sync::Mutex::new(None)),
             official_account_auth: Arc::default(),
+            subscription_probes: Arc::default(),
             managed_auth_runtimes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             gzip_support: Arc::default(),
             responses_websockets: Arc::default(),
@@ -475,7 +478,7 @@ impl UpstreamAccess {
         &self,
         provider: &ProviderRuntime,
         headers: Option<&reqwest::header::HeaderMap>,
-    ) -> anyhow::Result<Option<reqwest::header::HeaderMap>> {
+    ) -> Result<Option<reqwest::header::HeaderMap>, GatewayError> {
         use crate::provider::auth::official::{
             force_refresh_official_headers, force_refresh_official_headers_for_binding,
         };
@@ -497,6 +500,10 @@ impl UpstreamAccess {
         } else {
             force_refresh_official_headers(&path, &self.official_client).await?
         };
+        if let Some((authorization, account_id)) = &auth {
+            self.check_named_quota(provider, authorization, account_id.as_ref())
+                .await?;
+        }
         Ok(auth.map(|(authorization, account_id)| {
             let mut headers = headers.cloned().unwrap_or_default();
             headers.insert(header::AUTHORIZATION, authorization);
@@ -670,6 +677,8 @@ impl UpstreamAccess {
             None => crate::provider::auth::official::headers(&path, &cache).await,
         };
         let (authorization, account_id) = auth.map_err(GatewayError::Other)?;
+        self.check_named_quota(provider, &authorization, account_id.as_ref())
+            .await?;
         let mut headers = reqwest::header::HeaderMap::new();
         for &name in FORWARDED_OFFICIAL_HEADERS {
             if let Some(value) = incoming.get(name) {
