@@ -356,13 +356,11 @@ async fn proxy_custom_responses_ws(
             client_sender
                 .send(AxumWsMessage::Text(event.data.into()))
                 .await?;
-            match kind.as_deref() {
-                Some("response.output_item.done") => {
-                    if let Some(payload) = payload {
-                        observed_output.observe(&payload, event_bytes);
-                    }
+            match (kind.as_deref(), payload) {
+                (Some("response.output_item.done"), Some(payload)) => {
+                    observed_output.observe(&payload, event_bytes);
                 }
-                Some("response.failed" | "response.incomplete") => failed = true,
+                (Some("response.failed" | "response.incomplete"), _) => failed = true,
                 _ => {}
             }
         }

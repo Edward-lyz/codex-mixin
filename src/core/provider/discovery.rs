@@ -582,18 +582,20 @@ async fn fetch_openai_catalog(
             // stream, stored refresh error or clipboard. Preserve correlation
             // headers, bounded to a short identifier rather than arbitrary text.
             const MAX_TRACE_ID_BYTES: usize = 128;
+            let ids = ["x-request-id", "request-id", "x-trace-id", "traceparent"]
+                .into_iter()
+                .filter_map(|name| Some((name, response_headers.get(name)?.to_str().ok()?)))
+                .filter(|&(_, id)| {
+                    !id.is_empty()
+                        && id.len() <= MAX_TRACE_ID_BYTES
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        && redact_provider_error(provider.definition(), id) == id
+                });
             let mut diagnostic = format!("HTTP {status}");
-            for name in ["x-request-id", "request-id", "x-trace-id", "traceparent"] {
-                if let Some(id) = response_headers.get(name).and_then(|v| v.to_str().ok())
-                    && !id.is_empty()
-                    && id.len() <= MAX_TRACE_ID_BYTES
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    && redact_provider_error(provider.definition(), id) == id
-                {
-                    diagnostic.push_str(&format!(" {name}={id}"));
-                }
+            for (name, id) in ids {
+                diagnostic.push_str(&format!(" {name}={id}"));
             }
             anyhow::bail!(ReasonedError {
                 reason: ErrorReason::from_status(status),
