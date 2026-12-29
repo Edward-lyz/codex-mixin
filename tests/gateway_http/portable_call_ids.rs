@@ -80,7 +80,20 @@ async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
         Duration::from_secs(5),
     )
     .await;
-    config.providers.push(gemini);
+    let mut compatible = ProviderPreset::Custom.create("compatible", "fixture");
+    compatible.base_url = config
+        .official_responses_url
+        .strip_suffix("/v1/responses")
+        .unwrap()
+        .into();
+    compatible.protocol = ProviderProtocol::OpenAiResponses;
+    compatible.api_path = "/v1/responses".into();
+    compatible.cached_models = vec![ProviderModel {
+        id: "fixture".into(),
+        ..Default::default()
+    }];
+    compatible.selected_models = vec!["fixture".into()];
+    config.providers.extend([gemini, compatible]);
     config.context.enabled = true;
     let db = tempfile::tempdir().unwrap();
     let gateway = spawn_gateway_with_context(config, &db.path().join("context.db")).await;
@@ -103,6 +116,49 @@ async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
         output(signed, "fixture-result"),
         message("switch models")
     ]);
+    post_history(
+        &gateway,
+        "",
+        None,
+        &json!({"model":"fixture-compatible","stream":true,"input":history}),
+    )
+    .await;
+    {
+        let log = official.lock().unwrap();
+        let wire = log.last().unwrap();
+        paired_id(wire, "inspect", "fixture-result");
+        assert!(!wire.to_string().contains("_ts_gemini_"));
+    }
+    let mut reused = history.clone();
+    let unrelated = "provider_ts_gemini_QQ";
+    reused[1]["call_id"] = json!(unrelated);
+    reused[2]["call_id"] = json!(unrelated);
+    post_history(
+        &gateway,
+        "",
+        None,
+        &json!({"model":"fixture-compatible","stream":true,"input":reused}),
+    )
+    .await;
+    {
+        let log = official.lock().unwrap();
+        let wire = log.last().unwrap();
+        assert_eq!(wire["input"][1]["call_id"], unrelated);
+        assert_eq!(wire["input"][2]["call_id"], unrelated);
+    }
+    let mut legacy = history.clone();
+    legacy[1].as_object_mut().unwrap().remove("id");
+    post_history(
+        &gateway,
+        "/compact",
+        None,
+        &json!({"model":"gpt-5.5","input":legacy}),
+    )
+    .await;
+    {
+        let log = official.lock().unwrap();
+        paired_id(log.last().unwrap(), "inspect", "fixture-result");
+    }
     let cp = post_history(
         &gateway,
         "/compact",
@@ -230,21 +286,86 @@ async fn portable_call_ids_preserve_pairs_and_avoid_collisions_across_http_ws_an
 }
 
 #[tokio::test]
-async fn portable_call_ids_preserve_the_compatible_providers_own_long_id() {
-    let (url, seen, _, _, _, _) = spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
-    let mut config = test_config(url);
+async fn portable_call_ids_preserve_ids_issued_by_the_compatible_provider() {
+    let owned = [
+        String::from("provider_ts_gemini_QQ"),
+        format!("provider_ts_gemini_{}", "Q".repeat(96)),
+        "provider-assigned-".repeat(8),
+    ];
+    let signed_looking = owned[0].clone();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let state = (requests.clone(), owned.clone());
+    let app = Router::new().fallback(post(move |Json(body):Json<Value>| {
+        let (seen,owned) = state.clone();
+        async move {
+            let first = { let mut seen=seen.lock().unwrap(); seen.push(body.clone()); seen.len()==1 };
+            let calls: Vec<_> = if first { owned.iter().enumerate().map(|(i,id)| {
+                let mut item=call(id,&format!("native_{i}")); item["status"]=json!("completed"); item
+            }).collect() } else { vec![] };
+            let output=if first { calls.clone() } else { vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"native results accepted"}]})] };
+            if !first && body["input"].as_array().unwrap().iter().filter(|i| i["type"]=="function_call_output")
+                .any(|i| !owned.iter().any(|id| i["call_id"].as_str()==Some(id))) {
+                return (StatusCode::BAD_REQUEST,"unmatched native tool result").into_response();
+            }
+            let response=json!({"id":"resp_provider","object":"response","status":"completed","model":"fixture","output":output});
+            let mut frames=String::new();
+            for (index,item) in calls.iter().enumerate() { frames.push_str(&format!("event: response.output_item.done\ndata: {}\n\n",json!({"type":"response.output_item.done","output_index":index,"item":item}))); }
+            frames.push_str(&format!("event: response.completed\ndata: {}\n\n",json!({"type":"response.completed","response":response})));
+            ([(header::CONTENT_TYPE,"text/event-stream")],frames).into_response()
+        }
+    }));
+    let mut config = test_config(spawn_router(app).await);
     let provider = &mut config.providers[0];
     provider.protocol = ProviderProtocol::OpenAiResponses;
     provider.api_path = "/v1/responses".into();
     let gateway = spawn_gateway_with_config(config).await;
-    let native = "provider-assigned-".repeat(8);
-    let foreign = format!("g123_ts_gemini_{}", "Q".repeat(1220));
-    post_history(&gateway,"",None,&json!({"model":"DeepSeek-V4-Flash-custom","stream":true,"input":[
-        message("mixed tools"),call(&native,"native"),call(&foreign,"foreign"),output(&foreign,"F"),output(&native,"N")]})).await;
-    let seen = seen.lock().unwrap();
-    let input = &seen[0]["input"];
-    assert_eq!(input[1]["call_id"], native);
-    assert_eq!(input[4]["call_id"], native);
-    paired_id(&seen[0], "foreign", "F");
-    assert!(!seen[0].to_string().contains("_ts_gemini_"));
+    let initial = message("ask this provider to call three tools");
+    let model = "DeepSeek-V4-Flash-custom";
+    let stream = post_history(
+        &gateway,
+        "",
+        None,
+        &json!({"model":model,"stream":true,"input":[initial]}),
+    )
+    .await;
+    let mut calls: Vec<Value> = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["type"] == "response.output_item.done")
+        .map(|v| v["item"].clone())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    // Clients may omit the optional Responses item ID; call_id is still the
+    // provider's actual reference. A copied or mismatched item ID is not proof.
+    calls[0].as_object_mut().unwrap().remove("id");
+    let mut input = vec![initial];
+    input.extend(calls.clone());
+    for item in &calls {
+        input.push(output(item["call_id"].as_str().unwrap(), "done"));
+    }
+    let reply = post_history(
+        &gateway,
+        "",
+        None,
+        &json!({"model":model,"stream":true,"input":input}),
+    )
+    .await;
+    assert!(reply.contains("response.completed"), "{reply}");
+    {
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen[1]["input"], json!(input));
+    }
+    // There is no call item available to prove origin for an incremental result.
+    post_history(
+        &gateway,
+        "",
+        None,
+        &json!({"model":model,"stream":true,"previous_response_id":"resp_provider",
+        "input":[output(&signed_looking,"out only")]}),
+    )
+    .await;
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen[2]["input"][0]["call_id"], signed_looking);
+    assert_eq!(seen[2]["previous_response_id"], "resp_provider");
 }

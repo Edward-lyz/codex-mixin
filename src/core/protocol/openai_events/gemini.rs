@@ -311,6 +311,11 @@ where
                                     Some(sig) => crate::protocol::gemini::encode_signature_in_call_id(&base_id, sig, &model_name),
                                     None => base_id,
                                 };
+                                let source_item_id = sig
+                                    .filter(|s| !s.is_empty() && *s != crate::protocol::gemini::SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                                    .map(|_| crate::protocol::call_ids::gemini_item_id(
+                                        state.tool_names.item_id_prefix(&name), &call_id
+                                    ));
                                 let tool_call = json!({
                                     "index": tool_index,
                                     "id": call_id,
@@ -319,7 +324,7 @@ where
                                         "arguments": args_str.clone(),
                                     }
                                 });
-                                match state.chat_tool_delta(&tool_call, image_routes.as_ref()) {
+                                match state.chat_tool_delta(&tool_call, image_routes.as_ref(), source_item_id) {
                                     Ok(events) => pending.extend(events),
                                     Err(err) => {
                                         if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }

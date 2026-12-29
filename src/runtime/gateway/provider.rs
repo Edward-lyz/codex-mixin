@@ -293,17 +293,6 @@ pub(super) async fn stream_provider_attempt(
     .await?;
     let native_messages = replay.as_ref().or(native_messages);
     let attempt_metadata = guard_metadata.or_else(|| executor.plugins.upstream_attempt_metadata());
-    // Remote Mixin still has to select the actual destination. Keep its Gemini replay intact.
-    let wire_ids = (protocol != ProviderProtocol::GoogleGemini
-        && !provider.definition().is_remote_mixin())
-    .then(|| {
-        crate::protocol::call_ids::Projection::apply(
-            body,
-            None,
-            protocol == ProviderProtocol::OpenAiResponses
-                && provider.definition().preset_id.as_deref() == Some("openai"),
-        )
-    });
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -326,9 +315,6 @@ pub(super) async fn stream_provider_attempt(
         ProviderProtocol::OpenAiResponses => stream_openai_responses(ctx).await,
         ProviderProtocol::GoogleGemini => stream_gemini(ctx).await,
     };
-    if let Some(wire_ids) = wire_ids {
-        wire_ids.restore(body);
-    }
     if let Err(error) = &result {
         record_provider_stream_failure(
             executor,
@@ -829,7 +815,7 @@ async fn stream_openai_responses(
     } else {
         None
     };
-    let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
+    let (mut request_body, mut wire_body, search) = if let Some((wire, bridge)) = bridge {
         (Some(request_body), wire, Some(bridge))
     } else if official_native.is_some() {
         let normalized = crate::upstream::normalize_official_responses_body(request_body.clone())?;
@@ -837,6 +823,15 @@ async fn stream_openai_responses(
     } else {
         (None, request_body, None)
     };
+    // Only project the final Responses payload. Native Messages must restore
+    // sidecars by their original tool IDs, and a paired Mixin selects its own target.
+    let wire_ids = (!provider.definition().is_remote_mixin()).then(|| {
+        crate::protocol::call_ids::Projection::apply(
+            &mut wire_body,
+            None,
+            official_native.is_some(),
+        )
+    });
     let (upstream, returned_wire_body) = executor
         .upstream
         .send_provider_json_retaining(
@@ -901,6 +896,11 @@ async fn stream_openai_responses(
     } else {
         Ok(upstream)
     };
+    if request_body.is_none()
+        && let Some(wire_ids) = wire_ids
+    {
+        wire_ids.restore(&mut wire_body);
+    }
     let mut request_body = request_body.take().unwrap_or(wire_body);
     restore_reasoning(&mut request_body, saved_reasoning);
     crate::protocol::convert::collaboration::restore_request(
