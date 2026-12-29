@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -8,7 +9,7 @@ use super::{FrameworkModel, engine, native_http};
 use crate::clients::IntegrationStatus;
 
 const ENDPOINT: &str = "http://127.0.0.1:23001";
-const DETAIL: &str = "Alma must be running. Only the owned provider and chat default are changed; disconnect restores the previous default.";
+const DETAIL: &str = "Alma must be running. Only the owned provider and initial chat default are changed; disconnect removes only the owned provider and preserves unrelated settings and model choices.";
 
 fn request(
     endpoint: &str,
@@ -32,25 +33,81 @@ fn providers(endpoint: &str) -> anyhow::Result<Vec<Value>> {
         .context("invalid Alma provider list")
 }
 
-fn owned_provider(record: &Value, providers: Vec<Value>) -> anyhow::Result<Option<Value>> {
+fn find_owned_provider(record: &Value, providers: Vec<Value>) -> anyhow::Result<Option<Value>> {
+    let expected_id = record["provider_id"].as_str();
+    let expected_name = record["name"].as_str();
     let matches: Vec<_> = providers
         .into_iter()
-        .filter(|provider| provider["name"] == record["name"])
+        .filter(|provider| {
+            expected_id.is_some_and(|id| provider["id"].as_str() == Some(id))
+                || expected_name.is_some_and(|name| provider["name"].as_str() == Some(name))
+        })
         .collect();
     anyhow::ensure!(
         matches.len() <= 1,
-        "Alma contains conflicting owned provider names"
+        "Alma contains conflicting owned providers"
     );
-    if let Some(provider) = matches.first() {
+    if let Some(provider) = matches.first()
+        && let Some(id) = expected_id
+    {
         anyhow::ensure!(
-            provider["baseURL"] == record["base"] && provider["type"] == "openai",
-            "Alma owned provider was edited; reconcile it before disconnecting"
+            provider["id"].as_str() == Some(id),
+            "Alma owned provider identity changed"
         );
-        if let Some(id) = record["provider_id"].as_str() {
-            anyhow::ensure!(provider["id"] == id, "Alma owned provider identity changed");
-        }
     }
     Ok(matches.into_iter().next())
+}
+
+fn provider_models(provider: &Value) -> BTreeSet<&str> {
+    provider["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            model
+                .as_str()
+                .or_else(|| model.get("id").and_then(Value::as_str))
+        })
+        .collect()
+}
+
+fn expected_models(record: &Value) -> BTreeSet<&str> {
+    record["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn provider_targets_gateway(provider: &Value, record: &Value) -> bool {
+    provider["baseURL"] == record["base"] && provider["type"] == "openai"
+}
+
+fn provider_matches_record(provider: &Value, record: &Value) -> bool {
+    provider["name"] == record["name"]
+        && provider_targets_gateway(provider, record)
+        && provider["enabled"] == true
+        && provider_models(provider) == expected_models(record)
+}
+
+fn selects_owned_provider(
+    selected: Option<&Value>,
+    record: &Value,
+    provider_id: Option<&str>,
+) -> bool {
+    let Some(value) = selected else {
+        return false;
+    };
+    if Some(value) == record.get("after_default") {
+        return true;
+    }
+    provider_id.filter(|id| !id.is_empty()).is_some_and(|id| {
+        value
+            .as_str()
+            .and_then(|model| model.strip_prefix(id))
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 fn settings(endpoint: &str) -> anyhow::Result<Value> {
@@ -118,10 +175,19 @@ fn install_at(
                 record["endpoint"] == endpoint && record["base"] == format!("{}/v1", binding.0),
                 "Alma binding changed; disconnect before reconnecting"
             );
+            anyhow::ensure!(
+                record["phase"] != "removing",
+                "finish disconnecting the previous Alma integration first"
+            );
             if record["phase"] == "managed" {
+                let current_status = status_at(manifest)?;
                 anyhow::ensure!(
-                    status_at(manifest)?.state == "managed",
-                    "Alma integration drifted"
+                    current_status.state == "managed",
+                    "{}",
+                    current_status
+                        .error
+                        .as_deref()
+                        .unwrap_or("Alma integration drifted")
                 );
                 return Ok(());
             }
@@ -138,8 +204,12 @@ fn install_at(
         }
     };
     engine::write_record(manifest, &record)?;
-    let provider = owned_provider(&record, providers(endpoint)?)?;
+    let provider = find_owned_provider(&record, providers(endpoint)?)?;
     let provider = if let Some(provider) = provider {
+        anyhow::ensure!(
+            provider["name"] == record["name"] && provider_targets_gateway(&provider, &record),
+            "Alma owned provider was edited; disconnect before reconnecting"
+        );
         let id = native_http::identifier(
             provider["id"]
                 .as_str()
@@ -160,7 +230,7 @@ fn install_at(
             Some(json!({"name":record["name"],"type":"openai",
             "apiKey":binding.1,"baseURL":record["base"],"enabled":true})),
         )?;
-        owned_provider(&record, providers(endpoint)?)?
+        find_owned_provider(&record, providers(endpoint)?)?
             .context("Alma did not confirm provider creation")?
     };
     let id = native_http::identifier(
@@ -195,12 +265,16 @@ fn install_at(
         record.get("before_chat"),
     )?;
     request(endpoint, Method::PUT, "/api/settings", Some(current))?;
-    record["phase"] = json!("managed");
-    engine::write_record(manifest, &record)?;
+    let confirmed_provider = find_owned_provider(&record, providers(endpoint)?)?
+        .is_some_and(|provider| provider_matches_record(&provider, &record));
+    let confirmed_default =
+        settings(endpoint)?.pointer("/chat/defaultModel") == record.get("after_default");
     anyhow::ensure!(
-        status_at(manifest)?.state == "managed",
+        confirmed_provider && confirmed_default,
         "Alma did not confirm the installed model"
     );
+    record["phase"] = json!("managed");
+    engine::write_record(manifest, &record)?;
     Ok(())
 }
 
@@ -220,40 +294,46 @@ fn status_at(manifest: &Path) -> anyhow::Result<IntegrationStatus> {
     let endpoint = record["endpoint"]
         .as_str()
         .context("invalid Alma integration record")?;
-    let provider = owned_provider(&record, providers(endpoint)?)?;
-    let selected = settings(endpoint)?.pointer("/chat/defaultModel").cloned();
-    let models_match = provider.as_ref().is_some_and(|provider| {
-        let actual: std::collections::BTreeSet<_> = provider["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|model| {
-                model
-                    .as_str()
-                    .or_else(|| model.get("id").and_then(Value::as_str))
-            })
-            .collect();
-        let expected: std::collections::BTreeSet<_> = record["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        actual == expected && provider["enabled"] == true
-    });
-    let confirmed = models_match && selected.as_ref() == record.get("after_default");
+    let provider = find_owned_provider(&record, providers(endpoint)?)?;
+    if record["phase"] == "removing" {
+        return Ok(IntegrationStatus {
+            state: "pending",
+            mode: Some("native_app"),
+            detail: DETAIL,
+            error: Some(
+                "Alma disconnect was interrupted; disconnect again to finish removing the managed provider."
+                    .into(),
+            ),
+        });
+    }
+    if record["phase"] != "managed" {
+        return Ok(IntegrationStatus {
+            state: "pending",
+            mode: Some("native_app"),
+            detail: DETAIL,
+            error: Some("Alma has not confirmed the owned provider, models and default.".into()),
+        });
+    }
+    let error = match provider.as_ref() {
+        None => Some(
+            "The managed Codex Mixin provider is missing from Alma; disconnect to clear the stale record."
+                .into(),
+        ),
+        Some(provider) if !provider_targets_gateway(provider, &record) => Some(
+            "The Codex Mixin provider endpoint or type was edited in Alma. Reconnect will not overwrite it; disconnect leaves the edited provider in place and clears the integration record."
+                .into(),
+        ),
+        Some(provider) if !provider_matches_record(provider, &record) => Some(
+            "The Codex Mixin provider was edited in Alma. Reconnect will not overwrite it; disconnect removes only the managed provider and preserves other settings."
+                .into(),
+        ),
+        Some(_) => None,
+    };
     Ok(IntegrationStatus {
-        state: if confirmed {
-            "managed"
-        } else if record["phase"] == "managed" {
-            "drift"
-        } else {
-            "pending"
-        },
+        state: if error.is_some() { "drift" } else { "managed" },
         mode: Some("native_app"),
         detail: DETAIL,
-        error: (!confirmed)
-            .then(|| "Alma has not confirmed the owned provider, models and default.".into()),
+        error,
     })
 }
 
@@ -265,52 +345,37 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         .as_str()
         .context("invalid Alma integration record")?
         .to_owned();
-    let provider = owned_provider(&record, providers(&endpoint)?)?;
-    if let Some(provider) = provider.as_ref().filter(|_| record["phase"] == "managed") {
-        let actual: std::collections::BTreeSet<_> = provider["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|model| {
-                model
-                    .as_str()
-                    .or_else(|| model.get("id").and_then(Value::as_str))
-            })
-            .collect();
-        let expected: std::collections::BTreeSet<_> = record["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        anyhow::ensure!(
-            actual == expected,
-            "Alma owned model list was edited; refusing to remove it"
-        );
+    let provider = find_owned_provider(&record, providers(&endpoint)?)?;
+    let delete_provider = provider
+        .as_ref()
+        .is_some_and(|item| provider_targets_gateway(item, &record));
+    let provider_id = record["provider_id"]
+        .as_str()
+        .or_else(|| provider.as_ref().and_then(|item| item["id"].as_str()))
+        .map(str::to_owned);
+    if delete_provider || provider.is_none() {
+        let mut current = settings(&endpoint)?;
+        let selected = current.pointer("/chat/defaultModel");
+        // Only restore the saved default when disconnect is removing (or already
+        // lost) the provider that chat.defaultModel still points to. Preserve
+        // user choices on other providers and on a repurposed provider we keep.
+        if selects_owned_provider(selected, &record, provider_id.as_deref()) {
+            let before = record
+                .get("before_default")
+                .filter(|_| record["had_default"] == true);
+            set_default(
+                &mut current,
+                before,
+                record
+                    .get("before_chat")
+                    .filter(|_| record["had_chat"] == true),
+            )?;
+            record["phase"] = json!("removing");
+            engine::write_record(manifest, &record)?;
+            request(&endpoint, Method::PUT, "/api/settings", Some(current))?;
+        }
     }
-    let mut current = settings(&endpoint)?;
-    let selected = current.pointer("/chat/defaultModel");
-    let before = record
-        .get("before_default")
-        .filter(|_| record["had_default"] == true);
-    if selected == record.get("after_default") {
-        set_default(
-            &mut current,
-            before,
-            record
-                .get("before_chat")
-                .filter(|_| record["had_chat"] == true),
-        )?;
-        record["phase"] = json!("removing");
-        engine::write_record(manifest, &record)?;
-        request(&endpoint, Method::PUT, "/api/settings", Some(current))?;
-    } else {
-        anyhow::ensure!(
-            selected == before,
-            "Alma chat selection was edited; refusing to overwrite it"
-        );
-    }
-    if let Some(provider) = provider {
+    if delete_provider && let Some(provider) = provider {
         let id = native_http::identifier(
             provider["id"]
                 .as_str()
