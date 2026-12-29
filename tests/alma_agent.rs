@@ -24,6 +24,8 @@ struct FakeAlmaState {
     settings: Value,
     settings_puts: usize,
     deleted_providers: Vec<String>,
+    repurpose_on_settings_get: Option<String>,
+    fail_next_delete: bool,
 }
 
 struct FakeAlmaServer {
@@ -44,6 +46,8 @@ async fn spawn_fake_alma(providers: Vec<Value>, settings: Value) -> FakeAlmaServ
         settings,
         settings_puts: 0,
         deleted_providers: Vec::new(),
+        repurpose_on_settings_get: None,
+        fail_next_delete: false,
     }));
     let app = Router::new()
         .route("/api/providers", get(get_providers))
@@ -72,6 +76,10 @@ async fn delete_provider(
     AxumPath(id): AxumPath<String>,
 ) -> StatusCode {
     let mut guard = state.lock().unwrap();
+    if guard.fail_next_delete {
+        guard.fail_next_delete = false;
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     guard.deleted_providers.push(id.clone());
     guard
         .providers
@@ -80,7 +88,17 @@ async fn delete_provider(
 }
 
 async fn get_settings(State(state): State<Arc<Mutex<FakeAlmaState>>>) -> Json<Value> {
-    Json(state.lock().unwrap().settings.clone())
+    let mut guard = state.lock().unwrap();
+    if let Some(new_base) = guard.repurpose_on_settings_get.take()
+        && let Some(provider) = guard
+            .providers
+            .iter_mut()
+            .find(|provider| provider["id"].as_str() == Some(OWNED_ID))
+    {
+        provider["baseURL"] = json!(new_base);
+        provider["models"] = json!(["custom-model"]);
+    }
+    Json(guard.settings.clone())
 }
 
 async fn put_settings(
@@ -525,6 +543,135 @@ async fn interrupted_disconnect_reports_pending_and_resumes_cleanly() {
         disconnected.status.success(),
         "resuming interrupted disconnect failed: {}",
         String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_preserves_provider_repurposed_after_initial_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": "antigravity-acp:gemini-4-neon"
+            }
+        }),
+    )
+    .await;
+    server.state.lock().unwrap().repurpose_on_settings_get =
+        Some("https://third-party.invalid/v1".into());
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect after concurrent repurpose failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert!(
+        state.deleted_providers.is_empty(),
+        "disconnect must re-verify ownership before DELETE and preserve repurposed provider"
+    );
+    assert_eq!(state.providers.len(), 2);
+    assert_eq!(state.settings_puts, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_clears_default_when_prior_provider_no_longer_exists() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![owned_provider(
+            &["model-a", "model-b"],
+            GATEWAY_BASE,
+            OWNED_NAME,
+            true,
+        )],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b"),
+                "temperature": 0.7
+            },
+            "memory": {
+                "toolModel": "openai:other-model"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect when prior default provider is gone failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 1);
+    assert!(
+        state.settings["chat"].get("defaultModel").is_none(),
+        "disconnect must clear chat.defaultModel instead of restoring a deleted provider: {}",
+        state.settings
+    );
+    assert_eq!(state.settings["chat"]["temperature"], 0.7);
+    assert_eq!(state.settings["memory"]["toolModel"], "openai:other-model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_failure_without_default_restore_enters_pending_and_retries_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": "antigravity-acp:gemini-4-neon"
+            }
+        }),
+    )
+    .await;
+    server.state.lock().unwrap().fail_next_delete = true;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let first_attempt = disconnect_alma(&root).await;
+    assert!(
+        !first_attempt.status.success(),
+        "first disconnect must fail when DELETE returns 503"
+    );
+    assert!(manifest.exists());
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(
+        integration["state"], "pending",
+        "failed DELETE without settings restore must report pending, got: {integration}"
+    );
+
+    let second_attempt = disconnect_alma(&root).await;
+    assert!(
+        second_attempt.status.success(),
+        "retry disconnect failed: {}",
+        String::from_utf8_lossy(&second_attempt.stderr)
     );
     assert!(!manifest.exists());
     assert_eq!(alma_integration(&root).await["state"], "unmanaged");
