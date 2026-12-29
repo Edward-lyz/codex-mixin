@@ -451,7 +451,7 @@ impl Console {
     fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let subscription = cx.subscribe_in(&store, window, |_, _, event, window, cx| {
-            let StoreEvent::ChangeFinished { label, result } = event;
+            let StoreEvent::ChangeFinished { label, result }: &StoreEvent = event;
             // Only the focused window reports, so the tray panel and the
             // console never show the same outcome twice.
             if !window.is_window_active() {

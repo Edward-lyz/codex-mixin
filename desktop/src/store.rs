@@ -103,6 +103,16 @@ pub enum StoreEvent {
     },
 }
 
+/// Local counters only. Never send a poll to every paired host to discover
+/// whether a device was active.
+#[derive(serde::Deserialize)]
+struct UsageCount {
+    provider_id: String,
+    request_count: u64,
+}
+
+pub(crate) struct RelayUsageChanged(pub Vec<String>);
+
 pub struct Store {
     cli: Arc<Cli>,
     pub service: Snapshot<ServiceStatus>,
@@ -113,6 +123,9 @@ pub struct Store {
     pub(crate) pinned_quota: Option<(String, String)>,
     pub(crate) pin_save_failed: bool,
     last_pin_refresh: Option<Instant>,
+    relay_counts: BTreeMap<String, u64>,
+    last_relay_check: Option<Instant>,
+    checking_relays: bool,
     /// Running changes in start order, each with its label and latest
     /// progress line.
     running: Vec<(u64, SharedString, Option<SharedString>)>,
@@ -129,6 +142,7 @@ pub struct Store {
 }
 
 impl EventEmitter<StoreEvent> for Store {}
+impl EventEmitter<RelayUsageChanged> for Store {}
 
 struct GlobalStore(Entity<Store>);
 
@@ -159,12 +173,14 @@ impl Store {
                                 if let Some(list) = &store.providers.value {
                                     // A timer-driven CLI query would open a fresh relay
                                     // connection every minute, even behind a hidden tray.
-                                    if list
-                                        .providers
-                                        .iter()
-                                        .any(|p| p.enabled && p.id == *id && !p.remote_relay)
+                                    if let Some(provider) =
+                                        list.providers.iter().find(|p| p.enabled && p.id == *id)
                                     {
-                                        store.refresh_quota(&id.clone(), cx);
+                                        if provider.remote_relay {
+                                            store.check_relay_activity(cx);
+                                        } else {
+                                            store.refresh_quota(&id.clone(), cx);
+                                        }
                                     }
                                 } else if !store.providers.loading {
                                     store.refresh_providers(cx);
@@ -186,6 +202,9 @@ impl Store {
                 pinned_quota: None,
                 pin_save_failed: false,
                 last_pin_refresh: None,
+                relay_counts: BTreeMap::new(),
+                last_relay_check: None,
+                checking_relays: false,
                 running: Vec::new(),
                 next_change: 0,
                 revision: 0,
@@ -491,7 +510,91 @@ impl Store {
         .detach();
     }
 
+    /// The tray and visible overview share a single local read per quota
+    /// interval. A failed read must not turn the last good counts into zero.
+    pub(crate) fn check_relay_activity(&mut self, cx: &mut Context<Self>) {
+        if self.preview
+            || self.checking_relays
+            || self
+                .last_relay_check
+                .is_some_and(|at| at.elapsed() < QUOTA_REFRESH_INTERVAL)
+            || !self
+                .providers
+                .value
+                .as_ref()
+                .is_some_and(|list| list.providers.iter().any(|p| p.enabled && p.remote_relay))
+        {
+            return;
+        }
+        self.last_relay_check = Some(Instant::now());
+        self.checking_relays = true;
+        let cli = self.cli.clone();
+        cx.spawn(async move |this, cx| {
+            // Plain usage reads the local gateway. Only "remote usage" crosses
+            // the tunnel. Group its published <gateway>/<child> rows by host.
+            let result =
+                cli_thread(move || cli.query::<Vec<UsageCount>>(&["usage", "--json"])).await;
+            this.update(cx, |store, cx| {
+                store.checking_relays = false;
+                let Ok(rows) = result else { return };
+                let Some(list) = &store.providers.value else {
+                    return;
+                };
+                let mut counts: BTreeMap<_, _> = list
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled && p.remote_relay)
+                    .map(|p| (p.id.clone(), 0_u64))
+                    .collect();
+                for row in rows {
+                    let id = row
+                        .provider_id
+                        .split_once('/')
+                        .map_or(row.provider_id.as_str(), |(host, _)| host);
+                    if let Some(count) = counts.get_mut(id) {
+                        *count = count.saturating_add(row.request_count);
+                    }
+                }
+                let changed: Vec<_> = counts
+                    .iter()
+                    .filter(|(id, count)| {
+                        store.relay_counts.get(*id).is_some_and(|old| old != *count)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                store.relay_counts = counts;
+                if let Some((id, _)) = &store.pinned_quota
+                    && changed.contains(id)
+                {
+                    store.refresh_dirty_relay(&id.clone(), cx);
+                }
+                if !changed.is_empty() {
+                    cx.emit(RelayUsageChanged(changed));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The running request can predate the turn we just observed. Coalesce
+    /// such invalidations into one more read, even when activity then stops.
+    pub(crate) fn refresh_dirty_relay(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.quotas.get_mut(id).filter(|s| s.loading) {
+            snapshot.stale = true;
+        } else {
+            self.refresh_quota(id, cx);
+        }
+    }
+
     pub fn refresh_quota(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        if self.providers.value.as_ref().is_some_and(|list| {
+            list.providers
+                .iter()
+                .any(|p| p.id == provider_id && p.remote_relay)
+        }) {
+            self.check_relay_activity(cx);
+        }
         if self
             .pinned_quota
             .as_ref()
@@ -515,7 +618,15 @@ impl Store {
             })
             .await;
             this.update(cx, |store, cx| {
-                let _ = store.quotas.entry(id).or_default().finish(result);
+                if store.quotas.entry(id.clone()).or_default().finish(result)
+                    && store.providers.value.as_ref().is_some_and(|list| {
+                        list.providers
+                            .iter()
+                            .any(|p| p.id == id && p.enabled && p.remote_relay)
+                    })
+                {
+                    store.refresh_quota(&id, cx);
+                }
                 cx.notify();
             })
             .ok();

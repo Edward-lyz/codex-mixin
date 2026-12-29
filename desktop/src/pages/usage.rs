@@ -29,7 +29,7 @@ use crate::model::{LocalUsageAgent, UsageSeriesBucket};
 use crate::quota_card::{
     MiniActivityBar, ProviderMiniSeries, ProviderSpendSummary, QuotaCardDensity, render_quota_card,
 };
-use crate::store::{QUOTA_REFRESH_INTERVAL, Store, query};
+use crate::store::{QUOTA_REFRESH_INTERVAL, RelayUsageChanged, Store, query};
 use crate::theme;
 use crate::tr;
 use crate::widgets::{Segmented, page_header, status_dot};
@@ -474,6 +474,7 @@ pub struct UsagePage {
     /// Per-provider hourly buckets for the last 24h (feeds 5h mini bars & 24h spend).
     hourly_by_provider: Vec<UsageSeriesBucket>,
     hourly_loading: bool,
+    hourly_stale: bool,
     hourly_generation: u64,
     hourly_error: Option<SharedString>,
     limits_open: bool,
@@ -537,6 +538,31 @@ impl UsagePage {
             }
         });
         let store = Store::global(cx);
+        let relay_subscription =
+            cx.subscribe(&store, |page, store, event: &RelayUsageChanged, cx| {
+                if !page.active || page.view != UsageView::Overview {
+                    return;
+                }
+                if let Some(id) = &page.remote
+                    && event.0.contains(id)
+                {
+                    // Preserve a refresh observed during a slower chart read.
+                    page.hourly_stale = page.hourly_loading;
+                    page.reload(cx);
+                }
+                store.update(cx, |store, cx| {
+                    for id in &event.0 {
+                        if page.remote.as_ref().is_none_or(|current| current == id)
+                            && !store
+                                .pinned_quota
+                                .as_ref()
+                                .is_some_and(|(pinned, _)| pinned == id)
+                        {
+                            store.refresh_dirty_relay(id, cx);
+                        }
+                    }
+                });
+            });
         let store_subscription = cx.observe(&store, |page, store, cx| {
             if let Some(id) = &page.remote
                 && store.read(cx).providers.value.as_ref().is_some_and(|list| {
@@ -593,6 +619,9 @@ impl UsagePage {
             loop {
                 cx.background_executor().timer(OVERVIEW_POLL_INTERVAL).await;
                 let polled = page.update(cx, |page, cx| {
+                    if page.active && page.view == UsageView::Overview {
+                        Store::global(cx).update(cx, |store, cx| store.check_relay_activity(cx));
+                    }
                     if page.periodic_overview(cx) && !page.loading {
                         page.reload_daily(cx);
                         page.reload_hourly_by_provider(cx);
@@ -635,6 +664,7 @@ impl UsagePage {
             traffic_error: None,
             hourly_by_provider: Vec::new(),
             hourly_loading: false,
+            hourly_stale: false,
             hourly_generation: 0,
             hourly_error: None,
             limits_open: true,
@@ -660,7 +690,7 @@ impl UsagePage {
             selected_turn: None,
             fresh: HashSet::new(),
             search,
-            _subscriptions: vec![search_subscription, store_subscription],
+            _subscriptions: vec![search_subscription, store_subscription, relay_subscription],
         };
         if turns_first {
             page.reload_turns(cx);
@@ -797,6 +827,7 @@ impl UsagePage {
             return;
         }
         self.hourly_loading = true;
+        self.hourly_stale = false;
         self.hourly_generation = self.hourly_generation.wrapping_add(1);
         let generation = self.hourly_generation;
         let mut args = self.usage_args();
@@ -821,6 +852,9 @@ impl UsagePage {
                         page.hourly_error = None;
                     }
                     Err(error) => page.hourly_error = Some(error.message.into()),
+                }
+                if page.hourly_stale && page.active && page.view == UsageView::Overview {
+                    page.reload_hourly_by_provider(cx);
                 }
                 cx.notify();
             })
