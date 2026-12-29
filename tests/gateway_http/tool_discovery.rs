@@ -447,6 +447,7 @@ async fn native_messages_keeps_declared_tool_references_through_context_and_repl
             .send()
     };
     let reference = json!({"type":"tool_reference","tool_name":"books_read","cache_control":{"type":"ephemeral"}});
+    let source_id = format!("search-a_ts_gemini_{}", "Q".repeat(96));
     let mut body = json!({
         "model":"DeepSeek-V4-Flash-custom","stream":true,"max_tokens":1024,
         "tools":[
@@ -456,11 +457,11 @@ async fn native_messages_keeps_declared_tool_references_through_context_and_repl
         "messages":[
             {"role":"user","content":"Find the book reader."},
             {"role":"assistant","content":[
-                {"type":"tool_use","id":"search-a","name":"ToolSearch","input":{"query":"books"}},
+                {"type":"tool_use","id":source_id,"name":"ToolSearch","input":{"query":"books"}},
                 {"type":"tool_use","id":"search-b","name":"ToolSearch","input":{"query":"reader"}}
             ]},
             {"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"search-a","content":[reference]},
+                {"type":"tool_result","tool_use_id":source_id,"content":[{"type":"text","text":"books_read"},reference]},
                 {"type":"tool_result","tool_use_id":"search-b","content":[
                     {"type":"text","text":"books_read"},{"type":"tool_reference","tool_name":"books_read"}
                 ]}
@@ -484,7 +485,8 @@ async fn native_messages_keeps_declared_tool_references_through_context_and_repl
         let messages = sent["messages"].as_array().unwrap();
         assert_eq!(messages[2]["role"], "user");
         let results = messages[2]["content"].as_array().unwrap();
-        for (index, call_id) in ["search-a", "search-b"].into_iter().enumerate() {
+        assert_eq!(messages[1]["content"], body["messages"][1]["content"]);
+        for (index, call_id) in [source_id.as_str(), "search-b"].into_iter().enumerate() {
             assert_eq!(results[index]["tool_use_id"], call_id);
             assert_eq!(results[index], body["messages"][2]["content"][index]);
         }
