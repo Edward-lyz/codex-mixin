@@ -33,11 +33,11 @@ fn providers(endpoint: &str) -> anyhow::Result<Vec<Value>> {
         .context("invalid Alma provider list")
 }
 
-fn find_owned_provider(record: &Value, providers: Vec<Value>) -> anyhow::Result<Option<Value>> {
+fn find_owned_provider(record: &Value, providers: &[Value]) -> anyhow::Result<Option<Value>> {
     let expected_id = record["provider_id"].as_str();
     let expected_name = record["name"].as_str();
     let matches: Vec<_> = providers
-        .into_iter()
+        .iter()
         .filter(|provider| {
             expected_id.is_some_and(|id| provider["id"].as_str() == Some(id))
                 || expected_name.is_some_and(|name| provider["name"].as_str() == Some(name))
@@ -55,7 +55,7 @@ fn find_owned_provider(record: &Value, providers: Vec<Value>) -> anyhow::Result<
             "Alma owned provider identity changed"
         );
     }
-    Ok(matches.into_iter().next())
+    Ok(matches.into_iter().next().cloned())
 }
 
 fn provider_models(provider: &Value) -> BTreeSet<&str> {
@@ -82,6 +82,51 @@ fn expected_models(record: &Value) -> BTreeSet<&str> {
 
 fn provider_targets_gateway(provider: &Value, record: &Value) -> bool {
     provider["baseURL"] == record["base"] && provider["type"] == "openai"
+}
+
+fn verify_owned_provider<'a>(
+    provider: &'a Value,
+    record: &Value,
+    message: &str,
+) -> anyhow::Result<&'a str> {
+    let expected_id = record["provider_id"].as_str();
+    anyhow::ensure!(
+        provider["name"] == record["name"]
+            && expected_id.is_none_or(|id| provider["id"].as_str() == Some(id))
+            && provider_targets_gateway(provider, record),
+        "{message}"
+    );
+    native_http::identifier(
+        provider["id"]
+            .as_str()
+            .context("invalid Alma provider id")?,
+    )
+}
+
+fn prior_default_exists(
+    value: &Value,
+    providers: &[Value],
+    deleting_provider_id: Option<&str>,
+) -> bool {
+    let Some((prior_provider_id, _)) = value
+        .as_str()
+        .and_then(|model| model.split_once(':'))
+        .filter(|(provider_id, _)| !provider_id.is_empty())
+    else {
+        return true;
+    };
+    providers.iter().any(|provider| {
+        let id = provider["id"].as_str();
+        id == Some(prior_provider_id) && id != deleting_provider_id
+    })
+}
+
+fn mark_removing(manifest: &Path, record: &mut Value) -> anyhow::Result<()> {
+    if record["phase"] != "removing" {
+        record["phase"] = json!("removing");
+        engine::write_record(manifest, record)?;
+    }
+    Ok(())
 }
 
 fn provider_matches_record(provider: &Value, record: &Value) -> bool {
@@ -204,24 +249,21 @@ fn install_at(
         }
     };
     engine::write_record(manifest, &record)?;
-    let provider = find_owned_provider(&record, providers(endpoint)?)?;
-    let provider = if let Some(provider) = provider {
-        anyhow::ensure!(
-            provider["name"] == record["name"] && provider_targets_gateway(&provider, &record),
-            "Alma owned provider was edited; disconnect before reconnecting"
-        );
-        let id = native_http::identifier(
-            provider["id"]
-                .as_str()
-                .context("invalid Alma provider id")?,
-        )?;
+    let provider = find_owned_provider(&record, &providers(endpoint)?)?;
+    let id = if let Some(provider) = provider {
+        let id = verify_owned_provider(
+            &provider,
+            &record,
+            "Alma owned provider was edited; disconnect before reconnecting",
+        )?
+        .to_owned();
         request(
             endpoint,
             Method::PUT,
             &format!("/api/providers/{id}"),
             Some(json!({"apiKey":binding.1})),
         )?;
-        provider
+        id
     } else {
         request(
             endpoint,
@@ -230,14 +272,15 @@ fn install_at(
             Some(json!({"name":record["name"],"type":"openai",
             "apiKey":binding.1,"baseURL":record["base"],"enabled":true})),
         )?;
-        find_owned_provider(&record, providers(endpoint)?)?
-            .context("Alma did not confirm provider creation")?
+        let created = find_owned_provider(&record, &providers(endpoint)?)?
+            .context("Alma did not confirm provider creation")?;
+        verify_owned_provider(
+            &created,
+            &record,
+            "Alma created provider does not match the expected Codex Mixin binding",
+        )?
+        .to_owned()
     };
-    let id = native_http::identifier(
-        provider["id"]
-            .as_str()
-            .context("invalid Alma provider id")?,
-    )?;
     record["provider_id"] = json!(id);
     record["after_default"] = json!(format!("{id}:{}", first.id));
     engine::write_record(manifest, &record)?;
@@ -265,7 +308,7 @@ fn install_at(
         record.get("before_chat"),
     )?;
     request(endpoint, Method::PUT, "/api/settings", Some(current))?;
-    let confirmed_provider = find_owned_provider(&record, providers(endpoint)?)?
+    let confirmed_provider = find_owned_provider(&record, &providers(endpoint)?)?
         .is_some_and(|provider| provider_matches_record(&provider, &record));
     let confirmed_default =
         settings(endpoint)?.pointer("/chat/defaultModel") == record.get("after_default");
@@ -294,7 +337,7 @@ fn status_at(manifest: &Path) -> anyhow::Result<IntegrationStatus> {
     let endpoint = record["endpoint"]
         .as_str()
         .context("invalid Alma integration record")?;
-    let provider = find_owned_provider(&record, providers(endpoint)?)?;
+    let provider = find_owned_provider(&record, &providers(endpoint)?)?;
     if record["phase"] == "removing" {
         return Ok(IntegrationStatus {
             state: "pending",
@@ -345,7 +388,8 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         .as_str()
         .context("invalid Alma integration record")?
         .to_owned();
-    let provider = find_owned_provider(&record, providers(&endpoint)?)?;
+    let initial_providers = providers(&endpoint)?;
+    let provider = find_owned_provider(&record, &initial_providers)?;
     let delete_provider = provider
         .as_ref()
         .is_some_and(|item| provider_targets_gateway(item, &record));
@@ -360,9 +404,11 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         // lost) the provider that chat.defaultModel still points to. Preserve
         // user choices on other providers and on a repurposed provider we keep.
         if selects_owned_provider(selected, &record, provider_id.as_deref()) {
+            let deleting_id = delete_provider.then_some(provider_id.as_deref()).flatten();
             let before = record
                 .get("before_default")
-                .filter(|_| record["had_default"] == true);
+                .filter(|_| record["had_default"] == true)
+                .filter(|value| prior_default_exists(value, &initial_providers, deleting_id));
             set_default(
                 &mut current,
                 before,
@@ -370,23 +416,34 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
                     .get("before_chat")
                     .filter(|_| record["had_chat"] == true),
             )?;
-            record["phase"] = json!("removing");
-            engine::write_record(manifest, &record)?;
+            mark_removing(manifest, &mut record)?;
             request(&endpoint, Method::PUT, "/api/settings", Some(current))?;
         }
     }
-    if delete_provider && let Some(provider) = provider {
-        let id = native_http::identifier(
-            provider["id"]
-                .as_str()
-                .context("invalid Alma provider id")?,
-        )?;
-        request(
-            &endpoint,
-            Method::DELETE,
-            &format!("/api/providers/{id}"),
-            None,
-        )?;
+    if delete_provider {
+        // Re-verify unique identity, endpoint and type right before DELETE so
+        // a provider repurposed after the initial read is preserved.
+        let latest_providers = providers(&endpoint)?;
+        if let Some(fresh) = find_owned_provider(&record, &latest_providers)? {
+            anyhow::ensure!(
+                provider_id
+                    .as_deref()
+                    .is_none_or(|id| fresh["id"].as_str() == Some(id)),
+                "Alma owned provider identity changed"
+            );
+            if provider_targets_gateway(&fresh, &record) {
+                let id = native_http::identifier(
+                    fresh["id"].as_str().context("invalid Alma provider id")?,
+                )?;
+                mark_removing(manifest, &mut record)?;
+                request(
+                    &endpoint,
+                    Method::DELETE,
+                    &format!("/api/providers/{id}"),
+                    None,
+                )?;
+            }
+        }
     }
     engine::remove_record(manifest)
 }
