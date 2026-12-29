@@ -3764,6 +3764,8 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     let mut manual = config.clone();
     // Simulate a pairing saved before the remote preset sent session-id.
     manual.providers[0].request_policy.session_affinity_header = None;
+    // A legacy request ID header must not collide with the runtime default.
+    manual.providers[0].request_policy.request_id_headers = vec!["SeSsIoN-Id".into()];
     manual.providers[0].model_refresh = Some(codex_mixin::provider::ModelRefreshPolicy {
         enabled: false,
         interval_seconds: codex_mixin::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS,
@@ -3872,6 +3874,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     // The device must see only the surviving model in every aggregate.
     let path = server.path().join("config.json");
     let mut host = load_stored_config_from_path(&path).unwrap().unwrap();
+    host.context.enabled = true;
     host.failover_routes = vec![codex_mixin::config::FailoverRoute {
         id: None,
         source: "m2-vendor".into(),
@@ -3966,6 +3969,56 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     assert_eq!(turns[0]["provider_id"], "vps/replacement");
     assert_eq!(turns[0]["upstream_model_id"], "m1");
     assert_eq!(turns[0]["estimated_cost_usd"], 0.000036);
+    // Both children should share the parent's upstream account, but not
+    // its mutable archive. An explicit cache key is not a thread ID either.
+    let database = rusqlite::Connection::open(server.path().join("context.db")).unwrap();
+    let before: i64 = database
+        .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    let mut affinity = Vec::new();
+    for (index, thread) in ["root", "child-a", "child-b", "other-a", "other-b"]
+        .iter()
+        .enumerate()
+    {
+        let mut body = json!({"model":"m1-vendor-vps","stream":true,
+            "input":[{"role":"user","content":"hello"}]});
+        let mut request = client
+            .post(format!("http://{}/v1/responses", listening.bind))
+            .header("thread-id", *thread);
+        if thread.starts_with("child") {
+            request = request.header("x-codex-parent-thread-id", "root");
+        } else if thread.starts_with("other") {
+            body["prompt_cache_key"] = json!("shared");
+        }
+        let reply = request
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(reply.contains("response.completed"), "{reply}");
+        let count: i64 = database
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, before + index as i64 + 1, "{thread}");
+        let calls = requests.lock().unwrap();
+        let call = calls.last().unwrap();
+        affinity.push(call.headers["session-id"].clone());
+        if thread.starts_with("other") {
+            assert_ne!(call.body["prompt_cache_key"], "shared");
+            assert_eq!(
+                call.body["prompt_cache_key"],
+                call.headers["session-id"].to_str().unwrap()
+            );
+        }
+    }
+    assert_eq!(affinity[0], affinity[1]);
+    assert_eq!(affinity[0], affinity[2]);
+    assert_ne!(affinity[3], affinity[4]);
     let revoked = common::tokio_cli(server.path())
         .args([
             "--no-tui",
@@ -3998,7 +4051,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(requests.lock().unwrap().len(), 5 + affinity.len());
     vendor.abort();
 }
 

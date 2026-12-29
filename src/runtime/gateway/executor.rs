@@ -326,7 +326,7 @@ impl GatewayExecutor {
             // Local token estimates only need the binding. Looking up
             // outbound credentials here may trigger an OAuth refresh.
             && (purpose == RoutePurpose::MessagesCount
-                || self.upstream.bound_responses_auth(endpoint).await.is_ok())
+                || self.upstream.bound_responses_auth(endpoint, false).await.is_ok())
         {
             return Ok(route);
         }

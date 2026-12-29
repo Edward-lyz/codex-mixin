@@ -208,7 +208,7 @@ impl UpstreamAccess {
                 provider,
                 crate::provider::ProviderProtocol::GoogleGemini,
                 upstream_model_id,
-                hash_key,
+                (hash_key, None),
                 native.as_ref(),
                 payload,
             )
@@ -229,7 +229,7 @@ impl UpstreamAccess {
                     provider,
                     crate::provider::ProviderProtocol::GoogleGemini,
                     upstream_model_id,
-                    hash_key,
+                    (hash_key, None),
                     refreshed_headers.as_ref(),
                     payload,
                 )

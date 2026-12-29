@@ -1,9 +1,6 @@
-use std::time::Duration;
-
-use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
+use axum::extract::ws::Message as AxumWsMessage;
 use axum::http::{HeaderMap, header};
 use bytes::Bytes;
-use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use memchr::memmem;
 use serde_json::{Value, json};
@@ -13,6 +10,7 @@ use tokio_tungstenite_proxy::tungstenite::client::IntoClientRequest;
 use super::super::AppState;
 use super::{OfficialWebSocket, ResponsesWsContext, take_custom_request_input};
 use crate::protocol::convert::collaboration::{self, NAMESPACE as COLLABORATION_NAMESPACE};
+use crate::provider::auth::official::OfficialAuthHeaders;
 use crate::upstream::websocket::connect_official_websocket;
 use crate::upstream::{BoundResponsesEndpoint, FORWARDED_OFFICIAL_HEADERS};
 
@@ -34,8 +32,8 @@ pub(super) struct OfficialWebSocketState {
     collaboration_tool: Option<Value>,
 }
 
-#[derive(Debug)]
 enum OfficialWebSocketResponse {
+    Refreshed(OfficialAuthHeaders),
     Completed {
         response_id: String,
         items_added: Vec<Value>,
@@ -60,6 +58,7 @@ pub(super) async fn proxy_official_ws_request(
         routing.as_ref().map(|route| route.hash_key.as_str()),
     );
     let mut retry_available = true;
+    let mut refreshed = None;
     loop {
         if context.official_socket.is_none()
             && let Err(error) = connect_and_expand_official_request(
@@ -69,6 +68,7 @@ pub(super) async fn proxy_official_ws_request(
                 context.official_socket,
                 body,
                 request_history,
+                refreshed.take(),
             )
             .await
         {
@@ -103,13 +103,9 @@ pub(super) async fn proxy_official_ws_request(
                 .map(|state| state.history.as_slice()),
         );
         let result = proxy_official_responses_ws(
-            context
-                .official_socket
-                .as_mut()
-                .expect("official websocket connected"),
-            context.client_sender,
+            context,
+            retry_available.then_some(endpoint),
             body,
-            context.state.config.request_timeout,
             usage_observer.as_mut(),
             plaintext_collaboration,
             downstream_model,
@@ -118,6 +114,16 @@ pub(super) async fn proxy_official_ws_request(
         wire_ids.restore(body);
         collaboration::restore_request(body, saved);
         match result {
+            Ok(OfficialWebSocketResponse::Refreshed(auth)) => {
+                refreshed = Some(auth);
+                retry_available = false;
+                *context.official_socket = None;
+                context
+                    .state
+                    .gateway
+                    .plugins
+                    .record_retry(&endpoint.provider_id, model, 401);
+            }
             Ok(OfficialWebSocketResponse::Completed {
                 response_id,
                 items_added,
@@ -181,8 +187,10 @@ async fn connect_and_expand_official_request(
     official_socket: &mut Option<OfficialWebSocket>,
     body: &mut Value,
     request_history: &mut Option<OfficialWebSocketState>,
+    refreshed: Option<OfficialAuthHeaders>,
 ) -> anyhow::Result<()> {
-    *official_socket = Some(connect_official_responses_ws(state, endpoint, headers).await?);
+    *official_socket =
+        Some(connect_official_responses_ws(state, endpoint, headers, refreshed).await?);
     if let Some(previous) = request_history.take() {
         expand_official_request(body, previous);
     }
@@ -213,12 +221,16 @@ async fn connect_official_responses_ws(
     state: &AppState,
     endpoint: &BoundResponsesEndpoint,
     headers: &HeaderMap,
+    refreshed: Option<OfficialAuthHeaders>,
 ) -> anyhow::Result<OfficialWebSocket> {
     let websocket_url = websocket_url_from_http_url(endpoint.url.as_str())?;
     let mut request = websocket_url.into_client_request()?;
     {
         let request_headers = request.headers_mut();
-        let (authorization, account_id) = state.upstream.bound_responses_auth(endpoint).await?;
+        let (authorization, account_id) = match refreshed {
+            Some(auth) => auth,
+            None => state.upstream.bound_responses_auth(endpoint, false).await?,
+        };
         request_headers.insert(header::AUTHORIZATION, authorization);
         if let Some(account_id) = account_id {
             request_headers.insert("chatgpt-account-id", account_id);
@@ -249,14 +261,23 @@ async fn connect_official_responses_ws(
 }
 
 async fn proxy_official_responses_ws(
-    official_socket: &mut OfficialWebSocket,
-    client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
+    context: &mut ResponsesWsContext<'_>,
+    retry_endpoint: Option<&BoundResponsesEndpoint>,
     body: &Value,
-    idle_timeout: Duration,
     mut usage_observer: Option<&mut crate::gateway::UpstreamCacheObserver>,
     plaintext_collaboration: bool,
     downstream_model: &str,
 ) -> Result<OfficialWebSocketResponse, OfficialWebSocketRequestError> {
+    let idle_timeout = context.state.config.request_timeout;
+    let official_socket =
+        context
+            .official_socket
+            .as_mut()
+            .ok_or_else(|| OfficialWebSocketRequestError {
+                source: anyhow::anyhow!("official websocket is not connected"),
+                response_started: false,
+                response_id: None,
+            })?;
     tokio::time::timeout(
         idle_timeout,
         official_socket.send(TungsteniteMessage::Text(body.to_string().into())),
@@ -309,6 +330,26 @@ async fn proxy_official_responses_ws(
             }
             _ => None,
         };
+        // An explicit first-frame rejection is safe to replay once. Never
+        // refresh after forwarding a frame, or hide an unrecoverable 401.
+        if !response_started
+            && let Some(endpoint) = retry_endpoint
+            && event
+                .as_ref()
+                .is_some_and(|v| v["type"] == "error" && v["status"] == 401)
+        {
+            match context
+                .state
+                .upstream
+                .bound_responses_auth(endpoint, true)
+                .await
+            {
+                Ok(auth) => return Ok(OfficialWebSocketResponse::Refreshed(auth)),
+                Err(_) => {
+                    tracing::warn!(provider_id = %endpoint.provider_id, "official websocket OAuth recovery unavailable")
+                }
+            }
+        }
         if plaintext_collaboration && let Some(event) = event.as_mut() {
             collaboration::restore_event(event).map_err(|error| {
                 OfficialWebSocketRequestError {
@@ -426,7 +467,7 @@ async fn proxy_official_responses_ws(
                     items_added.push(item.take());
                 }
                 response_started = true;
-                if let Err(error) = client_sender.send(client_message).await {
+                if let Err(error) = context.client_sender.send(client_message).await {
                     return Ok(OfficialWebSocketResponse::ClientWriteFailed(error));
                 }
             }

@@ -815,7 +815,7 @@ async fn stream_openai_responses(
     } else {
         None
     };
-    let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
+    let (mut request_body, mut wire_body, search) = if let Some((wire, bridge)) = bridge {
         (Some(request_body), wire, Some(bridge))
     } else if let Some(native_headers) = official_native.as_mut() {
         let mut normalized =
@@ -833,13 +833,29 @@ async fn stream_openai_responses(
     } else {
         (None, request_body, None)
     };
+    let session_keys = (
+        routing.map(|route| route.hash_key.as_str()),
+        routing.map(|route| route.context_hash_key.as_str()),
+    );
+    // Custom endpoints may support cache keys without accepting new fields.
+    // Scope an existing key on the wire only, including bridged search requests.
+    let saved_cache_key = if official_native.is_none()
+        && headers.contains_key(crate::gateway_access::DEVICE_HEADER)
+        && let Some(key) = session_keys.0
+        && let Some(field) = wire_body.get_mut("prompt_cache_key")
+        && field.is_string()
+    {
+        Some(std::mem::replace(field, Value::String(key.to_owned())))
+    } else {
+        None
+    };
     let (upstream, returned_wire_body) = executor
         .upstream
         .send_provider_json_retaining(
             provider,
             ProviderProtocol::OpenAiResponses,
             upstream_model_id,
-            routing.map(|routing| routing.hash_key.as_str()),
+            session_keys,
             official_native.as_ref().or(managed_native.as_ref()),
             wire_body,
         )
@@ -884,19 +900,25 @@ async fn stream_openai_responses(
             );
             executor
                 .upstream
-                .send_provider_json(
+                .send_provider_json_retaining(
                     provider,
                     ProviderProtocol::OpenAiResponses,
                     upstream_model_id,
-                    routing.map(|routing| routing.hash_key.as_str()),
+                    session_keys,
                     official_native.as_ref().or(managed_native.as_ref()),
                     retry_body,
                 )
                 .await
+                .map(|(response, _)| response)
         }
     } else {
         Ok(upstream)
     };
+    if request_body.is_none()
+        && let Some(original) = saved_cache_key
+    {
+        wire_body["prompt_cache_key"] = original;
+    }
     let mut request_body = request_body.take().unwrap_or(wire_body);
     restore_reasoning(&mut request_body, saved_reasoning);
     crate::protocol::convert::collaboration::restore_request(

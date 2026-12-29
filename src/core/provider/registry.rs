@@ -72,6 +72,11 @@ impl ProviderRuntime {
         // runtime copy so explicit policies and the saved config stay intact.
         if definition.is_remote_mixin()
             && definition.request_policy.session_affinity_header.is_none()
+            && !definition
+                .request_policy
+                .request_id_headers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(super::SESSION_HEADER))
         {
             definition.request_policy.session_affinity_header =
                 Some(super::SESSION_HEADER.to_owned());

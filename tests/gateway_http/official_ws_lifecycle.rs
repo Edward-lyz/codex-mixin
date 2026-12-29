@@ -472,6 +472,43 @@ async fn official_websocket_pipelined_turns_preserve_history_and_connection() {
         assert_eq!(turn["status"], "completed");
         assert_observed_usage(&turn);
     }
+    // The fixture is access-only. Preserve an unrecoverable first-frame
+    // rejection and never replay an already started response.
+    for started in [true, false] {
+        client
+            .send(WsMessage::Text(official_turn(None).to_string().into()))
+            .await
+            .unwrap();
+        fixture.next_request().await;
+        if started {
+            fixture
+                .events
+                .send(official_event("response.created", "started"))
+                .unwrap();
+        }
+        fixture
+            .events
+            .send(json!({
+                "type":"error", "status":401, "error":{"code":"token_expired","message":"expired"}
+            }))
+            .unwrap();
+        let frames =
+            tokio::time::timeout(WS_RESPONSE_TIMEOUT, websocket_response_frames(&mut client))
+                .await
+                .unwrap();
+        assert_eq!(frames.len(), if started { 2 } else { 1 });
+        let failure: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        assert_eq!(failure["type"], "response.failed");
+        assert_eq!(failure["response"]["error"]["code"], "token_expired");
+        if started {
+            fixture.assert_cancelled().await;
+        } else {
+            assert_eq!(fixture.connections.load(Ordering::SeqCst), 2);
+            assert!(fixture.requests.try_recv().is_err());
+        }
+    }
     client.send(WsMessage::Close(None)).await.unwrap();
-    fixture.assert_cancelled().await;
+    tokio::time::timeout(WS_RESPONSE_TIMEOUT, fixture.disconnected.notified())
+        .await
+        .unwrap();
 }

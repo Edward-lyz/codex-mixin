@@ -197,6 +197,22 @@ pub(crate) fn stable_session_routing(
     };
 
     if let Some(thread_id) = thread_id {
+        // A Mixin peer already folded prompt_cache_key into these opaque
+        // identifiers. Re-scope them to this device without mixing in the
+        // raw body key or unscoped client_metadata a second time.
+        if device.is_some()
+            && headers
+                .get(crate::provider::remote::ROUTE_HEADER)
+                .is_some_and(|v| v == "1")
+        {
+            let parent = read_header(CODEX_PARENT_THREAD_ID)?.unwrap_or(thread_id);
+            return Ok(Some(super::UpstreamRouting {
+                session_id: thread_id.to_owned(),
+                hash_key: uuid::Uuid::new_v5(&namespace, parent.as_bytes()).to_string(),
+                context_hash_key: uuid::Uuid::new_v5(&namespace, thread_id.as_bytes()).to_string(),
+                derived: false,
+            }));
+        }
         // Upstreams with session affinity pick the backend account from this
         // key, and opaque reasoning only decrypts on the account that produced
         // it. Forked subagents, reviews and compactions replay the parent's

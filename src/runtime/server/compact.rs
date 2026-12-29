@@ -634,7 +634,7 @@ async fn forward_official_compact(
     );
     let (authorization, account_id) = state
         .upstream
-        .bound_responses_auth(endpoint)
+        .bound_responses_auth(endpoint, false)
         .await
         .map_err(GatewayError::Other)?;
     let mut url = endpoint.url.clone();

@@ -7,6 +7,8 @@ use std::convert::Infallible;
 #[tokio::test]
 async fn sampled_window_attributes_two_shares_and_local_usage() {
     let root = tempfile::tempdir().unwrap();
+    let cache_keys = Arc::new(Mutex::new(Vec::new()));
+    let observed = cache_keys.clone();
     let used = Arc::new(AtomicUsize::new(1900));
     let usage = used.clone();
     let resumed_reads = Arc::new(AtomicUsize::new(0));
@@ -16,8 +18,11 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
     let vendor = Router::new()
         .route(
             "/v1/responses",
-            post(|Json(body): Json<Value>| async move {
+            post(move |Json(body): Json<Value>| {
+                observed.lock().unwrap().push(body["prompt_cache_key"].clone());
+                async move {
                 quota_warmup_http_response(body["model"].as_str().unwrap())
+                }
             }),
         )
         .route(
@@ -134,7 +139,7 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
         let response = client
             .post(format!("{base}{mount}/v1/responses"))
             .bearer_auth(key)
-            .json(&json!({"model":model,"input":"hello","stream":true}))
+            .json(&json!({"model":model,"input":"hello","stream":true,"prompt_cache_key":"shared"}))
             .send()
             .await
             .unwrap();
@@ -188,6 +193,15 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
         ("large-weights", "local-only"),
     ] {
         assert_eq!(send(model, key).await, StatusCode::OK);
+    }
+    {
+        let keys = cache_keys.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(keys[0].is_string() && keys[1].is_string());
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], "shared");
+        assert_ne!(keys[1], "shared");
+        assert_eq!(keys[2], "shared");
     }
     // Represent a delayed report without sleeping for over a minute. These
     // are the three real, correctly priced replies from the fixture gateway.
