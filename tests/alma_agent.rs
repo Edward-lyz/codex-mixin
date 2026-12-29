@@ -24,7 +24,7 @@ struct FakeAlmaState {
     settings: Value,
     settings_puts: usize,
     deleted_providers: Vec<String>,
-    repurpose_on_settings_get: Option<String>,
+    repurpose_on_settings_get: Option<(String, Option<String>)>,
     fail_next_delete: bool,
 }
 
@@ -89,14 +89,18 @@ async fn delete_provider(
 
 async fn get_settings(State(state): State<Arc<Mutex<FakeAlmaState>>>) -> Json<Value> {
     let mut guard = state.lock().unwrap();
-    if let Some(new_base) = guard.repurpose_on_settings_get.take()
-        && let Some(provider) = guard
+    if let Some((new_base, new_default)) = guard.repurpose_on_settings_get.take() {
+        if let Some(provider) = guard
             .providers
             .iter_mut()
             .find(|provider| provider["id"].as_str() == Some(OWNED_ID))
-    {
-        provider["baseURL"] = json!(new_base);
-        provider["models"] = json!(["custom-model"]);
+        {
+            provider["baseURL"] = json!(new_base);
+            provider["models"] = json!(["custom-model"]);
+        }
+        if let Some(model) = new_default {
+            guard.settings["chat"]["defaultModel"] = json!(model);
+        }
     }
     Json(guard.settings.clone())
 }
@@ -129,7 +133,7 @@ fn unrelated_provider() -> Value {
         "type": "openai",
         "baseURL": "https://api.example.invalid/v1",
         "enabled": true,
-        "models": ["other-model"]
+        "models": ["prior", "other-model"]
     })
 }
 
@@ -569,7 +573,7 @@ async fn disconnect_preserves_provider_repurposed_after_initial_snapshot() {
     )
     .await;
     server.state.lock().unwrap().repurpose_on_settings_get =
-        Some("https://third-party.invalid/v1".into());
+        Some(("https://third-party.invalid/v1".into(), None));
     let manifest = write_manifest(&root, &server.endpoint, "managed");
 
     let disconnected = disconnect_alma(&root).await;
@@ -679,4 +683,140 @@ async fn delete_failure_without_default_restore_enters_pending_and_retries_clean
     let state = server.state.lock().unwrap();
     assert_eq!(state.deleted_providers, vec![OWNED_ID]);
     assert_eq!(state.settings_puts, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_preserves_selected_model_when_provider_repurposed_before_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b"),
+                "temperature": 0.7
+            }
+        }),
+    )
+    .await;
+    let repurposed_model = format!("{OWNED_ID}:custom-model");
+    server.state.lock().unwrap().repurpose_on_settings_get = Some((
+        "https://third-party.invalid/v1".into(),
+        Some(repurposed_model.clone()),
+    ));
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect after concurrent repurpose + model switch failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert!(
+        state.deleted_providers.is_empty(),
+        "disconnect must preserve the repurposed provider"
+    );
+    assert_eq!(
+        state.settings_puts, 0,
+        "disconnect must re-verify ownership after reading settings and not overwrite the newly selected model"
+    );
+    assert_eq!(state.settings["chat"]["defaultModel"], repurposed_model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_clears_default_when_prior_model_removed_from_known_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            json!({
+                "id": "openai",
+                "name": "OpenAI",
+                "type": "openai",
+                "baseURL": "https://api.example.invalid/v1",
+                "enabled": true,
+                "models": ["new-prior"]
+            }),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b"),
+                "temperature": 0.7
+            },
+            "memory": {
+                "toolModel": "openai:new-prior"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect when prior model was removed failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 1);
+    assert!(
+        state.settings["chat"].get("defaultModel").is_none(),
+        "disconnect must clear chat.defaultModel when prior provider catalog confirms the old model is gone: {}",
+        state.settings
+    );
+    assert_eq!(state.settings["chat"]["temperature"], 0.7);
+    assert_eq!(state.settings["memory"]["toolModel"], "openai:new-prior");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_restores_prior_default_when_prior_provider_catalog_is_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            json!({
+                "id": "openai",
+                "name": "OpenAI",
+                "type": "openai",
+                "baseURL": "https://api.example.invalid/v1",
+                "enabled": true,
+                "models": []
+            }),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b"),
+                "temperature": 0.7
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect with unknown prior catalog failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 1);
+    assert_eq!(state.settings["chat"]["defaultModel"], "openai:prior");
 }

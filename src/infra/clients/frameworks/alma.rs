@@ -58,9 +58,9 @@ fn find_owned_provider(record: &Value, providers: &[Value]) -> anyhow::Result<Op
     Ok(matches.into_iter().next().cloned())
 }
 
-fn provider_models(provider: &Value) -> BTreeSet<&str> {
-    provider["models"]
-        .as_array()
+fn model_ids(value: Option<&Value>) -> BTreeSet<&str> {
+    value
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|model| {
@@ -69,6 +69,10 @@ fn provider_models(provider: &Value) -> BTreeSet<&str> {
                 .or_else(|| model.get("id").and_then(Value::as_str))
         })
         .collect()
+}
+
+fn provider_models(provider: &Value) -> BTreeSet<&str> {
+    model_ids(provider.get("models"))
 }
 
 fn expected_models(record: &Value) -> BTreeSet<&str> {
@@ -103,22 +107,49 @@ fn verify_owned_provider<'a>(
     )
 }
 
+fn verified_owned_provider(
+    endpoint: &str,
+    record: &Value,
+    expected_id: Option<&str>,
+) -> anyhow::Result<(Vec<Value>, Option<Value>)> {
+    let list = providers(endpoint)?;
+    let provider = find_owned_provider(record, &list)?;
+    if let Some(item) = provider.as_ref() {
+        anyhow::ensure!(
+            expected_id.is_none_or(|id| item["id"].as_str() == Some(id)),
+            "Alma owned provider identity changed"
+        );
+    }
+    Ok((list, provider))
+}
+
 fn prior_default_exists(
     value: &Value,
     providers: &[Value],
     deleting_provider_id: Option<&str>,
 ) -> bool {
-    let Some((prior_provider_id, _)) = value
+    let Some((prior_provider_id, prior_model_id)) = value
         .as_str()
         .and_then(|model| model.split_once(':'))
-        .filter(|(provider_id, _)| !provider_id.is_empty())
+        .filter(|(provider_id, model_id)| !provider_id.is_empty() && !model_id.is_empty())
     else {
         return true;
     };
-    providers.iter().any(|provider| {
+    let Some(provider) = providers.iter().find(|provider| {
         let id = provider["id"].as_str();
         id == Some(prior_provider_id) && id != deleting_provider_id
-    })
+    }) else {
+        return false;
+    };
+    let listed = provider_models(provider);
+    if !listed.is_empty() {
+        return listed.contains(prior_model_id);
+    }
+    let available = model_ids(provider.get("availableModels"));
+    if !available.is_empty() {
+        return available.contains(prior_model_id);
+    }
+    true
 }
 
 fn mark_removing(manifest: &Path, record: &mut Value) -> anyhow::Result<()> {
@@ -388,9 +419,9 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         .as_str()
         .context("invalid Alma integration record")?
         .to_owned();
-    let initial_providers = providers(&endpoint)?;
-    let provider = find_owned_provider(&record, &initial_providers)?;
-    let delete_provider = provider
+    let (_, provider) =
+        verified_owned_provider(&endpoint, &record, record["provider_id"].as_str())?;
+    let mut delete_provider = provider
         .as_ref()
         .is_some_and(|item| provider_targets_gateway(item, &record));
     let provider_id = record["provider_id"]
@@ -404,45 +435,47 @@ pub(super) fn remove(manifest: &Path) -> anyhow::Result<()> {
         // lost) the provider that chat.defaultModel still points to. Preserve
         // user choices on other providers and on a repurposed provider we keep.
         if selects_owned_provider(selected, &record, provider_id.as_deref()) {
-            let deleting_id = delete_provider.then_some(provider_id.as_deref()).flatten();
-            let before = record
-                .get("before_default")
-                .filter(|_| record["had_default"] == true)
-                .filter(|value| prior_default_exists(value, &initial_providers, deleting_id));
-            set_default(
-                &mut current,
-                before,
-                record
-                    .get("before_chat")
-                    .filter(|_| record["had_chat"] == true),
-            )?;
-            mark_removing(manifest, &mut record)?;
-            request(&endpoint, Method::PUT, "/api/settings", Some(current))?;
+            // Re-verify ownership after reading settings so a provider repurposed
+            // concurrently before settings returned keeps both itself and its model.
+            let (verified_providers, fresh) =
+                verified_owned_provider(&endpoint, &record, provider_id.as_deref())?;
+            delete_provider = fresh
+                .as_ref()
+                .is_some_and(|item| provider_targets_gateway(item, &record));
+            if delete_provider || fresh.is_none() {
+                let deleting_id = delete_provider.then_some(provider_id.as_deref()).flatten();
+                let before = record
+                    .get("before_default")
+                    .filter(|_| record["had_default"] == true)
+                    .filter(|value| prior_default_exists(value, &verified_providers, deleting_id));
+                set_default(
+                    &mut current,
+                    before,
+                    record
+                        .get("before_chat")
+                        .filter(|_| record["had_chat"] == true),
+                )?;
+                mark_removing(manifest, &mut record)?;
+                request(&endpoint, Method::PUT, "/api/settings", Some(current))?;
+            }
         }
     }
     if delete_provider {
         // Re-verify unique identity, endpoint and type right before DELETE so
-        // a provider repurposed after the initial read is preserved.
-        let latest_providers = providers(&endpoint)?;
-        if let Some(fresh) = find_owned_provider(&record, &latest_providers)? {
-            anyhow::ensure!(
-                provider_id
-                    .as_deref()
-                    .is_none_or(|id| fresh["id"].as_str() == Some(id)),
-                "Alma owned provider identity changed"
-            );
-            if provider_targets_gateway(&fresh, &record) {
-                let id = native_http::identifier(
-                    fresh["id"].as_str().context("invalid Alma provider id")?,
-                )?;
-                mark_removing(manifest, &mut record)?;
-                request(
-                    &endpoint,
-                    Method::DELETE,
-                    &format!("/api/providers/{id}"),
-                    None,
-                )?;
-            }
+        // a provider repurposed after the settings phase is preserved.
+        let (_, fresh) = verified_owned_provider(&endpoint, &record, provider_id.as_deref())?;
+        if let Some(fresh) = fresh
+            && provider_targets_gateway(&fresh, &record)
+        {
+            let id =
+                native_http::identifier(fresh["id"].as_str().context("invalid Alma provider id")?)?;
+            mark_removing(manifest, &mut record)?;
+            request(
+                &endpoint,
+                Method::DELETE,
+                &format!("/api/providers/{id}"),
+                None,
+            )?;
         }
     }
     engine::remove_record(manifest)
