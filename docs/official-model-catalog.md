@@ -12,7 +12,7 @@ https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/mode
 
 ## 刷新和选择
 
-在「模型与服务」里选中官方 Provider 后刷新模型，或者运行：
+在「服务商」里选中官方 Provider 后刷新模型，或者运行：
 
 ```bash
 codex-mixin --no-tui provider discover official
@@ -41,7 +41,7 @@ OpenAI 模型列表；不会只凭公共模板代替缺失的账号目录。未�
 同一家族，同版本按 Opus、Sonnet、Haiku 排列；`auto` 放在列表末尾。已有配置未指定排序
 模式时也使用此默认顺序。
 
-Web 面板在「模型与服务」中拖动已选模型，或使用上移、下移按钮（键盘 Alt + ↑/↓），然后点击
+Web 面板在「服务商」中拖动已选模型，或使用上移、下移按钮（键盘 Alt + ↑/↓），然后点击
 「保存模型选择」。macOS 原生 App 在模型列表的「顺序」列提供拖动及上移、下移按钮；
 通过「模型顺序」选择「家族与版本」或「手动排序」，再点击「应用更改」。拖动或移动模型会
 进入手动排序；恢复家族与版本后由 CLI 在应用时计算默认顺序。

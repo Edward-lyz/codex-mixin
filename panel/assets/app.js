@@ -7,20 +7,22 @@ const POLL_MS = 5000;
 const TOAST_MS = 4200;
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
+// Same order as the desktop console. Pages with a parent are tabs of that page.
 const PAGES = [
   { id: "home", title: t("概览") },
-  { id: "providers", title: t("模型与服务") },
-  { id: "usage", title: t("用量") },
-  { id: "context", title: t("上下文") },
-  { id: "speed", title: t("测速") },
-  { id: "routing", title: t("模型路由") },
+  { id: "providers", title: t("服务商") },
   { id: "apps", title: "Agent" },
-  { id: "plugins", title: t("插件") },
-  { id: "keys", title: t("访问密钥") },
-  { id: "advanced", title: t("高级") },
-  { id: "system", title: t("系统") },
-  { id: "logs", title: t("日志") },
+  { id: "usage", title: t("用量") },
+  { id: "plugins", title: t("插件"), section: true },
+  { id: "routing", title: t("路由") },
+  { id: "context", title: t("上下文") },
+  { id: "system", title: t("设置"), tab: t("通用"), section: true },
+  { id: "keys", title: t("访问密钥"), parent: "system" },
+  { id: "advanced", title: t("高级"), parent: "system" },
+  { id: "speed", title: t("测速"), parent: "system" },
+  { id: "logs", title: t("日志"), parent: "system" },
 ];
+const SETTINGS_TABS = PAGES.filter((page) => page.tab || page.parent).map((page) => [page.id, page.tab || page.title]);
 
 const state = {
   token: "",
@@ -69,84 +71,6 @@ function append(parent, children) {
     parent.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return parent;
-}
-
-function stagger(container) {
-  [...container.children].forEach((child, index) => child.style.setProperty("--i", String(index)));
-  return container;
-}
-
-// ---------- Springs ----------
-
-// Underdamped spring step response, normalised to settle at 1.
-function springCurve(stiffness, damping, samples = 48) {
-  const omega = Math.sqrt(stiffness);
-  const zeta = damping / (2 * omega);
-  const omegaD = omega * Math.sqrt(Math.max(1 - zeta * zeta, 1e-6));
-  const position = (t) =>
-    1 - Math.exp(-zeta * omega * t) * (Math.cos(omegaD * t) + ((zeta * omega) / omegaD) * Math.sin(omegaD * t));
-  // Duration until the envelope stays within 0.1% of rest.
-  const duration = Math.log(1000) / (zeta * omega);
-  const points = [];
-  for (let index = 0; index <= samples; index += 1) {
-    points.push(position((index / samples) * duration).toFixed(4));
-  }
-  points[samples] = "1";
-  return { easing: `linear(${points.join(", ")})`, ms: Math.round(duration * 1000) };
-}
-
-function installSprings() {
-  if (!window.CSS || !CSS.supports("transition-timing-function", "linear(0, 1)")) return;
-  const root = document.documentElement.style;
-  const gentle = springCurve(170, 21);
-  const snappy = springCurve(380, 32);
-  root.setProperty("--spring", gentle.easing);
-  root.setProperty("--spring-snappy", snappy.easing);
-  root.setProperty("--dur-spring", `${Math.min(gentle.ms, 760)}ms`);
-}
-
-// Physical spring driven per frame; used where the target moves while
-// animating (navigation indicator), so velocity carries over smoothly.
-class Spring {
-  constructor(onUpdate, stiffness = 300, damping = 28) {
-    this.onUpdate = onUpdate;
-    this.k = stiffness;
-    this.c = damping;
-    this.value = null;
-    this.velocity = 0;
-    this.target = 0;
-    this.frame = 0;
-  }
-
-  set(target) {
-    this.target = target;
-    if (this.value === null || reduceMotion.matches) {
-      this.value = target;
-      this.velocity = 0;
-      this.onUpdate(target);
-      return;
-    }
-    if (!this.frame) {
-      this.last = performance.now();
-      this.frame = requestAnimationFrame((now) => this.tick(now));
-    }
-  }
-
-  tick(now) {
-    const dt = Math.min((now - this.last) / 1000, 1 / 30);
-    this.last = now;
-    const force = -this.k * (this.value - this.target) - this.c * this.velocity;
-    this.velocity += force * dt;
-    this.value += this.velocity * dt;
-    this.onUpdate(this.value);
-    if (Math.abs(this.velocity) < 0.02 && Math.abs(this.value - this.target) < 0.05) {
-      this.value = this.target;
-      this.onUpdate(this.value);
-      this.frame = 0;
-      return;
-    }
-    this.frame = requestAnimationFrame((next) => this.tick(next));
-  }
 }
 
 // ---------- Formatting ----------
@@ -679,15 +603,13 @@ function followPanelLocation(event) {
 
 // ---------- Navigation ----------
 
-let navSpring = null;
-
 function buildNav() {
   const list = $("#nav-list");
   list.replaceChildren(
-    ...PAGES.map((page) =>
+    ...PAGES.filter((page) => !page.parent).map((page) =>
       h(
         "li",
-        null,
+        { class: page.section ? "nav-section" : null },
         h(
           "button",
           { class: "nav-item", type: "button", "data-page": page.id, onclick: () => navigate(page.id) },
@@ -697,29 +619,11 @@ function buildNav() {
       ),
     ),
   );
-  const indicator = $("#nav-indicator");
   drawPluginPageNav();
-  const horizontal = () => window.matchMedia("(max-width: 760px)").matches;
-  navSpring = new Spring((value) => {
-    indicator.style.transform = horizontal() ? `translateX(${value}px)` : `translateY(${value}px)`;
-  });
-  window.addEventListener("resize", () => placeIndicator(true));
-}
-
-function placeIndicator(immediate = false) {
-  const active = $(`.nav-item[data-page="${state.page}"]`);
-  const indicator = $("#nav-indicator");
-  if (!active || !navSpring) return;
-  const horizontal = window.matchMedia("(max-width: 760px)").matches;
-  indicator.style.width = horizontal ? `${active.offsetWidth}px` : "";
-  const target = horizontal ? active.offsetLeft : active.offsetTop;
-  if (immediate) navSpring.value = null;
-  navSpring.set(target);
-  indicator.classList.add("is-ready");
 }
 
 function navigate(pageId, options = {}) {
-  if (pageId === "models") pageId = "providers"; // merged into 模型与服务
+  if (pageId === "models") pageId = "providers"; // merged into 服务商
   if (pageId === "fusion") pageId = "routing"; // fusion became one kind of model route
   const page = PAGES.find((candidate) => candidate.id === pageId) || PAGES[0];
   const changed = state.page !== page.id;
@@ -746,13 +650,17 @@ function navigate(pageId, options = {}) {
   if (options.replace) history.replaceState(null, "", url);
   else if (changed) history.pushState(null, "", url);
   document.querySelectorAll(".nav-item").forEach((item) => {
-    if (item.dataset.page === page.id) item.setAttribute("aria-current", "page");
+    if (item.dataset.page === (page.parent || page.id)) {
+      item.setAttribute("aria-current", "page");
+      // The narrow layout scrolls the navigation sideways.
+      item.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
     else item.removeAttribute("aria-current");
   });
   document.body.dataset.page = page.id;
-  $("#page-title").textContent = page.title;
+  $("#topbar").dataset.page = page.parent || page.id;
+  $("#page-title").textContent = page.parent ? t("设置") : page.title;
   document.title = `${page.title} · Codex Mixin`;
-  placeIndicator();
   render({ animate: true });
   if (!options.skipReplacement) {
     const replacement = pluginWindowParts.pages.find((entry) => entry.replaces === page.id);
@@ -795,8 +703,6 @@ async function refresh(force = false) {
   if (!state.token) return;
   if (performance.now() - pluginWindowParts.loadedAt > 30000) void loadPluginWindowParts();
   const sequence = ++state.refreshSequence;
-  const button = $("#refresh");
-  button.classList.add("is-spinning");
   try {
     const snapshot = await api(`/api/snapshot?usage=${state.usage}`);
     if (sequence !== state.refreshSequence) return;
@@ -816,7 +722,6 @@ async function refresh(force = false) {
     updateChrome();
     if (!state.snapshot && state.page !== "plugins") render({ animate: false });
   } finally {
-    if (sequence === state.refreshSequence) setTimeout(() => button.classList.remove("is-spinning"), 420);
     if (sequence === state.refreshSequence && state.token && document.visibilityState === "visible") {
       state.timer = setTimeout(() => refresh(false), POLL_MS);
     }
@@ -839,13 +744,14 @@ function updateChrome() {
     dot.classList.add("is-bad");
     text.textContent = t("无法读取状态");
   } else if (gatewayRunning()) {
-    dot.classList.add("is-ok", "is-live");
+    dot.classList.add("is-ok");
     text.textContent = t("网关运行中 · v{0}", str(state.snapshot.status.gateway_version, "?"));
   } else {
     text.textContent = configured() ? t("网关未运行") : t("尚未配置");
   }
   const refreshed = state.snapshot?.refreshed_at_ms;
-  $("#refreshed").textContent = refreshed ? new Date(refreshed).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+  $("#refresh").title = refreshed ? t("更新于 {0}", new Date(refreshed).toLocaleTimeString("zh-CN", { hour12: false })) : "";
+  $("#foot-endpoint").textContent = gatewayRunning() ? String(state.snapshot.status.endpoint || "").replace(/^https?:\/\//, "").replace(/\/v1$/, "") : "";
 }
 
 const RENDERERS = {};
@@ -867,9 +773,10 @@ function render({ animate }) {
   if (panelSlot) {
     content = [content, pluginPanelSlot(panelSlot)].flat();
   }
+  if (SETTINGS_TABS.some(([id]) => id === state.page)) {
+    content.unshift(h("div", null, segmented(SETTINGS_TABS, state.page, (id) => navigate(id), t("设置"))));
+  }
   view.replaceChildren(...content.flat().filter(Boolean));
-  view.classList.toggle("enter", animate && !reduceMotion.matches);
-  stagger(view);
   view.setAttribute("aria-busy", String(state.busy));
   if (!animate) window.scrollTo(0, scroll);
 }
@@ -884,8 +791,7 @@ function errorCard(error) {
 }
 
 function segmented(options, current, onSelect, label, { deferSelection = false, disabled = false } = {}) {
-  const thumb = h("span", { class: "segmented-thumb", "aria-hidden": "true" });
-  const group = h("div", { class: "segmented", role: "group", "aria-label": label }, thumb);
+  const group = h("div", { class: "segmented", role: "group", "aria-label": label });
   for (const [value, text] of options) {
     group.append(
       h("button", {
@@ -897,30 +803,32 @@ function segmented(options, current, onSelect, label, { deferSelection = false, 
         text,
         onclick: (event) => {
           if (disabled || (deferSelection && value === current)) return;
-          if (!deferSelection) moveThumb(group, event.currentTarget);
+          if (!deferSelection) markPressed(group, event.currentTarget);
           onSelect(value);
         },
       }),
     );
   }
-  requestAnimationFrame(() => moveThumb(group, group.querySelector('[aria-pressed="true"]')));
   return group;
 }
 
-function moveThumb(group, button) {
-  if (!button) return;
+function markPressed(group, button) {
   group.querySelectorAll("button").forEach((node) => node.setAttribute("aria-pressed", String(node === button)));
-  const thumb = group.querySelector(".segmented-thumb");
-  thumb.style.width = `${button.offsetWidth}px`;
-  thumb.style.transform = `translateX(${button.offsetLeft}px)`;
 }
 
+// A quiet heading above an outlined group. A node passed as the note (a help
+// tip) sits beside the title instead of on its own line.
 function card(title, note, body, actions, extraClass = "") {
+  const inline = note instanceof Node;
   return h(
     "section",
-    { class: `card ${extraClass}`.trim(), "aria-label": title },
-    title || actions ? h("header", { class: "card-head" }, h("div", null, h("h2", { class: "card-title", text: title }), note ? h("p", { class: "card-note", text: note }) : null), actions ? h("div", { class: "card-actions" }, actions) : null) : null,
-    body,
+    { class: "section", "aria-label": title },
+    title || actions ? h("header", { class: "card-head" },
+      h("div", null,
+        h("h2", { class: "card-title", text: title }), inline ? note : null,
+        note && !inline ? h("p", { class: "card-note", text: note }) : null),
+      actions ? h("div", { class: "card-actions" }, actions) : null) : null,
+    h("div", { class: `card ${extraClass}`.trim() }, body),
   );
 }
 
@@ -990,7 +898,7 @@ RENDERERS.home = () => {
       h(
         "div",
         null,
-        h("div", { class: "hero-state" }, h("span", { class: `dot dot-lg ${running ? "is-ok is-live" : ""}`, "aria-hidden": "true" }), h("span", { class: "hero-label", text: running ? t("网关运行中") : t("网关已停止") })),
+        h("div", { class: "hero-state" }, h("span", { class: `dot dot-lg ${running ? "is-ok" : ""}`, "aria-hidden": "true" }), h("span", { class: "hero-label", text: running ? t("网关运行中") : t("网关已停止") })),
         h(
           "div",
           { class: "hero-meta" },
@@ -1009,14 +917,12 @@ RENDERERS.home = () => {
           : actionButton(t("启动网关"), "service_start", null, { ok: t("网关已启动") }, "btn-primary"),
       ),
     ),
-    stagger(
-      h(
-        "div",
-        { class: "grid grid-3" },
-        metricCard("Providers", counts.total, t("{0} 健康 · {1} 降级 · {2} 停用", str(counts.healthy, 0), str(counts.degraded, 0), str(counts.disabled, 0))),
-        metricCard(t("可用模型"), (state.snapshot.models || []).length),
-        metricCard(t("网关访问"), state.snapshot.gateway_auth_configured ? t("已启用密钥") : t("本机开放"), status.bind || state.snapshot.gateway_bind || ""),
-      ),
+    h(
+      "div",
+      { class: "grid grid-3" },
+      metricCard("Providers", counts.total, t("{0} 健康 · {1} 降级 · {2} 停用", str(counts.healthy, 0), str(counts.degraded, 0), str(counts.disabled, 0))),
+      metricCard(t("可用模型"), (state.snapshot.models || []).length),
+      metricCard(t("网关访问"), state.snapshot.gateway_auth_configured ? t("已启用密钥") : t("本机开放"), status.bind || state.snapshot.gateway_bind || ""),
     ),
     usageCard(),
     quotaCard(),
@@ -1057,7 +963,7 @@ async function copyText(text) {
 const HOME_USAGE_ROWS = 5;
 
 function usageCard() {
-  const rows = [...(state.snapshot.usage || [])].sort((a, b) => (b.request_count || 0) - (a.request_count || 0));
+  const rows = (state.snapshot.usage || []).toSorted((a, b) => (b.request_count || 0) - (a.request_count || 0));
   const range = segmented(
     [["1d", t("1 天")], ["7d", t("7 天")], ["30d", t("30 天")], ["all", t("全部")]],
     state.usage,
@@ -1707,7 +1613,7 @@ RENDERERS.usage = () => {
           h("td", { class: "r", text: usd(costOf(stats), stats.unpriced),
             title: stats.unpriced ? t("{0} 次回复没有标价", stats.unpriced) : null }))))));
     const limited = gateways.find(p => p.id === usagePage.remote)?.remote_limited;
-    return [toolbar, warning, stagger(usageCards(current, previous, slots)),
+    return [toolbar, warning, usageCards(current, previous, slots),
       card(days === 1 ? t("每小时用量") : t("每日用量"), days === 1
         ? t("点击小时可查看该时段各服务商的用量。") : limited ? t("仅统计本授权的用量，点击日期可筛选模型明细。") : t("包含网关上所有设备的用量，点击日期可筛选模型明细。"), usageChart(slots, keys), chartControls),
       card(selectedHour ? t("各服务商用量") : t("云端模型用量"), usagePage.slot?.label,
@@ -1722,8 +1628,8 @@ RENDERERS.usage = () => {
   return [
     toolbar,
     warning,
-    stagger(usageCards(current, previous, slots)),
-    card(days === 1 ? t("每小时用量") : t("每日用量"), t("悬停查看明细，点击柱子筛选下方回复"), usageChart(slots, keys), chartControls),
+    usageCards(current, previous, slots),
+    card(days === 1 ? t("每小时用量") : t("每日用量"), helpTip(t("悬停查看明细，点击柱子筛选下方回复")), usageChart(slots, keys), chartControls),
     card(t("回复明细"), tableNote, h("div", null, usageFilters(source, substitutions), ledger), null, "card-flush"),
   ];
 };
@@ -1956,7 +1862,7 @@ function quotaCard() {
     state.quotaFresh = false;
     body = h("div", { class: `quota-grid quota-grid-${view}` }, quotaGroups(state.quota).map((group) => quotaTile(group, view, animate)));
   }
-  return card(t("额度"), null, body, [toggle, reload]);
+  return card(t("额度"), null, body, [toggle, reload], state.quota?.length ? "card-bare" : "");
 }
 
 // Generic, read-only rendering of CLI JSON whose shape varies by provider.
@@ -1975,8 +1881,8 @@ function valueView(value, depth = 0) {
   return h("span", { text: str(value) });
 }
 
-// ---------- Models and services ----------
-// Mirrors the macOS "模型与服务" window: provider list on the left, a
+// ---------- Providers ----------
+// Mirrors the desktop "服务商" page: provider list on the left, a
 // models table and connection settings for the selected provider.
 
 function providerCatalog() {
@@ -2709,7 +2615,7 @@ async function saveModels(provider, button) {
   delete svc.drafts[provider.id];
   render({ animate: false });
 }
-// macOS-style grouped form row: label on the left, control on the right.
+// Grouped form row: label on the left, control on the right.
 function formRow(label, control, hint, help) {
   return h("div", { class: "frow" }, h("div", { class: "frow-label" }, h("span", { class: "frow-title" }, h("span", { text: label }), help ? helpTip(help) : null), hint ? h("span", { class: "frow-hint", text: hint }) : null), h("div", { class: "frow-control" }, control));
 }
@@ -3019,7 +2925,7 @@ RENDERERS.providers = () => {
       : modelsTab(selected);
   return h(
     "div",
-    { class: "svc card card-flush" },
+    { class: "svc" },
     serviceList(providers, selected),
     h(
       "section",
@@ -3063,7 +2969,7 @@ RENDERERS.speed = () => {
 
 function benchmarkResults(snapshot) {
   if (!snapshot) return card(t("结果"), null, emptyState(t("尚无测速记录"), t("开始一次测速后，结果会在这里实时更新。")));
-  const results = [...(snapshot.results || [])].sort((a, b) => (b.tps || 0) - (a.tps || 0));
+  const results = (snapshot.results || []).toSorted((a, b) => (b.tps || 0) - (a.tps || 0));
   const best = Math.max(1, ...results.map((result) => result.tps || 0));
   const done = results.length;
   const total = snapshot.total_models || done || 1;
@@ -3093,7 +2999,7 @@ function benchmarkResults(snapshot) {
       ),
     ),
   );
-  return card(t("结果"), note, h("div", null, h("div", { style: { padding: "0 20px 14px" } }, progress), results.length ? table : null, snapshot.error ? h("p", { class: "issue", style: { padding: "0 20px 16px" }, text: snapshot.error }) : null), null, "card-flush");
+  return card(t("结果"), note, h("div", null, h("div", { style: { padding: "12px 16px" } }, progress), results.length ? table : null, snapshot.error ? h("p", { class: "issue", style: { padding: "12px 16px" }, text: snapshot.error }) : null), null, "card-flush");
 }
 
 // ---------- Model routing ----------
@@ -3121,8 +3027,7 @@ const FUSION_PREVIEWS = [
 ];
 const fusionEffortMeta = (effort) => FUSION_EFFORTS.find((item) => item.id === effort) || FUSION_EFFORTS[1];
 const fusionPreviewForEffort = (effortId) => (effortId === "standard" ? "single" : effortId === "max" ? "critique" : "cascade");
-// `enter` plays the diagram's entrance once after the selection changes.
-const routing = { data: null, loading: false, error: null, selected: null, draft: null, enter: true, fusionPreview: "single", failoverSim: false };
+const routing = { data: null, loading: false, error: null, selected: null, draft: null, fusionPreview: "single", failoverSim: false };
 let routingRequest = 0;
 
 function resetRouteCatalog() {
@@ -3215,7 +3120,7 @@ function providerLogo(id, size) {
   return provider ? providerIcon(provider, size) : h("span", { class: "svc-icon svc-icon-fallback", "aria-hidden": "true", text: "?" });
 }
 
-// One SF Symbols-style glyph per route kind; the models live in the diagram.
+// One line glyph per route kind; the models live in the diagram.
 const routeGlyph = (kind, large = false) => h("span", { class: `route-glyph route-glyph-${kind}${large ? " is-large" : ""}`, "aria-hidden": "true" });
 
 // Built-in route groups: an adaptive fusion route, a never-stuck chain across
@@ -3285,7 +3190,6 @@ async function openRoute(model) {
   routing.selected = model;
   routing.draft = savedRouteDraft(route);
   routing.fusionPreview = "single";
-  routing.enter = true;
   render({ animate: false });
 }
 
@@ -3297,7 +3201,6 @@ async function startDraft(kind, template) {
     routing.draft = newDraft(kind, template, ids, models);
     routing.selected = null;
     routing.fusionPreview = "single";
-    routing.enter = true;
     render({ animate: false });
   } catch (error) {
     toast("bad", t("新建路由失败"), error.message);
@@ -3373,7 +3276,7 @@ const addNode = (label, onclick, disabled = false) => h("button", { class: "rout
 const stageHead = (text, action = null, help = null) => h("div", { class: "route-stage" },
   h("span", { class: "frow-title" }, h("span", { text }), help ? helpTip(help) : null),
   action);
-// A connector whose highlight travels toward the model that answers.
+// A connector pointing toward the model that answers.
 const flowLink = (active = true, vertical = false) => h("span", { class: `route-link${vertical ? " is-vertical" : ""}${active ? " is-active" : ""}`, "aria-hidden": "true" },
   h("span", { class: "route-link-line" }));
 const iconButton = (glyph, label, onclick, disabled = false) => h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", "aria-label": label, title: label, onclick, disabled },
@@ -3808,7 +3711,7 @@ function routeEditor(draft) {
           status)),
       more),
     h("p", { class: "route-description", text: kind.description }),
-    h("div", { class: "route-canvas" }, stagger(flow)),
+    h("div", { class: "route-canvas" }, flow),
     h("div", { class: "form route-form" },
       routeNameField(route, draft.kind === "failover"),
       draft.kind === "fusion" ? fusionAdvanced(route) : null,
@@ -3820,9 +3723,7 @@ function routeEditor(draft) {
       status.textContent = t("未保存");
     }
   });
-  if (routing.enter && !reduceMotion.matches) editor.classList.add("is-entering");
-  routing.enter = false;
-  return stagger(editor);
+  return editor;
 }
 
 RENDERERS.routing = () => {
@@ -3837,7 +3738,7 @@ RENDERERS.routing = () => {
   if (!routing.data) return h("div", { class: "skeleton" });
   const options = routeModelOptions();
   const ids = options.map((model) => model.id);
-  if (!ids.length) return card(null, null, emptyState(t("暂无可用模型"), t("先在「模型与服务」中添加供应商并选择模型，再配置模型路由。")));
+  if (!ids.length) return card(null, null, emptyState(t("暂无可用模型"), t("先在「服务商」中添加供应商并选择模型，再配置模型路由。")));
   const routes = routing.data.routes || [];
   if (!routing.draft && routes.length) {
     const initial = routes.find((route) => route.model === routing.selected) || routes[0];
@@ -3873,7 +3774,7 @@ RENDERERS.routing = () => {
         h("button", { class: "btn btn-sm btn-tinted", type: "button", text: t("启用"), "aria-label": t("启用 {0}{1}", ROUTE_PREFIX, suggestion.id), onclick: () => startDraft(suggestion.kind, suggestion) })))) : null);
   const detail = routing.draft ? routeEditor(routing.draft)
     : h("section", { class: "route-detail" }, emptyState(t("新建模型路由"), t("融合、定时与故障转移都在这里配置，保存后立即应用到网关。")));
-  return h("div", { class: "svc svc-routing card card-flush" }, side, detail);
+  return h("div", { class: "svc svc-routing" }, side, detail);
 };
 
 // ---------- Agents ----------
@@ -4186,8 +4087,8 @@ RENDERERS.apps = () => {
   function group(title, items, collapsible) {
     if (!items.length) return;
     const header = h(collapsible ? "summary" : "header", { class: "agent-group-head" });
-    const list = h("div", { class: "agent-list", role: "list" }, ...items.map((agent) => agentRow(agent, templates)));
-    const section = h(collapsible ? "details" : "section", { class: "agent-group card card-flush", "aria-label": title }, header, list);
+    const list = h("div", { class: "agent-list card card-flush", role: "list" }, ...items.map((agent) => agentRow(agent, templates)));
+    const section = h(collapsible ? "details" : "section", { class: "agent-group section", "aria-label": title }, header, list);
     if (collapsible) section.addEventListener("toggle", () => {
       if (section.isConnected && !agentView.query.trim()) agentView.showUndetected = section.open;
     });
@@ -4656,9 +4557,6 @@ function updateNativePluginPage() {
   const count = $("#plugin-installed-count");
   count.textContent = String(status.data?.plugins?.length ?? 0);
   count.hidden = !status.data;
-  const tabs = $("#plugin-tabs");
-  const activeTab = tabs?.querySelector('[aria-pressed="true"]');
-  if (tabs && activeTab) moveThumb(tabs, activeTab);
   $("#plugin-filters").hidden = tab !== "discover";
   results.setAttribute("aria-busy", String(Boolean(tab === "installed" ? status.loading : market.loading || search?.loading)));
   results.replaceChildren(...renderNativePluginResults().filter(Boolean));
@@ -4670,7 +4568,7 @@ function updateNativePluginPage() {
 function selectPluginTab(tab) {
   pluginView.tab = tab;
   const tabs = $("#plugin-tabs");
-  moveThumb(tabs, tabs.querySelectorAll("button")[tab === "discover" ? 0 : 1]);
+  markPressed(tabs, tabs.querySelectorAll("button")[tab === "discover" ? 0 : 1]);
   updateNativePluginPage();
 }
 
@@ -4973,7 +4871,7 @@ async function loadNativePluginAccounts(detail, target) {
       id: detail.id, purpose: selectedPurpose || undefined, operation, ...params,
     }, { ok: t("操作已完成"), onSuccess: refresh, confirm }, "btn-sm", output);
     const selector = purposes.length > 1 ? h("select", {
-      "aria-label": t("账号凭据"), onchange: event => {
+      class: "select select-sm", "aria-label": t("账号凭据"), onchange: event => {
         detail.accountPurpose = event.target.value;
         refresh();
       },
@@ -4990,7 +4888,7 @@ async function loadNativePluginAccounts(detail, target) {
     const vendorAction = vendor ? vendor.installed ? h("span", { text: t("厂商 CLI 已安装") })
       : button(t("安装厂商 CLI"), "install_vendor_cli", { confirmed: true },
         [t("安装厂商 CLI？"), t("插件会运行其厂商 CLI 安装程序。"), t("安装")]) : null;
-    target.replaceChildren(card(t("账户与签到"), null, h("div", {}, selector, ...entries,
+    target.replaceChildren(card(t("账户与签到"), null, h("div", { class: "form plugin-accounts" }, selector, ...entries,
       checkinOptions, ...accountActions, vendorAction, output)));
   } catch (error) {
     if (error.status !== 401 && target.isConnected) {
@@ -5000,8 +4898,8 @@ async function loadNativePluginAccounts(detail, target) {
 }
 
 function nativePluginCheckinOptions(detail, checkin, button) {
-  const time = h("input", { type: "time", value: checkin.schedule?.time || "", "aria-label": t("签到时刻") });
-  const zone = h("input", { type: "text", value: checkin.schedule?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+  const time = h("input", { class: "input", type: "time", value: checkin.schedule?.time || "", "aria-label": t("签到时刻") });
+  const zone = h("input", { class: "input", type: "text", value: checkin.schedule?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
     maxlength: "64", "aria-label": t("签到时区") });
   const status = h("div", { "aria-live": "polite" });
   const schedule = h("button", { class: "btn btn-sm", type: "button", text: t("保存签到时刻"),
@@ -5013,7 +4911,7 @@ function nativePluginCheckinOptions(detail, checkin, button) {
     }) });
   return h("div", {},
     h("p", { text: checkin.auto_checkin ? t("自动签到已开启") : t("自动签到已关闭") }),
-    time, zone, schedule, checkin.schedule ? button(t("清除签到时刻"), "clear_schedule") : null, status,
+    h("div", { class: "card-actions" }, time, zone, schedule, checkin.schedule ? button(t("清除签到时刻"), "clear_schedule") : null), status,
     ...(checkin.accounts || []).map(account => h("div", { class: "row" },
       h("span", { class: "row-main", text: [account.slot, account.outcome].filter(Boolean).join(" · ") }),
       button(account.enabled ? t("暂停签到") : t("恢复签到"),
@@ -5364,7 +5262,7 @@ function cleanPluginPageDoc(raw) {
     html: raw.html,
     styles: assets(raw.styles),
     scripts: assets(raw.scripts),
-    options: JSON.parse(JSON.stringify(options)),
+    options: structuredClone(options),
     revision: raw.revision,
     permissions: Array.isArray(raw.permissions) ? raw.permissions.filter((item) => typeof item === "string") : [],
     actions: Array.isArray(raw.actions) ? raw.actions : [],
@@ -5940,7 +5838,7 @@ RENDERERS.system = () => {
   ];
   return [
     exposureNotice(),
-    card(t("维护"), null, h("div", { class: "rows", style: { margin: "0 -18px -16px" } }, ...maintenance.map(([title, text, button]) => h("div", { class: "row" }, h("div", { class: "row-main" }, h("div", { class: "row-title", text: title }), h("div", { class: "row-sub", text })), button)))),
+    card(t("维护"), null, h("div", { class: "rows" }, ...maintenance.map(([title, text, button]) => h("div", { class: "row" }, h("div", { class: "row-main" }, h("div", { class: "row-title", text: title }), h("div", { class: "row-sub", text })), button)))),
     card(
       t("环境"),
       null,
@@ -6396,7 +6294,7 @@ RENDERERS.advanced = () => {
   const echStatus = ech.error ? t("无法读取：{0}", ech.error) : !advanced.ech ? t("读取中…") : echOn ? t("已启用") : ech.fallback_reason ? t("已自动关闭，恢复普通网络设置：{0}", ech.fallback_reason) : t("未启用");
   const echCard = card(
     t("ECH 代理访问 GPT"),
-    t("仅接管本地网关的官方 GPT 请求，保留端到端 TLS；连接失败会自动关闭并恢复普通网络设置（环境变量代理、系统静态代理，否则直连）。"),
+    helpTip(t("仅接管本地网关的官方 GPT 请求，保留端到端 TLS；连接失败会自动关闭并恢复普通网络设置（环境变量代理、系统静态代理，否则直连）。")),
     h(
       "div",
       { class: "svc-form" },
@@ -6454,7 +6352,7 @@ RENDERERS.logs = () => {
     if (value === "doctor" && !state.doctor) loadDoctor();
     render({ animate: true });
   }, t("日志类型"));
-  if (logTab === "doctor") return [h("div", null, tabs), doctorCard()];
+  if (logTab === "doctor") return doctorCard(tabs);
   const lines = selectControl("lines", [["200", t("最近 200 行")], ["500", t("最近 500 行")], ["2000", t("最近 2000 行")]], String(state.logLines));
   lines.querySelector("select").addEventListener("change", (event) => {
     state.logLines = Number(event.target.value);
@@ -6463,15 +6361,15 @@ RENDERERS.logs = () => {
   const reload = h("button", { class: "btn btn-ghost", type: "button", text: t("刷新"), onclick: loadLogs });
   const pre = h("pre", { class: "log", tabindex: "0", "aria-label": t("服务日志"), text: state.logs ?? t("读取中…") });
   requestAnimationFrame(() => (pre.scrollTop = pre.scrollHeight));
-  return [h("div", null, tabs), card(t("服务日志"), null, pre, [lines, reload], "card-flush")];
+  return card(t("服务日志"), null, pre, [tabs, lines, reload], "card-flush");
 };
 
-function doctorCard() {
+function doctorCard(tabs) {
   const rerun = h("button", { class: "btn btn-ghost", type: "button", text: t("重新诊断") });
   rerun.addEventListener("click", () => loadDoctor(rerun));
   const checks = state.doctor?.checks || [];
   const body = !state.doctor
-    ? h("div", { class: "skeleton", style: { margin: "16px 20px" } })
+    ? h("div", { class: "skeleton" })
     : h(
         "div",
         { class: "rows" },
@@ -6484,7 +6382,7 @@ function doctorCard() {
           ),
         ),
       );
-  return card(t("诊断报告"), null, body, [rerun, actionButton(t("自动修复"), "doctor_fix", null, { ok: t("修复完成") }, "btn-primary")], "card-flush");
+  return card(t("诊断报告"), null, body, [tabs, rerun, actionButton(t("自动修复"), "doctor_fix", null, { ok: t("修复完成") }, "btn-primary")], "card-flush");
 }
 
 // ---------- Context ----------
@@ -6666,7 +6564,7 @@ function contextSettingsCard(context) {
       ),
       toggle,
     ),
-    h("div", { class: "row" }, h("span", { class: "row-sub", text: t("保存后自动应用到运行中的网关。") }), save),
+    h("div", { class: "row" }, h("span", { class: "row-main row-sub", text: t("保存后自动应用到运行中的网关。") }), save),
   );
   body.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -6754,7 +6652,7 @@ RENDERERS.context = () => {
   if (!state.context) {
     const body = state.contextError
       ? h("div", { class: "notice", role: "alert" }, h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }), h("div", null, h("strong", { text: t("无法读取上下文统计") }), h("div", { class: "card-note", text: state.contextError.message })))
-      : h("div", { class: "skeleton", style: { margin: "16px 20px" } });
+      : h("div", { class: "skeleton" });
     return [card(t("上下文引擎"), null, body, [reload], "card-flush")];
   }
   const context = state.context;
@@ -6767,7 +6665,6 @@ RENDERERS.context = () => {
 // ---------- Boot ----------
 
 function boot() {
-  installSprings();
   buildNav();
   new MutationObserver(() => {
     for (const view of livePluginPanels) if (!view.iframe.isConnected) view.close();
