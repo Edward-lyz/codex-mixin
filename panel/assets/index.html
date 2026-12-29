@@ -35,26 +35,24 @@
         <span class="brand-name">Codex Mixin</span>
       </div>
       <nav class="nav" id="nav">
-        <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
         <ul class="nav-list" id="nav-list" role="list"></ul>
       </nav>
       <div class="sidebar-foot">
-        <span class="dot" id="foot-dot" aria-hidden="true"></span>
-        <span class="foot-text" id="foot-text">连接中</span>
+        <div class="foot-status">
+          <span class="dot" id="foot-dot" aria-hidden="true"></span>
+          <span class="foot-text" id="foot-text">连接中</span>
+          <span class="foot-endpoint mono" id="foot-endpoint"></span>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm" id="refresh" type="button" aria-label="立即刷新">
+          <span class="icon icon-refresh" aria-hidden="true"></span>
+        </button>
       </div>
     </aside>
 
     <main class="main" id="main" tabindex="-1">
-      <header class="topbar">
-        <div class="topbar-titles">
-          <h1 class="page-title" id="page-title"></h1>
-        </div>
-        <div class="topbar-actions">
-          <span class="refreshed mono" id="refreshed" aria-live="off"></span>
-          <button class="btn btn-ghost btn-icon" id="refresh" type="button" aria-label="立即刷新">
-            <span class="icon icon-refresh" aria-hidden="true"></span>
-          </button>
-        </div>
+      <header class="topbar" id="topbar">
+        <span class="nav-icon" aria-hidden="true"></span>
+        <h1 class="page-title" id="page-title"></h1>
       </header>
       <section class="view" id="view" aria-live="polite" aria-busy="true"></section>
     </main>
