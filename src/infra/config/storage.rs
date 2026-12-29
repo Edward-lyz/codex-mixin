@@ -5,7 +5,7 @@ use super::{
     validate_fusion_profiles,
 };
 use crate::config::ensure_config_version;
-use crate::error::ErrorReason;
+use crate::error::{ErrorReason, ReasonedError};
 use crate::provider::{CONFIG_VERSION, ProviderRegistry};
 use anyhow::{Context, anyhow};
 use base64::Engine;
@@ -153,6 +153,14 @@ pub(crate) fn load_stored_config_from_path_unlocked(
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let (plaintext, _encrypted) = decrypt_config_if_needed(path, &raw)?;
     let text = std::str::from_utf8(&plaintext)
+        .map_err(|error| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: error.to_string(),
+            diagnostic: Some(format!(
+                "gateway configuration encoding=UTF-8 byte_offset={}",
+                error.valid_up_to()
+            )),
+        })
         .with_context(|| format!("decode {} as UTF-8", path.display()))?;
     let stored_version = super::migration::stored_config_version(text);
     let mut parsed =
@@ -185,6 +193,14 @@ pub fn reconcile_stored_codex_primary() -> anyhow::Result<bool> {
     let raw = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let (plaintext, _encrypted) = decrypt_config_if_needed(&path, &raw)?;
     let text = std::str::from_utf8(&plaintext)
+        .map_err(|error| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: error.to_string(),
+            diagnostic: Some(format!(
+                "gateway configuration encoding=UTF-8 byte_offset={}",
+                error.valid_up_to()
+            )),
+        })
         .with_context(|| format!("decode {} as UTF-8", path.display()))?;
     let stored_version = super::migration::stored_config_version(text);
     let mut parsed =
@@ -712,7 +728,16 @@ fn import_stored_config_to_path(
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .context("decode Base64 configuration backup")?;
-    let text = std::str::from_utf8(&decoded).context("decode configuration backup as UTF-8")?;
+    let text = std::str::from_utf8(&decoded)
+        .map_err(|error| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: error.to_string(),
+            diagnostic: Some(format!(
+                "configuration backup encoding=UTF-8 byte_offset={}",
+                error.valid_up_to()
+            )),
+        })
+        .context("decode configuration backup as UTF-8")?;
     let config = parse_stored_config(text).context("parse configuration backup")?;
     anyhow::ensure!(
         !config.providers.is_empty(),
