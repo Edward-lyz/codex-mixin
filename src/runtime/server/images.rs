@@ -124,7 +124,7 @@ async fn forward_native_image_request(
         .map_err(|error| GatewayError::Other(error.into()))?;
     let (authorization, account_id) = state
         .upstream
-        .bound_responses_auth(&endpoint)
+        .bound_responses_auth(&endpoint, false)
         .await
         .map_err(GatewayError::Other)?;
     let mut request = state

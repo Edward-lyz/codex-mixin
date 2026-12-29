@@ -227,7 +227,17 @@ impl UpstreamAccess {
     pub(crate) async fn bound_responses_auth(
         &self,
         endpoint: &BoundResponsesEndpoint,
+        refresh: bool,
     ) -> anyhow::Result<(HeaderValue, Option<HeaderValue>)> {
+        if refresh {
+            return crate::provider::auth::official::force_refresh_official_headers_for_binding(
+                &endpoint.auth_path,
+                &self.official_client,
+                endpoint.account_id.as_deref(),
+            )
+            .await?
+            .context("the bound account does not support token refresh");
+        }
         let cache = {
             let mut caches = self.official_account_auth.lock().await;
             caches
@@ -301,13 +311,16 @@ impl UpstreamAccess {
         prefer_websocket: bool,
     ) -> Result<(reqwest::Response, OfficialResponsesBody), GatewayError> {
         let (authorization, account_id) = self
-            .bound_responses_auth(endpoint)
+            .bound_responses_auth(endpoint, false)
             .await
             .map_err(GatewayError::Other)?;
         let url = endpoint.url.clone();
         // A first-frame WebSocket rejection has not delivered any events.
         // Give a 401 the same one-shot OAuth recovery as an HTTP rejection.
         let (response, body) = if prefer_websocket
+            // Approved plugin headers belong to this attempt, not a reusable
+            // handshake. Only the HTTP sender applies them to each request.
+            && self.plugin_headers.is_empty()
             && url.path() == "/backend-api/codex/responses"
             && body.0.get("stream").and_then(Value::as_bool) == Some(true)
             && body.0.get("previous_response_id").is_none()

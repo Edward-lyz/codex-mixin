@@ -299,7 +299,7 @@ impl UpstreamAccess {
             provider,
             protocol,
             upstream_model_id,
-            hash_key,
+            (hash_key, None),
             native_headers,
             body,
         )
@@ -312,7 +312,7 @@ impl UpstreamAccess {
         provider: &ProviderRuntime,
         protocol: ProviderProtocol,
         upstream_model_id: &str,
-        hash_key: Option<&str>,
+        session_keys: (Option<&str>, Option<&str>),
         native_headers: Option<&reqwest::header::HeaderMap>,
         body: Value,
     ) -> Result<(reqwest::Response, Value), GatewayError> {
@@ -323,7 +323,7 @@ impl UpstreamAccess {
                     provider,
                     protocol,
                     upstream_model_id,
-                    hash_key,
+                    session_keys.0,
                     body,
                 )
                 .await;
@@ -348,7 +348,7 @@ impl UpstreamAccess {
             .or(native_headers)
             .or(official_headers.as_ref());
         let (response, body) = self
-            .send_provider_json_once(provider, protocol, hash_key, target, headers, body)
+            .send_provider_json_once(provider, protocol, session_keys, target, headers, body)
             .await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok((response, body));
@@ -374,8 +374,15 @@ impl UpstreamAccess {
         self.plugins
             .record_retry(provider.id(), upstream_model_id, response.status().as_u16());
         drop(response);
-        self.send_provider_json_once(provider, protocol, hash_key, target, Some(&refreshed), body)
-            .await
+        self.send_provider_json_once(
+            provider,
+            protocol,
+            session_keys,
+            target,
+            Some(&refreshed),
+            body,
+        )
+        .await
     }
 
     /// Collected replies retain the ordinary client's absolute deadline.
@@ -387,7 +394,7 @@ impl UpstreamAccess {
         &self,
         provider: &ProviderRuntime,
         protocol: ProviderProtocol,
-        hash_key: Option<&str>,
+        (hash_key, context_key): (Option<&str>, Option<&str>),
         url: reqwest::Url,
         headers: Option<&reqwest::header::HeaderMap>,
         body: Value,
@@ -414,9 +421,19 @@ impl UpstreamAccess {
             Some(headers) => base.headers(headers.clone()),
             None => provider.apply_auth_for_protocol(base, protocol),
         };
-        let request = provider
+        let mut request = provider
             .apply_session_affinity(authenticated, hash_key)
             .header(reqwest::header::ACCEPT, "text/event-stream");
+        // A paired host needs the thread's own archive key even when the
+        // upstream account follows the parent. Send only opaque IDs.
+        if provider.definition().is_remote_mixin()
+            && let Some(thread) = context_key
+        {
+            request = request.header("thread-id", thread);
+            if let Some(parent) = hash_key.filter(|parent| *parent != thread) {
+                request = request.header("x-codex-parent-thread-id", parent);
+            }
+        }
         let sent = self.send_json_retaining(request, body, None).await;
         if !custom_sse {
             return sent;
@@ -572,7 +589,7 @@ impl UpstreamAccess {
             .send_provider_json_once(
                 provider,
                 protocol,
-                hash_key,
+                (hash_key, None),
                 target_url,
                 Some(&headers),
                 body,
@@ -616,7 +633,7 @@ impl UpstreamAccess {
         self.send_provider_json_once(
             provider,
             protocol,
-            hash_key,
+            (hash_key, None),
             target_url,
             Some(&headers),
             body,

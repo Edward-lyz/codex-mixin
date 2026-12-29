@@ -103,7 +103,7 @@ pub(super) async fn realtime_call(
             set_official_call_query(&mut url, uri.query(), is_live);
             let (authorization, account_id) = state
                 .upstream
-                .bound_responses_auth(&endpoint)
+                .bound_responses_auth(&endpoint, false)
                 .await
                 .map_err(GatewayError::Other)?;
             let mut request = state

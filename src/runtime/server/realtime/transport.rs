@@ -169,8 +169,10 @@ async fn connect_realtime_ws(
                 set_mapped_query(&mut url, uri.query(), upstream_model_id.as_deref(), None)?;
                 url
             };
-            let (authorization, account_id) =
-                state.upstream.bound_responses_auth(&endpoint).await?;
+            let (authorization, account_id) = state
+                .upstream
+                .bound_responses_auth(&endpoint, false)
+                .await?;
             (
                 url,
                 RealtimeWebsocketAuth::Official {
