@@ -308,7 +308,10 @@ static SPECS: [ProviderSpec; 14] = [
         declares_model_capabilities: true,
         default_managed_auth_bridge: None,
         seed_models: Vec::new,
-        request_policy: ProviderRequestPolicy::default,
+        request_policy: || ProviderRequestPolicy {
+            session_affinity_header: Some(super::SESSION_HEADER.to_owned()),
+            ..ProviderRequestPolicy::default()
+        },
     },
     ProviderSpec {
         preset: ProviderPreset::Custom,

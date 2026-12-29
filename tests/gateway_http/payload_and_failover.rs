@@ -2704,10 +2704,11 @@ async fn retries_official_responses_after_a_413() {
     let requests_for_route = requests.clone();
     let official = Router::new().route(
         "/backend-api/codex/responses",
-        post(move |body: Body| {
+        post(move |headers: HeaderMap, body: Body| {
             let attempts = attempts_for_route.clone();
             let requests = requests_for_route.clone();
             async move {
+                assert_eq!(headers["session-id"], "retry-session");
                 let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 requests
                     .lock()
@@ -2745,6 +2746,7 @@ async fn retries_official_responses_after_a_413() {
     let gateway_url = spawn_gateway_with_config(config).await;
     let mut request = responses_request();
     request["model"] = json!("gpt-5.5");
+    request["prompt_cache_key"] = json!("retry-key");
     request["input"].as_array_mut().unwrap().push(json!({
         "type":"message",
         "role":"user",
@@ -2754,6 +2756,7 @@ async fn retries_official_responses_after_a_413() {
     let response = reqwest::Client::new()
         .post(format!("{gateway_url}/v1/responses"))
         .bearer_auth("gateway-key")
+        .header("session_id", "retry-session")
         .json(&request)
         .send()
         .await
@@ -2762,6 +2765,11 @@ async fn retries_official_responses_after_a_413() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     let recorded = requests.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .all(|body| body["prompt_cache_key"] == "retry-key")
+    );
     let image_url = recorded[1]["input"]
         .as_array()
         .unwrap()

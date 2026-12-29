@@ -764,7 +764,7 @@ async fn stream_openai_responses(
         ..
     } = ctx;
     let managed_native = executor.upstream.native_auth_headers(provider).await?;
-    let official_native = executor
+    let mut official_native = executor
         .upstream
         .official_account_headers(provider, headers)
         .await?;
@@ -817,9 +817,17 @@ async fn stream_openai_responses(
     };
     let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
         (Some(request_body), wire, Some(bridge))
-    } else if official_native.is_some() {
+    } else if let Some(native_headers) = official_native.as_mut() {
         let mut normalized =
             crate::upstream::normalize_official_responses_body(request_body.clone())?;
+        let (affinity_headers, _) = crate::upstream::prepare_official_session_affinity(
+            headers,
+            &mut normalized,
+            routing.map(|routing| routing.hash_key.as_str()),
+        );
+        if let Some(session) = affinity_headers.get(crate::provider::SESSION_HEADER) {
+            native_headers.insert(crate::provider::SESSION_HEADER, session.clone());
+        }
         crate::protocol::call_ids::Projection::apply(&mut normalized, None);
         (Some(request_body), normalized, None)
     } else {

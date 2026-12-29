@@ -251,9 +251,11 @@ async fn assert_handshake_cancelled(graceful: bool) {
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     let started = Arc::new(Notify::new());
     let disconnected = Arc::new(Notify::new());
+    let session = uuid::Uuid::new_v4().to_string();
     tokio::spawn({
         let started = started.clone();
         let disconnected = disconnected.clone();
+        let expected = session.clone();
         async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut received = Vec::new();
@@ -267,6 +269,12 @@ async fn assert_handshake_cancelled(graceful: bool) {
                 }
             }
             // Deliberately never send the 101 upgrade response.
+            assert!(
+                String::from_utf8(received)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case(&format!("session-id: {expected}")))
+            );
             started.notify_one();
             match socket.read(&mut buf).await {
                 Ok(0) => {}
@@ -277,10 +285,12 @@ async fn assert_handshake_cancelled(graceful: bool) {
         }
     });
     let (gateway, _auth) = spawn_official_lifecycle_gateway(upstream).await;
-    let session = uuid::Uuid::new_v4().to_string();
-    let (mut client, _) = connect_async(lifecycle_client_request(&gateway, &session))
-        .await
-        .unwrap();
+    let mut request = lifecycle_client_request(&gateway, &session);
+    if !graceful {
+        let value = request.headers_mut().remove("session-id").unwrap();
+        request.headers_mut().insert("session_id", value);
+    }
+    let (mut client, _) = connect_async(request).await.unwrap();
     client
         .send(WsMessage::Text(official_turn(None).to_string().into()))
         .await

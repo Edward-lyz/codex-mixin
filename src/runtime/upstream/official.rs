@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::UpstreamAccess;
 use crate::error::GatewayError;
 use crate::protocol::convert::is_gateway_thinking;
+use crate::provider::{SESSION_HEADER, SESSION_HEADER_ALIAS};
 
 /// Headers the official backend understands from the Codex client. Kept at
 /// the transport boundary; the server forwards them verbatim.
@@ -29,7 +30,7 @@ pub(crate) const FORWARDED_OFFICIAL_HEADERS: &[&str] = &[
     "openai-project",
     "user-agent",
     "accept-language",
-    "session-id",
+    SESSION_HEADER,
     "x-session-id",
     "thread-id",
     "x-client-request-id",
@@ -57,6 +58,85 @@ pub(crate) fn forward_official_headers(
         }
     }
     request
+}
+
+pub(crate) enum SavedPromptCacheKey {
+    Unchanged,
+    Inserted,
+    Replaced(Value),
+}
+
+impl SavedPromptCacheKey {
+    pub(crate) fn restore(self, body: &mut Value) {
+        if let Some(object) = body.as_object_mut() {
+            match self {
+                Self::Unchanged => {}
+                Self::Replaced(value) => {
+                    object.insert("prompt_cache_key".to_owned(), value);
+                }
+                Self::Inserted => {
+                    object.remove("prompt_cache_key");
+                }
+            }
+        }
+    }
+}
+
+/// Canonicalize the session header. Only paired requests need the device-scoped
+/// cache key on the wire. Keep local request bodies unchanged.
+pub(crate) fn prepare_official_session_affinity<'a>(
+    headers: &'a HeaderMap,
+    body: &mut Value,
+    session_key: Option<&str>,
+) -> (std::borrow::Cow<'a, HeaderMap>, SavedPromptCacheKey) {
+    let scope_to_session = headers.contains_key(crate::gateway_access::DEVICE_HEADER);
+    let existing_session = headers
+        .get(SESSION_HEADER)
+        .filter(|value| !value.is_empty());
+    let desired_header = if scope_to_session {
+        session_key.and_then(|key| HeaderValue::from_str(key).ok())
+    } else if existing_session.is_none() {
+        headers
+            .get(SESSION_HEADER_ALIAS)
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .or_else(|| session_key.and_then(|key| HeaderValue::from_str(key).ok()))
+    } else {
+        None
+    };
+    let headers = if let Some(value) = desired_header
+        && existing_session != Some(&value)
+    {
+        // Preserve caller identity for socket isolation, never for forwarding.
+        let mut selected = HeaderMap::new();
+        for name in FORWARDED_OFFICIAL_HEADERS
+            .iter()
+            .copied()
+            .chain(super::responses_websocket::SOCKET_IDENTITY_HEADERS)
+        {
+            if let Some(value) = headers.get(name) {
+                selected.insert(name, value.clone());
+            }
+        }
+        selected.insert(SESSION_HEADER, value);
+        std::borrow::Cow::Owned(selected)
+    } else {
+        std::borrow::Cow::Borrowed(headers)
+    };
+
+    let saved = if scope_to_session
+        && let Some(key) = session_key
+        && let Some(object) = body.as_object_mut()
+        && object.get("prompt_cache_key").and_then(Value::as_str) != Some(key)
+    {
+        object
+            .insert("prompt_cache_key".to_owned(), Value::String(key.to_owned()))
+            .map_or(SavedPromptCacheKey::Inserted, SavedPromptCacheKey::Replaced)
+    } else {
+        SavedPromptCacheKey::Unchanged
+    };
+
+    (headers, saved)
 }
 
 impl UpstreamAccess {
@@ -225,7 +305,9 @@ impl UpstreamAccess {
             .await
             .map_err(GatewayError::Other)?;
         let url = endpoint.url.clone();
-        if prefer_websocket
+        // A first-frame WebSocket rejection has not delivered any events.
+        // Give a 401 the same one-shot OAuth recovery as an HTTP rejection.
+        let (response, body) = if prefer_websocket
             && url.path() == "/backend-api/codex/responses"
             && body.0.get("stream").and_then(Value::as_bool) == Some(true)
             && body.0.get("previous_response_id").is_none()
@@ -241,12 +323,13 @@ impl UpstreamAccess {
                 )
                 .await?
         {
-            return Ok((response, body));
-        }
-        let request = self
-            .official_responses_request(endpoint, headers, authorization, account_id)
-            .await?;
-        let (response, body) = self.send_json_retaining(request, body, None).await?;
+            (response, body)
+        } else {
+            let request = self
+                .official_responses_request(endpoint, headers, authorization, account_id)
+                .await?;
+            self.send_json_retaining(request, body, None).await?
+        };
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok((response, body));
         }

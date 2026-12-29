@@ -39,7 +39,7 @@ use transport_log::{OfficialTransport, TransportTrace, attach_trace, take_trace}
 
 pub(crate) use official::{
     BoundResponsesEndpoint, CachedOfficialAuth, FORWARDED_OFFICIAL_HEADERS,
-    forward_official_headers, normalize_official_responses_body,
+    forward_official_headers, normalize_official_responses_body, prepare_official_session_affinity,
 };
 
 pub type AnthropicByteStream = BoxStream<'static, Result<Bytes, reqwest::Error>>;

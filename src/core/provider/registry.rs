@@ -65,9 +65,17 @@ pub struct ProviderRuntime {
 
 impl ProviderRuntime {
     pub(super) fn new(
-        definition: ProviderDefinition,
+        mut definition: ProviderDefinition,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
+        // Existing pairings predate the preset default. Upgrade only the
+        // runtime copy so explicit policies and the saved config stay intact.
+        if definition.is_remote_mixin()
+            && definition.request_policy.session_affinity_header.is_none()
+        {
+            definition.request_policy.session_affinity_header =
+                Some(super::SESSION_HEADER.to_owned());
+        }
         definition.validate()?;
         let adapter = adapter_for(&definition);
         let api_url = endpoint_url(&definition.base_url, &definition.api_path)

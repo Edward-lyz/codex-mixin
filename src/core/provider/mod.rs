@@ -85,6 +85,9 @@ pub(crate) use auth::aws_sigv4::sign_request as sign_aws_request;
 pub(crate) use types::{AUTO_REVIEW_MODEL_ID, is_official_model_slug};
 
 pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+// Paired gateways emit the canonical spelling and accept legacy clients at ingress.
+pub(crate) const SESSION_HEADER: &str = "session-id";
+pub(crate) const SESSION_HEADER_ALIAS: &str = "session_id";
 
 /// Client-facing label; routing continues to use the separate catalog slug.
 pub fn provider_model_display_name(model: &ProviderModel, provider: &ProviderDefinition) -> String {

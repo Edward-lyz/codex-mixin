@@ -19,7 +19,9 @@ use crate::protocol::sse::{
     encode_raw_event, response_failed_payload, response_failed_payload_with_error,
 };
 
-const MAX_IDLE_SOCKETS: usize = 16;
+// Shared gateways serve dozens of concurrent remote devices alongside local
+// threads; 64 idle slots avoid evicting active sessions between turns.
+const MAX_IDLE_SOCKETS: usize = 64;
 const SOCKET_IDLE_LIMIT: Duration = Duration::from_secs(60);
 const SOCKET_PROBE_AFTER: Duration = Duration::from_secs(10);
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -27,6 +29,14 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(300);
 const HANDSHAKE_COOLDOWN: Duration = Duration::from_secs(15);
 const MAX_HISTORY_ITEMS: usize = 16_384;
+// Keep the old pool's total fingerprint budget (16 full histories, 8 MiB)
+// even when many more short conversations fit in the socket pool.
+const MAX_IDLE_FINGERPRINTS: usize = 16 * MAX_HISTORY_ITEMS;
+pub(super) const SOCKET_IDENTITY_HEADERS: [&str; 3] = [
+    "authorization",
+    "x-api-key",
+    crate::gateway_access::DEVICE_HEADER,
+];
 const RESPONSES_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const TURN_METADATA_HEADERS: [(&str, &str); 5] = [
     ("x-codex-turn-state", "x-codex-turn-state"),
@@ -50,7 +60,7 @@ struct IdleSocket {
     socket: UpstreamWebSocket,
     idle_since: Instant,
     fields: Digest,
-    prefix: Vec<[u8; 32]>,
+    prefix: Box<[[u8; 32]]>,
     response_id: String,
 }
 
@@ -107,7 +117,7 @@ impl UpstreamAccess {
         let historical_items = idle
             .as_ref()
             .filter(|entry| entry.fields.as_ref() == fields.as_ref())
-            .and_then(|entry| items.strip_prefix(entry.prefix.as_slice()))
+            .and_then(|entry| items.strip_prefix(entry.prefix.as_ref()))
             .filter(|new_items| !new_items.is_empty())
             .map_or(0, |new_items| items.len() - new_items.len());
         attach_turn_metadata(headers, &mut body);
@@ -213,19 +223,22 @@ impl UpstreamAccess {
                         && let Some(id) = response_id.filter(|id| !id.is_empty())
                     {
                         items.extend(completed_items);
+                        let prefix = items.into_boxed_slice();
                         let mut pool = pool.lock().await;
                         pool.idle.retain(|entry| entry.key.as_ref() != key.as_ref());
+                        let mut total = prefix.len() + pool.idle.iter().map(|entry| entry.prefix.len()).sum::<usize>();
+                        while total > MAX_IDLE_FINGERPRINTS || pool.idle.len() >= MAX_IDLE_SOCKETS {
+                            let Some(oldest) = pool.idle.pop_front() else { break };
+                            total -= oldest.prefix.len();
+                        }
                         pool.idle.push_back(IdleSocket {
                             key,
                             socket,
                             idle_since: Instant::now(),
                             fields,
-                            prefix: items,
+                            prefix,
                             response_id: id,
                         });
-                        if pool.idle.len() > MAX_IDLE_SOCKETS {
-                            pool.idle.pop_front();
-                        }
                     }
                     yield Ok(bytes);
                     break;
@@ -343,11 +356,12 @@ fn socket_key(
     authorization: &HeaderValue,
     account_id: Option<&HeaderValue>,
 ) -> Option<Digest> {
-    headers
-        .get("thread-id")
-        .or_else(|| headers.get("session-id"))
-        .or_else(|| headers.get("x-session-id"))
-        .filter(|value| !value.is_empty())?;
+    // Only canonical, forwarded identities can enable reuse. The ingress
+    // alias is normalized before this point and never authorizes reuse alone.
+    ["thread-id", crate::provider::SESSION_HEADER, "x-session-id"]
+        .into_iter()
+        .filter_map(|name| headers.get(name))
+        .find(|value| !value.is_empty())?;
     let mut key = ring::digest::Context::new(&SHA256);
     for identity in [url.as_str(), provider_id] {
         key.update(&identity.len().to_le_bytes());
@@ -357,7 +371,7 @@ fn socket_key(
         .iter()
         .copied()
         .filter(|name| !TURN_METADATA_HEADERS.iter().any(|(turn, _)| name == turn))
-        .chain(["authorization", "x-api-key"])
+        .chain(SOCKET_IDENTITY_HEADERS)
         .map(|name| headers.get(name));
     for value in [Some(authorization), account_id]
         .into_iter()
