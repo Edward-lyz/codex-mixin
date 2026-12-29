@@ -229,7 +229,7 @@ impl MapperState {
         Ok(events)
     }
 
-    pub(super) fn incomplete_chat(&mut self, reason: &str) -> Bytes {
+    pub(super) fn incomplete_chat(&mut self, reason: Option<&str>) -> Bytes {
         for (key, stream) in &self.chat_tools {
             if self.output[stream.output_index]["type"] == "function_call"
                 && let Some(block) = self.tools.get(key)
@@ -244,7 +244,10 @@ impl MapperState {
         }
         let mut response = self.completed_response();
         response["status"] = json!("incomplete");
-        response["incomplete_details"] = json!({"reason":reason});
+        response["incomplete_details"] = match reason {
+            Some(reason) => json!({"reason":reason}),
+            None => json!({}),
+        };
         chat_event(
             "response.incomplete",
             json!({"type":"response.incomplete","response":response}),

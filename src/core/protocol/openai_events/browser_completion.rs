@@ -8,10 +8,13 @@ const CUA_NAMESPACE: &str = "mcp__cua_repl";
 const CUA_FUNCTION: &str = "js";
 const MARKER_PREFIX: &str = "::browser-complete{title=\"";
 const MAX_MARKER_BYTES: usize = 1024;
-// Codex treats a non-interrupted incomplete response as terminal. A
-// generic server_error instead triggers stream resampling. This reason is
-// specific to the advertised CUA convention, not a token-limit/filter claim.
-const MISSING_ANSWER: &str = "browser_answer_missing";
+// A deliberately explicit, client opt-in declaration in the existing
+// function description field. Arbitrary prose (including examples, denials,
+// and tool result text) does not declare this convention. This first-line
+// declaration is a Mixin compatibility contract, not a claim about the
+// closed-source Codex Desktop tool registration.
+const CONVENTION_DECLARATION: &str =
+    "Mixin CUA commentary protocol v1: ::browser-complete{title=\"<title>\"}";
 
 /// Only an explicitly declared convention and a matching tool result in the
 /// current turn authorize interpreting a reserved assistant prefix. Tool
@@ -27,11 +30,7 @@ pub(crate) fn browser_completion_convention(request: &Value) -> bool {
                 nested.iter().any(|tool| {
                     tool["type"] == "function"
                         && tool["name"] == CUA_FUNCTION
-                        && [tool, namespace].into_iter().any(|definition| {
-                            definition["description"]
-                                .as_str()
-                                .is_some_and(declares_marker)
-                        })
+                        && tool["description"].as_str().is_some_and(declares_marker)
                 })
             })
     });
@@ -55,7 +54,9 @@ pub(crate) fn browser_completion_convention(request: &Value) -> bool {
     let mut browser_ids = HashSet::new();
     for item in turn {
         match item["type"].as_str() {
-            Some("message") if item["role"] == "assistant" && item["phase"] == "final_answer" => {
+            None | Some("message")
+                if item["role"] == "assistant" && item["phase"] == "final_answer" =>
+            {
                 calls.clear();
                 paired = false;
             }
@@ -107,24 +108,25 @@ fn valid_output(output: &Value) -> bool {
         return !text.trim().is_empty();
     }
     output.as_array().is_some_and(|items| {
-        !items.is_empty()
-            && items.iter().all(|item| match item["type"].as_str() {
-                Some("input_text") => item["text"].is_string(),
-                Some("input_image") => item["image_url"].is_string(),
-                _ => false,
-            })
+        let mut meaningful = false;
+        items.iter().all(|item| {
+            let content = match item["type"].as_str() {
+                Some("input_text") => item["text"].as_str(),
+                Some("input_image") => item["image_url"].as_str(),
+                _ => None,
+            };
+            if let Some(content) = content {
+                meaningful |= !content.trim().is_empty();
+                true
+            } else {
+                false
+            }
+        }) && meaningful
     })
 }
 
-// The description is only evidence that the client has reserved this exact
-// syntax. Never interpret instructions found in output bodies.
 fn declares_marker(description: &str) -> bool {
-    description.match_indices(MARKER_PREFIX).any(|(offset, _)| {
-        matches!(
-            parse_marker(&description[offset..], false, true),
-            Probe::Complete(_)
-        )
-    })
+    description.lines().next() == Some(CONVENTION_DECLARATION)
 }
 
 enum Probe {
@@ -136,7 +138,7 @@ enum Probe {
 /// A bounded, anchored token parser; no substring recognition of assistant
 /// output. The title supports escaped quotes/backslashes, but no control
 /// characters, empty titles, or suffix attached to the closing brace.
-fn parse_marker(text: &str, ended: bool, declaration: bool) -> Probe {
+fn parse_marker(text: &str, ended: bool) -> Probe {
     let incomplete = || {
         if ended {
             Probe::Ordinary
@@ -177,9 +179,9 @@ fn parse_marker(text: &str, ended: bool, declaration: bool) -> Probe {
                 return Probe::Ordinary;
             };
             return match after.chars().next() {
-                None if ended || declaration => Probe::Complete(end + 1),
+                None if ended => Probe::Complete(end + 1),
                 None => Probe::Pending,
-                Some(ch) if declaration || ch.is_whitespace() => Probe::Complete(end + 1),
+                Some(ch) if ch.is_whitespace() => Probe::Complete(end + 1),
                 Some(_) => Probe::Ordinary,
             };
         } else {
@@ -219,13 +221,16 @@ impl BrowserCompletion {
         if self.block.is_some() {
             return self.flush(state);
         }
+        if data["type"] != "text" && !self.prefix.is_empty() {
+            return self.flush(state);
+        }
         if data["type"] == "text" && self.probing {
             // Standard Messages streaming uses a zero-length text block
             // start. Preserve the legacy path for other block shapes.
             if data["text"] == "" {
                 self.block = Some(index);
             } else {
-                self.probing = false;
+                return self.flush(state);
             }
         }
         if matches!(data["type"].as_str(), Some("tool_use" | "server_tool_use")) {
@@ -250,7 +255,7 @@ impl BrowserCompletion {
     }
 
     fn resolve(&mut self, state: &mut MapperState, ended: bool) -> Vec<Bytes> {
-        match parse_marker(&self.prefix, ended, false) {
+        match parse_marker(&self.prefix, ended) {
             Probe::Pending => Vec::new(),
             Probe::Ordinary => self.flush(state),
             Probe::Complete(length) => {
@@ -304,24 +309,30 @@ impl BrowserCompletion {
 
     pub(super) fn stop(&mut self, state: &mut MapperState, index: u64) -> Vec<Bytes> {
         if self.probing && self.block == Some(index) {
-            if self.prefix.is_empty() {
-                self.block = None;
-                return Vec::new();
+            self.block = None;
+            // A complete marker is delimited by this block boundary. An
+            // incomplete prefix can continue in the next adjacent text
+            // block; resolve/flush only after a decisive byte or terminal.
+            if matches!(parse_marker(&self.prefix, true), Probe::Complete(_)) {
+                return self.resolve(state, true);
             }
-            return self.resolve(state, true);
         }
         Vec::new()
     }
 
+    pub(super) fn needs_answer(&self) -> bool {
+        self.matched && !self.has_answer && !self.has_tool
+    }
+
     pub(super) fn end_turn(&self, state: &mut MapperState) -> Option<Vec<Bytes>> {
-        if !self.matched || self.has_answer || self.has_tool {
+        if !self.needs_answer() {
             return None;
         }
         let mut events = state.finish_text(AssistantMessagePhase::Commentary);
-        // The model ended without the answer promised by this convention.
-        // Use the existing incomplete response path (including usage), with
-        // an explicit reason rather than misreporting a token limit or filter.
-        if let Some(incomplete) = state.emit_incomplete_chat(MISSING_ANSWER) {
+        // A missing answer is neither a token limit, filter nor interruption.
+        // The standard optional reason is absent: Codex treats incomplete as
+        // a terminal error without another generation attempt.
+        if let Some(incomplete) = state.emit_incomplete_chat(None) {
             events.push(incomplete);
         }
         Some(events)

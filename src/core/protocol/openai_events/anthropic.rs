@@ -136,7 +136,11 @@ where
             }
             return;
         }
-        pending.extend(state.finalize_anthropic(image_routes.as_ref()));
+        if let Some(events) = browser.end_turn(&mut state) {
+            pending.extend(events);
+        } else {
+            pending.extend(state.finalize_anthropic(image_routes.as_ref()));
+        }
         if let Some(combined) = coalesce_events(&mut pending) {
             yield Ok(combined);
         }
@@ -560,10 +564,10 @@ fn handle_anthropic_event(
             if !state.native_messages && anthropic_output_truncated(data) {
                 return Ok(state.finalize_chat_incomplete("max_output_tokens"));
             }
-            if stop_reason.is_some_and(|reason| reason != "tool_use")
-                && let Some(events) = browser.end_turn(state)
-            {
-                return Ok(events);
+            // A stop reason is not the end of the stream. Wait for
+            // message_stop or trusted EOF so later usage/error frames win.
+            if stop_reason.is_some_and(|reason| reason != "tool_use") && browser.needs_answer() {
+                return Ok(Vec::new());
             }
             match stop_reason {
                 Some("tool_use") => Ok(state.finish_text(AssistantMessagePhase::Commentary)),
