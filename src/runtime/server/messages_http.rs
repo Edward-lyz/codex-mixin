@@ -180,15 +180,17 @@ pub(super) async fn messages_body(
     } else {
         cache_breakpoint_body(provider, upstream_model_id, &request)?
     };
-    let first = state
-        .upstream
-        .anthropic_stream_with_web_search_retry(
+    // One Messages operation session spans the initial send and its 413 image
+    // fallback so an already-started 429 recovery budget is not reset by 413.
+    let recovery_session = crate::upstream::new_anthropic_recovery_session();
+    let first = recovery_session
+        .scope(state.upstream.anthropic_stream_with_web_search_retry(
             provider,
             request,
             hash_key.as_deref(),
             client_beta.as_deref(),
             &mut passthrough_body,
-        )
+        ))
         .await;
     let attempt = match first {
         Err(error @ GatewayError::UpstreamStatus { status, .. })
@@ -206,7 +208,9 @@ pub(super) async fn messages_body(
                 hash_key: hash_key.as_deref(),
                 client_beta: client_beta.as_deref(),
             };
-            send.retry_with_compressed_images(body, error).await?
+            recovery_session
+                .scope(send.retry_with_compressed_images(body, error))
+                .await?
         }
         other => other,
     };

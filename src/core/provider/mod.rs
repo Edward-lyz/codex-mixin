@@ -51,7 +51,9 @@ mod resolver;
 mod spec;
 mod types;
 
-pub(crate) use adapter::{ProviderAdapter, adapter_for};
+pub(crate) use adapter::{
+    ProviderAdapter, RejectionView, RetryAdvice, RetryAfterHint, RetryPolicySpec, adapter_for,
+};
 pub use adapter::{provider_reports_usage_telemetry, provider_uses_managed_auth_bridge};
 pub use discovery::{
     AUTO_SELECT_NEW_MODEL_LIMIT, ModelDiscoveryChanges, apply_discovered_models,

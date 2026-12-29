@@ -33,6 +33,8 @@ mod official;
 mod plugin_request;
 pub(crate) use plugin_request::resolve_native_plugin_request;
 mod responses_websocket;
+mod retrier;
+pub(crate) use retrier::new_anthropic_recovery_session;
 pub(crate) mod subscription;
 pub(crate) mod transport_log;
 pub(crate) mod websocket;
@@ -112,10 +114,23 @@ pub(crate) struct UpstreamAccess {
 
 impl UpstreamAccess {
     async fn charge_send(&self) -> Result<(), GatewayError> {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(cancelled.clone());
         let Some(budget) = self.budget.clone() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || {
+        let deadline = retrier::recovery_budget_deadline();
+        let fallback_error = retrier::recovery_budget_fallback_error();
+        tokio::task::spawn_blocking(move || -> Result<(), GatewayError> {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(fallback_error.unwrap_or_else(SendBudget::exhausted));
+            }
             let mut slot = budget
                 .debit
                 .0
@@ -123,16 +138,32 @@ impl UpstreamAccess {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // No usage was returned for the previous rejected attempt.
             slot.take();
-            let reservation = crate::config::devices::reserve(
+            match crate::config::devices::reserve_cancellable(
                 &budget.id,
                 &budget.owner,
                 budget.input,
                 budget.output,
-                false,
-            )?
-            .ok_or_else(SendBudget::exhausted)?;
-            *slot = reservation.debit;
-            Ok(())
+                &cancelled,
+                deadline,
+            ) {
+                Ok(Some(reservation)) => {
+                    *slot = reservation.debit;
+                    Ok(())
+                }
+                // True device-budget exhaustion keeps the local budget error so
+                // routing and diagnostics do not blame the upstream for it.
+                Ok(None) => Err(SendBudget::exhausted()),
+                Err(err) => {
+                    if err
+                        .downcast_ref::<crate::config::devices::ChargeGuardRefused>()
+                        .is_some()
+                    {
+                        Err(fallback_error.unwrap_or_else(SendBudget::exhausted))
+                    } else {
+                        Err(err.into())
+                    }
+                }
+            }
         })
         .await
         .map_err(anyhow::Error::from)?
@@ -784,6 +815,7 @@ impl UpstreamAccess {
         let uses_ech = trace.as_ref().is_some_and(TransportTrace::uses_ech);
         let retry = if uses_ech { request.try_clone() } else { None };
         if request.method() == reqwest::Method::POST {
+            retrier::admit_recovery_post()?;
             self.charge_send().await?;
         }
         if crate::provider::tunnel::is_tunnel(request.url().as_str()) {
@@ -862,7 +894,7 @@ impl UpstreamAccess {
     pub(crate) async fn send_anthropic_request(
         &self,
         provider: &ProviderRuntime,
-        mut request: crate::anthropic::MessageRequest,
+        request: crate::anthropic::MessageRequest,
         hash_key: Option<&str>,
         client_beta: Option<&str>,
         native_body: &mut Option<Value>,
@@ -906,6 +938,37 @@ impl UpstreamAccess {
                 )
                 .await;
         }
+        let (response, request) = self
+            .post_anthropic_with_auth_refresh(
+                provider,
+                request,
+                hash_key,
+                beta.as_deref(),
+                native_body,
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(body::response_error(
+                response,
+                format!("provider {} messages endpoint", provider.id()),
+            )
+            .await?);
+        }
+        Ok((response.bytes_stream().boxed(), request))
+    }
+
+    /// Send Messages with native managed-auth 401 refresh, returning the raw
+    /// HTTP response and the retained request on any HTTP status. Callers that
+    /// need response headers (e.g. `Retry-After`) or per-attempt inspection use
+    /// this without forcing non-2xx responses into `GatewayError` early.
+    pub(super) async fn post_anthropic_with_auth_refresh(
+        &self,
+        provider: &ProviderRuntime,
+        mut request: crate::anthropic::MessageRequest,
+        hash_key: Option<&str>,
+        beta: Option<&str>,
+        native_body: &mut Option<Value>,
+    ) -> Result<(reqwest::Response, crate::anthropic::MessageRequest), GatewayError> {
         let mut refreshed_native_auth = false;
         loop {
             // The managed auth bridge acts as a header generator. Merge its
@@ -929,7 +992,7 @@ impl UpstreamAccess {
             if !self.plugin_headers.is_empty() {
                 upstream_request = upstream_request.headers(self.plugin_headers.clone());
             }
-            upstream_request = provider.apply_anthropic_beta(upstream_request, beta.as_deref());
+            upstream_request = provider.apply_anthropic_beta(upstream_request, beta);
             let upstream_request = provider
                 .apply_session_affinity(upstream_request, hash_key)
                 .header(header::ACCEPT, "text/event-stream");
@@ -962,14 +1025,7 @@ impl UpstreamAccess {
                 refreshed_native_auth = true;
                 continue;
             }
-            if !status.is_success() {
-                return Err(body::response_error(
-                    response,
-                    format!("provider {} messages endpoint", provider.id()),
-                )
-                .await?);
-            }
-            return Ok((response.bytes_stream().boxed(), request));
+            return Ok((response, request));
         }
     }
 
@@ -1103,7 +1159,7 @@ impl UpstreamAccess {
             set_anthropic_metadata_user_id(&mut request.metadata, native_body.as_mut(), key);
         }
         let (upstream, mut request) = self
-            .send_anthropic_request(provider, request, hash_key, client_beta, native_body)
+            .send_anthropic_with_recovery(provider, request, hash_key, client_beta, native_body)
             .await?;
         if !has_hosted_web_search {
             return Ok(upstream);
@@ -1127,8 +1183,9 @@ impl UpstreamAccess {
                 if let Some(body) = native_body.as_mut() {
                     body["tool_choice"] = json!({"type":"tool","name":"web_search"});
                 }
+                retrier::reset_current_recovery_session();
                 let (retry, request) = self
-                    .send_anthropic_request(
+                    .send_anthropic_with_recovery(
                         provider,
                         request,
                         retry_hash_key.as_deref().or(hash_key),
