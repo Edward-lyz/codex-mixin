@@ -186,7 +186,7 @@ impl MapperState {
         )
     }
 
-    pub(super) fn emit_incomplete_chat(&mut self, reason: &str) -> Option<Bytes> {
+    pub(super) fn emit_incomplete_chat(&mut self, reason: Option<&str>) -> Option<Bytes> {
         if self.is_terminal() {
             return None;
         }
@@ -271,7 +271,7 @@ impl MapperState {
         let mut events = Vec::new();
         events.extend(self.finish_chat_reasoning());
         events.extend(self.finish_text(AssistantMessagePhase::FinalAnswer));
-        if let Some(incomplete) = self.emit_incomplete_chat(reason) {
+        if let Some(incomplete) = self.emit_incomplete_chat(Some(reason)) {
             events.push(incomplete);
         }
         events
