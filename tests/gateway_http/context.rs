@@ -2688,3 +2688,123 @@ async fn repeated_provider_response_id_cannot_choose_between_personas() {
         .unwrap();
     assert_eq!(history, 2);
 }
+
+#[tokio::test]
+async fn codex_stamp_replay_unchanged_control() {
+    check_stamp_replay("unchanged", true, true).await;
+}
+
+#[tokio::test]
+async fn codex_stamp_replay_edited_text_control() {
+    check_stamp_replay("edit", false, false).await;
+}
+
+#[tokio::test]
+async fn codex_stamp_replay_missing_metadata_after_reopen() {
+    check_stamp_replay("metadata", true, false).await;
+}
+
+#[tokio::test]
+async fn codex_stamp_replay_empty_reasoning_after_reopen() {
+    check_stamp_replay("content", true, false).await;
+}
+
+#[tokio::test]
+async fn codex_stamp_replay_both_without_restart() {
+    check_stamp_replay("both", false, false).await;
+}
+
+#[tokio::test]
+async fn codex_stamp_replay_both_with_instructions_after_reopen() {
+    check_stamp_replay("both", true, true).await;
+}
+
+// A fresh router reads the original database with no in-memory persona cache.
+// A warm router exercises the same comparison without replacing the gateway.
+async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
+    let (upstream_url, requests) = spawn_mock_upstream(MockMode::ContextCompressThenText).await;
+    let mut config = test_config(upstream_url);
+    config.context.enabled = true;
+    config.context.protected_messages = 1;
+    config.context.protected_tokens = 1;
+    configure_baidu_policy(&mut config);
+    let database = tempfile::tempdir().unwrap();
+    let path = database.path().join("context.db");
+    let mut gateway = spawn_gateway_with_context(config.clone(), &path).await;
+    let client = reqwest::Client::new();
+    let turn = "00000000-0000-4000-8000-000000000001";
+    let mut body = responses_request();
+    if !instructions {
+        body.as_object_mut().unwrap().remove("instructions");
+    }
+    body["input"].as_array_mut().unwrap().extend([
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"alpha ".repeat(400)}],
+            "metadata":{"turn_id":turn},"internal_chat_message_metadata_passthrough":{"turn_id":turn,"create_time":42}}),
+        json!({"type":"reasoning","content":[],"summary":[],
+            "metadata":{"turn_id":turn},"internal_chat_message_metadata_passthrough":{"turn_id":turn}}),
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}),
+    ]);
+    for pass in 0..2 {
+        if pass == 1 && reopen {
+            gateway = spawn_gateway_with_context(config.clone(), &path).await;
+        }
+        let offset = requests.lock().unwrap().len();
+        let response = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", "stamp-replay")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+        // Inspect the first upstream request on replay, before any re-compression.
+        let view =
+            requests.lock().unwrap()[offset + usize::from(pass == 0)]["messages"].to_string();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let counts: (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM sessions),(SELECT count(*) FROM messages),
+             (SELECT count(*) FROM blocks),(SELECT count(*) FROM segments WHERE kind='block')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let summary = view.contains("<context_summary");
+        if pass == 1 && change == "edit" {
+            assert!(!summary && view.contains("corrected text"));
+            return;
+        }
+        assert!(
+            summary && !view.contains("alpha alpha"),
+            "pass={pass} change={change} reopen={reopen} instructions={instructions} summary={summary} raw={} (sessions, messages, blocks, active_blocks)={counts:?}",
+            view.contains("alpha alpha")
+        );
+        assert_eq!(counts, (1, 5, 1, 1));
+        if pass == 0 && change == "both" && reopen {
+            // Digests captured from the same fixture on v3 before this fix.
+            // Expire the summarized pair so reopening cannot rehash their bodies.
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 UPDATE messages SET item_json = '', expired_at = unixepoch(),
+                    fingerprint = CASE reference
+                        WHEN 'm000003' THEN '9e900d44c3c27838a719374268a4e5c1bbd8fadcf956c0395b3296585af4c4d0'
+                        WHEN 'm000004' THEN 'dd0e26ba36ed7f65351b73a25167d7ad33f90f4c5bef429620222c886bced4fd'
+                    END WHERE reference IN ('m000003', 'm000004');",
+            )
+            .unwrap();
+        }
+        if matches!(change, "metadata" | "both") {
+            for i in [2, 3] {
+                body["input"][i].as_object_mut().unwrap().remove("metadata");
+            }
+        }
+        if matches!(change, "content" | "both") {
+            body["input"][3].as_object_mut().unwrap().remove("content");
+        }
+        if change == "edit" {
+            body["input"][2]["content"][0]["text"] = json!("corrected text");
+        }
+    }
+}

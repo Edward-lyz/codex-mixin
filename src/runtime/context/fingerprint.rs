@@ -37,7 +37,7 @@ impl Write for DigestWriter {
     }
 }
 
-struct FingerprintValue<'a>(&'a Value);
+pub(super) struct FingerprintValue<'a>(pub(super) &'a Value);
 
 impl Serialize for FingerprintValue<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -49,10 +49,24 @@ impl Serialize for FingerprintValue<'_> {
         };
         let omit_reasoning_content = object.get("type").and_then(Value::as_str)
             == Some("reasoning")
-            && object.get("content").is_some_and(Value::is_null);
+            && object.get("content").is_some_and(|content| {
+                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
+            });
         let mut map = serializer.serialize_map(None)?;
         for (key, value) in object {
             if key == "id" || key == "status" || (omit_reasoning_content && key == "content") {
+                continue;
+            }
+            // Codex can drop this duplicate stamp on replay. A standalone or
+            // conflicting turn ID and any additional metadata remain significant.
+            if key == "metadata"
+                && let Some(metadata) = value.as_object()
+                && metadata.len() == 1
+                && let Some(turn) = metadata.get("turn_id").and_then(Value::as_str)
+                && !turn.is_empty()
+                && self.0["internal_chat_message_metadata_passthrough"]["turn_id"].as_str()
+                    == Some(turn)
+            {
                 continue;
             }
             if key == "internal_chat_message_metadata_passthrough" {
