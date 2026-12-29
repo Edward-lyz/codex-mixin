@@ -487,7 +487,8 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
         "a plain HTTP failure is not a certificate rejection: {report}"
     );
 
-    // The same text through the CLI's structured and human error surfaces.
+    // The CLI identifies the same HTTP failure without copying the body
+    // or a trace header that echoes the stored credential.
     let discover = run_cli(
         root,
         None,
@@ -508,11 +509,16 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
         String::from_utf8_lossy(&discover.stderr)
     );
     let stderr = String::from_utf8_lossy(&discover.stderr);
-    assert!(
-        stderr.contains("invalid peer certificate"),
-        "discovery must actually surface the misleading upstream body: {stderr}"
-    );
     let envelope: Value = serde_json::from_str(last_line(&discover.stderr)).unwrap();
+    assert_eq!(envelope["error"]["reason"], "provider_unavailable");
+    let diagnostic = envelope["error"]["diagnostic"].as_str().unwrap();
+    assert!(diagnostic.contains("HTTP 502"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("x-request-id=fixture-request"),
+        "{diagnostic}"
+    );
+    assert!(!stderr.contains("invalid peer certificate"));
+    assert!(!stderr.contains("upstream-key"));
     assert!(
         envelope["error"]["hint"].is_null(),
         "a business error must not carry the TLS remediation hint: {envelope}"
@@ -528,7 +534,10 @@ async fn an_http_error_quoting_certificates_is_not_a_tls_failure() {
     assert!(!human.status.success(), "discovery must fail");
     let human_stderr = String::from_utf8_lossy(&human.stderr);
     assert!(
-        human_stderr.contains("invalid peer certificate")
+        human_stderr.contains("HTTP 502")
+            && human_stderr.contains("x-request-id=fixture-request")
+            && !human_stderr.contains("invalid peer certificate")
+            && !human_stderr.contains("upstream-key")
             && !human_stderr.contains("Charles")
             && !human_stderr.contains("SSL Proxying"),
         "the human error surface must not suggest a proxy fix: {human_stderr}"
@@ -1398,7 +1407,11 @@ async fn spawn_certificate_quoting_http_error_upstream() -> SocketAddr {
     let app = axum::Router::new().fallback(move || async move {
         (
             axum::http::StatusCode::BAD_GATEWAY,
-            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            [
+                ("content-type", "text/plain"),
+                ("x-request-id", "fixture-request"),
+                ("x-trace-id", "upstream-key"),
+            ],
             QUOTED_HTTP_ERROR,
         )
     });

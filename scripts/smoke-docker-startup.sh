@@ -107,7 +107,9 @@ docker restart "$container" >/dev/null
 wait_for_panel
 [[ "$(panel_request api/snapshot -o "$scratch/failure.json" -w '%{http_code}')" == 502 ]]
 jq -e --arg path "$config_path" '
-  .error.code == "operation_failed" and (.error.message | contains("parse " + $path + ":"))
+  .error.code == "operation_failed" and .error.reason == "invalid_configuration"
+  and (.error.message | contains("parse " + $path + ":"))
+  and (.error.diagnostic | contains("category=Eof line=1 column=1") and (contains($path) | not))
 ' "$scratch/failure.json" >/dev/null
 # The panel and gateway bootstrap run independently. The diagnostic is stable
 # across languages even when the CLI puts its summary on a separate line.

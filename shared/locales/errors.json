@@ -278,6 +278,16 @@
           "zh-CN": "请清理磁盘空间后重试。"
         }
       },
+      "invalid_configuration": {
+        "title": {
+          "en": "The gateway configuration is invalid",
+          "zh-CN": "网关配置文件格式有误"
+        },
+        "hint": {
+          "en": "Check the JSON and configuration version, or restore a working backup.",
+          "zh-CN": "请检查配置文件的 JSON 格式和版本，或从可用的备份恢复配置。"
+        }
+      },
       "invalid_arguments": {
         "title": {
           "en": "Some input or command options are not valid",

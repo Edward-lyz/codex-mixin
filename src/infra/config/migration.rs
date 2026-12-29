@@ -1,6 +1,7 @@
 use super::StoredGatewayConfig;
 use super::failover::validate_all_failover_model_references;
 use crate::config::validate_fusion_model_references;
+use crate::error::{ErrorReason, ReasonedError};
 use crate::provider::CONFIG_VERSION;
 use crate::provider::ProviderModel;
 use crate::provider::ProviderModelSource;
@@ -8,7 +9,7 @@ use crate::provider::ProviderPreset;
 use crate::provider::ProviderProtocol;
 use crate::provider::ProviderQuotaParser;
 use crate::provider::ProviderRegistry;
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use serde::Deserialize;
 
 /// The identity an older Mixin gave to providers owned by the removed
@@ -45,18 +46,47 @@ pub(super) fn stored_config_version(raw: &str) -> Option<u32> {
 }
 
 pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConfig> {
-    let mut document: serde_json::Value = serde_json::from_str(raw)?;
-    if let Some(version) = document
-        .get("config_version")
-        .and_then(serde_json::Value::as_u64)
-    {
-        ensure_readable_config_version(
-            u32::try_from(version).context("config_version is too large")?,
-        )?;
+    // A parser message can quote configuration values. Only its category
+    // and coordinates are suitable for a shareable diagnostic.
+    let mut document: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: error.to_string(),
+            diagnostic: Some(format!(
+                "gateway configuration JSON category={:?} line={} column={}",
+                error.classify(),
+                error.line(),
+                error.column()
+            )),
+        })?;
+    if let Some(field) = document.get("config_version") {
+        let version = field.as_u64().ok_or_else(|| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: "config_version must be an unsigned integer".to_owned(),
+            diagnostic: Some(
+                "gateway configuration JSON field=config_version expected=unsigned".to_owned(),
+            ),
+        })?;
+        ensure_readable_config_version(u32::try_from(version).map_err(|_| ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: "config_version is too large".to_owned(),
+            diagnostic: Some(
+                "gateway configuration JSON field=config_version expected=u32".to_owned(),
+            ),
+        })?)?;
         migrate_legacy_ducc_config(&mut document);
         let dropped_pi_providers = drop_pi_plugin_providers(&mut document);
         let legacy_fusion_ids = legacy_fusion_profile_ids(&document);
-        let mut parsed: StoredGatewayConfig = serde_json::from_value(document)?;
+        // Deserializing from Value no longer has source coordinates.
+        let mut parsed: StoredGatewayConfig =
+            serde_json::from_value(document).map_err(|error| ReasonedError {
+                reason: ErrorReason::InvalidConfiguration,
+                message: error.to_string(),
+                diagnostic: Some(format!(
+                    "gateway configuration JSON category={:?}",
+                    error.classify()
+                )),
+            })?;
         // Retired controls remain readable in old backups and status JSON.
         // A formerly valid urgent threshold may fall below the fixed pressure ratio.
         let context = &mut parsed.context;
@@ -95,14 +125,20 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
             disable_routes_for_dropped_providers(&mut parsed);
         }
         parsed.apply_model_order();
-        super::validate_cors_origins(&parsed.cors_allowed_origins)?;
+        super::validate_cors_origins(&parsed.cors_allowed_origins).map_err(|error| {
+            ReasonedError {
+                reason: ErrorReason::InvalidConfiguration,
+                message: error.to_string(),
+                diagnostic: Some(
+                    "gateway configuration JSON field=cors_allowed_origins".to_owned(),
+                ),
+            }
+        })?;
         return Ok(parsed);
-    } else if document.get("config_version").is_some() {
-        anyhow::bail!("config_version must be an unsigned integer");
     }
-    let object = document
-        .as_object()
-        .ok_or_else(|| anyhow!("stored configuration must be a JSON object"))?;
+    let object = document.as_object().ok_or_else(|| {
+        ErrorReason::InvalidConfiguration.error("stored configuration must be a JSON object")
+    })?;
     let is_legacy = [
         "provider_preset",
         "upstream_kind",
@@ -116,11 +152,22 @@ pub(super) fn parse_stored_config(raw: &str) -> anyhow::Result<StoredGatewayConf
     .iter()
     .any(|field| object.contains_key(*field));
     if !is_legacy {
-        anyhow::bail!(
-            "configuration has no config_version and does not match the legacy single-provider format"
-        );
+        anyhow::bail!(ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: "configuration has no config_version and does not match the legacy single-provider format".to_owned(),
+            diagnostic: Some("gateway configuration JSON missing=config_version".to_owned()),
+        });
     }
-    let mut migrated = migrate_legacy_config(serde_json::from_value(document)?)?;
+    let legacy = serde_json::from_value(document).map_err(|error| ReasonedError {
+        reason: ErrorReason::InvalidConfiguration,
+        message: error.to_string(),
+        diagnostic: Some(format!(
+            "legacy gateway configuration JSON category={:?}",
+            error.classify()
+        )),
+    })?;
+    let mut migrated = migrate_legacy_config(legacy)
+        .map_err(|error| ErrorReason::InvalidConfiguration.error(format!("{error:#}")))?;
     upgrade_deepseek_quota_defaults(&mut migrated);
     upgrade_deepseek_responses_endpoint(&mut migrated);
     upgrade_agy_endpoint(&mut migrated);
@@ -146,9 +193,15 @@ const OLDEST_READABLE_CONFIG_VERSION: u32 = 2;
 /// binary cannot silently write back a downgraded configuration.
 fn ensure_readable_config_version(version: u32) -> anyhow::Result<()> {
     if !(OLDEST_READABLE_CONFIG_VERSION..=CONFIG_VERSION).contains(&version) {
-        anyhow::bail!(
-            "unsupported config version {version}; this Mixin reads {OLDEST_READABLE_CONFIG_VERSION} through {CONFIG_VERSION}. Upgrade Mixin to read this configuration"
-        );
+        anyhow::bail!(ReasonedError {
+            reason: ErrorReason::InvalidConfiguration,
+            message: format!(
+                "unsupported config version {version}; this Mixin reads {OLDEST_READABLE_CONFIG_VERSION} through {CONFIG_VERSION}. Upgrade Mixin to read this configuration"
+            ),
+            diagnostic: Some(format!(
+                "gateway configuration JSON config_version={version} supported={OLDEST_READABLE_CONFIG_VERSION}..={CONFIG_VERSION}"
+            )),
+        });
     }
     Ok(())
 }
