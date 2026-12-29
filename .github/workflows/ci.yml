@@ -20,6 +20,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  relay-budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          # Native WebSocket client and the Node test runner, without a polyfill.
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/relay/package-lock.json
+      - run: npm ci
+        working-directory: cloudflare/relay
+      - run: node --test tests/relay_budget.mjs
+
   test:
     name: Test (ubuntu-latest)
     runs-on: ubuntu-latest
