@@ -1,12 +1,173 @@
-//! Unreachable native applications must report an actionable integration
-//! error instead of exposing raw HTTP transport details.
+//! End-to-end Alma integration contract tests driven through the real CLI
+//! against isolated loopback Alma API fixtures.
 
 use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get};
+use axum::{Json, Router};
 use codex_mixin::clients::frameworks;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 mod common;
+
+const OWNED_ID: &str = "mxwrltxbfqvy2x3vvzi";
+const OWNED_NAME: &str = "codex-mixin-fixture";
+const GATEWAY_BASE: &str = "http://127.0.0.1:8787/v1";
+
+struct FakeAlmaState {
+    providers: Vec<Value>,
+    settings: Value,
+    settings_puts: usize,
+    deleted_providers: Vec<String>,
+}
+
+struct FakeAlmaServer {
+    endpoint: String,
+    state: Arc<Mutex<FakeAlmaState>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeAlmaServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_fake_alma(providers: Vec<Value>, settings: Value) -> FakeAlmaServer {
+    let state = Arc::new(Mutex::new(FakeAlmaState {
+        providers,
+        settings,
+        settings_puts: 0,
+        deleted_providers: Vec::new(),
+    }));
+    let app = Router::new()
+        .route("/api/providers", get(get_providers))
+        .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    FakeAlmaServer {
+        endpoint: format!("http://{addr}"),
+        state,
+        handle,
+    }
+}
+
+async fn get_providers(State(state): State<Arc<Mutex<FakeAlmaState>>>) -> Json<Value> {
+    let providers = state.lock().unwrap().providers.clone();
+    Json(Value::Array(providers))
+}
+
+async fn delete_provider(
+    State(state): State<Arc<Mutex<FakeAlmaState>>>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    let mut guard = state.lock().unwrap();
+    guard.deleted_providers.push(id.clone());
+    guard
+        .providers
+        .retain(|provider| provider["id"].as_str() != Some(id.as_str()));
+    StatusCode::OK
+}
+
+async fn get_settings(State(state): State<Arc<Mutex<FakeAlmaState>>>) -> Json<Value> {
+    Json(state.lock().unwrap().settings.clone())
+}
+
+async fn put_settings(
+    State(state): State<Arc<Mutex<FakeAlmaState>>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut guard = state.lock().unwrap();
+    guard.settings_puts += 1;
+    guard.settings = body.clone();
+    Json(body)
+}
+
+fn owned_provider(models: &[&str], base_url: &str, name: &str, enabled: bool) -> Value {
+    json!({
+        "id": OWNED_ID,
+        "name": name,
+        "type": "openai",
+        "baseURL": base_url,
+        "enabled": enabled,
+        "models": models
+    })
+}
+
+fn unrelated_provider() -> Value {
+    json!({
+        "id": "openai",
+        "name": "OpenAI",
+        "type": "openai",
+        "baseURL": "https://api.example.invalid/v1",
+        "enabled": true,
+        "models": ["other-model"]
+    })
+}
+
+fn write_manifest(root: &Path, endpoint: &str, phase: &str) -> std::path::PathBuf {
+    let manifest = frameworks::manifest_path("alma", root).unwrap();
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(
+        &manifest,
+        json!({
+            "kind": "alma",
+            "phase": phase,
+            "endpoint": endpoint,
+            "name": OWNED_NAME,
+            "provider_id": OWNED_ID,
+            "base": GATEWAY_BASE,
+            "before_chat": {"defaultModel": "openai:prior", "temperature": 0.7},
+            "had_chat": true,
+            "had_default": true,
+            "before_default": "openai:prior",
+            "after_default": format!("{OWNED_ID}:model-a"),
+            "models": ["model-a", "model-b"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    manifest
+}
+
+async fn alma_integration(root: &Path) -> Value {
+    let output = common::tokio_cli(root)
+        .args(["--no-tui", "--json-errors", "agent", "list", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "agent list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    listing["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "alma")
+        .expect("Alma must be listed")["integration"]
+        .clone()
+}
+
+async fn disconnect_alma(root: &Path) -> std::process::Output {
+    common::tokio_cli(root)
+        .args(["--no-tui", "--json-errors", "agent", "disconnect", "alma"])
+        .output()
+        .await
+        .unwrap()
+}
 
 #[test]
 fn unreachable_alma_reports_an_actionable_error_without_transport_details() {
@@ -67,4 +228,308 @@ fn unreachable_alma_reports_an_actionable_error_without_transport_details() {
             "transport detail leaked into the integration error: {error}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_alma_default_model_stays_managed_and_disconnect_preserves_other_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": "antigravity-acp:gemini-4-neon",
+                "temperature": 0.7
+            },
+            "memory": {
+                "toolModel": "openai:other-model"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "managed", "got: {integration}");
+    assert!(integration["error"].is_null(), "got: {integration}");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists(), "disconnect must clear Alma record");
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.providers.len(), 1);
+    assert_eq!(state.providers[0]["id"], "openai");
+    assert_eq!(
+        state.settings_puts, 0,
+        "disconnect must not overwrite a user-selected model on another provider"
+    );
+    assert_eq!(
+        state.settings["chat"]["defaultModel"],
+        "antigravity-acp:gemini-4-neon"
+    );
+    assert_eq!(state.settings["memory"]["toolModel"], "openai:other-model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_restores_prior_default_when_switched_to_another_owned_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b"),
+                "temperature": 0.7
+            },
+            "memory": {
+                "toolModel": "openai:other-model"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "managed", "got: {integration}");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 1);
+    assert_eq!(state.settings["chat"]["defaultModel"], "openai:prior");
+    assert_eq!(state.settings["chat"]["temperature"], 0.7);
+    assert_eq!(state.settings["memory"]["toolModel"], "openai:other-model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edited_owned_provider_reports_drift_and_allows_clean_disconnect() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a"], GATEWAY_BASE, "Renamed in Alma", false),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": "antigravity-acp:gemini-4-neon"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "drift", "got: {integration}");
+    let error = integration["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("edited in Alma") && error.contains("disconnect"),
+        "expected actionable drift error, got: {error}"
+    );
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect after owned provider edits failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.providers.len(), 1);
+    assert_eq!(state.providers[0]["id"], "openai");
+    assert_eq!(state.settings_puts, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repurposed_owned_provider_endpoint_is_preserved_on_disconnect() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(
+                &["custom-model"],
+                "https://third-party.invalid/v1",
+                OWNED_NAME,
+                true,
+            ),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:custom-model")
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "drift", "got: {integration}");
+    let error = integration["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("endpoint or type") && error.contains("leaves the edited provider in place"),
+        "expected actionable endpoint drift error, got: {error}"
+    );
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect with repurposed endpoint failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert!(
+        state.deleted_providers.is_empty(),
+        "disconnect must not delete a provider repointed to another endpoint"
+    );
+    assert_eq!(state.providers.len(), 2);
+    assert_eq!(state.settings_puts, 0);
+    assert_eq!(
+        state.settings["chat"]["defaultModel"],
+        format!("{OWNED_ID}:custom-model")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_owned_provider_allows_disconnect_and_restores_dangling_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![unrelated_provider()],
+        json!({
+            "chat": {
+                "defaultModel": format!("{OWNED_ID}:model-b")
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "drift", "got: {integration}");
+    assert!(
+        integration["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing from Alma"),
+        "got: {integration}"
+    );
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "disconnect with missing provider failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert!(state.deleted_providers.is_empty());
+    assert_eq!(state.settings_puts, 1);
+    assert_eq!(state.settings["chat"]["defaultModel"], "openai:prior");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_provider_identity_fails_closed_on_disconnect() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![json!({
+            "id": "different-user-provider-id",
+            "name": OWNED_NAME,
+            "type": "openai",
+            "baseURL": GATEWAY_BASE,
+            "enabled": true,
+            "models": ["model-a", "model-b"]
+        })],
+        json!({
+            "chat": {
+                "defaultModel": "openai:prior"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "managed");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "error", "got: {integration}");
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        !disconnected.status.success(),
+        "disconnect must fail closed when another provider took the managed name"
+    );
+    assert!(manifest.exists());
+    let state = server.state.lock().unwrap();
+    assert!(state.deleted_providers.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_disconnect_reports_pending_and_resumes_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let server = spawn_fake_alma(
+        vec![
+            owned_provider(&["model-a", "model-b"], GATEWAY_BASE, OWNED_NAME, true),
+            unrelated_provider(),
+        ],
+        json!({
+            "chat": {
+                "defaultModel": "openai:prior"
+            }
+        }),
+    )
+    .await;
+    let manifest = write_manifest(&root, &server.endpoint, "removing");
+
+    let integration = alma_integration(&root).await;
+    assert_eq!(integration["state"], "pending", "got: {integration}");
+    assert!(
+        integration["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("disconnect was interrupted"),
+        "got: {integration}"
+    );
+
+    let disconnected = disconnect_alma(&root).await;
+    assert!(
+        disconnected.status.success(),
+        "resuming interrupted disconnect failed: {}",
+        String::from_utf8_lossy(&disconnected.stderr)
+    );
+    assert!(!manifest.exists());
+    assert_eq!(alma_integration(&root).await["state"], "unmanaged");
+
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.deleted_providers, vec![OWNED_ID]);
+    assert_eq!(state.settings_puts, 0);
 }
