@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 
 use super::body::{self, BodyTags};
-use super::fingerprint::fingerprint;
+use super::fingerprint::{FingerprintValue, fingerprint};
 use super::guidance::NudgeState;
 use super::types::{
     CacheStats, DirectRef, SegmentKind, SessionSummary, Tier, TierCounts, estimate_item_tokens,
@@ -19,7 +19,8 @@ const REASONING_FINGERPRINT_VERSION: i64 = 1;
 /// From this data version `messages.fingerprint` holds a SHA-256 of the
 /// normalized item instead of the normalized JSON itself.
 const HASHED_FINGERPRINT_VERSION: i64 = 2;
-const SEMANTIC_FINGERPRINT_VERSION: i64 = 3;
+// v4 rehashes retained originals without duplicate turn stamps or empty reasoning arrays.
+const SEMANTIC_FINGERPRINT_VERSION: i64 = 4;
 /// The archive worker limits each pass to this many sessions.
 pub(crate) const MAINTENANCE_BATCH_SIZE: usize = 8;
 // Decimal MB, measured in SQLite pages (including committed WAL changes).
@@ -1591,7 +1592,7 @@ impl Store {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT m.fingerprint
+                "SELECT m.fingerprint, m.rowid
                  FROM history h JOIN messages m
                    ON m.session_key = h.session_key AND m.reference = h.reference
                  WHERE h.session_key = ?1 AND h.position >= ?2 ORDER BY h.position",
@@ -1610,20 +1611,59 @@ impl Store {
                 .as_str()
                 .context("context history fingerprint is not text")?;
             if archived != fingerprint(next)? {
-                // A v2 tombstone has no body to rehash. Its original wire
-                // representation can still prove equality without restoring
-                // or trusting an unverified replacement body.
-                let mut legacy = next.clone();
-                if let Some(object) = legacy.as_object_mut() {
-                    object.remove("id");
-                    object.remove("status");
-                    if object.get("type").and_then(Value::as_str) == Some("reasoning")
-                        && object.get("content").is_some_and(Value::is_null)
+                // Only tombstones skipped the upgrade. Check the body column
+                // on mismatch so normal prefix scans never load large originals.
+                let expired: bool = self.connection.prepare_cached(
+                    "SELECT expired_at IS NOT NULL OR item_json = '' FROM messages WHERE rowid = ?1"
+                )?.query_row([row.get::<_, i64>(1)?], |row| row.get(0))?;
+                if !expired {
+                    break;
+                }
+                // Reconstruct only the optional stamps removed by v4. Verify
+                // each candidate against the saved digest, never by position.
+                let mut candidate = serde_json::to_value(FingerprintValue(next))?;
+                let Some(fields) = candidate.as_object_mut() else {
+                    break;
+                };
+                let passthrough = "internal_chat_message_metadata_passthrough";
+                let turn = next[passthrough]["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && !fields.contains_key("metadata"));
+                let reasoning = next["type"] == "reasoning" && !fields.contains_key("content");
+                let mut matched = false;
+                // v3 projected tool results. v2 kept the original passthrough.
+                'formats: for wire in [false, true] {
+                    if wire {
+                        let Some(raw) = next.get(passthrough) else {
+                            break;
+                        };
+                        fields.insert(passthrough.into(), raw.clone());
+                    }
+                    for (echo, array) in
+                        [(false, false), (false, true), (true, false), (true, true)]
                     {
-                        object.remove("content");
+                        if (echo && turn.is_none()) || (array && !reasoning) {
+                            continue;
+                        }
+                        if echo {
+                            fields.insert("metadata".into(), json!({"turn_id":turn}));
+                        }
+                        if array {
+                            fields.insert("content".into(), json!([]));
+                        }
+                        if archived == fingerprint_digest(&serde_json::to_string(&fields)?) {
+                            matched = true;
+                            break 'formats;
+                        }
+                        if echo {
+                            fields.remove("metadata");
+                        }
+                        if array {
+                            fields.remove("content");
+                        }
                     }
                 }
-                if archived != fingerprint_digest(&serde_json::to_string(&legacy)?) {
+                if !matched {
                     break;
                 }
             }
@@ -1798,7 +1838,7 @@ impl Store {
                 .execute(
                     "UPDATE messages SET item_json = ?3, expired_at = NULL, body_codec = ?4,
                         body_bytes = ?5, body_checksum = ?6, body_kind = ?7, body_tool = ?8,
-                        token_estimate = ?9
+                        token_estimate = ?9, fingerprint = ?10
                  WHERE session_key = ?1 AND reference = ?2
                    AND (expired_at IS NOT NULL OR item_json = '')",
                     params![
@@ -1812,7 +1852,8 @@ impl Store {
                             .or_else(|| item.get("type"))
                             .and_then(Value::as_str),
                         item.get("name").and_then(Value::as_str),
-                        token_estimate
+                        token_estimate,
+                        fingerprint(item)?
                     ],
                 )
                 .context("restore replayed visible original")?;
