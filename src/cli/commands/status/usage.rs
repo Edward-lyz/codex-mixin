@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use codex_mixin::application::usage::{OfflineTurnOptions, offline_turns};
 use codex_mixin::config::GatewayConfig;
+use codex_mixin::error::ErrorReason;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeSeq as _;
 use serde::{Deserialize, Deserializer as _, Serialize, Serializer as _};
@@ -99,10 +100,10 @@ pub(crate) async fn usage(
 
 /// GETs a usage endpoint from the running gateway and returns the raw body.
 async fn gateway_get(path: &str, query: &str) -> anyhow::Result<bytes::Bytes> {
-    let runtime =
-        load_runtime_metadata()?.ok_or_else(|| anyhow::anyhow!("gateway is not running"))?;
+    let runtime = load_runtime_metadata()?
+        .ok_or_else(|| ErrorReason::GatewayNotRunning.error("gateway is not running"))?;
     if !pid_is_running(runtime.pid)? {
-        anyhow::bail!("gateway is not running");
+        anyhow::bail!(ErrorReason::GatewayNotRunning.error("gateway is not running"));
     }
     let config = GatewayConfig::from_stored_config()?;
     let address = codex_mixin::config::client_address(runtime.bind);

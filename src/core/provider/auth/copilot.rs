@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use codex_mixin_platform::oauth as platform;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
@@ -212,10 +213,15 @@ async fn exchange_session(
     let status = response.status();
     match status {
         reqwest::StatusCode::UNAUTHORIZED => {
-            bail!("GitHub credentials expired; re-authorize Copilot")
+            bail!(
+                ErrorReason::LoginRequired
+                    .error("GitHub credentials expired; re-authorize Copilot")
+            )
         }
         reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND => {
-            bail!("GitHub account does not have access to Copilot ({status})");
+            bail!(ErrorReason::AccessDenied.error(format!(
+                "GitHub account does not have access to Copilot ({status})"
+            )));
         }
         _ => {}
     }
@@ -309,8 +315,10 @@ impl CopilotAuthStore {
             .context("read Copilot OAuth credentials")?;
         let document =
             serde_json::from_slice(&bytes).context("invalid Copilot OAuth credentials")?;
-        let oauth_token = oauth_token(&document)
-            .context("GitHub OAuth access token not found; sign in to Copilot")?;
+        let oauth_token = oauth_token(&document).ok_or_else(|| {
+            ErrorReason::LoginRequired
+                .error("GitHub OAuth access token not found; sign in to Copilot")
+        })?;
         let token = exchange_session(client, oauth_token).await?;
         let session = token.session.clone();
         *entry = Some(CachedSession { version, token });

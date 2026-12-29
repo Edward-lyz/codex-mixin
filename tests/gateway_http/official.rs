@@ -840,10 +840,10 @@ async fn owned_access_only_login_can_send_until_expiry_without_renewing() {
     std::fs::write(&path, &expired).unwrap();
     let rejected = send().await.unwrap();
     assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        rejected.json::<Value>().await.unwrap()["error"]["message"],
-        "internal server error"
-    );
+    let rejected: Value = rejected.json().await.unwrap();
+    let message = rejected["error"]["message"].as_str().unwrap();
+    assert!(message.contains("sign-in is no longer valid"), "{message}");
+    assert!(message.contains("internal server error"), "{message}");
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert!(custom.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expired);

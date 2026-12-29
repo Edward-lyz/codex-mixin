@@ -96,7 +96,7 @@ impl<'a> ModelRouter<'a> {
             {
                 return Ok(ResolvedModelRoute::Fusion { profile_id });
             }
-            return Err(GatewayError::BadRequest(format!(
+            return Err(GatewayError::ModelUnavailable(format!(
                 "unknown model route: {model}"
             )));
         }
@@ -135,12 +135,12 @@ impl<'a> ModelRouter<'a> {
             } else {
                 "model is not routable"
             };
-            return Err(GatewayError::BadRequest(format!(
+            return Err(GatewayError::ModelUnavailable(format!(
                 "model {model} is not available: provider {} {reason}",
                 known.provider.id()
             )));
         }
-        Err(GatewayError::BadRequest(format!(
+        Err(GatewayError::ModelUnavailable(format!(
             "unknown model slug: {model}"
         )))
     }

@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_mixin::error::ErrorReason;
 use codex_mixin::provider::{
     MODELS_DEV_API_URL, MetadataResolver, default_metadata_cache_path, metadata_catalog_path,
 };
@@ -65,7 +66,10 @@ async fn fetch_metadata_catalog() -> anyhow::Result<String> {
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        anyhow::bail!("metadata endpoint returned {status}: {body}");
+        anyhow::bail!(
+            ErrorReason::from_status(status)
+                .error(format!("metadata endpoint returned {status}: {body}"))
+        );
     }
     Ok(body)
 }

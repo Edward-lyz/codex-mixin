@@ -4,6 +4,9 @@
 
 const LANG_KEY = "codex-mixin.lang";
 const EN = {
+ "请刷新，确认哪些步骤已经完成。": "Refresh to see which steps were completed.",
+ "控制面板没有及时响应，请稍后重试。": "The control panel did not respond in time. Try again later.",
+ "连不上控制面板。请确认它仍在运行，然后刷新页面。": "Cannot reach the control panel. Make sure it is still running, then refresh the page.",
  "不限": "Unlimited",
  "默认不限": "Unlimited by default",
  "访问限制": "Access limits",
@@ -986,6 +989,20 @@ const LANG = preferredLang();
 function t(text, ...args) {
   const template = LANG === "en" && Object.hasOwn(EN, text) ? EN[text] : text;
   return args.length ? template.replace(/\{(\d+)\}/g, (match, index) => (index < args.length ? String(args[index]) : match)) : template;
+}
+
+function errorLabel(name) {
+  return ERROR_TEXT.error[name][LANG === "en" ? "en" : "zh-CN"];
+}
+
+// Localized text for the CLI's `error.reason`, or null without a known reason.
+function errorText(reason) {
+  if (!reason || !Object.hasOwn(ERROR_TEXT.error.reason, reason)) return null;
+  const locale = LANG === "en" ? "en" : "zh-CN";
+  const entry = ERROR_TEXT.error.reason[reason];
+  const title = entry.title[locale];
+  const hint = entry.hint[locale];
+  return { title, hint, summary: errorLabel("summary").replace("%{title}", () => title).replace("%{hint}", () => hint) };
 }
 
 const PLUGIN_TEMPLATES_ZH = Object.entries(PLUGIN_TEXT_ZH)

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use codex_mixin_platform::oauth as platform;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -166,9 +167,14 @@ async fn request_token(client: &reqwest::Client, form: &[(&str, &str)]) -> anyho
             .as_deref()
             .is_some_and(is_dead_refresh_code)
         {
-            bail!("ChatGPT API login expired; re-authorize this provider with the sign-in command");
+            bail!(ErrorReason::LoginRequired.error(
+                "ChatGPT API login expired; re-authorize this provider with the sign-in command"
+            ));
         }
-        bail!("ChatGPT API token endpoint returned {status}");
+        bail!(
+            ErrorReason::from_status(status)
+                .error(format!("ChatGPT API token endpoint returned {status}"))
+        );
     }
     let document: Value =
         serde_json::from_str(&body).context("invalid ChatGPT API token response")?;
@@ -250,8 +256,10 @@ async fn refresh(
     if access_valid(&current, REFRESH_WINDOW_SECONDS) && (!force || rotated(&current, &previous)) {
         return Ok(current);
     }
-    let refresh_token = field(&current, "refresh_token")
-        .context("ChatGPT API refresh token is missing; re-authorize this provider")?;
+    let refresh_token = field(&current, "refresh_token").ok_or_else(|| {
+        ErrorReason::LoginRequired
+            .error("ChatGPT API refresh token is missing; re-authorize this provider")
+    })?;
     let client_id = field(&current, "client_id").context("ChatGPT API client ID is missing")?;
     let response = request_token(
         &client,
@@ -360,8 +368,9 @@ impl ChatGptApiAuthStore {
         } else {
             (previous, version)
         };
-        let token =
-            field(&document, "access_token").context("ChatGPT API access token is missing")?;
+        let token = field(&document, "access_token").ok_or_else(|| {
+            ErrorReason::LoginRequired.error("ChatGPT API access token is missing")
+        })?;
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
         value.set_sensitive(true);
         let mut headers = HeaderMap::new();

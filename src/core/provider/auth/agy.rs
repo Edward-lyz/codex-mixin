@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -192,7 +193,10 @@ pub(crate) async fn personal_token(
     } else {
         Some(owned_path.clone())
     })
-    .context("AGY OAuth credentials are missing; run providers add --preset agy")?;
+    .ok_or_else(|| {
+        ErrorReason::LoginRequired
+            .error("AGY OAuth credentials are missing; run providers add --preset agy")
+    })?;
     let file_mtime = tokio::fs::metadata(&token_path)
         .await
         .and_then(|m| m.modified())
@@ -347,7 +351,7 @@ pub(crate) async fn personal_token(
         return Ok(token);
     }
 
-    bail!("agy OAuth token is expired and could not be refreshed")
+    bail!(ErrorReason::LoginRequired.error("agy OAuth token is expired and could not be refreshed"))
 }
 
 impl StoredOAuthToken {

@@ -36,6 +36,7 @@ const state = {
   quotaFresh: false,
   doctor: null,
   logs: null,
+  logError: null,
   context: null,
   contextError: null,
   contextLoading: false,
@@ -119,12 +120,25 @@ let panelSession = 0;
 class ApiError extends Error {
   constructor(status, body) {
     const error = (body && body.error) || {};
-    super(error.message || t("请求失败（HTTP {0}）", status));
+    const raw = error.message || t("请求失败（HTTP {0}）", status);
+    const text = errorText(error.reason);
+    super((text || errorText("unknown")).summary);
     this.status = status;
+    this.text = text;
+    // Plugin replies keep the original message without the UI's stage prefix.
+    this.detail = raw;
     this.code = error.code || "http_error";
     this.stage = error.stage ?? null;
     this.committed = error.committed ?? null;
   }
+}
+
+// Browsers word failed requests themselves, such as "Failed to fetch".
+function unreachable(error) {
+  if (error.name === "AbortError") throw error;
+  throw new Error(error.name === "TimeoutError"
+    ? t("控制面板没有及时响应，请稍后重试。")
+    : t("连不上控制面板。请确认它仍在运行，然后刷新页面。"), { cause: error });
 }
 
 async function api(path, options = {}) {
@@ -138,7 +152,7 @@ async function api(path, options = {}) {
     body: options.body ? JSON.stringify(options.body) : undefined,
     cache: "no-store",
     signal: options.signal || (options.method === "POST" ? undefined : AbortSignal.timeout(15000)),
-  });
+  }).catch(unreachable);
   if (options.stream && response.ok) return response;
   const text = await response.text();
   let body = null;
@@ -157,16 +171,18 @@ async function api(path, options = {}) {
 
 // ---------- Toasts ----------
 
-function toast(kind, title, detail) {
+function toast(kind, title, detail, error) {
   const tone = kind === "ok" ? "is-ok" : kind === "bad" ? "is-bad" : kind === "warning" ? "is-warn" : "";
   const node = h(
     "div",
     { class: "toast", role: kind === "bad" ? "alert" : null },
     h("span", { class: `dot ${tone}`, "aria-hidden": "true" }),
-    h("div", { class: "toast-text" }, h("span", { class: "toast-title", text: title }), detail ? h("span", { class: "toast-detail", text: detail }) : null),
+    h("div", { class: "toast-text" }, h("span", { class: "toast-title", text: title }), detail ? h("span", { class: "toast-detail", text: detail }) : null, technicalDetails(error)),
   );
   $("#toasts").append(node);
   const leave = () => {
+    // Keep the toast while its technical details are being read.
+    if (node.querySelector("details[open]")) { setTimeout(leave, TOAST_MS); return; }
     node.classList.add("is-leaving");
     node.addEventListener("animationend", () => node.remove(), { once: true });
     setTimeout(() => node.remove(), 400);
@@ -174,12 +190,23 @@ function toast(kind, title, detail) {
   setTimeout(leave, kind === "bad" ? TOAST_MS * 2 : TOAST_MS);
 }
 
-function describeError(error) {
+// `failed` names the action when the failure has no known reason.
+function describeError(error, failed = t("操作失败")) {
   if (error.code === "busy") return [t("有操作正在执行"), t("请等待当前操作完成后再试。")];
-  if (error.committed === true) {
-    return [t("已保存，但后续步骤失败"), `${error.stage ? `${error.stage}：` : ""}${error.message}`];
-  }
-  return [t("操作失败"), error.message];
+  if (error.code === "cancelled") return [t("操作已取消"), t("请刷新，确认哪些步骤已经完成。")];
+  if (!(error instanceof ApiError)) return [failed, error.message];
+  const text = error.text || errorText("unknown");
+  if (error.committed === true) return [t("已保存，但后续步骤失败"), error.text ? text.summary : text.hint];
+  return [error.text ? text.title : failed, text.hint];
+}
+
+// The original message, collapsed so the readable text comes first.
+function technicalDetails(error) {
+  if (!(error instanceof ApiError) || ["busy", "cancelled"].includes(error.code) || error.detail === error.message) return null;
+  const detail = error.stage ? `${error.stage}: ${error.detail}` : error.detail;
+  return h("details", { class: "error-details" }, h("summary", { text: errorLabel("details") }),
+    h("p", { class: "mono", text: detail }),
+    h("button", { class: "btn btn-sm btn-ghost", type: "button", text: errorLabel("copy_details"), onclick: () => copyText(detail) }));
 }
 
 // ---------- Dialogs ----------
@@ -250,7 +277,7 @@ async function streamAction(action, params, onEvent) {
   let pending = "";
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch(unreachable);
       pending += decoder.decode(value, { stream: !done });
       let end;
       while ((end = pending.indexOf("\n")) !== -1) {
@@ -321,9 +348,9 @@ async function runAction(button, action, params, messages = {}) {
     } catch (error) {
       if (session === panelSession && error.status !== 401) {
         const [title, detail] = describeError(error);
-        messages.inline.replaceChildren(pluginError(title, { message: detail }, () => button.click()));
-        messages.onFailure?.(title, detail);
-        toast("bad", title, detail);
+        messages.inline.replaceChildren(pluginError(title, error, () => button.click(), detail));
+        messages.onFailure?.(title, detail, error);
+        toast("bad", title, detail, error);
       }
       return null;
     } finally {
@@ -372,6 +399,8 @@ async function runAction(button, action, params, messages = {}) {
     } catch (error) {
       if (session !== panelSession) return;
       status.textContent = t("取消请求失败：{0}。可以重试。", error.message);
+      const technical = technicalDetails(error);
+      if (technical) status.append(technical);
       dismiss.disabled = false;
     }
   };
@@ -460,7 +489,10 @@ async function runAction(button, action, params, messages = {}) {
     $("#operation-title").textContent = error.code === "cancelled" ? t("操作已取消") : title;
     badge.className = error.code === "cancelled" ? "badge" : "badge badge-bad";
     badge.textContent = error.code === "cancelled" ? t("已取消") : t("✕ 未完成");
-    status.textContent = detail;
+    status.replaceChildren(detail);
+    details.open = false;
+    const technical = technicalDetails(error);
+    if (technical) status.append(technical);
     for (const row of steps.children) {
       if (row.dataset.state === "running" || row.dataset.state === "pending") {
         const failed = row.dataset.kind === "command" && error instanceof ApiError && error.status === 502
@@ -474,9 +506,9 @@ async function runAction(button, action, params, messages = {}) {
       : t("执行已结束。已确认完成的步骤保留成功标记，其余步骤的完成状态未确认；请刷新检查配置后再试。");
     resultSummary.hidden = false;
     if (error.code === "cancelled") {
-      toast("ok", t("已取消等待"), error.message);
+      toast("ok", t("已取消等待"), detail);
     } else if (error.status !== 401) {
-      toast("bad", title, detail);
+      toast("bad", title, detail, error);
     }
     if (error.status === 401) dialog.close();
   } finally {
@@ -786,7 +818,7 @@ function errorCard(error) {
     "div",
     { class: "notice", role: "alert" },
     h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
-    h("div", null, h("strong", { text: t("无法读取网关状态") }), h("div", { class: "card-note", text: error.message })),
+    h("div", null, h("strong", { text: t("无法读取网关状态") }), h("div", { class: "card-note", text: error.message }), technicalDetails(error)),
   );
 }
 
@@ -1071,7 +1103,7 @@ async function loadUsageDetails() {
       : !Array.isArray(data.turns))) throw new Error(t("用量数据不完整，请重试。"));
     if (request === usageRequest) usagePage.data = data;
   } catch (error) {
-    if (request === usageRequest) usagePage.error = error.message;
+    if (request === usageRequest) usagePage.error = error;
   } finally {
     if (request === usageRequest) {
       usagePage.loading = false;
@@ -1096,7 +1128,7 @@ async function selectUsageSlot(slot) {
     if (!Array.isArray(data?.turns)) throw new Error(t("用量数据不完整，请重试。"));
     if (request === slotRequest) usagePage.slotTurns = data.turns;
   } catch (error) {
-    if (request === slotRequest) usagePage.slotError = error.message;
+    if (request === slotRequest) usagePage.slotError = error;
   } finally {
     if (request === slotRequest) {
       usagePage.slotLoading = false;
@@ -1559,7 +1591,7 @@ RENDERERS.usage = () => {
   const warning = usagePage.error ? h("div", { class: "notice", role: "alert" },
     h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
     h("div", null, h("strong", { text: usagePage.data ? t("刷新失败，显示上次读取的用量") : t("无法读取用量") }),
-      h("div", { class: "card-note", text: usagePage.error }))) : null;
+      h("div", { class: "card-note", text: usagePage.error.message }), technicalDetails(usagePage.error))) : null;
   if (!usagePage.data) return [toolbar, warning || h("div", { class: "skeleton" })];
 
   const days = Number(usagePage.days);
@@ -1622,8 +1654,8 @@ RENDERERS.usage = () => {
   const tableNote = usagePage.slotLoading || usagePage.slotError ? usagePage.slot.label
     : t("{0} 条{1}；点击柱子只看该时段", turns.length, usagePage.slot ? `（${usagePage.slot.label}）` : t("，最近 {0} 条以内", allTurns.length));
   const ledger = usagePage.slotLoading ? h("div", { role: "status" }, emptyState(t("正在读取所选时段…")))
-    : usagePage.slotError ? h("div", { role: "alert" }, emptyState(t("读取所选时段失败"), usagePage.slotError,
-      h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: () => selectUsageSlot(usagePage.slot) })))
+    : usagePage.slotError ? h("div", { role: "alert" }, emptyState(t("读取所选时段失败"), usagePage.slotError.message,
+      [technicalDetails(usagePage.slotError), h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: () => selectUsageSlot(usagePage.slot) })]))
     : turnsTable(turns);
   return [
     toolbar,
@@ -1835,8 +1867,8 @@ async function loadQuota() {
     state.quota = await api("/api/quota");
     state.quotaFresh = true;
   } catch (error) {
-    state.quotaError = error.message;
-    if (error.status !== 401) toast("bad", t("额度查询失败"), error.message);
+    state.quotaError = error;
+    if (error.status !== 401) toast("bad", t("额度查询失败"), error.message, error);
   } finally {
     state.quotaLoading = false;
     if (state.page === "home") render({ animate: false });
@@ -1855,7 +1887,7 @@ function quotaCard() {
   const reload = h("button", { class: `btn btn-ghost btn-sm ${state.quotaLoading ? "is-busy" : ""}`.trim(), type: "button", text: state.quota ? t("重新查询") : t("查询额度"), disabled: state.quotaLoading, onclick: loadQuota });
   let body;
   if (state.quotaLoading && !state.quota) body = h("p", { class: "card-note", text: t("正在向 Provider 查询额度…") });
-  else if (!state.quota) body = h("p", { class: state.quotaError ? "issue" : "card-note", text: state.quotaError || t("向支持额度接口的 Provider 查询额度用量。") });
+  else if (!state.quota) body = h("div", { class: state.quotaError ? "issue" : "card-note", text: state.quotaError?.message || t("向支持额度接口的 Provider 查询额度用量。") }, technicalDetails(state.quotaError));
   else if (!state.quota.length) body = h("p", { class: "card-note", text: t("没有已启用的 Provider 提供额度接口。") });
   else {
     const animate = state.quotaFresh && !reduceMotion.matches;
@@ -2907,7 +2939,7 @@ function openAddProvider() {
   });
   openSheet(t("新增服务商"), form);
   $("#sheet").addEventListener("close", () => {
-    if (pending) api("/api/actions/cancel", { method: "POST" }).catch(error => toast("bad", t("取消失败"), error.message));
+    if (pending) api("/api/actions/cancel", { method: "POST" }).catch(error => toast("bad", t("取消失败"), error.message, error));
   }, { once: true });
 }
 
@@ -3060,7 +3092,7 @@ async function loadRoutes() {
       if (!picker || !saved) routing.draft = saved ? savedRouteDraft(saved) : null;
     }
   } catch (error) {
-    if (request === routingRequest) routing.error = error.message;
+    if (request === routingRequest) routing.error = error;
   } finally {
     if (request === routingRequest) {
       routing.loading = false;
@@ -3203,7 +3235,7 @@ async function startDraft(kind, template) {
     routing.fusionPreview = "single";
     render({ animate: false });
   } catch (error) {
-    toast("bad", t("新建路由失败"), error.message);
+    toast("bad", t("新建路由失败"), error.message, error);
   }
 }
 
@@ -3646,7 +3678,7 @@ async function saveRoute(button) {
   try {
     route = routePayload(draft, (routing.data?.routes || []).map((row) => row.model));
   } catch (error) {
-    toast("bad", t("无法保存"), error.message);
+    toast("bad", t("无法保存"), error.message, error);
     return;
   }
   const submitted = structuredClone(draft.route);
@@ -3733,7 +3765,7 @@ RENDERERS.routing = () => {
       class: "btn btn-sm", type: "button", text: t("重试"),
       onclick: () => { resetRouteCatalog(); render({ animate: false }); },
     });
-    return card(null, null, emptyState(t("模型路由"), routing.error, retry));
+    return card(null, null, emptyState(t("模型路由"), routing.error.message, [technicalDetails(routing.error), retry]));
   }
   if (!routing.data) return h("div", { class: "skeleton" });
   const options = routeModelOptions();
@@ -3854,7 +3886,7 @@ async function checkAgentVersions(button) {
     toast("ok", t("版本检查完成"));
   } catch (error) {
     if (session !== panelSession) return;
-    if (error.status !== 401) toast("bad", t("版本检查失败"), error.message);
+    if (error.status !== 401) toast("bad", t("版本检查失败"), error.message, error);
   } finally {
     button.classList.remove("is-busy");
   }
@@ -4066,6 +4098,7 @@ RENDERERS.apps = () => {
     h("div", null,
       h("strong", { text: state.agents ? t("重新检测失败，显示上一次的 Agent 列表") : t("无法读取 Agent 列表") }),
       h("div", { class: "card-note", text: state.agentsError.message }),
+      technicalDetails(state.agentsError),
       state.agents && !agentView.confirmingCodexMode ? null : h("button", { class: "btn btn-sm", type: "button", text: t("重试"), onclick: reload })),
   ) : null;
   if (!state.agents) return [failure];
@@ -4151,10 +4184,10 @@ const pluginView = {
 };
 const seenPluginToasts = new Set();
 
-function pluginError(title, error, retry) {
+function pluginError(title, error, retry, text = error.message) {
   return h("div", { class: "notice plugin-error", role: "alert" },
     h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }),
-    h("div", null, h("strong", { text: title }), h("p", { class: "card-note", text: error.message }),
+    h("div", null, h("strong", { text: title }), h("p", { class: "card-note", text }), technicalDetails(error),
       retry ? h("button", { class: "btn btn-sm btn-ghost", type: "button", text: t("重试"), onclick: retry }) : null));
 }
 
@@ -4397,7 +4430,7 @@ function reviewNativePlugin(source, update, chooseSource = false) {
       controls.append(nativePluginAction(update ? t("更新") : t("安装"), update ? "update" : "install", approval, {
         ok: update ? t("原生插件已更新") : t("原生插件已安装"),
         onSuccess: () => { dialog.close(); reloadPlugins(); },
-        onFailure: (title, message) => inline.replaceChildren(pluginError(title, { message }, () => void load(value))),
+        onFailure: (title, message, error) => inline.replaceChildren(pluginError(title, error, () => void load(value), message)),
       }, "btn-primary", inline));
       feedback.append(inline);
     } catch (error) {
@@ -4422,7 +4455,7 @@ function reviewNativePlugin(source, update, chooseSource = false) {
 function nativePluginPrimary(entry, installed, inline, inDetail = false) {
   const id = installed?.id || entry.id;
   const variant = inDetail ? "plugin-main-action btn-primary" : "plugin-main-action";
-  const onFailure = inDetail ? null : (title, message) => pluginView.cardErrors.set(id, { title, message });
+  const onFailure = inDetail ? null : (title, message, error) => pluginView.cardErrors.set(id, { title, message, error });
   const locallyInstalled = pluginView.status.data ? Boolean(installed) : entry?.installed;
   const review = (label, update) => h("button", {
     class: `btn ${variant}`, type: "button", text: label, disabled: state.busy,
@@ -4461,7 +4494,7 @@ function nativePluginCard(plugin, entry) {
     pluginView.cardErrors.delete(plugin.id);
   });
   const error = pluginView.cardErrors.get(plugin.id);
-  if (error) inline.append(pluginError(error.title, error, action.disabled ? null : () => action.click()));
+  if (error) inline.append(pluginError(error.title, error.error, action.disabled ? null : () => action.click(), error.message));
   return h("article", {
     class: "plugin-card", role: "button", tabindex: "0", "aria-label": plugin.name, "aria-haspopup": "dialog", "data-plugin-id": plugin.id,
     onclick: (event) => { if (!event.target.closest("button")) open(); },
@@ -5290,7 +5323,7 @@ async function openPluginPage(id, action) {
   try {
     doc = cleanPluginPageDoc(await api(`/api/native-plugins/${encodeURIComponent(id)}/page`));
   } catch (error) {
-    if (error.status !== 401) toast("bad", t("无法打开插件页面"), error.message);
+    if (error.status !== 401) toast("bad", t("无法打开插件页面"), error.message, error);
     return;
   }
   showPluginPage(doc, action);
@@ -5770,7 +5803,7 @@ async function handlePluginPageRequest(message, view = pluginPageView) {
       fail("unauthorized", "panel authorization failed");
       return;
     }
-    reply(false, { code: error.code || "request_failed", message: error.message || "plugin page request failed" });
+    reply(false, { code: error.code || "request_failed", message: error.detail || error.message || "plugin page request failed" });
   }
 }
 
@@ -5867,7 +5900,7 @@ async function loadEch() {
   try {
     advanced.ech = await api("/api/ech");
   } catch (error) {
-    if (error.status !== 401) advanced.ech = { error: error.message };
+    if (error.status !== 401) advanced.ech = { error };
   }
   if (state.page === "advanced") render({ animate: false });
 }
@@ -5877,7 +5910,7 @@ async function exportBackup(button) {
   if (!ok) return;
   button.classList.add("is-busy");
   try {
-    const response = await fetch("/api/config/export", { headers: { Authorization: `Bearer ${state.token}` }, cache: "no-store" });
+    const response = await fetch("/api/config/export", { headers: { Authorization: `Bearer ${state.token}` }, cache: "no-store" }).catch(unreachable);
     if (!response.ok) throw new ApiError(response.status, await response.json().catch(() => null));
     const url = URL.createObjectURL(await response.blob());
     const link = h("a", { href: url, download: `codex-mixin-${new Date().toISOString().slice(0, 10)}.backup` });
@@ -5887,8 +5920,8 @@ async function exportBackup(button) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast("ok", t("配置备份已导出"), t("Base64 不是加密，请勿公开分享。"));
   } catch (error) {
-    const [title, detail] = describeError(error);
-    toast("bad", title === t("操作失败") ? t("导出配置备份失败") : title, detail);
+    const [title, detail] = describeError(error, t("导出配置备份失败"));
+    toast("bad", title, detail, error);
   } finally {
     button.classList.remove("is-busy");
   }
@@ -5904,13 +5937,13 @@ function importBackup(button) {
     if (!ok) return;
     button.classList.add("is-busy");
     try {
-      const response = await fetch("/api/config/import", { method: "POST", headers: { Authorization: `Bearer ${state.token}`, "Content-Type": "application/octet-stream" }, body: file });
+      const response = await fetch("/api/config/import", { method: "POST", headers: { Authorization: `Bearer ${state.token}`, "Content-Type": "application/octet-stream" }, body: file }).catch(unreachable);
       if (!response.ok) throw new ApiError(response.status, await response.json().catch(() => null));
       toast("ok", t("配置备份已导入"), t("配置已安全写入并应用，本地网关已重启。"));
       svc.drafts = {};
     } catch (error) {
-      const [title, detail] = describeError(error);
-      toast("bad", title === t("操作失败") ? t("导入配置备份失败") : title, detail);
+      const [title, detail] = describeError(error, t("导入配置备份失败"));
+      toast("bad", title, detail, error);
     } finally {
       button.classList.remove("is-busy");
       refresh(true);
@@ -6110,7 +6143,7 @@ async function loadKeys() {
     const data = await api("/api/keys");
     if (request === keysPage.request) keysPage.data = data;
   } catch (error) {
-    if (request === keysPage.request) keysPage.error = error.message;
+    if (request === keysPage.request) keysPage.error = error;
   } finally {
     if (request === keysPage.request) {
       keysPage.loading = false;
@@ -6157,7 +6190,7 @@ RENDERERS.keys = () => {
       : null),
   );
   let body;
-  if (keysPage.error) body = h("p", { class: "issue", text: keysPage.error });
+  if (keysPage.error) body = h("div", { class: "issue" }, keysPage.error.message, technicalDetails(keysPage.error));
   else if (!keysPage.data) body = h("div", { class: "skeleton" });
   else if (!keysPage.data.keys.length) {
     body = emptyState(t("还没有访问密钥"), t("生成后即可从公网访问网关。"));
@@ -6291,7 +6324,7 @@ RENDERERS.advanced = () => {
       render({ animate: false });
     }
   });
-  const echStatus = ech.error ? t("无法读取：{0}", ech.error) : !advanced.ech ? t("读取中…") : echOn ? t("已启用") : ech.fallback_reason ? t("已自动关闭，恢复普通网络设置：{0}", ech.fallback_reason) : t("未启用");
+  const echStatus = ech.error ? t("无法读取：{0}", ech.error.message) : !advanced.ech ? t("读取中…") : echOn ? t("已启用") : ech.fallback_reason ? t("已自动关闭，恢复普通网络设置：{0}", ech.fallback_reason) : t("未启用");
   const echCard = card(
     t("ECH 代理访问 GPT"),
     helpTip(t("仅接管本地网关的官方 GPT 请求，保留端到端 TLS；连接失败会自动关闭并恢复普通网络设置（环境变量代理、系统静态代理，否则直连）。")),
@@ -6300,7 +6333,7 @@ RENDERERS.advanced = () => {
       { class: "svc-form" },
       formGroup(null,
         formRow(t("启用 ECH"), echToggle, t("启用前会先测试连接，再保存设置并重启网关")),
-        formRow(t("当前状态"), h("span", { class: ech.fallback_reason && !echOn ? "issue" : "muted", text: echStatus })),
+        formRow(t("当前状态"), h("div", { class: ech.fallback_reason && !echOn ? "issue" : "muted", text: echStatus }, technicalDetails(ech.error))),
         formRow("DoH", h("span", { class: "mono muted", text: str(ech.doh_url) })),
         formRow(t("接管的域名"), h("span", { class: "mono muted", text: (ech.hosts || []).join("、") || "—" })),
         formRow(t("连接测试"), echTest, t("不发送凭据或模型请求")),
@@ -6327,9 +6360,11 @@ async function loadLogs() {
   try {
     const result = await api(`/api/logs?lines=${state.logLines}`);
     state.logs = result.text || "";
+    state.logError = null;
   } catch (error) {
     if (error.status === 401) return;
     state.logs = t("无法读取日志：{0}", error.message);
+    state.logError = error;
   }
   if (state.page === "logs") render({ animate: false });
 }
@@ -6339,7 +6374,7 @@ async function loadDoctor(button) {
   try {
     state.doctor = await api("/api/doctor");
   } catch (error) {
-    if (error.status !== 401) toast("bad", t("诊断失败"), error.message);
+    if (error.status !== 401) toast("bad", t("诊断失败"), error.message, error);
   } finally {
     button?.classList.remove("is-busy");
   }
@@ -6361,7 +6396,7 @@ RENDERERS.logs = () => {
   const reload = h("button", { class: "btn btn-ghost", type: "button", text: t("刷新"), onclick: loadLogs });
   const pre = h("pre", { class: "log", tabindex: "0", "aria-label": t("服务日志"), text: state.logs ?? t("读取中…") });
   requestAnimationFrame(() => (pre.scrollTop = pre.scrollHeight));
-  return card(t("服务日志"), null, pre, [tabs, lines, reload], "card-flush");
+  return card(t("服务日志"), null, [pre, technicalDetails(state.logError)], [tabs, lines, reload], "card-flush");
 };
 
 function doctorCard(tabs) {
@@ -6414,7 +6449,7 @@ async function loadContextArchive(session) {
     contextArchive.data = data;
   } catch (error) {
     if (request !== contextArchive.request || controller.signal.aborted) return;
-    contextArchive.error = error.message;
+    contextArchive.error = error;
   } finally {
     if (request === contextArchive.request) {
       contextArchive.loading = false;
@@ -6510,7 +6545,7 @@ function contextArchiveCard(sessions, reload) {
   let body;
   if (contextArchive.loading) body = h("div", { class: "empty", role: "status", text: t("正在读取归档…") });
   else if (contextArchive.error) body = h("div", { class: "notice", role: "alert" },
-    h("p", { text: contextArchive.error }), h("button", { class: "btn", type: "button", text: t("重试"), onclick: () => loadContextArchive(contextArchive.session) }));
+    h("div", null, contextArchive.error.message, technicalDetails(contextArchive.error)), h("button", { class: "btn", type: "button", text: t("重试"), onclick: () => loadContextArchive(contextArchive.session) }));
   else if (!contextArchive.data) body = emptyState(t("选择一个会话"), t("查看上下文增长，以及消息和工具如何合并成精简摘要。"));
   else {
     const archive = contextArchive.data;
@@ -6651,7 +6686,7 @@ RENDERERS.context = () => {
     onclick: async () => { await loadContext(); if (contextArchive.session) await loadContextArchive(contextArchive.session); } });
   if (!state.context) {
     const body = state.contextError
-      ? h("div", { class: "notice", role: "alert" }, h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }), h("div", null, h("strong", { text: t("无法读取上下文统计") }), h("div", { class: "card-note", text: state.contextError.message })))
+      ? h("div", { class: "notice", role: "alert" }, h("span", { class: "dot is-bad notice-mark", "aria-hidden": "true" }), h("div", null, h("strong", { text: t("无法读取上下文统计") }), h("div", { class: "card-note", text: state.contextError.message }), technicalDetails(state.contextError)))
       : h("div", { class: "skeleton" });
     return [card(t("上下文引擎"), null, body, [reload], "card-flush")];
   }

@@ -11,6 +11,7 @@ use codex_mixin::catalog::{
     migrate_managed_model_metadata_with_config, refresh_managed_oauth_catalog,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config};
+use codex_mixin::error::ErrorReason;
 use codex_mixin::provider::{auxiliary_auto_review_slug, catalog_model_slug};
 use codex_mixin::server::AppState;
 use codex_mixin::web_search::WebSearchCapabilities;
@@ -79,7 +80,7 @@ pub(in crate::cli) async fn refresh_default_managed_codex_catalog() -> anyhow::R
         WebSearchCapabilities::from_default_path(&gateway_config)?.supported_model_ids();
     let auto_review_slug = auxiliary_auto_review_slug(&gateway_config.providers);
     let stored_config = load_stored_config()?
-        .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))?;
     if write_generated_managed_codex_catalog(
         &config_path,
         catalog,
@@ -413,7 +414,7 @@ pub(in crate::cli) async fn refresh_managed_official_codex_catalog(
     }
     let gateway_config = GatewayConfig::from_stored_config()?;
     let stored_config = load_stored_config()?
-        .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))?;
     refresh_managed_codex_catalog_with_source(
         config_path,
         Some((

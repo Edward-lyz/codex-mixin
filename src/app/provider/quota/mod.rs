@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use crate::config::load_stored_config;
+use crate::error::ErrorReason;
 use crate::provider::{ProviderQuotaParser, ProviderRegistry, fetch_provider_quota_usage};
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
@@ -171,7 +172,7 @@ async fn collect(
         .map(|provider| provider.id.as_str());
     let registry = ProviderRegistry::new(providers)?;
     if registry.providers().is_empty() && default_id.is_none() {
-        anyhow::bail!("provider configuration is missing");
+        anyhow::bail!(ErrorReason::SetupRequired.error("provider configuration is missing"));
     }
     validate_quota_filter(&registry, default_id, provider_filter)?;
     let client = crate::platform::proxy::auto_proxy(reqwest::Client::builder())
@@ -425,9 +426,9 @@ fn validate_quota_filter(
         }
         anyhow::bail!("official provider is unavailable outside Codex OAuth proxy mode");
     }
-    let provider = registry
-        .provider(provider_id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {provider_id}"))?;
+    let provider = registry.provider(provider_id).ok_or_else(|| {
+        ErrorReason::ProviderNotFound.error(format!("unknown provider: {provider_id}"))
+    })?;
     if !provider.definition().enabled {
         anyhow::bail!("provider is disabled: {provider_id}");
     }

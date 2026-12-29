@@ -21,6 +21,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use super::capture::{CaptureProxy, REPORT_CLIENT_TOKEN_HEADER};
+use crate::error::ErrorReason;
 use crate::provider::baidu::auth_carrier::{DucxAuthCarrier, PREFIX, UPDATE_GUARDS, VERSION};
 
 /// DUCX platform identity required for the comate source-auth handshake.
@@ -368,7 +369,9 @@ async fn capture_auth_carrier(
             headers.insert(HeaderName::from_static(NATIVE_HEADER), custom_header);
             return Ok(headers);
         }
-        anyhow::bail!("DUCX auth carrier exited without credentials")
+        anyhow::bail!(
+            ErrorReason::LoginRequired.error("DUCX auth carrier exited without credentials")
+        )
     };
     tokio::time::timeout(timeout, capture)
         .await
@@ -446,9 +449,9 @@ fn managed_username(home: &Path) -> anyhow::Result<String> {
                 .unwrap_or(false)
         })
         .filter_map(|entry| entry.file_name().into_string().ok());
-    let username = usernames
-        .next()
-        .context("DUCX login directory contains no signed-in user")?;
+    let username = usernames.next().ok_or_else(|| {
+        ErrorReason::LoginRequired.error("DUCX login directory contains no signed-in user")
+    })?;
     ensure!(
         usernames.next().is_none(),
         "DUCX login directory contains multiple users; cannot disambiguate reporting identity"

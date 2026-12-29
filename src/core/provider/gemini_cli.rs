@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::error::ErrorReason;
 use anyhow::Context;
 use serde_json::{Value, json};
 
@@ -33,9 +34,10 @@ pub(crate) async fn discover_models(
     auth: &GeminiCliAuthStore,
 ) -> anyhow::Result<Vec<ProviderModel>> {
     let owned = provider.owned_oauth_path();
-    let path = provider
-        .oauth_credential_path()
-        .context("Gemini CLI OAuth credentials are missing; authorize the provider")?;
+    let path = provider.oauth_credential_path().ok_or_else(|| {
+        ErrorReason::LoginRequired
+            .error("Gemini CLI OAuth credentials are missing; authorize the provider")
+    })?;
     let is_owned = owned.as_ref() == Some(&path);
     let base = url::Url::parse(&provider.base_url).context("invalid Gemini CLI base URL")?;
     super::registry::restrict_oauth_origin(&base, CODE_ASSIST_BASE)?;

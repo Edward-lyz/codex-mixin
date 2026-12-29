@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use codex_mixin_platform::oauth as platform;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
@@ -204,11 +205,15 @@ async fn request_token(client: &reqwest::Client, fields: &[(&str, &str)]) -> any
         .await
         .context("invalid Gemini CLI token response")?;
     if body["error"].as_str() == Some("invalid_grant") {
-        bail!("Gemini CLI credentials expired; re-authorize the account");
+        bail!(
+            ErrorReason::LoginRequired
+                .error("Gemini CLI credentials expired; re-authorize the account")
+        );
     }
     ensure!(
         status.is_success(),
-        "Gemini CLI token endpoint returned {status}"
+        ErrorReason::from_status(status)
+            .error(format!("Gemini CLI token endpoint returned {status}"))
     );
     Ok(body)
 }
@@ -258,7 +263,8 @@ async fn renew(client: &reqwest::Client, current: &Value) -> anyhow::Result<Valu
     let Some(refresh_token) = field(current, "refresh_token") else {
         ensure!(
             usable_access_token(current, 0).is_some(),
-            "Gemini CLI credentials expired; re-authorize the account"
+            ErrorReason::LoginRequired
+                .error("Gemini CLI credentials expired; re-authorize the account")
         );
         return Ok(current.clone());
     };

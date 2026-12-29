@@ -32,14 +32,25 @@ const CLI_NAME: &str = "codex-mixin";
 /// means the configuration was saved before the failure, `None` means unknown.
 #[derive(Clone, Debug)]
 pub struct CliError {
+    /// Readable text followed by the technical detail, for page errors.
     pub message: String,
+    /// The readable text alone and the CLI's original message, when the CLI
+    /// reported an error envelope.
+    pub report: Option<ErrorReport>,
     pub committed: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ErrorReport {
+    pub summary: String,
+    pub detail: String,
 }
 
 impl CliError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            report: None,
             committed: None,
         }
     }
@@ -261,6 +272,7 @@ impl Cli {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(CliError {
                 message: rust_i18n::t!("cli.apply_failed", error = error.message).into(),
+                report: error.report,
                 committed: Some(true),
             }),
         }
@@ -538,12 +550,26 @@ fn decode_error(errors: &str, output: &str, code: Option<i32>) -> CliError {
         let Some(error) = envelope.get("error") else {
             continue;
         };
+        let detail = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let reason = error
+            .get("reason")
+            .and_then(Value::as_str)
+            // A newer CLI can report a reason this app cannot translate yet.
+            .filter(|name| crate::ERROR_TEXT["error"]["reason"].get(*name).is_some())
+            .unwrap_or("unknown");
+        let summary = rust_i18n::t!(
+            "error.summary",
+            title = rust_i18n::t!(format!("error.reason.{reason}.title")),
+            hint = rust_i18n::t!(format!("error.reason.{reason}.hint"))
+        )
+        .into_owned();
         return CliError {
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            message: format!("{summary}\n{}: {detail}", rust_i18n::t!("error.details")),
+            report: Some(ErrorReport { summary, detail }),
             committed: error.get("committed").and_then(Value::as_bool),
         };
     }

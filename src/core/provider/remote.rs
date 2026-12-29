@@ -2,6 +2,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use reqwest::{Client, Method, Url};
 use serde::de::DeserializeOwned;
@@ -391,7 +392,11 @@ async fn request<T: DeserializeOwned>(
         return Ok(None);
     }
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        anyhow::bail!("remote Mixin rejected the invitation or device; request a new pairing link");
+        anyhow::bail!(
+            ErrorReason::LoginRequired.error(
+                "remote Mixin rejected the invitation or device; request a new pairing link"
+            )
+        );
     }
     if response.status() == reqwest::StatusCode::NOT_FOUND && resource.starts_with("usage") {
         anyhow::bail!(
@@ -400,8 +405,10 @@ async fn request<T: DeserializeOwned>(
     }
     ensure!(
         response.status().is_success(),
-        "remote Mixin {resource} returned {}",
-        response.status()
+        ErrorReason::from_status(response.status()).error(format!(
+            "remote Mixin {resource} returned {}",
+            response.status()
+        ))
     );
     // Bound the validator retained for each connection independently of the
     // HTTP body. A normal weak tag contains a UUID and a refresh generation.

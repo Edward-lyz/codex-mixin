@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use codex_mixin::catalog::apply_official_context_overrides;
+use codex_mixin::error::ErrorReason;
 use codex_mixin::provider::{ModelDiscoveryChanges, ModelSelectionMode, redact_provider_error};
 use serde_json::json;
 
@@ -23,7 +24,7 @@ fn is_default_account(id: &str) -> anyhow::Result<bool> {
 fn resolve_provider(id: &str) -> anyhow::Result<String> {
     let config = crate::cli::commands::providers::required_config()?;
     codex_mixin::application::provider::resolve_provider_id(&config, id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))
 }
 
 pub(crate) async fn discover_models(id: &str) -> anyhow::Result<()> {

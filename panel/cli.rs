@@ -4,6 +4,8 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use codex_mixin::error::ErrorReason;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -161,22 +163,31 @@ pub(super) struct ChildSecret {
     pub(super) value: String,
 }
 
-/// Failure in the CLI error-envelope shape (`code`, `message`, `stage`,
+/// Failure in the CLI error-envelope shape (`code`, `reason`, `message`, `stage`,
 /// `committed`). Unknown commit state stays `null`; it never claims rollback.
 #[derive(Debug)]
 pub(super) struct CliFailure {
     pub(super) code: String,
+    /// The CLI's `error.reason`; the page looks up its localized text.
+    pub(super) reason: Option<ErrorReason>,
     pub(super) message: String,
-    pub(super) stage: Value,
+    pub(super) stage: Option<String>,
     pub(super) committed: Value,
 }
 
 impl CliFailure {
     pub(super) fn panel(code: &str, message: String, committed: Value) -> Self {
+        let reason = match code {
+            "timeout" => Some(ErrorReason::Timeout),
+            "invalid_arguments" => Some(ErrorReason::InvalidArguments),
+            "panel_internal" => Some(ErrorReason::Internal),
+            _ => None,
+        };
         Self {
             code: code.to_owned(),
+            reason,
             message,
-            stage: Value::Null,
+            stage: None,
             committed,
         }
     }
@@ -185,6 +196,7 @@ impl CliFailure {
         json!({
             "error": {
                 "code": self.code,
+                "reason": self.reason,
                 "message": self.message,
                 "stage": self.stage,
                 "committed": self.committed,
@@ -213,7 +225,13 @@ impl CliFailure {
                     .and_then(Value::as_str)
                     .unwrap_or("command failed")
                     .to_owned(),
-                stage: error.get("stage").cloned().unwrap_or(Value::Null),
+                reason: error
+                    .get("reason")
+                    .and_then(|reason| ErrorReason::deserialize(reason).ok()),
+                stage: error
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 committed: error.get("committed").cloned().unwrap_or(Value::Null),
             };
         }

@@ -1,3 +1,4 @@
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
@@ -160,8 +161,10 @@ async fn resolve_profile(
         }
         ensure!(
             response.status().is_success(),
-            "Kiro profile discovery returned {}",
-            response.status()
+            ErrorReason::from_status(response.status()).error(format!(
+                "Kiro profile discovery returned {}",
+                response.status()
+            ))
         );
         let value = super::agy::bounded_json(response, "Kiro profiles").await?;
         let arn = value
@@ -227,8 +230,10 @@ pub(crate) async fn discover_models(
         let response = request.send().await?;
         ensure!(
             response.status().is_success(),
-            "Kiro model discovery returned {}",
-            response.status()
+            ErrorReason::from_status(response.status()).error(format!(
+                "Kiro model discovery returned {}",
+                response.status()
+            ))
         );
         let value = super::agy::bounded_json(response, "Kiro model directory").await?;
         let entries = value
@@ -313,8 +318,8 @@ pub async fn fetch_kiro_quota(provider: &ProviderRuntime) -> anyhow::Result<Vec<
     let response = request.send().await?;
     ensure!(
         response.status().is_success(),
-        "Kiro usage query returned {}",
-        response.status()
+        ErrorReason::from_status(response.status())
+            .error(format!("Kiro usage query returned {}", response.status()))
     );
     let value = super::agy::bounded_json(response, "Kiro usage").await?;
     parse_usage(&value)

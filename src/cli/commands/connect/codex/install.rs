@@ -5,6 +5,7 @@ use clap::Args;
 use toml_edit::DocumentMut;
 
 use codex_mixin::config::GatewayConfig;
+use codex_mixin::error::ErrorReason;
 use codex_mixin::server::AppState;
 
 use crate::cli::commands::connect::codex::catalog::*;
@@ -114,7 +115,9 @@ async fn install_codex_inner(options: InstallCodexOptions) -> anyhow::Result<()>
     crate::cli::progress_step("Fetching available models");
     let models = state.fetch_models().await?;
     if models.is_empty() {
-        anyhow::bail!("upstream /v1/models returned no models");
+        anyhow::bail!(
+            ErrorReason::ModelUnavailable.error("upstream /v1/models returned no models")
+        );
     }
     crate::cli::progress_step("Loading model metadata");
     let metadata = load_model_metadata_resolver().await?;

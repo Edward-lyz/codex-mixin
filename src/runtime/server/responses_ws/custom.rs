@@ -9,7 +9,7 @@ use super::super::AppState;
 use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
-use crate::error::GatewayError;
+use crate::error::{ErrorReason, GatewayError};
 use crate::fusion::{FusionEngine, should_fuse_turn};
 use crate::gateway::{RequestPlan, ResolvedModelRoute, StreamedResponseOutput};
 use crate::protocol::convert::collaboration;
@@ -201,7 +201,7 @@ async fn proxy_custom_responses_ws(
         .gateway
         .resolve_responses_route(&requested_model, headers, &body)
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .map_err(anyhow::Error::from)?;
     let model = requested_model;
     let collaboration_tool = owned_account_collaboration_tool(state, &route, &body);
     let context_engine = if matches!(&route, ResolvedModelRoute::Fusion { .. }) {
@@ -282,9 +282,10 @@ async fn proxy_custom_responses_ws(
                 {
                     Ok(result) => result,
                     Err(
-                        GatewayError::UpstreamStatus { .. }
+                        error @ (GatewayError::UpstreamStatus { .. }
                         | GatewayError::Http(_)
-                        | GatewayError::Upstream(_),
+                        | GatewayError::Upstream(_)
+                        | GatewayError::UpstreamReported(_)),
                     ) => {
                         // A valid tool continuation can fail before a stream
                         // exists. Keep provider details out of the client frame.
@@ -292,7 +293,9 @@ async fn proxy_custom_responses_ws(
                             client_sender,
                             None,
                             Some(&model),
-                            "upstream request failed",
+                            ErrorReason::of(&error)
+                                .unwrap_or(ErrorReason::ProviderUnavailable)
+                                .describe("upstream request failed"),
                             "server_error",
                         )
                         .await?;
@@ -448,14 +451,16 @@ async fn expand_custom_websocket_history(
             .gateway
             .resolve_responses_route(model, headers, body)
             .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .map_err(anyhow::Error::from)?;
         if !matches!(route, ResolvedModelRoute::Fusion { .. })
             && chains_through_context(app_state, headers, body)?
         {
             body["input"] = Value::Array(incremental_input);
             return Ok(true);
         }
-        anyhow::bail!("unknown custom previous_response_id: {previous_response_id}");
+        anyhow::bail!(ErrorReason::SessionExpired.error(format!(
+            "unknown custom previous_response_id: {previous_response_id}"
+        )));
     };
     let model = body
         .get("model")
@@ -465,12 +470,12 @@ async fn expand_custom_websocket_history(
         .gateway
         .resolve_responses_route(model, headers, body)
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .map_err(anyhow::Error::from)?;
     if route != state.route {
-        anyhow::bail!(
+        anyhow::bail!(ErrorReason::SessionExpired.error(format!(
             "custom previous_response_id belongs to model {}",
             state.model
-        );
+        )));
     }
     // A named account gets a fresh HTTP request for each WebSocket turn.
     // Only omission inherits its prior declaration; an explicit list replaces it.
@@ -503,7 +508,7 @@ fn chains_through_context(
     }
     crate::gateway::explicit_context_session(app_state.gateway.as_ref(), headers, body)
         .map(|session| session.is_some())
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(anyhow::Error::from)
 }
 
 async fn complete_custom_noop(
@@ -521,7 +526,7 @@ async fn complete_custom_noop(
         .gateway
         .resolve_responses_route(&model, headers, &body)
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .map_err(anyhow::Error::from)?;
     let collaboration_tool = local_account_collaboration_tool(state, &route, &mut body)?;
     let history = take_custom_request_input(&mut body)?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());

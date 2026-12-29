@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use reqwest::header::HeaderMap;
 use reqwest::{RequestBuilder, Url};
@@ -171,10 +172,9 @@ impl ProviderRuntime {
             &self.api_url_for_model(model),
             super::auth::gemini_cli::CODE_ASSIST_BASE,
         )?;
-        let path = self
-            .definition
-            .oauth_credential_path()
-            .context("Gemini CLI OAuth credentials are missing")?;
+        let path = self.definition.oauth_credential_path().ok_or_else(|| {
+            ErrorReason::LoginRequired.error("Gemini CLI OAuth credentials are missing")
+        })?;
         let owned = self.definition.owned_oauth_path().as_ref() == Some(&path);
         let auth = &self.auth_stores.gemini_cli;
         if let Some(rejected) = rejected {
@@ -192,10 +192,9 @@ impl ProviderRuntime {
         refreshed: bool,
     ) -> anyhow::Result<HeaderMap> {
         restrict_oauth_origin(url, "https://api.openai.com")?;
-        let path = self
-            .definition
-            .oauth_credential_path()
-            .context("ChatGPT API OAuth credentials are missing")?;
+        let path = self.definition.oauth_credential_path().ok_or_else(|| {
+            ErrorReason::LoginRequired.error("ChatGPT API OAuth credentials are missing")
+        })?;
         let auth = &self.auth_stores.chatgpt_api;
         if refreshed {
             auth.force_refresh_headers(&path, client).await
@@ -231,10 +230,9 @@ impl ProviderRuntime {
         body: &Value,
         refreshed: bool,
     ) -> anyhow::Result<(Url, HeaderMap)> {
-        let path = self
-            .definition
-            .oauth_credential_path()
-            .context("Copilot OAuth credentials are missing")?;
+        let path = self.definition.oauth_credential_path().ok_or_else(|| {
+            ErrorReason::LoginRequired.error("Copilot OAuth credentials are missing")
+        })?;
         let auth = &self.auth_stores.copilot;
         if refreshed {
             auth.invalidate(&path);

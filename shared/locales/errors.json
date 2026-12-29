@@ -1,0 +1,313 @@
+{
+  "_version": 2,
+  "error": {
+    "details": {
+      "en": "Technical details",
+      "zh-CN": "技术详情"
+    },
+    "copy_details": {
+      "en": "Copy technical details",
+      "zh-CN": "复制技术详情"
+    },
+    "inline": {
+      "en": "%{title}. %{hint} (Technical details: %{detail})",
+      "zh-CN": "%{title}。%{hint}（技术详情：%{detail}）"
+    },
+    "summary": {
+      "en": "%{title}. %{hint}",
+      "zh-CN": "%{title}。%{hint}"
+    },
+    "reason": {
+      "connection_failed": {
+        "title": {
+          "en": "Could not connect",
+          "zh-CN": "无法建立网络连接"
+        },
+        "hint": {
+          "en": "Check your network, proxy and the service address, then try again.",
+          "zh-CN": "请检查网络、代理和服务地址，然后重试。"
+        }
+      },
+      "timeout": {
+        "title": {
+          "en": "The request timed out",
+          "zh-CN": "等待响应超时"
+        },
+        "hint": {
+          "en": "Check your network and try again. If a model is slow to respond, switch to another one.",
+          "zh-CN": "请检查网络后重试。如果是模型响应慢，可以换用其他模型。"
+        }
+      },
+      "certificate_untrusted": {
+        "title": {
+          "en": "The server's security certificate is not trusted",
+          "zh-CN": "无法验证服务器的安全证书"
+        },
+        "hint": {
+          "en": "Check whether a proxy is decrypting HTTPS traffic, and make sure the system time is correct.",
+          "zh-CN": "请检查代理软件是否开启了 HTTPS 解密，并确认系统时间正确。"
+        }
+      },
+      "login_required": {
+        "title": {
+          "en": "Your sign-in is no longer valid",
+          "zh-CN": "登录已失效"
+        },
+        "hint": {
+          "en": "Sign in to this account again under Providers.",
+          "zh-CN": "请在「服务商」中重新登录这个账号。"
+        }
+      },
+      "credentials_rejected": {
+        "title": {
+          "en": "The provider rejected your credentials",
+          "zh-CN": "服务商拒绝了登录凭据"
+        },
+        "hint": {
+          "en": "Check the API key, or sign in to the account again.",
+          "zh-CN": "请检查 API 密钥是否正确，或重新登录这个账号。"
+        }
+      },
+      "access_denied": {
+        "title": {
+          "en": "This account does not have access",
+          "zh-CN": "当前账号没有访问权限"
+        },
+        "hint": {
+          "en": "Check that the account's plan and permissions cover the selected model and feature.",
+          "zh-CN": "请确认账号的套餐或权限包含所选模型和功能。"
+        }
+      },
+      "quota_exhausted": {
+        "title": {
+          "en": "The account is out of quota",
+          "zh-CN": "账号额度不足"
+        },
+        "hint": {
+          "en": "Add credit, wait for the quota to reset, or switch to another provider.",
+          "zh-CN": "请充值或等待额度重置，也可以换用其他服务商。"
+        }
+      },
+      "rate_limited": {
+        "title": {
+          "en": "Too many requests, or a usage limit was reached",
+          "zh-CN": "请求过于频繁，或额度已达上限"
+        },
+        "hint": {
+          "en": "Try again later, or check the remaining quota with the provider.",
+          "zh-CN": "请稍后重试，或在服务商处查看剩余额度。"
+        }
+      },
+      "provider_unavailable": {
+        "title": {
+          "en": "The provider did not complete the request",
+          "zh-CN": "服务商没有完成这次请求"
+        },
+        "hint": {
+          "en": "Try again later, or switch to another model.",
+          "zh-CN": "请稍后重试，或换用其他模型。"
+        }
+      },
+      "endpoint_not_found": {
+        "title": {
+          "en": "The provider could not find this endpoint or model",
+          "zh-CN": "服务商没有找到请求的接口或模型"
+        },
+        "hint": {
+          "en": "Check the API address, protocol and model name.",
+          "zh-CN": "请检查 API 地址、协议和模型名称。"
+        }
+      },
+      "request_rejected": {
+        "title": {
+          "en": "The provider could not process this request",
+          "zh-CN": "服务商无法处理这次请求"
+        },
+        "hint": {
+          "en": "Check the selected model and its settings, or switch to another model.",
+          "zh-CN": "请检查所选模型和参数设置，或换用其他模型。"
+        }
+      },
+      "request_invalid": {
+        "title": {
+          "en": "The gateway could not understand this request",
+          "zh-CN": "网关无法识别这次请求"
+        },
+        "hint": {
+          "en": "Update the client you are using, or start a new session and try again.",
+          "zh-CN": "请升级正在使用的客户端，或新建会话后重试。"
+        }
+      },
+      "request_too_large": {
+        "title": {
+          "en": "The request is too large",
+          "zh-CN": "发送的内容过大"
+        },
+        "hint": {
+          "en": "Remove some attachments or conversation content, or start a new session.",
+          "zh-CN": "请减少附件或对话内容，或新建会话后重试。"
+        }
+      },
+      "request_blocked": {
+        "title": {
+          "en": "The gateway's access rules blocked this request",
+          "zh-CN": "网关的访问规则阻止了这次请求"
+        },
+        "hint": {
+          "en": "Check the access key's permissions, plugins and privacy settings.",
+          "zh-CN": "请检查访问密钥的权限、插件和隐私设置。"
+        }
+      },
+      "gateway_key_rejected": {
+        "title": {
+          "en": "The gateway access key is not valid",
+          "zh-CN": "网关访问密钥无效"
+        },
+        "hint": {
+          "en": "Reconnect this client in Codex Mixin, or use another access key.",
+          "zh-CN": "请在 Codex Mixin 中重新连接这个客户端，或更换访问密钥。"
+        }
+      },
+      "model_unavailable": {
+        "title": {
+          "en": "This model is not available",
+          "zh-CN": "这个模型目前不可用"
+        },
+        "hint": {
+          "en": "Make sure the model is enabled, or refresh the model list and choose again.",
+          "zh-CN": "请确认模型已启用，或刷新模型列表后重新选择。"
+        }
+      },
+      "session_expired": {
+        "title": {
+          "en": "This conversation cannot be continued",
+          "zh-CN": "这段对话无法继续"
+        },
+        "hint": {
+          "en": "Start a new session and try again.",
+          "zh-CN": "请新建会话后重试。"
+        }
+      },
+      "setup_required": {
+        "title": {
+          "en": "No provider is set up yet",
+          "zh-CN": "还没有配置服务商"
+        },
+        "hint": {
+          "en": "Add a provider under Providers first.",
+          "zh-CN": "请先在「服务商」中添加一个服务商。"
+        }
+      },
+      "provider_not_found": {
+        "title": {
+          "en": "This provider was not found",
+          "zh-CN": "找不到这个服务商"
+        },
+        "hint": {
+          "en": "It may have been removed. Refresh the list and try again.",
+          "zh-CN": "它可能已被删除，请刷新列表后重试。"
+        }
+      },
+      "gateway_not_running": {
+        "title": {
+          "en": "The gateway is not running",
+          "zh-CN": "网关没有运行"
+        },
+        "hint": {
+          "en": "Start the gateway and try again.",
+          "zh-CN": "请启动网关后重试。"
+        }
+      },
+      "gateway_start_failed": {
+        "title": {
+          "en": "The gateway did not start correctly",
+          "zh-CN": "网关没有正常启动"
+        },
+        "hint": {
+          "en": "Restart the gateway. If it still fails, run diagnostics and check the logs.",
+          "zh-CN": "请重启网关。如果仍然失败，请运行诊断并查看日志。"
+        }
+      },
+      "gateway_stop_failed": {
+        "title": {
+          "en": "The previous gateway did not stop in time",
+          "zh-CN": "旧的网关没有及时退出"
+        },
+        "hint": {
+          "en": "Wait a few seconds, then restart the gateway.",
+          "zh-CN": "请稍等几秒，再重启网关。"
+        }
+      },
+      "port_in_use": {
+        "title": {
+          "en": "The port is already in use",
+          "zh-CN": "端口已被其他程序占用"
+        },
+        "hint": {
+          "en": "Close the program using this port, or choose another gateway port.",
+          "zh-CN": "请关闭占用端口的程序，或更换网关端口。"
+        }
+      },
+      "changed_elsewhere": {
+        "title": {
+          "en": "The settings were just changed elsewhere",
+          "zh-CN": "设置刚刚被其他操作修改"
+        },
+        "hint": {
+          "en": "This change was stopped to avoid overwriting them. Refresh and try again.",
+          "zh-CN": "为避免覆盖，本次更改没有继续。请刷新后重试。"
+        }
+      },
+      "permission_denied": {
+        "title": {
+          "en": "No permission to access a file",
+          "zh-CN": "没有访问文件的权限"
+        },
+        "hint": {
+          "en": "Check the read and write permissions of the file and its folder.",
+          "zh-CN": "请检查相关文件和文件夹的读写权限。"
+        }
+      },
+      "disk_full": {
+        "title": {
+          "en": "The disk is full",
+          "zh-CN": "磁盘空间不足"
+        },
+        "hint": {
+          "en": "Free up some disk space and try again.",
+          "zh-CN": "请清理磁盘空间后重试。"
+        }
+      },
+      "invalid_arguments": {
+        "title": {
+          "en": "Some input or command options are not valid",
+          "zh-CN": "填写的内容或命令参数有误"
+        },
+        "hint": {
+          "en": "Check them against the technical details and try again.",
+          "zh-CN": "请根据技术详情检查后重试。"
+        }
+      },
+      "internal": {
+        "title": {
+          "en": "Something went wrong inside the gateway",
+          "zh-CN": "网关内部出错"
+        },
+        "hint": {
+          "en": "Try again. If it still fails, run diagnostics and check the logs.",
+          "zh-CN": "请重试。如果仍然失败，请运行诊断并查看日志。"
+        }
+      },
+      "unknown": {
+        "title": {
+          "en": "The operation did not finish",
+          "zh-CN": "操作没有完成"
+        },
+        "hint": {
+          "en": "Check the technical details and try again.",
+          "zh-CN": "请根据技术详情检查后重试。"
+        }
+      }
+    }
+  }
+}

@@ -361,7 +361,7 @@ fn cli_model_flags(
         .map(|candidate| candidate.id.as_str())
         .collect::<Vec<_>>();
     if !known.is_empty() && !known.iter().any(|id| id.eq_ignore_ascii_case(model)) {
-        return Err(GatewayError::BadRequest(format!(
+        return Err(GatewayError::ModelUnavailable(format!(
             "unknown personal Antigravity model: {model}"
         )));
     }

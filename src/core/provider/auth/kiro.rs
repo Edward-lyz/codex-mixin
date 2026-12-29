@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -117,7 +118,9 @@ pub(crate) async fn session(
                 tokio::task::spawn_blocking(crate::platform::oauth::refresh_kiro_cli).await??;
                 credentials = tokio::task::spawn_blocking(move || cli_credentials(&path))
                     .await??
-                    .context("kiro-cli login disappeared after refresh")?;
+                    .ok_or_else(|| {
+                        ErrorReason::LoginRequired.error("kiro-cli login disappeared after refresh")
+                    })?;
                 let expiry = credentials
                     .get("expiresAt")
                     .and_then(Value::as_str)
@@ -125,12 +128,13 @@ pub(crate) async fn session(
                     .context("kiro-cli login has no valid expiry after refresh")?;
                 ensure!(
                     expiry.timestamp() > chrono::Utc::now().timestamp(),
-                    "kiro-cli login remains expired after refresh"
+                    ErrorReason::LoginRequired
+                        .error("kiro-cli login remains expired after refresh")
                 );
             }
             let access_token = credentials["accessToken"]
                 .as_str()
-                .context("Kiro CLI access token missing")?
+                .ok_or_else(|| ErrorReason::LoginRequired.error("Kiro CLI access token missing"))?
                 .to_owned();
             let profile_arn = credentials["profileArn"]
                 .as_str()
@@ -168,8 +172,20 @@ pub(crate) async fn session(
     } else {
         owned.clone()
     };
-    let modified = tokio::fs::metadata(&source).await
-        .with_context(|| format!("Kiro credentials are missing at {}; sign in with Kiro IDE or set CODEX_MIXIN_KIRO_AUTH_FILE", source.display()))?.modified()?;
+    let modified = tokio::fs::metadata(&source)
+        .await
+        .map_err(|error| {
+            let message = format!(
+                "Kiro credentials are missing at {}; sign in with Kiro IDE or set CODEX_MIXIN_KIRO_AUTH_FILE",
+                source.display()
+            );
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ErrorReason::LoginRequired.error(format!("{message}: {error}"))
+            } else {
+                anyhow::Error::new(error).context(message)
+            }
+        })?
+        .modified()?;
     let raw = tokio::fs::read(&source).await?;
     ensure!(
         raw.len() <= 1024 * 1024,
@@ -200,7 +216,10 @@ pub(crate) async fn session(
             .get("refreshToken")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .context("Kiro token expired and refreshToken is missing; sign in again")?
+            .ok_or_else(|| {
+                ErrorReason::LoginRequired
+                    .error("Kiro token expired and refreshToken is missing; sign in again")
+            })?
             .to_owned();
         let region = credentials
             .get("ssoRegion")
@@ -258,8 +277,10 @@ pub(crate) async fn session(
             .context("refresh Kiro session")?;
         ensure!(
             response.status().is_success(),
-            "Kiro token refresh returned {}; sign in again if the session was revoked",
-            response.status()
+            ErrorReason::from_status(response.status()).error(format!(
+                "Kiro token refresh returned {}; sign in again if the session was revoked",
+                response.status()
+            ))
         );
         let refreshed: Value = response
             .json()
@@ -327,7 +348,7 @@ pub(crate) async fn session(
         .get("accessToken")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .context("Kiro accessToken is missing")?
+        .ok_or_else(|| ErrorReason::LoginRequired.error("Kiro accessToken is missing"))?
         .to_owned();
     drop(lock);
     Ok(KiroSession {

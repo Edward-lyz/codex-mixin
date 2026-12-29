@@ -42,8 +42,8 @@ notice.done:
   en: "%{label} finished"
   zh-CN: "%{label}完成"
 notice.saved_with_error:
-  en: "%{label}: saved, but %{error}"
-  zh-CN: "%{label}：已保存，但 %{error}"
+  en: "%{label}: saved, but a later step did not finish. %{error}"
+  zh-CN: "%{label}：已保存，但后续步骤没有完成。%{error}"
 notice.failed:
   en: "%{label} failed: %{error}"
   zh-CN: "%{label}失败：%{error}"

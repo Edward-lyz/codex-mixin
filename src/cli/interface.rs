@@ -1,4 +1,5 @@
 use codex_mixin::application::error::OperationError;
+use codex_mixin::error::ErrorReason;
 use codex_mixin::provider::{AuthMode, ProviderPreset, ProviderProtocol, QuotaLogin};
 use serde_json::{Value, json};
 
@@ -189,7 +190,7 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             PageError::CapabilityDenied(_) => "capability_denied",
         };
         return json!({"protocol_version": PROTOCOL_VERSION, "error": {
-            "code": code, "message": page.to_string(), "committed": false,
+            "code": code, "reason": null, "message": page.to_string(), "committed": false,
             "stage": "page", "retryable": matches!(page, PageError::StaleRevision),
         }});
     }
@@ -202,12 +203,12 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             PlanDenial::Unavailable => ("unavailable", true, "query"),
         };
         return json!({"protocol_version": PROTOCOL_VERSION, "error": {
-            "code": code, "message": denial.to_string(), "committed": false,
+            "code": code, "reason": null, "message": denial.to_string(), "committed": false,
             "stage": stage, "retryable": retryable,
         }});
     }
     if let Some(fault) = error.downcast_ref::<codex_mixin::plugin::negotiation::RpcFault>() {
-        return json!({"protocol_version":PROTOCOL_VERSION,"error":{"code":fault.code,"message":fault.to_string(),
+        return json!({"protocol_version":PROTOCOL_VERSION,"error":{"code":fault.code,"reason":null,"message":fault.to_string(),
             "jsonrpc_code":fault.jsonrpc_code,"retryable":fault.retryable,"committed":fault.committed,"stage":fault.stage}});
     }
     let (code, committed, stage) = if error
@@ -229,6 +230,9 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
         "protocol_version": PROTOCOL_VERSION,
         "error": {
             "code": code,
+            // What went wrong in user terms; shells look up localized text
+            // by this name. Null when the failure has no known reason.
+            "reason": ErrorReason::of(error.as_ref()),
             "message": message,
             // Present only when the failure is an untrusted upstream
             // certificate; shells render it as a remediation hint. Typed
@@ -247,6 +251,7 @@ pub(super) fn argument_error(message: &str) -> Value {
         "protocol_version": PROTOCOL_VERSION,
         "error": {
             "code": "invalid_arguments",
+            "reason": ErrorReason::InvalidArguments,
             "message": message,
             "committed": false,
             "stage": null,
