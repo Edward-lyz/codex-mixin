@@ -80,6 +80,8 @@ docker run -d --name codex-mixin \
 docker logs codex-mixin
 ```
 
+The image includes Node.js for plugins. To upgrade, run `docker pull ghcr.io/edward-lyz/codex-mixin` and recreate the container with the same `/data` volume. Check `node_available` and `node_version` with `docker exec codex-mixin codex-mixin --no-tui plugin status --json`.
+
 </details>
 
 <a name="supported-agents"></a>

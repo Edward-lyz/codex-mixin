@@ -80,6 +80,8 @@ docker run -d --name codex-mixin \
 docker logs codex-mixin
 ```
 
+镜像自带供插件使用的 Node.js。升级时先 `docker pull ghcr.io/edward-lyz/codex-mixin`，再用原来的 `/data` 卷重建容器；可用 `docker exec codex-mixin codex-mixin --no-tui plugin status --json` 检查 `node_available` 和 `node_version`。
+
 </details>
 
 <a name="支持的-agent"></a>
