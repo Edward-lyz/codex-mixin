@@ -284,8 +284,8 @@
           "zh-CN": "网关配置文件格式有误"
         },
         "hint": {
-          "en": "Check the JSON and configuration version, or restore a working backup.",
-          "zh-CN": "请检查配置文件的 JSON 格式和版本，或从可用的备份恢复配置。"
+          "en": "Check that the file is UTF-8 JSON and uses a supported configuration version, or restore a working backup.",
+          "zh-CN": "请检查文件是否为 UTF-8 编码的 JSON，确认配置版本受支持，或从可用的备份恢复配置。"
         }
       },
       "invalid_arguments": {

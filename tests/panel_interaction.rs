@@ -544,6 +544,7 @@ async fn panel_distinguishes_empty_from_invalid_provider_configuration() {
     .unwrap();
     for (contents, diagnostic) in [
         (b"{".as_slice(), "parse "),
+        (b"{\xff}".as_slice(), "decode "),
         (invalid.as_slice(), "duplicate provider id: duplicate"),
     ] {
         std::fs::write(&path, contents).unwrap();
@@ -565,6 +566,12 @@ async fn panel_distinguishes_empty_from_invalid_provider_configuration() {
                     .contains(diagnostic),
                 "{body}"
             );
+            if contents == b"{\xff}" {
+                assert_eq!(body["error"]["reason"], "invalid_configuration");
+                let detail = body["error"]["diagnostic"].as_str().unwrap();
+                assert!(detail.contains("encoding=UTF-8 byte_offset=1"), "{detail}");
+                assert!(!detail.contains(&path.display().to_string()));
+            }
         }
         assert_eq!(std::fs::read(&path).unwrap(), contents);
     }
