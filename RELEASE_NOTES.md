@@ -1,4 +1,19 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.1.0
+
+### 主要更新
+
+- **桌面端和 Web 面板新增「远程共享」**。支持按服务商多选模型，设置单台设备的并发和请求次数上限，生成 Remote Mixin 一次性配对短链。可信内网支持 HTTP 明文直连，选择网卡地址后自动填入网关端口。
+- **新增 Cloudflare 加密中转（灰测）**。无需公网 IP 或自行部署 HTTPS。两端通过 TLS 1.3 和混合后量子密钥交换建立端到端加密连接，服务商凭据保留在分享端。[中继服务](https://github.com/Edward-lyz/codex-mixin/tree/main/cloudflare/relay)采用 MIT 协议开源。
+- **远程共享支持按比例分配套餐额度**。例如，可为指定设备分配 AGY Gemini 周额度的 50%。本机和多台设备同时使用时，按各自请求的预估费用分摊官方额度变化，达到上限后拒绝后续请求。受上游统计延迟影响，实际用量可能超限。
+- **服务商预设调整**。按名称 A–Z 排列，默认选中 Remote Mixin。桌面端将 ChatGPT 登录入口统一为「ChatGPT OAuth 登录」，已配置的 API 账号不受影响。
+- **原生插件支持从本地 ZIP 文件安装**，无需手动解压。
+
+### 问题修复
+
+- **改进远端模型和用量同步**。加密中转改为在模型目录变更时通知接收端，减少空闲轮询。修复桌面端刷新期间收到新请求时，额度和分时用量未及时更新的问题。
+- **修复远程共享中的服务商图标缺失**。模型选择窗口与服务商列表统一使用对应的品牌图标和插件标识。
+
 ## v1.0.12
 
 ### 主要更新
@@ -716,6 +731,21 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.1.0
+
+### 主要更新
+
+- **桌面版和 Web 面板新增「遠端分享」**。支援依服務商複選模型，設定單台裝置的並行請求數和請求次數上限，產生 Remote Mixin 一次性配對短連結。可信任的內網支援 HTTP 明文直連，選取網路介面位址後自動帶入閘道連接埠。
+- **新增 Cloudflare 加密中繼（試行）**。無需公用 IP 或自行部署 HTTPS。兩端透過 TLS 1.3 和混合式後量子金鑰交換建立端對端加密連線，服務商憑證保留在分享端。[中繼服務](https://github.com/Edward-lyz/codex-mixin/tree/main/cloudflare/relay)採用 MIT 授權條款開放原始碼。
+- **遠端分享支援按比例分配方案額度**。例如，可為指定裝置分配 AGY Gemini 每週額度的 50%。本機和多台裝置同時使用時，依各自請求的預估費用分攤官方額度變化，達到上限後拒絕後續請求。受上游統計延遲影響，實際用量可能超過上限。
+- **服務商預設調整**。依名稱 A–Z 排列，預設選取 Remote Mixin。桌面版將 ChatGPT 登入選項統一為「ChatGPT OAuth 登入」，已設定的 API 帳號不受影響。
+- **原生外掛支援從本機 ZIP 檔案安裝**，無需手動解壓縮。
+
+### 錯誤修正
+
+- **改進遠端模型與用量同步**。加密中繼改為在模型目錄變更時通知接收端，減少閒置輪詢。修正桌面版重新整理期間收到新請求時，額度和分時用量未及時更新的問題。
+- **修正遠端分享中的服務商圖示缺失**。模型選取視窗與服務商清單統一使用對應的品牌圖示和外掛標記。
+
 ## v1.0.12
 
 ### 主要更新
@@ -1435,6 +1465,21 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.1.0
+
+### Highlights
+
+- **Remote Mixin sharing.** The desktop app and web panel can generate one-time links, share multiple models per provider, and set per-device concurrency and request limits. On trusted networks, selecting a local IP address fills in the gateway port for direct pairing over plaintext HTTP.
+- **Cloudflare encrypted relay (preview).** Connect without a public IP or a self-hosted HTTPS endpoint. Both devices use TLS 1.3 with hybrid post-quantum key exchange for end-to-end encryption. Provider credentials stay on the host. The [relay](https://github.com/Edward-lyz/codex-mixin/tree/main/cloudflare/relay) is open source under the MIT license.
+- **Percentage-based quotas for remote devices.** For example, a device can use 50% of AGY’s weekly Gemini quota. Mixin splits reported quota changes between the host and connected devices in proportion to estimated request costs. New requests are blocked at the limit. Reporting delays can cause usage to exceed the limit.
+- **Provider presets.** Presets are sorted A–Z and default to Remote Mixin. The desktop app now uses “ChatGPT OAuth sign-in” for new ChatGPT connections. Existing API accounts are unaffected.
+- **Native plugins** can be installed directly from local ZIP files without manual extraction.
+
+### Fixes
+
+- **Remote models and usage.** Encrypted connections now notify clients of model catalog changes to reduce idle polling. Fixed stale desktop quotas and hourly usage when new requests arrived during a refresh.
+- **Provider icons.** The remote sharing model picker now displays the same brand icons and plugin badges as the provider list.
+
 ## v1.0.12
 
 ### Highlights
