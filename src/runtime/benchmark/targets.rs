@@ -122,9 +122,10 @@ fn validate_model_filters(
 ) -> Result<(), GatewayError> {
     for model in model_filters {
         if providers.resolve(model).is_none() && !official_models.contains(model) {
-            return Err(GatewayError::ModelUnavailable(format!(
-                "benchmark model is not routable: {model}"
-            )));
+            return Err(GatewayError::Other(
+                crate::error::ModelUnavailable(format!("benchmark model is not routable: {model}"))
+                    .into(),
+            ));
         }
     }
     Ok(())

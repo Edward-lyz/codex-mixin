@@ -64,12 +64,10 @@ async fn fetch_metadata_catalog() -> anyhow::Result<String> {
         .send()
         .await?;
     let status = response.status();
-    let body = response.text().await?;
     if !status.is_success() {
         anyhow::bail!(
-            ErrorReason::from_status(status)
-                .error(format!("metadata endpoint returned {status}: {body}"))
+            ErrorReason::from_status(status).error(format!("metadata endpoint returned {status}"))
         );
     }
-    Ok(body)
+    Ok(response.text().await?)
 }

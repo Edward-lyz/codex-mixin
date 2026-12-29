@@ -141,7 +141,9 @@ pub(super) async fn stream_provider_attempt(
         authorized_control_plane,
     } = request;
     let provider = executor.providers.provider(provider_id).ok_or_else(|| {
-        GatewayError::ModelUnavailable(format!("unknown provider: {provider_id}"))
+        GatewayError::Other(
+            crate::error::ModelUnavailable(format!("unknown provider: {provider_id}")).into(),
+        )
     })?;
     let is_thread_title = native_messages.is_none()
         && provider.definition().codex_thread_title_model.as_deref() == Some(upstream_model_id)
@@ -1374,7 +1376,8 @@ pub(crate) fn upstream_failure_reason(error: &GatewayError) -> Option<String> {
             Some(safe_error_kind(error).to_owned())
         }
         GatewayError::UpstreamStatus { status, .. } => Some(format!("HTTP {}", status.as_u16())),
-        GatewayError::Upstream(_) | GatewayError::UpstreamReported(_) => {
+        GatewayError::Upstream(_) => Some("upstream error".to_owned()),
+        GatewayError::Other(inner) if inner.is::<crate::error::UpstreamReported>() => {
             Some("upstream error".to_owned())
         }
         GatewayError::Http(error) if error.is_timeout() => Some("upstream timeout".to_owned()),

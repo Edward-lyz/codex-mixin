@@ -125,9 +125,11 @@ class ApiError extends Error {
     super((text || errorText("unknown")).summary);
     this.status = status;
     this.text = text;
-    // Plugin replies keep the original message without the UI's stage prefix.
-    this.detail = raw;
+    // Only compare the original message to distinguish consecutive failures.
+    // Display, clipboard and sandboxed plugin replies use diagnostic.
+    this.originalMessage = raw;
     this.code = error.code || "http_error";
+    this.diagnostic = error.diagnostic || this.code;
     this.stage = error.stage ?? null;
     this.committed = error.committed ?? null;
   }
@@ -200,10 +202,10 @@ function describeError(error, failed = t("操作失败")) {
   return [error.text ? text.title : failed, text.hint];
 }
 
-// The original message, collapsed so the readable text comes first.
+// Only the shareable diagnostic belongs in the UI and on the clipboard.
 function technicalDetails(error) {
-  if (!(error instanceof ApiError) || ["busy", "cancelled"].includes(error.code) || error.detail === error.message) return null;
-  const detail = error.stage ? `${error.stage}: ${error.detail}` : error.detail;
+  if (!(error instanceof ApiError) || ["busy", "cancelled"].includes(error.code)) return null;
+  const detail = error.diagnostic;
   return h("details", { class: "error-details" }, h("summary", { text: errorLabel("details") }),
     h("p", { class: "mono", text: detail }),
     h("button", { class: "btn btn-sm btn-ghost", type: "button", text: errorLabel("copy_details"), onclick: () => copyText(detail) }));
@@ -750,6 +752,9 @@ async function refresh(force = false) {
   } catch (error) {
     if (sequence !== state.refreshSequence) return;
     if (error.status === 401) return;
+    // Preserve the open details and keyboard focus across identical polls.
+    // Error.message is non-enumerable, so compare it separately.
+    if (state.loadError?.message === error.message && sameSnapshot(state.loadError, error)) return;
     state.loadError = error;
     updateChrome();
     if (!state.snapshot && state.page !== "plugins") render({ animate: false });
@@ -5803,7 +5808,7 @@ async function handlePluginPageRequest(message, view = pluginPageView) {
       fail("unauthorized", "panel authorization failed");
       return;
     }
-    reply(false, { code: error.code || "request_failed", message: error.detail || error.message || "plugin page request failed" });
+    reply(false, { code: error.code || "request_failed", message: error instanceof ApiError ? error.diagnostic : error.message || "plugin page request failed" });
   }
 }
 

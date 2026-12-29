@@ -41,7 +41,7 @@
 //! - `POST /api/actions` with `{action, params?}` (see `actions.rs`) ->
 //!   `{ok: true, stdout, json}`. One action runs at a time; a concurrent
 //!   request gets HTTP 409 with code `busy`.
-//! - Errors: `{error: {code, reason, message, stage, committed}}` copied from the
+//! - Errors: `{error: {code, reason, message, diagnostic, stage, committed}}` copied from the
 //!   CLI `--json-errors` envelope; `committed: true` means the change was
 //!   saved but a later step failed.
 
@@ -1537,7 +1537,7 @@ async fn import_config(
         .await
         .map_err(|mut failure| {
             failure.committed = Value::Bool(true);
-            failure.stage = Some("gateway restart".to_owned());
+            failure.stage = Some("gateway restart".into());
             ApiError::from(failure)
         })?;
     Ok(Json(json!({ "ok": true })))

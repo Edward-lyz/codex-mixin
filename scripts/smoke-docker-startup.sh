@@ -105,14 +105,18 @@ echo "Checking that malformed configuration remains a visible error"
 docker exec "$container" sh -c 'printf "{" >"$1"' sh "$config_path"
 docker restart "$container" >/dev/null
 wait_for_panel
-[[ "$(panel_request api/snapshot -o /dev/null -w '%{http_code}')" == 502 ]]
-# The panel and the gateway bootstrap run independently.
+[[ "$(panel_request api/snapshot -o "$scratch/failure.json" -w '%{http_code}')" == 502 ]]
+jq -e --arg path "$config_path" '
+  .error.code == "operation_failed" and (.error.message | contains("parse " + $path + ":"))
+' "$scratch/failure.json" >/dev/null
+# The panel and gateway bootstrap run independently. The diagnostic is stable
+# across languages even when the CLI puts its summary on a separate line.
 for _ in {1..50}; do
   logs="$(docker logs "$container" 2>&1)"
-  [[ "$logs" == *"Error: parse "* ]] && break
+  [[ "$logs" == *"parse $config_path:"* ]] && break
   sleep 0.1
 done
-[[ "$logs" == *"Error: parse "* ]]
+[[ "$logs" == *"parse $config_path:"* ]]
 
 [[ "$errors" == 0 ]]
 [[ "$(grep -c 'waiting for the first provider' <<<"$setup_log")" == 1 ]]

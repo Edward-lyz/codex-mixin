@@ -226,13 +226,32 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
         }
     };
     let message = format!("{error:#}");
+    // Unlike message (the CLI contract), this is intended for display and
+    // sharing. Do not interpolate free-form context, URLs or upstream bodies.
+    let reason = ErrorReason::of(error.as_ref());
+    let mut diagnostic = format!("code={code}");
+    if let Some(reason) = reason {
+        diagnostic.push_str(&format!(" reason={reason:?}"));
+    }
+    if let Some(stage) = stage {
+        diagnostic.push_str(&format!(" stage={stage}"));
+    }
+    if let Some(detail) = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<codex_mixin::error::ReasonedError>()?
+            .diagnostic
+            .as_deref()
+    }) {
+        diagnostic.push_str(&format!(" {detail}"));
+    }
     json!({
         "protocol_version": PROTOCOL_VERSION,
         "error": {
             "code": code,
             // What went wrong in user terms; shells look up localized text
             // by this name. Null when the failure has no known reason.
-            "reason": ErrorReason::of(error.as_ref()),
+            "reason": reason,
+            "diagnostic": diagnostic,
             "message": message,
             // Present only when the failure is an untrusted upstream
             // certificate; shells render it as a remediation hint. Typed

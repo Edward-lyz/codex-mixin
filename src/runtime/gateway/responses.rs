@@ -526,7 +526,9 @@ async fn collect_terminal_response(
         }
     }
     if let Some(message) = terminal_error {
-        return Err(GatewayError::UpstreamReported(message));
+        return Err(GatewayError::Other(
+            crate::error::UpstreamReported(message).into(),
+        ));
     }
     let mut response = completed.ok_or_else(|| {
         GatewayError::Upstream("upstream ended without response.completed".to_owned())

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::anthropic::{
     ModelInfo, ModelsResponse, is_json_api_error_value, models_response_envelope,
 };
-use crate::error::ErrorReason;
+use crate::error::{ErrorReason, ReasonedError};
 
 use super::models_dev::fetch_models_dev_catalog;
 use super::resolver::{
@@ -333,12 +333,12 @@ async fn fetch_inference_profiles(
         )?;
         let response = client.execute(request).await?;
         let status = response.status();
-        let body = response.text().await?;
         if !status.is_success() {
             anyhow::bail!(ErrorReason::from_status(status).error(format!(
-                "AWS Bedrock {profile_type} inference profiles returned {status}: {body}"
+                "AWS Bedrock {profile_type} inference profiles returned {status}"
             )));
         }
+        let body = response.text().await?;
         let page: InferenceProfilesResponse = serde_json::from_str(&body)
             .context("AWS Bedrock inference profiles returned invalid JSON")?;
         next_token.clone_from(&page.next_token);
@@ -385,12 +385,13 @@ async fn fetch_foundation_models(
     )?;
     let response = client.execute(request).await?;
     let status = response.status();
-    let body = response.text().await?;
     if !status.is_success() {
-        anyhow::bail!(ErrorReason::from_status(status).error(format!(
-            "AWS Bedrock foundation models returned {status}: {body}"
-        )));
+        anyhow::bail!(
+            ErrorReason::from_status(status)
+                .error(format!("AWS Bedrock foundation models returned {status}"))
+        );
     }
+    let body = response.text().await?;
     let response: FoundationModelsResponse = serde_json::from_str(&body)
         .context("AWS Bedrock foundation models returned invalid JSON")?;
     Ok(foundation_model_entries(response))
@@ -559,7 +560,10 @@ async fn fetch_openai_catalog(
                 .insert(reqwest::header::IF_MODIFIED_SINCE, modified.clone());
         }
     }
-    let response = client.execute(request).await?;
+    let response = client
+        .execute(request)
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = response.status();
     let response_headers = response.headers().clone();
     let body = if status == reqwest::StatusCode::NOT_MODIFIED {
@@ -573,14 +577,34 @@ async fn fetch_openai_catalog(
         );
         entry.body_json()?
     } else {
-        let body = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!(ErrorReason::from_status(status).error(format!(
-                "provider {} models endpoint returned {status}: {body}",
-                provider.id()
-            )));
+            // Never put a relay's free-form error body into the CLI, progress
+            // stream, stored refresh error or clipboard. Preserve correlation
+            // headers, bounded to a short identifier rather than arbitrary text.
+            const MAX_TRACE_ID_BYTES: usize = 128;
+            let mut diagnostic = format!("HTTP {status}");
+            for name in ["x-request-id", "request-id", "x-trace-id", "traceparent"] {
+                if let Some(id) = response_headers.get(name).and_then(|v| v.to_str().ok())
+                    && !id.is_empty()
+                    && id.len() <= MAX_TRACE_ID_BYTES
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && redact_provider_error(provider.definition(), id) == id
+                {
+                    diagnostic.push_str(&format!(" {name}={id}"));
+                }
+            }
+            anyhow::bail!(ReasonedError {
+                reason: ErrorReason::from_status(status),
+                message: format!(
+                    "provider {} models endpoint returned {diagnostic}",
+                    provider.id()
+                ),
+                diagnostic: Some(diagnostic),
+            });
         }
-        body
+        response.text().await.map_err(reqwest::Error::without_url)?
     };
     // Reject error envelopes before replacing the HTTP cache or publishing
     // an incomplete catalog that could disable the user's existing routes.

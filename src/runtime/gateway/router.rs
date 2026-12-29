@@ -96,9 +96,9 @@ impl<'a> ModelRouter<'a> {
             {
                 return Ok(ResolvedModelRoute::Fusion { profile_id });
             }
-            return Err(GatewayError::ModelUnavailable(format!(
-                "unknown model route: {model}"
-            )));
+            return Err(GatewayError::Other(
+                crate::error::ModelUnavailable(format!("unknown model route: {model}")).into(),
+            ));
         }
         if let Some(resolved) = self.providers.resolve(model) {
             return Ok(ResolvedModelRoute::Provider {
@@ -135,14 +135,17 @@ impl<'a> ModelRouter<'a> {
             } else {
                 "model is not routable"
             };
-            return Err(GatewayError::ModelUnavailable(format!(
-                "model {model} is not available: provider {} {reason}",
-                known.provider.id()
-            )));
+            return Err(GatewayError::Other(
+                crate::error::ModelUnavailable(format!(
+                    "model {model} is not available: provider {} {reason}",
+                    known.provider.id()
+                ))
+                .into(),
+            ));
         }
-        Err(GatewayError::ModelUnavailable(format!(
-            "unknown model slug: {model}"
-        )))
+        Err(GatewayError::Other(
+            crate::error::ModelUnavailable(format!("unknown model slug: {model}")).into(),
+        ))
     }
 }
 

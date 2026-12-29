@@ -5,10 +5,6 @@ use std::error::Error;
 pub enum GatewayError {
     #[error("bad request: {0}")]
     BadRequest(String),
-    /// A rejected request whose model is unknown, disabled or not routable.
-    /// Reported exactly like `BadRequest`, with its own user-facing reason.
-    #[error("bad request: {0}")]
-    ModelUnavailable(String),
     #[error("unauthorized")]
     Unauthorized,
     #[error("forbidden: {0}")]
@@ -17,10 +13,6 @@ pub enum GatewayError {
     PayloadTooLarge,
     #[error("upstream error: {0}")]
     Upstream(String),
-    /// A failure whose text already comes from the provider or from a
-    /// localized stream event. It is relayed unchanged.
-    #[error("upstream error: {0}")]
-    UpstreamReported(String),
     // A relay may echo credentials or the entire prompt in an error. Only the
     // HTTP passthrough adapter should copy that body, never Display or a log.
     #[error("{context} returned {status}")]
@@ -39,6 +31,17 @@ pub enum GatewayError {
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
+
+// Internal tags travel through Other so adding presentation metadata does
+// not add variants to the public, exhaustively matched GatewayError.
+#[derive(Debug, thiserror::Error)]
+#[error("bad request: {0}")]
+pub(crate) struct ModelUnavailable(pub String);
+
+/// A provider or a localized stream event already supplied the final text.
+#[derive(Debug, thiserror::Error)]
+#[error("upstream error: {0}")]
+pub(crate) struct UpstreamReported(pub String);
 
 /// Why an operation failed, in terms a user can act on.
 ///
@@ -85,8 +88,10 @@ pub enum ErrorReason {
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ReasonedError {
-    reason: ErrorReason,
-    message: String,
+    pub(crate) reason: ErrorReason,
+    pub(crate) message: String,
+    /// Only allowlisted metadata may be shared by the control surfaces.
+    pub diagnostic: Option<String>,
 }
 
 impl ErrorReason {
@@ -95,6 +100,7 @@ impl ErrorReason {
         ReasonedError {
             reason: self,
             message: message.into(),
+            diagnostic: None,
         }
         .into()
     }
@@ -148,16 +154,18 @@ impl ErrorReason {
     fn of_gateway(error: &GatewayError) -> Option<Self> {
         match error {
             GatewayError::BadRequest(_) | GatewayError::Json(_) => Some(Self::RequestInvalid),
-            GatewayError::ModelUnavailable(_) => Some(Self::ModelUnavailable),
             GatewayError::Unauthorized => Some(Self::GatewayKeyRejected),
             GatewayError::Forbidden(_) => Some(Self::RequestBlocked),
             GatewayError::PayloadTooLarge => Some(Self::RequestTooLarge),
             GatewayError::Upstream(_) => Some(Self::ProviderUnavailable),
-            GatewayError::UpstreamReported(_) => None,
             GatewayError::UpstreamStatus { status, .. } => Some(Self::from_status(*status)),
             // Transparent variants skip the wrapped error in `source`.
             GatewayError::Http(error) => Self::of(error),
             GatewayError::Io(error) => Self::of(error).or(Some(Self::Internal)),
+            GatewayError::Other(error) if error.is::<ModelUnavailable>() => {
+                Some(Self::ModelUnavailable)
+            }
+            GatewayError::Other(error) if error.is::<UpstreamReported>() => None,
             GatewayError::Other(error) => Self::of(error.as_ref()).or(Some(Self::Internal)),
         }
     }
@@ -223,7 +231,9 @@ pub fn details_label() -> String {
 /// message must already be safe to send to the client.
 pub fn client_message(error: &(dyn Error + 'static)) -> String {
     // Display adds a log prefix. A relayed stream event already has its final text.
-    if let Some(GatewayError::UpstreamReported(message)) = error.downcast_ref::<GatewayError>() {
+    if let Some(GatewayError::Other(inner)) = error.downcast_ref::<GatewayError>()
+        && let Some(UpstreamReported(message)) = inner.downcast_ref()
+    {
         return message.clone();
     }
     let message = error.to_string();

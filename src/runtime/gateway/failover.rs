@@ -387,7 +387,9 @@ pub(super) async fn first_output(
                     continue;
                 };
                 if let Some(message) = super::cache_shape::stream_failure(&value) {
-                    return Err(GatewayError::UpstreamReported(message));
+                    return Err(GatewayError::Other(
+                        crate::error::UpstreamReported(message).into(),
+                    ));
                 }
                 let terminal = matches!(
                     value.get("type").and_then(Value::as_str),
