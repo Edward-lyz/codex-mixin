@@ -8,13 +8,23 @@ const CUA_NAMESPACE: &str = "mcp__cua_repl";
 const CUA_FUNCTION: &str = "js";
 const MARKER_PREFIX: &str = "::browser-complete{title=\"";
 const MAX_MARKER_BYTES: usize = 1024;
-// A deliberately explicit, client opt-in declaration in the existing
-// function description field. Arbitrary prose (including examples, denials,
-// and tool result text) does not declare this convention. This first-line
-// declaration is a Mixin compatibility contract, not a claim about the
-// closed-source Codex Desktop tool registration.
-const CONVENTION_DECLARATION: &str =
-    "Mixin CUA commentary protocol v1: ::browser-complete{title=\"<title>\"}";
+// Match the two positive, independent parts of the published direct CUA
+// tool convention (https://getvalo.dev/guide/codex-direct-tools,
+// corroborated by lbjlaq/Antigravity-Manager#4130). These are protocol shape
+// evidence, not authorization to perform anything described by the tool.
+const COMPLETION_RULE: &str = concat!(
+    "Completion is a standalone assistant commentary message containing only ",
+    "`::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply."
+);
+// The public paragraph may carry this exact title-only clarification.
+const TITLE_RULE: &str = concat!(
+    " Use 3\u{2013}6 words starting with a past-tense verb to describe the observed outcome.",
+    " Omit identifiers."
+);
+const CONTINUE_CASE: &str = "A non-CUA tool, final reply, or chat question";
+const CONTINUE_RULE: &str =
+    "Finish required tab marking, emit completion, then take that action in the same response.";
+const MAX_DECLARATION_BYTES: usize = 1024;
 
 /// Only an explicitly declared convention and a matching tool result in the
 /// current turn authorize interpreting a reserved assistant prefix. Tool
@@ -126,7 +136,96 @@ fn valid_output(output: &Value) -> bool {
 }
 
 fn declares_marker(description: &str) -> bool {
-    description.lines().next() == Some(CONVENTION_DECLARATION)
+    let mut completion = false;
+    let mut continuation = false;
+    let mut fence = None;
+    let mut paragraph = String::new();
+    let mut paragraph_start = true;
+
+    for raw in description.lines() {
+        let line = raw.trim();
+        if fence_boundary(line, &mut fence) {
+            completion |= completion_paragraph(&paragraph);
+            paragraph.clear();
+            paragraph_start = true;
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        // A quoted/indented example is not a positive declaration.
+        let quoted = line.starts_with('>') || raw.starts_with("    ") || raw.starts_with('\t');
+        if line.is_empty() || quoted || line.contains('|') {
+            completion |= completion_paragraph(&paragraph);
+            paragraph.clear();
+            paragraph_start = true;
+            if !quoted {
+                continuation |= continuation_row(line);
+            }
+            continue;
+        }
+
+        append_rule_line(&mut paragraph, paragraph_start, line);
+        paragraph_start = false;
+    }
+    completion |= completion_paragraph(&paragraph);
+    completion && continuation
+}
+
+fn fence_boundary(line: &str, fence: &mut Option<char>) -> bool {
+    let marker = if line.starts_with("```") {
+        '`'
+    } else if line.starts_with("~~~") {
+        '~'
+    } else {
+        return false;
+    };
+    if fence.is_none() {
+        *fence = Some(marker);
+    } else if *fence == Some(marker) {
+        *fence = None;
+    }
+    true
+}
+
+fn append_rule_line(paragraph: &mut String, paragraph_start: bool, line: &str) {
+    // Positive rule must be the start of its own paragraph. Bound only
+    // this possible declaration, not the rest of the tool manual.
+    if paragraph.is_empty() && (!paragraph_start || !line.starts_with("Completion")) {
+        return;
+    }
+    if paragraph.len() + line.len() + 1 > MAX_DECLARATION_BYTES {
+        paragraph.clear();
+        return;
+    }
+    if !paragraph.is_empty() {
+        paragraph.push(' ');
+    }
+    paragraph.push_str(line);
+}
+
+fn completion_paragraph(paragraph: &str) -> bool {
+    let normalized = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Only the published positive rule and its known optional title
+    // clarification are valid. A negated/exemplary suffix is not.
+    normalized
+        .strip_prefix(COMPLETION_RULE)
+        .is_some_and(|rest| rest.is_empty() || rest == TITLE_RULE)
+}
+
+fn continuation_row(line: &str) -> bool {
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    let mut cells = line.split('|');
+    match (cells.next(), cells.next(), cells.next()) {
+        (Some(action), Some(rule), None) => {
+            action
+                .split_whitespace()
+                .eq(CONTINUE_CASE.split_whitespace())
+                && rule.split_whitespace().eq(CONTINUE_RULE.split_whitespace())
+        }
+        _ => false,
+    }
 }
 
 enum Probe {
