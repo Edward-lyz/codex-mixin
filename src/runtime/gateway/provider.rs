@@ -293,6 +293,17 @@ pub(super) async fn stream_provider_attempt(
     .await?;
     let native_messages = replay.as_ref().or(native_messages);
     let attempt_metadata = guard_metadata.or_else(|| executor.plugins.upstream_attempt_metadata());
+    // Remote Mixin still has to select the actual destination. Keep its Gemini replay intact.
+    let wire_ids = (protocol != ProviderProtocol::GoogleGemini
+        && !provider.definition().is_remote_mixin())
+    .then(|| {
+        crate::protocol::call_ids::Projection::apply(
+            body,
+            None,
+            protocol == ProviderProtocol::OpenAiResponses
+                && provider.definition().preset_id.as_deref() == Some("openai"),
+        )
+    });
     let ctx = ProviderRequestContext {
         executor,
         provider,
@@ -315,6 +326,9 @@ pub(super) async fn stream_provider_attempt(
         ProviderProtocol::OpenAiResponses => stream_openai_responses(ctx).await,
         ProviderProtocol::GoogleGemini => stream_gemini(ctx).await,
     };
+    if let Some(wire_ids) = wire_ids {
+        wire_ids.restore(body);
+    }
     if let Err(error) = &result {
         record_provider_stream_failure(
             executor,

@@ -30,6 +30,8 @@ mod official;
 mod official_ws_lifecycle;
 #[path = "gateway_http/payload_and_failover.rs"]
 mod payload_and_failover;
+#[path = "gateway_http/portable_call_ids.rs"]
+mod portable_call_ids;
 #[path = "gateway_http/providers.rs"]
 mod providers;
 #[path = "gateway_http/tool_discovery.rs"]
